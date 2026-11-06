@@ -17,6 +17,8 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+# PowerShell 5.1's progress UI significantly slows large GitHub release downloads.
+$ProgressPreference = 'SilentlyContinue'
 
 $releaseTag = 'autobuild-2026-11-04-12-51'
 $archiveName = 'ffmpeg-n9.0.2-47-gb204e94e90-win64-lgpl-9.0.zip'
