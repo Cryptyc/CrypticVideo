@@ -8,7 +8,13 @@ public sealed class MediaAsset
     public string FilePath { get; init; } = "";
     public string Name => Path.GetFileName(FilePath);
     public string Kind => Path.GetExtension(FilePath).ToUpperInvariant().TrimStart('.');
-    // Duration is intentionally unknown until a future FFmpeg metadata-probe integration.
+    public double DurationSeconds { get; init; }
+    public bool HasVideo { get; init; }
+    public bool HasAudio { get; init; }
+    public int Width { get; init; }
+    public int Height { get; init; }
+    public double FramesPerSecond { get; init; }
+    public override string ToString() => $"{Name}  •  {DurationSeconds:0.00}s";
 }
 
 public sealed class TimelineClip
@@ -18,7 +24,7 @@ public sealed class TimelineClip
     public string MediaId { get; init; } = "";
     public int TrackIndex { get; set; }
     public double Start { get; set; }
-    public double Duration { get; set; } = 10.0; // UI staging duration, NOT media metadata.
+    public double Duration { get; set; }
     public double SourceIn { get; set; }
     public bool IsAudio { get; init; }
     public TimelineClip Copy(double start, double duration, double sourceIn) => new()
@@ -32,7 +38,7 @@ public sealed class EditorProject
 {
     public ObservableCollection<MediaAsset> Media { get; } = new();
     public ObservableCollection<TimelineClip> Clips { get; } = new();
-    public double PlayheadSeconds { get; set; } = 6;
+    public double PlayheadSeconds { get; set; }
     public double ZoomPixelsPerSecond { get; set; } = 24;
     public int FrameRate { get; } = 30;
     public string ProjectName { get; } = "Untitled Project";
@@ -45,12 +51,18 @@ public sealed class EditorProject
 
     public TimelineClip AddToTimeline(MediaAsset asset, int track = 0)
     {
-        var extension = Path.GetExtension(asset.FilePath).ToLowerInvariant();
-        var audioOnly = extension is ".mp3" or ".wav" or ".flac" or ".aac" or ".ogg";
-        if (audioOnly) track = Math.Max(3, track);
-        var end = Clips.Where(c => c.TrackIndex == track).Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max();
-        var clip = new TimelineClip { Name = asset.Name, MediaId = asset.Id,
-            TrackIndex = track, Start = end, Duration = 10, IsAudio = audioOnly };
+        if (asset.HasAudio && !asset.HasVideo) track = Math.Max(3, track);
+        var end = Clips.Where(c => c.TrackIndex == track).Select(c => c.Start + c.Duration)
+            .DefaultIfEmpty(0).Max();
+        var clip = new TimelineClip
+        {
+            Name = asset.Name,
+            MediaId = asset.Id,
+            TrackIndex = track,
+            Start = end,
+            Duration = asset.DurationSeconds,
+            IsAudio = !asset.HasVideo
+        };
         Clips.Add(clip);
         return clip;
     }
