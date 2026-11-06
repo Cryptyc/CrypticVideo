@@ -70,6 +70,7 @@ if (-not (Test-Path $archivePath)) {
 }
 
 Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 $staging = Join-Path $cacheDir ("extract-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $staging -Force | Out-Null
 $foundFfmpeg = $false
