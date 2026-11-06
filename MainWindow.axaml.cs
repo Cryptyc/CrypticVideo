@@ -41,7 +41,7 @@ public partial class MainWindow : Window
         Timeline.Project = _project;
         Timeline.SelectionChanged += UpdateInspector;
         Timeline.PlayheadChanged += OnTimelineSeek;
-        _player.FrameReady += frame => Dispatcher.UIThread.Post(() => DisplayFrame(frame));
+        _player.FrameReady += frame => Dispatcher.UIThread.InvokeAsync(() => DisplayFrame(frame)).GetTask();
         _player.SegmentFinished += (generation, end) =>
             Dispatcher.UIThread.Post(() => OnSegmentFinished(generation, end));
         _player.PlaybackFailed += (generation, message) =>
