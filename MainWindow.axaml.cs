@@ -200,7 +200,7 @@ public partial class MainWindow : Window
         var root = new Grid { RowDefinitions = new RowDefinitions("*,56,44") };
         _previewBitmap = new WriteableBitmap(
             new PixelSize(FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight),
-            new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Opaque);
+            new Vector(96, 96), PixelFormats.Bgra8888, AlphaFormat.Opaque);
         _viewerImage = new Image { Source = _previewBitmap, Stretch = Stretch.Uniform, IsVisible = false };
         _previewPlaceholder = new TextBlock
         {
