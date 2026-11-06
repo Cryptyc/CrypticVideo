@@ -4,43 +4,51 @@ Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor now decodes real video using FFmpeg. Project persistence,
 render/export and compositing are future milestones.
 
-## Requirements
+## Requirements and bundled FFmpeg
 
-- Windows 10/11 and .NET 8 SDK
+- Windows 10/11 x64; .NET 8 SDK for development, .NET 8 runtime for published app
 - Visual Studio 2022+ / JetBrains Rider, or use the dotnet CLI
-- FFmpeg tools: **ffmpeg.exe** and **ffprobe.exe** from a trusted distribution
-- NuGet restore access for Avalonia and NAudio packages
+- NuGet access for Avalonia and NAudio packages
+- **No system FFmpeg installation, winget or PATH configuration is required.**
 
-Install FFmpeg using a Windows package manager, e.g.:
+CrypticVideo packages an explicitly pinned Windows LGPL-only build of FFmpeg,
+including `ffmpeg.exe` and `ffprobe.exe` in the app's `ffmpeg` folder.
 
-```powershell
-winget install Gyan.FFmpeg
-```
-
-Open a **new** terminal or restart Visual Studio after updating PATH. Verify
-that both executables are available:
-
-```powershell
-ffmpeg -version
-ffprobe -version
-```
-
-Alternatively, copy both executables into the app output directory (alongside
-CrypticVideo.exe), place them in an `ffmpeg` subdirectory of the output
-directory, or set `CRYPTICVIDEO_FFMPEG_DIR` to their containing directory.
-
-FFmpeg native libraries and binaries are **not** shipped with this repository.
-Redistributors should check FFmpeg's LGPL/GPL licensing and the licensing of
-included codecs/build options.
-
-## Run
+The first Windows build automatically downloads the pinned archive (approximately
+161 MB compressed), verifies the upstream SHA-256 checksum, and caches it under
+`obj/ffmpeg-cache`. Future builds reuse this cache. The generated application
+output contains both executables and the licensing notices.
 
 ```powershell
 dotnet restore CrypticVideo.csproj
 dotnet run --project CrypticVideo.csproj
 ```
 
-Or open `CrypticVideo.csproj` in Visual Studio and press F5.
+Or open `CrypticVideo.csproj` in Visual Studio and press F5. The **first
+build needs an internet connection** to retrieve FFmpeg, but **running a built
+CrypticVideo application does not**. You may opt out of packaging during builds
+with `dotnet build -p:BundleFFmpeg=false` (then provide your own FFmpeg).
+
+### Get a ready-to-run application package
+
+The Windows GitHub Actions workflow builds the app and uploads an artifact
+named **CrypticVideo-win-x64-bundled-ffmpeg**, which includes both executable
+tools. Download/extract the artifact and run `CrypticVideo.exe`; no FFmpeg
+installation is needed. As a framework-dependent .NET package it still requires
+the appropriate .NET 8 Windows runtime.
+
+For a local release package:
+
+```powershell
+dotnet publish CrypticVideo.csproj -c Release -r win-x64 --self-contained false -o publish/CrypticVideo
+```
+
+The `publish/CrypticVideo/ffmpeg` folder is populated automatically.
+Do **not** remove that folder when distributing the editor.
+
+Binary source, pin, checksum and licensing details are recorded in
+`third_party/ffmpeg/NOTICE.md`. A later milestone may offer a custom source
+build for a smaller codec-specific distribution.
 
 ## Try real playback
 
@@ -97,8 +105,8 @@ and `dotnet build -c Release` on Windows pull requests.
 
 Manual Windows smoke test:
 
-- Start the app both with and without FFmpeg on PATH; missing executables
-  should show an actionable status message rather than crashing.
+- Start the app with no system FFmpeg installed or available on PATH.
+  Verify bundled FFmpeg is found inside the application output folder.
 - Import MP4 with audio and confirm actual duration, picture and sound.
 - Pause/resume, seek with the ruler, step back/forward and verify source-in
   offsets after splitting.
