@@ -353,6 +353,189 @@ public partial class MainWindow : Window
     private void EditMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Edit commands: select, drag, split with Ctrl+K, delete selected clips.");
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
     private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.2 — FFmpeg playback preview. See README for FFmpeg setup and remaining limitations.");
+
+    private void SetPlayButtons()
+    {
+        var symbol = _playingRequested ? "Ⅱ" : "▶";
+        TimelinePlayButton.Content = symbol;
+        if (_viewerPlayButton is not null) _viewerPlayButton.Content = symbol;
+    }
+
+    private void PausePlayback()
+    {
+        _playingRequested = false;
+        _activePlaybackGeneration = -1;
+        _player.Stop();
+        SetPlayButtons();
+    }
+
+    private void SeekTo(double time)
+    {
+        PausePlayback();
+        _project.PlayheadSeconds = Math.Max(0, time);
+        UpdateTimecode();
+        Timeline.Refresh();
+        QueueStillPreview();
+    }
+
+    private void OnTimelineSeek()
+    {
+        PausePlayback();
+        UpdateTimecode();
+        QueueStillPreview();
+    }
+
+    private (TimelineClip Clip, MediaAsset Asset)? VideoAt(double time)
+    {
+        // Smaller track indices are above larger ones (V3 takes precedence over V1).
+        foreach (var clip in _project.Clips
+            .Where(c => !c.IsAudio && time >= c.Start && time < c.Start + c.Duration)
+            .OrderBy(c => c.TrackIndex).ThenByDescending(c => c.Start))
+        {
+            var asset = _project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
+            if (asset is { HasVideo: true } && File.Exists(asset.FilePath))
+                return (clip, asset);
+        }
+        return null;
+    }
+
+    private double SegmentEnd(TimelineClip active, double time)
+    {
+        var end = active.Start + active.Duration;
+        foreach (var clip in _project.Clips)
+        {
+            if (clip.IsAudio || clip.Id == active.Id || clip.Start <= time || clip.Start >= end) continue;
+            if (clip.TrackIndex < active.TrackIndex ||
+                (clip.TrackIndex == active.TrackIndex && clip.Start > active.Start))
+                end = Math.Min(end, clip.Start);
+        }
+        return end;
+    }
+
+    private void PlayCurrentSegment()
+    {
+        if (!_playingRequested || _closing) return;
+        _seekCancellation?.Cancel();
+        var active = VideoAt(_project.PlayheadSeconds);
+        if (active is null)
+        {
+            PausePlayback();
+            SetStatus("No linked video clip is under the playhead. Add imported video to V1 and seek inside it.");
+            return;
+        }
+
+        var (clip, asset) = active.Value;
+        var source = clip.SourceIn + (_project.PlayheadSeconds - clip.Start);
+        var available = Math.Min(SegmentEnd(clip, _project.PlayheadSeconds) - _project.PlayheadSeconds,
+            asset.DurationSeconds - source);
+        if (available <= 0.005)
+        {
+            PausePlayback();
+            SetStatus("Reached the end of this source clip.");
+            return;
+        }
+        try
+        {
+            _activePlaybackGeneration = _player.Play(asset, source, available, _project.PlayheadSeconds);
+            SetStatus($"Playing {asset.Name} via FFmpeg (software preview).");
+            if (_viewerDetail is not null)
+                _viewerDetail.Text = $"{asset.Width} × {asset.Height}  •  {asset.FramesPerSecond:0.##} FPS source";
+        }
+        catch (Exception ex)
+        {
+            PausePlayback();
+            SetStatus($"Unable to start preview: {ex.Message}");
+        }
+    }
+
+    private void OnSegmentFinished(int generation, double end)
+    {
+        if (_closing || !_playingRequested || generation != _activePlaybackGeneration) return;
+        _project.PlayheadSeconds = end;
+        UpdateTimecode();
+        Timeline.Refresh();
+        if (VideoAt(end) is null)
+        {
+            PausePlayback();
+            SetStatus("Playback reached the end of the video sequence (gaps are not yet rendered).");
+            return;
+        }
+        PlayCurrentSegment();
+    }
+
+    private void OnPlaybackFailure(int generation, string error)
+    {
+        if (_closing || generation != _activePlaybackGeneration) return;
+        if (error.StartsWith("Audio preview:", StringComparison.Ordinal))
+        {
+            SetStatus(error);
+            return;
+        }
+        PausePlayback();
+        SetStatus($"Preview error: {error}");
+    }
+
+    private void DisplayFrame(PreviewFrame frame)
+    {
+        if (_closing || (!_playingRequested && frame.Generation >= 0) ||
+            (frame.Generation >= 0 && frame.Generation != _activePlaybackGeneration))
+            return;
+        if (_previewBitmap is null || _viewerImage is null) return;
+        using (var framebuffer = _previewBitmap.Lock())
+        {
+            var rowBytes = FfmpegMediaService.PreviewWidth * 4;
+            for (var y = 0; y < FfmpegMediaService.PreviewHeight; y++)
+                Marshal.Copy(frame.Pixels, y * rowBytes,
+                    IntPtr.Add(framebuffer.Address, y * framebuffer.RowBytes), rowBytes);
+        }
+        _viewerImage.IsVisible = true;
+        if (_previewPlaceholder is not null) _previewPlaceholder.IsVisible = false;
+        if (frame.Generation >= 0)
+        {
+            _project.PlayheadSeconds = frame.TimelineTime;
+            UpdateTimecode();
+            Timeline.Refresh();
+        }
+    }
+
+    private void QueueStillPreview()
+    {
+        _seekCancellation?.Cancel();
+        if (_playingRequested || _closing) return;
+        var active = VideoAt(_project.PlayheadSeconds);
+        if (active is null) return;
+        var tokenSource = new CancellationTokenSource();
+        _seekCancellation = tokenSource;
+        var (clip, asset) = active.Value;
+        var position = clip.SourceIn + _project.PlayheadSeconds - clip.Start;
+        _ = ShowStillAsync(asset, position, tokenSource.Token);
+    }
+
+    private async Task ShowStillAsync(MediaAsset asset, double position, CancellationToken token)
+    {
+        try
+        {
+            // Debounce drag scrubbing to avoid launching FFmpeg for every pointer event.
+            await Task.Delay(90, token);
+            var pixels = await FfmpegMediaService.DecodeStillAsync(asset.FilePath, position, token);
+            if (pixels is null || token.IsCancellationRequested) return;
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!token.IsCancellationRequested && !_playingRequested)
+                    DisplayFrame(new PreviewFrame(-1, pixels, _project.PlayheadSeconds));
+            });
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!_closing && !token.IsCancellationRequested)
+                    SetStatus($"Still-frame preview failed: {ex.Message}");
+            });
+        }
+    }
+
     private void MainWindow_KeyDown(object? sender, KeyEventArgs e)
     {
         if (e.Key == Key.K && (e.KeyModifiers & KeyModifiers.Control) != 0) { Split_Click(sender, new RoutedEventArgs()); e.Handled = true; }
