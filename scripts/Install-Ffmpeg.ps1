@@ -20,6 +20,18 @@ $ErrorActionPreference = 'Stop'
 # PowerShell 5.1's progress UI significantly slows large GitHub release downloads.
 $ProgressPreference = 'SilentlyContinue'
 
+function Get-Sha256Hex([string] $filePath) {
+    $algorithm = [System.Security.Cryptography.SHA256]::Create()
+    $stream = [System.IO.File]::OpenRead($filePath)
+    try {
+        return ([System.BitConverter]::ToString($algorithm.ComputeHash($stream))).Replace('-', '').ToLowerInvariant()
+    }
+    finally {
+        $stream.Dispose()
+        $algorithm.Dispose()
+    }
+}
+
 $releaseTag = 'autobuild-2026-11-04-12-51'
 $archiveName = 'ffmpeg-n9.0.2-47-gb204e94e90-win64-lgpl-9.0.zip'
 $expectedHash = 'b0c31bfb357a54131eba431fc2e313157109e457e82d89c9117915892252909c'
@@ -48,7 +60,7 @@ if ($installed) {
 }
 
 if (Test-Path $archivePath) {
-    $hash = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
+    $hash = Get-Sha256Hex $archivePath
     if ($hash -ne $expectedHash) {
         Write-Warning 'Cached FFmpeg archive failed SHA-256 validation; downloading a clean copy.'
         Remove-Item -LiteralPath $archivePath -Force
@@ -60,7 +72,7 @@ if (-not (Test-Path $archivePath)) {
     try {
         Write-Host "Downloading pinned LGPL FFmpeg $releaseTag (~161 MB, one-time for each build cache)."
         Invoke-WebRequest -Uri $downloadUrl -OutFile $tempArchive -UseBasicParsing
-        $actualHash = (Get-FileHash -Algorithm SHA256 -Path $tempArchive).Hash.ToLowerInvariant()
+        $actualHash = Get-Sha256Hex $tempArchive
         if ($actualHash -ne $expectedHash) {
             throw "FFmpeg SHA-256 mismatch! Expected $expectedHash but got $actualHash. Source: $downloadUrl"
         }
