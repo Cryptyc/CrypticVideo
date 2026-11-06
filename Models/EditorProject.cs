@@ -14,6 +14,7 @@ public sealed class MediaAsset
     public int Width { get; init; }
     public int Height { get; init; }
     public double FramesPerSecond { get; init; }
+    public override string ToString() => $"{Name}  •  {DurationSeconds:0.00}s";
 }
 
 public sealed class TimelineClip
