@@ -1,0 +1,20 @@
+name: Windows build
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - name: Restore packages
+        run: dotnet restore CrypticVideo.csproj
+      - name: Compile CrypticVideo
+        run: dotnet build CrypticVideo.csproj -c Release --no-restore
