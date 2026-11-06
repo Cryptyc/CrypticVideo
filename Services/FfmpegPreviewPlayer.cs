@@ -21,7 +21,7 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
     private int _generation;
     private bool _playing;
 
-    public event Action<PreviewFrame>? FrameReady;
+    public event Func<PreviewFrame, Task>? FrameReady;
     public event Action<int, double>? SegmentFinished;
     public event Action<int, string>? PlaybackFailed;
 
@@ -112,8 +112,9 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
                 if (due > TimeSpan.Zero) await Task.Delay(due, token);
                 if (frameIndex == 0 && asset.HasAudio)
                     audio = Task.Run(() => PlayAudioAsync(asset.FilePath, sourcePosition, length, generation, token), token);
-                if (generation == Generation)
-                    FrameReady?.Invoke(new PreviewFrame(generation, buffer,
+                var onFrame = FrameReady;
+                if (generation == Generation && onFrame is not null)
+                    await onFrame(new PreviewFrame(generation, buffer,
                         timelinePosition + frameIndex / (double)FfmpegMediaService.PreviewFps));
                 frameIndex++;
             }
