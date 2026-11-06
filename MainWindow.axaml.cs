@@ -503,7 +503,16 @@ public partial class MainWindow : Window
         _seekCancellation?.Cancel();
         if (_playingRequested || _closing) return;
         var active = VideoAt(_project.PlayheadSeconds);
-        if (active is null) return;
+        if (active is null)
+        {
+            if (_viewerImage is not null) _viewerImage.IsVisible = false;
+            if (_previewPlaceholder is not null)
+            {
+                _previewPlaceholder.Text = "NO VIDEO AT PLAYHEAD";
+                _previewPlaceholder.IsVisible = true;
+            }
+            return;
+        }
         var tokenSource = new CancellationTokenSource();
         _seekCancellation = tokenSource;
         var (clip, asset) = active.Value;
