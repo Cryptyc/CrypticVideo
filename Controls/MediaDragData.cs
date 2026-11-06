@@ -1,14 +1,14 @@
 using Avalonia.Input;
-using CrypticVideo.Models;
 
 namespace CrypticVideo.Controls;
 
 /// <summary>
-/// Strongly typed in-process drag payload: keeps two assets with the same
-/// filename distinct, and never exposes an arbitrary external file path.
+/// Custom application drag payload containing only a media ID. The drop target
+/// resolves it against the active project instead of accepting arbitrary paths.
+/// Supported by the pinned Avalonia 11.3 release.
 /// </summary>
 internal static class MediaDragData
 {
-    public static readonly DataFormat<MediaAsset> Asset =
-        DataFormat.CreateInProcessFormat<MediaAsset>("crypticvideo-media-asset");
+    public static readonly DataFormat<string> AssetId =
+        DataFormat.CreateStringApplicationFormat("crypticvideo-media-id");
 }
