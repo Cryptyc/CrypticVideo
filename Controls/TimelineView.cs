@@ -29,17 +29,25 @@ public class TimelineView : Control
     private double _dragOrigin;
     private double _clipOriginalStart;
     private TimelineClip? _activeClip;
+    private int _dropTrack = -1;
+    private double _dropTime;
+    private double _dropDuration;
 
     public EditorProject? Project { get; set; }
     public string? SelectedClipId { get; private set; }
     public event Action? SelectionChanged;
     public event Action? PlayheadChanged;
+    public event Action<TimelineClip>? MediaDropped;
 
     public TimelineView()
     {
         ClipToBounds = true;
         Focusable = true;
         MinHeight = RulerHeight + TrackHeight * TrackCount;
+        DragDrop.SetAllowDrop(this, true);
+        DragDrop.AddDragOverHandler(this, TimelineDragOver);
+        DragDrop.AddDragLeaveHandler(this, (_, _) => ResetDropPreview());
+        DragDrop.AddDropHandler(this, TimelineDrop);
     }
 
     private double Pps => Project?.ZoomPixelsPerSecond ?? 24;
@@ -103,6 +111,23 @@ public class TimelineView : Control
             }
         }
 
+        // Outline the destination without obscuring clips already on the track.
+        if (_dropTrack >= 0)
+        {
+            var x = XAt(_dropTime);
+            var y = RulerHeight + _dropTrack * TrackHeight + 7;
+            var width = Math.Max(4, Math.Min(_dropDuration * Pps, Math.Max(4, Bounds.Width - x)));
+            using (context.PushClip(new Rect(HeaderWidth, RulerHeight, Math.Max(0, Bounds.Width - HeaderWidth), TrackHeight * TrackCount)))
+            {
+                context.DrawRectangle(null, new Pen(_blueTop, 2),
+                    new Rect(x, y, width, TrackHeight - 14), 5, 5);
+                context.DrawLine(new Pen(_blueTop, 2), new Point(x, 0), new Point(x, Bounds.Height));
+            }
+            Label(context, $"DROP  {TimeSpan.FromSeconds(_dropTime):mm\\:ss\\.ff}",
+                Math.Clamp(x + 6, HeaderWidth + 5, Math.Max(HeaderWidth + 5, Bounds.Width - 130)),
+                6, 10, _blueTop);
+        }
+
         var px = XAt(Project.PlayheadSeconds);
         if (px >= HeaderWidth && px <= Bounds.Width)
         {
@@ -119,6 +144,79 @@ public class TimelineView : Control
         var text = new FormattedText(s, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
             new Typeface("Inter"), size, color);
         dc.DrawText(text, new Point(x, y));
+    }
+
+    private bool TryGetMediaDrop(DragEventArgs e, out MediaAsset asset, out int track, out double time)
+    {
+        asset = null!;
+        track = -1;
+        time = 0;
+        if (Project is null) return false;
+        var dragged = e.DataTransfer.TryGetValue(MediaDragData.Asset);
+        if (dragged is null || !Project.Media.Any(m => ReferenceEquals(m, dragged))) return false;
+
+        var position = e.GetPosition(this);
+        if (position.X < HeaderWidth || position.X > Bounds.Width ||
+            position.Y < RulerHeight || position.Y >= RulerHeight + TrackHeight * TrackCount)
+            return false;
+
+        track = (int)((position.Y - RulerHeight) / TrackHeight);
+        if (track < 3 ? !dragged.HasVideo : !dragged.HasAudio) return false;
+        asset = dragged;
+        time = Math.Round(TimeAt(position.X) * Project.FrameRate,
+            MidpointRounding.AwayFromZero) / Project.FrameRate;
+        return true;
+    }
+
+    private void TimelineDragOver(object? sender, DragEventArgs e)
+    {
+        // Explorer file drops bubble to MainWindow: only accept our own media payload.
+        if (!e.DataTransfer.Contains(MediaDragData.Asset)) return;
+        if (TryGetMediaDrop(e, out var asset, out var track, out var time))
+        {
+            e.DragEffects = DragDropEffects.Copy;
+            if (_dropTrack != track || _dropTime != time || _dropDuration != asset.DurationSeconds)
+            {
+                _dropTrack = track;
+                _dropTime = time;
+                _dropDuration = asset.DurationSeconds;
+                InvalidateVisual();
+            }
+        }
+        else
+        {
+            e.DragEffects = DragDropEffects.None;
+            ResetDropPreview();
+        }
+        e.Handled = true;
+    }
+
+    private void TimelineDrop(object? sender, DragEventArgs e)
+    {
+        if (!e.DataTransfer.Contains(MediaDragData.Asset)) return;
+        var valid = TryGetMediaDrop(e, out var asset, out var track, out var time);
+        ResetDropPreview();
+        if (!valid || Project is null)
+        {
+            e.DragEffects = DragDropEffects.None;
+            e.Handled = true;
+            return;
+        }
+        var clip = Project.AddToTimeline(asset, track, time);
+        SelectedClipId = clip.Id;
+        SelectionChanged?.Invoke();
+        MediaDropped?.Invoke(clip);
+        InvalidateVisual();
+        e.DragEffects = DragDropEffects.Copy;
+        e.Handled = true;
+    }
+
+    private void ResetDropPreview()
+    {
+        if (_dropTrack < 0) return;
+        _dropTrack = -1;
+        _dropDuration = 0;
+        InvalidateVisual();
     }
 
     protected override void OnPointerPressed(PointerPressedEventArgs e)
