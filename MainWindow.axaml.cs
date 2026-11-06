@@ -1,12 +1,16 @@
-using System.Collections.Specialized;
+using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform;
+using Avalonia.Threading;
 using Avalonia.Platform.Storage;
 using CrypticVideo.Models;
+using CrypticVideo.Services;
 
 namespace CrypticVideo;
 
@@ -21,13 +25,27 @@ public partial class MainWindow : Window
     private TextBlock? _viewerTimecode;
     private TextBlock? _viewerDetail;
     private bool _swapped;
+    private readonly FfmpegPreviewPlayer _player = new();
+    private WriteableBitmap? _previewBitmap;
+    private Image? _viewerImage;
+    private TextBlock? _previewPlaceholder;
+    private Button? _viewerPlayButton;
+    private CancellationTokenSource? _seekCancellation;
+    private int _activePlaybackGeneration = -1;
+    private bool _playingRequested;
+    private bool _closing;
 
     public MainWindow()
     {
         InitializeComponent();
         Timeline.Project = _project;
         Timeline.SelectionChanged += UpdateInspector;
-        Timeline.PlayheadChanged += UpdateTimecode;
+        Timeline.PlayheadChanged += OnTimelineSeek;
+        _player.FrameReady += frame => Dispatcher.UIThread.Post(() => DisplayFrame(frame));
+        _player.SegmentFinished += (generation, end) =>
+            Dispatcher.UIThread.Post(() => OnSegmentFinished(generation, end));
+        _player.PlaybackFailed += (generation, message) =>
+            Dispatcher.UIThread.Post(() => OnPlaybackFailure(generation, message));
         _project.Clips.CollectionChanged += (_, _) => { Timeline.Refresh(); UpdateInspector(); };
         _project.Media.CollectionChanged += (_, _) => RefreshMediaBin();
         _panels["media"] = BuildMediaPanel();
@@ -37,6 +55,13 @@ public partial class MainWindow : Window
         UpdateTimecode();
         UpdateInspector();
         KeyDown += MainWindow_KeyDown;
+        Closed += (_, _) =>
+        {
+            _closing = true;
+            _seekCancellation?.Cancel();
+            _player.Dispose();
+            _previewBitmap?.Dispose();
+        };
     }
 
     private void DockAll()
@@ -156,45 +181,54 @@ public partial class MainWindow : Window
     {
         if (_mediaList is null) return;
         filter ??= "";
-        _mediaList.ItemsSource = _project.Media.Where(m => m.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)).Select(m => m.Name).ToList();
+        _mediaList.ItemsSource = _project.Media
+            .Where(m => m.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToList();
         if (_mediaCount is not null) _mediaCount.Text = $"{_project.Media.Count} ASSETS";
     }
 
     private void AddSelectedMediaToTimeline()
     {
-        var name = _mediaList?.SelectedItem as string;
-        var asset = _project.Media.FirstOrDefault(m => m.Name == name);
+        var asset = _mediaList?.SelectedItem as MediaAsset;
         if (asset is null) { SetStatus("Choose a media file in the bin first."); return; }
         _project.AddToTimeline(asset, 2);
-        SetStatus($"Added {asset.Name} to timeline with a TEMPORARY 10-second UI duration; media probing comes next.");
+        SetStatus($"Added {asset.Name} ({asset.DurationSeconds:0.00}s) to the timeline.");
+        QueueStillPreview();
     }
 
     private Control BuildViewerPanel()
     {
         var root = new Grid { RowDefinitions = new RowDefinitions("*,56,44") };
+        _previewBitmap = new WriteableBitmap(
+            new PixelSize(FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight),
+            new Vector(96, 96), PixelFormat.Bgra8888, AlphaFormat.Opaque);
+        _viewerImage = new Image { Source = _previewBitmap, Stretch = Stretch.Uniform, IsVisible = false };
+        _previewPlaceholder = new TextBlock
+        {
+            Text = "IMPORT MEDIA AND ADD A CLIP TO THE TIMELINE",
+            FontSize = 12, Foreground = Brush.Parse("#8C99AE"),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(18)
+        };
+        var previewSurface = new Grid { Background = Brush.Parse("#080A0E") };
+        previewSurface.Children.Add(_viewerImage);
+        previewSurface.Children.Add(_previewPlaceholder);
         var preview = new Border
         {
-            Background = Brush.Parse("#080A0E"), Margin = new Thickness(12, 12, 12, 0), CornerRadius = new CornerRadius(5),
-            Child = new StackPanel
-            {
-                VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, Spacing = 12,
-                Children =
-                {
-                    new TextBlock { Text = "▣", FontSize = 42, Foreground = Brush.Parse("#323B4B"), HorizontalAlignment = HorizontalAlignment.Center },
-                    new TextBlock { Text = "PROGRAM MONITOR", FontSize = 13, FontWeight = FontWeight.SemiBold, Foreground = Brush.Parse("#8C99AE"), HorizontalAlignment = HorizontalAlignment.Center },
-                    new TextBlock { Text = "Video playback engine not connected", FontSize = 11, Foreground = Brush.Parse("#637086"), HorizontalAlignment = HorizontalAlignment.Center },
-                }
-            }
+            Background = Brush.Parse("#080A0E"), Margin = new Thickness(12, 12, 12, 0),
+            CornerRadius = new CornerRadius(5), ClipToBounds = true, Child = previewSurface
         };
         var transport = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto,Auto,*"), Margin = new Thickness(12, 9) };
         var back = new Button { Content = "◀", Classes = { "ghost" } }; back.Click += StepBack_Click;
         var play = new Button { Content = "▶", Classes = { "ghost" } }; play.Click += Play_Click;
+        _viewerPlayButton = play;
         var next = new Button { Content = "▶|", Classes = { "ghost" } }; next.Click += StepForward_Click;
         Grid.SetColumn(back, 1); Grid.SetColumn(play, 2); Grid.SetColumn(next, 3);
         transport.Children.Add(back); transport.Children.Add(play); transport.Children.Add(next);
         var footer = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         _viewerTimecode = new TextBlock { FontFamily = new FontFamily("Consolas"), FontSize = 13, Foreground = Brush.Parse("#DCE4F2"), Margin = new Thickness(20, 11) };
-        _viewerDetail = new TextBlock { Text = "Preview offline   •   30 FPS", FontSize = 11, Foreground = Brush.Parse("#7C899D"), Margin = new Thickness(20, 11) };
+        _viewerDetail = new TextBlock { Text = "FFmpeg preview   •   30 FPS", FontSize = 11, Foreground = Brush.Parse("#7C899D"), Margin = new Thickness(20, 11) };
         Grid.SetColumn(_viewerDetail, 1); footer.Children.Add(_viewerTimecode); footer.Children.Add(_viewerDetail);
         Grid.SetRow(transport, 1); Grid.SetRow(footer, 2);
         root.Children.Add(preview); root.Children.Add(transport); root.Children.Add(footer);
@@ -225,7 +259,7 @@ public partial class MainWindow : Window
         var clip = _project.Clips.FirstOrDefault(c => c.Id == Timeline.SelectedClipId);
         _inspectorBody.Text = clip is null
             ? "No selection\n\nChoose a clip in the timeline to inspect its timing and source information.\n\nDouble-click media in the bin to append it to the primary video track."
-            : $"CLIP\n{clip.Name}\n\nTRACK\n{(clip.IsAudio ? "Audio" : "Video")} {clip.TrackIndex + 1}\n\nSTART\n{clip.Start:0.000} sec\n\nDURATION\n{clip.Duration:0.000} sec (UI staging)\n\nSOURCE IN\n{clip.SourceIn:0.000} sec\n\nUse Ctrl+K to split at playhead.";
+            : $"CLIP\n{clip.Name}\n\nTRACK\n{(clip.IsAudio ? "Audio" : "Video")} {clip.TrackIndex + 1}\n\nSTART\n{clip.Start:0.000} sec\n\nDURATION\n{clip.Duration:0.000} sec (source duration)\n\nSOURCE IN\n{clip.SourceIn:0.000} sec\n\nUse Ctrl+K to split at playhead.";
     }
 
     private void UpdateTimecode()
