@@ -50,6 +50,36 @@ Binary source, pin, checksum and licensing details are recorded in
 `third_party/ffmpeg/NOTICE.md`. A later milestone may offer a custom source
 build for a smaller codec-specific distribution.
 
+## Drag-and-drop workflow
+
+- **Windows Explorer → project:** drag one or more local video/audio files from
+  Explorer onto the CrypticVideo window or into the Media Bin (also when floated).
+  Files are passed through the same ffprobe import routine as **Import Media**.
+  Duplicates are skipped by local file path and unreadable/unsupported files are
+  reported in the status bar. Importing does not move or copy the original files.
+- **Media Bin → timeline:** drag an imported item onto a timeline row. The blue
+  outline previews its start time and chosen track. Drop on V3/V2/V1 for video,
+  or A2/A1 for audio; video files with audio can also contribute audio-only clips.
+  The start is snapped to the 30 fps sequence grid and existing clips are left
+  in place (overlaps are currently allowed). Drop placement follows the time
+  ruler position, including horizontal scroll.
+- **Double-click** or **Add to timeline** still appends selected media to V1
+  (video) or A2 (audio). Existing keyboard shortcuts and clip drag work as before.
+- The timeline does not yet mix independent A1/A2 audio tracks; the new audio
+  clips are staged for editing but are not audible in the preview mix.
+
+Manual Windows checks:
+
+1. Drag a selection of MP4, MOV and WAV files from Explorer into the Media Bin.
+2. Drop duplicates and a folder; verify duplicates aren't added and the folder
+   is skipped without crashing.
+3. Search for an imported asset, drag it to V1 at 12s, and verify selected clip,
+   snapped start and decoded still preview.
+4. Drag the same asset to V2 and V3 and verify copies appear; drag audio to A1.
+5. Drag a video-only file onto A1 or audio-only file onto V1; verify invalid
+   track cursor and no new clip.
+6. Float the media bin and repeat the Explorer import and timeline drag workflow.
+
 ## Try real playback
 
 1. Choose **Import Media** and select an MP4/MOV/MKV/WebM file.

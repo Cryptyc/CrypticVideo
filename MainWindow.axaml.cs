@@ -1,6 +1,7 @@
 using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Templates;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
@@ -10,6 +11,7 @@ using Avalonia.Platform;
 using Avalonia.Threading;
 using Avalonia.Platform.Storage;
 using CrypticVideo.Models;
+using CrypticVideo.Controls;
 using CrypticVideo.Services;
 
 namespace CrypticVideo;
@@ -20,6 +22,12 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, Control> _panels = new();
     private readonly Dictionary<string, Window> _floating = new();
     private ListBox? _mediaList;
+    private Border? _mediaDropFrame;
+    private string _mediaSearch = "";
+    private readonly SemaphoreSlim _importGate = new(1, 1);
+    private PointerPressedEventArgs? _mediaDragPress;
+    private MediaAsset? _mediaDragAsset;
+    private Point _mediaDragOrigin;
     private TextBlock? _mediaCount;
     private TextBlock? _inspectorBody;
     private TextBlock? _viewerTimecode;
@@ -41,6 +49,11 @@ public partial class MainWindow : Window
         Timeline.Project = _project;
         Timeline.SelectionChanged += UpdateInspector;
         Timeline.PlayheadChanged += OnTimelineSeek;
+        Timeline.MediaDropped += OnMediaDropped;
+        DragDrop.SetAllowDrop(this, true);
+        DragDrop.AddDragOverHandler(this, ExplorerDragOver);
+        DragDrop.AddDragLeaveHandler(this, (_, _) => SetExplorerDropHighlight(false));
+        DragDrop.AddDropHandler(this, ExplorerDrop);
         _player.FrameReady += frame => Dispatcher.UIThread.InvokeAsync(() => DisplayFrame(frame)).GetTask();
         _player.SegmentFinished += (generation, end) =>
             Dispatcher.UIThread.Post(() => OnSegmentFinished(generation, end));
@@ -58,6 +71,7 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _closing = true;
+            SetExplorerDropHighlight(false);
             _seekCancellation?.Cancel();
             _player.Dispose();
             _previewBitmap?.Dispose();
@@ -162,10 +176,35 @@ public partial class MainWindow : Window
         var search = new TextBox { Watermark = "Search imported media…", Margin = new Thickness(11, 10, 11, 5), FontSize = 12 };
         search.TextChanged += (_, _) => RefreshMediaBin(search.Text);
         var info = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(13, 8) };
-        info.Children.Add(new TextBlock { Text = "PROJECT FILES", FontWeight = FontWeight.SemiBold, FontSize = 10, Foreground = Brush.Parse("#77859B") });
+        info.Children.Add(new TextBlock { Text = "DROP EXPLORER FILES HERE", FontWeight = FontWeight.SemiBold, FontSize = 9, Foreground = Brush.Parse("#77859B") });
         _mediaCount = new TextBlock { FontSize = 10, Foreground = Brush.Parse("#77859B") };
         Grid.SetColumn(_mediaCount, 1); info.Children.Add(_mediaCount);
+
         _mediaList = new ListBox { Margin = new Thickness(8, 1) };
+        _mediaList.ItemTemplate = new FuncDataTemplate<MediaAsset>((asset, _) =>
+        {
+            if (asset is null) return new TextBlock { Text = "(unknown media)" };
+            var label = new TextBlock
+            {
+                Text = asset.Name, FontSize = 12, FontWeight = FontWeight.SemiBold,
+                Foreground = Brush.Parse("#DCE4F2"), TextTrimming = TextTrimming.CharacterEllipsis
+            };
+            var meta = new TextBlock
+            {
+                Text = $"{(asset.HasVideo ? "VIDEO" : "AUDIO")}  •  {asset.DurationSeconds:0.00}s  •  DRAG TO TIMELINE",
+                FontSize = 9, Foreground = Brush.Parse("#8290A7")
+            };
+            var content = new Border
+            {
+                Background = Brush.Parse("#1D2431"), CornerRadius = new CornerRadius(5),
+                Padding = new Thickness(8, 7), Margin = new Thickness(0, 2),
+                Child = new StackPanel { Spacing = 3, Children = { label, meta } }
+            };
+            content.PointerPressed += (_, e) => MediaPointerPressed(asset, content, e);
+            content.PointerMoved += (_, e) => MediaPointerMoved(asset, content, e);
+            content.PointerReleased += (_, _) => ResetMediaDrag();
+            return content;
+        });
         _mediaList.DoubleTapped += (_, _) => AddSelectedMediaToTimeline();
         var foot = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(10, 6) };
         var import = new Button { Content = "+ Import" }; import.Click += Import_Click;
@@ -173,16 +212,24 @@ public partial class MainWindow : Window
         Grid.SetColumn(add, 1); foot.Children.Add(import); foot.Children.Add(add);
         Grid.SetRow(info, 1); Grid.SetRow(_mediaList, 2); Grid.SetRow(foot, 3);
         root.Children.Add(search); root.Children.Add(info); root.Children.Add(_mediaList); root.Children.Add(foot);
+        DragDrop.SetAllowDrop(root, true);
+        DragDrop.AddDragOverHandler(root, ExplorerDragOver);
+        DragDrop.AddDragLeaveHandler(root, (_, _) => SetExplorerDropHighlight(false));
+        DragDrop.AddDropHandler(root, ExplorerDrop);
+        _mediaDropFrame = PanelFrame("media", root);
         RefreshMediaBin();
-        return PanelFrame("media", root);
+        return _mediaDropFrame;
     }
 
     private void RefreshMediaBin(string? filter = null)
     {
         if (_mediaList is null) return;
-        filter ??= "";
+        _mediaSearch = filter ?? _mediaSearch;
+        var selected = _mediaList.SelectedItem;
         _mediaList.ItemsSource = _project.Media
-            .Where(m => m.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToList();
+            .Where(m => m.Name.Contains(_mediaSearch, StringComparison.OrdinalIgnoreCase)).ToList();
+        if (selected is MediaAsset item && _project.Media.Contains(item))
+            _mediaList.SelectedItem = item;
         if (_mediaCount is not null) _mediaCount.Text = $"{_project.Media.Count} ASSETS";
     }
 
@@ -190,9 +237,8 @@ public partial class MainWindow : Window
     {
         var asset = _mediaList?.SelectedItem as MediaAsset;
         if (asset is null) { SetStatus("Choose a media file in the bin first."); return; }
-        _project.AddToTimeline(asset, 2);
-        SetStatus($"Added {asset.Name} ({asset.DurationSeconds:0.00}s) to the timeline.");
-        QueueStillPreview();
+        var clip = _project.AddToTimeline(asset, asset.HasVideo ? 2 : 3);
+        OnMediaDropped(clip);
     }
 
     private Control BuildViewerPanel()
@@ -272,36 +318,160 @@ public partial class MainWindow : Window
 
     private void SetStatus(string message) => StatusText.Text = message;
 
+
+    private static readonly HashSet<string> AcceptedMediaExtensions = new(
+        new[] { ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".webm", ".mxf",
+                ".mpg", ".mpeg", ".wmv", ".mts", ".m2ts", ".flv",
+                ".mp3", ".wav", ".flac", ".aac", ".ogg", ".opus",
+                ".m4a", ".aif", ".aiff" }, StringComparer.OrdinalIgnoreCase);
+
     private async void Import_Click(object? sender, RoutedEventArgs e)
     {
         var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
-            Title = "Import video and audio", AllowMultiple = true,
-            FileTypeFilter = new[] { new FilePickerFileType("Video and audio") { Patterns = new[] { "*.mp4", "*.mov", "*.mkv", "*.avi", "*.webm", "*.mp3", "*.wav", "*.flac", "*.aac", "*.ogg" } } }
+            Title = "Import video and audio",
+            AllowMultiple = true,
+            FileTypeFilter = new[]
+            {
+                new FilePickerFileType("Video and audio")
+                {
+                    Patterns = AcceptedMediaExtensions.Select(extension => "*" + extension).ToArray()
+                }
+            }
         });
-        var imported = 0;
-        var failures = new List<string>();
-        foreach (var file in files)
+        await ImportMediaPathsAsync(files.Select(file => file.TryGetLocalPath()));
+    }
+
+    private void ExplorerDragOver(object? sender, DragEventArgs e)
+    {
+        if (!e.DataTransfer.Contains(DataFormat.File)) return;
+        e.DragEffects = DragDropEffects.Copy;
+        SetExplorerDropHighlight(true);
+        e.Handled = true;
+    }
+
+    private void ExplorerDrop(object? sender, DragEventArgs e)
+    {
+        if (!e.DataTransfer.Contains(DataFormat.File)) return;
+        // Capture paths synchronously; Avalonia owns/disposes drag data after this event.
+        var paths = e.DataTransfer.TryGetFiles()?
+            .OfType<IStorageFile>()
+            .Select(file => file.TryGetLocalPath())
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .ToArray() ?? Array.Empty<string>();
+        SetExplorerDropHighlight(false);
+        e.DragEffects = paths.Length > 0 ? DragDropEffects.Copy : DragDropEffects.None;
+        e.Handled = true;
+        _ = ImportMediaPathsAsync(paths);
+    }
+
+    private void SetExplorerDropHighlight(bool active)
+    {
+        if (_mediaDropFrame is null) return;
+        _mediaDropFrame.BorderBrush = Brush.Parse(active ? "#6AA8FA" : "#303848");
+        _mediaDropFrame.BorderThickness = active ? new Thickness(2) : new Thickness(1);
+    }
+
+    private async Task ImportMediaPathsAsync(IEnumerable<string?> paths)
+    {
+        var incoming = paths.Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(path => path!).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        if (incoming.Length == 0) return;
+        await _importGate.WaitAsync();
+        try
         {
-            var path = file.TryGetLocalPath();
-            if (string.IsNullOrWhiteSpace(path) || _project.Media.Any(m =>
-                string.Equals(m.FilePath, path, StringComparison.OrdinalIgnoreCase))) continue;
-            try
+            var imported = 0;
+            var duplicates = 0;
+            var failures = new List<string>();
+            foreach (var path in incoming)
             {
-                SetStatus($"Probing {Path.GetFileName(path)}…");
-                var asset = await FfmpegMediaService.ProbeAsync(path);
-                _project.AddImportedMedia(asset);
-                imported++;
+                if (_closing) break;
+                if (!File.Exists(path) || !AcceptedMediaExtensions.Contains(Path.GetExtension(path)))
+                {
+                    failures.Add($"{Path.GetFileName(path)}: not a supported local video/audio file");
+                    continue;
+                }
+                if (_project.Media.Any(asset =>
+                    string.Equals(asset.FilePath, path, StringComparison.OrdinalIgnoreCase)))
+                {
+                    duplicates++;
+                    continue;
+                }
+                try
+                {
+                    SetStatus($"Importing {Path.GetFileName(path)}…");
+                    var asset = await FfmpegMediaService.ProbeAsync(path);
+                    if (_closing) break;
+                    _project.AddImportedMedia(asset);
+                    imported++;
+                }
+                catch (Exception ex)
+                {
+                    failures.Add($"{Path.GetFileName(path)}: {ex.Message}");
+                }
             }
-            catch (Exception ex)
-            {
-                failures.Add($"{Path.GetFileName(path)}: {ex.Message}");
-            }
+            if (_closing) return;
+            var summary = $"Imported {imported} media file(s)";
+            if (duplicates > 0) summary += $"; {duplicates} already imported";
+            if (failures.Count > 0) summary += $"; {failures.Count} failed — {failures[0]}";
+            else summary += ". Drag an asset onto V1–V3 or A1–A2.";
+            SetStatus(summary);
         }
-        if (failures.Count > 0)
-            SetStatus($"Imported {imported}; {failures.Count} failed. {failures[0]}");
-        else
-            SetStatus($"Imported {imported} new assets. Double-click a video to append it to V1.");
+        finally
+        {
+            _importGate.Release();
+        }
+    }
+
+    private void MediaPointerPressed(MediaAsset asset, Control row, PointerPressedEventArgs e)
+    {
+        if (!e.GetCurrentPoint(row).Properties.IsLeftButtonPressed) return;
+        _mediaDragAsset = asset;
+        _mediaDragOrigin = e.GetPosition(row);
+        _mediaDragPress = e;
+    }
+
+    private async void MediaPointerMoved(MediaAsset asset, Control row, PointerEventArgs e)
+    {
+        if (_mediaDragAsset != asset || _mediaDragPress is null) return;
+        if (!e.GetCurrentPoint(row).Properties.IsLeftButtonPressed)
+        {
+            ResetMediaDrag();
+            return;
+        }
+        var position = e.GetPosition(row);
+        if (Math.Abs(position.X - _mediaDragOrigin.X) < 6 &&
+            Math.Abs(position.Y - _mediaDragOrigin.Y) < 6)
+            return;
+
+        var trigger = _mediaDragPress;
+        ResetMediaDrag();
+        var data = new DataTransfer();
+        data.Add(DataTransferItem.Create(MediaDragData.AssetId, asset.Id));
+        try
+        {
+            await DragDrop.DoDragDropAsync(trigger, data, DragDropEffects.Copy);
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Unable to start media drag: {ex.Message}");
+        }
+    }
+
+    private void ResetMediaDrag()
+    {
+        _mediaDragAsset = null;
+        _mediaDragPress = null;
+    }
+
+    private void OnMediaDropped(TimelineClip clip)
+    {
+        SeekTo(clip.Start);
+        var track = clip.TrackIndex switch
+        {
+            0 => "V3", 1 => "V2", 2 => "V1", 3 => "A2", _ => "A1"
+        };
+        SetStatus($"Added {clip.Name} to {track} at {clip.Start:0.000}s.");
     }
 
     private void Swap_Click(object? sender, RoutedEventArgs e) { _swapped = !_swapped; DockAll(); SetStatus("Media bin and inspector dock positions swapped."); }

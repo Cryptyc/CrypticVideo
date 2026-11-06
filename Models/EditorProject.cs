@@ -49,19 +49,36 @@ public sealed class EditorProject
         Media.Add(asset);
     }
 
-    public TimelineClip AddToTimeline(MediaAsset asset, int track = 0)
+    /// <summary>
+    /// Insert a media asset into a specific video (0-2) or audio (3-4) track.
+    /// A null start appends to that track; explicit starts preserve gaps and
+    /// intentionally permit overlaps, which are edited in a later milestone.
+    /// </summary>
+    public TimelineClip AddToTimeline(MediaAsset asset, int track = 2, double? start = null)
     {
-        if (asset.HasAudio && !asset.HasVideo) track = Math.Max(3, track);
-        var end = Clips.Where(c => c.TrackIndex == track).Select(c => c.Start + c.Duration)
-            .DefaultIfEmpty(0).Max();
+        if (track is < 0 or > 4)
+            throw new ArgumentOutOfRangeException(nameof(track));
+        var audioTrack = track >= 3;
+        if (audioTrack ? !asset.HasAudio : !asset.HasVideo)
+            throw new ArgumentException("The selected media has no compatible stream for this track.", nameof(asset));
+        if (!double.IsFinite(asset.DurationSeconds) || asset.DurationSeconds <= 0)
+            throw new ArgumentException("The selected media has no valid duration.", nameof(asset));
+
+        var appendTime = Clips.Where(c => c.TrackIndex == track)
+            .Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max();
+        var placement = start ?? appendTime;
+        if (!double.IsFinite(placement))
+            throw new ArgumentOutOfRangeException(nameof(start));
+        placement = Math.Round(Math.Max(0, placement) * FrameRate,
+            MidpointRounding.AwayFromZero) / FrameRate;
         var clip = new TimelineClip
         {
             Name = asset.Name,
             MediaId = asset.Id,
             TrackIndex = track,
-            Start = end,
+            Start = placement,
             Duration = asset.DurationSeconds,
-            IsAudio = !asset.HasVideo
+            IsAudio = audioTrack
         };
         Clips.Add(clip);
         return clip;
