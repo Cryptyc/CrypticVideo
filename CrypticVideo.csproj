@@ -18,4 +18,17 @@
     <PackageReference Include="Avalonia.Fonts.Inter" Version="11.3.22" />
     <PackageReference Include="NAudio" Version="2.2.1" />
   </ItemGroup>
+  <!-- Binaries are fetched and SHA-256 verified once on Windows development machines.
+       Their verified cache lives under obj/ (not Git); build/publish output includes
+       ffmpeg.exe, ffprobe.exe and license notices. Disable with -p:BundleFFmpeg=false. -->
+  <Target Name="BundleFfmpegAfterBuild"
+          AfterTargets="Build"
+          Condition="'$(OS)' == 'Windows_NT' and '$(BundleFFmpeg)' != 'false' and '$(DesignTimeBuild)' != 'true'">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\scripts\Install-Ffmpeg.ps1&quot; -OutputDirectory &quot;$(TargetDir)ffmpeg&quot; -CacheDirectory &quot;$(MSBuildProjectDirectory)\obj\ffmpeg-cache&quot;" />
+  </Target>
+  <Target Name="BundleFfmpegAfterPublish"
+          AfterTargets="Publish"
+          Condition="'$(OS)' == 'Windows_NT' and '$(BundleFFmpeg)' != 'false' and '$(DesignTimeBuild)' != 'true'">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\scripts\Install-Ffmpeg.ps1&quot; -OutputDirectory &quot;$(PublishDir)ffmpeg&quot; -CacheDirectory &quot;$(MSBuildProjectDirectory)\obj\ffmpeg-cache&quot;" />
+  </Target>
 </Project>
