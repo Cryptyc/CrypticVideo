@@ -279,12 +279,29 @@ public partial class MainWindow : Window
             Title = "Import video and audio", AllowMultiple = true,
             FileTypeFilter = new[] { new FilePickerFileType("Video and audio") { Patterns = new[] { "*.mp4", "*.mov", "*.mkv", "*.avi", "*.webm", "*.mp3", "*.wav", "*.flac", "*.aac", "*.ogg" } } }
         });
+        var imported = 0;
+        var failures = new List<string>();
         foreach (var file in files)
         {
             var path = file.TryGetLocalPath();
-            if (!string.IsNullOrWhiteSpace(path)) _project.AddImportedMedia(new MediaAsset { FilePath = path });
+            if (string.IsNullOrWhiteSpace(path) || _project.Media.Any(m =>
+                string.Equals(m.FilePath, path, StringComparison.OrdinalIgnoreCase))) continue;
+            try
+            {
+                SetStatus($"Probing {Path.GetFileName(path)}…");
+                var asset = await FfmpegMediaService.ProbeAsync(path);
+                _project.AddImportedMedia(asset);
+                imported++;
+            }
+            catch (Exception ex)
+            {
+                failures.Add($"{Path.GetFileName(path)}: {ex.Message}");
+            }
         }
-        SetStatus($"Imported {_project.Media.Count} media assets. Double-click to add to timeline (10-second staging durations)." );
+        if (failures.Count > 0)
+            SetStatus($"Imported {imported}; {failures.Count} failed. {failures[0]}");
+        else
+            SetStatus($"Imported {imported} new assets. Double-click a video to append it to V1.");
     }
 
     private void Swap_Click(object? sender, RoutedEventArgs e) { _swapped = !_swapped; DockAll(); SetStatus("Media bin and inspector dock positions swapped."); }
@@ -319,17 +336,31 @@ public partial class MainWindow : Window
         var clip = _project.Clips.FirstOrDefault(c => c.Id == Timeline.SelectedClipId);
         if (clip is not null) { _project.Clips.Remove(clip); SetStatus("Timeline clip removed."); }
     }
-    private void StepBack_Click(object? sender, RoutedEventArgs e) { _project.PlayheadSeconds = Math.Max(0, _project.PlayheadSeconds - 1.0 / 30); UpdateTimecode(); Timeline.Refresh(); }
-    private void StepForward_Click(object? sender, RoutedEventArgs e) { _project.PlayheadSeconds += 1.0 / 30; UpdateTimecode(); Timeline.Refresh(); }
-    private void Play_Click(object? sender, RoutedEventArgs e) => SetStatus("Playback is not implemented in the UI-shell milestone; FFmpeg preview integration is next.");
+    private void StepBack_Click(object? sender, RoutedEventArgs e) => SeekTo(_project.PlayheadSeconds - 1.0 / _project.FrameRate);
+    private void StepForward_Click(object? sender, RoutedEventArgs e) => SeekTo(_project.PlayheadSeconds + 1.0 / _project.FrameRate);
+    private void Play_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_playingRequested) PausePlayback();
+        else
+        {
+            _playingRequested = true;
+            SetPlayButtons();
+            PlayCurrentSegment();
+        }
+    }
     private void Export_Click(object? sender, RoutedEventArgs e) => SetStatus("Export is not implemented yet. No file was created.");
     private void FileMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use Import Media to choose media files. Project save/load will follow in a later milestone.");
     private void EditMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Edit commands: select, drag, split with Ctrl+K, delete selected clips.");
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.1.1 — UI foundation. See README.md for supported features and limitations.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.2 — FFmpeg playback preview. See README for FFmpeg setup and remaining limitations.");
     private void MainWindow_KeyDown(object? sender, KeyEventArgs e)
     {
         if (e.Key == Key.K && (e.KeyModifiers & KeyModifiers.Control) != 0) { Split_Click(sender, new RoutedEventArgs()); e.Handled = true; }
         else if (e.Key == Key.Delete) { Delete_Click(sender, new RoutedEventArgs()); e.Handled = true; }
+        else if (e.Key == Key.Space && e.Source is not TextBox)
+        {
+            Play_Click(sender, new RoutedEventArgs());
+            e.Handled = true;
+        }
     }
 }
