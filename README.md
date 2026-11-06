@@ -31,11 +31,9 @@ with `dotnet build -p:BundleFFmpeg=false` (then provide your own FFmpeg).
 
 ### Get a ready-to-run application package
 
-The Windows GitHub Actions workflow builds the app and uploads an artifact
-named **CrypticVideo-win-x64-bundled-ffmpeg**, which includes both executable
-tools. Download/extract the artifact and run `CrypticVideo.exe`; no FFmpeg
-installation is needed. As a framework-dependent .NET package it still requires
-the appropriate .NET 8 Windows runtime.
+GitHub Actions automated builds have been removed. To create an application
+package locally, publish CrypticVideo from Visual Studio or run the command
+below. Bundled FFmpeg will still be included automatically.
 
 For a local release package:
 
@@ -130,10 +128,9 @@ not sample-accurate synchronized editing playback.
 
 ## Verification
 
-The `.github/workflows/windows-build.yml` workflow runs `dotnet restore`
-and `dotnet build -c Release` on Windows pull requests.
-
-Manual Windows smoke test:
+There is no automated GitHub build workflow. Build and verify the application
+locally with `dotnet build CrypticVideo.csproj -c Release`, then perform the
+following manual Windows smoke test:
 
 - Start the app with no system FFmpeg installed or available on PATH.
   Verify bundled FFmpeg is found inside the application output folder.
