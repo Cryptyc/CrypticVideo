@@ -20,8 +20,18 @@ jobs:
           dotnet-version: '8.0.x'
       - name: Restore packages
         run: dotnet restore CrypticVideo.csproj
+      - name: Restore pinned FFmpeg archive cache
+        uses: actions/cache/restore@v4
+        with:
+          path: obj/ffmpeg-cache
+          key: ffmpeg-windows-x64-lgpl-9.0.2-autobuild-2026-11-04-12-51
       - name: Compile CrypticVideo and bundle FFmpeg
         run: dotnet build CrypticVideo.csproj -c Release --no-restore
+      - name: Cache verified FFmpeg archive
+        uses: actions/cache/save@v4
+        with:
+          path: obj/ffmpeg-cache
+          key: ffmpeg-windows-x64-lgpl-9.0.2-autobuild-2026-11-04-12-51
       - name: Verify bundled FFmpeg binaries
         shell: pwsh
         run: |
