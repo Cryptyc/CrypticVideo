@@ -152,8 +152,9 @@ public class TimelineView : Control
         track = -1;
         time = 0;
         if (Project is null) return false;
-        var dragged = e.DataTransfer.TryGetValue(MediaDragData.Asset);
-        if (dragged is null || !Project.Media.Any(m => ReferenceEquals(m, dragged))) return false;
+        var draggedId = e.DataTransfer.TryGetValue(MediaDragData.AssetId);
+        var dragged = Project.Media.FirstOrDefault(m => m.Id == draggedId);
+        if (dragged is null) return false;
 
         var position = e.GetPosition(this);
         if (position.X < HeaderWidth || position.X > Bounds.Width ||
@@ -171,7 +172,7 @@ public class TimelineView : Control
     private void TimelineDragOver(object? sender, DragEventArgs e)
     {
         // Explorer file drops bubble to MainWindow: only accept our own media payload.
-        if (!e.DataTransfer.Contains(MediaDragData.Asset)) return;
+        if (!e.DataTransfer.Contains(MediaDragData.AssetId)) return;
         if (TryGetMediaDrop(e, out var asset, out var track, out var time))
         {
             e.DragEffects = DragDropEffects.Copy;
@@ -193,7 +194,7 @@ public class TimelineView : Control
 
     private void TimelineDrop(object? sender, DragEventArgs e)
     {
-        if (!e.DataTransfer.Contains(MediaDragData.Asset)) return;
+        if (!e.DataTransfer.Contains(MediaDragData.AssetId)) return;
         var valid = TryGetMediaDrop(e, out var asset, out var track, out var time);
         ResetDropPreview();
         if (!valid || Project is null)
