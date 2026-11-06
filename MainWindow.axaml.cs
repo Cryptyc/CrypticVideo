@@ -1,0 +1,301 @@
+using System.Collections.Specialized;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Platform.Storage;
+using CrypticVideo.Models;
+
+namespace CrypticVideo;
+
+public partial class MainWindow : Window
+{
+    private readonly EditorProject _project = new();
+    private readonly Dictionary<string, Control> _panels = new();
+    private readonly Dictionary<string, Window> _floating = new();
+    private ListBox? _mediaList;
+    private TextBlock? _mediaCount;
+    private TextBlock? _inspectorBody;
+    private TextBlock? _viewerTimecode;
+    private TextBlock? _viewerDetail;
+    private bool _swapped;
+
+    public MainWindow()
+    {
+        InitializeComponent();
+        Timeline.Project = _project;
+        Timeline.SelectionChanged += UpdateInspector;
+        Timeline.PlayheadChanged += UpdateTimecode;
+        _project.Clips.CollectionChanged += (_, _) => { Timeline.Refresh(); UpdateInspector(); };
+        _project.Media.CollectionChanged += (_, _) => RefreshMediaBin();
+        _panels["media"] = BuildMediaPanel();
+        _panels["viewer"] = BuildViewerPanel();
+        _panels["inspector"] = BuildInspectorPanel();
+        DockAll();
+        UpdateTimecode();
+        UpdateInspector();
+        KeyDown += MainWindow_KeyDown;
+    }
+
+    private void DockAll()
+    {
+        LeftDock.Content = null;
+        CenterDock.Content = null;
+        RightDock.Content = null;
+        SetDock(LeftDock, _swapped ? "inspector" : "media");
+        SetDock(CenterDock, "viewer");
+        SetDock(RightDock, _swapped ? "media" : "inspector");
+    }
+
+    private void SetDock(ContentControl host, string key)
+    {
+        if (_floating.ContainsKey(key))
+        {
+            host.Content = MakePlaceholder(key);
+            return;
+        }
+        host.Content = _panels[key];
+    }
+
+    private Control MakePlaceholder(string key)
+    {
+        var restore = new Button { Content = $"Dock {DisplayName(key)}" };
+        restore.Click += (_, _) => DockPanel(key);
+        return new Border
+        {
+            Background = Brush.Parse("#171B24"), BorderBrush = Brush.Parse("#303848"), BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(7), Child = new StackPanel
+            {
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                Spacing = 14, Children = { new TextBlock { Text = $"{DisplayName(key)} is floating", Foreground = Brush.Parse("#7B899D") }, restore }
+            }
+        };
+    }
+
+    private static string DisplayName(string key) => key switch { "media" => "Media Bin", "viewer" => "Preview Monitor", _ => "Inspector" };
+
+    private void FloatPanel(string key)
+    {
+        if (_floating.TryGetValue(key, out var existing)) { existing.Activate(); return; }
+        // Detach the control from its previous content presenter before reparenting.
+        var host = new[] { LeftDock, CenterDock, RightDock }.FirstOrDefault(d => ReferenceEquals(d.Content, _panels[key]));
+        if (host is null) return;
+        host.Content = MakePlaceholder(key);
+        var floating = new Window
+        {
+            Title = $"CrypticVideo — {DisplayName(key)}", Width = key == "viewer" ? 760 : 440, Height = 550,
+            MinWidth = 280, MinHeight = 240, Background = Brush.Parse("#0E1015"),
+            Content = _panels[key]
+        };
+        _floating[key] = floating;
+        floating.Closed += (_, _) =>
+        {
+            floating.Content = null;
+            _floating.Remove(key);
+            DockAll();
+        };
+        floating.Show(this);
+        SetStatus($"{DisplayName(key)} floated. Close the floating window to dock it again.");
+    }
+
+    private void DockPanel(string key)
+    {
+        if (_floating.TryGetValue(key, out var window)) window.Close();
+        else DockAll();
+    }
+
+    private Border PanelFrame(string key, Control body)
+    {
+        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), Height = 43, Background = Brush.Parse("#202632") };
+        var name = new TextBlock
+        {
+            Text = DisplayName(key).ToUpperInvariant(), FontWeight = FontWeight.SemiBold,
+            FontSize = 11, Foreground = Brush.Parse("#DCE4F2"), Margin = new Thickness(14, 0),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var floatButton = new Button { Content = "↗", Classes = { "ghost" } };
+        floatButton.Click += (_, _) => FloatPanel(key);
+        Grid.SetColumn(floatButton, 2);
+        header.Children.Add(name);
+        header.Children.Add(floatButton);
+        var stack = new Grid { RowDefinitions = new RowDefinitions("43,*") };
+        Grid.SetRow(body, 1);
+        stack.Children.Add(header);
+        stack.Children.Add(body);
+        return new Border
+        {
+            Background = Brush.Parse("#171B24"), BorderBrush = Brush.Parse("#303848"),
+            BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(7), Child = stack
+        };
+    }
+
+    private Control BuildMediaPanel()
+    {
+        var root = new Grid { RowDefinitions = new RowDefinitions("52,38,*,45") };
+        var search = new TextBox { Watermark = "Search imported media…", Margin = new Thickness(11, 10, 11, 5), FontSize = 12 };
+        search.TextChanged += (_, _) => RefreshMediaBin(search.Text);
+        var info = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(13, 8) };
+        info.Children.Add(new TextBlock { Text = "PROJECT FILES", FontWeight = FontWeight.SemiBold, FontSize = 10, Foreground = Brush.Parse("#77859B") });
+        _mediaCount = new TextBlock { FontSize = 10, Foreground = Brush.Parse("#77859B") };
+        Grid.SetColumn(_mediaCount, 1); info.Children.Add(_mediaCount);
+        _mediaList = new ListBox { Margin = new Thickness(8, 1) };
+        _mediaList.DoubleTapped += (_, _) => AddSelectedMediaToTimeline();
+        var foot = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(10, 6) };
+        var import = new Button { Content = "+ Import" }; import.Click += Import_Click;
+        var add = new Button { Content = "Add to timeline" }; add.Click += (_, _) => AddSelectedMediaToTimeline();
+        Grid.SetColumn(add, 1); foot.Children.Add(import); foot.Children.Add(add);
+        Grid.SetRow(info, 1); Grid.SetRow(_mediaList, 2); Grid.SetRow(foot, 3);
+        root.Children.Add(search); root.Children.Add(info); root.Children.Add(_mediaList); root.Children.Add(foot);
+        RefreshMediaBin();
+        return PanelFrame("media", root);
+    }
+
+    private void RefreshMediaBin(string? filter = null)
+    {
+        if (_mediaList is null) return;
+        filter ??= "";
+        _mediaList.ItemsSource = _project.Media.Where(m => m.Name.Contains(filter, StringComparison.OrdinalIgnoreCase)).Select(m => m.Name).ToList();
+        if (_mediaCount is not null) _mediaCount.Text = $"{_project.Media.Count} ASSETS";
+    }
+
+    private void AddSelectedMediaToTimeline()
+    {
+        var name = _mediaList?.SelectedItem as string;
+        var asset = _project.Media.FirstOrDefault(m => m.Name == name);
+        if (asset is null) { SetStatus("Choose a media file in the bin first."); return; }
+        _project.AddToTimeline(asset, 2);
+        SetStatus($"Added {asset.Name} to timeline with a TEMPORARY 10-second UI duration; media probing comes next.");
+    }
+
+    private Control BuildViewerPanel()
+    {
+        var root = new Grid { RowDefinitions = new RowDefinitions("*,56,44") };
+        var preview = new Border
+        {
+            Background = Brush.Parse("#080A0E"), Margin = new Thickness(12, 12, 12, 0), CornerRadius = new CornerRadius(5),
+            Child = new StackPanel
+            {
+                VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center, Spacing = 12,
+                Children =
+                {
+                    new TextBlock { Text = "▣", FontSize = 42, Foreground = Brush.Parse("#323B4B"), HorizontalAlignment = HorizontalAlignment.Center },
+                    new TextBlock { Text = "PROGRAM MONITOR", FontSize = 13, FontWeight = FontWeight.SemiBold, Foreground = Brush.Parse("#8C99AE"), HorizontalAlignment = HorizontalAlignment.Center },
+                    new TextBlock { Text = "Video playback engine not connected", FontSize = 11, Foreground = Brush.Parse("#637086"), HorizontalAlignment = HorizontalAlignment.Center },
+                }
+            }
+        };
+        var transport = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto,Auto,*"), Margin = new Thickness(12, 9) };
+        var back = new Button { Content = "◀", Classes = { "ghost" } }; back.Click += StepBack_Click;
+        var play = new Button { Content = "▶", Classes = { "ghost" } }; play.Click += Play_Click;
+        var next = new Button { Content = "▶|", Classes = { "ghost" } }; next.Click += StepForward_Click;
+        Grid.SetColumn(back, 1); Grid.SetColumn(play, 2); Grid.SetColumn(next, 3);
+        transport.Children.Add(back); transport.Children.Add(play); transport.Children.Add(next);
+        var footer = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        _viewerTimecode = new TextBlock { FontFamily = new FontFamily("Consolas"), FontSize = 13, Foreground = Brush.Parse("#DCE4F2"), Margin = new Thickness(20, 11) };
+        _viewerDetail = new TextBlock { Text = "Preview offline   •   30 FPS", FontSize = 11, Foreground = Brush.Parse("#7C899D"), Margin = new Thickness(20, 11) };
+        Grid.SetColumn(_viewerDetail, 1); footer.Children.Add(_viewerTimecode); footer.Children.Add(_viewerDetail);
+        Grid.SetRow(transport, 1); Grid.SetRow(footer, 2);
+        root.Children.Add(preview); root.Children.Add(transport); root.Children.Add(footer);
+        return PanelFrame("viewer", root);
+    }
+
+    private Control BuildInspectorPanel()
+    {
+        var root = new Grid { RowDefinitions = new RowDefinitions("44,*,Auto") };
+        var tabs = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*,*") };
+        foreach (var (label, index) in new[] { ("Video", 0), ("Audio", 1), ("Effects", 2) })
+        {
+            var tab = new Border { Background = index == 0 ? Brush.Parse("#273348") : Brush.Parse("#1B202A"), Padding = new Thickness(4, 11) };
+            tab.Child = new TextBlock { Text = label, TextAlignment = TextAlignment.Center, Foreground = Brush.Parse(index == 0 ? "#D5E4FF" : "#8190A6"), FontSize = 11 };
+            Grid.SetColumn(tab, index); tabs.Children.Add(tab);
+        }
+        _inspectorBody = new TextBlock { Text = "Select a timeline clip to inspect", Margin = new Thickness(15, 22), TextWrapping = TextWrapping.Wrap,
+            FontSize = 12, LineHeight = 23, Foreground = Brush.Parse("#A1AEC1") };
+        var info = new TextBlock { Text = "INSPECTOR · READ-ONLY IN THIS MILESTONE", Margin = new Thickness(14, 12), FontSize = 9, Foreground = Brush.Parse("#6B788D") };
+        Grid.SetRow(_inspectorBody, 1); Grid.SetRow(info, 2);
+        root.Children.Add(tabs); root.Children.Add(_inspectorBody); root.Children.Add(info);
+        return PanelFrame("inspector", root);
+    }
+
+    private void UpdateInspector()
+    {
+        if (_inspectorBody is null) return;
+        var clip = _project.Clips.FirstOrDefault(c => c.Id == Timeline.SelectedClipId);
+        _inspectorBody.Text = clip is null
+            ? "No selection\n\nChoose a clip in the timeline to inspect its timing and source information.\n\nDouble-click media in the bin to append it to the primary video track."
+            : $"CLIP\n{clip.Name}\n\nTRACK\n{(clip.IsAudio ? "Audio" : "Video")} {clip.TrackIndex + 1}\n\nSTART\n{clip.Start:0.000} sec\n\nDURATION\n{clip.Duration:0.000} sec (UI staging)\n\nSOURCE IN\n{clip.SourceIn:0.000} sec\n\nUse Ctrl+K to split at playhead.";
+    }
+
+    private void UpdateTimecode()
+    {
+        var frame = (int)Math.Round(_project.PlayheadSeconds * _project.FrameRate);
+        var tc = $"{frame / (3600 * 30):00}:{frame / (60 * 30) % 60:00}:{frame / 30 % 60:00}:{frame % 30:00}";
+        TimelineTimecode.Text = tc;
+        if (_viewerTimecode is not null) _viewerTimecode.Text = tc;
+    }
+
+    private void SetStatus(string message) => StatusText.Text = message;
+
+    private async void Import_Click(object? sender, RoutedEventArgs e)
+    {
+        var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "Import video and audio", AllowMultiple = true,
+            FileTypeFilter = new[] { new FilePickerFileType("Video and audio") { Patterns = new[] { "*.mp4", "*.mov", "*.mkv", "*.avi", "*.webm", "*.mp3", "*.wav", "*.flac", "*.aac", "*.ogg" } } }
+        });
+        foreach (var file in files)
+        {
+            var path = file.TryGetLocalPath();
+            if (!string.IsNullOrWhiteSpace(path)) _project.AddImportedMedia(new MediaAsset { FilePath = path });
+        }
+        SetStatus($"Imported {_project.Media.Count} media assets. Double-click to add to timeline (10-second staging durations)." );
+    }
+
+    private void Swap_Click(object? sender, RoutedEventArgs e) { _swapped = !_swapped; DockAll(); SetStatus("Media bin and inspector dock positions swapped."); }
+    private void ResetLayout_Click(object? sender, RoutedEventArgs e)
+    {
+        foreach (var window in _floating.Values.ToArray()) window.Close();
+        _swapped = false;
+        WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(310);
+        WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(290);
+        DockAll(); SetStatus("Workspace layout reset.");
+    }
+    private void Demo_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_project.Clips.Count > 0) { SetStatus("Demo clips can only be loaded into an empty timeline."); return; }
+        _project.Clips.Add(new TimelineClip { Name = "DEMO • Opening Shot", TrackIndex = 2, Start = 0, Duration = 8 });
+        _project.Clips.Add(new TimelineClip { Name = "DEMO • Street Scene", TrackIndex = 2, Start = 8, Duration = 12 });
+        _project.Clips.Add(new TimelineClip { Name = "DEMO • Cutaway", TrackIndex = 1, Start = 5, Duration = 7 });
+        _project.Clips.Add(new TimelineClip { Name = "DEMO • Title Overlay", TrackIndex = 0, Start = 2, Duration = 5 });
+        _project.Clips.Add(new TimelineClip { Name = "DEMO • Background Music", TrackIndex = 3, Start = 0, Duration = 25, IsAudio = true });
+        _project.Clips.Add(new TimelineClip { Name = "DEMO • Voiceover", TrackIndex = 4, Start = 3, Duration = 14, IsAudio = true });
+        SetStatus("Loaded illustration-only demo clips. They are not linked to actual media.");
+    }
+    private void ZoomIn_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Min(100, _project.ZoomPixelsPerSecond + 5); Timeline.Refresh(); }
+    private void ZoomOut_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Max(8, _project.ZoomPixelsPerSecond - 5); Timeline.Refresh(); }
+    private void Split_Click(object? sender, RoutedEventArgs e)
+    {
+        SetStatus(_project.SplitAt(Timeline.SelectedClipId, _project.PlayheadSeconds) ? "Clip split at playhead." : "Select a clip and position the playhead inside it before splitting.");
+        Timeline.Refresh(); UpdateInspector();
+    }
+    private void Delete_Click(object? sender, RoutedEventArgs e)
+    {
+        var clip = _project.Clips.FirstOrDefault(c => c.Id == Timeline.SelectedClipId);
+        if (clip is not null) { _project.Clips.Remove(clip); SetStatus("Timeline clip removed."); }
+    }
+    private void StepBack_Click(object? sender, RoutedEventArgs e) { _project.PlayheadSeconds = Math.Max(0, _project.PlayheadSeconds - 1.0 / 30); UpdateTimecode(); Timeline.Refresh(); }
+    private void StepForward_Click(object? sender, RoutedEventArgs e) { _project.PlayheadSeconds += 1.0 / 30; UpdateTimecode(); Timeline.Refresh(); }
+    private void Play_Click(object? sender, RoutedEventArgs e) => SetStatus("Playback is not implemented in the UI-shell milestone; FFmpeg preview integration is next.");
+    private void Export_Click(object? sender, RoutedEventArgs e) => SetStatus("Export is not implemented yet. No file was created.");
+    private void FileMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use Import Media to choose media files. Project save/load will follow in a later milestone.");
+    private void EditMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Edit commands: select, drag, split with Ctrl+K, delete selected clips.");
+    private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.1.1 — UI foundation. See README.md for supported features and limitations.");
+    private void MainWindow_KeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.K && (e.KeyModifiers & KeyModifiers.Control) != 0) { Split_Click(sender, new RoutedEventArgs()); e.Handled = true; }
+        else if (e.Key == Key.Delete) { Delete_Click(sender, new RoutedEventArgs()); e.Handled = true; }
+    }
+}

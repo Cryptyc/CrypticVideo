@@ -1,0 +1,16 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="CrypticVideo.App">
+  <Application.Styles>
+    <FluentTheme />
+    <Style Selector="Window"><Setter Property="Background" Value="#0E1015"/><Setter Property="Foreground" Value="#DCE2ED"/><Setter Property="FontFamily" Value="Inter"/></Style>
+    <Style Selector="Button"><Setter Property="Background" Value="#242A36"/><Setter Property="Foreground" Value="#DCE2ED"/><Setter Property="BorderBrush" Value="#343C4B"/><Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="5"/><Setter Property="Padding" Value="11,6"/><Setter Property="FontSize" Value="12"/></Style>
+    <Style Selector="Button:pointerover"><Setter Property="Background" Value="#30394A"/></Style>
+    <Style Selector="Button.accent"><Setter Property="Background" Value="#4C6EF5"/><Setter Property="Foreground" Value="White"/><Setter Property="BorderBrush" Value="#6884F8"/></Style>
+    <Style Selector="Button.ghost"><Setter Property="Background" Value="Transparent"/><Setter Property="BorderThickness" Value="0"/><Setter Property="Padding" Value="7,5"/></Style>
+    <Style Selector="TextBox"><Setter Property="Background" Value="#1C222E"/><Setter Property="BorderBrush" Value="#303847"/><Setter Property="Foreground" Value="#E5E9F0"/><Setter Property="CornerRadius" Value="5"/></Style>
+    <Style Selector="ListBox"><Setter Property="Background" Value="Transparent"/><Setter Property="BorderThickness" Value="0"/></Style>
+    <Style Selector="ListBoxItem:selected"><Setter Property="Background" Value="#273855"/></Style>
+    <Style Selector="GridSplitter"><Setter Property="Background" Value="#0E1015"/></Style>
+  </Application.Styles>
+</Application>

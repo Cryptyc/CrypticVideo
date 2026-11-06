@@ -1,0 +1,98 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:controls="using:CrypticVideo.Controls"
+        x:Class="CrypticVideo.MainWindow"
+        Title="CrypticVideo — Video Editor" Width="1510" Height="920" MinWidth="1030" MinHeight="640"
+        WindowStartupLocation="CenterScreen">
+  <Grid RowDefinitions="48,48,*,5,390,27">
+    <!-- Application toolbar -->
+    <Border Grid.Row="0" Background="#171B24" BorderBrush="#2C3240" BorderThickness="0,0,0,1">
+      <Grid ColumnDefinitions="Auto,*,Auto" Margin="17,0">
+        <StackPanel Orientation="Horizontal" Spacing="14" VerticalAlignment="Center">
+          <Border Background="#4C6EF5" Width="27" Height="24" CornerRadius="6"><TextBlock Text="CV" FontWeight="Bold" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="White"/></Border>
+          <TextBlock Text="CRYPTICVIDEO" FontWeight="Bold" FontSize="14" LetterSpacing="1.5" VerticalAlignment="Center"/>
+          <Border Background="#313845" Width="1" Height="22" Margin="3,0"/>
+          <Button Classes="ghost" Content="File" Click="FileMenu_Click"/>
+          <Button Classes="ghost" Content="Edit" Click="EditMenu_Click"/>
+          <Button Classes="ghost" Content="View" Click="ViewMenu_Click"/>
+          <Button Classes="ghost" Content="Help" Click="Help_Click"/>
+        </StackPanel>
+        <TextBlock Grid.Column="1" Text="Untitled Project   /   EDIT" Foreground="#9DA8BA" FontSize="12" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+          <Border Background="#253A33" CornerRadius="5" Padding="9,4"><TextBlock Text="●  UI PROTOTYPE" Foreground="#73CCA6" FontSize="10" FontWeight="Bold"/></Border>
+          <Button Content="Import Media" Classes="accent" Click="Import_Click"/>
+          <Button Content="Export  ↗" Click="Export_Click"/>
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <!-- Workspace toolbar -->
+    <Border Grid.Row="1" Background="#131720" BorderBrush="#292F3B" BorderThickness="0,0,0,1">
+      <Grid ColumnDefinitions="*,Auto" Margin="16,0">
+        <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
+          <TextBlock Text="WORKSPACE" VerticalAlignment="Center" Foreground="#697588" FontSize="10" FontWeight="Bold" Margin="0,0,12,0"/>
+          <Border Background="#29334A" CornerRadius="4" Padding="13,7"><TextBlock Text="Editing" FontWeight="SemiBold" Foreground="#C1D6FF" FontSize="12"/></Border>
+          <TextBlock Text="Color" Foreground="#637086" VerticalAlignment="Center" Margin="12,0"/>
+          <TextBlock Text="Audio" Foreground="#637086" VerticalAlignment="Center" Margin="12,0"/>
+          <TextBlock Text="Effects" Foreground="#637086" VerticalAlignment="Center" Margin="12,0"/>
+        </StackPanel>
+        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+          <TextBlock Text="LAYOUT" Foreground="#697588" VerticalAlignment="Center" FontSize="10" Margin="0,0,7,0"/>
+          <Button Content="Media ↔ Inspector" Click="Swap_Click"/>
+          <Button Content="Reset" Click="ResetLayout_Click"/>
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <!-- Dockable editor panels: each header can float; splitters resize docks -->
+    <Grid Grid.Row="2" x:Name="WorkspaceGrid" ColumnDefinitions="310,5,*,5,290" Margin="7,7,7,0">
+      <ContentControl x:Name="LeftDock" Grid.Column="0"/>
+      <GridSplitter Grid.Column="1" ResizeDirection="Columns"/>
+      <ContentControl x:Name="CenterDock" Grid.Column="2"/>
+      <GridSplitter Grid.Column="3" ResizeDirection="Columns"/>
+      <ContentControl x:Name="RightDock" Grid.Column="4"/>
+    </Grid>
+    <GridSplitter Grid.Row="3" ResizeDirection="Rows" Background="#333B4B" Margin="7,0"/>
+
+    <!-- Timeline dock -->
+    <Border Grid.Row="4" Margin="7,0,7,6" Background="#171B24" BorderBrush="#303848" BorderThickness="1" CornerRadius="7">
+      <Grid RowDefinitions="44,43,*">
+        <Grid ColumnDefinitions="*,Auto" Background="#1E2430">
+          <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center" Margin="14,0">
+            <TextBlock Text="TIMELINE" FontSize="11" FontWeight="Bold" Foreground="#DCE4F2"/>
+            <Border Background="#2B3444" CornerRadius="3" Padding="7,4"><TextBlock Text="Sequence 01" FontSize="11" Foreground="#ACB8CD"/></Border>
+            <TextBlock Text="1920 × 1080   ·   30 FPS" FontSize="10" Foreground="#738197" VerticalAlignment="Center"/>
+          </StackPanel>
+          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="7" VerticalAlignment="Center" Margin="0,0,14,0">
+            <Button Content="−" Click="ZoomOut_Click"/>
+            <TextBlock Text="ZOOM" FontSize="10" Foreground="#7B899D" VerticalAlignment="Center"/>
+            <Button Content="+" Click="ZoomIn_Click"/>
+            <Button Content="Demo clips" Click="Demo_Click"/>
+            <Button Content="Split at playhead   Ctrl+K" Click="Split_Click"/>
+            <Button Content="Delete" Click="Delete_Click"/>
+          </StackPanel>
+        </Grid>
+        <Border Grid.Row="1" Background="#1A1F29" BorderBrush="#2C3544" BorderThickness="0,1,0,1">
+          <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto" Margin="13,0">
+            <Button Classes="ghost" Content="◀" Click="StepBack_Click"/>
+            <Button Grid.Column="1" Classes="ghost" Content="▶" Click="Play_Click"/>
+            <Button Grid.Column="2" Classes="ghost" Content="▶|" Click="StepForward_Click"/>
+            <TextBlock Grid.Column="3" x:Name="TimelineTimecode" Text="00:00:06:00" FontFamily="Consolas" FontSize="13" Foreground="#E0E8F7" VerticalAlignment="Center" Margin="16,0,0,0"/>
+            <TextBlock Grid.Column="5" Text="SCROLL TO ZOOM   ·   DRAG TO MOVE   ·   SHIFT FOR FREE DRAG" VerticalAlignment="Center" FontSize="10" Foreground="#68768A"/>
+          </Grid>
+        </Border>
+        <ScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+          <controls:TimelineView x:Name="Timeline" MinWidth="1800"/>
+        </ScrollViewer>
+      </Grid>
+    </Border>
+
+    <!-- Status -->
+    <Border Grid.Row="5" Background="#171B24" BorderBrush="#303848" BorderThickness="0,1,0,0">
+      <Grid ColumnDefinitions="*,Auto" Margin="12,0">
+        <TextBlock x:Name="StatusText" Text="Ready  •  Import media to begin.  This build is a UI prototype (no video decode/export)." Foreground="#8D9AAF" FontSize="10" VerticalAlignment="Center"/>
+        <TextBlock Grid.Column="1" Text="CRYPTICVIDEO  0.1.1  •  WINDOWS" FontSize="10" Foreground="#697588" VerticalAlignment="Center"/>
+      </Grid>
+    </Border>
+  </Grid>
+</Window>
