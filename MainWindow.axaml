@@ -78,7 +78,7 @@
             <Button x:Name="TimelinePlayButton" Grid.Column="1" Classes="ghost" Content="▶" Click="Play_Click"/>
             <Button Grid.Column="2" Classes="ghost" Content="▶|" Click="StepForward_Click"/>
             <TextBlock Grid.Column="3" x:Name="TimelineTimecode" Text="00:00:06:00" FontFamily="Consolas" FontSize="13" Foreground="#E0E8F7" VerticalAlignment="Center" Margin="16,0,0,0"/>
-            <TextBlock Grid.Column="5" Text="SCROLL TO ZOOM   ·   DRAG TO MOVE   ·   SHIFT FOR FREE DRAG" VerticalAlignment="Center" FontSize="10" Foreground="#68768A"/>
+            <TextBlock Grid.Column="5" Text="SCROLL TO ZOOM   ·   DRAG MEDIA HERE   ·   SHIFT FOR FREE DRAG" VerticalAlignment="Center" FontSize="10" Foreground="#68768A"/>
           </Grid>
         </Border>
         <ScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
@@ -90,7 +90,7 @@
     <!-- Status -->
     <Border Grid.Row="5" Background="#171B24" BorderBrush="#303848" BorderThickness="0,1,0,0">
       <Grid ColumnDefinitions="*,Auto" Margin="12,0">
-        <TextBlock x:Name="StatusText" Text="Ready  •  Import media to begin.  FFmpeg and ffprobe must be installed for playback." Foreground="#8D9AAF" FontSize="10" VerticalAlignment="Center"/>
+        <TextBlock x:Name="StatusText" Text="Ready  •  Drop files from Explorer into the Media Bin, then drag clips onto the timeline." Foreground="#8D9AAF" FontSize="10" VerticalAlignment="Center"/>
         <TextBlock Grid.Column="1" Text="CRYPTICVIDEO  0.2.0  •  WINDOWS" FontSize="10" Foreground="#697588" VerticalAlignment="Center"/>
       </Grid>
     </Border>
