@@ -447,7 +447,7 @@ public partial class MainWindow : Window
         var trigger = _mediaDragPress;
         ResetMediaDrag();
         var data = new DataTransfer();
-        data.Add(DataTransferItem.Create(MediaDragData.Asset, asset));
+        data.Add(DataTransferItem.Create(MediaDragData.AssetId, asset.Id));
         try
         {
             await DragDrop.DoDragDropAsync(trigger, data, DragDropEffects.Copy);
