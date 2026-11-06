@@ -142,7 +142,9 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
             {
                 // Kill the audio decoder after the video segment ends; do not delay clip switching.
                 Process? audioProcess;
-                lock (_sync) audioProcess = _audioProcess;
+                // A previous segment may finish after a new one has begun.
+                // Never terminate the newer segment's audio decoder.
+                lock (_sync) audioProcess = generation == _generation ? _audioProcess : null;
                 FfmpegMediaService.Kill(audioProcess);
                 // Observe exceptions, if any, without blocking the UI.
                 _ = audio.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
