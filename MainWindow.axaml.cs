@@ -200,8 +200,8 @@ public partial class MainWindow : Window
                 Padding = new Thickness(8, 7), Margin = new Thickness(0, 2),
                 Child = new StackPanel { Spacing = 3, Children = { label, meta } }
             };
-            content.PointerPressed += (_, e) => MediaPointerPressed(asset, e);
-            content.PointerMoved += (_, e) => MediaPointerMoved(asset, e);
+            content.PointerPressed += (_, e) => MediaPointerPressed(asset, content, e);
+            content.PointerMoved += (_, e) => MediaPointerMoved(asset, content, e);
             content.PointerReleased += (_, _) => ResetMediaDrag();
             return content;
         });
@@ -423,23 +423,23 @@ public partial class MainWindow : Window
         }
     }
 
-    private void MediaPointerPressed(MediaAsset asset, PointerPressedEventArgs e)
+    private void MediaPointerPressed(MediaAsset asset, Control row, PointerPressedEventArgs e)
     {
-        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
+        if (!e.GetCurrentPoint(row).Properties.IsLeftButtonPressed) return;
         _mediaDragAsset = asset;
-        _mediaDragOrigin = e.GetPosition(this);
+        _mediaDragOrigin = e.GetPosition(row);
         _mediaDragPress = e;
     }
 
-    private async void MediaPointerMoved(MediaAsset asset, PointerEventArgs e)
+    private async void MediaPointerMoved(MediaAsset asset, Control row, PointerEventArgs e)
     {
         if (_mediaDragAsset != asset || _mediaDragPress is null) return;
-        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed)
+        if (!e.GetCurrentPoint(row).Properties.IsLeftButtonPressed)
         {
             ResetMediaDrag();
             return;
         }
-        var position = e.GetPosition(this);
+        var position = e.GetPosition(row);
         if (Math.Abs(position.X - _mediaDragOrigin.X) < 6 &&
             Math.Abs(position.Y - _mediaDragOrigin.Y) < 6)
             return;
