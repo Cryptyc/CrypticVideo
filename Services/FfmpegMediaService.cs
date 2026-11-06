@@ -182,9 +182,9 @@ internal static class FfmpegMediaService
     {
         if (process is null) return;
         try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        catch (ObjectDisposedException) { }
         catch (InvalidOperationException) { }
         catch (System.ComponentModel.Win32Exception) { }
-        catch (ObjectDisposedException) { }
     }
 
     private static string Format(double value) => Math.Max(0, value).ToString("0.######", CultureInfo.InvariantCulture);
