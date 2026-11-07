@@ -53,7 +53,8 @@ public partial class MainWindow : Window
     private StackPanel? _titleEffectsSection;
     private TextBox? _titleText, _titleColor, _titleOutlineColor,
         _titleShadowColor, _titlePanelColor;
-    private ComboBox? _titleFont, _titleLayout, _titleWeight;
+    private TextBox? _titleFont;
+    private ComboBox? _titleLayout, _titleWeight;
     private Slider? _titleSize, _titleOutline, _titleShadowX,
         _titleShadowY, _titleShadowBlur;
     private Slider? _rotationSlider, _zoomSlider, _positionXSlider, _positionYSlider, _volumeSlider;
@@ -1100,6 +1101,7 @@ public partial class MainWindow : Window
             TextWrapping = TextWrapping.Wrap, LineHeight = 17
         };
         body.Children.Add(_inspectorBody);
+        body.Children.Add(BuildTitleEditor());
 
         _videoEffectsSection = new StackPanel { Spacing = 10 };
         _videoEffectsSection.Children.Add(SectionTitle("VIDEO TRANSFORM"));
@@ -1245,6 +1247,173 @@ public partial class MainWindow : Window
         Grid.SetRow(scroll, 1);
         root.Children.Add(scroll);
         return PanelFrame("inspector", root);
+    }
+
+    private void EditTitle(Func<TitleGraphic, TitleGraphic> update)
+    {
+        if (_updatingEffects) return;
+        var clip = SelectedClip();
+        if (clip?.Title is not { } current) return;
+        var updated = update(current);
+        if (updated == current) return;
+        try { GraphicOverlayService.Validate(updated); }
+        catch (InvalidDataException ex)
+        {
+            SetStatus(ex.Message);
+            return;
+        }
+        BeginEffectEdit();
+        clip.Title = updated;
+        MarkDirty();
+        _stillCache.Clear();
+        QueueEffectRefresh(clip);
+    }
+
+    private Control BuildTitleEditor()
+    {
+        _titleEffectsSection = new StackPanel { Spacing = 8 };
+        var panel = _titleEffectsSection;
+        panel.Children.Add(SectionTitle("TEXT / TITLE GRAPHIC"));
+
+        _titleText = new TextBox
+        {
+            Text = "Your title", AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            MinHeight = 76, MaxHeight = 125, FontSize = 12,
+            Watermark = "Enter your title or lower-third text…"
+        };
+        _titleText.TextChanged += (_, _) =>
+            EditTitle(t => t with { Text = _titleText.Text ?? "" });
+        panel.Children.Add(_titleText);
+
+        panel.Children.Add(new TextBlock
+        {
+            Text = "Title layout", FontSize = 11,
+            Foreground = Brush.Parse("#DCE4F2")
+        });
+        _titleLayout = new ComboBox
+        {
+            ItemsSource = new[] { "Centred title", "Lower third", "Top title" },
+            SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        _titleLayout.SelectionChanged += (_, _) =>
+        {
+            if (_titleLayout.SelectedIndex >= 0)
+                EditTitle(t => t with { Layout = (TitleLayout)_titleLayout.SelectedIndex });
+        };
+        panel.Children.Add(_titleLayout);
+
+        var fontRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 5 };
+        _titleFont = new TextBox { Text = "Arial", Watermark = "Font family", FontSize = 12 };
+        void CommitFont()
+        {
+            var family = (_titleFont?.Text ?? "").Trim();
+            if (family.Length > 0)
+                EditTitle(t => t with { FontFamily = family });
+        }
+        _titleFont.LostFocus += (_, _) => CommitFont();
+        _titleFont.KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Enter) return;
+            CommitFont();
+            e.Handled = true;
+        };
+        _titleWeight = new ComboBox { ItemsSource = new[] { "Regular", "Bold" },
+            SelectedIndex = 1, Width = 95 };
+        _titleWeight.SelectionChanged += (_, _) =>
+        {
+            if (_titleWeight.SelectedIndex >= 0)
+                EditTitle(t => t with { Bold = _titleWeight.SelectedIndex == 1 });
+        };
+        Grid.SetColumn(_titleWeight, 1);
+        fontRow.Children.Add(_titleFont);
+        fontRow.Children.Add(_titleWeight);
+        panel.Children.Add(fontRow);
+
+        panel.Children.Add(TitleNumber("Font size (1080p px)", 18, 240, 92,
+            (t, n) => t with { FontSize = n }, out _titleSize));
+        panel.Children.Add(TitleColor("Text colour", "#FFFFFFFF",
+            (t, c) => t with { Color = c }, out _titleColor));
+        panel.Children.Add(TitleColor("Outline colour", "#D9000000",
+            (t, c) => t with { OutlineColor = c }, out _titleOutlineColor));
+        panel.Children.Add(TitleNumber("Outline width", 0, 24, 4,
+            (t, n) => t with { OutlineWidth = n }, out _titleOutline));
+
+        panel.Children.Add(SectionTitle("SHADOW AND PANEL"));
+        panel.Children.Add(TitleColor("Shadow colour", "#99000000",
+            (t, c) => t with { ShadowColor = c }, out _titleShadowColor));
+        panel.Children.Add(TitleNumber("Shadow X", -32, 32, 5,
+            (t, n) => t with { ShadowX = n }, out _titleShadowX));
+        panel.Children.Add(TitleNumber("Shadow Y", -32, 32, 6,
+            (t, n) => t with { ShadowY = n }, out _titleShadowY));
+        panel.Children.Add(TitleNumber("Shadow blur", 0, 24, 3,
+            (t, n) => t with { ShadowBlur = n }, out _titleShadowBlur));
+        panel.Children.Add(TitleColor("Lower-third panel", "#AA101726",
+            (t, c) => t with { PanelColor = c }, out _titlePanelColor));
+        panel.Children.Add(new TextBlock
+        {
+            Text = "Use #RRGGBB or #AARRGGBB hex colours. Position, zoom, " +
+                   "rotation, opacity and video fades below animate this title " +
+                   "using the standard keyframe graph.",
+            TextWrapping = TextWrapping.Wrap, FontSize = 10,
+            Foreground = Brush.Parse("#8090A7")
+        });
+        return panel;
+    }
+
+    private Control TitleNumber(string label, double min, double max, double initial,
+        Func<TitleGraphic, double, TitleGraphic> transform, out Slider slider)
+    {
+        var field = new StackPanel { Spacing = 3 };
+        field.Children.Add(new TextBlock
+        {
+            Text = label, FontSize = 11, Foreground = Brush.Parse("#DCE4F2")
+        });
+        var control = new Slider
+        {
+            Minimum = min, Maximum = max, Value = initial,
+            SmallChange = 1, LargeChange = 5
+        };
+        control.ValueChanged += (_, _) =>
+            EditTitle(t => transform(t, Math.Round(control.Value, 1)));
+        field.Children.Add(control);
+        slider = control;
+        return field;
+    }
+
+    private Control TitleColor(string label, string initial,
+        Func<TitleGraphic, string, TitleGraphic> transform, out TextBox box)
+    {
+        var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,110"), ColumnSpacing = 6 };
+        row.Children.Add(new TextBlock
+        {
+            Text = label, FontSize = 11,
+            Foreground = Brush.Parse("#DCE4F2"),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        var entry = new TextBox { Text = initial, FontSize = 11 };
+        void Commit()
+        {
+            var color = (entry.Text ?? "").Trim();
+            if (!GraphicOverlayService.IsColor(color))
+            {
+                SetStatus("Enter a colour using #RRGGBB or #AARRGGBB.");
+                UpdateInspector();
+                return;
+            }
+            EditTitle(t => transform(t, color.ToUpperInvariant()));
+        }
+        entry.LostFocus += (_, _) => Commit();
+        entry.KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Enter) return;
+            Commit();
+            e.Handled = true;
+        };
+        Grid.SetColumn(entry, 1);
+        row.Children.Add(entry);
+        box = entry;
+        return row;
     }
 
     private static TextBlock SectionTitle(string title) => new()
