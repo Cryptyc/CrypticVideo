@@ -48,6 +48,7 @@ public class TimelineView : Control
 
     public EditorProject? Project { get; set; }
     internal TimelineMediaCache? MediaCache { get; set; }
+    internal Func<MediaAsset, string?>? ProxyVideoLookup { get; set; }
     public string? SelectedClipId { get; private set; }
     public IReadOnlyCollection<string> SelectedClipIds => _selected;
     public bool SnappingEnabled { get; set; } = true;
@@ -271,10 +272,11 @@ public class TimelineView : Control
             (int)Math.Ceiling(sourceLast));
         var inputRect = new Rect(0, 0, TimelineMediaDecoder.ThumbnailWidth,
             TimelineMediaDecoder.ThumbnailHeight);
+        var proxyPath = ProxyVideoLookup?.Invoke(asset);
         for (var tile = firstTile; tile < lastTile; tile++)
         {
             var frames = MediaCache.GetVideo(asset,
-                tile / TimelineMediaDecoder.ThumbnailsPerChunk);
+                tile / TimelineMediaDecoder.ThumbnailsPerChunk, proxyPath);
             var index = tile % TimelineMediaDecoder.ThumbnailsPerChunk;
             if (frames is null || index >= frames.Count) continue;
 

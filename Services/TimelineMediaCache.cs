@@ -45,11 +45,15 @@ internal sealed class TimelineMediaCache : IDisposable
     /// <summary>Raised on Avalonia's UI thread after a chunk finishes.</summary>
     public event Action? Updated;
 
-    public IReadOnlyList<WriteableBitmap>? GetVideo(MediaAsset media, int chunk)
+    public IReadOnlyList<WriteableBitmap>? GetVideo(MediaAsset media, int chunk,
+        string? proxyVideoPath = null)
     {
         if (_disposed || chunk < 0 || !media.HasVideo || string.IsNullOrWhiteSpace(media.FilePath))
             return null;
-        var entry = Request(new ChunkKey(media.Id, media.FilePath, chunk, true));
+        // The cache key includes the actual decoder path, so switching
+        // original/proxy sources never reuses stale thumbnail bitmaps.
+        var source = proxyVideoPath ?? media.FilePath;
+        var entry = Request(new ChunkKey(media.Id, source, chunk, true));
         return entry?.Frames;
     }
 

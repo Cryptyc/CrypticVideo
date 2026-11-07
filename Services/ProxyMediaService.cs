@@ -1,0 +1,391 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading.Channels;
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+internal enum ProxyState { Queued, Building, Ready, Failed, Cleared }
+
+internal sealed record ProxyUpdate(string Name, ProxyState State,
+    double Fraction = 0, string? Error = null);
+
+/// <summary>
+/// Source-only, lightweight, constant-frame-rate video proxies. The audio
+/// mixer and final MP4 renderer always read the original input media.
+///
+/// Cache filenames include canonical source path, size, last-write time,
+/// and proxy recipe version. An incomplete encode is never marked ready.
+/// One low-priority FFmpeg process at a time keeps editing responsive.
+/// </summary>
+internal sealed class ProxyMediaService : IDisposable
+{
+    private const string RecipeVersion = "mpeg4-960x540-30fps-v1";
+    private const long MaxCacheBytes = 4L * 1024 * 1024 * 1024;
+    private const long MinimumReadyBytes = 1024;
+    private readonly record struct Job(string Key, string Source, string Destination,
+        string Name, double Duration, int Epoch);
+    private readonly object _gate = new();
+    private readonly HashSet<string> _scheduled = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Channel<Job> _channel = Channel.CreateUnbounded<Job>(
+        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+    private readonly SemaphoreSlim _encoder = new(1, 1);
+    private readonly CancellationTokenSource _closing = new();
+    private readonly List<CancellationTokenSource> _retired = new();
+    private CancellationTokenSource _batch = new();
+    private readonly Task _worker;
+    private bool _enabled = true;
+    private bool _disposed;
+    private int _epoch;
+    private int _readyRevision;
+
+    public string CacheDirectory { get; } = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "CrypticVideo", "ProxyCache");
+    public event Action<ProxyUpdate>? Changed;
+    public bool Enabled { get { lock (_gate) return _enabled; } }
+    public int Revision => Volatile.Read(ref _readyRevision);
+
+    public ProxyMediaService()
+    {
+        _worker = Task.Run(async () =>
+        {
+            TrimOldCache();
+            await RunQueueAsync();
+        });
+    }
+
+    /// <summary>
+    /// HD and UHD assets benefit most. Audio-only files are never proxied.
+    /// Source aspect ratio is preserved; black padding would break overlays.
+    /// </summary>
+    public static bool IsEligible(MediaAsset asset) =>
+        asset.HasVideo && (long)asset.Width * asset.Height >= 1920L * 1080 &&
+        !string.IsNullOrWhiteSpace(asset.FilePath) && !asset.IsMissing;
+
+    public void SetEnabled(bool enabled)
+    {
+        lock (_gate)
+        {
+            if (_enabled == enabled || _disposed) return;
+            _enabled = enabled;
+            if (!enabled) CancelPendingLocked();
+        }
+        Interlocked.Increment(ref _readyRevision);
+    }
+
+    public string? GetReadyProxy(MediaAsset media)
+    {
+        if (!Enabled || !IsEligible(media)) return null;
+        var key = Fingerprint(media.FilePath);
+        if (key is null) return null;
+        var path = Path.Combine(CacheDirectory, key + ".mp4");
+        return IsReady(path) ? path : null;
+    }
+
+    public void Queue(IEnumerable<MediaAsset> assets)
+    {
+        if (!Enabled) return;
+        foreach (var media in assets)
+        {
+            if (!IsEligible(media)) continue;
+            var key = Fingerprint(media.FilePath);
+            if (key is null) continue;
+            var target = Path.Combine(CacheDirectory, key + ".mp4");
+            if (IsReady(target)) continue;
+            Job job;
+            lock (_gate)
+            {
+                if (_disposed || !_enabled || !_scheduled.Add(key)) continue;
+                job = new Job(key, Path.GetFullPath(media.FilePath), target,
+                    media.Name, media.DurationSeconds, _epoch);
+            }
+            _channel.Writer.TryWrite(job);
+            Notify(new ProxyUpdate(media.Name, ProxyState.Queued));
+        }
+    }
+
+    /// <summary>Cancel pending and active encoding, then clear only our own cache.</summary>
+    public async Task ClearAsync(CancellationToken token = default)
+    {
+        bool restore;
+        lock (_gate)
+        {
+            restore = _enabled;
+            _enabled = false;
+            CancelPendingLocked();
+        }
+        try
+        {
+            // The encoder slot is returned after canceled FFmpeg exits
+            // and its temporary file has been removed.
+            await _encoder.WaitAsync(token);
+            try
+            {
+                if (Directory.Exists(CacheDirectory))
+                {
+                    foreach (var file in Directory.EnumerateFiles(CacheDirectory))
+                    {
+                        if (file.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase))
+                            TryDelete(file);
+                    }
+                }
+                Interlocked.Increment(ref _readyRevision);
+            }
+            finally { _encoder.Release(); }
+        }
+        finally
+        {
+            lock (_gate)
+            {
+                if (!_disposed) _enabled = restore;
+            }
+            Notify(new ProxyUpdate("Cache", ProxyState.Cleared));
+        }
+    }
+
+    private void CancelPendingLocked()
+    {
+        ++_epoch;
+        _scheduled.Clear();
+        var old = _batch;
+        _batch = new CancellationTokenSource();
+        old.Cancel();
+        // Keep the canceled source alive until all linked FFmpeg jobs have
+        // exited; disposing while another worker registers can race.
+        _retired.Add(old);
+    }
+
+    private async Task RunQueueAsync()
+    {
+        try
+        {
+            await foreach (var job in _channel.Reader.ReadAllAsync(_closing.Token))
+            {
+                CancellationToken batchToken;
+                lock (_gate)
+                {
+                    if (_disposed || !_enabled || job.Epoch != _epoch)
+                        continue;
+                    batchToken = _batch.Token;
+                }
+                try
+                {
+                    await _encoder.WaitAsync(_closing.Token);
+                    try
+                    {
+                        using var linked = CancellationTokenSource.CreateLinkedTokenSource(
+                            _closing.Token, batchToken);
+                        if (!linked.IsCancellationRequested)
+                            await BuildAsync(job, linked.Token);
+                    }
+                    finally { _encoder.Release(); }
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    Notify(new ProxyUpdate(job.Name, ProxyState.Failed, Error: ex.Message));
+                }
+                finally
+                {
+                    lock (_gate)
+                    {
+                        // A Clear/Rebuild may have queued a new generation
+                        // of the same source while this old job was ending.
+                        if (job.Epoch == _epoch) _scheduled.Remove(job.Key);
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private async Task BuildAsync(Job job, CancellationToken token)
+    {
+        if (IsReady(job.Destination)) return;
+        Directory.CreateDirectory(CacheDirectory);
+        var staging = Path.Combine(CacheDirectory,
+            "." + job.Key + "-" + Guid.NewGuid().ToString("N") + ".tmp.mp4");
+
+        Process? process = null;
+        try
+        {
+            var start = new ProcessStartInfo
+            {
+                FileName = FfmpegMediaService.FindTool("ffmpeg"),
+                CreateNoWindow = true, UseShellExecute = false,
+                RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            foreach (var arg in new[]
+            {
+                "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-stats_period", "1", "-progress", "pipe:1",
+                "-threads", "2", "-i", job.Source,
+                "-map", "0:v:0", "-an", "-sn", "-dn",
+                "-vf", "fps=30,scale=960:540:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+                "-c:v", "mpeg4", "-q:v", "5", "-g", "30", "-bf", "0",
+                "-pix_fmt", "yuv420p", "-threads", "2",
+                "-movflags", "+faststart", "-y", staging
+            })
+                start.ArgumentList.Add(arg);
+
+            process = Process.Start(start) ??
+                throw new InvalidOperationException("Could not launch FFmpeg proxy encoder.");
+            try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
+            catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+            {
+                // Keep going if Windows refuses to lower process priority.
+            }
+            Notify(new ProxyUpdate(job.Name, ProxyState.Building));
+            using var registration = token.Register(() => FfmpegMediaService.Kill(process));
+            var errors = ReadErrorsAsync(process.StandardError);
+            var progress = ReadProgressAsync(process.StandardOutput, job, token);
+
+            await process.WaitForExitAsync(token);
+            await Task.WhenAll(errors, progress);
+            token.ThrowIfCancellationRequested();
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException(
+                    $"Proxy encoding failed ({process.ExitCode}): {await errors}");
+            if (!IsReady(staging))
+                throw new InvalidDataException("Proxy encoder produced an empty or invalid video.");
+
+            // The source may have changed during an hour-long conversion.
+            if (!string.Equals(Fingerprint(job.Source), job.Key,
+                    StringComparison.OrdinalIgnoreCase))
+                throw new IOException("Source media changed during proxy generation.");
+
+            File.Move(staging, job.Destination, overwrite: true);
+            Interlocked.Increment(ref _readyRevision);
+            Notify(new ProxyUpdate(job.Name, ProxyState.Ready, 1));
+        }
+        finally
+        {
+            FfmpegMediaService.Kill(process);
+            process?.Dispose();
+            TryDelete(staging);
+        }
+    }
+
+    private async Task ReadProgressAsync(StreamReader stream, Job job,
+        CancellationToken token)
+    {
+        string? line;
+        while ((line = await stream.ReadLineAsync(token)) is not null)
+        {
+            if (!line.StartsWith("out_time=", StringComparison.Ordinal)) continue;
+            if (!TimeSpan.TryParse(line[9..], CultureInfo.InvariantCulture, out var time))
+                continue;
+            var percent = job.Duration > 0
+                ? Math.Clamp(time.TotalSeconds / job.Duration, 0, .99) : 0;
+            Notify(new ProxyUpdate(job.Name, ProxyState.Building, percent));
+        }
+    }
+
+    private static async Task<string> ReadErrorsAsync(StreamReader stream)
+    {
+        var tail = new Queue<string>();
+        string? line;
+        while ((line = await stream.ReadLineAsync()) is not null)
+        {
+            if (tail.Count == 12) tail.Dequeue();
+            tail.Enqueue(line);
+        }
+        return string.Join(Environment.NewLine, tail);
+    }
+
+    private static string? Fingerprint(string source)
+    {
+        try
+        {
+            var info = new FileInfo(Path.GetFullPath(source));
+            if (!info.Exists) return null;
+            var value = $"{RecipeVersion}|{info.FullName.ToUpperInvariant()}|" +
+                        $"{info.Length}|{info.LastWriteTimeUtc.Ticks}";
+            var hash = SHA256.HashData(Encoding.UTF8.GetBytes(value));
+            return Convert.ToHexString(hash)[..32].ToLowerInvariant();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
+    }
+
+    private static bool IsReady(string path)
+    {
+        try
+        {
+            return File.Exists(path) && new FileInfo(path).Length >= MinimumReadyBytes;
+        }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private void TrimOldCache()
+    {
+        try
+        {
+            if (!Directory.Exists(CacheDirectory)) return;
+            // Startup-only cleanup avoids deleting proxy files opened by the
+            // active preview decoder. The user can clear the cache explicitly.
+            var files = new DirectoryInfo(CacheDirectory)
+                .EnumerateFiles("*.mp4", SearchOption.TopDirectoryOnly).ToArray();
+            var total = files.Sum(file => file.Length);
+            foreach (var file in files.OrderBy(f => f.LastWriteTimeUtc))
+            {
+                if (total <= MaxCacheBytes &&
+                    file.LastWriteTimeUtc > DateTime.UtcNow.AddDays(-45)) break;
+                total -= file.Length;
+                TryDelete(file.FullName);
+            }
+            foreach (var temp in Directory.EnumerateFiles(CacheDirectory, "*.tmp.mp4"))
+            {
+                // Another editor process may currently be encoding into a
+                // temporary proxy. Delete only truly abandoned partials.
+                if (File.GetLastWriteTimeUtc(temp) < DateTime.UtcNow.AddDays(-1))
+                    TryDelete(temp);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Non-critical cache clean-up must not prevent launching the editor.
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+    }
+
+    private void Notify(ProxyUpdate status)
+    {
+        try { Changed?.Invoke(status); }
+        catch (Exception) { /* UI notifications must never crash the worker. */ }
+    }
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _enabled = false;
+            CancelPendingLocked();
+        }
+        _closing.Cancel();
+        _channel.Writer.TryComplete();
+        // The worker owns its FFmpeg process and temporary file until it
+        // observes cancellation; Dispose does not block Avalonia shutdown.
+        _ = _worker.ContinueWith(_ =>
+        {
+            foreach (var old in _retired) old.Dispose();
+            _batch.Dispose();
+            _closing.Dispose();
+            _encoder.Dispose();
+        }, TaskScheduler.Default);
+    }
+}

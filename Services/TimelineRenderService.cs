@@ -13,7 +13,8 @@ internal sealed record RenderClip(
     VideoTransitionKind VideoTransition, double VideoFadeIn, double VideoFadeOut,
     AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut,
     double VideoFadeLead = 0, double? VideoFadeOutAt = null,
-    double AudioFadeLead = 0, double? AudioFadeOutAt = null);
+    double AudioFadeLead = 0, double? AudioFadeOutAt = null,
+    string? PreviewVideoPath = null);
 
 /// <summary>
 /// Immutable edit snapshot. Rendering must not chase live timeline objects

@@ -1,10 +1,10 @@
-# CrypticVideo — real-time composite preview and mixed audio milestone 0.9.0
+# CrypticVideo — proxy editing and playback performance milestone 0.10.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
 D3D11VA on Windows, with automatic software fallback and clip-local animated effects.
 The preview now composites V1–V3 video layers and mixes A1/A2 audio in realtime;
-project saving, linked editing, filmstrips, waveforms and full MP4 export are supported.
+project saving, linked editing, filmstrips, waveforms, full MP4 export and lightweight proxies are supported.
 
 ## Requirements and bundled FFmpeg
 
@@ -103,6 +103,99 @@ ffprobe-checked for stream compatibility and duration before accepting it.
    project should remain untouched.
 9. Simulate a failed save (e.g. read-only folder); the previous project file
    should remain readable.
+
+## Proxy editing and playback performance (0.10)
+
+CrypticVideo can automatically build **lightweight editing proxies** for
+high-resolution video, reducing source decode costs during multi-track
+preview and scrubbing. This feature does **not** replace or modify any
+original media and **never** changes the source chosen by Export MP4.
+
+- **Proxy: Auto** is enabled by default. On import or project load, videos
+  with **at least 1920×1080 pixels** (including portrait footage of equivalent
+  pixel count) are queued for background generation. Audio-only media is not
+  proxied.
+- **Video-only proxy format:** FFmpeg makes a 30 FPS, 960×540-*maximum*
+  size MPEG-4 Part 2 MP4 (quality level 5, GOP 30, no B-frames).
+  Its **original aspect ratio is preserved**—a 4:3 video becomes 720×540,
+  for example. No letterbox bars are baked into the file, so video layers
+  still composite correctly with opacity, zoom and picture-in-picture.
+- **Non-blocking background generation:** One FFmpeg process at a time
+  runs at below-normal OS priority with two encode threads. The preview
+  keeps working from original media until a proxy finishes. Its progress
+  is shown on the Proxy button, with ready/eligible counts afterward.
+  On the next seek, playback start, or compositor window, video preview
+  uses the new proxy automatically.
+- **Original audio and export:** The A1/A2 mixer and timeline audio
+  waveforms **always** decode original media audio. Video filmstrip
+  thumbnails also use completed proxies when available. All final MP4
+  exports (including effects, fades and keyframes) **always** decode original
+  video and audio at the selected output resolution; only editing previews
+  use proxy video paths.
+- **Proxy: Off:** Disables proxies, cancels queued/in-progress generation,
+  and uses original video sources for preview. The mode persists across
+  editor restarts, independently of GPU Auto/Off.
+- **Rebuild:** Stops active playback, cancels pending proxy jobs, clears
+  the proxy cache and regenerates eligible project media if Auto is on.
+  This is useful after a corrupted proxy or for reclaiming disk space.
+- **Disk cache:** Files live under
+  \`%LOCALAPPDATA%\CrypticVideo\ProxyCache\` and are *not* stored in the
+  .crypticvideo project. Cache keys include canonical source path, file size,
+  last-write timestamp and proxy recipe, so replacements and relinks do not
+  reuse stale video. Incomplete encodes write to temporary files and become
+  visible only after successful completion. At startup the cache removes
+  old proxies and prunes to a **4 GiB** target; the Rebuild command allows
+  explicit clearing while the app is open.
+
+Two additional playback improvements accompany proxy editing:
+
+1. **Composite still-frame LRU:** The last 12 paused composite frames
+   (~24 MiB at 960×540 BGRA) are cached. Repeated frame stepping or scrubbing
+   back to a recently seen frame no longer launches the FFmpeg compositor.
+   Edits, project switching, proxy changes and media relinks invalidate
+   cached content.
+2. **Controlled decoder threading:** FFmpeg video and audio compositors use
+   bounded input/filter thread counts to avoid oversubscribing CPU cores
+   when multiple video layers are visible. The existing async video
+   presentation, frame dropping and 60-second playback windows are retained.
+
+**Performance caveats:** Proxies reduce video decode and source I/O cost.
+They do not yet accelerate CPU-side blur, rotation, animated transforms or
+multi-layer compositing, and cannot guarantee 30 FPS on every PC.
+Audio mixing and compositing still run through software FFmpeg filters.
+When proxies are used, D3D11 decode is bypassed for that composite window
+because these small MPEG-4 sources are generally cheaper to decode on CPU.
+HDR and wide-gamut footage can look different in the 8-bit SDR editing proxy;
+the original-quality export is unaffected.
+Proxy generation needs extra disk space and may take time on long recordings.
+
+### Manual Windows proxy regression checks
+
+1. Import a 4K video with audio. Confirm the Proxy control shows a queued/
+   building state and eventually indicates one ready proxy. Playback must
+   remain available while the background encode is running.
+2. Inspect the cache MP4 with ffprobe: up to 960×540, 30 FPS, with no
+   audio stream. Confirm its aspect ratio matches the original.
+3. Place two 4K sources on V1/V2, scale V2 and animate position/opacity.
+   Play and scrub; confirm both layers display correctly without opaque
+   black padding around the overlay.
+4. Add original A1 and A2 audio. With proxies ready, confirm full-volume
+   audio mix, keyframes and crossfades remain audible and aligned.
+5. Export MP4 at 4K. Verify output uses original-resolution video and
+   audio—not the 960×540 proxy. Disable proxies and compare export.
+6. Change Proxy from Auto to Off during playback, and back on again.
+   Confirm the decoder restarts using the selected media path without
+   losing clip timing or crashing.
+7. Save/reopen a project; proxies should be reused without rebuilding
+   when the source files are unchanged. Replace or relink the source and
+   check that the previous proxy is *not* used.
+8. Seek repeatedly between two neighbouring frame positions and verify
+   that the paused image refreshes quickly from the bounded still cache.
+   Modify effects or trim a clip and confirm cache contents are invalidated.
+9. Select Rebuild; confirm active FFmpeg proxy encoding is canceled,
+   old cache files are removed, and proxies regenerate if Auto is on.
+10. Try an audio-only timeline and clips below 1080p: they should work
+    normally, without unnecessary proxy generation.
 
 ## Real-time multi-track preview and audio mixing (0.9)
 
@@ -614,9 +707,10 @@ not sample-accurate synchronized editing playback.
   running native decoder and advanced caching should replace this later.
 - Timeline thumbnails and waveforms are generated asynchronously; previews may
   initially be empty during decoding and use a bounded in-memory cache.
-- Zero-copy GPU compositing, source proxies, background pre-rendering,
+- Zero-copy GPU compositing, background full-composite pre-rendering,
   uninterrupted window hand-off and a device-driven audio clock remain
-  future performance/synchronization milestones.
+  future performance/synchronization milestones. Source proxies are available
+  for high-resolution footage.
 
 ## Verification
 
