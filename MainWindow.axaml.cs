@@ -971,7 +971,8 @@ public partial class MainWindow : Window
         var asset = _mediaList?.SelectedItem as MediaAsset;
         if (asset is null) { SetStatus("Choose a media file in the bin first."); return; }
         BeginEdit();
-        var clip = _project.AddLinkedToTimeline(asset, asset.HasVideo ? 2 : 3);
+        var clip = _project.AddLinkedToTimeline(asset,
+            asset.IsStillImage ? 0 : asset.HasVideo ? 2 : 3);
         Timeline.SelectClips(new[] { clip.Id }, clip.Id);
         OnMediaDropped(clip);
     }
