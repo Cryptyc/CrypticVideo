@@ -107,17 +107,21 @@ internal sealed class KeyframeCurveEditor : Control
         // Sampling is solely for visualization; FFmpeg and C# evaluate the
         // exact keyframe interpolation, not these display segments.
         var count = Math.Clamp((int)rect.Width, 40, 360);
-        var previous = ToPoint(0, clip.EffectValue(Property, 0));
+        var points = clip.Keyframes.Where(k => k.Property == Property)
+            .OrderBy(k => k.Time).ToArray();
+        var baseline = ClipKeyframeMath.BaseValue(clip.GetEffects(), Property);
+        var previous = ToPoint(0, ClipKeyframeMath.EvaluateSorted(baseline, points, 0));
         var pen = new Pen(_curve, 2);
         for (var index = 1; index <= count; index++)
         {
             var time = clip.Duration * index / count;
-            var next = ToPoint(time, clip.EffectValue(Property, time));
+            var next = ToPoint(time,
+                ClipKeyframeMath.EvaluateSorted(baseline, points, time));
             context.DrawLine(pen, previous, next);
             previous = next;
         }
 
-        foreach (var keyframe in clip.Keyframes.Where(k => k.Property == Property))
+        foreach (var keyframe in points)
         {
             var point = ToPoint(keyframe.Time, keyframe.Value);
             context.DrawEllipse(_point, new Pen(_background, 1.2),
