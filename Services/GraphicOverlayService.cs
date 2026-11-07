@@ -67,7 +67,8 @@ internal static class GraphicOverlayService
 
     public static void Validate(TitleGraphic title)
     {
-        if (title.Text.Length > 800 || title.FontFamily.Length is < 1 or > 128 ||
+        if (title.Text is null || title.FontFamily is null ||
+            title.Text.Length > 800 || title.FontFamily.Length is < 1 or > 128 ||
             title.FontSize is < 18 or > 240 ||
             title.OutlineWidth is < 0 or > 24 ||
             title.ShadowBlur is < 0 or > 24 ||
@@ -134,18 +135,14 @@ internal static class GraphicOverlayService
                 Math.Min(1040, bottom)), accent);
         }
 
-        using var shadowPaint = new SKPaint(textPaint)
-        {
-            Color = Color(title.ShadowColor),
-            Style = SKPaintStyle.Fill
-        };
-        using var outlinePaint = new SKPaint(textPaint)
-        {
-            Color = Color(title.OutlineColor),
-            Style = SKPaintStyle.Stroke,
-            StrokeWidth = (float)title.OutlineWidth,
-            StrokeJoin = SKStrokeJoin.Round
-        };
+        using var shadowPaint = textPaint.Clone();
+        shadowPaint.Color = Color(title.ShadowColor);
+        shadowPaint.Style = SKPaintStyle.Fill;
+        using var outlinePaint = textPaint.Clone();
+        outlinePaint.Color = Color(title.OutlineColor);
+        outlinePaint.Style = SKPaintStyle.Stroke;
+        outlinePaint.StrokeWidth = (float)title.OutlineWidth;
+        outlinePaint.StrokeJoin = SKStrokeJoin.Round;
         if (title.ShadowBlur > 0)
             shadowPaint.MaskFilter = SKMaskFilter.CreateBlur(
                 SKBlurStyle.Normal, (float)title.ShadowBlur);
