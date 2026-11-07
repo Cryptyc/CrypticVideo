@@ -103,13 +103,8 @@ internal static class ClipKeyframeMath
         return selected.Values.OrderBy(k => k.Time).ToArray();
     }
 
-    public static double Evaluate(ClipEffects original,
-        IEnumerable<ClipKeyframe> keyframes, ClipKeyframeProperty property,
-        double time)
-    {
-        var points = keyframes.Where(k => k.Property == property)
-            .OrderBy(k => k.Time).ToArray();
-        var initial = property switch
+    public static double BaseValue(ClipEffects original, ClipKeyframeProperty property) =>
+        property switch
         {
             ClipKeyframeProperty.Rotation => original.RotationDegrees,
             ClipKeyframeProperty.Zoom => original.Zoom,
@@ -117,14 +112,18 @@ internal static class ClipKeyframeMath
             ClipKeyframeProperty.PositionY => original.PositionY,
             _ => original.VolumeDb
         };
-        if (points.Length == 0) return initial;
+
+    /// <summary>Draw-path helper: evaluate pre-sorted points without per-pixel allocations.</summary>
+    public static double EvaluateSorted(double initial, IReadOnlyList<ClipKeyframe> points,
+        double time)
+    {
+        if (points.Count == 0) return initial;
         if (time <= points[0].Time) return points[0].Value;
-        for (var i = 1; i < points.Length; i++)
+        for (var i = 1; i < points.Count; i++)
         {
             var before = points[i - 1];
             var after = points[i];
             if (time > after.Time) continue;
-            // Hold jumps *on* the destination keyframe, not one frame late.
             if (time >= after.Time - 1e-9) return after.Value;
             var duration = after.Time - before.Time;
             if (duration <= 1e-9) return after.Value;
@@ -132,5 +131,14 @@ internal static class ClipKeyframeMath
             return before.Value + fraction * (after.Value - before.Value);
         }
         return points[^1].Value;
+    }
+
+    public static double Evaluate(ClipEffects original,
+        IEnumerable<ClipKeyframe> keyframes, ClipKeyframeProperty property,
+        double time)
+    {
+        var points = keyframes.Where(k => k.Property == property)
+            .OrderBy(k => k.Time).ToArray();
+        return EvaluateSorted(BaseValue(original, property), points, time);
     }
 }
