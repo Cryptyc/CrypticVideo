@@ -38,8 +38,8 @@ internal static class ProjectFileService
             PlayheadSeconds = project.PlayheadSeconds,
             ZoomPixelsPerSecond = project.ZoomPixelsPerSecond,
             MediaInspectorSwapped = swapped,
-            LeftDockWidth = leftWidth,
-            RightDockWidth = rightWidth,
+            LeftDockWidth = Math.Clamp(leftWidth, 150, 5000),
+            RightDockWidth = Math.Clamp(rightWidth, 150, 5000),
             Media = project.Media.Select(m => new MediaEntry
             {
                 Id = m.Id,
