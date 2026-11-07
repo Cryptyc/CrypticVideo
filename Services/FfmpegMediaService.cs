@@ -204,7 +204,7 @@ internal static class FfmpegMediaService
     public static async Task<byte[]?> DecodeStillAsync(string path, double seconds, CancellationToken token,
         ClipEffects? effects = null)
     {
-        using var process = StartVideo(path, seconds, 0, singleFrame: true, effects);
+        using var process = StartVideo(path, seconds, 0, singleFrame: true, effects: effects);
         var stderr = process.StandardError.ReadToEndAsync();
         try
         {
