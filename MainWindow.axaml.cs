@@ -604,11 +604,17 @@ public partial class MainWindow : Window
         // Flush the previous clip's slider transaction before switching the
         // inspector to another selection; each clip keeps its own undo step.
         if (_effectHistoryTimer.IsEnabled) CommitEdit();
+        if (SelectedClip() is { IsAudio: true } &&
+            _keyframePropertyPicker is not null)
+            _keyframePropertyPicker.SelectedIndex = (int)ClipKeyframeProperty.VolumeDb;
         UpdateInspector();
     }
 
     private void OnTimelineGeometryChanged()
     {
+        // Commit before decoding the new still frame, otherwise the old
+        // project revision could return a stale cached composite.
+        CommitEdit();
         PausePlayback();
         QueueStillPreview();
         UpdateInspector();
@@ -1317,7 +1323,8 @@ public partial class MainWindow : Window
 
     private ClipKeyframe? KeyframeAtPlayhead(TimelineClip? clip)
     {
-        if (clip is null) return null;
+        if (clip is null || _project.PlayheadSeconds < clip.Start ||
+            _project.PlayheadSeconds > clip.Start + clip.Duration) return null;
         var time = ClipRelativeTime(clip);
         var tolerance = 0.5 / _project.FrameRate + 1e-6;
         return clip.Keyframes.FirstOrDefault(k =>
