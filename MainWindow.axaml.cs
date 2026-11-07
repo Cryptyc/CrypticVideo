@@ -1396,10 +1396,28 @@ public partial class MainWindow : Window
             PlayCurrentSegment();
         }
     }
-    private void Export_Click(object? sender, RoutedEventArgs e) => SetStatus("Export is not implemented yet. No file was created.");
+    private async void Export_Click(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            // Capture a stable render plan. Changes made to the live timeline
+            // while FFmpeg runs cannot change this export halfway through.
+            var snapshot = TimelineRenderService.Capture(_project);
+            PausePlayback();
+            var dialog = new ExportWindow(snapshot, _project.ProjectName);
+            await dialog.ShowDialog(this);
+            if (dialog.ExportedPath is { } exported)
+                SetStatus($"Exported video: {exported}");
+        }
+        catch (Exception ex)
+        {
+            await ShowMessageAsync("Cannot export project", ex.Message);
+            SetStatus($"Export unavailable: {ex.Message}");
+        }
+    }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.6 — Windows D3D11VA hardware video decoding with automatic software fallback.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.7 — MP4 timeline export with video layers, audio mixing and encoder/bitrate controls.");
 
     private void SetPlayButtons()
     {
@@ -1683,6 +1701,7 @@ public partial class MainWindow : Window
         else if (ctrl && e.Key == Key.Y) Redo_Click(sender, new RoutedEventArgs());
         else if (ctrl && e.Key == Key.C) CopyClips_Click(sender, new RoutedEventArgs());
         else if (ctrl && e.Key == Key.V) PasteClips_Click(sender, new RoutedEventArgs());
+        else if (ctrl && e.Key == Key.E) Export_Click(sender, new RoutedEventArgs());
         else if (ctrl && e.Key == Key.A) SelectAllClips_Click(sender, new RoutedEventArgs());
         else if (ctrl && e.Key == Key.L)
         {
