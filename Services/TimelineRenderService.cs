@@ -372,9 +372,12 @@ internal static class TimelineRenderService
                 continue;
             var seconds = Math.Max(0, outTime.TotalSeconds);
             var fraction = Math.Clamp(seconds / duration, 0, 0.999);
+            var current = TimeSpan.FromSeconds(seconds)
+                .ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture);
+            var total = TimeSpan.FromSeconds(duration)
+                .ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture);
             progress?.Report(new RenderProgress(fraction,
-                $"Encoding {TimeSpan.FromSeconds(seconds):hh\\:mm\\:ss} / " +
-                $"{TimeSpan.FromSeconds(duration):hh\\:mm\\:ss}"));
+                $"Encoding {current} / {total}"));
         }
     }
 
