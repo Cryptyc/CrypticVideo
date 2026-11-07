@@ -158,6 +158,7 @@ internal sealed class KeyframeCurveEditor : Control
         var hit = Hit(point);
         if (hit is not null)
         {
+            SeekRequested?.Invoke(Clip.Start + hit.Time);
             _dragging = hit;
             _changed = false;
             EditStarting?.Invoke();
