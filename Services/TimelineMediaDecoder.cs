@@ -1,0 +1,152 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>
+/// Reads small, seekable portions of original media. No fake waveform data:
+/// peaks are calculated from real decoded mono PCM samples, and thumbnails
+/// come from actual decoded video frames. All decoding occurs off the UI thread.
+/// </summary>
+internal static class TimelineMediaDecoder
+{
+    public const int ThumbnailWidth = 160;
+    public const int ThumbnailHeight = 90;
+    public const int ThumbnailFrameBytes = ThumbnailWidth * ThumbnailHeight * 4;
+    public const int ThumbnailsPerChunk = 8;
+    public const double ThumbnailSeconds = 1.0;
+    public const double VideoChunkSeconds = ThumbnailsPerChunk * ThumbnailSeconds;
+
+    public const int WaveformSampleRate = 8000;
+    public const int PeaksPerSecond = 20;
+    public const int SamplesPerPeak = WaveformSampleRate / PeaksPerSecond;
+    public const int WaveformChunkSeconds = 20;
+    public const int PeaksPerChunk = WaveformChunkSeconds * PeaksPerSecond;
+
+    public static async Task<byte[][]> ReadVideoChunkAsync(
+        string filePath, int chunk, CancellationToken token)
+    {
+        var start = chunk * VideoChunkSeconds;
+        var info = NewStartInfo();
+        foreach (var arg in new[]
+        {
+            "-ss", Invariant(start), "-i", filePath,
+            "-map", "0:v:0", "-an", "-sn", "-dn",
+            "-t", Invariant(VideoChunkSeconds),
+            "-vf", $"fps=1,scale={ThumbnailWidth}:{ThumbnailHeight}:force_original_aspect_ratio=decrease," +
+                   $"pad={ThumbnailWidth}:{ThumbnailHeight}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+            "-pix_fmt", "bgra", "-frames:v", ThumbnailsPerChunk.ToString(),
+            "-f", "rawvideo", "pipe:1"
+        })
+            info.ArgumentList.Add(arg);
+
+        using var process = Process.Start(info) ??
+            throw new InvalidOperationException("FFmpeg thumbnail decoder failed to start.");
+        var errors = process.StandardError.ReadToEndAsync();
+        try
+        {
+            var frames = new List<byte[]>(ThumbnailsPerChunk);
+            while (frames.Count < ThumbnailsPerChunk)
+            {
+                var pixels = new byte[ThumbnailFrameBytes];
+                try
+                {
+                    await process.StandardOutput.BaseStream.ReadExactlyAsync(pixels, token);
+                    frames.Add(pixels);
+                }
+                catch (EndOfStreamException) { break; } // Short source near end.
+            }
+
+            await process.WaitForExitAsync(token);
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException(
+                    $"FFmpeg thumbnail decode failed: {(await errors).Trim()}");
+            return frames.ToArray();
+        }
+        finally
+        {
+            FfmpegMediaService.Kill(process);
+        }
+    }
+
+    public static async Task<float[]> ReadAudioChunkAsync(
+        string filePath, int chunk, CancellationToken token)
+    {
+        var start = chunk * WaveformChunkSeconds;
+        var info = NewStartInfo();
+        foreach (var arg in new[]
+        {
+            "-ss", Invariant(start), "-i", filePath,
+            "-map", "0:a:0", "-vn", "-sn", "-dn",
+            "-t", Invariant(WaveformChunkSeconds),
+            "-ac", "1", "-ar", WaveformSampleRate.ToString(),
+            "-acodec", "pcm_s16le", "-f", "s16le", "pipe:1"
+        })
+            info.ArgumentList.Add(arg);
+
+        using var process = Process.Start(info) ??
+            throw new InvalidOperationException("FFmpeg waveform decoder failed to start.");
+        var errors = process.StandardError.ReadToEndAsync();
+        try
+        {
+            var peaks = new float[PeaksPerChunk];
+            var pcm = new byte[16384];
+            var bucket = 0;
+            var samplesInBucket = 0;
+            var maximum = 0;
+            var haveByte = false;
+            byte low = 0;
+
+            while (bucket < peaks.Length)
+            {
+                var count = await process.StandardOutput.BaseStream.ReadAsync(pcm, token);
+                if (count == 0) break;
+                for (var i = 0; i < count && bucket < peaks.Length; i++)
+                {
+                    if (!haveByte)
+                    {
+                        low = pcm[i];
+                        haveByte = true;
+                        continue;
+                    }
+
+                    Span<byte> sampleBytes = stackalloc byte[2] { low, pcm[i] };
+                    var amplitude = Math.Abs((int)BinaryPrimitives.ReadInt16LittleEndian(sampleBytes));
+                    haveByte = false;
+                    if (amplitude > maximum) maximum = amplitude;
+                    if (++samplesInBucket == SamplesPerPeak)
+                    {
+                        peaks[bucket++] = Math.Min(1f, maximum / 32768f);
+                        maximum = samplesInBucket = 0;
+                    }
+                }
+            }
+
+            if (bucket < peaks.Length && samplesInBucket > 0)
+                peaks[bucket] = Math.Min(1f, maximum / 32768f);
+            await process.WaitForExitAsync(token);
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException(
+                    $"FFmpeg waveform decode failed: {(await errors).Trim()}");
+            return peaks;
+        }
+        finally
+        {
+            FfmpegMediaService.Kill(process);
+        }
+    }
+
+    private static ProcessStartInfo NewStartInfo() => new()
+    {
+        FileName = FfmpegMediaService.FindTool("ffmpeg"),
+        UseShellExecute = false,
+        CreateNoWindow = true,
+        RedirectStandardOutput = true,
+        RedirectStandardError = true
+    };
+
+    private static string Invariant(double seconds) =>
+        Math.Max(0, seconds).ToString("0.######",
+            System.Globalization.CultureInfo.InvariantCulture);
+}
