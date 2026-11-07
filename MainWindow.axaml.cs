@@ -50,6 +50,12 @@ public partial class MainWindow : Window
     private TextBlock? _inspectorBody;
     private StackPanel? _videoEffectsSection;
     private StackPanel? _audioEffectsSection;
+    private StackPanel? _titleEffectsSection;
+    private TextBox? _titleText, _titleColor, _titleOutlineColor,
+        _titleShadowColor, _titlePanelColor;
+    private ComboBox? _titleFont, _titleLayout, _titleWeight;
+    private Slider? _titleSize, _titleOutline, _titleShadowX,
+        _titleShadowY, _titleShadowBlur;
     private Slider? _rotationSlider, _zoomSlider, _positionXSlider, _positionYSlider, _volumeSlider;
     private TextBox? _rotationValue, _zoomValue, _positionXValue, _positionYValue, _volumeValue;
     private Slider? _opacitySlider, _videoFadeInSlider, _videoFadeOutSlider,
@@ -880,7 +886,7 @@ public partial class MainWindow : Window
 
     private Control BuildMediaPanel()
     {
-        var root = new Grid { RowDefinitions = new RowDefinitions("52,38,*,45") };
+        var root = new Grid { RowDefinitions = new RowDefinitions("52,38,*,75") };
         var search = new TextBox { Watermark = "Search imported media…", Margin = new Thickness(11, 10, 11, 5), FontSize = 12 };
         _mediaSearchBox = search;
         search.TextChanged += (_, _) => RefreshMediaBin(search.Text);
@@ -902,6 +908,7 @@ public partial class MainWindow : Window
             var meta = new TextBlock
             {
                 Text = asset.IsMissing ? "SOURCE OFFLINE — SELECT AND CLICK RELINK" :
+                       asset.IsStillImage ? "STILL GRAPHIC  •  DRAG TO V1–V3" :
                        $"{(asset.HasVideo ? "VIDEO" : "AUDIO")}  •  {asset.DurationSeconds:0.00}s  •  DRAG TO TIMELINE",
                 FontSize = 9, Foreground = Brush.Parse("#8290A7")
             };
@@ -917,13 +924,24 @@ public partial class MainWindow : Window
             return content;
         });
         _mediaList.DoubleTapped += (_, _) => AddSelectedMediaToTimeline();
-        var foot = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), Margin = new Thickness(10, 6) };
+        var foot = new StackPanel { Spacing = 3, Margin = new Thickness(10, 4) };
+        var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
+        var title = new Button { Content = "+ Title" };
+        title.Click += (_, _) => AddTitleToTimeline(false);
+        var lowerThird = new Button { Content = "+ Lower third" };
+        lowerThird.Click += (_, _) => AddTitleToTimeline(true);
+        titleRow.Children.Add(title);
+        titleRow.Children.Add(lowerThird);
+        foot.Children.Add(titleRow);
+
+        var mediaRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
         var import = new Button { Content = "+ Import" }; import.Click += Import_Click;
         var relink = new Button { Content = "Relink" }; relink.Click += RelinkMedia_Click;
-        var add = new Button { Content = "Add to timeline" }; add.Click += (_, _) => AddSelectedMediaToTimeline();
-        Grid.SetColumn(relink, 1);
-        Grid.SetColumn(add, 2);
-        foot.Children.Add(import); foot.Children.Add(relink); foot.Children.Add(add);
+        var add = new Button { Content = "Add" }; add.Click += (_, _) => AddSelectedMediaToTimeline();
+        mediaRow.Children.Add(import);
+        mediaRow.Children.Add(relink);
+        mediaRow.Children.Add(add);
+        foot.Children.Add(mediaRow);
         Grid.SetRow(info, 1); Grid.SetRow(_mediaList, 2); Grid.SetRow(foot, 3);
         root.Children.Add(search); root.Children.Add(info); root.Children.Add(_mediaList); root.Children.Add(foot);
         DragDrop.SetAllowDrop(root, true);
@@ -955,6 +973,26 @@ public partial class MainWindow : Window
         var clip = _project.AddLinkedToTimeline(asset, asset.HasVideo ? 2 : 3);
         Timeline.SelectClips(new[] { clip.Id }, clip.Id);
         OnMediaDropped(clip);
+    }
+
+    private void AddTitleToTimeline(bool lowerThird)
+    {
+        var title = lowerThird
+            ? new TitleGraphic(Text: "NAME HERE\nRole or description",
+                FontSize: 62, OutlineWidth: 2, Layout: TitleLayout.LowerThird)
+            : new TitleGraphic();
+        BeginEdit();
+        var clip = _project.AddTitle(title, track: 0,
+            start: _project.PlayheadSeconds);
+        clip.VideoTransition = VideoTransitionKind.Dissolve;
+        clip.VideoFadeIn = .35;
+        clip.VideoFadeOut = .35;
+        Timeline.SelectClips(new[] { clip.Id }, clip.Id);
+        CommitEdit();
+        SeekTo(clip.Start);
+        SetStatus(lowerThird
+            ? "Added a 5-second editable lower third on V3."
+            : "Added a 5-second editable title on V3.");
     }
 
     private Control BuildViewerPanel()
@@ -1593,17 +1631,19 @@ public partial class MainWindow : Window
         new[] { ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".webm", ".mxf",
                 ".mpg", ".mpeg", ".wmv", ".mts", ".m2ts", ".flv",
                 ".mp3", ".wav", ".flac", ".aac", ".ogg", ".opus",
-                ".m4a", ".aif", ".aiff" }, StringComparer.OrdinalIgnoreCase);
+                ".m4a", ".aif", ".aiff",
+                ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff" },
+        StringComparer.OrdinalIgnoreCase);
 
     private async void Import_Click(object? sender, RoutedEventArgs e)
     {
         var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
-            Title = "Import video and audio",
+            Title = "Import video, audio, images and logos",
             AllowMultiple = true,
             FileTypeFilter = new[]
             {
-                new FilePickerFileType("Video and audio")
+                new FilePickerFileType("Video, audio and graphics")
                 {
                     Patterns = AcceptedMediaExtensions.Select(extension => "*" + extension).ToArray()
                 }
@@ -1658,7 +1698,7 @@ public partial class MainWindow : Window
                 if (_closing) break;
                 if (!File.Exists(path) || !AcceptedMediaExtensions.Contains(Path.GetExtension(path)))
                 {
-                    failures.Add($"{Path.GetFileName(path)}: not a supported local video/audio file");
+                    failures.Add($"{Path.GetFileName(path)}: not a supported local media or image file");
                     continue;
                 }
                 if (_project.Media.Any(asset =>
