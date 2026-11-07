@@ -333,6 +333,7 @@ public partial class MainWindow : Window
             var clip = SelectedClip();
             if (clip is null) return;
             clip.ResetEffects();
+            MarkDirty();
             UpdateInspector();
             QueueEffectRefresh(clip);
             SetStatus($"Reset video and audio effects on {clip.Name}.");
@@ -451,6 +452,7 @@ public partial class MainWindow : Window
             var clip = SelectedClip();
             if (clip is null) return;
             write(clip, control.Value);
+            MarkDirty();
             QueueEffectRefresh(clip);
         };
 
@@ -707,14 +709,14 @@ public partial class MainWindow : Window
         SetStatus($"Added {clip.Name} to {track} at {clip.Start:0.000}s.");
     }
 
-    private void Swap_Click(object? sender, RoutedEventArgs e) { _swapped = !_swapped; DockAll(); SetStatus("Media bin and inspector dock positions swapped."); }
+    private void Swap_Click(object? sender, RoutedEventArgs e) { _swapped = !_swapped; DockAll(); MarkDirty(); SetStatus("Media bin and inspector dock positions swapped."); }
     private void ResetLayout_Click(object? sender, RoutedEventArgs e)
     {
         foreach (var window in _floating.Values.ToArray()) window.Close();
         _swapped = false;
         WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(310);
         WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(290);
-        DockAll(); SetStatus("Workspace layout reset.");
+        DockAll(); MarkDirty(); SetStatus("Workspace layout reset.");
     }
     private void Demo_Click(object? sender, RoutedEventArgs e)
     {
@@ -727,8 +729,8 @@ public partial class MainWindow : Window
         _project.Clips.Add(new TimelineClip { Name = "DEMO • Voiceover", TrackIndex = 4, Start = 3, Duration = 14, IsAudio = true });
         SetStatus("Loaded illustration-only demo clips. They are not linked to actual media.");
     }
-    private void ZoomIn_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Min(100, _project.ZoomPixelsPerSecond + 5); Timeline.Refresh(); }
-    private void ZoomOut_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Max(8, _project.ZoomPixelsPerSecond - 5); Timeline.Refresh(); }
+    private void ZoomIn_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Min(100, _project.ZoomPixelsPerSecond + 5); Timeline.Refresh(); MarkDirty(); }
+    private void ZoomOut_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Max(8, _project.ZoomPixelsPerSecond - 5); Timeline.Refresh(); MarkDirty(); }
     private void Split_Click(object? sender, RoutedEventArgs e)
     {
         SetStatus(_project.SplitAt(Timeline.SelectedClipId, _project.PlayheadSeconds) ? "Clip split at playhead." : "Select a clip and position the playhead inside it before splitting.");
@@ -752,7 +754,6 @@ public partial class MainWindow : Window
         }
     }
     private void Export_Click(object? sender, RoutedEventArgs e) => SetStatus("Export is not implemented yet. No file was created.");
-    private void FileMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use Import Media to choose media files. Project save/load will follow in a later milestone.");
     private void EditMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Edit commands: select, drag, split with Ctrl+K, delete selected clips.");
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
     private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.2 — FFmpeg playback preview. See README for FFmpeg setup and remaining limitations.");
@@ -957,7 +958,21 @@ public partial class MainWindow : Window
 
     private void MainWindow_KeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.Key == Key.K && (e.KeyModifiers & KeyModifiers.Control) != 0) { Split_Click(sender, new RoutedEventArgs()); e.Handled = true; }
+        if (e.Key == Key.S && (e.KeyModifiers & KeyModifiers.Control) != 0)
+        {
+            if ((e.KeyModifiers & KeyModifiers.Shift) != 0) SaveAsProject_Click(sender, new RoutedEventArgs());
+            else SaveProject_Click(sender, new RoutedEventArgs());
+            e.Handled = true;
+        }
+        else if (e.Key == Key.O && (e.KeyModifiers & KeyModifiers.Control) != 0)
+        {
+            OpenProject_Click(sender, new RoutedEventArgs()); e.Handled = true;
+        }
+        else if (e.Key == Key.N && (e.KeyModifiers & KeyModifiers.Control) != 0)
+        {
+            NewProject_Click(sender, new RoutedEventArgs()); e.Handled = true;
+        }
+        else if (e.Key == Key.K && (e.KeyModifiers & KeyModifiers.Control) != 0) { Split_Click(sender, new RoutedEventArgs()); e.Handled = true; }
         else if (e.Key == Key.Delete) { Delete_Click(sender, new RoutedEventArgs()); e.Handled = true; }
         else if (e.Key == Key.Space && e.Source is not TextBox)
         {
