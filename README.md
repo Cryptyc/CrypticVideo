@@ -1,10 +1,10 @@
-# CrypticVideo — Windows GPU-assisted preview milestone 0.6.0
+# CrypticVideo — video export and rendering milestone 0.7.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
 D3D11VA on Windows, with automatic software fallback. Project saving, linked
-editing, thumbnails and waveforms are supported; export and compositing remain
-future milestones.
+editing, thumbnails and waveforms are supported; MP4 offline export now composites video layers
+and mixes timeline audio.
 
 ## Requirements and bundled FFmpeg
 
@@ -103,6 +103,68 @@ ffprobe-checked for stream compatibility and duration before accepting it.
    project should remain untouched.
 9. Simulate a failed save (e.g. read-only folder); the previous project file
    should remain readable.
+
+## MP4 export and rendering (0.7)
+
+Click **Export MP4**, **File → Export Video**, or press **Ctrl+E**. The export
+dialog offers **encoder**, **quality preset**, **video bitrate**, and **resolution**.
+
+- **Encoder:** automatically detects encoders compiled into the bundled
+  FFmpeg. Options may include H.264 software (libx264/OpenH264), HEVC, NVENC,
+  Intel Quick Sync, AMD AMF, Media Foundation, and MPEG-4 Part 2. The LGPL
+  bundle may exclude GPL-only libx264/libx265. Hardware encoders can appear
+  in the list even when the machine lacks the needed GPU/driver.
+- **Quality:** Draft, Standard, High or Maximum. Presets suggest practical
+  H.264-oriented target bitrates based on output resolution.
+- **Bitrate:** editable 0.5–120 Mbps. Changing quality or resolution updates
+  the suggestion; manual values override it for the current export. This is
+  a target encoder bitrate, not a CRF constant-quality setting.
+- **Resolution:** 720p, 1080p or 4K; MP4 at 30 fps with YUV420p video and
+  AAC stereo audio (192 kbps) when the timeline has audio.
+
+Export creates a **complete video composition** from V1/V2/V3, preserving
+clip source-in offsets, trims, splits, rotations, zoom and X/Y positions.
+The black canvas fills timeline gaps. Overlapping video is ordered by track
+(V3 on top) and later starts on the same track. It also renders **A1/A2 mixed
+audio with clip volume**, avoiding duplicate embedded audio from linked
+video/audio pairs. Legacy unlinked video continues contributing embedded
+audio. Audio-only timelines produce a black video with the audio mix.
+
+The window displays a progress bar, encoded time and **Cancel render**.
+FFmpeg writes a temporary MP4 beside the destination and replaces the
+selected file **only on success**. Cancellation or failure leaves the previous
+output and all original media intact. The export dialog is modal, and a
+snapshot ensures the render uses the timeline as it stood when Export opened.
+
+Encoder discovery checks which formats FFmpeg was compiled to support, but
+hardware drivers are only verified when encoding begins. If a hardware
+encoder fails, choose an available software encoder and retry. The current
+export supports up to 256 source clip inputs and 24 hours of timeline. It can
+require substantial resources for 4K or many overlapping layers.
+
+**Current preview difference:** offline export composites video layers and
+mixes audio tracks, whereas the live preview still displays the highest video
+layer and only its source audio. Export does not provide realtime GPU effects
+or zero-copy rendering.
+
+### Manual Windows export checks
+
+1. Import a video/audio clip. Open File → Export Video and verify the detected
+   encoder choices against the bundled FFmpeg's \`-encoders\` output.
+2. Export a five-second edit at 720p, then 1080p. Check MP4 video/AAC audio
+   codecs, resolution, 30 fps, duration and actual bitrate with ffprobe.
+3. Trim a clip and move its start to 5 seconds: the preceding output must be
+   black, and the video must start at the correct source position.
+4. Overlay a V2 clip on V1 with 0.5× zoom, position offset and rotation;
+   confirm picture-in-picture and correct layer order.
+5. Mix delayed A2 music with linked V1/A1 dialogue; verify both are audible
+   with the configured gain, without doubling the video's embedded audio.
+6. Choose Draft/Maximum, type a custom bitrate and verify values are passed
+   into the output. Test an unavailable hardware encoder and retry in software.
+7. Cancel midway through rendering; confirm the prior destination file is
+   untouched and no incomplete .mp4 remains.
+8. Check empty timelines, demo clips and missing media report validation errors.
+9. Save and reopen a project, then export it; compare trims/effects/audio.
 
 ## Windows GPU-assisted video playback (0.6)
 
@@ -408,7 +470,7 @@ not sample-accurate synchronized editing playback.
 
 ## Known limitations
 
-- **No export, transitions or keyframe animation yet.**
+- **No realtime multi-layer compositing, transitions or effect keyframes yet.**
 - Preview currently displays the highest-priority *single* video clip, rather
   than compositing multiple video tracks. It stops at empty timeline gaps.
 - Audio from the currently previewed video is played; independent A1/A2 audio
@@ -422,8 +484,8 @@ not sample-accurate synchronized editing playback.
   running native decoder and advanced caching should replace this later.
 - Timeline thumbnails and waveforms are generated asynchronously; previews may
   initially be empty during decoding and use a bounded in-memory cache.
-- A full compositor, proxy/cache system, GPU preview and audio clock are future
-  milestones.
+- Realtime GPU compositing, a proxy/cache system and a more accurate audio clock
+  are future milestones. Offline MP4 export now composites the full timeline.
 
 ## Verification
 

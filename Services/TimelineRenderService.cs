@@ -1,0 +1,394 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text;
+using System.Text.RegularExpressions;
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+internal sealed record RenderClip(
+    string Name, string SourcePath, int TrackIndex, double Start,
+    double Duration, double SourceIn, ClipEffects Effects, bool IsAudio,
+    bool HasAudio, string LinkGroupId);
+
+/// <summary>
+/// Immutable edit snapshot. Rendering must not chase live timeline objects
+/// while a user trims or moves clips during the export process.
+/// </summary>
+internal sealed record RenderSequence(IReadOnlyList<RenderClip> Clips,
+    double DurationSeconds, int FramesPerSecond);
+
+internal sealed record ExportEncoder(string Name, string Label)
+{
+    public override string ToString() => Label;
+}
+
+internal sealed record ExportSettings(
+    string Destination, string Encoder, int Width, int Height, int VideoBitrateKbps,
+    int AudioBitrateKbps = 192);
+
+internal sealed record RenderProgress(double Fraction, string Detail);
+
+/// <summary>
+/// Turns the complete timeline into an FFmpeg filter graph with top-to-bottom
+/// video overlays and independently positioned/mixed audio clips.
+/// The output is staged beside the destination and moved into place only after
+/// FFmpeg has exited successfully.
+/// </summary>
+internal static class TimelineRenderService
+{
+    private const int MaxInputs = 256;
+    private static readonly (string Name, string Label)[] SupportedVideoEncoders =
+    {
+        ("libx264", "H.264 — x264 (software)"),
+        ("libopenh264", "H.264 — OpenH264 (software)"),
+        ("libx265", "H.265 / HEVC — x265 (software)"),
+        ("mpeg4", "MPEG-4 Part 2 — software compatibility"),
+        ("h264_nvenc", "H.264 — NVIDIA NVENC"),
+        ("hevc_nvenc", "H.265 / HEVC — NVIDIA NVENC"),
+        ("h264_qsv", "H.264 — Intel Quick Sync"),
+        ("hevc_qsv", "H.265 / HEVC — Intel Quick Sync"),
+        ("h264_amf", "H.264 — AMD AMF"),
+        ("hevc_amf", "H.265 / HEVC — AMD AMF"),
+        ("h264_mf", "H.264 — Windows Media Foundation"),
+        ("hevc_mf", "H.265 / HEVC — Windows Media Foundation")
+    };
+
+    public static RenderSequence Capture(EditorProject project)
+    {
+        if (project.Clips.Count == 0)
+            throw new InvalidOperationException("Add media to the timeline before exporting.");
+
+        var assets = project.Media.ToDictionary(m => m.Id, StringComparer.Ordinal);
+        var clips = new List<RenderClip>();
+
+        foreach (var clip in project.Clips)
+        {
+            if (!assets.TryGetValue(clip.MediaId, out var asset))
+                throw new InvalidOperationException(
+                    $"'{clip.Name}' has no imported media source. Remove demo clips before exporting.");
+            if (!File.Exists(asset.FilePath))
+                throw new FileNotFoundException(
+                    $"Source media '{asset.Name}' is offline. Relink it before exporting.",
+                    asset.FilePath);
+            if (!double.IsFinite(clip.Start) || clip.Start < 0 ||
+                !double.IsFinite(clip.Duration) || clip.Duration <= 0 ||
+                !double.IsFinite(clip.SourceIn) || clip.SourceIn < 0 ||
+                clip.SourceIn + clip.Duration > asset.DurationSeconds + 0.05)
+                throw new InvalidOperationException(
+                    $"Clip '{clip.Name}' extends outside its source media. Trim or relink it.");
+            if (clip.IsAudio && !asset.HasAudio || !clip.IsAudio && !asset.HasVideo)
+                throw new InvalidOperationException($"Clip '{clip.Name}' has an incompatible media stream.");
+
+            clips.Add(new RenderClip(clip.Name, Path.GetFullPath(asset.FilePath),
+                clip.TrackIndex, clip.Start, clip.Duration, clip.SourceIn,
+                clip.GetEffects(), clip.IsAudio, asset.HasAudio, clip.LinkGroupId));
+        }
+
+        if (clips.Count > MaxInputs)
+            throw new InvalidOperationException(
+                $"This export has {clips.Count} clips. The current renderer supports up to {MaxInputs} media inputs.");
+
+        var duration = clips.Max(c => c.Start + c.Duration);
+        if (!double.IsFinite(duration) || duration <= 0 || duration > 24 * 3600)
+            throw new InvalidOperationException("Timeline export duration must be between 0 and 24 hours.");
+        return new RenderSequence(clips.ToArray(), duration, project.FrameRate);
+    }
+
+    public static async Task<IReadOnlyList<ExportEncoder>> DetectEncodersAsync(
+        CancellationToken cancellationToken = default)
+    {
+        var info = new ProcessStartInfo
+        {
+            FileName = FfmpegMediaService.FindTool("ffmpeg"),
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        info.ArgumentList.Add("-hide_banner");
+        info.ArgumentList.Add("-encoders");
+
+        using var process = Process.Start(info) ??
+            throw new InvalidOperationException("Could not inspect the bundled FFmpeg encoders.");
+        using var registration = cancellationToken.Register(() => FfmpegMediaService.Kill(process));
+        var stdout = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        var stderr = process.StandardError.ReadToEndAsync(cancellationToken);
+        await process.WaitForExitAsync(cancellationToken);
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var line in (await stdout).Split('\n'))
+        {
+            // Examples: " V....D libx264 ..." and " V.S... mpeg4 ...".
+            var match = Regex.Match(line, @"^\s*V[.A-Z]{5}\s+(?<encoder>[a-zA-Z0-9_]+)\b");
+            if (match.Success) names.Add(match.Groups["encoder"].Value);
+        }
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException($"FFmpeg encoder discovery failed: {(await stderr).Trim()}");
+
+        return SupportedVideoEncoders.Where(p => names.Contains(p.Name))
+            .Select(p => new ExportEncoder(p.Name, p.Label)).ToArray();
+    }
+
+    public static int RecommendedBitrateKbps(int width, int height, int quality)
+    {
+        // These are practical H.264-oriented targets, not a claim that each
+        // encoder will deliver identical subjective or objective quality.
+        int[] standard1080 = { 4000, 8000, 14000, 24000 };
+        var preset = Math.Clamp(quality, 0, standard1080.Length - 1);
+        var pixelsRatio = width * (double)height / (1920 * 1080);
+        return (int)Math.Round(standard1080[preset] * Math.Pow(pixelsRatio, 0.8) / 100) * 100;
+    }
+
+    public static void ValidateSettings(RenderSequence sequence, ExportSettings settings)
+    {
+        if (settings.Width is not (1280 or 1920 or 3840) ||
+            settings.Height != settings.Width * 9 / 16)
+            throw new ArgumentException("Choose a supported 16:9 output resolution.");
+        if (settings.VideoBitrateKbps is < 500 or > 120000 ||
+            settings.AudioBitrateKbps is < 64 or > 320)
+            throw new ArgumentException("Video bitrate must be 0.5–120 Mbps and audio 64–320 kbps.");
+        if (!SupportedVideoEncoders.Any(e => e.Name == settings.Encoder))
+            throw new ArgumentException("Unsupported video encoder.");
+        if (!Path.GetExtension(settings.Destination).Equals(".mp4", StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException("The output must be an .mp4 file.");
+        var output = Path.GetFullPath(settings.Destination);
+        if (sequence.Clips.Any(c => string.Equals(
+                c.SourcePath, output, StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("Cannot export over a source video or audio file.");
+    }
+
+    /// <summary>Uses a filter-script file to avoid Windows' command-line limit.</summary>
+    public static string BuildFilterGraph(RenderSequence sequence, ExportSettings settings)
+    {
+        var output = new StringBuilder();
+        var seconds = Number(sequence.DurationSeconds);
+        output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds},format=rgba[base0];");
+
+        // V1 (track 2) behind V2 (1) behind V3 (0). Later clips on the same
+        // track are drawn after earlier clips, matching the preview priority.
+        var sorted = sequence.Clips.Select((clip, index) => (clip, index))
+            .Where(item => !item.clip.IsAudio)
+            .OrderByDescending(item => item.clip.TrackIndex)
+            .ThenBy(item => item.clip.Start)
+            .ThenBy(item => item.index)
+            .ToArray();
+
+        for (var layer = 0; layer < sorted.Length; layer++)
+        {
+            var (clip, index) = sorted[layer];
+            var angle = Number(Math.Clamp(clip.Effects.RotationDegrees, -180, 180) * Math.PI / 180);
+            var zoom = Number(Math.Clamp(clip.Effects.Zoom, .25, 4));
+            var scale = settings.Width / (double)FfmpegMediaService.PreviewWidth;
+            var x = Number(clip.Effects.PositionX * scale);
+            var y = Number(clip.Effects.PositionY * scale);
+
+            output.Append($"[{index}:v:0]trim=duration={Number(clip.Duration)},setpts=PTS-STARTPTS,");
+            output.Append($"fps={sequence.FramesPerSecond},");
+            output.Append($"scale={settings.Width}:{settings.Height}:force_original_aspect_ratio=decrease,setsar=1,format=rgba");
+            if (clip.Effects.HasVideoTransform)
+            {
+                if (Math.Abs(clip.Effects.RotationDegrees) > .0001)
+                    output.Append($",rotate=a={angle}:ow=rotw({angle}):oh=roth({angle}):c=none");
+                if (Math.Abs(clip.Effects.Zoom - 1) > .0001)
+                    output.Append($",scale=w=trunc(iw*{zoom}):h=trunc(ih*{zoom})");
+            }
+            output.Append($",setpts=PTS+{Number(clip.Start)}/TB[video{layer}];");
+            output.Append($"[base{layer}][video{layer}]overlay=x=(W-w)/2+({x}):y=(H-h)/2+({y}):");
+            output.Append($"format=auto:repeatlast=0:eof_action=pass[base{layer + 1}];");
+        }
+        output.Append($"[base{sorted.Length}]format=yuv420p[vout];");
+
+        // Linked pairs must not play their source audio twice. If a video has
+        // a linked audio clip, only that A1/A2 clip contributes to the mix.
+        // Legacy/unlinked video clips still export their embedded source audio.
+        var audio = sequence.Clips.Select((clip, index) => (clip, index))
+            .Where(item => item.clip.HasAudio && (
+                item.clip.IsAudio ||
+                string.IsNullOrEmpty(item.clip.LinkGroupId) ||
+                !sequence.Clips.Any(other => other.IsAudio &&
+                    other.LinkGroupId == item.clip.LinkGroupId)))
+            .ToArray();
+
+        for (var n = 0; n < audio.Length; n++)
+        {
+            var (clip, index) = audio[n];
+            var delayMs = Math.Max(0L, (long)Math.Round(clip.Start * 1000));
+            output.Append($"[{index}:a:0]atrim=duration={Number(clip.Duration)},asetpts=PTS-STARTPTS,");
+            output.Append($"aresample=48000,aformat=channel_layouts=stereo,");
+            output.Append($"volume={Number(Math.Clamp(clip.Effects.VolumeDb, -60, 12))}dB,");
+            output.Append($"adelay={delayMs}:all=1[audio{n}];");
+        }
+        if (audio.Length > 1)
+        {
+            for (var i = 0; i < audio.Length; i++) output.Append($"[audio{i}]");
+            output.Append($"amix=inputs={audio.Length}:duration=longest:normalize=0,");
+            output.Append($"alimiter=limit=0.95:level=0:latency=1,");
+            output.Append($"atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
+        }
+        else if (audio.Length == 1)
+        {
+            output.Append($"[audio0]alimiter=limit=0.95:level=0:latency=1,atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
+        }
+        else
+        {
+            // Remove the final separator when there is no audio filter.
+            output.Length -= 1;
+        }
+        return output.ToString();
+    }
+
+    public static bool HasAudio(RenderSequence sequence) => sequence.Clips.Any(clip =>
+        clip.HasAudio && (clip.IsAudio ||
+            string.IsNullOrEmpty(clip.LinkGroupId) ||
+            !sequence.Clips.Any(other => other.IsAudio && other.LinkGroupId == clip.LinkGroupId)));
+
+    public static async Task RenderAsync(RenderSequence sequence, ExportSettings settings,
+        IProgress<RenderProgress>? progress, CancellationToken token)
+    {
+        ValidateSettings(sequence, settings);
+        var encoderSet = await DetectEncodersAsync(token);
+        if (!encoderSet.Any(e => e.Name == settings.Encoder))
+            throw new InvalidOperationException(
+                $"The bundled FFmpeg build doesn't include encoder '{settings.Encoder}'. Choose another encoder.");
+
+        var destination = Path.GetFullPath(settings.Destination);
+        var outputDirectory = Path.GetDirectoryName(destination)!;
+        Directory.CreateDirectory(outputDirectory);
+        var temporaryFile = Path.Combine(outputDirectory,
+            $".crypticvideo-{Guid.NewGuid():N}.mp4");
+        var filterScript = Path.Combine(Path.GetTempPath(),
+            $"crypticvideo-render-{Guid.NewGuid():N}.txt");
+
+        try
+        {
+            await File.WriteAllTextAsync(filterScript, BuildFilterGraph(sequence, settings), token);
+
+            var info = new ProcessStartInfo
+            {
+                FileName = FfmpegMediaService.FindTool("ffmpeg"),
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            };
+            foreach (var arg in new[] { "-hide_banner", "-loglevel", "error",
+                "-nostdin", "-stats_period", "0.3", "-progress", "pipe:1" })
+                info.ArgumentList.Add(arg);
+
+            // Each clip is its own input. Pre-input seek/limit prevents reading
+            // the full source for a trim late in a long recording.
+            foreach (var clip in sequence.Clips)
+            {
+                foreach (var arg in new[] { "-ss", Number(clip.SourceIn),
+                    "-t", Number(clip.Duration), "-i", clip.SourcePath })
+                    info.ArgumentList.Add(arg);
+            }
+
+            foreach (var arg in new[] {
+                "-filter_complex_script", filterScript,
+                "-map", "[vout]" })
+                info.ArgumentList.Add(arg);
+            if (HasAudio(sequence))
+            {
+                info.ArgumentList.Add("-map");
+                info.ArgumentList.Add("[aout]");
+            }
+            else info.ArgumentList.Add("-an");
+
+            foreach (var arg in new[] { "-c:v", settings.Encoder,
+                "-b:v", settings.VideoBitrateKbps.ToString(CultureInfo.InvariantCulture) + "k",
+                "-pix_fmt", "yuv420p", "-r", sequence.FramesPerSecond.ToString(),
+                "-t", Number(sequence.DurationSeconds) })
+                info.ArgumentList.Add(arg);
+
+            if (HasAudio(sequence))
+            {
+                foreach (var arg in new[] { "-c:a", "aac", "-b:a",
+                    settings.AudioBitrateKbps.ToString(CultureInfo.InvariantCulture) + "k",
+                    "-ar", "48000", "-ac", "2" })
+                    info.ArgumentList.Add(arg);
+            }
+
+            foreach (var arg in new[] { "-movflags", "+faststart", "-y", temporaryFile })
+                info.ArgumentList.Add(arg);
+
+            progress?.Report(new RenderProgress(0, "Starting FFmpeg renderer…"));
+            using var process = Process.Start(info) ??
+                throw new InvalidOperationException("Unable to launch FFmpeg renderer.");
+            using var cancellation = token.Register(() => FfmpegMediaService.Kill(process));
+            var errors = ReadErrorsAsync(process.StandardError);
+            var reporting = ReadProgressAsync(process.StandardOutput,
+                sequence.DurationSeconds, progress);
+
+            try
+            {
+                await process.WaitForExitAsync(token);
+                await Task.WhenAll(errors, reporting);
+                token.ThrowIfCancellationRequested();
+                if (process.ExitCode != 0)
+                    throw new InvalidOperationException(
+                        $"FFmpeg export failed (exit {process.ExitCode}): {await errors}");
+
+                var file = new FileInfo(temporaryFile);
+                if (!file.Exists || file.Length == 0)
+                    throw new InvalidOperationException("FFmpeg reported success but produced an empty output.");
+                File.Move(temporaryFile, destination, overwrite: true);
+                progress?.Report(new RenderProgress(1, "Render complete."));
+            }
+            finally
+            {
+                FfmpegMediaService.Kill(process);
+                try { await Task.WhenAll(errors, reporting); } catch (IOException) { }
+            }
+        }
+        finally
+        {
+            // A canceled or failed render never overwrites a previously
+            // completed video, and does not leave half-written MP4 files.
+            TryDelete(temporaryFile);
+            TryDelete(filterScript);
+        }
+    }
+
+    private static async Task<string> ReadErrorsAsync(StreamReader stderr)
+    {
+        var lines = new Queue<string>();
+        string? line;
+        while ((line = await stderr.ReadLineAsync()) is not null)
+        {
+            if (lines.Count >= 30) lines.Dequeue();
+            lines.Enqueue(line);
+        }
+        return string.Join(Environment.NewLine, lines).Trim();
+    }
+
+    private static async Task ReadProgressAsync(StreamReader stdout,
+        double duration, IProgress<RenderProgress>? progress)
+    {
+        string? line;
+        while ((line = await stdout.ReadLineAsync()) is not null)
+        {
+            if (!line.StartsWith("out_time=", StringComparison.Ordinal)) continue;
+            if (!TimeSpan.TryParse(line[9..], CultureInfo.InvariantCulture, out var outTime))
+                continue;
+            var seconds = Math.Max(0, outTime.TotalSeconds);
+            var fraction = Math.Clamp(seconds / duration, 0, 0.999);
+            var current = TimeSpan.FromSeconds(seconds)
+                .ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture);
+            var total = TimeSpan.FromSeconds(duration)
+                .ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture);
+            progress?.Report(new RenderProgress(fraction,
+                $"Encoding {current} / {total}"));
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { if (File.Exists(path)) File.Delete(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private static string Number(double value) =>
+        value.ToString("0.######", CultureInfo.InvariantCulture);
+}
