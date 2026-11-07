@@ -8,6 +8,7 @@ public sealed class MediaAsset
     public string FilePath { get; init; } = "";
     public string Name => Path.GetFileName(FilePath);
     public string Kind => Path.GetExtension(FilePath).ToUpperInvariant().TrimStart('.');
+    public bool IsStillImage => GraphicOverlayService.IsImageFile(FilePath);
     public bool IsMissing => !File.Exists(FilePath);
     public double DurationSeconds { get; init; }
     public bool HasVideo { get; init; }
@@ -48,6 +49,29 @@ public enum ClipEffectPreset
     Blur,
     Sharpen
 }
+
+/// <summary>Non-destructive title/lower-third data, embedded directly in a project.</summary>
+public enum TitleLayout { Center, LowerThird, Top }
+
+/// <summary>
+/// Font size and anchors are expressed in a 1920x1080 title canvas. Clip
+/// transform, opacity and fade envelopes are handled by the normal renderer.
+/// Immutable so Undo and clipboard snapshots cannot share editable state.
+/// </summary>
+public sealed record TitleGraphic(
+    string Text = "Your title",
+    string FontFamily = "Arial",
+    double FontSize = 92,
+    bool Bold = true,
+    string Color = "#FFFFFFFF",
+    string OutlineColor = "#D9000000",
+    double OutlineWidth = 4,
+    string ShadowColor = "#99000000",
+    double ShadowX = 5,
+    double ShadowY = 6,
+    double ShadowBlur = 3,
+    TitleLayout Layout = TitleLayout.Center,
+    string PanelColor = "#AA101726");
 
 public enum ClipKeyframeProperty
 {
@@ -101,6 +125,7 @@ public sealed class TimelineClip
     public double SourceIn { get; set; }
     public bool IsAudio { get; init; }
     public string LinkGroupId { get; set; } = "";
+    public TitleGraphic? Title { get; set; }
 
     // Properties are non-destructive and belong to each timeline instance.
     // Splitting copies them into both resulting clip segments.
@@ -210,7 +235,7 @@ public sealed class TimelineClip
         {
             Name = Name, MediaId = MediaId, TrackIndex = TrackIndex,
             Start = start, Duration = duration, SourceIn = sourceIn, IsAudio = IsAudio,
-            LinkGroupId = LinkGroupId,
+            LinkGroupId = LinkGroupId, Title = Title,
             RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             EffectPreset = EffectPreset, Opacity = Opacity,
@@ -289,7 +314,7 @@ public sealed class EditorProject
             MediaId = asset.Id,
             TrackIndex = track,
             Start = placement,
-            Duration = asset.DurationSeconds,
+            Duration = asset.IsStillImage ? 5 : asset.DurationSeconds,
             IsAudio = audioTrack
         };
         Clips.Add(clip);
@@ -315,6 +340,23 @@ public sealed class EditorProject
             audio.LinkGroupId = group;
         }
         return primary;
+    }
+
+    public TimelineClip AddTitle(TitleGraphic graphic, int track = 0,
+        double? start = null)
+    {
+        if (track is < 0 or > 2)
+            throw new ArgumentOutOfRangeException(nameof(track));
+        var last = Clips.Where(c => c.TrackIndex == track)
+            .Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max();
+        var clip = new TimelineClip
+        {
+            Name = graphic.Layout == TitleLayout.LowerThird ? "Lower third" : "Title",
+            TrackIndex = track, Start = Math.Max(0, start ?? last),
+            Duration = 5, Title = graphic
+        };
+        Clips.Add(clip);
+        return clip;
     }
 
     public bool SplitAt(string? selectedClipId, double time)
