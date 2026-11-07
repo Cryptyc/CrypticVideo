@@ -1,4 +1,3 @@
-using System.Buffers.Binary;
 using System.Diagnostics;
 using CrypticVideo.Models;
 
@@ -111,8 +110,8 @@ internal static class TimelineMediaDecoder
                         continue;
                     }
 
-                    Span<byte> sampleBytes = stackalloc byte[2] { low, pcm[i] };
-                    var amplitude = Math.Abs((int)BinaryPrimitives.ReadInt16LittleEndian(sampleBytes));
+                    var sample = unchecked((short)(low | (pcm[i] << 8)));
+                    var amplitude = Math.Abs((int)sample);
                     haveByte = false;
                     if (amplitude > maximum) maximum = amplitude;
                     if (++samplesInBucket == SamplesPerPeak)
