@@ -180,22 +180,21 @@ public sealed class TimelineClip
         Keyframes.Clear();
     }
 
-    public TimelineClip Copy(double start, double duration, double sourceIn) => new TimelineClip
+    public TimelineClip Copy(double start, double duration, double sourceIn)
     {
-        Name = Name, MediaId = MediaId, TrackIndex = TrackIndex,
-        Start = start, Duration = duration, SourceIn = sourceIn, IsAudio = IsAudio,
-        LinkGroupId = LinkGroupId,
-        RotationDegrees = RotationDegrees, Zoom = Zoom,
-        PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
-        EffectPreset = EffectPreset, Opacity = Opacity,
-        VideoTransition = VideoTransition, VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,
-        AudioTransition = AudioTransition, AudioFadeIn = AudioFadeIn, AudioFadeOut = AudioFadeOut
-    }.CopyKeyframesFrom(this);
-
-    private TimelineClip CopyKeyframesFrom(TimelineClip source)
-    {
-        Keyframes.AddRange(source.Keyframes);
-        return this;
+        var copy = new TimelineClip
+        {
+            Name = Name, MediaId = MediaId, TrackIndex = TrackIndex,
+            Start = start, Duration = duration, SourceIn = sourceIn, IsAudio = IsAudio,
+            LinkGroupId = LinkGroupId,
+            RotationDegrees = RotationDegrees, Zoom = Zoom,
+            PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
+            EffectPreset = EffectPreset, Opacity = Opacity,
+            VideoTransition = VideoTransition, VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,
+            AudioTransition = AudioTransition, AudioFadeIn = AudioFadeIn, AudioFadeOut = AudioFadeOut
+        };
+        copy.Keyframes.AddRange(Keyframes);
+        return copy;
     }
 
     public void ClampTransitionsToDuration(double duration)
