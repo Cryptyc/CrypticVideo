@@ -180,12 +180,24 @@ public class TimelineView : Control
                 if (transitionActive)
                 {
                     if (fadeIn > 0)
+                    {
+                        var incomingWidth = Math.Min(w, fadeIn * Pps);
                         context.FillRectangle(_fadeBrush,
-                            new Rect(x, y + 22, Math.Min(w, fadeIn * Pps), TrackHeight - 36));
+                            new Rect(x, y + 22, incomingWidth, TrackHeight - 36));
+                        context.DrawLine(new Pen(_fadeHandleBrush, 1.2),
+                            new Point(x, y + TrackHeight - 16),
+                            new Point(x + incomingWidth, y + 22));
+                    }
                     if (fadeOut > 0)
+                    {
+                        var outgoingWidth = Math.Min(w, fadeOut * Pps);
                         context.FillRectangle(_fadeBrush,
-                            new Rect(Math.Max(x, x + w - fadeOut * Pps), y + 22,
-                                Math.Min(w, fadeOut * Pps), TrackHeight - 36));
+                            new Rect(x + w - outgoingWidth, y + 22,
+                                outgoingWidth, TrackHeight - 36));
+                        context.DrawLine(new Pen(_fadeHandleBrush, 1.2),
+                            new Point(x + w - outgoingWidth, y + 22),
+                            new Point(x + w, y + TrackHeight - 16));
+                    }
                 }
                 // The inspector's active property decides which keyframe
                 // lane is editable. Diamonds stay large enough to grab at
