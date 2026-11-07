@@ -235,18 +235,14 @@ public sealed class TimelineClip
     /// right-hand keyframes to their new clip-relative time origin.</summary>
     public void KeepKeyframesInRange(double from, double to)
     {
-        var valuesAtStart = Enum.GetValues<ClipKeyframeProperty>()
-            .Where(p => Keyframes.Any(k => k.Property == p))
-            .ToDictionary(p => p, p => EffectValue(p, from));
-        var valuesAtEnd = Enum.GetValues<ClipKeyframeProperty>()
-            .Where(p => Keyframes.Any(k => k.Property == p))
-            .ToDictionary(p => p, p => EffectValue(p, to));
-        var selected = Keyframes.Where(k => k.Time >= from && k.Time <= to)
-            .Select(k => k with { Time = k.Time - from }).ToArray();
+        var original = Keyframes.ToArray();
+        var effects = GetEffects();
+        var rebased = Enum.GetValues<ClipKeyframeProperty>()
+            .SelectMany(property => ClipKeyframeMath.CropAndRebase(
+                effects, original, property, from, to))
+            .OrderBy(k => k.Time).ToArray();
         Keyframes.Clear();
-        Keyframes.AddRange(selected);
-        foreach (var (property, value) in valuesAtStart) SetKeyframe(property, 0, value);
-        foreach (var (property, value) in valuesAtEnd) SetKeyframe(property, to - from, value);
+        Keyframes.AddRange(rebased);
     }
 }
 
