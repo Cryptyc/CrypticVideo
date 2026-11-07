@@ -23,6 +23,7 @@ public partial class MainWindow : Window
     private EditorProject _project = new();
     private readonly TimelineEditHistory _editHistory = new();
     private TimelineState? _pendingEdit;
+    private TimelineClipState[] _clipClipboard = Array.Empty<TimelineClipState>();
     private bool _replayingEdit;
     private readonly DispatcherTimer _effectHistoryTimer = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private string? _projectPath;
@@ -325,6 +326,7 @@ public partial class MainWindow : Window
         _effectHistoryTimer.Stop();
         _pendingEdit = null;
         _editHistory.Clear();
+        _clipClipboard = Array.Empty<TimelineClipState>();
         _loadingProject = true;
         try
         {
@@ -621,6 +623,51 @@ public partial class MainWindow : Window
             QueueStillPreview();
         }
         SetStatus(changed ? success : failure);
+    }
+
+    private void CopyClips_Click(object? sender, RoutedEventArgs e)
+    {
+        var clips = TimelineEditing.WithLinkedClips(_project, Timeline.SelectedClipIds);
+        _clipClipboard = clips.Select(TimelineClipState.Capture).ToArray();
+        SetStatus(_clipClipboard.Length == 0 ? "Select clips to copy." :
+            $"Copied {_clipClipboard.Length} clip(s) for pasting in this project.");
+    }
+
+    private void PasteClips_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_clipClipboard.Length == 0) { SetStatus("Copy timeline clips before pasting."); return; }
+        if (_clipClipboard.Any(clip => !string.IsNullOrEmpty(clip.MediaId) &&
+            !_project.Media.Any(m => m.Id == clip.MediaId)))
+        {
+            SetStatus("Copied source media is not available in this project.");
+            return;
+        }
+
+        BeginEdit();
+        var origin = _clipClipboard.Min(c => c.Start);
+        var offset = TimelineEditing.Quantize(_project, _project.PlayheadSeconds) - origin;
+        var newGroups = _clipClipboard.Where(c => !string.IsNullOrEmpty(c.LinkGroupId))
+            .Select(c => c.LinkGroupId).Distinct(StringComparer.Ordinal)
+            .ToDictionary(id => id, _ => Guid.NewGuid().ToString("N"));
+        var newIds = new List<string>();
+
+        foreach (var state in _clipClipboard)
+        {
+            var id = Guid.NewGuid().ToString("N");
+            var moved = state with
+            {
+                Id = id,
+                LinkGroupId = !string.IsNullOrEmpty(state.LinkGroupId) ?
+                    newGroups[state.LinkGroupId] : "",
+                Start = Math.Max(0, state.Start + offset)
+            };
+            _project.Clips.Add(moved.Restore());
+            newIds.Add(id);
+        }
+        Timeline.SelectClips(newIds);
+        CommitEdit();
+        QueueStillPreview();
+        SetStatus($"Pasted {newIds.Count} clip(s) at the playhead, with independent link groups.");
     }
 
     private void SelectAllClips_Click(object? sender, RoutedEventArgs e)
@@ -1529,6 +1576,8 @@ public partial class MainWindow : Window
             else Undo_Click(sender, new RoutedEventArgs());
         }
         else if (ctrl && e.Key == Key.Y) Redo_Click(sender, new RoutedEventArgs());
+        else if (ctrl && e.Key == Key.C) CopyClips_Click(sender, new RoutedEventArgs());
+        else if (ctrl && e.Key == Key.V) PasteClips_Click(sender, new RoutedEventArgs());
         else if (ctrl && e.Key == Key.A) SelectAllClips_Click(sender, new RoutedEventArgs());
         else if (ctrl && e.Key == Key.L)
         {
