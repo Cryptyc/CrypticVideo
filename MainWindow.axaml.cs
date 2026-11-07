@@ -1399,7 +1399,12 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() =>
             {
                 if (_closing || token.IsCancellationRequested) return;
-                if (VideoAt(_project.PlayheadSeconds)?.Clip.Id != changedId) return;
+                var active = VideoAt(_project.PlayheadSeconds)?.Clip;
+                var changed = _project.Clips.FirstOrDefault(c => c.Id == changedId);
+                if (active is null || changed is null) return;
+                if (active.Id != changedId &&
+                    (string.IsNullOrEmpty(active.LinkGroupId) ||
+                     active.LinkGroupId != changed.LinkGroupId)) return;
                 if (_playingRequested) PlayCurrentSegment();
                 else QueueStillPreview();
             });
@@ -1726,8 +1731,24 @@ public partial class MainWindow : Window
         }
         try
         {
-            _activePlaybackGeneration = _player.Play(asset, source, available, _project.PlayheadSeconds,
-                clip.GetEffectsAt(_project.PlayheadSeconds - clip.Start));
+            // The preview's separate video decoder runs the complete curve
+            // from the playhead forward, while the linked A1/A2 instance
+            // supplies the embedded source's audio automation when aligned.
+            var pairedAudio = string.IsNullOrEmpty(clip.LinkGroupId) ? null :
+                _project.Clips.FirstOrDefault(c => c.IsAudio &&
+                    c.LinkGroupId == clip.LinkGroupId &&
+                    Math.Abs(c.Start - clip.Start) < 1.0 / _project.FrameRate &&
+                    Math.Abs(c.SourceIn - clip.SourceIn) < 1.0 / _project.FrameRate);
+            var audioClip = pairedAudio ?? clip;
+            var localOffset = Math.Clamp(_project.PlayheadSeconds - clip.Start, 0, clip.Duration);
+            var animation = new PreviewAnimation(
+                clip.GetEffects(), clip.Keyframes.ToArray(), localOffset, clip.Duration,
+                clip.VideoTransition, clip.VideoFadeIn, clip.VideoFadeOut,
+                audioClip.GetEffects(),
+                audioClip.Keyframes.Where(k => k.Property == ClipKeyframeProperty.VolumeDb).ToArray(),
+                audioClip.AudioTransition, audioClip.AudioFadeIn, audioClip.AudioFadeOut);
+            _activePlaybackGeneration = _player.Play(asset, source, available,
+                _project.PlayheadSeconds, clip.GetEffectsAt(localOffset), animation);
             SetStatus($"Opening {asset.Name} via FFmpeg ({(_player.DecodeMode == PreviewDecodeMode.Auto ? "GPU Auto" : "software")}).");
             if (_viewerDetail is not null)
                 _viewerDetail.Text = $"Opening decoder • {asset.Width} × {asset.Height} source";
