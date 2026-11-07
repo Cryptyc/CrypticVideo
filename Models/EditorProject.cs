@@ -4,17 +4,18 @@ namespace CrypticVideo.Models;
 
 public sealed class MediaAsset
 {
-    public string Id { get; } = Guid.NewGuid().ToString("N");
+    public string Id { get; init; } = Guid.NewGuid().ToString("N");
     public string FilePath { get; init; } = "";
     public string Name => Path.GetFileName(FilePath);
     public string Kind => Path.GetExtension(FilePath).ToUpperInvariant().TrimStart('.');
+    public bool IsMissing => !File.Exists(FilePath);
     public double DurationSeconds { get; init; }
     public bool HasVideo { get; init; }
     public bool HasAudio { get; init; }
     public int Width { get; init; }
     public int Height { get; init; }
     public double FramesPerSecond { get; init; }
-    public override string ToString() => $"{Name}  •  {DurationSeconds:0.00}s";
+    public override string ToString() => $"{Name}  •  {DurationSeconds:0.00}s{(IsMissing ? "  •  MISSING" : "")}";
 }
 
 /// <summary>
@@ -37,7 +38,7 @@ public sealed record ClipEffects(
 
 public sealed class TimelineClip
 {
-    public string Id { get; } = Guid.NewGuid().ToString("N");
+    public string Id { get; init; } = Guid.NewGuid().ToString("N");
     public string Name { get; init; } = "";
     public string MediaId { get; init; } = "";
     public int TrackIndex { get; set; }
@@ -81,7 +82,7 @@ public sealed class EditorProject
     public double PlayheadSeconds { get; set; }
     public double ZoomPixelsPerSecond { get; set; } = 24;
     public int FrameRate { get; } = 30;
-    public string ProjectName { get; } = "Untitled Project";
+    public string ProjectName { get; set; } = "Untitled Project";
 
     public void AddImportedMedia(MediaAsset asset)
     {
