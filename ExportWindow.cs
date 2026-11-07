@@ -1,0 +1,347 @@
+using System.Globalization;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Platform.Storage;
+using Avalonia.Threading;
+using CrypticVideo.Services;
+
+namespace CrypticVideo;
+
+/// <summary>
+/// Export setup and render progress in one modal dialog. Encoders are queried
+/// from the installed/bundled FFmpeg executable, so LGPL-only bundles do not
+/// advertise encoders such as libx264 unless they actually contain them.
+/// </summary>
+internal sealed class ExportWindow : Window
+{
+    private readonly RenderSequence _sequence;
+    private readonly string _projectName;
+    private readonly ComboBox _encoder;
+    private readonly ComboBox _resolution;
+    private readonly ComboBox _quality;
+    private readonly TextBox _bitrate;
+    private readonly ProgressBar _progressBar;
+    private readonly TextBlock _progressText;
+    private readonly TextBlock _estimateText;
+    private readonly Button _startButton;
+    private readonly Button _cancelButton;
+    private CancellationTokenSource? _renderCancellation;
+    private bool _busy;
+    private bool _finished;
+    public string? ExportedPath { get; private set; }
+
+    private static readonly (int Width, int Height, string Label)[] Resolutions =
+    {
+        (1280, 720, "HD — 1280 × 720"),
+        (1920, 1080, "Full HD — 1920 × 1080"),
+        (3840, 2160, "4K — 3840 × 2160")
+    };
+
+    private static readonly string[] QualityNames =
+    {
+        "Draft — smaller files", "Standard — balanced",
+        "High — detailed video", "Maximum — larger files"
+    };
+
+    public ExportWindow(RenderSequence sequence, string projectName)
+    {
+        _sequence = sequence;
+        _projectName = projectName;
+        Title = "Export Video — CrypticVideo";
+        Width = 580;
+        Height = 525;
+        MinWidth = 525;
+        CanResize = false;
+        WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        Background = Brush.Parse("#171B24");
+
+        var body = new StackPanel
+        {
+            Spacing = 13, Margin = new Thickness(22, 18, 22, 20)
+        };
+        body.Children.Add(new TextBlock
+        {
+            Text = "RENDER VIDEO",
+            Foreground = Brush.Parse("#E2E9F6"),
+            FontWeight = FontWeight.Bold, FontSize = 17
+        });
+        body.Children.Add(new TextBlock
+        {
+            Text = $"Complete timeline • {sequence.Clips.Count} clips • " +
+                   $"{TimeSpan.FromSeconds(sequence.DurationSeconds):hh\:mm\:ss} • " +
+                   $"{sequence.FramesPerSecond} fps",
+            Foreground = Brush.Parse("#91A0B7"), FontSize = 11
+        });
+
+        _encoder = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch,
+            IsEnabled = false, PlaceholderText = "Detecting available FFmpeg encoders…" };
+        body.Children.Add(Field("Video encoder", _encoder));
+
+        _resolution = new ComboBox
+        {
+            ItemsSource = Resolutions.Select(r => r.Label).ToArray(),
+            SelectedIndex = 1, HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        body.Children.Add(Field("Output resolution", _resolution));
+
+        _quality = new ComboBox
+        {
+            ItemsSource = QualityNames,
+            SelectedIndex = 1, HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        body.Children.Add(Field("Quality preset", _quality));
+
+        _bitrate = new TextBox
+        {
+            Watermark = "Video bitrate in Mbps",
+            Text = "8", FontSize = 12
+        };
+        body.Children.Add(Field("Video bitrate (Mbps)", _bitrate));
+
+        _estimateText = new TextBlock
+        {
+            Foreground = Brush.Parse("#8598B2"), FontSize = 11,
+            TextWrapping = TextWrapping.Wrap
+        };
+        body.Children.Add(_estimateText);
+        body.Children.Add(new TextBlock
+        {
+            Text = "Quality presets suggest a bitrate; you can type your own. " +
+                   "The selected encoder determines the video format. " +
+                   "Audio is AAC at 192 kbps. Export includes all timeline video layers " +
+                   "and independently mixed audio tracks.",
+            Foreground = Brush.Parse("#8C9AB0"), FontSize = 11,
+            TextWrapping = TextWrapping.Wrap, LineHeight = 16
+        });
+
+        _progressBar = new ProgressBar
+        {
+            Minimum = 0, Maximum = 100, Value = 0,
+            Height = 14, IsVisible = false
+        };
+        body.Children.Add(_progressBar);
+        _progressText = new TextBlock
+        {
+            Foreground = Brush.Parse("#A8BCE0"), FontSize = 11,
+            TextWrapping = TextWrapping.Wrap, Text = ""
+        };
+        body.Children.Add(_progressText);
+
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 10, Margin = new Thickness(0, 7, 0, 0)
+        };
+        _cancelButton = new Button { Content = "Close", MinWidth = 100 };
+        _startButton = new Button { Content = "Export MP4…", MinWidth = 138,
+            IsEnabled = false };
+        _startButton.Click += Start_Click;
+        _cancelButton.Click += Cancel_Click;
+        buttons.Children.Add(_cancelButton);
+        buttons.Children.Add(_startButton);
+        body.Children.Add(buttons);
+        Content = new ScrollViewer { Content = body };
+
+        _resolution.SelectionChanged += (_, _) => UpdateRecommendedBitrate();
+        _quality.SelectionChanged += (_, _) => UpdateRecommendedBitrate();
+        _bitrate.PropertyChanged += (_, args) =>
+        {
+            if (args.Property == TextBox.TextProperty) UpdateEstimate();
+        };
+        Opened += async (_, _) => await DiscoverEncodersAsync();
+        Closing += (_, _) =>
+        {
+            if (_busy) _renderCancellation?.Cancel();
+        };
+        UpdateRecommendedBitrate();
+    }
+
+    private static Control Field(string title, Control control)
+    {
+        var stack = new StackPanel { Spacing = 5 };
+        stack.Children.Add(new TextBlock
+        {
+            Text = title, Foreground = Brush.Parse("#CFD8E8"),
+            FontSize = 12, FontWeight = FontWeight.SemiBold
+        });
+        stack.Children.Add(control);
+        return stack;
+    }
+
+    private void UpdateRecommendedBitrate()
+    {
+        var resolution = Resolutions[Math.Clamp(_resolution.SelectedIndex, 0,
+            Resolutions.Length - 1)];
+        var quality = Math.Clamp(_quality.SelectedIndex, 0, QualityNames.Length - 1);
+        _bitrate.Text = (TimelineRenderService.RecommendedBitrateKbps(
+                resolution.Width, resolution.Height, quality) / 1000d)
+            .ToString("0.#", CultureInfo.CurrentCulture);
+        UpdateEstimate();
+    }
+
+    private void UpdateEstimate()
+    {
+        var bitrate = ParseBitrate();
+        if (bitrate is null)
+        {
+            _estimateText.Text = "Enter a video bitrate from 0.5 to 120 Mbps.";
+            return;
+        }
+        var estimatedMB = (bitrate.Value * 1000.0 + 192) *
+            _sequence.DurationSeconds / (8 * 1024);
+        _estimateText.Text = $"Estimated file size: ~{estimatedMB:0} MB " +
+            "(depends on encoder and source complexity). " +
+            "30 fps • MP4 container • AAC audio.";
+    }
+
+    private int? ParseBitrate()
+    {
+        if (!double.TryParse(_bitrate.Text, NumberStyles.Float,
+                CultureInfo.CurrentCulture, out var value) ||
+            !double.IsFinite(value) || value is < 0.5 or > 120)
+            return null;
+        return (int)Math.Round(value * 1000);
+    }
+
+    private async Task DiscoverEncodersAsync()
+    {
+        try
+        {
+            var available = await TimelineRenderService.DetectEncodersAsync();
+            if (_finished) return;
+            _encoder.ItemsSource = available;
+            _encoder.IsEnabled = available.Count > 0;
+            if (available.Count == 0)
+            {
+                _progressText.Text = "FFmpeg has no compatible MP4 video encoder. " +
+                                     "Check the bundled FFmpeg build.";
+                return;
+            }
+
+            var preferred = new[] { "libx264", "libopenh264", "mpeg4", "h264_mf" };
+            var selection = preferred.Select(name =>
+                    available.FirstOrDefault(e => e.Name == name))
+                .FirstOrDefault(e => e is not null) ?? available[0];
+            _encoder.SelectedItem = selection;
+            _startButton.IsEnabled = true;
+            if (selection.Name == "mpeg4")
+                _progressText.Text = "The LGPL FFmpeg bundle offers MPEG-4 Part 2 " +
+                                     "as a compatible software encoder. Choose H.264 " +
+                                     "hardware encoding if your machine supports it.";
+        }
+        catch (Exception ex)
+        {
+            _progressText.Text = $"Unable to detect video encoders: {ex.Message}";
+        }
+    }
+
+    private async void Start_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_busy || _finished || _encoder.SelectedItem is not ExportEncoder encoder)
+            return;
+        var bitrate = ParseBitrate();
+        if (bitrate is null)
+        {
+            _progressText.Text = "Video bitrate must be between 0.5 and 120 Mbps.";
+            return;
+        }
+
+        var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+        {
+            Title = "Export timeline as MP4",
+            DefaultExtension = "mp4",
+            SuggestedFileName = SafeName(_projectName) + ".mp4",
+            FileTypeChoices = new[]
+            {
+                new FilePickerFileType("MP4 video") { Patterns = new[] { "*.mp4" } }
+            },
+            ShowOverwritePrompt = true
+        });
+        var destination = file?.TryGetLocalPath();
+        if (string.IsNullOrWhiteSpace(destination)) return;
+        if (!destination.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase))
+            destination += ".mp4";
+
+        var resolution = Resolutions[Math.Clamp(_resolution.SelectedIndex, 0,
+            Resolutions.Length - 1)];
+        var settings = new ExportSettings(destination, encoder.Name,
+            resolution.Width, resolution.Height, bitrate.Value);
+
+        try
+        {
+            TimelineRenderService.ValidateSettings(_sequence, settings);
+            _busy = true;
+            _progressBar.IsVisible = true;
+            _startButton.IsEnabled = false;
+            _encoder.IsEnabled = false;
+            _resolution.IsEnabled = false;
+            _quality.IsEnabled = false;
+            _bitrate.IsEnabled = false;
+            _cancelButton.Content = "Cancel render";
+            _progressText.Text = "Preparing timeline export…";
+
+            _renderCancellation = new CancellationTokenSource();
+            var progress = new Progress<RenderProgress>(status =>
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    if (!_busy) return;
+                    _progressBar.Value = status.Fraction * 100;
+                    _progressText.Text = $"{status.Fraction:P0} — {status.Detail}";
+                });
+            });
+            await TimelineRenderService.RenderAsync(
+                _sequence, settings, progress, _renderCancellation.Token);
+            ExportedPath = destination;
+            _progressBar.Value = 100;
+            _progressText.Text = $"Export complete: {destination}";
+            _finished = true;
+        }
+        catch (OperationCanceledException)
+        {
+            _progressText.Text = "Render canceled. No existing export was replaced.";
+        }
+        catch (Exception ex)
+        {
+            _progressText.Text = $"Render failed: {ex.Message}";
+        }
+        finally
+        {
+            _busy = false;
+            _renderCancellation?.Dispose();
+            _renderCancellation = null;
+            _cancelButton.Content = "Close";
+            if (!_finished)
+            {
+                _startButton.IsEnabled = _encoder.SelectedItem is ExportEncoder;
+                _encoder.IsEnabled = true;
+                _resolution.IsEnabled = true;
+                _quality.IsEnabled = true;
+                _bitrate.IsEnabled = true;
+            }
+        }
+    }
+
+    private void Cancel_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_busy)
+        {
+            _cancelButton.IsEnabled = false;
+            _cancelButton.Content = "Canceling…";
+            _renderCancellation?.Cancel();
+            return;
+        }
+        Close();
+    }
+
+    private static string SafeName(string name)
+    {
+        var invalid = Path.GetInvalidFileNameChars();
+        var text = new string(name.Select(c => invalid.Contains(c) ? '_' : c).ToArray());
+        return string.IsNullOrWhiteSpace(text) ? "CrypticVideo-export" : text;
+    }
+}
