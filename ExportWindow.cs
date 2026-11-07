@@ -68,11 +68,12 @@ internal sealed class ExportWindow : Window
             Foreground = Brush.Parse("#E2E9F6"),
             FontWeight = FontWeight.Bold, FontSize = 17
         });
+        var durationText = TimeSpan.FromSeconds(sequence.DurationSeconds)
+            .ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture);
         body.Children.Add(new TextBlock
         {
             Text = $"Complete timeline • {sequence.Clips.Count} clips • " +
-                   $"{TimeSpan.FromSeconds(sequence.DurationSeconds):hh\:mm\:ss} • " +
-                   $"{sequence.FramesPerSecond} fps",
+                   $"{durationText} • {sequence.FramesPerSecond} fps",
             Foreground = Brush.Parse("#91A0B7"), FontSize = 11
         });
 
@@ -315,6 +316,7 @@ internal sealed class ExportWindow : Window
             _renderCancellation?.Dispose();
             _renderCancellation = null;
             _cancelButton.Content = "Close";
+            _cancelButton.IsEnabled = true;
             if (!_finished)
             {
                 _startButton.IsEnabled = _encoder.SelectedItem is ExportEncoder;
