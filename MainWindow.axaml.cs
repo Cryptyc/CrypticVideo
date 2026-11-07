@@ -615,6 +615,12 @@ public partial class MainWindow : Window
         SetStatus(changed ? success : failure);
     }
 
+    private void SelectAllClips_Click(object? sender, RoutedEventArgs e)
+    {
+        Timeline.SelectClips(_project.Clips.Select(c => c.Id));
+        SetStatus($"Selected {Timeline.SelectedClipIds.Count} timeline clips.");
+    }
+
     private void RippleDelete_Click(object? sender, RoutedEventArgs e) =>
         ExecuteTimelineCommand(
             () => TimelineEditing.RippleDelete(_project, Timeline.SelectedClipIds.ToArray()),
@@ -1495,26 +1501,41 @@ public partial class MainWindow : Window
 
     private void MainWindow_KeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.Key == Key.S && (e.KeyModifiers & KeyModifiers.Control) != 0)
+        // Do not consume text-editing shortcuts while a numeric property,
+        // media search, or other TextBox has keyboard focus.
+        var editingText = e.Source is TextBox;
+        var ctrl = (e.KeyModifiers & KeyModifiers.Control) != 0;
+        var shift = (e.KeyModifiers & KeyModifiers.Shift) != 0;
+
+        if (ctrl && e.Key == Key.S)
         {
-            if ((e.KeyModifiers & KeyModifiers.Shift) != 0) SaveAsProject_Click(sender, new RoutedEventArgs());
+            if (shift) SaveAsProject_Click(sender, new RoutedEventArgs());
             else SaveProject_Click(sender, new RoutedEventArgs());
-            e.Handled = true;
         }
-        else if (e.Key == Key.O && (e.KeyModifiers & KeyModifiers.Control) != 0)
+        else if (ctrl && e.Key == Key.O) OpenProject_Click(sender, new RoutedEventArgs());
+        else if (ctrl && e.Key == Key.N) NewProject_Click(sender, new RoutedEventArgs());
+        else if (editingText) return;
+        else if (ctrl && e.Key == Key.Z)
         {
-            OpenProject_Click(sender, new RoutedEventArgs()); e.Handled = true;
+            if (shift) Redo_Click(sender, new RoutedEventArgs());
+            else Undo_Click(sender, new RoutedEventArgs());
         }
-        else if (e.Key == Key.N && (e.KeyModifiers & KeyModifiers.Control) != 0)
+        else if (ctrl && e.Key == Key.Y) Redo_Click(sender, new RoutedEventArgs());
+        else if (ctrl && e.Key == Key.A) SelectAllClips_Click(sender, new RoutedEventArgs());
+        else if (ctrl && e.Key == Key.L)
         {
-            NewProject_Click(sender, new RoutedEventArgs()); e.Handled = true;
+            if (shift) UnlinkClips_Click(sender, new RoutedEventArgs());
+            else LinkClips_Click(sender, new RoutedEventArgs());
         }
-        else if (e.Key == Key.K && (e.KeyModifiers & KeyModifiers.Control) != 0) { Split_Click(sender, new RoutedEventArgs()); e.Handled = true; }
-        else if (e.Key == Key.Delete) { Delete_Click(sender, new RoutedEventArgs()); e.Handled = true; }
-        else if (e.Key == Key.Space && e.Source is not TextBox)
+        else if (ctrl && e.Key == Key.K) Split_Click(sender, new RoutedEventArgs());
+        else if (e.Key == Key.Delete)
         {
-            Play_Click(sender, new RoutedEventArgs());
-            e.Handled = true;
+            if (shift) RippleDelete_Click(sender, new RoutedEventArgs());
+            else Delete_Click(sender, new RoutedEventArgs());
         }
+        else if (!ctrl && e.Key == Key.S) ToggleSnapping_Click(sender, new RoutedEventArgs());
+        else if (!ctrl && e.Key == Key.Space) Play_Click(sender, new RoutedEventArgs());
+        else return;
+        e.Handled = true;
     }
 }
