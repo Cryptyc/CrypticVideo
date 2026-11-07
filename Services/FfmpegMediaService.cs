@@ -183,10 +183,18 @@ internal static class FfmpegMediaService
             var zoom = Signed(Math.Clamp(effects.Zoom, 0.25, 4));
             var x = Signed(Math.Clamp(effects.PositionX, -PreviewWidth, PreviewWidth));
             var y = Signed(Math.Clamp(effects.PositionY, -PreviewHeight, PreviewHeight));
+            var preset = ClipEffectFilterBuilder.Preset(effects.EffectPreset);
+            var rotation = Math.Abs(effects.RotationDegrees) > .0001
+                ? $",rotate=a={angle}:ow=rotw({angle}):oh=roth({angle}):c=none"
+                : "";
+            var scaling = Math.Abs(effects.Zoom - 1) > .0001
+                ? $",scale=w=trunc(iw*{zoom}):h=trunc(ih*{zoom})"
+                : "";
+            var opacity = effects.Opacity < .99999
+                ? $",colorchannelmixer=aa={Signed(Math.Clamp(effects.Opacity, 0, 1))}"
+                : "";
             var graph =
-                $"[0:v]{normalise},setsar=1,format=rgba," +
-                $"rotate=a={angle}:ow=rotw({angle}):oh=roth({angle}):c=none," +
-                $"scale=w=trunc(iw*{zoom}):h=trunc(ih*{zoom})[fg];" +
+                $"[0:v]{normalise},setsar=1,format=rgba{preset}{rotation}{scaling}{opacity}[fg];" +
                 $"color=c=black:s={PreviewWidth}x{PreviewHeight}:r={PreviewFps}[bg];" +
                 $"[bg][fg]overlay=x=(W-w)/2+({x}):y=(H-h)/2+({y}):shortest=1,format=bgra[v]";
             info.ArgumentList.Add("-filter_complex");
