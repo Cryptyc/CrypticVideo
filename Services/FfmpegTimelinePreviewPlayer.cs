@@ -124,7 +124,8 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
             // present anywhere in this composite window.
             var hardware = mode == PreviewDecodeMode.Auto &&
                 OperatingSystem.IsWindows() &&
-                !window.Clips.Any(c => !c.IsAudio && c.PreviewVideoPath is not null) &&
+                !window.Clips.Any(c => !c.IsAudio &&
+                    (c.PreviewVideoPath is not null || c.IsStillImage)) &&
                 window.Clips.Any(c => !c.IsAudio) &&
                 window.Clips.Where(c => !c.IsAudio)
                     .All(c => FfmpegMediaService.CanUseD3D11(c.SourcePath));
@@ -423,9 +424,20 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
             }
             info.ArgumentList.Add("-threads");
             info.ArgumentList.Add("2");
-            info.ArgumentList.Add("-ss");
-            info.ArgumentList.Add(clip.SourceIn.ToString("0.######",
-                CultureInfo.InvariantCulture));
+            if (clip.IsStillImage)
+            {
+                info.ArgumentList.Add("-loop");
+                info.ArgumentList.Add("1");
+                info.ArgumentList.Add("-framerate");
+                info.ArgumentList.Add(slice.FramesPerSecond.ToString(
+                    CultureInfo.InvariantCulture));
+            }
+            else
+            {
+                info.ArgumentList.Add("-ss");
+                info.ArgumentList.Add(clip.SourceIn.ToString("0.######",
+                    CultureInfo.InvariantCulture));
+            }
             info.ArgumentList.Add("-t");
             info.ArgumentList.Add(clip.Duration.ToString("0.######",
                 CultureInfo.InvariantCulture));
@@ -465,7 +477,8 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
         var frameWindow = TimelinePreviewGraph.Slice(sequence, position, 1.0 / Fps);
         var tryHardware = mode == PreviewDecodeMode.Auto &&
             OperatingSystem.IsWindows() &&
-            !frameWindow.Clips.Any(c => !c.IsAudio && c.PreviewVideoPath is not null) &&
+            !frameWindow.Clips.Any(c => !c.IsAudio &&
+                (c.PreviewVideoPath is not null || c.IsStillImage)) &&
             frameWindow.Clips.Any(c => !c.IsAudio) &&
             frameWindow.Clips.Where(c => !c.IsAudio)
                 .All(c => FfmpegMediaService.CanUseD3D11(c.SourcePath));
