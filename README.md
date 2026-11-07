@@ -135,6 +135,8 @@ SkiaSharp, which is already used by Avalonia; the picture is cached by its
 immutable style/content hash in
 \`%LOCALAPPDATA%\CrypticVideo\GraphicCache\`. The cache is disposable:
 the project persists **text and styling**, not a reference to that file.
+A first-use cleanup removes older generated artwork and prunes the cache
+towards **512 MiB**, while keeping titles reproducible from project data.
 Neither font files nor generated title images are embedded in the
 \`.crypticvideo\` project; missing fonts fall back to a system font.
 PNG artwork is raster-based, so large 4K exports upscale from 1080p.
