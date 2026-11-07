@@ -126,10 +126,12 @@ original media and **never** changes the source chosen by Export MP4.
   is shown on the Proxy button, with ready/eligible counts afterward.
   On the next seek, playback start, or compositor window, video preview
   uses the new proxy automatically.
-- **Original audio and export:** The A1/A2 mixer **always** decodes the
-  original media's audio. All final MP4 exports (including effects, fades
-  and keyframes) **always** decode original video and audio at the selected
-  export resolution. Only live video preview input paths are substituted.
+- **Original audio and export:** The A1/A2 mixer and timeline audio
+  waveforms **always** decode original media audio. Video filmstrip
+  thumbnails also use completed proxies when available. All final MP4
+  exports (including effects, fades and keyframes) **always** decode original
+  video and audio at the selected output resolution; only editing previews
+  use proxy video paths.
 - **Proxy: Off:** Disables proxies, cancels queued/in-progress generation,
   and uses original video sources for preview. The mode persists across
   editor restarts, independently of GPU Auto/Off.
@@ -161,6 +163,10 @@ Two additional playback improvements accompany proxy editing:
 They do not yet accelerate CPU-side blur, rotation, animated transforms or
 multi-layer compositing, and cannot guarantee 30 FPS on every PC.
 Audio mixing and compositing still run through software FFmpeg filters.
+When proxies are used, D3D11 decode is bypassed for that composite window
+because these small MPEG-4 sources are generally cheaper to decode on CPU.
+HDR and wide-gamut footage can look different in the 8-bit SDR editing proxy;
+the original-quality export is unaffected.
 Proxy generation needs extra disk space and may take time on long recordings.
 
 ### Manual Windows proxy regression checks
