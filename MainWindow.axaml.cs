@@ -33,6 +33,7 @@ public partial class MainWindow : Window
     private readonly Dictionary<string, Control> _panels = new();
     private readonly Dictionary<string, Window> _floating = new();
     private ListBox? _mediaList;
+    private TextBox? _mediaSearchBox;
     private Border? _mediaDropFrame;
     private string _mediaSearch = "";
     private readonly SemaphoreSlim _importGate = new(1, 1);
@@ -315,6 +316,8 @@ public partial class MainWindow : Window
             Timeline.Project = loaded;
             AttachProjectEvents(loaded);
             Timeline.ClearSelection();
+            _mediaSearch = "";
+            if (_mediaSearchBox is not null) _mediaSearchBox.Text = "";
             _swapped = swapped;
             WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(Math.Clamp(leftWidth, 150, 1200));
             WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(Math.Clamp(rightWidth, 150, 1200));
@@ -599,6 +602,7 @@ public partial class MainWindow : Window
     {
         var root = new Grid { RowDefinitions = new RowDefinitions("52,38,*,45") };
         var search = new TextBox { Watermark = "Search imported media…", Margin = new Thickness(11, 10, 11, 5), FontSize = 12 };
+        _mediaSearchBox = search;
         search.TextChanged += (_, _) => RefreshMediaBin(search.Text);
         var info = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(13, 8) };
         info.Children.Add(new TextBlock { Text = "DROP EXPLORER FILES HERE", FontWeight = FontWeight.SemiBold, FontSize = 9, Foreground = Brush.Parse("#77859B") });
