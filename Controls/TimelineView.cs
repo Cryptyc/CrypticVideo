@@ -637,11 +637,12 @@ public class TimelineView : Control
             var clip = _activeClip;
             var beforeIn = clip.IsAudio ? clip.AudioFadeIn : clip.VideoFadeIn;
             var beforeOut = clip.IsAudio ? clip.AudioFadeOut : clip.VideoFadeOut;
-            var frame = TimelineEditing.Frame(Project);
+            var transitionFrame = TimelineEditing.Frame(Project);
             var candidate = _gesture == Gesture.TransitionIn
                 ? TimeAt(point.X) - clip.Start
                 : clip.Start + clip.Duration - TimeAt(point.X);
-            var seconds = Math.Clamp(Math.Round(candidate / frame) * frame, 0, clip.Duration);
+            var seconds = Math.Clamp(Math.Round(candidate / transitionFrame) *
+                transitionFrame, 0, clip.Duration);
             if (clip.IsAudio)
             {
                 if (_gesture == Gesture.TransitionIn)
