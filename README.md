@@ -115,7 +115,8 @@ placeholders.
 - **Audio waveforms:** FFmpeg decodes first-channel audio into 8 kHz mono PCM.
   Each displayed peak is the maximum absolute sample magnitude across 50 ms
   (20 peaks/sec). A1/A2 show prominent waveforms. Video clips that contain
-  audio show a smaller waveform beneath the filmstrip.
+  audio show a smaller waveform beneath the filmstrip. A clip's Volume dB
+  effect is reflected in its waveform height.
 - **Source-time accurate:** thumbnails and waveform peaks follow the clip's
   SourceIn offset and duration. A trimmed or split clip displays the
   corresponding later section of the original file.
@@ -128,6 +129,8 @@ placeholders.
 - **Long timelines:** the scrollable width grows with clips beyond the former
   fixed 1800-pixel editor canvas, and only the currently visible part of the
   timeline requests thumbnails/waveforms.
+- **Source previews, not final compositing:** timeline images show the raw
+  source frame, not the clip's rotation/zoom or a multi-track effect stack.
 - **No new dependencies or installation:** the bundled ffmpeg.exe is reused;
   the cache is memory-only and not written into project files.
 
