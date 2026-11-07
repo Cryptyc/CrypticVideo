@@ -197,10 +197,7 @@ public class TimelineView : Control
                     if (keyframeX < viewLeft || keyframeX > viewRight) continue;
                     var markerY = y + TrackHeight - 25;
                     var diamond = Geometry.Parse(FormattableString.Invariant(
-                        $"M {keyframeX:0.###},{markerY - 5:0.###} " +
-                        $"L {keyframeX + 5:0.###},{markerY:0.###} " +
-                        $"L {keyframeX:0.###},{markerY + 5:0.###} " +
-                        $"L {keyframeX - 5:0.###},{markerY:0.###} Z"));
+                        $"M {keyframeX:0.###},{markerY - 5:0.###} L {keyframeX + 5:0.###},{markerY:0.###} L {keyframeX:0.###},{markerY + 5:0.###} L {keyframeX - 5:0.###},{markerY:0.###} Z"));
                     context.DrawGeometry(_keyframeBrush, new Pen(_border, 1), diamond);
                 }
 
