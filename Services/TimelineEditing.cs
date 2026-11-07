@@ -1,4 +1,5 @@
 using CrypticVideo.Models;
+using System.Text.Json;
 
 namespace CrypticVideo.Services;
 
@@ -44,7 +45,12 @@ internal static class TimelineEditing
         foreach (var clip in targets)
         {
             var offset = time - clip.Start;
-            var right = clip.Copy(time, clip.Duration - offset, clip.SourceIn + offset);
+            var length = clip.Duration;
+            var right = clip.Copy(time, length - offset, clip.SourceIn + offset);
+            right.KeepKeyframesInRange(offset, length);
+            clip.KeepKeyframesInRange(0, offset);
+            clip.ClampTransitionsToDuration(offset);
+            right.ClampTransitionsToDuration(length - offset);
             if (!string.IsNullOrEmpty(clip.LinkGroupId))
                 right.LinkGroupId = rightGroups[clip.LinkGroupId];
             clip.Duration = offset;
@@ -90,6 +96,10 @@ internal static class TimelineEditing
                 // Clip spans the deleted interval. Keep the left and right
                 // parts, with the right reading from its original source time.
                 var tail = clip.Copy(from, end - to, clip.SourceIn + to - start);
+                tail.KeepKeyframesInRange(to - start, end - start);
+                clip.KeepKeyframesInRange(0, from - start);
+                clip.ClampTransitionsToDuration(from - start);
+                tail.ClampTransitionsToDuration(end - to);
                 if (!string.IsNullOrEmpty(clip.LinkGroupId))
                 {
                     if (!newGroups.TryGetValue(clip.LinkGroupId, out var newGroup))
@@ -101,16 +111,20 @@ internal static class TimelineEditing
             }
             else if (start < from)
             {
+                clip.KeepKeyframesInRange(0, from - start);
                 clip.Duration = from - start;
+                clip.ClampTransitionsToDuration(clip.Duration);
             }
             else
             {
                 // Clip starts within the removed interval but ends beyond it:
                 // advance its source by the removed left portion.
                 var skipped = to - start;
+                clip.KeepKeyframesInRange(skipped, clip.Duration);
                 clip.Start = from;
                 clip.Duration = end - to;
                 clip.SourceIn += skipped;
+                clip.ClampTransitionsToDuration(clip.Duration);
             }
         }
 
@@ -182,20 +196,36 @@ internal static class TimelineEditing
 internal sealed record TimelineClipState(
     string Id, string Name, string MediaId, string LinkGroupId, int TrackIndex,
     double Start, double Duration, double SourceIn, bool IsAudio,
-    double RotationDegrees, double Zoom, double PositionX, double PositionY, double VolumeDb)
+    double RotationDegrees, double Zoom, double PositionX, double PositionY, double VolumeDb,
+    ClipEffectPreset EffectPreset, double Opacity,
+    VideoTransitionKind VideoTransition, double VideoFadeIn, double VideoFadeOut,
+    AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut,
+    string KeyframesJson)
 {
     public static TimelineClipState Capture(TimelineClip c) => new(
         c.Id, c.Name, c.MediaId, c.LinkGroupId, c.TrackIndex, c.Start,
         c.Duration, c.SourceIn, c.IsAudio, c.RotationDegrees,
-        c.Zoom, c.PositionX, c.PositionY, c.VolumeDb);
+        c.Zoom, c.PositionX, c.PositionY, c.VolumeDb,
+        c.EffectPreset, c.Opacity, c.VideoTransition, c.VideoFadeIn, c.VideoFadeOut,
+        c.AudioTransition, c.AudioFadeIn, c.AudioFadeOut,
+        JsonSerializer.Serialize(c.Keyframes.OrderBy(k => k.Property).ThenBy(k => k.Time)));
 
-    public TimelineClip Restore() => new()
+    public TimelineClip Restore()
     {
-        Id = Id, Name = Name, MediaId = MediaId, LinkGroupId = LinkGroupId,
-        TrackIndex = TrackIndex, Start = Start, Duration = Duration, SourceIn = SourceIn,
-        IsAudio = IsAudio, RotationDegrees = RotationDegrees, Zoom = Zoom,
-        PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb
-    };
+        var clip = new TimelineClip
+        {
+            Id = Id, Name = Name, MediaId = MediaId, LinkGroupId = LinkGroupId,
+            TrackIndex = TrackIndex, Start = Start, Duration = Duration, SourceIn = SourceIn,
+            IsAudio = IsAudio, RotationDegrees = RotationDegrees, Zoom = Zoom,
+            PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
+            EffectPreset = EffectPreset, Opacity = Opacity,
+            VideoTransition = VideoTransition, VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,
+            AudioTransition = AudioTransition, AudioFadeIn = AudioFadeIn, AudioFadeOut = AudioFadeOut
+        };
+        clip.Keyframes.AddRange(JsonSerializer.Deserialize<ClipKeyframe[]>(KeyframesJson) ??
+            Array.Empty<ClipKeyframe>());
+        return clip;
+    }
 }
 
 internal sealed class TimelineState
