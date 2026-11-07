@@ -228,7 +228,10 @@ public class TimelineView : Control
 
                 if (w > 42)
                 {
-                    var title = clip.Name.Length > 25 ? clip.Name[..22] + "…" : clip.Name;
+                    var label = clip.Title is { } graphic
+                        ? "T  " + graphic.Text.Split('\n')[0]
+                        : clip.Name;
+                    var title = label.Length > 25 ? label[..22] + "…" : label;
                     Label(context, title, x + 8, y + 6, 11, Brushes.White);
                     if (asset is { IsMissing: true })
                         Label(context, "SOURCE OFFLINE", x + 8, y + 31, 10, _waveBright);
