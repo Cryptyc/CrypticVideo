@@ -1,8 +1,8 @@
-# CrypticVideo — video export and rendering milestone 0.7.0
+# CrypticVideo — effects, keyframes and transitions milestone 0.8.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
-D3D11VA on Windows, with automatic software fallback. Project saving, linked
+D3D11VA on Windows, with automatic software fallback and clip-local animated effects. Project saving, linked
 editing, thumbnails and waveforms are supported; MP4 offline export now composites video layers
 and mixes timeline audio.
 
@@ -103,6 +103,75 @@ ffprobe-checked for stream compatibility and duration before accepting it.
    project should remain untouched.
 9. Simulate a failed save (e.g. read-only folder); the previous project file
    should remain readable.
+
+## Effects, keyframes and transitions (0.8)
+
+Select a timeline clip to open its **Clip Effects** panel. This milestone adds:
+
+- **Colour effects:** None, Grayscale, Sepia, Blur and Sharpen.
+  These are non-destructive FFmpeg filters applied after source decoding.
+- **Opacity** (0–1) for video overlays and picture-in-picture.
+- **Keyframes:** rotation, zoom, X/Y position and volume. Choose a property in
+  **ANIMATION KEYFRAMES**, place the playhead *inside the selected clip* and
+  click **◆ Add / replace**. Move the playhead and change the property slider
+  to create a second keyframe. Values interpolate linearly between keyframes
+  and hold their first/last value outside the animated interval. Use Remove to
+  delete the keyframe at the playhead or ◀/▶ to jump between keyframes.
+- **Video transitions:** None, **Cross dissolve** and **Fade through black**,
+  with independently adjustable fade-in/fade-out lengths (0–3 seconds).
+  Dissolve changes clip alpha to reveal the video layer below it; where there
+  is no overlapping layer it dissolves to/from the black timeline canvas.
+  Fade through black changes the clip picture itself, so underlying video
+  remains covered by black during its fade.
+- **Audio transitions:** None, Fade to/from silence and Crossfade (overlap),
+  with adjustable in/out duration. Overlapping audio clips are mixed with
+  their individual volume envelopes. For a proper crossfade, two clips must
+  **overlap on the timeline** for the fade interval. Without overlap, the
+  fade still works but passes through silence.
+
+Video transition and audio transition durations are constrained to the
+selected clip's length. Keyframes are relative to the clip start, preserved
+when the clip moves, and rebased when trimmed, split or ripple-deleted.
+Copy/paste and Undo/Redo preserve all effect and transition settings. They
+are saved in the existing version-1 \`.crypticvideo\` project schema with
+optional fields, so projects created before this milestone remain readable.
+
+Effects and transform keyframes are evaluated by the FFmpeg preview when
+playing or seeking the selected video clip. Source audio volume curves and
+linked audio fades are also passed to the preview decoder where the linked
+audio remains aligned. The preview **still displays only one video layer and
+does not mix independent A1/A2 tracks**; it therefore cannot accurately
+display the composite result of a cross dissolve between two videos. The
+full video dissolve/fade and audio mix are rendered by **Export MP4**. Seeks
+inside an in-progress transition may show an approximate fade envelope in
+live playback; exported transitions use the correct clip-relative timing.
+
+Large rotations combined with 4× zoom or 4K exports can be CPU/memory
+intensive. If the result is slow to render, try 1080p or reduce the zoom.
+
+### Manual Windows effect and transition verification
+
+1. Import video and audio, then choose Grayscale, Sepia, Blur and Sharpen in
+   Clip Effects. Confirm the look changes in paused preview and in export.
+2. Add a Rotation keyframe at clip 0.0 seconds at 0°, seek to 2 seconds,
+   set the rotation slider to 45°, and export. Verify smooth rotation.
+3. Repeat keyframe tests for zoom (1× → 2×), X/Y position, and volume
+   (0 dB → −18 dB), including playback from a nonzero seek position.
+4. Trim one second from the start of the animated clip; verify the
+   interpolation remains attached to the original source interval.
+5. Split the animated clip; verify both halves retain correct boundary
+   keyframes and animation. Save, close and reopen the project.
+6. Overlap two videos on V1/V2, then give the upper layer a 1-second Cross
+   dissolve in and out. The rendered output should show both sources blended.
+7. Change the transition to Fade through black and confirm it fades to black
+   rather than displaying the underlying video during the transition.
+8. Overlap two audio clips on A1/A2, apply Crossfade with 1-second in/out,
+   and check exported sound. Try Fade to/from silence as well.
+9. Test both manual trim handles and ripple delete with keyframed clips.
+   Undo and redo these actions and confirm animation points are restored.
+10. Scrub, play, switch clips, and change effects while a clip is playing.
+    Check no FFmpeg errors or frozen video. Confirm exports still complete
+    with the selected encoder and bitrate.
 
 ## MP4 export and rendering (0.7)
 
@@ -470,7 +539,7 @@ not sample-accurate synchronized editing playback.
 
 ## Known limitations
 
-- **No realtime multi-layer compositing, transitions or effect keyframes yet.**
+- **Live preview does not composite overlapping video layers or mix independent audio tracks.**
 - Preview currently displays the highest-priority *single* video clip, rather
   than compositing multiple video tracks. It stops at empty timeline gaps.
 - Audio from the currently previewed video is played; independent A1/A2 audio
