@@ -1,8 +1,8 @@
 # CrypticVideo — FFmpeg preview milestone 0.2.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
-The preview monitor now decodes real video using FFmpeg. Project persistence,
-render/export and compositing are future milestones.
+The preview monitor decodes real video using FFmpeg. Project save/load, autosave
+and media relinking are supported; rendering/export and compositing are future milestones.
 
 ## Requirements and bundled FFmpeg
 
@@ -47,6 +47,60 @@ Do **not** remove that folder when distributing the editor.
 Binary source, pin, checksum and licensing details are recorded in
 `third_party/ffmpeg/NOTICE.md`. A later milestone may offer a custom source
 build for a smaller codec-specific distribution.
+
+## Project files, saving and recovery
+
+CrypticVideo can save and reopen a **.crypticvideo** file. The project is
+human-readable, versioned JSON containing media references, track placements,
+clip source-in values, trims/splits, clip effects (rotation, zoom, X/Y, volume),
+sequence playhead/zoom, and the media/effects dock order and widths.
+
+Use the **File** menu or keyboard shortcuts:
+
+- **New Project** (Ctrl+N): start a fresh project after an unsaved-changes check.
+- **Open Project…** (Ctrl+O): reopen a saved .crypticvideo file.
+- **Save Project** (Ctrl+S): save to the current file; on first use, choose a path.
+- **Save Project As…** (Ctrl+Shift+S): save under another filename.
+- The top bar displays the project name. An asterisk means unsaved edits.
+- On exit or when opening/creating another project, CrypticVideo prompts to
+  save, discard or cancel if edits are unsaved.
+
+Media files themselves are **not copied into the project file**. References
+are stored **relative to the project file** when possible, so a directory
+containing both project and media can be moved as a unit. Files on a different
+Windows drive retain absolute paths.
+
+Every 45 seconds, changed projects are autosaved to a separate recovery file.
+For saved projects the path is MyEdit.crypticvideo.autosave beside the project;
+unsaved projects use %LOCALAPPDATA%\CrypticVideo\Autosave\Untitled.crypticvideo.autosave.
+On reopening a project, the app offers recovery when the autosave is newer;
+on startup it offers to recover an unsaved project. Explicit Save clears stale
+recovery files.
+
+When a referenced media file has moved, it stays in the Media Bin marked
+**MISSING**. Existing clips and effects are kept. Select the missing entry,
+click **Relink**, and pick the source at its new location. The replacement is
+ffprobe-checked for stream compatibility and duration before accepting it.
+
+### Manual save/load regression checks
+
+1. Import two videos and one audio file. Add them to several timeline tracks.
+   Split and move clips; change rotation, zoom and volume on just one clip.
+2. Use Save As to create MyEdit.crypticvideo. Verify the file exists and is
+   valid JSON, then close and reopen the editor and use Open.
+3. Check clip positions, durations, source offsets, effects, media IDs,
+   zoom and playhead, and the selected dock order/widths.
+4. Move the whole project folder with its media to another location, then open
+   the project. Relative source links should still resolve.
+5. Move one video away, open the project, check the missing-media warning, then
+   select it and Relink. Confirm video playback works again.
+6. Change a clip and wait 45 seconds; confirm an .autosave exists. Restart
+   or reopen the saved project and choose Recover. Verify the newer edit.
+7. Test Open/New/Close with unsaved changes, and choose Save, Discard and Cancel.
+8. Attempt to open malformed JSON or an unsupported version: the current
+   project should remain untouched.
+9. Simulate a failed save (e.g. read-only folder); the previous project file
+   should remain readable.
 
 ## Drag-and-drop workflow
 
@@ -100,8 +154,7 @@ window to dock it again.
   the playhead updates the FFmpeg preview after a short debounce. No
   permanent edits are made to the imported source file.
 
-**Current limitations:** No animation/keyframes, no effect persistence across
-application restarts (project save/load is not implemented), no exported
+**Current limitations:** No animation/keyframes, no exported
 rendering, and no mixdown of independent A1/A2 timeline audio clips. The
 volume control is audible for video clips with embedded audio; audio-only
 timeline clips store their levels for a future dedicated audio mixer.
@@ -151,7 +204,7 @@ not sample-accurate synchronized editing playback.
 
 ## Known limitations
 
-- **No export, project save/load, undo/redo or video effects yet.**
+- **No export, undo/redo, transitions or keyframe animation yet.**
 - Preview currently displays the highest-priority *single* video clip, rather
   than compositing multiple video tracks. It stops at empty timeline gaps.
 - Audio from the currently previewed video is played; independent A1/A2 audio
