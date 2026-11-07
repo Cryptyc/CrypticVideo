@@ -1160,7 +1160,7 @@ public partial class MainWindow : Window
     private void Export_Click(object? sender, RoutedEventArgs e) => SetStatus("Export is not implemented yet. No file was created.");
     private void EditMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Edit commands: select, drag, split with Ctrl+K, delete selected clips.");
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.2 — FFmpeg playback preview. See README for FFmpeg setup and remaining limitations.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.3 — Save/Open .crypticvideo projects, autosave recovery, media relinking and FFmpeg preview.");
 
     private void SetPlayButtons()
     {
