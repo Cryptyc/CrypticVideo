@@ -280,7 +280,8 @@ internal static class FfmpegMediaService
         finally
         {
             Kill(process);
-            await stderr;
+            try { await stderr; }
+            catch (IOException) { /* A canceled decoder may close its error pipe. */ }
         }
     }
 
