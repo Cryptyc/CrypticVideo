@@ -39,6 +39,70 @@ internal static class ClipKeyframeMath
         };
     }
 
+    /// <summary>
+    /// Trim/rebase keyframes when a clip is split or a source-in changes.
+    /// For a partial ease segment, interpolate a small bounded number of
+    /// linear samples so the cropped fragment keeps the original curve shape
+    /// instead of restarting EaseIn/EaseOut at its new first frame.
+    /// Full segments retain their editable easing modes and points.
+    /// </summary>
+    public static IReadOnlyList<ClipKeyframe> CropAndRebase(
+        ClipEffects initial, IEnumerable<ClipKeyframe> original,
+        ClipKeyframeProperty property, double from, double to,
+        int frameRate = 30)
+    {
+        var points = original.Where(k => k.Property == property)
+            .OrderBy(k => k.Time).ToArray();
+        if (points.Length == 0) return Array.Empty<ClipKeyframe>();
+
+        var rate = Math.Max(1, frameRate);
+        var duration = Math.Max(0, to - from);
+        var selected = new Dictionary<long, ClipKeyframe>();
+        long Frame(double time) => (long)Math.Round(time * rate);
+        void Insert(ClipKeyframe keyframe) =>
+            selected[Frame(keyframe.Time)] = keyframe;
+
+        var startMode = points.LastOrDefault(k => k.Time <= from)?.Easing ??
+            KeyframeEasing.Linear;
+        Insert(new ClipKeyframe(property, 0,
+            Evaluate(initial, points, property, from), startMode));
+        foreach (var point in points.Where(k => k.Time >= from && k.Time <= to))
+            Insert(point with { Time = point.Time - from });
+        var endMode = points.FirstOrDefault(k => Math.Abs(k.Time - to) < 1e-8)?.Easing ??
+            KeyframeEasing.Linear;
+        Insert(new ClipKeyframe(property, duration,
+            Evaluate(initial, points, property, to), endMode));
+
+        for (var index = 0; index + 1 < points.Length; index++)
+        {
+            var left = points[index];
+            var right = points[index + 1];
+            if (left.Easing is KeyframeEasing.Linear or KeyframeEasing.Hold)
+                continue;
+            var begin = Math.Max(from, left.Time);
+            var end = Math.Min(to, right.Time);
+            if (end <= begin || (begin <= left.Time && end >= right.Time))
+                continue;
+
+            // Preserve the exact original eased segment at frame boundaries
+            // with a bounded approximation only where it was cropped.
+            var steps = Math.Min(32, Math.Max(2,
+                (int)Math.Round((end - begin) * rate)));
+            var beginFrame = Frame(begin - from);
+            if (selected.TryGetValue(beginFrame, out var first))
+                selected[beginFrame] = first with { Easing = KeyframeEasing.Linear };
+            for (var step = 1; step < steps; step++)
+            {
+                var time = begin + (end - begin) * step / steps;
+                var localTime = Math.Clamp(Math.Round((time - from) * rate) / rate,
+                    0, duration);
+                Insert(new ClipKeyframe(property, localTime,
+                    Evaluate(initial, points, property, from + localTime)));
+            }
+        }
+        return selected.Values.OrderBy(k => k.Time).ToArray();
+    }
+
     public static double Evaluate(ClipEffects original,
         IEnumerable<ClipKeyframe> keyframes, ClipKeyframeProperty property,
         double time)
