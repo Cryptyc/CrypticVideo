@@ -352,7 +352,8 @@ public class TimelineView : Control
         var candidate = TimeAt(x);
         var snapped = TimelineEditing.Snap(Project, candidate,
             Array.Empty<string>(), Pps, enabled:
-                SnappingEnabled && (modifiers & KeyModifiers.Shift) == 0);
+                SnappingEnabled && (modifiers & KeyModifiers.Shift) == 0,
+            includePlayhead: false);
         Project.PlayheadSeconds = TimelineEditing.Quantize(Project, snapped);
         PlayheadChanged?.Invoke();
         InvalidateVisual();
