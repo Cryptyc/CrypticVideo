@@ -33,6 +33,9 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
     public event Func<PreviewFrame, Task>? FrameReady;
     public event Action<int, double>? SegmentFinished;
     public event Action<int, string>? PlaybackFailed;
+    // Peak readings are taken from the actual post-master, post-limiter PCM
+    // buffer consumed by the output device rather than the FFmpeg prebuffer.
+    public event Action<int, double, double>? AudioLevels;
     public event Action<int, VideoDecodeBackend, string?>? BackendChanged;
 
     public int Generation => Volatile.Read(ref _generation);
@@ -322,7 +325,8 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
                 DiscardOnBufferOverflow = true,
                 ReadFully = true
             };
-            output.Init(pcm);
+            output.Init(new StereoPeakMeter(pcm, (left, right) =>
+                AudioLevels?.Invoke(generation, left, right)));
             if (!RememberAudio(process, output, generation)) return;
 
             var block = new byte[16384];

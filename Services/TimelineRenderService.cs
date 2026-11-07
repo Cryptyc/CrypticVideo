@@ -284,6 +284,15 @@ internal static class TimelineRenderService
                     !sequence.Clips.Any(other => other.IsAudio &&
                         other.LinkGroupId == item.clip.LinkGroupId)))
                 .ToArray();
+            var settingsByTrack = sequence.AudioTracks;
+            AudioTrackSettings Strip(int track) => settingsByTrack is not null &&
+                track < settingsByTrack.Count ? settingsByTrack[track] : new AudioTrackSettings();
+            var anySolo = Enumerable.Range(0, 5).Any(i => Strip(i).Solo);
+            // Never construct disconnected filter outputs for muted/non-solo
+            // tracks. This also avoids decoding audio that cannot be heard.
+            audio = audio.Where(item =>
+                !Strip(item.clip.TrackIndex).Mute &&
+                (!anySolo || Strip(item.clip.TrackIndex).Solo)).ToArray();
             for (var n = 0; n < audio.Length; n++)
             {
                 var (clip, index) = audio[n];
@@ -308,10 +317,6 @@ internal static class TimelineRenderService
                 output.Append($"adelay={delayMs}:all=1[audio{n}];");
             }
 
-            var settingsByTrack = sequence.AudioTracks;
-            AudioTrackSettings Strip(int track) => settingsByTrack is not null &&
-                track < settingsByTrack.Count ? settingsByTrack[track] : new AudioTrackSettings();
-            var anySolo = Enumerable.Range(0, 5).Any(i => Strip(i).Solo);
             var buses = new List<string>();
             foreach (var group in audio.Select((item, n) => (item.clip.TrackIndex, n))
                          .GroupBy(item => item.TrackIndex).OrderBy(group => group.Key))
@@ -332,7 +337,7 @@ internal static class TimelineRenderService
             {
                 // Muting all tracks must produce silence, not an invalid
                 // unmapped [aout] when there are still audio-bearing inputs.
-                if (padAudio || audio.Length > 0)
+                if (padAudio || HasAudio(sequence))
                     output.Append($"anullsrc=r=48000:cl=stereo,atrim=duration={seconds},asetpts=PTS-STARTPTS[aout];");
             }
             else
