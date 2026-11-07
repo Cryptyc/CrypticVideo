@@ -25,6 +25,11 @@ public class TimelineView : Control
     private readonly IBrush _greenTop = Brush.Parse("#56D8BD");
     private readonly IBrush _selected = Brush.Parse("#E9EEF9");
     private readonly IBrush _playhead = Brush.Parse("#FA6D75");
+    private readonly IBrush _waveBright = Brush.Parse("#81F4D7");
+    private readonly IBrush _waveOnVideo = Brush.Parse("#C4E9F4");
+    private readonly IBrush _titleBackdrop = Brush.Parse("#BA101824");
+    private double _viewportLeft;
+    private double _viewportWidth = 1200;
     private const double TrimHandlePixels = 10;
     private enum Gesture { None, Playhead, Move, TrimStart, TrimEnd }
     private Gesture _gesture;
@@ -40,6 +45,7 @@ public class TimelineView : Control
     private double _dropDuration;
 
     public EditorProject? Project { get; set; }
+    public TimelineMediaCache? MediaCache { get; set; }
     public string? SelectedClipId { get; private set; }
     public IReadOnlyCollection<string> SelectedClipIds => _selected;
     public bool SnappingEnabled { get; set; } = true;
@@ -67,15 +73,40 @@ public class TimelineView : Control
     private double TimeAt(double x) => Math.Max(0, (x - HeaderWidth) / Pps);
     private double XAt(double seconds) => HeaderWidth + seconds * Pps;
 
+    public void SetViewport(double horizontalOffset, double viewportWidth)
+    {
+        var left = Math.Max(0, horizontalOffset);
+        var width = viewportWidth > 1 ? viewportWidth : 1200;
+        if (Math.Abs(left - _viewportLeft) < .5 &&
+            Math.Abs(width - _viewportWidth) < .5) return;
+        _viewportLeft = left;
+        _viewportWidth = width;
+        InvalidateVisual();
+    }
+
+    private void UpdateExtent()
+    {
+        if (Project is null) return;
+        var last = Project.Clips.Select(c => c.Start + c.Duration)
+            .DefaultIfEmpty(0).Max();
+        // Extend the scrollable timeline beyond 75 seconds and beyond the
+        // last clip, without asking Render to decode offscreen content.
+        Width = Math.Min(3_000_000, Math.Max(1800,
+            HeaderWidth + Math.Max(75, last + 15) * Pps + 80));
+    }
+
     public override void Render(DrawingContext context)
     {
         base.Render(context);
         context.FillRectangle(_bg, new Rect(Bounds.Size));
         if (Project is null) return;
         context.FillRectangle(_header, new Rect(0, 0, Bounds.Width, RulerHeight));
-        var visibleSeconds = Math.Max(0, (Bounds.Width - HeaderWidth) / Pps);
+        var viewLeft = Math.Max(HeaderWidth, _viewportLeft);
+        var viewRight = Math.Min(Bounds.Width, _viewportLeft + _viewportWidth + 100);
         double step = Pps >= 30 ? 2 : Pps >= 14 ? 5 : 10;
-        for (double t = 0; t <= visibleSeconds + step; t += step)
+        var firstTime = Math.Max(0, Math.Floor(TimeAt(viewLeft) / step) * step);
+        var lastTime = TimeAt(viewRight);
+        for (double t = firstTime; t <= lastTime + step; t += step)
         {
             var x = XAt(t);
             context.DrawLine(new Pen(_border, 1), new Point(x, RulerHeight), new Point(x, Bounds.Height));
@@ -99,6 +130,8 @@ public class TimelineView : Control
             foreach (var clip in Project.Clips)
             {
                 var x = XAt(clip.Start);
+                var endX = XAt(clip.Start + clip.Duration);
+                if (endX < viewLeft || x > viewRight) continue;
                 var y = RulerHeight + clip.TrackIndex * TrackHeight + 7;
                 var w = Math.Max(2, clip.Duration * Pps);
                 var rect = new Rect(x, y, w, TrackHeight - 14);
@@ -511,6 +544,7 @@ public class TimelineView : Control
         base.OnPointerWheelChanged(e);
         if (Project is null) return;
         Project.ZoomPixelsPerSecond = Math.Clamp(Project.ZoomPixelsPerSecond + Math.Sign(e.Delta.Y) * 4, 8, 100);
+        UpdateExtent();
         ZoomChanged?.Invoke();
         InvalidateVisual();
         e.Handled = true;
@@ -530,5 +564,9 @@ public class TimelineView : Control
         InvalidateVisual();
     }
 
-    public void Refresh() => InvalidateVisual();
+    public void Refresh()
+    {
+        UpdateExtent();
+        InvalidateVisual();
+    }
 }
