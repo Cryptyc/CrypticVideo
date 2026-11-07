@@ -163,9 +163,13 @@ internal static class TimelineRenderService
     }
 
     /// <summary>Uses a filter-script file to avoid Windows' command-line limit.</summary>
-    public static string BuildFilterGraph(RenderSequence sequence, ExportSettings settings)
+    public static string BuildFilterGraph(RenderSequence sequence, ExportSettings settings,
+        bool includeVideo = true, bool includeAudio = true,
+        bool padAudio = false, bool hardwareVideo = false)
     {
         var output = new StringBuilder();
+        if (includeVideo)
+        {
         var seconds = Number(sequence.DurationSeconds);
         output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds},format=rgba[base0];");
 
@@ -195,7 +199,9 @@ internal static class TimelineRenderService
             var y = ClipEffectFilterBuilder.Curve(clip.Effects, frames,
                 ClipKeyframeProperty.PositionY, clipClock);
 
-            output.Append($"[{index}:v:0]trim=duration={Number(clip.Duration)},setpts=PTS-STARTPTS,");
+            output.Append($"[{index}:v:0]");
+            if (hardwareVideo) output.Append("hwdownload,format=nv12|p010le,");
+            output.Append($"trim=duration={Number(clip.Duration)},setpts=PTS-STARTPTS,");
             output.Append($"fps={sequence.FramesPerSecond},");
             output.Append($"scale={settings.Width}:{settings.Height}:force_original_aspect_ratio=decrease,setsar=1,format=rgba");
             output.Append(ClipEffectFilterBuilder.Preset(clip.Effects.EffectPreset));
@@ -233,7 +239,10 @@ internal static class TimelineRenderService
             output.Append($"eval=frame:format=auto:repeatlast=0:eof_action=pass[base{layer + 1}];");
         }
         output.Append($"[base{sorted.Length}]format=yuv420p[vout];");
+        }
 
+        if (includeAudio)
+        {
         // Linked pairs must not play their source audio twice. If a video has
         // a linked audio clip, only that A1/A2 clip contributes to the mix.
         // Legacy/unlinked video clips still export their embedded source audio.
@@ -269,18 +278,23 @@ internal static class TimelineRenderService
             for (var i = 0; i < audio.Length; i++) output.Append($"[audio{i}]");
             output.Append($"amix=inputs={audio.Length}:duration=longest:normalize=0,");
             output.Append($"alimiter=limit=0.95:level=0:latency=1,");
+            if (padAudio) output.Append($"apad=pad_dur={seconds},");
             output.Append($"atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
         }
         else if (audio.Length == 1)
         {
-            output.Append($"[audio0]alimiter=limit=0.95:level=0:latency=1,atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
+            output.Append($"[audio0]alimiter=limit=0.95:level=0:latency=1,");
+            if (padAudio) output.Append($"apad=pad_dur={seconds},");
+            output.Append($"atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
         }
-        else
+        else if (padAudio)
         {
-            // Remove the final separator when there is no audio filter.
-            output.Length -= 1;
+            output.Append($"anullsrc=r=48000:cl=stereo,atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
         }
-        return output.ToString();
+        else if (output.Length > 0 && output[^1] == ';')
+            output.Length--;
+        }
+        return output.ToString().TrimEnd(';');
     }
 
     public static bool HasAudio(RenderSequence sequence) => sequence.Clips.Any(clip =>
