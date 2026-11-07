@@ -205,8 +205,13 @@ internal static class FfmpegMediaService
                 ? $",scale=w=trunc(iw*({zoom})):h=trunc(ih*({zoom}))" +
                   (zoomAnimated ? ":eval=frame" : "")
                 : "";
-            var opacity = current.Opacity < .99999
-                ? $",colorchannelmixer=aa={Signed(Math.Clamp(current.Opacity, 0, 1))}"
+            // At clip start a dissolve has zero *evaluated* opacity; using
+            // that as a fixed alpha would hide every subsequent frame.
+            // Fade filters animate the base opacity from/to transparency.
+            var effectiveOpacity = animation is { LocalStart: < .0001 }
+                ? animation.VideoBase.Opacity : current.Opacity;
+            var opacity = effectiveOpacity < .99999
+                ? $",colorchannelmixer=aa={Signed(Math.Clamp(effectiveOpacity, 0, 1))}"
                 : "";
 
             var fades = "";
