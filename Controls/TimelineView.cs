@@ -23,7 +23,7 @@ public class TimelineView : Control
     private readonly IBrush _blueTop = Brush.Parse("#6AA8FA");
     private readonly IBrush _green = Brush.Parse("#245D57");
     private readonly IBrush _greenTop = Brush.Parse("#56D8BD");
-    private readonly IBrush _selected = Brush.Parse("#E9EEF9");
+    private readonly IBrush _selectionBrush = Brush.Parse("#E9EEF9");
     private readonly IBrush _playhead = Brush.Parse("#FA6D75");
     private readonly IBrush _waveBright = Brush.Parse("#81F4D7");
     private readonly IBrush _waveOnVideo = Brush.Parse("#C4E9F4");
@@ -45,7 +45,7 @@ public class TimelineView : Control
     private double _dropDuration;
 
     public EditorProject? Project { get; set; }
-    public TimelineMediaCache? MediaCache { get; set; }
+    internal TimelineMediaCache? MediaCache { get; set; }
     public string? SelectedClipId { get; private set; }
     public IReadOnlyCollection<string> SelectedClipIds => _selected;
     public bool SnappingEnabled { get; set; } = true;
@@ -136,7 +136,7 @@ public class TimelineView : Control
                 var w = Math.Max(2, clip.Duration * Pps);
                 var rect = new Rect(x, y, w, TrackHeight - 14);
                 context.DrawRectangle(clip.IsAudio ? _green : _blue,
-                    _selected.Contains(clip.Id) ? new Pen(_selected, 2) : new Pen(_border), rect, 5, 5);
+                    _selected.Contains(clip.Id) ? new Pen(_selectionBrush, 2) : new Pen(_border), rect, 5, 5);
 
                 var asset = Project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
                 // Filmstrips and waveforms are clipped to their owning clip.
@@ -183,8 +183,8 @@ public class TimelineView : Control
                 if (_selected.Contains(clip.Id) && w >= 20)
                 {
                     // Draw trim handles last so they remain legible on frames.
-                    context.FillRectangle(_selected, new Rect(x, y + 10, 3, TrackHeight - 34));
-                    context.FillRectangle(_selected, new Rect(x + w - 3, y + 10, 3, TrackHeight - 34));
+                    context.FillRectangle(_selectionBrush, new Rect(x, y + 10, 3, TrackHeight - 34));
+                    context.FillRectangle(_selectionBrush, new Rect(x + w - 3, y + 10, 3, TrackHeight - 34));
                 }
             }
         }
