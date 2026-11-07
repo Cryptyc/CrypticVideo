@@ -489,10 +489,10 @@ window to dock it again.
   the playhead updates the FFmpeg preview after a short debounce. No
   permanent edits are made to the imported source file.
 
-**Current limitations:** No animation/keyframes, no exported
-rendering, and no mixdown of independent A1/A2 timeline audio clips. The
-volume control is audible for video clips with embedded audio; audio-only
-timeline clips store their levels for a future dedicated audio mixer.
+**Current limitations:** Keyframe interpolation is linear, there are no
+effect graph/node editors, and the realtime viewer is still single-layer.
+Offline MP4 export applies the full animation, video transitions and independent
+audio mixing. The preview uses embedded/linked audio, not a realtime A1/A2 mix.
 
 ### Manual effect verification (Windows)
 
