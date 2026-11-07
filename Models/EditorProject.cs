@@ -17,6 +17,24 @@ public sealed class MediaAsset
     public override string ToString() => $"{Name}  •  {DurationSeconds:0.00}s";
 }
 
+/// <summary>
+/// Immutable snapshot: a decoder can use the exact values selected when
+/// playback or seeking begins, even while the editor changes other clips.
+/// X/Y coordinates are preview pixels measured from the centred image.
+/// </summary>
+public sealed record ClipEffects(
+    double RotationDegrees = 0,
+    double Zoom = 1,
+    double PositionX = 0,
+    double PositionY = 0,
+    double VolumeDb = 0)
+{
+    public bool HasVideoTransform => Math.Abs(RotationDegrees) > 0.0001 ||
+                                     Math.Abs(Zoom - 1) > 0.0001 ||
+                                     Math.Abs(PositionX) > 0.0001 ||
+                                     Math.Abs(PositionY) > 0.0001;
+}
+
 public sealed class TimelineClip
 {
     public string Id { get; } = Guid.NewGuid().ToString("N");
@@ -27,10 +45,32 @@ public sealed class TimelineClip
     public double Duration { get; set; }
     public double SourceIn { get; set; }
     public bool IsAudio { get; init; }
+
+    // Properties are non-destructive and belong to each timeline instance.
+    // Splitting copies them into both resulting clip segments.
+    public double RotationDegrees { get; set; }
+    public double Zoom { get; set; } = 1;
+    public double PositionX { get; set; }
+    public double PositionY { get; set; }
+    public double VolumeDb { get; set; }
+
+    public ClipEffects GetEffects() => new(RotationDegrees, Zoom, PositionX, PositionY, VolumeDb);
+
+    public void ResetEffects()
+    {
+        RotationDegrees = 0;
+        Zoom = 1;
+        PositionX = 0;
+        PositionY = 0;
+        VolumeDb = 0;
+    }
+
     public TimelineClip Copy(double start, double duration, double sourceIn) => new()
     {
         Name = Name, MediaId = MediaId, TrackIndex = TrackIndex,
-        Start = start, Duration = duration, SourceIn = sourceIn, IsAudio = IsAudio
+        Start = start, Duration = duration, SourceIn = sourceIn, IsAudio = IsAudio,
+        RotationDegrees = RotationDegrees, Zoom = Zoom,
+        PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb
     };
 }
 
