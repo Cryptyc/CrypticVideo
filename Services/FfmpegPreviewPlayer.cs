@@ -37,7 +37,7 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
     }
 
     public int Play(MediaAsset asset, double sourcePosition, double length,
-        double timelinePosition, ClipEffects effects)
+        double timelinePosition, ClipEffects effects, PreviewAnimation? animation = null)
     {
         Stop();
         var cancellation = new CancellationTokenSource();
@@ -55,7 +55,7 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
             try
             {
                 await PlaySegmentAsync(asset, sourcePosition, length,
-                    timelinePosition, effects, decodeMode, generation, cancellation.Token);
+                    timelinePosition, effects, animation, decodeMode, generation, cancellation.Token);
             }
             finally
             {
@@ -114,7 +114,8 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
 
     private async Task PlaySegmentAsync(MediaAsset asset, double sourcePosition,
         double length, double timelinePosition, ClipEffects effects,
-        PreviewDecodeMode decodeMode, int generation, CancellationToken token)
+        PreviewAnimation? animation, PreviewDecodeMode decodeMode,
+        int generation, CancellationToken token)
     {
         Task? audio = null;
         var clock = new Stopwatch();
@@ -140,9 +141,14 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
                                  frameIndex / (double)FfmpegMediaService.PreviewFps;
                     var remaining = Math.Max(0,
                         length - frameIndex / (double)FfmpegMediaService.PreviewFps);
+                    var attemptAnimation = animation is null ? null : animation with
+                    {
+                        LocalStart = animation.LocalStart +
+                            frameIndex / (double)FfmpegMediaService.PreviewFps
+                    };
                     process = FfmpegMediaService.StartVideo(asset.FilePath,
                         source, remaining, singleFrame: false,
-                        effects: effects, backend: backend);
+                        effects: effects, backend: backend, animation: attemptAnimation);
                     if (!SetVideo(process, generation)) return;
                     errors = process.StandardError.ReadToEndAsync();
 
@@ -166,7 +172,7 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
                             {
                                 audio = Task.Run(() => PlayAudioAsync(asset.FilePath,
                                     sourcePosition, length, effects.VolumeDb,
-                                    generation, token), token);
+                                    animation, generation, token), token);
                             }
                             if (!clock.IsRunning) clock.Start();
 
@@ -272,13 +278,15 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
     }
 
     private async Task PlayAudioAsync(string path, double sourcePosition,
-        double length, double volumeDb, int generation, CancellationToken token)
+        double length, double volumeDb, PreviewAnimation? animation,
+        int generation, CancellationToken token)
     {
         Process? process = null;
         WaveOutEvent? output = null;
         try
         {
-            process = FfmpegMediaService.StartAudio(path, sourcePosition, length, volumeDb);
+            process = FfmpegMediaService.StartAudio(path, sourcePosition, length,
+                volumeDb, animation);
             _ = process.StandardError.ReadToEndAsync();
             output = new WaveOutEvent { DesiredLatency = 120, NumberOfBuffers = 3 };
             var format = new WaveFormat(48000, 16, 2);
