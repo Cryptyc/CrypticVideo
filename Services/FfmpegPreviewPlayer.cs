@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using NAudio.Wave;
 using CrypticVideo.Models;
@@ -7,9 +8,9 @@ namespace CrypticVideo.Services;
 internal sealed record PreviewFrame(int Generation, byte[] Pixels, double TimelineTime);
 
 /// <summary>
-/// Preview decoder for one timeline segment. FFmpeg provides BGRA video and PCM audio;
-/// NAudio sends PCM to the default Windows playback device.
-/// This is a CPU preview, not the final compositor or a sample-accurate A/V clock.
+/// FFmpeg preview frame pump with Windows D3D11VA decode and safe CPU fallback.
+/// The decoder can use GPU surfaces, but frames are downloaded to BGRA because
+/// Avalonia's current WriteableBitmap presentation requires CPU-accessible data.
 /// </summary>
 internal sealed class FfmpegPreviewPlayer : IDisposable
 {
@@ -18,29 +19,39 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
     private Process? _videoProcess;
     private Process? _audioProcess;
     private WaveOutEvent? _audioOutput;
+    private PreviewDecodeMode _decodeMode = PreviewDecodeMode.Auto;
     private int _generation;
     private bool _playing;
 
     public event Func<PreviewFrame, Task>? FrameReady;
     public event Action<int, double>? SegmentFinished;
     public event Action<int, string>? PlaybackFailed;
+    public event Action<int, VideoDecodeBackend, string?>? BackendChanged;
 
     public int Generation => Volatile.Read(ref _generation);
     public bool IsPlaying { get { lock (_sync) return _playing; } }
+    public PreviewDecodeMode DecodeMode
+    {
+        get { lock (_sync) return _decodeMode; }
+        set { lock (_sync) _decodeMode = value; }
+    }
 
-    public int Play(MediaAsset asset, double sourcePosition, double length, double timelinePosition, ClipEffects effects)
+    public int Play(MediaAsset asset, double sourcePosition, double length,
+        double timelinePosition, ClipEffects effects)
     {
         Stop();
         var cancellation = new CancellationTokenSource();
         int generation;
+        PreviewDecodeMode decodeMode;
         lock (_sync)
         {
             generation = ++_generation;
             _cancellation = cancellation;
             _playing = true;
+            decodeMode = _decodeMode;
         }
-        _ = Task.Run(() => PlaySegmentAsync(asset, sourcePosition, length, timelinePosition,
-            effects, generation, cancellation.Token));
+        _ = Task.Run(() => PlaySegmentAsync(asset, sourcePosition, length,
+            timelinePosition, effects, decodeMode, generation, cancellation.Token));
         return generation;
     }
 
@@ -59,12 +70,13 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
             audio = _audioProcess;
             output = _audioOutput;
         }
+
         try { cancellation?.Cancel(); } catch (ObjectDisposedException) { }
         FfmpegMediaService.Kill(video);
         FfmpegMediaService.Kill(audio);
-        try { output?.Stop(); } catch (Exception) { /* Device may have been removed. */ }
-        // Running decoding tasks own Process and WaveOutEvent disposal.
-        // Do not dispose cancellation here: running tasks may still inspect its token.
+        try { output?.Stop(); } catch (Exception) { /* Device might have gone away. */ }
+        // The asynchronous decoder task owns the cancellation and process
+        // lifetime. Do not dispose them while that task can still be running.
     }
 
     private bool SetVideo(Process process, int generation)
@@ -88,66 +100,146 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
         }
     }
 
-    private async Task PlaySegmentAsync(MediaAsset asset, double sourcePosition, double length,
-        double timelinePosition, ClipEffects effects, int generation, CancellationToken token)
+    private async Task PlaySegmentAsync(MediaAsset asset, double sourcePosition,
+        double length, double timelinePosition, ClipEffects effects,
+        PreviewDecodeMode decodeMode, int generation, CancellationToken token)
     {
-        Process? process = null;
         Task? audio = null;
-        var naturalEnd = false;
+        var clock = new Stopwatch();
+        var frameIndex = 0;
+        var finished = false;
+        string? gpuFailure = null;
+        var hardware = decodeMode == PreviewDecodeMode.Auto &&
+                       FfmpegMediaService.CanUseD3D11(asset.FilePath);
+
         try
         {
-            process = FfmpegMediaService.StartVideo(asset.FilePath, sourcePosition, length, singleFrame: false, effects: effects);
-            if (!SetVideo(process, generation)) return;
-            var errors = process.StandardError.ReadToEndAsync();
-            var clock = Stopwatch.StartNew();
-            var frameIndex = 0;
-            while (!token.IsCancellationRequested)
+            while (!token.IsCancellationRequested && frameIndex / (double)FfmpegMediaService.PreviewFps < length)
             {
-                var buffer = new byte[FfmpegMediaService.FrameByteCount];
-                try { await process.StandardOutput.BaseStream.ReadExactlyAsync(buffer, token); }
-                catch (EndOfStreamException) { break; }
-                if (token.IsCancellationRequested) break;
+                var backend = hardware ? VideoDecodeBackend.Direct3D11 :
+                    VideoDecodeBackend.Software;
+                Process? process = null;
+                Task<string>? errors = null;
+                var framesOnAttempt = 0;
 
-                var due = TimeSpan.FromSeconds(frameIndex / (double)FfmpegMediaService.PreviewFps) - clock.Elapsed;
-                if (due > TimeSpan.Zero) await Task.Delay(due, token);
-                if (frameIndex == 0 && asset.HasAudio)
-                    audio = Task.Run(() => PlayAudioAsync(asset.FilePath, sourcePosition, length, effects.VolumeDb, generation, token), token);
-                var onFrame = FrameReady;
-                if (generation == Generation && onFrame is not null)
-                    await onFrame(new PreviewFrame(generation, buffer,
-                        timelinePosition + frameIndex / (double)FfmpegMediaService.PreviewFps));
-                frameIndex++;
+                try
+                {
+                    var source = sourcePosition +
+                                 frameIndex / (double)FfmpegMediaService.PreviewFps;
+                    var remaining = Math.Max(0,
+                        length - frameIndex / (double)FfmpegMediaService.PreviewFps);
+                    process = FfmpegMediaService.StartVideo(asset.FilePath,
+                        source, remaining, singleFrame: false,
+                        effects: effects, backend: backend);
+                    if (!SetVideo(process, generation)) return;
+                    errors = process.StandardError.ReadToEndAsync();
+
+                    while (!token.IsCancellationRequested)
+                    {
+                        var buffer = ArrayPool<byte>.Shared.Rent(FfmpegMediaService.FrameByteCount);
+                        try
+                        {
+                            try
+                            {
+                                await process.StandardOutput.BaseStream.ReadExactlyAsync(
+                                    buffer.AsMemory(0, FfmpegMediaService.FrameByteCount), token);
+                            }
+                            catch (EndOfStreamException) { break; }
+
+                            if (token.IsCancellationRequested) break;
+                            if (framesOnAttempt++ == 0)
+                                BackendChanged?.Invoke(generation, backend, gpuFailure);
+
+                            if (audio is null && asset.HasAudio)
+                            {
+                                audio = Task.Run(() => PlayAudioAsync(asset.FilePath,
+                                    sourcePosition, length, effects.VolumeDb,
+                                    generation, token), token);
+                            }
+                            if (!clock.IsRunning) clock.Start();
+
+                            var dueSeconds = frameIndex / (double)FfmpegMediaService.PreviewFps;
+                            var remainingDelay = TimeSpan.FromSeconds(dueSeconds) - clock.Elapsed;
+                            if (remainingDelay > TimeSpan.Zero)
+                                await Task.Delay(remainingDelay, token);
+
+                            // When decoding or UI presentation lags behind the
+                            // sequence clock, drop stale pictures rather than
+                            // filling the dispatcher with minutes of old frames.
+                            // A new decoder attempt always displays its first
+                            // frame to show that playback is alive.
+                            var overdue = clock.Elapsed.TotalSeconds - dueSeconds;
+                            if (framesOnAttempt == 1 || overdue < 0.085)
+                            {
+                                var onFrame = FrameReady;
+                                if (generation == Generation && onFrame is not null)
+                                    await onFrame(new PreviewFrame(generation, buffer,
+                                        timelinePosition + dueSeconds));
+                            }
+                            frameIndex++;
+                        }
+                        finally
+                        {
+                            ArrayPool<byte>.Shared.Return(buffer);
+                        }
+                    }
+
+                    if (token.IsCancellationRequested) break;
+                    await process.WaitForExitAsync(token);
+                    var message = errors is null ? "" : await errors;
+                    if (process.ExitCode != 0 || (hardware && framesOnAttempt == 0))
+                        throw new InvalidOperationException(
+                            $"FFmpeg {backend} decoder failed: {message.Trim()}");
+
+                    finished = true;
+                    break;
+                }
+                catch (OperationCanceledException) { break; }
+                catch (Exception ex)
+                {
+                    if (token.IsCancellationRequested) break;
+                    if (hardware)
+                    {
+                        // Force an honest CPU fallback; never label the active
+                        // decoder as GPU if D3D11 output could not be produced.
+                        FfmpegMediaService.RememberGpuFailure(asset.FilePath);
+                        gpuFailure = ShortError(ex.Message);
+                        hardware = false;
+                        continue; // Restart at the first frame not yet delivered.
+                    }
+
+                    if (generation == Generation)
+                        PlaybackFailed?.Invoke(generation, ex.Message);
+                    break;
+                }
+                finally
+                {
+                    FfmpegMediaService.Kill(process);
+                    if (errors is not null)
+                    {
+                        try { await errors; } catch (IOException) { }
+                    }
+                    lock (_sync)
+                    {
+                        if (ReferenceEquals(_videoProcess, process)) _videoProcess = null;
+                    }
+                    process?.Dispose();
+                }
             }
 
-            if (!token.IsCancellationRequested)
-            {
-                await process.WaitForExitAsync(token);
-                var errorText = await errors;
-                if (process.ExitCode != 0)
-                    throw new InvalidOperationException($"FFmpeg video decoder failed: {errorText.Trim()}");
-                naturalEnd = true;
-            }
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception ex)
-        {
-            if (!token.IsCancellationRequested && generation == Generation)
-                PlaybackFailed?.Invoke(generation, ex.Message);
+            if (!token.IsCancellationRequested && finished && generation == Generation)
+                SegmentFinished?.Invoke(generation, timelinePosition + length);
         }
         finally
         {
-            FfmpegMediaService.Kill(process);
-            process?.Dispose();
             if (audio is not null)
             {
-                // Kill the audio decoder after the video segment ends; do not delay clip switching.
                 Process? audioProcess;
-                // A previous segment may finish after a new one has begun.
-                // Never terminate the newer segment's audio decoder.
-                lock (_sync) audioProcess = generation == _generation ? _audioProcess : null;
+                lock (_sync)
+                    audioProcess = generation == _generation ? _audioProcess : null;
                 FfmpegMediaService.Kill(audioProcess);
-                // Observe exceptions, if any, without blocking the UI.
-                _ = audio.ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted);
+                _ = audio.ContinueWith(t => _ = t.Exception,
+                    TaskContinuationOptions.OnlyOnFaulted);
             }
             lock (_sync)
             {
@@ -157,13 +249,17 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
                     _playing = false;
                 }
             }
-            if (naturalEnd && generation == Generation)
-                SegmentFinished?.Invoke(generation, timelinePosition + length);
         }
     }
 
-    private async Task PlayAudioAsync(string path, double sourcePosition, double length,
-        double volumeDb, int generation, CancellationToken token)
+    private static string ShortError(string message)
+    {
+        var cleaned = message.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        return cleaned.Length <= 180 ? cleaned : cleaned[..180] + "…";
+    }
+
+    private async Task PlayAudioAsync(string path, double sourcePosition,
+        double length, double volumeDb, int generation, CancellationToken token)
     {
         Process? process = null;
         WaveOutEvent? output = null;
