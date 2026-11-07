@@ -360,7 +360,7 @@ internal static class TimelineRenderService
             }
 
             foreach (var arg in new[] {
-                "-filter_complex_script", filterScript,
+                "-/filter_complex", filterScript,
                 "-map", "[vout]" })
                 info.ArgumentList.Add(arg);
             if (HasAudio(sequence))
