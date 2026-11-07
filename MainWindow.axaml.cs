@@ -1141,6 +1141,7 @@ public partial class MainWindow : Window
         _curveEditor.EditStarting += BeginEdit;
         _curveEditor.Edited += () =>
         {
+            _stillCache.Clear(); // Dragging changes the same revision until commit.
             var selected = SelectedClip();
             if (selected is not null) QueueEffectRefresh(selected);
         };
@@ -1444,6 +1445,7 @@ public partial class MainWindow : Window
                 }
             }
             MarkDirty();
+            _curveEditor?.InvalidateVisual();
             QueueEffectRefresh(clip);
         };
 
@@ -1498,6 +1500,13 @@ public partial class MainWindow : Window
             SetEffectValue(_positionYSlider, _positionYValue, values?.PositionY ?? 0);
             SetEffectValue(_volumeSlider, _volumeValue, values?.VolumeDb ?? 0);
             SetEffectValue(_opacitySlider, _opacityValue, clip?.Opacity ?? 1);
+            // Draggable transition handles can exceed the old fixed 3-second
+            // preset range, so the property sliders must show their real value.
+            var maxFade = Math.Max(3, clip?.Duration ?? 3);
+            if (_videoFadeInSlider is not null) _videoFadeInSlider.Maximum = maxFade;
+            if (_videoFadeOutSlider is not null) _videoFadeOutSlider.Maximum = maxFade;
+            if (_audioFadeInSlider is not null) _audioFadeInSlider.Maximum = maxFade;
+            if (_audioFadeOutSlider is not null) _audioFadeOutSlider.Maximum = maxFade;
             SetEffectValue(_videoFadeInSlider, _videoFadeInValue, clip?.VideoFadeIn ?? 0);
             SetEffectValue(_videoFadeOutSlider, _videoFadeOutValue, clip?.VideoFadeOut ?? 0);
             SetEffectValue(_audioFadeInSlider, _audioFadeInValue, clip?.AudioFadeIn ?? 0);
