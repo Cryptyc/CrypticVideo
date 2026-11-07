@@ -33,6 +33,7 @@ public class TimelineView : Control
     private readonly HashSet<string> _selected = new(StringComparer.Ordinal);
     private Dictionary<string, (double Start, double Duration, double SourceIn, int Track)> _original = new();
     private bool _editChanged;
+    private bool _gestureWasEditing;
     private double? _snapGuideTime;
     private int _dropTrack = -1;
     private double _dropTime;
@@ -326,6 +327,7 @@ public class TimelineView : Control
             _original = group.ToDictionary(c => c.Id,
                 c => (c.Start, c.Duration, c.SourceIn, c.TrackIndex));
             _editChanged = false;
+            _gestureWasEditing = true;
             EditStarting?.Invoke();
         }
         else if (point.X >= HeaderWidth)
@@ -479,11 +481,11 @@ public class TimelineView : Control
         _original.Clear();
         _snapGuideTime = null;
         _editChanged = false;
-        if (changed)
-        {
-            ClipMoved?.Invoke();
-            EditCompleted?.Invoke();
-        }
+        if (changed) ClipMoved?.Invoke();
+        // Even an unmodified click closes the gesture transaction opened
+        // on PointerPressed; history ignores identical before/after states.
+        if (_gestureWasEditing) EditCompleted?.Invoke();
+        _gestureWasEditing = false;
         InvalidateVisual();
     }
 
