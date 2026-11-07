@@ -940,7 +940,7 @@ public partial class MainWindow : Window
             FontSize = 11, MinWidth = 96 };
         _gpuDecodeButton.Click += ToggleGpuDecode_Click;
         ToolTip.SetTip(_gpuDecodeButton,
-            "Auto tries D3D11 hardware video decoding, then falls back to software if unsupported. Click to disable/retry GPU decoding.");
+            "Auto attempts D3D11 video decoding for timeline clips and retries in software on failure. Multi-track composition and audio mixing use FFmpeg CPU filters.");
         UpdateGpuButton();
         Grid.SetColumn(back, 1); Grid.SetColumn(play, 2); Grid.SetColumn(next, 3);
         transport.Children.Add(_gpuDecodeButton);
@@ -1401,12 +1401,14 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() =>
             {
                 if (_closing || token.IsCancellationRequested) return;
-                var active = VideoAt(_project.PlayheadSeconds)?.Clip;
                 var changed = _project.Clips.FirstOrDefault(c => c.Id == changedId);
-                if (active is null || changed is null) return;
-                if (active.Id != changedId &&
-                    (string.IsNullOrEmpty(active.LinkGroupId) ||
-                     active.LinkGroupId != changed.LinkGroupId)) return;
+                // Every visible layer and independent audio track contributes
+                // to the live composite. Editing a lower video track or A2
+                // must refresh too, not only the former topmost video.
+                if (changed is null ||
+                    _project.PlayheadSeconds < changed.Start ||
+                    _project.PlayheadSeconds >= changed.Start + changed.Duration)
+                    return;
                 if (_playingRequested) PlayCurrentSegment();
                 else QueueStillPreview();
             });
@@ -1895,6 +1897,12 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            if (_viewerImage is not null) _viewerImage.IsVisible = false;
+            if (_previewPlaceholder is not null)
+            {
+                _previewPlaceholder.IsVisible = true;
+                _previewPlaceholder.Text = "SOURCE OFFLINE OR UNAVAILABLE";
+            }
             SetStatus($"Cannot preview timeline: {ex.Message}");
         }
     }
