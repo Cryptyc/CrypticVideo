@@ -97,6 +97,7 @@ public partial class MainWindow : Window
             if (progress.State == ProxyState.Ready)
             {
                 _stillCache.Clear();
+                Timeline.InvalidateVisual(); // Filmstrips switch source path too.
                 if (!_playingRequested) QueueStillPreview();
                 SetStatus($"Editing proxy ready: {progress.Name}. Future preview seeks use it.");
             }
@@ -105,6 +106,7 @@ public partial class MainWindow : Window
         });
         Timeline.Project = _project;
         Timeline.MediaCache = _timelineMediaCache;
+        Timeline.ProxyVideoLookup = media => _proxies.GetReadyProxy(media);
         _timelineMediaCache.Updated += () =>
         {
             if (!_closing) Timeline.InvalidateVisual();
@@ -1776,6 +1778,7 @@ public partial class MainWindow : Window
         if (_proxyMode == ProxyMode.Auto) _proxies.Queue(_project.Media);
         UpdateProxyButton();
         _stillCache.Clear();
+        Timeline.InvalidateVisual();
         try { ProxyPreferences.Save(_proxyMode); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
