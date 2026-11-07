@@ -17,6 +17,8 @@
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.22" />
     <PackageReference Include="Avalonia.Fonts.Inter" Version="11.3.22" />
     <PackageReference Include="NAudio" Version="2.2.1" />
+    <!-- Uses the same SkiaSharp version as Avalonia.Skia 11.3.22. -->
+    <PackageReference Include="SkiaSharp" Version="2.88.9" />
   </ItemGroup>
   <!-- Binaries are fetched and SHA-256 verified once on Windows development machines.
        Their verified cache lives under obj/ (not Git); build/publish output includes

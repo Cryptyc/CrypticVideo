@@ -50,6 +50,13 @@ public partial class MainWindow : Window
     private TextBlock? _inspectorBody;
     private StackPanel? _videoEffectsSection;
     private StackPanel? _audioEffectsSection;
+    private StackPanel? _titleEffectsSection;
+    private TextBox? _titleText, _titleColor, _titleOutlineColor,
+        _titleShadowColor, _titlePanelColor;
+    private TextBox? _titleFont;
+    private ComboBox? _titleLayout, _titleWeight;
+    private Slider? _titleSize, _titleOutline, _titleShadowX,
+        _titleShadowY, _titleShadowBlur;
     private Slider? _rotationSlider, _zoomSlider, _positionXSlider, _positionYSlider, _volumeSlider;
     private TextBox? _rotationValue, _zoomValue, _positionXValue, _positionYValue, _volumeValue;
     private Slider? _opacitySlider, _videoFadeInSlider, _videoFadeOutSlider,
@@ -880,7 +887,7 @@ public partial class MainWindow : Window
 
     private Control BuildMediaPanel()
     {
-        var root = new Grid { RowDefinitions = new RowDefinitions("52,38,*,45") };
+        var root = new Grid { RowDefinitions = new RowDefinitions("52,38,*,75") };
         var search = new TextBox { Watermark = "Search imported media…", Margin = new Thickness(11, 10, 11, 5), FontSize = 12 };
         _mediaSearchBox = search;
         search.TextChanged += (_, _) => RefreshMediaBin(search.Text);
@@ -902,6 +909,7 @@ public partial class MainWindow : Window
             var meta = new TextBlock
             {
                 Text = asset.IsMissing ? "SOURCE OFFLINE — SELECT AND CLICK RELINK" :
+                       asset.IsStillImage ? "STILL GRAPHIC  •  DRAG TO V1–V3" :
                        $"{(asset.HasVideo ? "VIDEO" : "AUDIO")}  •  {asset.DurationSeconds:0.00}s  •  DRAG TO TIMELINE",
                 FontSize = 9, Foreground = Brush.Parse("#8290A7")
             };
@@ -917,13 +925,24 @@ public partial class MainWindow : Window
             return content;
         });
         _mediaList.DoubleTapped += (_, _) => AddSelectedMediaToTimeline();
-        var foot = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), Margin = new Thickness(10, 6) };
+        var foot = new StackPanel { Spacing = 3, Margin = new Thickness(10, 4) };
+        var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
+        var title = new Button { Content = "+ Title" };
+        title.Click += (_, _) => AddTitleToTimeline(false);
+        var lowerThird = new Button { Content = "+ Lower third" };
+        lowerThird.Click += (_, _) => AddTitleToTimeline(true);
+        titleRow.Children.Add(title);
+        titleRow.Children.Add(lowerThird);
+        foot.Children.Add(titleRow);
+
+        var mediaRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
         var import = new Button { Content = "+ Import" }; import.Click += Import_Click;
         var relink = new Button { Content = "Relink" }; relink.Click += RelinkMedia_Click;
-        var add = new Button { Content = "Add to timeline" }; add.Click += (_, _) => AddSelectedMediaToTimeline();
-        Grid.SetColumn(relink, 1);
-        Grid.SetColumn(add, 2);
-        foot.Children.Add(import); foot.Children.Add(relink); foot.Children.Add(add);
+        var add = new Button { Content = "Add" }; add.Click += (_, _) => AddSelectedMediaToTimeline();
+        mediaRow.Children.Add(import);
+        mediaRow.Children.Add(relink);
+        mediaRow.Children.Add(add);
+        foot.Children.Add(mediaRow);
         Grid.SetRow(info, 1); Grid.SetRow(_mediaList, 2); Grid.SetRow(foot, 3);
         root.Children.Add(search); root.Children.Add(info); root.Children.Add(_mediaList); root.Children.Add(foot);
         DragDrop.SetAllowDrop(root, true);
@@ -952,9 +971,30 @@ public partial class MainWindow : Window
         var asset = _mediaList?.SelectedItem as MediaAsset;
         if (asset is null) { SetStatus("Choose a media file in the bin first."); return; }
         BeginEdit();
-        var clip = _project.AddLinkedToTimeline(asset, asset.HasVideo ? 2 : 3);
+        var clip = _project.AddLinkedToTimeline(asset,
+            asset.IsStillImage ? 0 : asset.HasVideo ? 2 : 3);
         Timeline.SelectClips(new[] { clip.Id }, clip.Id);
         OnMediaDropped(clip);
+    }
+
+    private void AddTitleToTimeline(bool lowerThird)
+    {
+        var title = lowerThird
+            ? new TitleGraphic(Text: "NAME HERE\nRole or description",
+                FontSize: 62, OutlineWidth: 2, Layout: TitleLayout.LowerThird)
+            : new TitleGraphic();
+        BeginEdit();
+        var clip = _project.AddTitle(title, track: 0,
+            start: _project.PlayheadSeconds);
+        clip.VideoTransition = VideoTransitionKind.Dissolve;
+        clip.VideoFadeIn = .35;
+        clip.VideoFadeOut = .35;
+        Timeline.SelectClips(new[] { clip.Id }, clip.Id);
+        CommitEdit();
+        SeekTo(clip.Start);
+        SetStatus(lowerThird
+            ? "Added a 5-second editable lower third on V3."
+            : "Added a 5-second editable title on V3.");
     }
 
     private Control BuildViewerPanel()
@@ -1062,6 +1102,7 @@ public partial class MainWindow : Window
             TextWrapping = TextWrapping.Wrap, LineHeight = 17
         };
         body.Children.Add(_inspectorBody);
+        body.Children.Add(BuildTitleEditor());
 
         _videoEffectsSection = new StackPanel { Spacing = 10 };
         _videoEffectsSection.Children.Add(SectionTitle("VIDEO TRANSFORM"));
@@ -1207,6 +1248,220 @@ public partial class MainWindow : Window
         Grid.SetRow(scroll, 1);
         root.Children.Add(scroll);
         return PanelFrame("inspector", root);
+    }
+
+    private void EditTitle(Func<TitleGraphic, TitleGraphic> update)
+    {
+        if (_updatingEffects) return;
+        var clip = SelectedClip();
+        if (clip?.Title is not { } current) return;
+        var updated = update(current);
+        if (updated == current) return;
+        try { GraphicOverlayService.Validate(updated); }
+        catch (InvalidDataException ex)
+        {
+            SetStatus(ex.Message);
+            return;
+        }
+        BeginEffectEdit();
+        clip.Title = updated;
+        MarkDirty();
+        _stillCache.Clear();
+        QueueEffectRefresh(clip);
+    }
+
+    private Control BuildTitleEditor()
+    {
+        _titleEffectsSection = new StackPanel { Spacing = 8 };
+        var panel = _titleEffectsSection;
+        panel.Children.Add(SectionTitle("TEXT / TITLE GRAPHIC"));
+
+        _titleText = new TextBox
+        {
+            Text = "Your title", AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            MinHeight = 76, MaxHeight = 125, FontSize = 12,
+            Watermark = "Enter your title or lower-third text…"
+        };
+        _titleText.TextChanged += (_, _) =>
+            EditTitle(t => t with { Text = _titleText.Text ?? "" });
+        panel.Children.Add(_titleText);
+
+        panel.Children.Add(new TextBlock
+        {
+            Text = "Title layout", FontSize = 11,
+            Foreground = Brush.Parse("#DCE4F2")
+        });
+        _titleLayout = new ComboBox
+        {
+            ItemsSource = new[] { "Centred title", "Lower third", "Top title" },
+            SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        _titleLayout.SelectionChanged += (_, _) =>
+        {
+            if (_titleLayout.SelectedIndex >= 0)
+                EditTitle(t => t with { Layout = (TitleLayout)_titleLayout.SelectedIndex });
+        };
+        panel.Children.Add(_titleLayout);
+
+        var fontRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 5 };
+        _titleFont = new TextBox { Text = "Arial", Watermark = "Font family", FontSize = 12 };
+        void CommitFont()
+        {
+            var family = (_titleFont?.Text ?? "").Trim();
+            if (family.Length > 0)
+                EditTitle(t => t with { FontFamily = family });
+        }
+        _titleFont.LostFocus += (_, _) => CommitFont();
+        _titleFont.KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Enter) return;
+            CommitFont();
+            e.Handled = true;
+        };
+        _titleWeight = new ComboBox { ItemsSource = new[] { "Regular", "Bold" },
+            SelectedIndex = 1, Width = 95 };
+        _titleWeight.SelectionChanged += (_, _) =>
+        {
+            if (_titleWeight.SelectedIndex >= 0)
+                EditTitle(t => t with { Bold = _titleWeight.SelectedIndex == 1 });
+        };
+        Grid.SetColumn(_titleWeight, 1);
+        fontRow.Children.Add(_titleFont);
+        fontRow.Children.Add(_titleWeight);
+        panel.Children.Add(fontRow);
+
+        panel.Children.Add(TitleNumber("Font size (1080p px)", 18, 240, 92,
+            (t, n) => t with { FontSize = n }, out _titleSize));
+        panel.Children.Add(TitleColor("Text colour", "#FFFFFFFF",
+            (t, c) => t with { Color = c }, out _titleColor));
+        panel.Children.Add(TitleColor("Outline colour", "#D9000000",
+            (t, c) => t with { OutlineColor = c }, out _titleOutlineColor));
+        panel.Children.Add(TitleNumber("Outline width", 0, 24, 4,
+            (t, n) => t with { OutlineWidth = n }, out _titleOutline));
+
+        panel.Children.Add(SectionTitle("SHADOW AND PANEL"));
+        panel.Children.Add(TitleColor("Shadow colour", "#99000000",
+            (t, c) => t with { ShadowColor = c }, out _titleShadowColor));
+        panel.Children.Add(TitleNumber("Shadow X", -32, 32, 5,
+            (t, n) => t with { ShadowX = n }, out _titleShadowX));
+        panel.Children.Add(TitleNumber("Shadow Y", -32, 32, 6,
+            (t, n) => t with { ShadowY = n }, out _titleShadowY));
+        panel.Children.Add(TitleNumber("Shadow blur", 0, 24, 3,
+            (t, n) => t with { ShadowBlur = n }, out _titleShadowBlur));
+        panel.Children.Add(TitleColor("Lower-third panel", "#AA101726",
+            (t, c) => t with { PanelColor = c }, out _titlePanelColor));
+        panel.Children.Add(SectionTitle("ONE-CLICK TITLE ANIMATION"));
+        var animationButtons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 5
+        };
+        foreach (var (name, preset) in new[]
+        {
+            ("Fade", "fade"), ("Slide up", "slide"), ("Pop", "pop")
+        })
+        {
+            var button = new Button { Content = name, Padding = new Thickness(8, 5) };
+            button.Click += (_, _) => ApplyTitleAnimation(preset);
+            animationButtons.Children.Add(button);
+        }
+        panel.Children.Add(animationButtons);
+
+        panel.Children.Add(new TextBlock
+        {
+            Text = "Use #RRGGBB or #AARRGGBB hex colours. Position, zoom, " +
+                   "rotation, opacity and video fades below animate this title " +
+                   "using the standard keyframe graph.",
+            TextWrapping = TextWrapping.Wrap, FontSize = 10,
+            Foreground = Brush.Parse("#8090A7")
+        });
+        return panel;
+    }
+
+    private void ApplyTitleAnimation(string preset)
+    {
+        var clip = SelectedClip();
+        if (clip?.Title is null) return;
+        CommitEdit(); // Close any pending text/slider transaction first.
+        BeginEdit();
+        var seconds = Math.Min(.65, clip.Duration / 2);
+        clip.VideoTransition = VideoTransitionKind.Dissolve;
+        clip.VideoFadeIn = Math.Min(.4, clip.Duration / 3);
+        clip.VideoFadeOut = Math.Min(.4, clip.Duration / 3);
+        if (preset == "slide")
+        {
+            clip.Keyframes.RemoveAll(k => k.Property == ClipKeyframeProperty.PositionY);
+            clip.SetKeyframe(ClipKeyframeProperty.PositionY, 0,
+                Math.Clamp(clip.PositionY + 130, -540, 540),
+                KeyframeEasing.EaseOut);
+            clip.SetKeyframe(ClipKeyframeProperty.PositionY, seconds, clip.PositionY);
+        }
+        else if (preset == "pop")
+        {
+            clip.Keyframes.RemoveAll(k => k.Property == ClipKeyframeProperty.Zoom);
+            clip.SetKeyframe(ClipKeyframeProperty.Zoom, 0,
+                Math.Clamp(clip.Zoom * .7, .25, 4),
+                KeyframeEasing.EaseOut);
+            clip.SetKeyframe(ClipKeyframeProperty.Zoom, seconds, clip.Zoom);
+        }
+        CommitEdit();
+        QueueEffectRefresh(clip);
+        SetStatus($"Applied {preset} animation to {clip.Name}.");
+    }
+
+    private Control TitleNumber(string label, double min, double max, double initial,
+        Func<TitleGraphic, double, TitleGraphic> transform, out Slider slider)
+    {
+        var field = new StackPanel { Spacing = 3 };
+        field.Children.Add(new TextBlock
+        {
+            Text = label, FontSize = 11, Foreground = Brush.Parse("#DCE4F2")
+        });
+        var control = new Slider
+        {
+            Minimum = min, Maximum = max, Value = initial,
+            SmallChange = 1, LargeChange = 5
+        };
+        control.ValueChanged += (_, _) =>
+            EditTitle(t => transform(t, Math.Round(control.Value, 1)));
+        field.Children.Add(control);
+        slider = control;
+        return field;
+    }
+
+    private Control TitleColor(string label, string initial,
+        Func<TitleGraphic, string, TitleGraphic> transform, out TextBox box)
+    {
+        var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,110"), ColumnSpacing = 6 };
+        row.Children.Add(new TextBlock
+        {
+            Text = label, FontSize = 11,
+            Foreground = Brush.Parse("#DCE4F2"),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+        var entry = new TextBox { Text = initial, FontSize = 11 };
+        void Commit()
+        {
+            var color = (entry.Text ?? "").Trim();
+            if (!GraphicOverlayService.IsColor(color))
+            {
+                SetStatus("Enter a colour using #RRGGBB or #AARRGGBB.");
+                UpdateInspector();
+                return;
+            }
+            EditTitle(t => transform(t, color.ToUpperInvariant()));
+        }
+        entry.LostFocus += (_, _) => Commit();
+        entry.KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Enter) return;
+            Commit();
+            e.Handled = true;
+        };
+        Grid.SetColumn(entry, 1);
+        row.Children.Add(entry);
+        box = entry;
+        return row;
     }
 
     private static TextBlock SectionTitle(string title) => new()
@@ -1488,9 +1743,13 @@ public partial class MainWindow : Window
         var asset = clip is null ? null : _project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
         _inspectorBody.Text = clip is null
             ? "No selection\n\nChoose a clip in the timeline to adjust its video and audio properties."
+            : clip.Title is not null
+            ? $"EDITABLE TITLE  {clip.Name}\nTRACK  {(clip.TrackIndex switch { 0 => "V3", 1 => "V2", _ => "V1" })}\nSTART {clip.Start:0.000}s  LENGTH {clip.Duration:0.000}s"
             : $"SOURCE  {clip.Name}\nTRACK  {(clip.TrackIndex switch { 0 => "V3", 1 => "V2", 2 => "V1", 3 => "A2", _ => "A1" })}\n" +
               $"START  {clip.Start:0.000}s   LENGTH  {clip.Duration:0.000}s";
 
+        if (_titleEffectsSection is not null)
+            _titleEffectsSection.IsVisible = clip?.Title is not null;
         if (_videoEffectsSection is not null)
             _videoEffectsSection.IsVisible = clip is { IsAudio: false };
         if (_audioEffectsSection is not null)
@@ -1499,6 +1758,27 @@ public partial class MainWindow : Window
         _updatingEffects = true;
         try
         {
+            var title = clip?.Title;
+            if (_titleText is not null) _titleText.Text = title?.Text ?? "";
+            if (_titleFont is not null) _titleFont.Text = title?.FontFamily ?? "Arial";
+            if (_titleLayout is not null)
+                _titleLayout.SelectedIndex = (int)(title?.Layout ?? TitleLayout.Center);
+            if (_titleWeight is not null)
+                _titleWeight.SelectedIndex = (title?.Bold ?? true) ? 1 : 0;
+            if (_titleColor is not null) _titleColor.Text = title?.Color ?? "#FFFFFFFF";
+            if (_titleOutlineColor is not null)
+                _titleOutlineColor.Text = title?.OutlineColor ?? "#D9000000";
+            if (_titleShadowColor is not null)
+                _titleShadowColor.Text = title?.ShadowColor ?? "#99000000";
+            if (_titlePanelColor is not null)
+                _titlePanelColor.Text = title?.PanelColor ?? "#AA101726";
+            if (_titleSize is not null) _titleSize.Value = title?.FontSize ?? 92;
+            if (_titleOutline is not null)
+                _titleOutline.Value = title?.OutlineWidth ?? 4;
+            if (_titleShadowX is not null) _titleShadowX.Value = title?.ShadowX ?? 5;
+            if (_titleShadowY is not null) _titleShadowY.Value = title?.ShadowY ?? 6;
+            if (_titleShadowBlur is not null)
+                _titleShadowBlur.Value = title?.ShadowBlur ?? 3;
             var values = clip?.GetEffectsAt(clip is null ? 0 : ClipRelativeTime(clip));
             SetEffectValue(_rotationSlider, _rotationValue, values?.RotationDegrees ?? 0);
             SetEffectValue(_zoomSlider, _zoomValue, values?.Zoom ?? 1);
@@ -1593,17 +1873,19 @@ public partial class MainWindow : Window
         new[] { ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".webm", ".mxf",
                 ".mpg", ".mpeg", ".wmv", ".mts", ".m2ts", ".flv",
                 ".mp3", ".wav", ".flac", ".aac", ".ogg", ".opus",
-                ".m4a", ".aif", ".aiff" }, StringComparer.OrdinalIgnoreCase);
+                ".m4a", ".aif", ".aiff",
+                ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff" },
+        StringComparer.OrdinalIgnoreCase);
 
     private async void Import_Click(object? sender, RoutedEventArgs e)
     {
         var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
-            Title = "Import video and audio",
+            Title = "Import video, audio, images and logos",
             AllowMultiple = true,
             FileTypeFilter = new[]
             {
-                new FilePickerFileType("Video and audio")
+                new FilePickerFileType("Video, audio and graphics")
                 {
                     Patterns = AcceptedMediaExtensions.Select(extension => "*" + extension).ToArray()
                 }
@@ -1658,7 +1940,7 @@ public partial class MainWindow : Window
                 if (_closing) break;
                 if (!File.Exists(path) || !AcceptedMediaExtensions.Contains(Path.GetExtension(path)))
                 {
-                    failures.Add($"{Path.GetFileName(path)}: not a supported local video/audio file");
+                    failures.Add($"{Path.GetFileName(path)}: not a supported local media or image file");
                     continue;
                 }
                 if (_project.Media.Any(asset =>
@@ -1811,7 +2093,7 @@ public partial class MainWindow : Window
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.11 — draggable transitions, visual keyframe editing and easing curves.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.12 — editable title/lower-third graphics, styled text and logo/image overlays.");
 
     private void SetPlayButtons()
     {

@@ -200,7 +200,7 @@ internal sealed record TimelineClipState(
     ClipEffectPreset EffectPreset, double Opacity,
     VideoTransitionKind VideoTransition, double VideoFadeIn, double VideoFadeOut,
     AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut,
-    string KeyframesJson)
+    string KeyframesJson, TitleGraphic? Title)
 {
     public static TimelineClipState Capture(TimelineClip c) => new(
         c.Id, c.Name, c.MediaId, c.LinkGroupId, c.TrackIndex, c.Start,
@@ -208,7 +208,8 @@ internal sealed record TimelineClipState(
         c.Zoom, c.PositionX, c.PositionY, c.VolumeDb,
         c.EffectPreset, c.Opacity, c.VideoTransition, c.VideoFadeIn, c.VideoFadeOut,
         c.AudioTransition, c.AudioFadeIn, c.AudioFadeOut,
-        JsonSerializer.Serialize(c.Keyframes.OrderBy(k => k.Property).ThenBy(k => k.Time)));
+        JsonSerializer.Serialize(c.Keyframes.OrderBy(k => k.Property).ThenBy(k => k.Time)),
+        c.Title);
 
     public TimelineClip Restore()
     {
@@ -218,6 +219,7 @@ internal sealed record TimelineClipState(
             TrackIndex = TrackIndex, Start = Start, Duration = Duration, SourceIn = SourceIn,
             IsAudio = IsAudio, RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
+            Title = Title,
             EffectPreset = EffectPreset, Opacity = Opacity,
             VideoTransition = VideoTransition, VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,
             AudioTransition = AudioTransition, AudioFadeIn = AudioFadeIn, AudioFadeOut = AudioFadeOut

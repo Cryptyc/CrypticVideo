@@ -14,7 +14,7 @@ internal sealed record RenderClip(
     AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut,
     double VideoFadeLead = 0, double? VideoFadeOutAt = null,
     double AudioFadeLead = 0, double? AudioFadeOutAt = null,
-    string? PreviewVideoPath = null);
+    string? PreviewVideoPath = null, bool IsStillImage = false);
 
 /// <summary>
 /// Immutable edit snapshot. Rendering must not chase live timeline objects
@@ -69,28 +69,48 @@ internal static class TimelineRenderService
 
         foreach (var clip in project.Clips)
         {
-            if (!assets.TryGetValue(clip.MediaId, out var asset))
-                throw new InvalidOperationException(
-                    $"'{clip.Name}' has no imported media source. Remove demo clips before exporting.");
-            if (!File.Exists(asset.FilePath))
-                throw new FileNotFoundException(
-                    $"Source media '{asset.Name}' is offline. Relink it before exporting.",
-                    asset.FilePath);
             if (!double.IsFinite(clip.Start) || clip.Start < 0 ||
                 !double.IsFinite(clip.Duration) || clip.Duration <= 0 ||
-                !double.IsFinite(clip.SourceIn) || clip.SourceIn < 0 ||
-                clip.SourceIn + clip.Duration > asset.DurationSeconds + 0.05)
-                throw new InvalidOperationException(
-                    $"Clip '{clip.Name}' extends outside its source media. Trim or relink it.");
-            if (clip.IsAudio && !asset.HasAudio || !clip.IsAudio && !asset.HasVideo)
-                throw new InvalidOperationException($"Clip '{clip.Name}' has an incompatible media stream.");
+                !double.IsFinite(clip.SourceIn) || clip.SourceIn < 0)
+                throw new InvalidOperationException($"Clip '{clip.Name}' has invalid timing.");
 
-            clips.Add(new RenderClip(clip.Name, Path.GetFullPath(asset.FilePath),
-                clip.TrackIndex, clip.Start, clip.Duration, clip.SourceIn,
-                clip.GetEffects() with { EffectPreset = clip.EffectPreset, Opacity = clip.Opacity },
-                clip.IsAudio, asset.HasAudio, clip.LinkGroupId, clip.Keyframes.ToArray(),
+            MediaAsset? asset = null;
+            string source;
+            bool still;
+            if (clip.Title is { } title)
+            {
+                if (clip.IsAudio || clip.TrackIndex >= 3 || clip.MediaId.Length != 0)
+                    throw new InvalidOperationException("Titles must be on a video track without a media ID.");
+                source = GraphicOverlayService.GetOrCreateTitle(title);
+                still = true;
+            }
+            else
+            {
+                if (!assets.TryGetValue(clip.MediaId, out asset))
+                    throw new InvalidOperationException(
+                        $"'{clip.Name}' has no imported media source. Remove demo clips before exporting.");
+                if (!File.Exists(asset.FilePath))
+                    throw new FileNotFoundException(
+                        $"Source media '{asset.Name}' is offline. Relink it before exporting.",
+                        asset.FilePath);
+                still = asset.IsStillImage;
+                if (!still && clip.SourceIn + clip.Duration > asset.DurationSeconds + .05)
+                    throw new InvalidOperationException(
+                        $"Clip '{clip.Name}' extends outside its source media. Trim or relink it.");
+                if (clip.IsAudio && !asset.HasAudio || !clip.IsAudio && !asset.HasVideo)
+                    throw new InvalidOperationException(
+                        $"Clip '{clip.Name}' has an incompatible media stream.");
+                source = Path.GetFullPath(asset.FilePath);
+            }
+
+            clips.Add(new RenderClip(clip.Name, source,
+                clip.TrackIndex, clip.Start, clip.Duration,
+                still ? 0 : clip.SourceIn,
+                clip.GetEffects(), clip.IsAudio, asset?.HasAudio ?? false,
+                clip.LinkGroupId, clip.Keyframes.ToArray(),
                 clip.VideoTransition, clip.VideoFadeIn, clip.VideoFadeOut,
-                clip.AudioTransition, clip.AudioFadeIn, clip.AudioFadeOut));
+                clip.AudioTransition, clip.AudioFadeIn, clip.AudioFadeOut,
+                IsStillImage: still));
         }
 
         if (clips.Count > MaxInputs)
@@ -354,9 +374,19 @@ internal static class TimelineRenderService
             // the full source for a trim late in a long recording.
             foreach (var clip in sequence.Clips)
             {
-                foreach (var arg in new[] { "-ss", Number(clip.SourceIn),
-                    "-t", Number(clip.Duration), "-i", clip.SourcePath })
-                    info.ArgumentList.Add(arg);
+                if (clip.IsStillImage)
+                {
+                    foreach (var arg in new[] { "-loop", "1", "-framerate",
+                        sequence.FramesPerSecond.ToString(CultureInfo.InvariantCulture),
+                        "-t", Number(clip.Duration), "-i", clip.SourcePath })
+                        info.ArgumentList.Add(arg);
+                }
+                else
+                {
+                    foreach (var arg in new[] { "-ss", Number(clip.SourceIn),
+                        "-t", Number(clip.Duration), "-i", clip.SourcePath })
+                        info.ArgumentList.Add(arg);
+                }
             }
 
             foreach (var arg in new[] {

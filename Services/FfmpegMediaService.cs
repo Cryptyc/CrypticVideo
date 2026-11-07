@@ -93,6 +93,14 @@ internal static class FfmpegMediaService
 
         if (!audio && !video)
             throw new InvalidOperationException("No supported video or audio streams were found.");
+        if (GraphicOverlayService.IsImageFile(path) && video)
+        {
+            // Stills have no intrinsic timeline duration. Allow long trims
+            // but default newly inserted still clips to five seconds.
+            // FFmpeg input looping supplies repeated frames for any trim.
+            duration = 24 * 3600;
+            fps = 30;
+        }
         if (!(duration > 0) || !double.IsFinite(duration))
             throw new InvalidOperationException("Media has no usable finite duration (live streams are not supported).");
 

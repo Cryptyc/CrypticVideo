@@ -28,9 +28,21 @@ internal static class TimelineMediaDecoder
     {
         var start = chunk * VideoChunkSeconds;
         var info = NewStartInfo();
+        if (GraphicOverlayService.IsImageFile(filePath))
+        {
+            // A picture has no temporal source offset. Loop it at one frame
+            // per second instead of seeking an unbounded pseudo-duration.
+            foreach (var arg in new[] { "-loop", "1", "-framerate", "1",
+                         "-i", filePath })
+                info.ArgumentList.Add(arg);
+        }
+        else
+        {
+            foreach (var arg in new[] { "-ss", Invariant(start), "-i", filePath })
+                info.ArgumentList.Add(arg);
+        }
         foreach (var arg in new[]
         {
-            "-ss", Invariant(start), "-i", filePath,
             "-map", "0:v:0", "-an", "-sn", "-dn",
             "-t", Invariant(VideoChunkSeconds),
             "-vf", $"fps=1,scale={ThumbnailWidth}:{ThumbnailHeight}:force_original_aspect_ratio=decrease," +

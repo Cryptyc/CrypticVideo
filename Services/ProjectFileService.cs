@@ -75,6 +75,7 @@ internal static class ProjectFileService
                 AudioTransition = c.AudioTransition,
                 AudioFadeIn = c.AudioFadeIn,
                 AudioFadeOut = c.AudioFadeOut,
+                Title = c.Title,
                 Keyframes = c.Keyframes.Select(k => new KeyframeEntry
                 {
                     Property = k.Property, Time = k.Time, Value = k.Value, Easing = k.Easing
@@ -178,7 +179,8 @@ internal static class ProjectFileService
                 VideoFadeOut = item.VideoFadeOut,
                 AudioTransition = item.AudioTransition,
                 AudioFadeIn = item.AudioFadeIn,
-                AudioFadeOut = item.AudioFadeOut
+                AudioFadeOut = item.AudioFadeOut,
+                Title = item.Title
             };
             clip.Keyframes.AddRange((item.Keyframes ?? new()).Select(k =>
                 new ClipKeyframe(k.Property, k.Time, k.Value, k.Easing)));
@@ -252,6 +254,14 @@ internal static class ProjectFileService
                 clip.IsAudio != (clip.TrackIndex >= 3) ||
                 (!string.IsNullOrEmpty(clip.MediaId) && !ids.Contains(clip.MediaId)))
                 throw new InvalidDataException("Invalid clip entry or broken media reference.");
+
+            if (clip.Title is { } title)
+            {
+                if (clip.IsAudio || clip.TrackIndex >= 3 ||
+                    !string.IsNullOrEmpty(clip.MediaId))
+                    throw new InvalidDataException("Titles must be video clips without a media reference.");
+                GraphicOverlayService.Validate(title);
+            }
 
             if (!string.IsNullOrEmpty(clip.MediaId))
             {
@@ -337,6 +347,7 @@ internal sealed class ClipEntry
     public AudioTransitionKind AudioTransition { get; set; }
     public double AudioFadeIn { get; set; }
     public double AudioFadeOut { get; set; }
+    public TitleGraphic? Title { get; set; }
     public List<KeyframeEntry> Keyframes { get; set; } = new();
 }
 
