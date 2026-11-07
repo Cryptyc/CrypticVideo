@@ -59,6 +59,8 @@ public partial class MainWindow : Window
     private ComboBox? _effectPresetPicker, _videoTransitionPicker,
         _audioTransitionPicker, _keyframePropertyPicker;
     private TextBlock? _keyframeListText;
+    private ComboBox? _keyframeEasingPicker;
+    private KeyframeCurveEditor? _curveEditor;
     private CancellationTokenSource? _effectRefreshCancellation;
     private bool _updatingEffects;
     private TextBlock? _viewerTimecode;
@@ -114,6 +116,13 @@ public partial class MainWindow : Window
         TimelineScroll.ScrollChanged += (_, _) => UpdateTimelineViewport();
         TimelineScroll.SizeChanged += (_, _) => UpdateTimelineViewport();
         Timeline.SelectionChanged += OnTimelineSelectionChanged;
+        Timeline.KeyframeActivated += (property, time) =>
+        {
+            if (_keyframePropertyPicker is not null)
+                _keyframePropertyPicker.SelectedIndex = (int)property;
+            Timeline.ActiveKeyframeProperty = property;
+            SeekTo(time);
+        };
         Timeline.PlayheadChanged += OnTimelineSeek;
         Timeline.MediaDropped += OnMediaDropped;
         Timeline.EditStarting += BeginEdit;
@@ -1091,7 +1100,18 @@ public partial class MainWindow : Window
             ItemsSource = new[] { "Rotation", "Zoom", "Position X", "Position Y", "Volume" },
             SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch
         };
-        _keyframePropertyPicker.SelectionChanged += (_, _) => RefreshKeyframeList(SelectedClip());
+        _keyframePropertyPicker.SelectionChanged += (_, _) =>
+        {
+            Timeline.ActiveKeyframeProperty = ActiveKeyframeProperty();
+            RefreshKeyframeList(SelectedClip());
+            UpdateEasingSelection(SelectedClip());
+            if (_curveEditor is not null)
+            {
+                _curveEditor.Property = ActiveKeyframeProperty();
+                _curveEditor.InvalidateVisual();
+            }
+            Timeline.InvalidateVisual();
+        };
         animation.Children.Add(_keyframePropertyPicker);
         var keyframeButtons = new StackPanel
         {
@@ -1110,6 +1130,45 @@ public partial class MainWindow : Window
         keyframeButtons.Children.Add(remove);
         keyframeButtons.Children.Add(next);
         animation.Children.Add(keyframeButtons);
+
+        _curveEditor = new KeyframeCurveEditor();
+        _curveEditor.EditStarting += BeginEdit;
+        _curveEditor.Edited += () =>
+        {
+            var selected = SelectedClip();
+            if (selected is not null) QueueEffectRefresh(selected);
+        };
+        _curveEditor.EditCompleted += CommitEdit;
+        _curveEditor.SeekRequested += SeekTo;
+        animation.Children.Add(_curveEditor);
+
+        animation.Children.Add(new TextBlock
+        {
+            Text = "Interpolation leaving the keyframe at the playhead",
+            FontSize = 10, Foreground = Brush.Parse("#9DAEC7")
+        });
+        _keyframeEasingPicker = new ComboBox
+        {
+            ItemsSource = new[] { "Linear", "Ease in", "Ease out", "Ease in + out", "Hold" },
+            SelectedIndex = 0, IsEnabled = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        _keyframeEasingPicker.SelectionChanged += (_, _) =>
+        {
+            if (_updatingEffects || _keyframeEasingPicker.SelectedIndex < 0) return;
+            var selected = SelectedClip();
+            var keyframe = KeyframeAtPlayhead(selected);
+            if (selected is null || keyframe is null) return;
+            var newEasing = (KeyframeEasing)_keyframeEasingPicker.SelectedIndex;
+            if (keyframe.Easing == newEasing) return;
+            BeginEdit();
+            selected.Keyframes.Remove(keyframe);
+            selected.Keyframes.Add(keyframe with { Easing = newEasing });
+            CommitEdit();
+            QueueEffectRefresh(selected);
+        };
+        animation.Children.Add(_keyframeEasingPicker);
+
         _keyframeListText = new TextBlock
         {
             TextWrapping = TextWrapping.Wrap, FontSize = 10,
@@ -1120,10 +1179,10 @@ public partial class MainWindow : Window
 
         body.Children.Add(new TextBlock
         {
-            Text = "Effects and transitions belong to each clip. Use the playhead and ◆ to " +
-                   "add keyframes; changing a keyframed slider creates a point at the playhead. " +
-                   "Crossfades need overlapping clips. Full animation and transitions are rendered on export; " +
-                   "paused preview evaluates the current frame.",
+            Text = "Drag blue fade handles on the timeline to adjust transitions. " +
+                   "Drag gold keyframe diamonds horizontally, or edit their time/value in the curve graph. " +
+                   "Double-click the graph to create a keyframe. Choose easing for the point at the playhead. " +
+                   "Overlapping clips are needed for cross dissolves and crossfades.",
             TextWrapping = TextWrapping.Wrap, FontSize = 10, LineHeight = 16,
             Foreground = Brush.Parse("#728096")
         });
@@ -1256,6 +1315,31 @@ public partial class MainWindow : Window
         if (target is not null) SeekTo(clip.Start + target.Time);
     }
 
+    private ClipKeyframe? KeyframeAtPlayhead(TimelineClip? clip)
+    {
+        if (clip is null) return null;
+        var time = ClipRelativeTime(clip);
+        var tolerance = 0.5 / _project.FrameRate + 1e-6;
+        return clip.Keyframes.FirstOrDefault(k =>
+            k.Property == ActiveKeyframeProperty() &&
+            Math.Abs(k.Time - time) <= tolerance);
+    }
+
+    private void UpdateEasingSelection(TimelineClip? clip)
+    {
+        if (_keyframeEasingPicker is null) return;
+        var keyframe = KeyframeAtPlayhead(clip);
+        var wasUpdating = _updatingEffects;
+        _updatingEffects = true;
+        try
+        {
+            _keyframeEasingPicker.IsEnabled = keyframe is not null;
+            _keyframeEasingPicker.SelectedIndex =
+                (int)(keyframe?.Easing ?? KeyframeEasing.Linear);
+        }
+        finally { _updatingEffects = wasUpdating; }
+    }
+
     private void RefreshKeyframeList(TimelineClip? clip)
     {
         if (_keyframeListText is null) return;
@@ -1271,7 +1355,7 @@ public partial class MainWindow : Window
             ? $"No {prop} keyframes. Add ◆ at the playhead to animate."
             : $"{frames.Length} {prop} keyframes (clip-relative):\n" +
               string.Join("\n", frames.Take(12).Select(k =>
-                  $"◆ {k.Time:0.00}s  →  {k.Value:0.##}")) +
+                  $"◆ {k.Time:0.00}s  →  {k.Value:0.##}  ·  {k.Easing}")) +
               (frames.Length > 12 ? $"\n… and {frames.Length - 12} more" : "");
     }
 
@@ -1418,6 +1502,15 @@ public partial class MainWindow : Window
             if (_audioTransitionPicker is not null)
                 _audioTransitionPicker.SelectedIndex = (int)(clip?.AudioTransition ?? AudioTransitionKind.None);
             RefreshKeyframeList(clip);
+            UpdateEasingSelection(clip);
+            if (_curveEditor is not null)
+            {
+                _curveEditor.Clip = clip;
+                _curveEditor.Property = ActiveKeyframeProperty();
+                _curveEditor.PlayheadTime = _project.PlayheadSeconds;
+                _curveEditor.FrameRate = _project.FrameRate;
+                _curveEditor.InvalidateVisual();
+            }
         }
         finally { _updatingEffects = false; }
     }
