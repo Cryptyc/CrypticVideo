@@ -1387,7 +1387,7 @@ public partial class MainWindow : Window
     private void Export_Click(object? sender, RoutedEventArgs e) => SetStatus("Export is not implemented yet. No file was created.");
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.4 — linked timeline editing, trim, snap, undo/redo and project saving. See README.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.5 — real FFmpeg video filmstrips and audio waveforms on a scrollable timeline.");
 
     private void SetPlayButtons()
     {
