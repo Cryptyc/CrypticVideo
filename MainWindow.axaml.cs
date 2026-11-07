@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Globalization;
+using System.Collections.Specialized;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
@@ -19,10 +20,20 @@ namespace CrypticVideo;
 
 public partial class MainWindow : Window
 {
-    private readonly EditorProject _project = new();
+    private EditorProject _project = new();
+    private string? _projectPath;
+    private bool _dirty;
+    private bool _loadingProject;
+    private bool _allowClose;
+    private bool _closeDialogActive;
+    private long _revision;
+    private long _lastAutosavedRevision = -1;
+    private readonly SemaphoreSlim _saveGate = new(1, 1);
+    private readonly DispatcherTimer _autosaveTimer = new() { Interval = TimeSpan.FromSeconds(45) };
     private readonly Dictionary<string, Control> _panels = new();
     private readonly Dictionary<string, Window> _floating = new();
     private ListBox? _mediaList;
+    private TextBox? _mediaSearchBox;
     private Border? _mediaDropFrame;
     private string _mediaSearch = "";
     private readonly SemaphoreSlim _importGate = new(1, 1);
@@ -57,6 +68,8 @@ public partial class MainWindow : Window
         Timeline.SelectionChanged += UpdateInspector;
         Timeline.PlayheadChanged += OnTimelineSeek;
         Timeline.MediaDropped += OnMediaDropped;
+        Timeline.ClipMoved += MarkDirty;
+        Timeline.ZoomChanged += MarkDirty;
         DragDrop.SetAllowDrop(this, true);
         DragDrop.AddDragOverHandler(this, ExplorerDragOver);
         DragDrop.AddDragLeaveHandler(this, (_, _) => SetExplorerDropHighlight(false));
@@ -66,24 +79,436 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() => OnSegmentFinished(generation, end));
         _player.PlaybackFailed += (generation, message) =>
             Dispatcher.UIThread.Post(() => OnPlaybackFailure(generation, message));
-        _project.Clips.CollectionChanged += (_, _) => { Timeline.Refresh(); UpdateInspector(); };
-        _project.Media.CollectionChanged += (_, _) => RefreshMediaBin();
+        AttachProjectEvents(_project);
         _panels["media"] = BuildMediaPanel();
         _panels["viewer"] = BuildViewerPanel();
         _panels["inspector"] = BuildInspectorPanel();
         DockAll();
         UpdateTimecode();
         UpdateInspector();
+        UpdateProjectTitle();
         KeyDown += MainWindow_KeyDown;
+        Closing += MainWindow_Closing;
+        Opened += async (_, _) => await TryRecoverUntitledAsync();
+        _autosaveTimer.Tick += async (_, _) => await AutosaveAsync();
+        _autosaveTimer.Start();
         Closed += (_, _) =>
         {
             _closing = true;
+            _autosaveTimer.Stop();
             SetExplorerDropHighlight(false);
             _seekCancellation?.Cancel();
             _effectRefreshCancellation?.Cancel();
             _player.Dispose();
             _previewBitmap?.Dispose();
         };
+    }
+
+
+    // A project is an editable snapshot, not a packaged video file.
+    // Keep collection hooks on the active model so Open/New cannot leave
+    // detached event handlers watching the previous project's collections.
+    private void AttachProjectEvents(EditorProject project)
+    {
+        project.Clips.CollectionChanged += ProjectClipsChanged;
+        project.Media.CollectionChanged += ProjectMediaChanged;
+    }
+
+    private void DetachProjectEvents(EditorProject project)
+    {
+        project.Clips.CollectionChanged -= ProjectClipsChanged;
+        project.Media.CollectionChanged -= ProjectMediaChanged;
+    }
+
+    private void ProjectClipsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        Timeline.Refresh();
+        UpdateInspector();
+        MarkDirty();
+    }
+
+    private void ProjectMediaChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    {
+        RefreshMediaBin();
+        MarkDirty();
+    }
+
+    private void MarkDirty()
+    {
+        if (_loadingProject || _closing) return;
+        _revision++;
+        _dirty = true;
+        UpdateProjectTitle();
+    }
+
+    private void UpdateProjectTitle()
+    {
+        var name = _project.ProjectName;
+        var marker = _dirty ? " *" : "";
+        Title = $"CrypticVideo — {name}{marker}";
+        ProjectTitleLabel.Text = $"{name}{marker}  /  EDIT";
+    }
+
+    private static FilePickerFileType ProjectPickerType() =>
+        new("CrypticVideo Project") { Patterns = new[] { "*.crypticvideo" } };
+
+    private async void SaveProject_Click(object? sender, RoutedEventArgs e) =>
+        await SaveProjectAsync(choosePath: false);
+
+    private async void SaveAsProject_Click(object? sender, RoutedEventArgs e) =>
+        await SaveProjectAsync(choosePath: true);
+
+    private async Task<bool> SaveProjectAsync(bool choosePath)
+    {
+        var previousPath = _projectPath;
+        var path = previousPath;
+        if (choosePath || path is null)
+        {
+            var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            {
+                Title = "Save CrypticVideo project",
+                DefaultExtension = "crypticvideo",
+                SuggestedFileName = (Path.GetFileNameWithoutExtension(_projectPath) ??
+                    (_project.ProjectName == "Untitled Project" ? "Untitled" : _project.ProjectName)) +
+                    ProjectFileService.Extension,
+                FileTypeChoices = new[] { ProjectPickerType() },
+                ShowOverwritePrompt = true
+            });
+            path = file?.TryGetLocalPath();
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            if (!path.EndsWith(ProjectFileService.Extension, StringComparison.OrdinalIgnoreCase))
+                path += ProjectFileService.Extension;
+        }
+
+        await _saveGate.WaitAsync();
+        try
+        {
+            // All mutable editor state is captured on the UI thread before I/O.
+            var document = ProjectFileService.Capture(_project, path!, _swapped,
+                WorkspaceGrid.ColumnDefinitions[0].Width.Value,
+                WorkspaceGrid.ColumnDefinitions[4].Width.Value);
+            document.ProjectName = Path.GetFileNameWithoutExtension(path!);
+            var savedRevision = _revision;
+            await ProjectFileService.SaveAsync(document, path!);
+            if (_revision == savedRevision) _dirty = false;
+            _projectPath = path;
+            _project.ProjectName = document.ProjectName;
+            _lastAutosavedRevision = savedRevision;
+            // Save As is a copy: never delete recovery data for the original
+            // saved project. Only clear the old untitled autosave or the
+            // current project's recovered sidecar.
+            if (previousPath is null ||
+                string.Equals(previousPath, path, StringComparison.OrdinalIgnoreCase))
+                RemoveAutosave(previousPath);
+            RemoveAutosave(path);
+            UpdateProjectTitle();
+            SetStatus($"Project saved: {path}");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            await ShowMessageAsync("Save failed", ex.Message);
+            SetStatus($"Could not save project: {ex.Message}");
+            return false;
+        }
+        finally { _saveGate.Release(); }
+    }
+
+    private async void OpenProject_Click(object? sender, RoutedEventArgs e)
+    {
+        var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = "Open CrypticVideo project", AllowMultiple = false,
+            FileTypeFilter = new[] { ProjectPickerType() }
+        });
+        var path = files.FirstOrDefault()?.TryGetLocalPath();
+        if (path is null || !await ConfirmReplaceProjectAsync()) return;
+        await OpenProjectPathAsync(path);
+    }
+
+    private async void NewProject_Click(object? sender, RoutedEventArgs e)
+    {
+        if (!await ConfirmReplaceProjectAsync()) return;
+        // Wait for in-flight import and autosave I/O before swapping models.
+        await _importGate.WaitAsync();
+        try
+        {
+            await _saveGate.WaitAsync();
+            try
+            {
+                if (_dirty) RemoveAutosave(_projectPath); // Explicit discard only.
+                ApplyProject(new EditorProject(), null, false, 310, 290, isRecovery: false);
+                SetStatus("New project created.");
+            }
+            finally { _saveGate.Release(); }
+        }
+        finally { _importGate.Release(); }
+    }
+
+    private async Task<bool> ConfirmReplaceProjectAsync()
+    {
+        if (!_dirty) return true;
+        var answer = await AskAsync("Unsaved changes",
+            "Save your changes before replacing this project?", "Save", "Discard", "Cancel");
+        if (answer == "Save") return await SaveProjectAsync(choosePath: false);
+        return answer == "Discard";
+    }
+
+    private async Task OpenProjectPathAsync(string path)
+    {
+        try
+        {
+            var readPath = path;
+            var recovered = false;
+            var autosave = ProjectFileService.AutosavePath(path);
+            if (File.Exists(autosave) &&
+                File.GetLastWriteTimeUtc(autosave) > File.GetLastWriteTimeUtc(path))
+            {
+                var answer = await AskAsync("Autosave available",
+                    "A newer autosave was found for this project. Recover it or open the last saved version?",
+                    "Recover", "Open saved", "Cancel");
+                if (answer == "Cancel") return;
+                if (answer == "Recover") { readPath = autosave; recovered = true; }
+            }
+
+            var data = await ProjectFileService.ReadAsync(readPath);
+            var loaded = ProjectFileService.ToModel(data, readPath);
+
+            // Do not discard the currently open project until the new one has
+            // been parsed and validated (including every clip/media reference).
+            await _importGate.WaitAsync();
+            try
+            {
+                await _saveGate.WaitAsync();
+                try
+                {
+                    if (_dirty) RemoveAutosave(_projectPath); // Explicit discard only.
+                    ApplyProject(loaded, path, data.MediaInspectorSwapped,
+                        data.LeftDockWidth, data.RightDockWidth, recovered);
+                }
+                finally { _saveGate.Release(); }
+            }
+            finally { _importGate.Release(); }
+
+            var missing = loaded.Media.Where(m => m.IsMissing).ToArray();
+            if (missing.Length > 0)
+                await ShowMissingMediaWarningAsync(missing);
+            SetStatus(recovered
+                ? $"Recovered autosave for {loaded.ProjectName}. Save to keep the recovered changes."
+                : missing.Length > 0
+                    ? $"Opened {loaded.ProjectName}: {missing.Length} media source(s) missing. Select an orange item and click Relink."
+                    : $"Opened project: {path}");
+        }
+        catch (Exception ex)
+        {
+            await ShowMessageAsync("Unable to open project", ex.Message);
+            SetStatus($"Open failed: {ex.Message}");
+        }
+    }
+
+    private void ApplyProject(EditorProject loaded, string? path, bool swapped,
+        double leftWidth, double rightWidth, bool isRecovery)
+    {
+        _loadingProject = true;
+        try
+        {
+            PausePlayback();
+            _seekCancellation?.Cancel();
+            _effectRefreshCancellation?.Cancel();
+            DetachProjectEvents(_project);
+            _project = loaded;
+            _projectPath = path;
+            Timeline.Project = loaded;
+            AttachProjectEvents(loaded);
+            Timeline.ClearSelection();
+            _mediaSearch = "";
+            if (_mediaSearchBox is not null) _mediaSearchBox.Text = "";
+            _swapped = swapped;
+            WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(Math.Clamp(leftWidth, 150, 1200));
+            WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(Math.Clamp(rightWidth, 150, 1200));
+            DockAll();
+            RefreshMediaBin();
+            Timeline.Refresh();
+            UpdateInspector();
+            UpdateTimecode();
+            _revision++;
+            _dirty = isRecovery;
+            _lastAutosavedRevision = isRecovery ? _revision : -1;
+            UpdateProjectTitle();
+            QueueStillPreview();
+        }
+        finally { _loadingProject = false; }
+    }
+
+    private async Task TryRecoverUntitledAsync()
+    {
+        var path = ProjectFileService.UntitledAutosavePath;
+        if (!File.Exists(path) || _projectPath is not null || _dirty) return;
+        var answer = await AskAsync("Recover unsaved project",
+            "A previous unsaved project was recovered from the autosave folder. Restore it?",
+            "Recover", "Discard");
+        if (answer != "Recover")
+        {
+            if (answer == "Discard") RemoveAutosave(null);
+            return;
+        }
+        try
+        {
+            var data = await ProjectFileService.ReadAsync(path);
+            var loaded = ProjectFileService.ToModel(data, path);
+            ApplyProject(loaded, null, data.MediaInspectorSwapped,
+                data.LeftDockWidth, data.RightDockWidth, isRecovery: true);
+            var missing = loaded.Media.Where(m => m.IsMissing).ToArray();
+            if (missing.Length > 0) await ShowMissingMediaWarningAsync(missing);
+            SetStatus("Recovered an unsaved project. Use Save As to keep it permanently.");
+        }
+        catch (Exception ex)
+        {
+            await ShowMessageAsync("Autosave recovery failed", ex.Message);
+        }
+    }
+
+    private async Task AutosaveAsync()
+    {
+        if (_closing || !_dirty || _revision == _lastAutosavedRevision) return;
+        if (!_saveGate.Wait(0)) return;
+        try
+        {
+            var path = ProjectFileService.AutosavePath(_projectPath);
+            var snapshot = ProjectFileService.Capture(_project, path, _swapped,
+                WorkspaceGrid.ColumnDefinitions[0].Width.Value,
+                WorkspaceGrid.ColumnDefinitions[4].Width.Value);
+            var version = _revision;
+            await ProjectFileService.SaveAsync(snapshot, path);
+            _lastAutosavedRevision = version;
+        }
+        catch (Exception ex)
+        {
+            SetStatus($"Autosave failed: {ex.Message}");
+        }
+        finally { _saveGate.Release(); }
+    }
+
+    private static void RemoveAutosave(string? projectPath)
+    {
+        try
+        {
+            var path = ProjectFileService.AutosavePath(projectPath);
+            if (File.Exists(path)) File.Delete(path);
+        }
+        catch (IOException) { /* Autosave is best-effort; never fail a successful main save. */ }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private async Task ShowMissingMediaWarningAsync(MediaAsset[] missing)
+    {
+        var names = string.Join("\n", missing.Take(8).Select(m => "• " + m.FilePath));
+        if (missing.Length > 8) names += $"\n… plus {missing.Length - 8} other source(s)";
+        await ShowMessageAsync("Missing media",
+            $"{missing.Length} source file(s) are missing. Timeline edits and effects are retained.\n\n" +
+            names + "\n\nSelect a missing file in the Media Bin and click Relink to locate it.");
+    }
+
+    private async void RelinkMedia_Click(object? sender, RoutedEventArgs e)
+    {
+        var original = _mediaList?.SelectedItem as MediaAsset;
+        if (original is null || !original.IsMissing)
+        {
+            SetStatus("Select a missing (orange) media item to relink.");
+            return;
+        }
+        var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
+        {
+            Title = $"Locate missing media: {original.Name}", AllowMultiple = false
+        });
+        var path = files.FirstOrDefault()?.TryGetLocalPath();
+        if (string.IsNullOrWhiteSpace(path)) return;
+        try
+        {
+            var probed = await FfmpegMediaService.ProbeAsync(path);
+            if (probed.HasVideo != original.HasVideo || probed.HasAudio != original.HasAudio)
+                throw new InvalidDataException("The replacement has different audio/video streams.");
+
+            var longestUsed = _project.Clips.Where(c => c.MediaId == original.Id)
+                .Select(c => c.SourceIn + c.Duration).DefaultIfEmpty(0).Max();
+            if (probed.DurationSeconds + 0.001 < longestUsed)
+                throw new InvalidDataException("Replacement media is shorter than the timeline clip(s) require.");
+
+            var index = _project.Media.IndexOf(original);
+            if (index < 0) return;
+            var updated = new MediaAsset
+            {
+                Id = original.Id,
+                FilePath = path,
+                DurationSeconds = probed.DurationSeconds,
+                HasVideo = probed.HasVideo,
+                HasAudio = probed.HasAudio,
+                Width = probed.Width,
+                Height = probed.Height,
+                FramesPerSecond = probed.FramesPerSecond
+            };
+            _project.Media[index] = updated;
+            if (_mediaList is not null) _mediaList.SelectedItem = updated;
+            QueueStillPreview();
+            SetStatus($"Relinked {original.Name} to {path}");
+        }
+        catch (Exception ex)
+        {
+            await ShowMessageAsync("Relink failed", ex.Message);
+        }
+    }
+
+    private async Task ShowMessageAsync(string title, string message)
+    {
+        await AskAsync(title, message, "OK");
+    }
+
+    private async Task<string> AskAsync(string title, string message, params string[] responses)
+    {
+        var window = new Window
+        {
+            Title = title, Width = 550, MinWidth = 400, Height = 250,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            CanResize = false, Background = Brush.Parse("#171B24")
+        };
+        var text = new TextBlock
+        {
+            Text = message, TextWrapping = TextWrapping.Wrap,
+            Foreground = Brush.Parse("#DCE4F2"), FontSize = 12
+        };
+        var buttons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right,
+            Spacing = 9, Margin = new Thickness(0, 12, 0, 0)
+        };
+        foreach (var response in responses)
+        {
+            var button = new Button { Content = response, MinWidth = 86 };
+            button.Click += (_, _) => window.Close(response);
+            buttons.Children.Add(button);
+        }
+        var body = new Grid { RowDefinitions = new RowDefinitions("*,Auto"), Margin = new Thickness(18) };
+        body.Children.Add(new ScrollViewer { Content = text, VerticalScrollBarVisibility = ScrollBarVisibility.Auto });
+        Grid.SetRow(buttons, 1);
+        body.Children.Add(buttons);
+        window.Content = body;
+        return await window.ShowDialog<string>(this) ?? "Cancel";
+    }
+
+    private async void MainWindow_Closing(object? sender, WindowClosingEventArgs e)
+    {
+        if (_allowClose || !_dirty) return;
+        e.Cancel = true;
+        if (_closeDialogActive) return;
+        _closeDialogActive = true;
+        try
+        {
+            if (!await ConfirmReplaceProjectAsync()) return;
+            if (_dirty) RemoveAutosave(_projectPath);
+            _allowClose = true;
+            Close();
+        }
+        finally { _closeDialogActive = false; }
     }
 
     private void DockAll()
@@ -182,6 +607,7 @@ public partial class MainWindow : Window
     {
         var root = new Grid { RowDefinitions = new RowDefinitions("52,38,*,45") };
         var search = new TextBox { Watermark = "Search imported media…", Margin = new Thickness(11, 10, 11, 5), FontSize = 12 };
+        _mediaSearchBox = search;
         search.TextChanged += (_, _) => RefreshMediaBin(search.Text);
         var info = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(13, 8) };
         info.Children.Add(new TextBlock { Text = "DROP EXPLORER FILES HERE", FontWeight = FontWeight.SemiBold, FontSize = 9, Foreground = Brush.Parse("#77859B") });
@@ -194,12 +620,14 @@ public partial class MainWindow : Window
             if (asset is null) return new TextBlock { Text = "(unknown media)" };
             var label = new TextBlock
             {
-                Text = asset.Name, FontSize = 12, FontWeight = FontWeight.SemiBold,
-                Foreground = Brush.Parse("#DCE4F2"), TextTrimming = TextTrimming.CharacterEllipsis
+                Text = asset.Name + (asset.IsMissing ? "  [MISSING]" : ""), FontSize = 12,
+                FontWeight = FontWeight.SemiBold,
+                Foreground = Brush.Parse(asset.IsMissing ? "#F6AC86" : "#DCE4F2"), TextTrimming = TextTrimming.CharacterEllipsis
             };
             var meta = new TextBlock
             {
-                Text = $"{(asset.HasVideo ? "VIDEO" : "AUDIO")}  •  {asset.DurationSeconds:0.00}s  •  DRAG TO TIMELINE",
+                Text = asset.IsMissing ? "SOURCE OFFLINE — SELECT AND CLICK RELINK" :
+                       $"{(asset.HasVideo ? "VIDEO" : "AUDIO")}  •  {asset.DurationSeconds:0.00}s  •  DRAG TO TIMELINE",
                 FontSize = 9, Foreground = Brush.Parse("#8290A7")
             };
             var content = new Border
@@ -214,10 +642,13 @@ public partial class MainWindow : Window
             return content;
         });
         _mediaList.DoubleTapped += (_, _) => AddSelectedMediaToTimeline();
-        var foot = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(10, 6) };
+        var foot = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), Margin = new Thickness(10, 6) };
         var import = new Button { Content = "+ Import" }; import.Click += Import_Click;
+        var relink = new Button { Content = "Relink" }; relink.Click += RelinkMedia_Click;
         var add = new Button { Content = "Add to timeline" }; add.Click += (_, _) => AddSelectedMediaToTimeline();
-        Grid.SetColumn(add, 1); foot.Children.Add(import); foot.Children.Add(add);
+        Grid.SetColumn(relink, 1);
+        Grid.SetColumn(add, 2);
+        foot.Children.Add(import); foot.Children.Add(relink); foot.Children.Add(add);
         Grid.SetRow(info, 1); Grid.SetRow(_mediaList, 2); Grid.SetRow(foot, 3);
         root.Children.Add(search); root.Children.Add(info); root.Children.Add(_mediaList); root.Children.Add(foot);
         DragDrop.SetAllowDrop(root, true);
@@ -311,6 +742,7 @@ public partial class MainWindow : Window
             var clip = SelectedClip();
             if (clip is null) return;
             clip.ResetEffects();
+            MarkDirty();
             UpdateInspector();
             QueueEffectRefresh(clip);
             SetStatus($"Reset video and audio effects on {clip.Name}.");
@@ -429,6 +861,7 @@ public partial class MainWindow : Window
             var clip = SelectedClip();
             if (clip is null) return;
             write(clip, control.Value);
+            MarkDirty();
             QueueEffectRefresh(clip);
         };
 
@@ -685,14 +1118,14 @@ public partial class MainWindow : Window
         SetStatus($"Added {clip.Name} to {track} at {clip.Start:0.000}s.");
     }
 
-    private void Swap_Click(object? sender, RoutedEventArgs e) { _swapped = !_swapped; DockAll(); SetStatus("Media bin and inspector dock positions swapped."); }
+    private void Swap_Click(object? sender, RoutedEventArgs e) { _swapped = !_swapped; DockAll(); MarkDirty(); SetStatus("Media bin and inspector dock positions swapped."); }
     private void ResetLayout_Click(object? sender, RoutedEventArgs e)
     {
         foreach (var window in _floating.Values.ToArray()) window.Close();
         _swapped = false;
         WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(310);
         WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(290);
-        DockAll(); SetStatus("Workspace layout reset.");
+        DockAll(); MarkDirty(); SetStatus("Workspace layout reset.");
     }
     private void Demo_Click(object? sender, RoutedEventArgs e)
     {
@@ -705,8 +1138,8 @@ public partial class MainWindow : Window
         _project.Clips.Add(new TimelineClip { Name = "DEMO • Voiceover", TrackIndex = 4, Start = 3, Duration = 14, IsAudio = true });
         SetStatus("Loaded illustration-only demo clips. They are not linked to actual media.");
     }
-    private void ZoomIn_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Min(100, _project.ZoomPixelsPerSecond + 5); Timeline.Refresh(); }
-    private void ZoomOut_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Max(8, _project.ZoomPixelsPerSecond - 5); Timeline.Refresh(); }
+    private void ZoomIn_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Min(100, _project.ZoomPixelsPerSecond + 5); Timeline.Refresh(); MarkDirty(); }
+    private void ZoomOut_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Max(8, _project.ZoomPixelsPerSecond - 5); Timeline.Refresh(); MarkDirty(); }
     private void Split_Click(object? sender, RoutedEventArgs e)
     {
         SetStatus(_project.SplitAt(Timeline.SelectedClipId, _project.PlayheadSeconds) ? "Clip split at playhead." : "Select a clip and position the playhead inside it before splitting.");
@@ -730,10 +1163,9 @@ public partial class MainWindow : Window
         }
     }
     private void Export_Click(object? sender, RoutedEventArgs e) => SetStatus("Export is not implemented yet. No file was created.");
-    private void FileMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use Import Media to choose media files. Project save/load will follow in a later milestone.");
     private void EditMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Edit commands: select, drag, split with Ctrl+K, delete selected clips.");
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.2 — FFmpeg playback preview. See README for FFmpeg setup and remaining limitations.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.3 — Save/Open .crypticvideo projects, autosave recovery, media relinking and FFmpeg preview.");
 
     private void SetPlayButtons()
     {
@@ -935,7 +1367,21 @@ public partial class MainWindow : Window
 
     private void MainWindow_KeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.Key == Key.K && (e.KeyModifiers & KeyModifiers.Control) != 0) { Split_Click(sender, new RoutedEventArgs()); e.Handled = true; }
+        if (e.Key == Key.S && (e.KeyModifiers & KeyModifiers.Control) != 0)
+        {
+            if ((e.KeyModifiers & KeyModifiers.Shift) != 0) SaveAsProject_Click(sender, new RoutedEventArgs());
+            else SaveProject_Click(sender, new RoutedEventArgs());
+            e.Handled = true;
+        }
+        else if (e.Key == Key.O && (e.KeyModifiers & KeyModifiers.Control) != 0)
+        {
+            OpenProject_Click(sender, new RoutedEventArgs()); e.Handled = true;
+        }
+        else if (e.Key == Key.N && (e.KeyModifiers & KeyModifiers.Control) != 0)
+        {
+            NewProject_Click(sender, new RoutedEventArgs()); e.Handled = true;
+        }
+        else if (e.Key == Key.K && (e.KeyModifiers & KeyModifiers.Control) != 0) { Split_Click(sender, new RoutedEventArgs()); e.Handled = true; }
         else if (e.Key == Key.Delete) { Delete_Click(sender, new RoutedEventArgs()); e.Handled = true; }
         else if (e.Key == Key.Space && e.Source is not TextBox)
         {
