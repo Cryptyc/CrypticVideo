@@ -62,7 +62,8 @@ internal sealed class ProxyMediaService : IDisposable
     /// Source aspect ratio is preserved; black padding would break overlays.
     /// </summary>
     public static bool IsEligible(MediaAsset asset) =>
-        asset.HasVideo && (long)asset.Width * asset.Height >= 1920L * 1080 &&
+        asset.HasVideo && !asset.IsStillImage &&
+        (long)asset.Width * asset.Height >= 1920L * 1080 &&
         !string.IsNullOrWhiteSpace(asset.FilePath) && !asset.IsMissing;
 
     public void SetEnabled(bool enabled)
