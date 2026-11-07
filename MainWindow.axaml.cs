@@ -1990,7 +1990,15 @@ public partial class MainWindow : Window
         }
         try
         {
-            var sequence = TimelineRenderService.Capture(_project);
+            var revision = _revision;
+            var frame = (int)Math.Round(_project.PlayheadSeconds * _project.FrameRate);
+            var proxyRevision = _proxies.Revision;
+            if (_stillCache.TryGet(revision, frame, proxyRevision, out var cached))
+            {
+                DisplayFrame(new PreviewFrame(-1, cached, _project.PlayheadSeconds));
+                return;
+            }
+            var sequence = CapturePreviewSequence();
             if (_project.PlayheadSeconds >= sequence.DurationSeconds)
             {
                 if (_viewerImage is not null) _viewerImage.IsVisible = false;
@@ -2004,7 +2012,7 @@ public partial class MainWindow : Window
             var cancellation = new CancellationTokenSource();
             _seekCancellation = cancellation;
             _ = ShowCompositeStillAsync(sequence, _project.PlayheadSeconds,
-                cancellation.Token);
+                revision, frame, proxyRevision, cancellation.Token);
         }
         catch (Exception ex)
         {
@@ -2019,7 +2027,8 @@ public partial class MainWindow : Window
     }
 
     private async Task ShowCompositeStillAsync(RenderSequence sequence,
-        double position, CancellationToken token)
+        double position, long revision, int frame, int proxyRevision,
+        CancellationToken token)
     {
         try
         {
@@ -2029,8 +2038,12 @@ public partial class MainWindow : Window
             if (pixels is null || token.IsCancellationRequested) return;
             Dispatcher.UIThread.Post(() =>
             {
-                if (!_closing && !token.IsCancellationRequested && !_playingRequested)
+                if (!_closing && !token.IsCancellationRequested && !_playingRequested &&
+                    revision == _revision && proxyRevision == _proxies.Revision)
+                {
+                    _stillCache.Store(revision, frame, proxyRevision, pixels);
                     DisplayFrame(new PreviewFrame(-1, pixels, position));
+                }
             });
         }
         catch (OperationCanceledException) { }
