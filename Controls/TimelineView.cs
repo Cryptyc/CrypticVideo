@@ -230,8 +230,7 @@ public class TimelineView : Control
         }
         MediaDropStarting?.Invoke();
         var clip = Project.AddLinkedToTimeline(asset, track, time);
-        SelectedClipId = clip.Id;
-        SelectionChanged?.Invoke();
+        SelectClips(new[] { clip.Id }, clip.Id);
         MediaDropped?.Invoke(clip);
         InvalidateVisual();
         e.DragEffects = DragDropEffects.Copy;
@@ -473,7 +472,7 @@ public class TimelineView : Control
 
     private void FinishGesture()
     {
-        var changed = _gesture is Gesture.Move or Gesture.TrimStart or Gesture.TrimEnd &&
+        var changed = (_gesture is Gesture.Move or Gesture.TrimStart or Gesture.TrimEnd) &&
                       _editChanged;
         _gesture = Gesture.None;
         _activeClip = null;
