@@ -1788,7 +1788,7 @@ public partial class MainWindow : Window
             // Reopen the active clip at the current playhead with the selected
             // decoder, without losing selection, effects, or edit state.
             _activePlaybackGeneration = -1;
-            _player.Stop();
+            _compositePlayer.Stop();
             PlayCurrentSegment();
         }
         else
