@@ -137,29 +137,54 @@ public class TimelineView : Control
                 var rect = new Rect(x, y, w, TrackHeight - 14);
                 context.DrawRectangle(clip.IsAudio ? _green : _blue,
                     _selected.Contains(clip.Id) ? new Pen(_selected, 2) : new Pen(_border), rect, 5, 5);
-                if (_selected.Contains(clip.Id) && w >= 20)
+
+                var asset = Project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
+                // Filmstrips and waveforms are clipped to their owning clip.
+                // The bitmap cache only receives source-time chunks that
+                // intersect the horizontal ScrollViewer viewport.
+                if (asset is not null && !asset.IsMissing && MediaCache is not null)
                 {
-                    // Dedicated trim handles; selected clips can also be
-                    // moved as a group from anywhere in their centre area.
-                    context.FillRectangle(_selected, new Rect(x, y + 10, 3, TrackHeight - 34));
-                    context.FillRectangle(_selected, new Rect(x + w - 3, y + 10, 3, TrackHeight - 34));
+                    using (context.PushClip(new Rect(x + 1, y + 4,
+                        Math.Max(0, w - 2), TrackHeight - 19)))
+                    {
+                        if (!clip.IsAudio && asset.HasVideo)
+                            DrawFilmstrip(context, clip, asset, y, viewLeft, viewRight);
+                        if (asset.HasAudio)
+                            DrawWaveform(context, clip, asset, y,
+                                viewLeft, viewRight, clip.IsAudio);
+                    }
                 }
-                context.FillRectangle(clip.IsAudio ? _greenTop : _blueTop, new Rect(x, y, w, 4));
+
+                context.FillRectangle(_titleBackdrop,
+                    new Rect(x + 1, y + 4, Math.Max(0, w - 2), 18));
+                context.FillRectangle(clip.IsAudio ? _greenTop : _blueTop,
+                    new Rect(x, y, w, 4));
+
                 if (w > 42)
                 {
-                    var text = clip.Name.Length > 24 ? clip.Name[..21] + "…" : clip.Name;
-                    Label(context, text, x + 9, y + 12, 11, Brushes.White);
-                    if (clip.IsAudio)
+                    var title = clip.Name.Length > 25 ? clip.Name[..22] + "…" : clip.Name;
+                    Label(context, title, x + 8, y + 6, 11, Brushes.White);
+                    if (asset is { IsMissing: true })
+                        Label(context, "SOURCE OFFLINE", x + 8, y + 31, 10, _waveBright);
+                    else if (asset is null && !string.IsNullOrEmpty(clip.MediaId))
+                        Label(context, "SOURCE MISSING", x + 8, y + 31, 10, _waveBright);
+                    else if (!clip.IsAudio && (w > 76 || asset is null))
                     {
-                        var centerY = y + 36;
-                        for (var j = 0; j < w - 8; j += 5)
-                        {
-                            var amplitude = 3 + Math.Abs(Math.Sin(j * .17) * Math.Cos(j * .07)) * 8;
-                            context.DrawLine(new Pen(_greenTop, 1), new Point(x + j + 4, centerY - amplitude), new Point(x + j + 4, centerY + amplitude));
-                        }
+                        var fx = Math.Abs(clip.RotationDegrees) > .001 ||
+                                 Math.Abs(clip.Zoom - 1) > .001 ||
+                                 Math.Abs(clip.PositionX) > .001 ||
+                                 Math.Abs(clip.PositionY) > .001 ||
+                                 Math.Abs(clip.VolumeDb) > .001 ? "  •  FX" : "";
+                        Label(context, $"{clip.Duration:0.0}s{fx}",
+                            x + 8, y + 32, 9, Brushes.White);
                     }
-                    else
-                        Label(context, $"{clip.Duration:0.0}s  •  {(string.IsNullOrEmpty(clip.MediaId) ? "DEMO" : "SOURCE VIDEO")}{(Math.Abs(clip.RotationDegrees) > 0.001 || Math.Abs(clip.Zoom - 1) > 0.001 || Math.Abs(clip.PositionX) > 0.001 || Math.Abs(clip.PositionY) > 0.001 || Math.Abs(clip.VolumeDb) > 0.001 ? "  •  FX" : "")}", x + 9, y + 32, 9, Brush.Parse("#C2D6EC"));
+                }
+
+                if (_selected.Contains(clip.Id) && w >= 20)
+                {
+                    // Draw trim handles last so they remain legible on frames.
+                    context.FillRectangle(_selected, new Rect(x, y + 10, 3, TrackHeight - 34));
+                    context.FillRectangle(_selected, new Rect(x + w - 3, y + 10, 3, TrackHeight - 34));
                 }
             }
         }
@@ -196,6 +221,85 @@ public class TimelineView : Control
         context.FillRectangle(_header, new Rect(0, 0, HeaderWidth - 1, RulerHeight));
         Label(context, "TRACKS", 14, 9, 11, _muted);
         context.DrawLine(new Pen(_border), new Point(HeaderWidth - 1, 0), new Point(HeaderWidth - 1, Bounds.Height));
+    }
+
+    private void DrawFilmstrip(DrawingContext context, TimelineClip clip,
+        MediaAsset asset, double clipY, double viewportLeft, double viewportRight)
+    {
+        if (MediaCache is null) return;
+        var clipX = XAt(clip.Start);
+        var visibleFrom = Math.Max(clipX, viewportLeft);
+        var visibleTo = Math.Min(XAt(clip.Start + clip.Duration), viewportRight);
+        if (visibleTo <= visibleFrom) return;
+
+        // A thumbnail corresponds to each one-second window of original media
+        // time, not timeline time. Trims and splits therefore never reset the
+        // source image to the first frame.
+        var sourceFirst = clip.SourceIn + (visibleFrom - clipX) / Pps;
+        var sourceLast = clip.SourceIn + (visibleTo - clipX) / Pps;
+        var firstTile = Math.Max(0, (int)Math.Floor(sourceFirst));
+        var lastTile = Math.Min((int)Math.Ceiling(asset.DurationSeconds),
+            (int)Math.Ceiling(sourceLast));
+        var inputRect = new Rect(0, 0, TimelineMediaDecoder.ThumbnailWidth,
+            TimelineMediaDecoder.ThumbnailHeight);
+        for (var tile = firstTile; tile < lastTile; tile++)
+        {
+            var frames = MediaCache.GetVideo(asset,
+                tile / TimelineMediaDecoder.ThumbnailsPerChunk);
+            var index = tile % TimelineMediaDecoder.ThumbnailsPerChunk;
+            if (frames is null || index >= frames.Count) continue;
+
+            var sampleFrom = Math.Max(clip.SourceIn, tile);
+            var sampleTo = Math.Min(clip.SourceIn + clip.Duration, tile + 1.0);
+            if (sampleTo <= sampleFrom) continue;
+            var x = XAt(clip.Start + sampleFrom - clip.SourceIn);
+            var width = (sampleTo - sampleFrom) * Pps;
+            context.DrawImage(frames[index], inputRect,
+                new Rect(x, clipY + 5, width, TrackHeight - 21));
+        }
+    }
+
+    private void DrawWaveform(DrawingContext context, TimelineClip clip,
+        MediaAsset asset, double clipY, double viewportLeft, double viewportRight,
+        bool audioTrack)
+    {
+        if (MediaCache is null) return;
+        var clipX = XAt(clip.Start);
+        var fromX = Math.Max(viewportLeft, clipX + 3);
+        var toX = Math.Min(viewportRight, clipX + clip.Duration * Pps - 3);
+        if (toX <= fromX) return;
+
+        var center = audioTrack ? clipY + 35 : clipY + 42;
+        var availableHeight = audioTrack ? 13.5 : 5.5;
+        var pen = new Pen(audioTrack ? _waveBright : _waveOnVideo,
+            audioTrack ? 1.5 : 1.0);
+        var currentChunk = -1;
+        float[]? peaks = null;
+
+        // One vertical bar every two UI pixels avoids drawing thousands of
+        // hidden waveform samples at high timeline zoom.
+        for (var x = Math.Ceiling(fromX / 2) * 2; x < toX; x += 2)
+        {
+            var sourceTime = clip.SourceIn + (x - clipX) / Pps;
+            if (sourceTime < 0 || sourceTime >= asset.DurationSeconds) continue;
+            var chunk = (int)Math.Floor(sourceTime /
+                TimelineMediaDecoder.WaveformChunkSeconds);
+            if (chunk != currentChunk)
+            {
+                currentChunk = chunk;
+                peaks = MediaCache.GetAudio(asset, chunk);
+            }
+            if (peaks is null) continue;
+            var within = sourceTime - chunk * TimelineMediaDecoder.WaveformChunkSeconds;
+            var sample = Math.Clamp((int)Math.Floor(
+                within * TimelineMediaDecoder.PeaksPerSecond), 0, peaks.Length - 1);
+            // Gamma only changes how the authentic measured peak is displayed;
+            // the waveform itself is decoded from the source PCM.
+            var amplitude = Math.Pow(Math.Clamp(peaks[sample], 0f, 1f), 0.65);
+            var height = amplitude * availableHeight;
+            context.DrawLine(pen, new Point(x, center - height),
+                new Point(x, center + height));
+        }
     }
 
     private static void Label(DrawingContext dc, string s, double x, double y, double size, IBrush color)
