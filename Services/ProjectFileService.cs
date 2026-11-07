@@ -77,7 +77,7 @@ internal static class ProjectFileService
                 AudioFadeOut = c.AudioFadeOut,
                 Keyframes = c.Keyframes.Select(k => new KeyframeEntry
                 {
-                    Property = k.Property, Time = k.Time, Value = k.Value
+                    Property = k.Property, Time = k.Time, Value = k.Value, Easing = k.Easing
                 }).ToList()
             }).ToList()
         };
@@ -181,7 +181,7 @@ internal static class ProjectFileService
                 AudioFadeOut = item.AudioFadeOut
             };
             clip.Keyframes.AddRange((item.Keyframes ?? new()).Select(k =>
-                new ClipKeyframe(k.Property, k.Time, k.Value)));
+                new ClipKeyframe(k.Property, k.Time, k.Value, k.Easing)));
             result.Clips.Add(clip);
         }
 
@@ -274,7 +274,8 @@ internal static class ProjectFileService
                     ClipKeyframeProperty.VolumeDb => keyframe.Value is >= -60 and <= 12,
                     _ => false
                 };
-                if (!Enum.IsDefined(keyframe.Property) || !double.IsFinite(keyframe.Time) ||
+                if (!Enum.IsDefined(keyframe.Property) || !Enum.IsDefined(keyframe.Easing) ||
+                    !double.IsFinite(keyframe.Time) ||
                     keyframe.Time < 0 || keyframe.Time > clip.Duration + 1e-6 ||
                     !double.IsFinite(keyframe.Value) || !permitted ||
                     !unique.Add((keyframe.Property, (long)Math.Round(keyframe.Time * 30))))
@@ -344,4 +345,5 @@ internal sealed class KeyframeEntry
     public ClipKeyframeProperty Property { get; set; }
     public double Time { get; set; }
     public double Value { get; set; }
+    public KeyframeEasing Easing { get; set; } = KeyframeEasing.Linear;
 }
