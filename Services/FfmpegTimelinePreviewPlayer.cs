@@ -433,7 +433,7 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
             info.ArgumentList.Add(input);
         }
 
-        info.ArgumentList.Add("-filter_complex_script");
+        info.ArgumentList.Add("-/filter_complex");
         info.ArgumentList.Add(filterScript);
         info.ArgumentList.Add("-map");
         info.ArgumentList.Add(video ? "[vout]" : "[aout]");
