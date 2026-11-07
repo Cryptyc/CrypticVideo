@@ -194,8 +194,13 @@ public partial class MainWindow : Window
             _projectPath = path;
             _project.ProjectName = document.ProjectName;
             _lastAutosavedRevision = savedRevision;
-            RemoveAutosave(previousPath);
-            if (previousPath != path) RemoveAutosave(path);
+            // Save As is a copy: never delete recovery data for the original
+            // saved project. Only clear the old untitled autosave or the
+            // current project's recovered sidecar.
+            if (previousPath is null ||
+                string.Equals(previousPath, path, StringComparison.OrdinalIgnoreCase))
+                RemoveAutosave(previousPath);
+            RemoveAutosave(path);
             UpdateProjectTitle();
             SetStatus($"Project saved: {path}");
             return true;
@@ -231,7 +236,7 @@ public partial class MainWindow : Window
             await _saveGate.WaitAsync();
             try
             {
-                RemoveAutosave(_projectPath);
+                if (_dirty) RemoveAutosave(_projectPath); // Explicit discard only.
                 ApplyProject(new EditorProject(), null, false, 310, 290, isRecovery: false);
                 SetStatus("New project created.");
             }
@@ -277,7 +282,7 @@ public partial class MainWindow : Window
                 await _saveGate.WaitAsync();
                 try
                 {
-                    RemoveAutosave(_projectPath);
+                    if (_dirty) RemoveAutosave(_projectPath); // Explicit discard only.
                     ApplyProject(loaded, path, data.MediaInspectorSwapped,
                         data.LeftDockWidth, data.RightDockWidth, recovered);
                 }
