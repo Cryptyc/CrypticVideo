@@ -509,8 +509,16 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
     {
         var path = Path.Combine(Path.GetTempPath(),
             $"crypticvideo-live-{Guid.NewGuid():N}.txt");
-        await File.WriteAllTextAsync(path, contents, token);
-        return path;
+        try
+        {
+            await File.WriteAllTextAsync(path, contents, token);
+            return path;
+        }
+        catch
+        {
+            Delete(path);
+            throw;
+        }
     }
 
     private static async Task<string> ReadLastErrorsAsync(StreamReader stream)
