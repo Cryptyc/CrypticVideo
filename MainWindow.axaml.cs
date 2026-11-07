@@ -62,6 +62,7 @@ public partial class MainWindow : Window
     private Image? _viewerImage;
     private TextBlock? _previewPlaceholder;
     private Button? _viewerPlayButton;
+    private Button? _gpuDecodeButton;
     private CancellationTokenSource? _seekCancellation;
     private int _activePlaybackGeneration = -1;
     private bool _playingRequested;
@@ -70,6 +71,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        _player.DecodeMode = PlaybackPreferences.Load();
         Timeline.Project = _project;
         Timeline.MediaCache = _timelineMediaCache;
         _timelineMediaCache.Updated += () =>
@@ -95,6 +97,8 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() => OnSegmentFinished(generation, end));
         _player.PlaybackFailed += (generation, message) =>
             Dispatcher.UIThread.Post(() => OnPlaybackFailure(generation, message));
+        _player.BackendChanged += (generation, backend, fallbackReason) =>
+            Dispatcher.UIThread.Post(() => OnVideoBackendChanged(generation, backend, fallbackReason));
         AttachProjectEvents(_project);
         _panels["media"] = BuildMediaPanel();
         _panels["viewer"] = BuildViewerPanel();
@@ -922,11 +926,18 @@ public partial class MainWindow : Window
         var play = new Button { Content = "▶", Classes = { "ghost" } }; play.Click += Play_Click;
         _viewerPlayButton = play;
         var next = new Button { Content = "▶|", Classes = { "ghost" } }; next.Click += StepForward_Click;
+        _gpuDecodeButton = new Button { Classes = { "ghost" }, HorizontalAlignment = HorizontalAlignment.Left,
+            FontSize = 11, MinWidth = 96 };
+        _gpuDecodeButton.Click += ToggleGpuDecode_Click;
+        ToolTip.SetTip(_gpuDecodeButton,
+            "Auto tries D3D11 hardware video decoding, then falls back to software if unsupported. Click to disable/retry GPU decoding.");
+        UpdateGpuButton();
         Grid.SetColumn(back, 1); Grid.SetColumn(play, 2); Grid.SetColumn(next, 3);
+        transport.Children.Add(_gpuDecodeButton);
         transport.Children.Add(back); transport.Children.Add(play); transport.Children.Add(next);
         var footer = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         _viewerTimecode = new TextBlock { FontFamily = new FontFamily("Consolas"), FontSize = 13, Foreground = Brush.Parse("#DCE4F2"), Margin = new Thickness(20, 11) };
-        _viewerDetail = new TextBlock { Text = "FFmpeg preview   •   30 FPS", FontSize = 11, Foreground = Brush.Parse("#7C899D"), Margin = new Thickness(20, 11) };
+        _viewerDetail = new TextBlock { Text = "FFmpeg preview • 30 FPS", FontSize = 11, Foreground = Brush.Parse("#7C899D"), Margin = new Thickness(20, 11) };
         Grid.SetColumn(_viewerDetail, 1); footer.Children.Add(_viewerTimecode); footer.Children.Add(_viewerDetail);
         Grid.SetRow(transport, 1); Grid.SetRow(footer, 2);
         root.Children.Add(preview); root.Children.Add(transport); root.Children.Add(footer);
@@ -1472,9 +1483,9 @@ public partial class MainWindow : Window
         try
         {
             _activePlaybackGeneration = _player.Play(asset, source, available, _project.PlayheadSeconds, clip.GetEffects());
-            SetStatus($"Playing {asset.Name} via FFmpeg (software preview).");
+            SetStatus($"Opening {asset.Name} via FFmpeg ({(_player.DecodeMode == PreviewDecodeMode.Auto ? "GPU Auto" : "software")}).");
             if (_viewerDetail is not null)
-                _viewerDetail.Text = $"{asset.Width} × {asset.Height}  •  {asset.FramesPerSecond:0.##} FPS source";
+                _viewerDetail.Text = $"Opening decoder • {asset.Width} × {asset.Height} source";
         }
         catch (Exception ex)
         {
@@ -1496,6 +1507,66 @@ public partial class MainWindow : Window
             return;
         }
         PlayCurrentSegment();
+    }
+
+    private void UpdateGpuButton()
+    {
+        if (_gpuDecodeButton is null) return;
+        _gpuDecodeButton.Content = _player.DecodeMode == PreviewDecodeMode.Auto
+            ? "GPU: Auto" : "GPU: Off";
+    }
+
+    private void ToggleGpuDecode_Click(object? sender, RoutedEventArgs e)
+    {
+        var next = _player.DecodeMode == PreviewDecodeMode.Auto
+            ? PreviewDecodeMode.Software : PreviewDecodeMode.Auto;
+        _player.DecodeMode = next;
+        if (next == PreviewDecodeMode.Auto)
+            FfmpegMediaService.RetryGpuDevices(); // User explicitly asked to try again.
+        UpdateGpuButton();
+
+        try { PlaybackPreferences.Save(next); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            SetStatus($"GPU preference could not be saved: {ex.Message}");
+        }
+
+        if (_playingRequested)
+        {
+            // Reopen the active clip at the current playhead with the selected
+            // decoder, without losing selection, effects, or edit state.
+            _activePlaybackGeneration = -1;
+            _player.Stop();
+            PlayCurrentSegment();
+        }
+        else
+        {
+            QueueStillPreview();
+            SetStatus(next == PreviewDecodeMode.Auto
+                ? "GPU Auto: trying D3D11VA hardware decoding where supported."
+                : "GPU Off: using FFmpeg software decoding.");
+        }
+    }
+
+    private void OnVideoBackendChanged(int generation, VideoDecodeBackend backend,
+        string? fallbackReason)
+    {
+        if (_closing || generation != _activePlaybackGeneration) return;
+        if (backend == VideoDecodeBackend.Direct3D11)
+        {
+            if (_viewerDetail is not null)
+                _viewerDetail.Text = "GPU decoding (D3D11VA) • 30 FPS preview";
+            SetStatus("Direct3D 11 hardware video decoding active.");
+        }
+        else
+        {
+            if (_viewerDetail is not null)
+                _viewerDetail.Text = "Software decoding • 30 FPS preview";
+            if (!string.IsNullOrEmpty(fallbackReason))
+                SetStatus($"GPU decode unavailable; continuing in software. {fallbackReason}");
+            else
+                SetStatus("FFmpeg software video decoding active.");
+        }
     }
 
     private void OnPlaybackFailure(int generation, string error)
@@ -1568,7 +1639,7 @@ public partial class MainWindow : Window
         {
             // Debounce drag scrubbing to avoid launching FFmpeg for every pointer event.
             await Task.Delay(90, token);
-            var pixels = await FfmpegMediaService.DecodeStillAsync(asset.FilePath, position, token, effects);
+            var pixels = await FfmpegMediaService.DecodeStillAsync(asset.FilePath, position, token, effects, _player.DecodeMode);
             if (pixels is null || token.IsCancellationRequested) return;
             Dispatcher.UIThread.Post(() =>
             {
