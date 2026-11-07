@@ -128,6 +128,12 @@ public partial class MainWindow : Window
         Timeline.EditStarting += BeginEdit;
         Timeline.EditCompleted += CommitEdit;
         Timeline.ClipMoved += OnTimelineGeometryChanged;
+        Timeline.AnimationDragChanged += clip =>
+        {
+            _stillCache.Clear();
+            _curveEditor?.InvalidateVisual();
+            QueueEffectRefresh(clip);
+        };
         Timeline.MediaDropStarting += BeginEdit;
         Timeline.ZoomChanged += MarkDirty;
         DragDrop.SetAllowDrop(this, true);
