@@ -222,11 +222,12 @@ internal static class TimelineRenderService
         {
             for (var i = 0; i < audio.Length; i++) output.Append($"[audio{i}]");
             output.Append($"amix=inputs={audio.Length}:duration=longest:normalize=0,");
+            output.Append($"alimiter=limit=0.95:level=0:latency=1,");
             output.Append($"atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
         }
         else if (audio.Length == 1)
         {
-            output.Append($"[audio0]atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
+            output.Append($"[audio0]alimiter=limit=0.95:level=0:latency=1,atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
         }
         else
         {
