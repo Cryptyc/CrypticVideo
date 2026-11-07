@@ -1645,7 +1645,7 @@ public partial class MainWindow : Window
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.7 — MP4 timeline export with video layers, audio mixing and encoder/bitrate controls.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.8 — Effects presets, animated keyframes, video dissolves and audio crossfades.");
 
     private void SetPlayButtons()
     {
