@@ -238,6 +238,24 @@ Use the Preview Monitor's **GPU: Off** toggle if hardware decode readback
 makes performance worse. Export remains the authoritative full-quality
 render, using the same core graph logic.
 
+### FFmpeg 9 filter-file compatibility
+
+The bundled FFmpeg 9.x executable no longer accepts the removed
+`-filter_complex_script` flag. Both live compositing (video, audio and
+paused still frames) and MP4 export now load temporary filter graphs using
+the supported `-/filter_complex` file option. This keeps long graphs out
+of the Windows command line.
+
+After building on Windows, test the **actual bundled FFmpeg binary** without
+needing to import a source clip:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/Test-FfmpegFilterFiles.ps1
+```
+
+The check should report PASS for both video and audio graph files.
+The same modern syntax works on FFmpeg 7 and later; the app bundles FFmpeg 9.
+
 ### Manual Windows composite-preview test plan
 
 1. Put a long video on V1 and a 3-second video on V2 starting at 2 seconds.
