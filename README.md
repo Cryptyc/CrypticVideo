@@ -134,6 +134,13 @@ following manual Windows smoke test:
 
 - Start the app with no system FFmpeg installed or available on PATH.
   Verify bundled FFmpeg is found inside the application output folder.
+- Import a video with visible movement (for example, a camera pan or a clock)
+  and press Play. Confirm the preview image itself advances continuously,
+  not just the timecode, for at least 10 seconds.
+- Pause and verify the frame stays still; press Play again and confirm the
+  preview resumes from the paused position.
+- Seek/scrub to several different positions and verify each shows the correct
+  new frame without requiring the window to be resized.
 - Import MP4 with audio and confirm actual duration, picture and sound.
 - Pause/resume, seek with the ruler, step back/forward and verify source-in
   offsets after splitting.
