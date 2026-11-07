@@ -110,7 +110,7 @@
             <TextBlock Grid.Column="5" Text="DRAG EDGES TO TRIM   ·   CTRL MULTI-SELECT   ·   SHIFT BYPASSES SNAP" VerticalAlignment="Center" FontSize="10" Foreground="#68768A"/>
           </Grid>
         </Border>
-        <ScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
+        <ScrollViewer x:Name="TimelineScroll" Grid.Row="2" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
           <controls:TimelineView x:Name="Timeline" MinWidth="1800"/>
         </ScrollViewer>
       </Grid>
