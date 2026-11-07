@@ -133,8 +133,8 @@ audio. Audio-only timelines produce a black video with the audio mix.
 The window displays a progress bar, encoded time and **Cancel render**.
 FFmpeg writes a temporary MP4 beside the destination and replaces the
 selected file **only on success**. Cancellation or failure leaves the previous
-output and all original media intact. A snapshot prevents live timeline edits
-from changing an export already in progress.
+output and all original media intact. The export dialog is modal, and a
+snapshot ensures the render uses the timeline as it stood when Export opened.
 
 Encoder discovery checks which formats FFmpeg was compiled to support, but
 hardware drivers are only verified when encoding begins. If a hardware
