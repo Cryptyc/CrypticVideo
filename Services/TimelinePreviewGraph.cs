@@ -45,11 +45,19 @@ internal static class TimelinePreviewGraph
             var audioFade = FadeWindow(original.AudioTransition != AudioTransitionKind.None,
                 original.Duration, original.AudioFadeIn, original.AudioFadeOut,
                 skipped, length);
+            // A linked A1/A2 clip suppresses embedded video audio for the
+            // entire original sequence. Otherwise a window that excludes
+            // the linked audio could unexpectedly play the video's copy.
+            var audioFromVideo = original.HasAudio &&
+                (original.IsAudio || string.IsNullOrEmpty(original.LinkGroupId) ||
+                 !sequence.Clips.Any(c => c.IsAudio &&
+                    c.LinkGroupId == original.LinkGroupId));
             clips.Add(original with
             {
                 Start = begin - start,
                 SourceIn = original.SourceIn + skipped,
                 Duration = length,
+                HasAudio = audioFromVideo,
                 Keyframes = frames,
                 VideoFadeIn = videoFade.In,
                 VideoFadeOut = videoFade.Out,
