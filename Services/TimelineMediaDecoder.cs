@@ -97,7 +97,10 @@ internal static class TimelineMediaDecoder
             var haveByte = false;
             byte low = 0;
 
-            while (bucket < peaks.Length)
+            // Drain stdout through EOF even after collecting the expected
+            // number of peaks, otherwise FFmpeg could block on a full pipe
+            // when a codec emits trailing/padded PCM.
+            while (true)
             {
                 var count = await process.StandardOutput.BaseStream.ReadAsync(pcm, token);
                 if (count == 0) break;
