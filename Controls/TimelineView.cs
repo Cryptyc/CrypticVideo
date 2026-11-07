@@ -568,7 +568,7 @@ public class TimelineView : Control
                         Math.Abs(point.X - right) <= TrimHandlePixels ? Gesture.TrimEnd :
                         Gesture.Move;
                 }
-                var group = _gesture == Gesture.Move
+                IReadOnlyList<TimelineClip> group = _gesture == Gesture.Move
                     ? TimelineEditing.WithLinkedClips(Project, _selected)
                     : _gesture is Gesture.TrimStart or Gesture.TrimEnd ? Linked(clip) :
                     new[] { clip };
