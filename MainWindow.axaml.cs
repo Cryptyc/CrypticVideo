@@ -1267,16 +1267,17 @@ public partial class MainWindow : Window
     }
     private void ZoomIn_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Min(100, _project.ZoomPixelsPerSecond + 5); Timeline.Refresh(); MarkDirty(); }
     private void ZoomOut_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Max(8, _project.ZoomPixelsPerSecond - 5); Timeline.Refresh(); MarkDirty(); }
-    private void Split_Click(object? sender, RoutedEventArgs e)
-    {
-        SetStatus(_project.SplitAt(Timeline.SelectedClipId, _project.PlayheadSeconds) ? "Clip split at playhead." : "Select a clip and position the playhead inside it before splitting.");
-        Timeline.Refresh(); UpdateInspector();
-    }
-    private void Delete_Click(object? sender, RoutedEventArgs e)
-    {
-        var clip = _project.Clips.FirstOrDefault(c => c.Id == Timeline.SelectedClipId);
-        if (clip is not null) { _project.Clips.Remove(clip); SetStatus("Timeline clip removed."); }
-    }
+    private void Split_Click(object? sender, RoutedEventArgs e) =>
+        ExecuteTimelineCommand(
+            () => TimelineEditing.Split(_project, Timeline.SelectedClipIds.ToArray(), _project.PlayheadSeconds),
+            "Split selected clips at the playhead (linked audio/video stays aligned).",
+            "Select a clip and position the playhead inside it before splitting.");
+
+    private void Delete_Click(object? sender, RoutedEventArgs e) =>
+        ExecuteTimelineCommand(
+            () => TimelineEditing.Delete(_project, Timeline.SelectedClipIds.ToArray()),
+            "Deleted selected clips (linked clips removed together).",
+            "Select one or more clips before deleting.", clearSelection: true);
     private void StepBack_Click(object? sender, RoutedEventArgs e) => SeekTo(_project.PlayheadSeconds - 1.0 / _project.FrameRate);
     private void StepForward_Click(object? sender, RoutedEventArgs e) => SeekTo(_project.PlayheadSeconds + 1.0 / _project.FrameRate);
     private void Play_Click(object? sender, RoutedEventArgs e)
@@ -1290,7 +1291,7 @@ public partial class MainWindow : Window
         }
     }
     private void Export_Click(object? sender, RoutedEventArgs e) => SetStatus("Export is not implemented yet. No file was created.");
-    private void EditMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Edit commands: select, drag, split with Ctrl+K, delete selected clips.");
+
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
     private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.3 — Save/Open .crypticvideo projects, autosave recovery, media relinking and FFmpeg preview.");
 
