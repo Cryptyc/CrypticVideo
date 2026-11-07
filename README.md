@@ -148,7 +148,7 @@ After a local build, a standalone decoder check is available without adding
 any automated build workflow:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts/Test-GpuPreview.ps1 -MediaPath "C:\\Video\\clip.mp4"
+powershell -ExecutionPolicy Bypass -File scripts/Test-GpuPreview.ps1 -MediaPath "C:\Video\clip.mp4"
 ```
 
 The script uses the bundled FFmpeg executable when present, checks that
