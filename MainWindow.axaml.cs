@@ -223,9 +223,20 @@ public partial class MainWindow : Window
     private async void NewProject_Click(object? sender, RoutedEventArgs e)
     {
         if (!await ConfirmReplaceProjectAsync()) return;
-        RemoveAutosave(_projectPath);
-        ApplyProject(new EditorProject(), null, false, 310, 290, isRecovery: false);
-        SetStatus("New project created.");
+        // Wait for in-flight import and autosave I/O before swapping models.
+        await _importGate.WaitAsync();
+        try
+        {
+            await _saveGate.WaitAsync();
+            try
+            {
+                RemoveAutosave(_projectPath);
+                ApplyProject(new EditorProject(), null, false, 310, 290, isRecovery: false);
+                SetStatus("New project created.");
+            }
+            finally { _saveGate.Release(); }
+        }
+        finally { _importGate.Release(); }
     }
 
     private async Task<bool> ConfirmReplaceProjectAsync()
@@ -439,8 +450,10 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task ShowMessageAsync(string title, string message) =>
+    private async Task ShowMessageAsync(string title, string message)
+    {
         await AskAsync(title, message, "OK");
+    }
 
     private async Task<string> AskAsync(string title, string message, params string[] responses)
     {
