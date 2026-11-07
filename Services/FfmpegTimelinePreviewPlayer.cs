@@ -119,8 +119,12 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
             var window = TimelinePreviewGraph.Slice(sequence, position);
             var frameIndex = 0;
             var clock = new Stopwatch();
+            // Lightweight MPEG-4 proxy frames are already cheap to decode.
+            // Avoid repeated D3D11 device/codec negotiation when a proxy is
+            // present anywhere in this composite window.
             var hardware = mode == PreviewDecodeMode.Auto &&
                 OperatingSystem.IsWindows() &&
+                !window.Clips.Any(c => !c.IsAudio && c.PreviewVideoPath is not null) &&
                 window.Clips.Any(c => !c.IsAudio) &&
                 window.Clips.Where(c => !c.IsAudio)
                     .All(c => FfmpegMediaService.CanUseD3D11(c.SourcePath));
@@ -397,11 +401,19 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
-        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin" })
+        foreach (var arg in new[] {
+            "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-filter_complex_threads", "2"
+        })
             info.ArgumentList.Add(arg);
 
         foreach (var clip in slice.Clips)
         {
+            // Preview only: the video renderer can read the time-aligned
+            // low-resolution proxy. The separate audio mixer always opens
+            // original media, and the final exporter never sees this path.
+            var input = video && !clip.IsAudio && clip.PreviewVideoPath is { Length: > 0 }
+                ? clip.PreviewVideoPath : clip.SourcePath;
             if (video && hardware && !clip.IsAudio)
             {
                 info.ArgumentList.Add("-hwaccel");
@@ -409,6 +421,8 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
                 info.ArgumentList.Add("-hwaccel_output_format");
                 info.ArgumentList.Add("d3d11");
             }
+            info.ArgumentList.Add("-threads");
+            info.ArgumentList.Add("2");
             info.ArgumentList.Add("-ss");
             info.ArgumentList.Add(clip.SourceIn.ToString("0.######",
                 CultureInfo.InvariantCulture));
@@ -416,7 +430,7 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
             info.ArgumentList.Add(clip.Duration.ToString("0.######",
                 CultureInfo.InvariantCulture));
             info.ArgumentList.Add("-i");
-            info.ArgumentList.Add(clip.SourcePath);
+            info.ArgumentList.Add(input);
         }
 
         info.ArgumentList.Add("-filter_complex_script");
@@ -451,6 +465,7 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
         var frameWindow = TimelinePreviewGraph.Slice(sequence, position, 1.0 / Fps);
         var tryHardware = mode == PreviewDecodeMode.Auto &&
             OperatingSystem.IsWindows() &&
+            !frameWindow.Clips.Any(c => !c.IsAudio && c.PreviewVideoPath is not null) &&
             frameWindow.Clips.Any(c => !c.IsAudio) &&
             frameWindow.Clips.Where(c => !c.IsAudio)
                 .All(c => FfmpegMediaService.CanUseD3D11(c.SourcePath));
