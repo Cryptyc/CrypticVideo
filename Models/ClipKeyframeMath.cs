@@ -58,7 +58,7 @@ internal static class ClipKeyframeMath
         var rate = Math.Max(1, frameRate);
         var duration = Math.Max(0, to - from);
         var selected = new Dictionary<long, ClipKeyframe>();
-        long Frame(double time) => (long)Math.Round(time * rate);
+        long Frame(double seconds) => (long)Math.Round(seconds * rate);
         void Insert(ClipKeyframe keyframe) =>
             selected[Frame(keyframe.Time)] = keyframe;
 
