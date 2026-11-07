@@ -63,6 +63,7 @@ public class TimelineView : Control
     public event Action? SelectionChanged;
     public event Action? PlayheadChanged;
     public event Action? ClipMoved;
+    public event Action<TimelineClip>? AnimationDragChanged;
     public event Action? ZoomChanged;
     public event Action? EditStarting;
     public event Action? EditCompleted;
@@ -625,13 +626,17 @@ public class TimelineView : Control
             var updated = _activeClip.MoveKeyframe(keyframe, proposedTime,
                 keyframe.Value, Project.FrameRate);
             _draggingKeyframe = updated;
-            _editChanged |= updated != keyframe;
+            var moved = updated != keyframe;
+            _editChanged |= moved;
+            if (moved) AnimationDragChanged?.Invoke(_activeClip);
             InvalidateVisual();
             return;
         }
         if (_gesture is Gesture.TransitionIn or Gesture.TransitionOut)
         {
             var clip = _activeClip;
+            var beforeIn = clip.IsAudio ? clip.AudioFadeIn : clip.VideoFadeIn;
+            var beforeOut = clip.IsAudio ? clip.AudioFadeOut : clip.VideoFadeOut;
             var frame = TimelineEditing.Frame(Project);
             var candidate = _gesture == Gesture.TransitionIn
                 ? TimeAt(point.X) - clip.Start
@@ -657,7 +662,12 @@ public class TimelineView : Control
                     clip.VideoTransition == VideoTransitionKind.None)
                     clip.VideoTransition = VideoTransitionKind.Dissolve;
             }
-            _editChanged = true;
+            var changedFade = Math.Abs(beforeIn -
+                (clip.IsAudio ? clip.AudioFadeIn : clip.VideoFadeIn)) > .0001 ||
+                Math.Abs(beforeOut -
+                (clip.IsAudio ? clip.AudioFadeOut : clip.VideoFadeOut)) > .0001;
+            _editChanged |= changedFade;
+            if (changedFade) AnimationDragChanged?.Invoke(clip);
             InvalidateVisual();
             return;
         }
