@@ -401,7 +401,8 @@ public class TimelineView : Control
                 {
                     if (!clip.IsAudio)
                         clip.TrackIndex = Math.Clamp(baseline.Track + verticalOffset, 0, 2);
-                    else if (!string.IsNullOrEmpty(clip.LinkGroupId) &&
+                    else if (verticalOffset != 0 &&
+                             !string.IsNullOrEmpty(clip.LinkGroupId) &&
                              clip.LinkGroupId == _activeClip.LinkGroupId)
                         clip.TrackIndex = targetTrack == 2 ? 4 : 3;
                 }
@@ -409,7 +410,8 @@ public class TimelineView : Control
                 {
                     if (clip.IsAudio)
                         clip.TrackIndex = Math.Clamp(baseline.Track + verticalOffset, 3, 4);
-                    else if (!string.IsNullOrEmpty(clip.LinkGroupId) &&
+                    else if (verticalOffset != 0 &&
+                             !string.IsNullOrEmpty(clip.LinkGroupId) &&
                              clip.LinkGroupId == _activeClip.LinkGroupId)
                         clip.TrackIndex = targetTrack == 4 ? 2 : 1;
                 }
