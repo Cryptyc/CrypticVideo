@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
 using CrypticVideo.Models;
@@ -12,6 +13,17 @@ internal static class FfmpegMediaService
     public const int PreviewHeight = 540;
     public const int PreviewFps = 30;
     public const int FrameByteCount = PreviewWidth * PreviewHeight * 4;
+    // A failed GPU attempt is remembered per source, so unsupported codecs or
+    // drivers don't trigger repeated startup failures on every trim/seek.
+    private static readonly ConcurrentDictionary<string, byte> UnavailableGpuSources =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    public static bool CanUseD3D11(string path) =>
+        OperatingSystem.IsWindows() && !UnavailableGpuSources.ContainsKey(path);
+
+    public static void RememberGpuFailure(string path) => UnavailableGpuSources[path] = 1;
+
+    public static void RetryGpuDevices() => UnavailableGpuSources.Clear();
 
     public static string FindTool(string tool)
     {
@@ -129,14 +141,37 @@ internal static class FfmpegMediaService
     };
 
     public static Process StartVideo(string path, double seekSeconds, double durationSeconds,
-        bool singleFrame, ClipEffects? effects = null)
+        bool singleFrame, ClipEffects? effects = null,
+        VideoDecodeBackend backend = VideoDecodeBackend.Software)
     {
+        if (backend == VideoDecodeBackend.Direct3D11 && !OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException("D3D11 video decoding requires Windows.");
+
         var info = NewProcess(FindTool("ffmpeg"));
-        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-ss", Format(seekSeconds), "-i", path, "-an", "-sn", "-dn" })
+        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin" })
             info.ArgumentList.Add(arg);
 
-        var normalise = $"fps={PreviewFps},scale={PreviewWidth}:{PreviewHeight}:force_original_aspect_ratio=decrease," +
+        if (backend == VideoDecodeBackend.Direct3D11)
+        {
+            // Keep the decoder's output in D3D11 GPU surfaces. This prevents
+            // FFmpeg silently falling back to software decoding while claiming
+            // that GPU acceleration was selected. hwdownload below explicitly
+            // transfers to CPU memory for the Avalonia BGRA bitmap.
+            foreach (var arg in new[] {
+                "-hwaccel", "d3d11va", "-hwaccel_output_format", "d3d11"
+            })
+                info.ArgumentList.Add(arg);
+        }
+
+        foreach (var arg in new[] { "-ss", Format(seekSeconds), "-i", path, "-an", "-sn", "-dn" })
+            info.ArgumentList.Add(arg);
+
+        // D3D11 hardware frames need a transfer before software filters can
+        // apply clip transforms, letterboxing and BGRA conversion. NV12 and
+        // P010 cover ordinary 8-bit and 10-bit Windows hardware-decoded video.
+        var download = backend == VideoDecodeBackend.Direct3D11 ?
+            "hwdownload,format=nv12|p010le," : "";
+        var normalise = $"{download}fps={PreviewFps},scale={PreviewWidth}:{PreviewHeight}:force_original_aspect_ratio=decrease," +
                         $"pad={PreviewWidth}:{PreviewHeight}:(ow-iw)/2:(oh-ih)/2";
         if (effects is not null && effects.HasVideoTransform)
         {
@@ -201,18 +236,47 @@ internal static class FfmpegMediaService
         return Process.Start(info) ?? throw new InvalidOperationException("Could not start FFmpeg audio decoder.");
     }
 
-    public static async Task<byte[]?> DecodeStillAsync(string path, double seconds, CancellationToken token,
-        ClipEffects? effects = null)
+    public static async Task<byte[]?> DecodeStillAsync(string path, double seconds,
+        CancellationToken token, ClipEffects? effects = null,
+        PreviewDecodeMode mode = PreviewDecodeMode.Auto)
     {
-        using var process = StartVideo(path, seconds, 0, singleFrame: true, effects: effects);
+        if (mode == PreviewDecodeMode.Auto && CanUseD3D11(path))
+        {
+            try
+            {
+                var pixels = await DecodeStillAttemptAsync(path, seconds, token,
+                    effects, VideoDecodeBackend.Direct3D11);
+                if (pixels is not null) return pixels;
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception) when (!token.IsCancellationRequested)
+            {
+                RememberGpuFailure(path);
+                // A GPU/driver/filter failure must not break frame stepping.
+            }
+        }
+        return await DecodeStillAttemptAsync(path, seconds, token,
+            effects, VideoDecodeBackend.Software);
+    }
+
+    private static async Task<byte[]?> DecodeStillAttemptAsync(
+        string path, double seconds, CancellationToken token,
+        ClipEffects? effects, VideoDecodeBackend backend)
+    {
+        using var process = StartVideo(path, seconds, 0, singleFrame: true,
+            effects: effects, backend: backend);
         var stderr = process.StandardError.ReadToEndAsync();
+        byte[]? pixels = new byte[FrameByteCount];
         try
         {
-            var buffer = new byte[FrameByteCount];
-            await process.StandardOutput.BaseStream.ReadExactlyAsync(buffer, token);
-            return buffer;
+            try { await process.StandardOutput.BaseStream.ReadExactlyAsync(pixels, token); }
+            catch (EndOfStreamException) { pixels = null; }
+            await process.WaitForExitAsync(token);
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException(
+                    $"FFmpeg {backend} still-frame decode failed: {(await stderr).Trim()}");
+            return pixels;
         }
-        catch (EndOfStreamException) { return null; }
         finally
         {
             Kill(process);
