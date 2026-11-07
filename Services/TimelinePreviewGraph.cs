@@ -9,7 +9,7 @@ namespace CrypticVideo.Services;
 /// </summary>
 internal static class TimelinePreviewGraph
 {
-    public const double WindowSeconds = 24;
+    public const double WindowSeconds = 60;
     public const int PreviewWidth = FfmpegMediaService.PreviewWidth;
     public const int PreviewHeight = FfmpegMediaService.PreviewHeight;
 
