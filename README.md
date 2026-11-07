@@ -1,9 +1,10 @@
-# CrypticVideo — timeline filmstrips and waveforms milestone 0.5.0
+# CrypticVideo — Windows GPU-assisted preview milestone 0.6.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
-The preview monitor and timeline previews decode real media using FFmpeg. Project
-save/load, autosave, source relinking, professional editing and source filmstrips
-and waveforms are supported; export and compositing remain future milestones.
+The preview monitor supports optional GPU-assisted video decoding through FFmpeg
+D3D11VA on Windows, with automatic software fallback. Project saving, linked
+editing, thumbnails and waveforms are supported; export and compositing remain
+future milestones.
 
 ## Requirements and bundled FFmpeg
 
@@ -102,6 +103,63 @@ ffprobe-checked for stream compatibility and duration before accepting it.
    project should remain untouched.
 9. Simulate a failed save (e.g. read-only folder); the previous project file
    should remain readable.
+
+## Windows GPU-assisted video playback (0.6)
+
+CrypticVideo can use **Direct3D 11 Video Acceleration (D3D11VA)** to decode
+video during timeline playback and still-frame seeking on supported Windows
+graphics cards. It uses the same bundled FFmpeg binaries as before.
+
+- **GPU: Auto** is the default. FFmpeg requests hardware video decoding with
+  `-hwaccel d3d11va -hwaccel_output_format d3d11`. These options require
+  actual D3D11 hardware frames; unsupported codecs, drivers or adapters fail
+  the GPU attempt instead of silently being counted as hardware playback.
+- Decoded hardware frames pass through an explicit `hwdownload` before the
+  existing software filters. The player retains rotation, zoom and position
+  effects and the 960 × 540, 30fps BGRA Avalonia preview.
+- If hardware decoding fails, the player **automatically switches to software
+  FFmpeg decoding** from the first not-yet-read frame. Audio continues from its
+  original segment; seek/still-frame previews also retry in software.
+- Known failures are remembered per source path for the current session so
+  repeated play/seek operations don't cause a sequence of failed GPU starts.
+  Toggle GPU Off and back to Auto to retry previously failed sources.
+- **GPU: Off** bypasses hardware decoding entirely. The button is in the
+  preview transport bar and the preference is saved globally in
+  `%LOCALAPPDATA%\CrypticVideo\playback-settings.json`, independent of
+  .crypticvideo project files.
+- The monitor footer and status bar identify **D3D11VA GPU** or **Software**
+  after the first successfully decoded frame. The setting says "Auto" until
+  a decoder actually supplies frames.
+- Frame buffers are reused via `ArrayPool`; late frames may be skipped to
+  keep the preview responsive instead of queueing stale UI pictures.
+
+**Important scope:** GPU acceleration currently applies to **video decoding**.
+FFmpeg downloads frames to system memory so Avalonia can draw them through its
+existing `WriteableBitmap`. Scaling, effects and compositing are not a
+zero-copy GPU pipeline, and this milestone does not provide multi-track
+compositing, GPU-rendered effects, or hardware video export. Depending on GPU,
+codec and source resolution, this can be faster or slower than software decode;
+use **GPU: Off** to compare on your machine. Audio remains CPU decoded and
+played via NAudio.
+
+### Manual Windows GPU validation
+
+1. On Windows with a modern NVIDIA, AMD or Intel graphics adapter, import a
+   hardware-decodable H.264 or HEVC video and add it to V1.
+2. With **GPU: Auto**, play several seconds. Check the footer says
+   **GPU decoding (D3D11VA)** only after FFmpeg produces real GPU frames.
+   Verify the image advances, has correct colours, and audio plays.
+3. Use the Clip Effects panel (rotation, position, zoom) during playback;
+   confirm the image changes correctly, and try scrubbing while paused.
+4. Click **GPU: Off** during playback. The clip should continue at the current
+   playhead with **Software decoding** in the footer. Switch back to Auto.
+5. Try an unsupported codec or run under Remote Desktop/Microsoft Basic
+   Display Adapter (if available). The video should fall back to software
+   rather than remain black or frozen; test frame-stepping and rapid seeks.
+6. Change the setting, close and reopen CrypticVideo, and confirm the choice
+   persists without modifying project JSON.
+7. Compare CPU/GPU utilisation on a long 4K/HEVC source. This release is
+   GPU-assisted *decoding*, not zero-copy texture presentation.
 
 ## Real timeline thumbnails and waveforms (0.5)
 
@@ -321,7 +379,7 @@ timeline clips store their levels for a future dedicated audio mixer.
    their source-in offsets. The topmost visible video track wins during overlap.
    Use **Ctrl+K** to split at the playhead.
 
-The viewer renders a CPU-decoded, letterboxed **960x540, 30fps BGRA** preview
+The viewer renders a letterboxed **960x540, 30fps BGRA** preview
 using Avalonia WriteableBitmap. Its displayed timeline timecode still reflects
 the sequence's 30fps timebase, not necessarily the file's native frame rate.
 Video audio is decoded by FFmpeg into 48kHz stereo PCM and played on the
@@ -344,9 +402,9 @@ not sample-accurate synchronized editing playback.
 - Audio from the currently previewed video is played; independent A1/A2 audio
   tracks are **not mixed into preview**, and audio-only assets are not yet
   previewed from the timeline.
-- Software decoding, fixed 30fps preview cadence and basic wall-clock/PCM
-  playback do **not** guarantee frame-perfect A/V sync, low-latency scrubbing
-  or hardware acceleration on large media.
+- D3D11VA hardware decoding is optional. Software filters, GPU-to-CPU frame
+  transfers, fixed 30fps preview cadence and basic wall-clock/PCM playback
+  do **not** guarantee frame-perfect A/V sync or low-latency 4K scrubbing.
 - The media importer requires a usable finite duration and local files.
 - Scrubbing starts a new short-lived FFmpeg process after a debounce; a long-
   running native decoder and advanced caching should replace this later.
