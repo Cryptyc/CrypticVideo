@@ -1,4 +1,4 @@
-# CrypticVideo — visual transitions and keyframe curves milestone 0.11.0
+# CrypticVideo — text, titles and graphics milestone 0.12.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
@@ -103,6 +103,103 @@ ffprobe-checked for stream compatibility and duration before accepting it.
    project should remain untouched.
 9. Simulate a failed save (e.g. read-only folder); the previous project file
    should remain readable.
+
+## Editable text, titles and graphics (0.12)
+
+This milestone adds **real title clips** and still-image overlays to the
+normal V1–V3 timeline. Titles remain editable after save/reopen; they are
+not flattened into a media asset in the project.
+
+### Create and style titles
+
+The **Media Bin** now has **+ Title** and **+ Lower third** buttons.
+They insert a five-second clip on V3 at the current playhead. Select that
+clip to open **TEXT / TITLE GRAPHIC** in the Clip Effects inspector:
+
+- Multi-line text, including a second line for a person's job title;
+  text wraps onto the canvas rather than being cut off at the edge.
+- Font family (type any installed Windows font name), regular or bold,
+  and font size from 18–240 pixels on a 1920×1080 design canvas.
+- Text colour, outline colour and width, and drop-shadow colour,
+  offset X/Y and blur. Colours accept **#RRGGBB** and **#AARRGGBB**.
+- Three layout presets: **Centred title**, **Lower third** (with a
+  coloured rounded panel and accent strip), and **Top title**.
+- One-click **Fade**, **Slide up**, and **Pop** animations. The last two
+  use standard position/zoom keyframes and Ease out, so you can refine
+  their timing and easing in the existing animation graph.
+- Normal clip opacity, rotation, X/Y positioning, zoom, video fades and
+  keyframes all apply to title clips. Drag or trim the title like any video.
+
+A title is rasterized to a **transparent 1920×1080 PNG** using
+SkiaSharp, which is already used by Avalonia; the picture is cached by its
+immutable style/content hash in
+\`%LOCALAPPDATA%\CrypticVideo\GraphicCache\`. The cache is disposable:
+the project persists **text and styling**, not a reference to that file.
+Neither font files nor generated title images are embedded in the
+\`.crypticvideo\` project; missing fonts fall back to a system font.
+PNG artwork is raster-based, so large 4K exports upscale from 1080p.
+
+### Images and logos
+
+**Import** supports PNG, JPEG, WebP, BMP and TIFF in addition to video/audio.
+Still images can be dragged onto any video track, or selected and **Add**
+will default to V3. They initially last **five seconds**, can be trimmed
+or extended, and repeat the same image throughout their duration.
+Use transparent PNG/WebP files for logos, watermark overlays and
+picture-in-picture effects; JPEGs are opaque.
+
+Still graphics use the original high-quality file for final MP4 export;
+the 24-hour pseudo-duration is only an editing upper bound, not a video
+file that is generated or stored. They are excluded from proxy encoding.
+File references remain relative to the project where possible and can
+be relinked using the normal media workflow.
+
+### Rendering and project compatibility
+
+Titles and still images are looped as FFmpeg picture inputs and composited
+on V1–V3 through the existing overlay graph. The compositing and fades
+work in both **paused preview, timeline playback and exported MP4**.
+Titles can be the only media on a timeline: no imported source video is
+needed. Audio tracks and source-media exports are unchanged.
+
+The \`.crypticvideo\` project schema remains **version 1**. A title is an
+optional embedded immutable graphic description on a timeline clip;
+older projects still open with no changes. Undo/Redo, copy/paste, split,
+trim, move and ripple operations preserve the title definition.
+
+**Limitations:** This is a title/lower-third renderer with pre-defined
+layouts, not a freeform vector or rich-text editor; styling applies to
+the whole title, not individual characters. The renderer uses the
+installed system fonts and a transparent 1080p title canvas.
+Imported SVGs and animated GIF/WebP are not supported as editable vector
+or animated graphic elements.
+
+### Manual Windows regression tests
+
+1. With only an empty project, select **+ Title**, type a two-line title,
+   change its font family/size, colour, outline and shadow, and check
+   that the paused preview shows correct transparency.
+2. Add footage on V1; drag the title on V3 above it, change opacity and
+   Position X/Y, and verify the underlying video remains visible.
+3. Add a **Lower third**; verify the panel and accent appear, and edit
+   the second line of text. Change the panel colour independently.
+4. Apply **Fade**, **Slide up** and **Pop** to separate titles. Check
+   transition/keyframe diamonds, play and export; their motion should
+   match the preview.
+5. Split/trim/move a title and undo/redo; confirm all title text and
+   styles survive. Copy/paste a title and edit the copy independently.
+6. Save/reopen a project with titles. Confirm no PNG cache path appears
+   in the saved JSON and title graphics regenerate after cache deletion.
+7. Import a transparent PNG logo and place it over video. Scale, move
+   and fade it; confirm transparent corners reveal the footage below.
+8. Try a JPEG image with no transparency and a WebP graphic. Both should
+   repeat through their five-second timeline duration; extend the image
+   clip and ensure there is no accidental video proxy job.
+9. Export a title-only timeline and a mixed title/video/audio project
+   to MP4. Check sound and title fades with the selected encoder.
+10. Test low-resolution and 4K output and proxies Auto/Off; the exporter
+    must still use original image files, not cached preview copies.
+    Verify a missing image source produces the existing relink warning.
 
 ## Visual transitions and keyframe curve editor (0.11)
 
