@@ -1695,9 +1695,13 @@ public partial class MainWindow : Window
         var asset = clip is null ? null : _project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
         _inspectorBody.Text = clip is null
             ? "No selection\n\nChoose a clip in the timeline to adjust its video and audio properties."
+            : clip.Title is not null
+            ? $"EDITABLE TITLE  {clip.Name}\nTRACK  {(clip.TrackIndex switch { 0 => "V3", 1 => "V2", _ => "V1" })}\nSTART {clip.Start:0.000}s  LENGTH {clip.Duration:0.000}s"
             : $"SOURCE  {clip.Name}\nTRACK  {(clip.TrackIndex switch { 0 => "V3", 1 => "V2", 2 => "V1", 3 => "A2", _ => "A1" })}\n" +
               $"START  {clip.Start:0.000}s   LENGTH  {clip.Duration:0.000}s";
 
+        if (_titleEffectsSection is not null)
+            _titleEffectsSection.IsVisible = clip?.Title is not null;
         if (_videoEffectsSection is not null)
             _videoEffectsSection.IsVisible = clip is { IsAudio: false };
         if (_audioEffectsSection is not null)
@@ -1706,6 +1710,27 @@ public partial class MainWindow : Window
         _updatingEffects = true;
         try
         {
+            var title = clip?.Title;
+            if (_titleText is not null) _titleText.Text = title?.Text ?? "";
+            if (_titleFont is not null) _titleFont.Text = title?.FontFamily ?? "Arial";
+            if (_titleLayout is not null)
+                _titleLayout.SelectedIndex = (int)(title?.Layout ?? TitleLayout.Center);
+            if (_titleWeight is not null)
+                _titleWeight.SelectedIndex = (title?.Bold ?? true) ? 1 : 0;
+            if (_titleColor is not null) _titleColor.Text = title?.Color ?? "#FFFFFFFF";
+            if (_titleOutlineColor is not null)
+                _titleOutlineColor.Text = title?.OutlineColor ?? "#D9000000";
+            if (_titleShadowColor is not null)
+                _titleShadowColor.Text = title?.ShadowColor ?? "#99000000";
+            if (_titlePanelColor is not null)
+                _titlePanelColor.Text = title?.PanelColor ?? "#AA101726";
+            if (_titleSize is not null) _titleSize.Value = title?.FontSize ?? 92;
+            if (_titleOutline is not null)
+                _titleOutline.Value = title?.OutlineWidth ?? 4;
+            if (_titleShadowX is not null) _titleShadowX.Value = title?.ShadowX ?? 5;
+            if (_titleShadowY is not null) _titleShadowY.Value = title?.ShadowY ?? 6;
+            if (_titleShadowBlur is not null)
+                _titleShadowBlur.Value = title?.ShadowBlur ?? 3;
             var values = clip?.GetEffectsAt(clip is null ? 0 : ClipRelativeTime(clip));
             SetEffectValue(_rotationSlider, _rotationValue, values?.RotationDegrees ?? 0);
             SetEffectValue(_zoomSlider, _zoomValue, values?.Zoom ?? 1);
