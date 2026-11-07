@@ -271,6 +271,7 @@ public class TimelineView : Control
 
         var center = audioTrack ? clipY + 35 : clipY + 42;
         var availableHeight = audioTrack ? 13.5 : 5.5;
+        var gain = Math.Pow(10, Math.Clamp(clip.VolumeDb, -60, 12) / 20);
         var pen = new Pen(audioTrack ? _waveBright : _waveOnVideo,
             audioTrack ? 1.5 : 1.0);
         // Quiet/silent media should read as a flat centreline, not as a
@@ -300,7 +301,7 @@ public class TimelineView : Control
                 within * TimelineMediaDecoder.PeaksPerSecond), 0, peaks.Length - 1);
             // Gamma only changes how the authentic measured peak is displayed;
             // the waveform itself is decoded from the source PCM.
-            var amplitude = Math.Pow(Math.Clamp(peaks[sample], 0f, 1f), 0.65);
+            var amplitude = Math.Pow(Math.Clamp(peaks[sample] * gain, 0, 1), 0.65);
             var height = amplitude * availableHeight;
             context.DrawLine(pen, new Point(x, center - height),
                 new Point(x, center + height));
