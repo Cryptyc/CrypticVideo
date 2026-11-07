@@ -1,4 +1,4 @@
-# CrypticVideo — FFmpeg preview milestone 0.2.0
+# CrypticVideo — project persistence milestone 0.3.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor decodes real video using FFmpeg. Project save/load, autosave
