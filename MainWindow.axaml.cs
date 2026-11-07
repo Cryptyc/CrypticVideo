@@ -70,7 +70,7 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         Timeline.Project = _project;
-        Timeline.SelectionChanged += UpdateInspector;
+        Timeline.SelectionChanged += OnTimelineSelectionChanged;
         Timeline.PlayheadChanged += OnTimelineSeek;
         Timeline.MediaDropped += OnMediaDropped;
         Timeline.EditStarting += BeginEdit;
@@ -532,6 +532,14 @@ public partial class MainWindow : Window
     // Each gesture or toolbar command produces one reversible history item.
     // Project files remain the source of truth for persisted clip geometry;
     // undo is in-memory and intentionally resets when Open/New is used.
+    private void OnTimelineSelectionChanged()
+    {
+        // Flush the previous clip's slider transaction before switching the
+        // inspector to another selection; each clip keeps its own undo step.
+        if (_effectHistoryTimer.IsEnabled) CommitEdit();
+        UpdateInspector();
+    }
+
     private void OnTimelineGeometryChanged()
     {
         PausePlayback();
