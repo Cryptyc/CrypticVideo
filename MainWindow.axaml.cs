@@ -74,6 +74,7 @@ public partial class MainWindow : Window
         Timeline.MediaDropped += OnMediaDropped;
         Timeline.EditStarting += BeginEdit;
         Timeline.EditCompleted += CommitEdit;
+        Timeline.ClipMoved += OnTimelineGeometryChanged;
         Timeline.MediaDropStarting += BeginEdit;
         Timeline.ZoomChanged += MarkDirty;
         DragDrop.SetAllowDrop(this, true);
@@ -529,6 +530,13 @@ public partial class MainWindow : Window
     // Each gesture or toolbar command produces one reversible history item.
     // Project files remain the source of truth for persisted clip geometry;
     // undo is in-memory and intentionally resets when Open/New is used.
+    private void OnTimelineGeometryChanged()
+    {
+        PausePlayback();
+        QueueStillPreview();
+        UpdateInspector();
+    }
+
     private void BeginEdit()
     {
         if (_replayingEdit || _loadingProject) return;
