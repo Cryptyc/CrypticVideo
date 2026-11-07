@@ -23,6 +23,7 @@ internal static class GraphicOverlayService
     private static readonly string CacheDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "CrypticVideo", "GraphicCache");
+    private static int _cacheChecked;
 
     public static bool IsImageFile(string path) =>
         ImageExtensions.Contains(Path.GetExtension(path));
@@ -36,6 +37,8 @@ internal static class GraphicOverlayService
         var path = Path.Combine(CacheDirectory, key + ".png");
         if (File.Exists(path)) return path;
         Directory.CreateDirectory(CacheDirectory);
+        if (Interlocked.Exchange(ref _cacheChecked, 1) == 0)
+            PruneOldCache();
         var temporary = Path.Combine(CacheDirectory, "." + Guid.NewGuid().ToString("N") + ".png");
         try
         {
@@ -63,6 +66,33 @@ internal static class GraphicOverlayService
             try { if (File.Exists(temporary)) File.Delete(temporary); }
             catch (IOException) { }
         }
+    }
+
+    private static void PruneOldCache()
+    {
+        try
+        {
+            var files = new DirectoryInfo(CacheDirectory)
+                .EnumerateFiles("*.png", SearchOption.TopDirectoryOnly)
+                .OrderBy(file => file.LastWriteTimeUtc).ToArray();
+            var total = files.Sum(file => file.Length);
+            const long limit = 512L * 1024 * 1024;
+            foreach (var file in files)
+            {
+                if (total <= limit &&
+                    file.LastWriteTimeUtc > DateTime.UtcNow.AddDays(-60))
+                    break;
+                try
+                {
+                    file.Delete();
+                    total -= file.Length;
+                }
+                catch (IOException) { /* Existing preview might have opened it. */ }
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     public static void Validate(TitleGraphic title)
