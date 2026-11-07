@@ -28,13 +28,52 @@ public sealed record ClipEffects(
     double Zoom = 1,
     double PositionX = 0,
     double PositionY = 0,
-    double VolumeDb = 0)
+    double VolumeDb = 0,
+    ClipEffectPreset EffectPreset = ClipEffectPreset.None,
+    double Opacity = 1)
 {
     public bool HasVideoTransform => Math.Abs(RotationDegrees) > 0.0001 ||
                                      Math.Abs(Zoom - 1) > 0.0001 ||
                                      Math.Abs(PositionX) > 0.0001 ||
-                                     Math.Abs(PositionY) > 0.0001;
+                                     Math.Abs(PositionY) > 0.0001 ||
+                                     EffectPreset != ClipEffectPreset.None ||
+                                     Math.Abs(Opacity - 1) > 0.0001;
 }
+
+public enum ClipEffectPreset
+{
+    None,
+    Grayscale,
+    Sepia,
+    Blur,
+    Sharpen
+}
+
+public enum ClipKeyframeProperty
+{
+    Rotation,
+    Zoom,
+    PositionX,
+    PositionY,
+    VolumeDb
+}
+
+public enum VideoTransitionKind
+{
+    None,
+    Dissolve,
+    FadeThroughBlack
+}
+
+public enum AudioTransitionKind
+{
+    None,
+    Fade,
+    Crossfade
+}
+
+/// <summary>Time in seconds relative to the start of the timeline clip.</summary>
+public sealed record ClipKeyframe(ClipKeyframeProperty Property, double Time, double Value);
 
 public sealed class TimelineClip
 {
@@ -55,8 +94,75 @@ public sealed class TimelineClip
     public double PositionX { get; set; }
     public double PositionY { get; set; }
     public double VolumeDb { get; set; }
+    public ClipEffectPreset EffectPreset { get; set; }
+    public double Opacity { get; set; } = 1;
+    public VideoTransitionKind VideoTransition { get; set; }
+    public double VideoFadeIn { get; set; }
+    public double VideoFadeOut { get; set; }
+    public AudioTransitionKind AudioTransition { get; set; }
+    public double AudioFadeIn { get; set; }
+    public double AudioFadeOut { get; set; }
+    public List<ClipKeyframe> Keyframes { get; } = new();
 
-    public ClipEffects GetEffects() => new(RotationDegrees, Zoom, PositionX, PositionY, VolumeDb);
+    public double EffectValue(ClipKeyframeProperty property, double clipTime)
+    {
+        var initial = property switch
+        {
+            ClipKeyframeProperty.Rotation => RotationDegrees,
+            ClipKeyframeProperty.Zoom => Zoom,
+            ClipKeyframeProperty.PositionX => PositionX,
+            ClipKeyframeProperty.PositionY => PositionY,
+            _ => VolumeDb
+        };
+        var frames = Keyframes.Where(k => k.Property == property)
+            .OrderBy(k => k.Time).ToArray();
+        if (frames.Length == 0) return initial;
+        if (clipTime <= frames[0].Time) return frames[0].Value;
+        for (var i = 1; i < frames.Length; i++)
+        {
+            if (clipTime > frames[i].Time) continue;
+            var before = frames[i - 1];
+            var after = frames[i];
+            var span = after.Time - before.Time;
+            if (span <= 1e-9) return after.Value;
+            var fraction = Math.Clamp((clipTime - before.Time) / span, 0, 1);
+            return before.Value + fraction * (after.Value - before.Value);
+        }
+        return frames[^1].Value;
+    }
+
+    public ClipEffects GetEffectsAt(double clipTime)
+    {
+        var opacity = Opacity;
+        if (VideoTransition != VideoTransitionKind.None)
+        {
+            if (VideoFadeIn > 0)
+                opacity *= Math.Clamp(clipTime / VideoFadeIn, 0, 1);
+            if (VideoFadeOut > 0)
+                opacity *= Math.Clamp((Duration - clipTime) / VideoFadeOut, 0, 1);
+        }
+        return new ClipEffects(
+            EffectValue(ClipKeyframeProperty.Rotation, clipTime),
+            EffectValue(ClipKeyframeProperty.Zoom, clipTime),
+            EffectValue(ClipKeyframeProperty.PositionX, clipTime),
+            EffectValue(ClipKeyframeProperty.PositionY, clipTime),
+            EffectValue(ClipKeyframeProperty.VolumeDb, clipTime),
+            EffectPreset, Math.Clamp(opacity, 0, 1));
+    }
+
+    public void SetKeyframe(ClipKeyframeProperty property, double time, double value)
+    {
+        time = Math.Clamp(time, 0, Duration);
+        Keyframes.RemoveAll(k => k.Property == property && Math.Abs(k.Time - time) < 1.0 / 60);
+        Keyframes.Add(new ClipKeyframe(property, time, value));
+        Keyframes.Sort((a, b) => a.Time.CompareTo(b.Time));
+    }
+
+    public bool RemoveKeyframe(ClipKeyframeProperty property, double time) =>
+        Keyframes.RemoveAll(k => k.Property == property && Math.Abs(k.Time - time) < 1.0 / 60) > 0;
+
+    public ClipEffects GetEffects() => new(RotationDegrees, Zoom, PositionX, PositionY,
+        VolumeDb, EffectPreset, Opacity);
 
     public void ResetEffects()
     {
@@ -65,16 +171,59 @@ public sealed class TimelineClip
         PositionX = 0;
         PositionY = 0;
         VolumeDb = 0;
+        EffectPreset = ClipEffectPreset.None;
+        Opacity = 1;
+        VideoTransition = VideoTransitionKind.None;
+        VideoFadeIn = VideoFadeOut = 0;
+        AudioTransition = AudioTransitionKind.None;
+        AudioFadeIn = AudioFadeOut = 0;
+        Keyframes.Clear();
     }
 
-    public TimelineClip Copy(double start, double duration, double sourceIn) => new()
+    public TimelineClip Copy(double start, double duration, double sourceIn)
     {
-        Name = Name, MediaId = MediaId, TrackIndex = TrackIndex,
-        Start = start, Duration = duration, SourceIn = sourceIn, IsAudio = IsAudio,
-        LinkGroupId = LinkGroupId,
-        RotationDegrees = RotationDegrees, Zoom = Zoom,
-        PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb
-    };
+        var copy = new TimelineClip
+        {
+            Name = Name, MediaId = MediaId, TrackIndex = TrackIndex,
+            Start = start, Duration = duration, SourceIn = sourceIn, IsAudio = IsAudio,
+            LinkGroupId = LinkGroupId,
+            RotationDegrees = RotationDegrees, Zoom = Zoom,
+            PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
+            EffectPreset = EffectPreset, Opacity = Opacity,
+            VideoTransition = VideoTransition, VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,
+            AudioTransition = AudioTransition, AudioFadeIn = AudioFadeIn, AudioFadeOut = AudioFadeOut
+        };
+        copy.Keyframes.AddRange(Keyframes);
+        return copy;
+    }
+
+    public void ClampTransitionsToDuration(double duration)
+    {
+        // Each pair of fades must fit inside a shortened clip. Choosing to
+        // preserve the incoming transition first matches the trim workflow.
+        VideoFadeIn = Math.Clamp(VideoFadeIn, 0, duration);
+        VideoFadeOut = Math.Clamp(VideoFadeOut, 0, duration - VideoFadeIn);
+        AudioFadeIn = Math.Clamp(AudioFadeIn, 0, duration);
+        AudioFadeOut = Math.Clamp(AudioFadeOut, 0, duration - AudioFadeIn);
+    }
+
+    /// <summary>Preserve interpolation at the split boundary while shifting
+    /// right-hand keyframes to their new clip-relative time origin.</summary>
+    public void KeepKeyframesInRange(double from, double to)
+    {
+        var valuesAtStart = Enum.GetValues<ClipKeyframeProperty>()
+            .Where(p => Keyframes.Any(k => k.Property == p))
+            .ToDictionary(p => p, p => EffectValue(p, from));
+        var valuesAtEnd = Enum.GetValues<ClipKeyframeProperty>()
+            .Where(p => Keyframes.Any(k => k.Property == p))
+            .ToDictionary(p => p, p => EffectValue(p, to));
+        var selected = Keyframes.Where(k => k.Time >= from && k.Time <= to)
+            .Select(k => k with { Time = k.Time - from }).ToArray();
+        Keyframes.Clear();
+        Keyframes.AddRange(selected);
+        foreach (var (property, value) in valuesAtStart) SetKeyframe(property, 0, value);
+        foreach (var (property, value) in valuesAtEnd) SetKeyframe(property, to - from, value);
+    }
 }
 
 public sealed class EditorProject

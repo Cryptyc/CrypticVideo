@@ -28,6 +28,8 @@ public class TimelineView : Control
     private readonly IBrush _waveBright = Brush.Parse("#81F4D7");
     private readonly IBrush _waveOnVideo = Brush.Parse("#C4E9F4");
     private readonly IBrush _titleBackdrop = Brush.Parse("#BA101824");
+    private readonly IBrush _keyframeBrush = Brush.Parse("#FDD36C");
+    private readonly IBrush _fadeBrush = Brush.Parse("#44577EAA");
     private double _viewportLeft;
     private double _viewportWidth = 1200;
     private const double TrimHandlePixels = 10;
@@ -160,6 +162,29 @@ public class TimelineView : Control
                 context.FillRectangle(clip.IsAudio ? _greenTop : _blueTop,
                     new Rect(x, y, w, 4));
 
+                var fadeIn = clip.IsAudio ? clip.AudioFadeIn : clip.VideoFadeIn;
+                var fadeOut = clip.IsAudio ? clip.AudioFadeOut : clip.VideoFadeOut;
+                var transitionActive = clip.IsAudio
+                    ? clip.AudioTransition != AudioTransitionKind.None
+                    : clip.VideoTransition != VideoTransitionKind.None;
+                if (transitionActive)
+                {
+                    if (fadeIn > 0)
+                        context.FillRectangle(_fadeBrush,
+                            new Rect(x, y + 22, Math.Min(w, fadeIn * Pps), TrackHeight - 36));
+                    if (fadeOut > 0)
+                        context.FillRectangle(_fadeBrush,
+                            new Rect(Math.Max(x, x + w - fadeOut * Pps), y + 22,
+                                Math.Min(w, fadeOut * Pps), TrackHeight - 36));
+                }
+                foreach (var keyframe in clip.Keyframes)
+                {
+                    var px = XAt(clip.Start + keyframe.Time);
+                    if (px < viewLeft || px > viewRight) continue;
+                    context.FillRectangle(_keyframeBrush, new Rect(px - 2.5,
+                        y + TrackHeight - 26, 5, 5));
+                }
+
                 if (w > 42)
                 {
                     var title = clip.Name.Length > 25 ? clip.Name[..22] + "…" : clip.Name;
@@ -174,7 +199,11 @@ public class TimelineView : Control
                                  Math.Abs(clip.Zoom - 1) > .001 ||
                                  Math.Abs(clip.PositionX) > .001 ||
                                  Math.Abs(clip.PositionY) > .001 ||
-                                 Math.Abs(clip.VolumeDb) > .001 ? "  •  FX" : "";
+                                 Math.Abs(clip.VolumeDb) > .001 ||
+                                 clip.EffectPreset != ClipEffectPreset.None ||
+                                 clip.Opacity < .999 ||
+                                 clip.Keyframes.Count > 0 ||
+                                 transitionActive ? "  •  FX" : "";
                         Label(context, $"{clip.Duration:0.0}s{fx}",
                             x + 8, y + 32, 9, Brushes.White);
                     }
@@ -622,6 +651,17 @@ public class TimelineView : Control
     {
         var changed = (_gesture is Gesture.Move or Gesture.TrimStart or Gesture.TrimEnd) &&
                       _editChanged;
+        if (changed && (_gesture is Gesture.TrimStart or Gesture.TrimEnd) &&
+            Project is not null)
+        {
+            foreach (var clip in Project.Clips.Where(c => _original.ContainsKey(c.Id)))
+            {
+                var initial = _original[clip.Id];
+                var from = clip.SourceIn - initial.SourceIn;
+                clip.KeepKeyframesInRange(from, from + clip.Duration);
+                clip.ClampTransitionsToDuration(clip.Duration);
+            }
+        }
         _gesture = Gesture.None;
         _activeClip = null;
         _original.Clear();

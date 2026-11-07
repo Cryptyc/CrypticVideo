@@ -52,6 +52,13 @@ public partial class MainWindow : Window
     private StackPanel? _audioEffectsSection;
     private Slider? _rotationSlider, _zoomSlider, _positionXSlider, _positionYSlider, _volumeSlider;
     private TextBox? _rotationValue, _zoomValue, _positionXValue, _positionYValue, _volumeValue;
+    private Slider? _opacitySlider, _videoFadeInSlider, _videoFadeOutSlider,
+        _audioFadeInSlider, _audioFadeOutSlider;
+    private TextBox? _opacityValue, _videoFadeInValue, _videoFadeOutValue,
+        _audioFadeInValue, _audioFadeOutValue;
+    private ComboBox? _effectPresetPicker, _videoTransitionPicker,
+        _audioTransitionPicker, _keyframePropertyPicker;
+    private TextBlock? _keyframeListText;
     private CancellationTokenSource? _effectRefreshCancellation;
     private bool _updatingEffects;
     private TextBlock? _viewerTimecode;
@@ -996,18 +1003,78 @@ public partial class MainWindow : Window
             (c, v) => c.PositionX = v, out _positionXSlider, out _positionXValue));
         _videoEffectsSection.Children.Add(BuildEffectControl("Position Y", -540, 540, 0, "px",
             (c, v) => c.PositionY = v, out _positionYSlider, out _positionYValue));
+        _videoEffectsSection.Children.Add(SectionTitle("VIDEO EFFECTS"));
+        _effectPresetPicker = BuildEffectPicker("Style", Enum.GetNames<ClipEffectPreset>(),
+            (clip, index) => clip.EffectPreset = (ClipEffectPreset)index);
+        _videoEffectsSection.Children.Add(_effectPresetPicker);
+        _videoEffectsSection.Children.Add(BuildEffectControl("Opacity", 0, 1, 1, "×",
+            (c, v) => c.Opacity = v, out _opacitySlider, out _opacityValue));
+        _videoEffectsSection.Children.Add(SectionTitle("VIDEO TRANSITIONS"));
+        _videoTransitionPicker = BuildEffectPicker("Transition",
+            new[] { "None", "Cross dissolve", "Fade through black" },
+            (clip, index) => clip.VideoTransition = (VideoTransitionKind)index);
+        _videoEffectsSection.Children.Add(_videoTransitionPicker);
+        _videoEffectsSection.Children.Add(BuildEffectControl("Video fade in", 0, 3, 0, "s",
+            (c, v) => SetVideoFade(c, true, v), out _videoFadeInSlider, out _videoFadeInValue));
+        _videoEffectsSection.Children.Add(BuildEffectControl("Video fade out", 0, 3, 0, "s",
+            (c, v) => SetVideoFade(c, false, v), out _videoFadeOutSlider, out _videoFadeOutValue));
         body.Children.Add(_videoEffectsSection);
 
         _audioEffectsSection = new StackPanel { Spacing = 10 };
         _audioEffectsSection.Children.Add(SectionTitle("AUDIO LEVELS"));
         _audioEffectsSection.Children.Add(BuildEffectControl("Volume", -60, 12, 0, "dB",
             (c, v) => c.VolumeDb = v, out _volumeSlider, out _volumeValue));
+        _audioEffectsSection.Children.Add(SectionTitle("AUDIO TRANSITIONS"));
+        _audioTransitionPicker = BuildEffectPicker("Transition",
+            new[] { "None", "Fade to/from silence", "Crossfade (overlap)" },
+            (clip, index) => clip.AudioTransition = (AudioTransitionKind)index);
+        _audioEffectsSection.Children.Add(_audioTransitionPicker);
+        _audioEffectsSection.Children.Add(BuildEffectControl("Audio fade in", 0, 3, 0, "s",
+            (c, v) => SetAudioFade(c, true, v), out _audioFadeInSlider, out _audioFadeInValue));
+        _audioEffectsSection.Children.Add(BuildEffectControl("Audio fade out", 0, 3, 0, "s",
+            (c, v) => SetAudioFade(c, false, v), out _audioFadeOutSlider, out _audioFadeOutValue));
         body.Children.Add(_audioEffectsSection);
+
+        var animation = new StackPanel { Spacing = 7 };
+        animation.Children.Add(SectionTitle("ANIMATION KEYFRAMES"));
+        _keyframePropertyPicker = new ComboBox
+        {
+            ItemsSource = new[] { "Rotation", "Zoom", "Position X", "Position Y", "Volume" },
+            SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        _keyframePropertyPicker.SelectionChanged += (_, _) => RefreshKeyframeList(SelectedClip());
+        animation.Children.Add(_keyframePropertyPicker);
+        var keyframeButtons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 5
+        };
+        var prev = new Button { Content = "◀", Padding = new Thickness(9, 4) };
+        prev.Click += (_, _) => JumpKeyframe(-1);
+        var add = new Button { Content = "◆ Add / replace", Padding = new Thickness(7, 4) };
+        add.Click += (_, _) => AddKeyframeAtPlayhead();
+        var remove = new Button { Content = "Remove", Padding = new Thickness(7, 4) };
+        remove.Click += (_, _) => RemoveKeyframeAtPlayhead();
+        var next = new Button { Content = "▶", Padding = new Thickness(9, 4) };
+        next.Click += (_, _) => JumpKeyframe(1);
+        keyframeButtons.Children.Add(prev);
+        keyframeButtons.Children.Add(add);
+        keyframeButtons.Children.Add(remove);
+        keyframeButtons.Children.Add(next);
+        animation.Children.Add(keyframeButtons);
+        _keyframeListText = new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap, FontSize = 10,
+            Foreground = Brush.Parse("#9DAEC7")
+        };
+        animation.Children.Add(_keyframeListText);
+        body.Children.Add(animation);
 
         body.Children.Add(new TextBlock
         {
-            Text = "Edits apply to the selected clip only. Video transforms are previewed in FFmpeg; " +
-                   "volume affects its embedded audio. Keyframes and the independent audio-track mix are not implemented yet.",
+            Text = "Effects and transitions belong to each clip. Use the playhead and ◆ to " +
+                   "add keyframes; changing a keyframed slider creates a point at the playhead. " +
+                   "Crossfades need overlapping clips. Full animation and transitions are rendered on export; " +
+                   "paused preview evaluates the current frame.",
             TextWrapping = TextWrapping.Wrap, FontSize = 10, LineHeight = 16,
             Foreground = Brush.Parse("#728096")
         });
@@ -1026,6 +1093,138 @@ public partial class MainWindow : Window
         Text = title, FontSize = 10, FontWeight = FontWeight.Bold,
         Foreground = Brush.Parse("#8CA7D7"), Margin = new Thickness(0, 5, 0, 0)
     };
+
+    private ComboBox BuildEffectPicker(string label, string[] options,
+        Action<TimelineClip, int> setter)
+    {
+        var picker = new ComboBox
+        {
+            ItemsSource = options,
+            SelectedIndex = 0,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        picker.SelectionChanged += (_, _) =>
+        {
+            if (_updatingEffects || picker.SelectedIndex < 0) return;
+            var clip = SelectedClip();
+            if (clip is null) return;
+            BeginEdit();
+            setter(clip, picker.SelectedIndex);
+            CommitEdit();
+            QueueEffectRefresh(clip);
+        };
+        ToolTip.SetTip(picker, label);
+        return picker;
+    }
+
+    private static void SetVideoFade(TimelineClip clip, bool incoming, double seconds)
+    {
+        if (incoming) clip.VideoFadeIn = Math.Min(seconds, clip.Duration);
+        else clip.VideoFadeOut = Math.Min(seconds, clip.Duration);
+        if (seconds > 0 && clip.VideoTransition == VideoTransitionKind.None)
+            clip.VideoTransition = VideoTransitionKind.Dissolve;
+        clip.ClampTransitionsToDuration(clip.Duration);
+    }
+
+    private static void SetAudioFade(TimelineClip clip, bool incoming, double seconds)
+    {
+        if (incoming) clip.AudioFadeIn = Math.Min(seconds, clip.Duration);
+        else clip.AudioFadeOut = Math.Min(seconds, clip.Duration);
+        if (seconds > 0 && clip.AudioTransition == AudioTransitionKind.None)
+            clip.AudioTransition = AudioTransitionKind.Fade;
+        clip.ClampTransitionsToDuration(clip.Duration);
+    }
+
+    private static ClipKeyframeProperty? PropertyForSlider(string title) => title switch
+    {
+        "Rotation" => ClipKeyframeProperty.Rotation,
+        "Zoom" => ClipKeyframeProperty.Zoom,
+        "Position X" => ClipKeyframeProperty.PositionX,
+        "Position Y" => ClipKeyframeProperty.PositionY,
+        "Volume" => ClipKeyframeProperty.VolumeDb,
+        _ => null
+    };
+
+    private double ClipRelativeTime(TimelineClip clip) =>
+        Math.Clamp(Math.Round((_project.PlayheadSeconds - clip.Start) * _project.FrameRate) /
+            _project.FrameRate, 0, clip.Duration);
+
+    private ClipKeyframeProperty ActiveKeyframeProperty() =>
+        (ClipKeyframeProperty)Math.Clamp(_keyframePropertyPicker?.SelectedIndex ?? 0, 0, 4);
+
+    private void AddKeyframeAtPlayhead()
+    {
+        var clip = SelectedClip();
+        if (clip is null || _project.PlayheadSeconds < clip.Start ||
+            _project.PlayheadSeconds > clip.Start + clip.Duration)
+        {
+            SetStatus("Select a clip and move the playhead inside it to add a keyframe.");
+            return;
+        }
+        var property = ActiveKeyframeProperty();
+        var time = ClipRelativeTime(clip);
+        var value = clip.EffectValue(property, time);
+        BeginEdit();
+        foreach (var item in property == ClipKeyframeProperty.VolumeDb &&
+                 !string.IsNullOrEmpty(clip.LinkGroupId)
+            ? TimelineEditing.WithLinkedClips(_project, new[] { clip.Id })
+            : new[] { clip })
+            item.SetKeyframe(property, time, value);
+        CommitEdit();
+        QueueEffectRefresh(clip);
+        SetStatus($"Added {property} keyframe at {time:0.00}s in {clip.Name}.");
+    }
+
+    private void RemoveKeyframeAtPlayhead()
+    {
+        var clip = SelectedClip();
+        if (clip is null) return;
+        var property = ActiveKeyframeProperty();
+        var time = ClipRelativeTime(clip);
+        BeginEdit();
+        var changed = false;
+        foreach (var item in property == ClipKeyframeProperty.VolumeDb &&
+                 !string.IsNullOrEmpty(clip.LinkGroupId)
+            ? TimelineEditing.WithLinkedClips(_project, new[] { clip.Id })
+            : new[] { clip })
+            changed |= item.RemoveKeyframe(property, time);
+        CommitEdit();
+        if (changed) QueueEffectRefresh(clip);
+        SetStatus(changed ? "Keyframe removed." : "No keyframe at this playhead position.");
+    }
+
+    private void JumpKeyframe(int direction)
+    {
+        var clip = SelectedClip();
+        if (clip is null) return;
+        var property = ActiveKeyframeProperty();
+        var time = ClipRelativeTime(clip);
+        var frames = clip.Keyframes.Where(k => k.Property == property)
+            .OrderBy(k => k.Time).ToArray();
+        var target = direction < 0
+            ? frames.LastOrDefault(k => k.Time < time - .015)
+            : frames.FirstOrDefault(k => k.Time > time + .015);
+        if (target is not null) SeekTo(clip.Start + target.Time);
+    }
+
+    private void RefreshKeyframeList(TimelineClip? clip)
+    {
+        if (_keyframeListText is null) return;
+        if (clip is null)
+        {
+            _keyframeListText.Text = "Select a timeline clip to edit animation.";
+            return;
+        }
+        var prop = ActiveKeyframeProperty();
+        var frames = clip.Keyframes.Where(k => k.Property == prop)
+            .OrderBy(k => k.Time).ToArray();
+        _keyframeListText.Text = frames.Length == 0
+            ? $"No {prop} keyframes. Add ◆ at the playhead to animate."
+            : $"{frames.Length} {prop} keyframes (clip-relative):\n" +
+              string.Join("\n", frames.Take(12).Select(k =>
+                  $"◆ {k.Time:0.00}s  →  {k.Value:0.##}")) +
+              (frames.Length > 12 ? $"\n… and {frames.Length - 12} more" : "");
+    }
 
     private Control BuildEffectControl(string title, double minimum, double maximum,
         double defaultValue, string unit, Action<TimelineClip, double> write,
@@ -1087,11 +1286,22 @@ public partial class MainWindow : Window
             var clip = SelectedClip();
             if (clip is null) return;
             BeginEffectEdit();
-            write(clip, control.Value);
+            var property = PropertyForSlider(title);
+            var animated = property is { } p && clip.Keyframes.Any(k => k.Property == p);
+            var time = ClipRelativeTime(clip);
+            if (animated && property is { } key)
+                clip.SetKeyframe(key, time, control.Value);
+            else
+                write(clip, control.Value);
+
             if (title == "Volume" && !string.IsNullOrEmpty(clip.LinkGroupId))
             {
                 foreach (var linked in TimelineEditing.WithLinkedClips(_project, new[] { clip.Id }))
-                    linked.VolumeDb = control.Value;
+                {
+                    if (linked.Id == clip.Id) continue;
+                    if (animated) linked.SetKeyframe(ClipKeyframeProperty.VolumeDb, time, control.Value);
+                    else linked.VolumeDb = control.Value;
+                }
             }
             MarkDirty();
             QueueEffectRefresh(clip);
@@ -1141,11 +1351,24 @@ public partial class MainWindow : Window
         _updatingEffects = true;
         try
         {
-            SetEffectValue(_rotationSlider, _rotationValue, clip?.RotationDegrees ?? 0);
-            SetEffectValue(_zoomSlider, _zoomValue, clip?.Zoom ?? 1);
-            SetEffectValue(_positionXSlider, _positionXValue, clip?.PositionX ?? 0);
-            SetEffectValue(_positionYSlider, _positionYValue, clip?.PositionY ?? 0);
-            SetEffectValue(_volumeSlider, _volumeValue, clip?.VolumeDb ?? 0);
+            var values = clip?.GetEffectsAt(clip is null ? 0 : ClipRelativeTime(clip));
+            SetEffectValue(_rotationSlider, _rotationValue, values?.RotationDegrees ?? 0);
+            SetEffectValue(_zoomSlider, _zoomValue, values?.Zoom ?? 1);
+            SetEffectValue(_positionXSlider, _positionXValue, values?.PositionX ?? 0);
+            SetEffectValue(_positionYSlider, _positionYValue, values?.PositionY ?? 0);
+            SetEffectValue(_volumeSlider, _volumeValue, values?.VolumeDb ?? 0);
+            SetEffectValue(_opacitySlider, _opacityValue, clip?.Opacity ?? 1);
+            SetEffectValue(_videoFadeInSlider, _videoFadeInValue, clip?.VideoFadeIn ?? 0);
+            SetEffectValue(_videoFadeOutSlider, _videoFadeOutValue, clip?.VideoFadeOut ?? 0);
+            SetEffectValue(_audioFadeInSlider, _audioFadeInValue, clip?.AudioFadeIn ?? 0);
+            SetEffectValue(_audioFadeOutSlider, _audioFadeOutValue, clip?.AudioFadeOut ?? 0);
+            if (_effectPresetPicker is not null)
+                _effectPresetPicker.SelectedIndex = (int)(clip?.EffectPreset ?? ClipEffectPreset.None);
+            if (_videoTransitionPicker is not null)
+                _videoTransitionPicker.SelectedIndex = (int)(clip?.VideoTransition ?? VideoTransitionKind.None);
+            if (_audioTransitionPicker is not null)
+                _audioTransitionPicker.SelectedIndex = (int)(clip?.AudioTransition ?? AudioTransitionKind.None);
+            RefreshKeyframeList(clip);
         }
         finally { _updatingEffects = false; }
     }
@@ -1176,7 +1399,12 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() =>
             {
                 if (_closing || token.IsCancellationRequested) return;
-                if (VideoAt(_project.PlayheadSeconds)?.Clip.Id != changedId) return;
+                var active = VideoAt(_project.PlayheadSeconds)?.Clip;
+                var changed = _project.Clips.FirstOrDefault(c => c.Id == changedId);
+                if (active is null || changed is null) return;
+                if (active.Id != changedId &&
+                    (string.IsNullOrEmpty(active.LinkGroupId) ||
+                     active.LinkGroupId != changed.LinkGroupId)) return;
                 if (_playingRequested) PlayCurrentSegment();
                 else QueueStillPreview();
             });
@@ -1417,7 +1645,7 @@ public partial class MainWindow : Window
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.7 — MP4 timeline export with video layers, audio mixing and encoder/bitrate controls.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.8 — Effects presets, animated keyframes, video dissolves and audio crossfades.");
 
     private void SetPlayButtons()
     {
@@ -1440,6 +1668,7 @@ public partial class MainWindow : Window
         _project.PlayheadSeconds = Math.Max(0, time);
         UpdateTimecode();
         Timeline.Refresh();
+        UpdateInspector();
         QueueStillPreview();
     }
 
@@ -1447,6 +1676,7 @@ public partial class MainWindow : Window
     {
         PausePlayback();
         UpdateTimecode();
+        UpdateInspector();
         QueueStillPreview();
     }
 
@@ -1501,7 +1731,24 @@ public partial class MainWindow : Window
         }
         try
         {
-            _activePlaybackGeneration = _player.Play(asset, source, available, _project.PlayheadSeconds, clip.GetEffects());
+            // The preview's separate video decoder runs the complete curve
+            // from the playhead forward, while the linked A1/A2 instance
+            // supplies the embedded source's audio automation when aligned.
+            var pairedAudio = string.IsNullOrEmpty(clip.LinkGroupId) ? null :
+                _project.Clips.FirstOrDefault(c => c.IsAudio &&
+                    c.LinkGroupId == clip.LinkGroupId &&
+                    Math.Abs(c.Start - clip.Start) < 1.0 / _project.FrameRate &&
+                    Math.Abs(c.SourceIn - clip.SourceIn) < 1.0 / _project.FrameRate);
+            var audioClip = pairedAudio ?? clip;
+            var localOffset = Math.Clamp(_project.PlayheadSeconds - clip.Start, 0, clip.Duration);
+            var animation = new PreviewAnimation(
+                clip.GetEffects(), clip.Keyframes.ToArray(), localOffset, clip.Duration,
+                clip.VideoTransition, clip.VideoFadeIn, clip.VideoFadeOut,
+                audioClip.GetEffects(),
+                audioClip.Keyframes.Where(k => k.Property == ClipKeyframeProperty.VolumeDb).ToArray(),
+                audioClip.AudioTransition, audioClip.AudioFadeIn, audioClip.AudioFadeOut);
+            _activePlaybackGeneration = _player.Play(asset, source, available,
+                _project.PlayheadSeconds, clip.GetEffectsAt(localOffset), animation);
             SetStatus($"Opening {asset.Name} via FFmpeg ({(_player.DecodeMode == PreviewDecodeMode.Auto ? "GPU Auto" : "software")}).");
             if (_viewerDetail is not null)
                 _viewerDetail.Text = $"Opening decoder • {asset.Width} × {asset.Height} source";
@@ -1649,7 +1896,8 @@ public partial class MainWindow : Window
         _seekCancellation = tokenSource;
         var (clip, asset) = active.Value;
         var position = clip.SourceIn + _project.PlayheadSeconds - clip.Start;
-        _ = ShowStillAsync(asset, position, clip.GetEffects(), tokenSource.Token);
+        _ = ShowStillAsync(asset, position,
+            clip.GetEffectsAt(_project.PlayheadSeconds - clip.Start), tokenSource.Token);
     }
 
     private async Task ShowStillAsync(MediaAsset asset, double position, ClipEffects effects, CancellationToken token)
