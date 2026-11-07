@@ -21,7 +21,21 @@
               <MenuItem Header="Save Project As…" Click="SaveAsProject_Click"/>
             </MenuItem>
           </Menu>
-          <Button Classes="ghost" Content="Edit" Click="EditMenu_Click"/>
+          <Menu Background="Transparent" VerticalAlignment="Center">
+            <MenuItem Header="Edit">
+              <MenuItem Header="Undo  Ctrl+Z" Click="Undo_Click"/>
+              <MenuItem Header="Redo  Ctrl+Y" Click="Redo_Click"/>
+              <Separator/>
+              <MenuItem Header="Select all clips  Ctrl+A" Click="SelectAllClips_Click"/>
+              <MenuItem Header="Split at playhead  Ctrl+K" Click="Split_Click"/>
+              <MenuItem Header="Delete selected  Del" Click="Delete_Click"/>
+              <MenuItem Header="Ripple delete  Shift+Del" Click="RippleDelete_Click"/>
+              <Separator/>
+              <MenuItem Header="Link selected  Ctrl+L" Click="LinkClips_Click"/>
+              <MenuItem Header="Unlink  Ctrl+Shift+L" Click="UnlinkClips_Click"/>
+              <MenuItem Header="Toggle magnetic snapping  S" Click="ToggleSnapping_Click"/>
+            </MenuItem>
+          </Menu>
           <Button Classes="ghost" Content="View" Click="ViewMenu_Click"/>
           <Button Classes="ghost" Content="Help" Click="Help_Click"/>
         </StackPanel>
@@ -77,7 +91,11 @@
             <TextBlock Text="ZOOM" FontSize="10" Foreground="#7B899D" VerticalAlignment="Center"/>
             <Button Content="+" Click="ZoomIn_Click"/>
             <Button Content="Demo clips" Click="Demo_Click"/>
-            <Button Content="Split at playhead   Ctrl+K" Click="Split_Click"/>
+            <Button Content="Undo" Click="Undo_Click"/>
+            <Button Content="Redo" Click="Redo_Click"/>
+            <Button x:Name="SnapToggleButton" Content="Snap: On" Click="ToggleSnapping_Click"/>
+            <Button Content="Split   Ctrl+K" Click="Split_Click"/>
+            <Button Content="Ripple" Click="RippleDelete_Click"/>
             <Button Content="Delete" Click="Delete_Click"/>
           </StackPanel>
         </Grid>
@@ -87,7 +105,7 @@
             <Button x:Name="TimelinePlayButton" Grid.Column="1" Classes="ghost" Content="▶" Click="Play_Click"/>
             <Button Grid.Column="2" Classes="ghost" Content="▶|" Click="StepForward_Click"/>
             <TextBlock Grid.Column="3" x:Name="TimelineTimecode" Text="00:00:06:00" FontFamily="Consolas" FontSize="13" Foreground="#E0E8F7" VerticalAlignment="Center" Margin="16,0,0,0"/>
-            <TextBlock Grid.Column="5" Text="SCROLL TO ZOOM   ·   DRAG MEDIA HERE   ·   SHIFT FOR FREE DRAG" VerticalAlignment="Center" FontSize="10" Foreground="#68768A"/>
+            <TextBlock Grid.Column="5" Text="DRAG EDGES TO TRIM   ·   CTRL MULTI-SELECT   ·   SHIFT BYPASSES SNAP" VerticalAlignment="Center" FontSize="10" Foreground="#68768A"/>
           </Grid>
         </Border>
         <ScrollViewer Grid.Row="2" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
