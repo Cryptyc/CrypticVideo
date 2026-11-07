@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Globalization;
+using System.Collections.Specialized;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
@@ -19,7 +20,16 @@ namespace CrypticVideo;
 
 public partial class MainWindow : Window
 {
-    private readonly EditorProject _project = new();
+    private EditorProject _project = new();
+    private string? _projectPath;
+    private bool _dirty;
+    private bool _loadingProject;
+    private bool _allowClose;
+    private bool _closeDialogActive;
+    private long _revision;
+    private long _lastAutosavedRevision = -1;
+    private readonly SemaphoreSlim _saveGate = new(1, 1);
+    private readonly DispatcherTimer _autosaveTimer = new() { Interval = TimeSpan.FromSeconds(45) };
     private readonly Dictionary<string, Control> _panels = new();
     private readonly Dictionary<string, Window> _floating = new();
     private ListBox? _mediaList;
@@ -57,6 +67,8 @@ public partial class MainWindow : Window
         Timeline.SelectionChanged += UpdateInspector;
         Timeline.PlayheadChanged += OnTimelineSeek;
         Timeline.MediaDropped += OnMediaDropped;
+        Timeline.ClipMoved += MarkDirty;
+        Timeline.ZoomChanged += MarkDirty;
         DragDrop.SetAllowDrop(this, true);
         DragDrop.AddDragOverHandler(this, ExplorerDragOver);
         DragDrop.AddDragLeaveHandler(this, (_, _) => SetExplorerDropHighlight(false));
@@ -66,18 +78,23 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() => OnSegmentFinished(generation, end));
         _player.PlaybackFailed += (generation, message) =>
             Dispatcher.UIThread.Post(() => OnPlaybackFailure(generation, message));
-        _project.Clips.CollectionChanged += (_, _) => { Timeline.Refresh(); UpdateInspector(); };
-        _project.Media.CollectionChanged += (_, _) => RefreshMediaBin();
+        AttachProjectEvents(_project);
         _panels["media"] = BuildMediaPanel();
         _panels["viewer"] = BuildViewerPanel();
         _panels["inspector"] = BuildInspectorPanel();
         DockAll();
         UpdateTimecode();
         UpdateInspector();
+        UpdateProjectTitle();
         KeyDown += MainWindow_KeyDown;
+        Closing += MainWindow_Closing;
+        Opened += async (_, _) => await TryRecoverUntitledAsync();
+        _autosaveTimer.Tick += async (_, _) => await AutosaveAsync();
+        _autosaveTimer.Start();
         Closed += (_, _) =>
         {
             _closing = true;
+            _autosaveTimer.Stop();
             SetExplorerDropHighlight(false);
             _seekCancellation?.Cancel();
             _effectRefreshCancellation?.Cancel();
@@ -194,12 +211,14 @@ public partial class MainWindow : Window
             if (asset is null) return new TextBlock { Text = "(unknown media)" };
             var label = new TextBlock
             {
-                Text = asset.Name, FontSize = 12, FontWeight = FontWeight.SemiBold,
-                Foreground = Brush.Parse("#DCE4F2"), TextTrimming = TextTrimming.CharacterEllipsis
+                Text = asset.Name + (asset.IsMissing ? "  [MISSING]" : ""), FontSize = 12,
+                FontWeight = FontWeight.SemiBold,
+                Foreground = Brush.Parse(asset.IsMissing ? "#F6AC86" : "#DCE4F2"), TextTrimming = TextTrimming.CharacterEllipsis
             };
             var meta = new TextBlock
             {
-                Text = $"{(asset.HasVideo ? "VIDEO" : "AUDIO")}  •  {asset.DurationSeconds:0.00}s  •  DRAG TO TIMELINE",
+                Text = asset.IsMissing ? "SOURCE OFFLINE — SELECT AND CLICK RELINK" :
+                       $"{(asset.HasVideo ? "VIDEO" : "AUDIO")}  •  {asset.DurationSeconds:0.00}s  •  DRAG TO TIMELINE",
                 FontSize = 9, Foreground = Brush.Parse("#8290A7")
             };
             var content = new Border
@@ -214,10 +233,13 @@ public partial class MainWindow : Window
             return content;
         });
         _mediaList.DoubleTapped += (_, _) => AddSelectedMediaToTimeline();
-        var foot = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(10, 6) };
+        var foot = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), Margin = new Thickness(10, 6) };
         var import = new Button { Content = "+ Import" }; import.Click += Import_Click;
+        var relink = new Button { Content = "Relink" }; relink.Click += RelinkMedia_Click;
         var add = new Button { Content = "Add to timeline" }; add.Click += (_, _) => AddSelectedMediaToTimeline();
-        Grid.SetColumn(add, 1); foot.Children.Add(import); foot.Children.Add(add);
+        Grid.SetColumn(relink, 1);
+        Grid.SetColumn(add, 2);
+        foot.Children.Add(import); foot.Children.Add(relink); foot.Children.Add(add);
         Grid.SetRow(info, 1); Grid.SetRow(_mediaList, 2); Grid.SetRow(foot, 3);
         root.Children.Add(search); root.Children.Add(info); root.Children.Add(_mediaList); root.Children.Add(foot);
         DragDrop.SetAllowDrop(root, true);
