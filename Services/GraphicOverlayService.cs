@@ -169,12 +169,33 @@ internal static class GraphicOverlayService
             foreach (var word in paragraph.Split(' ', StringSplitOptions.RemoveEmptyEntries))
             {
                 var candidate = line.Length == 0 ? word : line + " " + word;
-                if (line.Length > 0 && paint.MeasureText(candidate) > maxWidth)
+                if (paint.MeasureText(candidate) <= maxWidth)
+                {
+                    line = candidate;
+                    continue;
+                }
+                if (line.Length > 0)
                 {
                     result.Add(line);
-                    line = word;
+                    line = "";
                 }
-                else line = candidate;
+                if (paint.MeasureText(word) <= maxWidth)
+                {
+                    line = word;
+                    continue;
+                }
+                // Long unspaced names/URLs must wrap too; a single
+                // oversized token should not bleed outside the canvas.
+                foreach (var character in word)
+                {
+                    var extended = line + character;
+                    if (line.Length > 0 && paint.MeasureText(extended) > maxWidth)
+                    {
+                        result.Add(line);
+                        line = "";
+                    }
+                    line += character;
+                }
             }
             result.Add(line.Length == 0 ? " " : line);
         }
