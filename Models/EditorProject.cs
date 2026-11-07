@@ -46,6 +46,7 @@ public sealed class TimelineClip
     public double Duration { get; set; }
     public double SourceIn { get; set; }
     public bool IsAudio { get; init; }
+    public string LinkGroupId { get; set; } = "";
 
     // Properties are non-destructive and belong to each timeline instance.
     // Splitting copies them into both resulting clip segments.
@@ -70,6 +71,7 @@ public sealed class TimelineClip
     {
         Name = Name, MediaId = MediaId, TrackIndex = TrackIndex,
         Start = start, Duration = duration, SourceIn = sourceIn, IsAudio = IsAudio,
+        LinkGroupId = LinkGroupId,
         RotationDegrees = RotationDegrees, Zoom = Zoom,
         PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb
     };
@@ -123,6 +125,27 @@ public sealed class EditorProject
         };
         Clips.Add(clip);
         return clip;
+    }
+
+    /// <summary>
+    /// Video with embedded audio creates a linked video/audio pair, aligned to
+    /// the same sequence time. The audio clip is an editable timeline
+    /// representation; the preview currently plays audio from its video source.
+    /// Dropping onto an audio track instead creates audio only.
+    /// </summary>
+    public TimelineClip AddLinkedToTimeline(MediaAsset asset, int track = 2, double? start = null)
+    {
+        var primary = AddToTimeline(asset, track, start);
+        if (track < 3 && asset.HasAudio)
+        {
+            var group = Guid.NewGuid().ToString("N");
+            primary.LinkGroupId = group;
+            var audioTrack = track == 2 ? 4 : 3;
+            var audio = AddToTimeline(asset, audioTrack, primary.Start);
+            audio.Duration = primary.Duration;
+            audio.LinkGroupId = group;
+        }
+        return primary;
     }
 
     public bool SplitAt(string? selectedClipId, double time)

@@ -1,8 +1,9 @@
-# CrypticVideo — project persistence milestone 0.3.0
+# CrypticVideo — timeline filmstrips and waveforms milestone 0.5.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
-The preview monitor decodes real video using FFmpeg. Project save/load, autosave
-and media relinking are supported; rendering/export and compositing are future milestones.
+The preview monitor and timeline previews decode real media using FFmpeg. Project
+save/load, autosave, source relinking, professional editing and source filmstrips
+and waveforms are supported; export and compositing remain future milestones.
 
 ## Requirements and bundled FFmpeg
 
@@ -102,6 +103,139 @@ ffprobe-checked for stream compatibility and duration before accepting it.
 9. Simulate a failed save (e.g. read-only folder); the previous project file
    should remain readable.
 
+## Real timeline thumbnails and waveforms (0.5)
+
+The timeline now shows **actual decoded video frames** and **measured audio
+amplitude peaks** from imported source media, rather than generated UI
+placeholders.
+
+- **Video filmstrips:** FFmpeg decodes a source thumbnail every second, fitted
+  into a 160×90 preview tile. Tiles repeat along V1/V2/V3 so you can find
+  cuts and identify the footage without opening the source in another window.
+- **Audio waveforms:** FFmpeg decodes first-channel audio into 8 kHz mono PCM.
+  Each displayed peak is the maximum absolute sample magnitude across 50 ms
+  (20 peaks/sec). A1/A2 show prominent waveforms. Video clips that contain
+  audio show a smaller waveform beneath the filmstrip. A clip's Volume dB
+  effect is reflected in its waveform height.
+- **Source-time accurate:** thumbnails and waveform peaks follow the clip's
+  SourceIn offset and duration. A trimmed or split clip displays the
+  corresponding later section of the original file.
+- **Responsive caching:** visible timeline sections are decoded in 8-second
+  video and 20-second audio chunks, with at most two FFmpeg workers running at
+  once. A bounded in-memory cache retains recently viewed frames and peaks.
+  Scrolling requests new chunks; reopening projects and relinking source media
+  cancels stale work and clears the cache. Missing/offline sources are shown as
+  offline without starting FFmpeg.
+- **Long timelines:** the scrollable width grows with clips beyond the former
+  fixed 1800-pixel editor canvas, and only the currently visible part of the
+  timeline requests thumbnails/waveforms.
+- **Source previews, not final compositing:** timeline images show the raw
+  source frame, not the clip's rotation/zoom or a multi-track effect stack.
+- **No new dependencies or installation:** the bundled ffmpeg.exe is reused;
+  the cache is memory-only and not written into project files.
+
+Initial thumbnail/waveform generation is asynchronous, so newly imported clips
+may show solid colours briefly while FFmpeg fills the visible cache. These
+previews are *editing aids* and do not alter exported media.
+
+### Manual Windows smoke tests
+
+1. Import a clip with clearly changing frames and sound. Drag it to V1.
+   Check that multiple **different** images appear along the video clip and
+   a real waveform appears on its linked A1 audio clip.
+2. Import an audio-only WAV/MP3, drag it to A2, and verify its waveform follows
+   actual loud and quiet portions. Compare against silence.
+3. Trim two seconds from the start and split the clip. Verify filmstrip and
+   waveform no longer start at the original opening frame/sample.
+4. Move, undo, redo, copy and paste the clip. Waveform and thumbnails should
+   keep referring to the correct media and source offsets.
+5. Scroll and zoom through a several-minute timeline. Check responsiveness:
+   only visible chunks decode, offscreen media doesn't cause massive work,
+   and later portions become visible after scrolling.
+6. Save/reopen a .crypticvideo project; verify previews regenerate without
+   storing cached raw video/audio inside project JSON.
+7. Temporarily move a referenced file, reopen the project and relink it.
+   Verify the offline marker appears, then thumbnails and peaks refresh for
+   the new file.
+
+## Professional timeline editing (0.4)
+
+A five-track, frame-aligned, multi-selection timeline now supports trim,
+move, snapping, linked edits, ripple delete and in-memory undo/redo.
+The Edit menu and timeline toolbar expose the most frequent commands.
+
+### Mouse gestures
+
+- **Click** a clip to select it; **Ctrl+click** adds/removes a clip and its
+  linked partners from the selection. **Shift+click** selects a range on the
+  clicked track, including any linked partners.
+- **Drag a clip body** to move all selected clips horizontally. Drag
+  vertically to another compatible video or audio track; linked video/audio
+  pairs move together (V1 maps to A1; V2/V3 map to A2).
+- **Drag the first or last 10 pixels** of a clip to trim its in/out point.
+  Left trimming updates SourceIn; right trimming stops at the media's actual
+  source duration. The minimum clip length is one sequence frame.
+- **Magnetic snapping** aligns movements and trims to the playhead, other clip
+  edges and time zero within a nine-pixel threshold. Use **Snap: On/Off** (or
+  press S) to toggle. Hold Shift **after starting a drag** to temporarily
+  bypass magnetic snapping. All edits remain aligned to the 30 fps timeline.
+- **Linked source media:** dragging a video file with embedded audio onto
+  V1/V2/V3 automatically creates linked audio on A1/A2. Both clips can be
+  trimmed, moved, split and deleted together. This audio clip is an editable
+  representation; the current preview still plays embedded video audio and
+  does not mix independent audio tracks.
+- Existing clip overlaps are allowed; there is no automatic overwrite.
+
+### Keyboard shortcuts
+
+| Action | Shortcut |
+|---|---|
+| Undo / Redo | Ctrl+Z / Ctrl+Y (also Ctrl+Shift+Z) |
+| Select all clips | Ctrl+A |
+| Copy selected / Paste at playhead | Ctrl+C / Ctrl+V |
+| Split selected clips at playhead | Ctrl+K |
+| Delete selected clips and linked partners | Delete |
+| Ripple delete selected **time interval** | Shift+Delete |
+| Link selected clips / Unlink group | Ctrl+L / Ctrl+Shift+L |
+| Toggle magnetic snapping | S |
+| Save project / Save As | Ctrl+S / Ctrl+Shift+S |
+
+**Ripple delete removes the entire time interval between the earliest selected
+start and latest selected end on *every* track**, including content not
+explicitly selected. A clip spanning that interval is split into a preserved
+left part and a right part moved earlier with its SourceIn updated. This is
+a sequence-wide time deletion, not a track-only delete. Standard Delete
+removes only selected clips and their linked partners without moving others.
+
+Copy/Paste uses a temporary **in-app** clipboard for the current project; it
+duplicates clip instances with their effects, source offsets and independent
+link group IDs. Undo/redo retains up to 100 editing states in memory and
+clears on New/Open (it is not stored in .crypticvideo files).
+
+### Manual editing regression checklist (Windows)
+
+1. Drag MP4 with embedded audio to V1 at 00:05. Verify linked video on V1
+   and audio on A1 at the same start; check that the preview plays once.
+2. Drag near the left/right clip edges. Check SourceIn and Duration as you
+   trim; verify no negative offsets and no trim beyond media duration.
+3. Move the linked pair, drag between video tracks and confirm both pieces
+   remain in sync. Check snap-to-playhead and snap-to-clip boundaries.
+4. Hold Shift while dragging and verify snapping bypass; toggle Snap Off
+   and On with S.
+5. Ctrl+click two clips, move them together, delete them, undo and redo.
+   Shift+click a same-track range; confirm selection expands linked pairs.
+6. Split a linked pair at the playhead. Confirm two independently movable
+   linked groups and source-accurate playback on either side.
+7. Copy a pair and paste at the playhead. Confirm pasted IDs are unique,
+   their effects and offsets match, and edits do not move the original pair.
+8. Ripple-delete a range crossed by a longer clip on another track.
+   Confirm that clip is divided, its surviving right portion is shifted
+   left, and SourceIn skips the deleted time correctly.
+9. Save, close and reopen the project; confirm linked groups, splits,
+   edits and effects persist. Verify undo is reset after reopening.
+10. Float/re-dock the Media Bin and Effects panel and confirm timeline
+    selections and preview continue working.
+
 ## Drag-and-drop workflow
 
 - **Windows Explorer → project:** drag one or more local video/audio files from
@@ -116,9 +250,9 @@ ffprobe-checked for stream compatibility and duration before accepting it.
   in place (overlaps are currently allowed). Drop placement follows the time
   ruler position, including horizontal scroll.
 - **Double-click** or **Add to timeline** still appends selected media to V1
-  (video) or A2 (audio). Existing keyboard shortcuts and clip drag work as before.
-- The timeline does not yet mix independent A1/A2 audio tracks; the new audio
-  clips are staged for editing but are not audible in the preview mix.
+  (video) or A2 (audio). Imported video with audio now creates a linked A1/A2 clip.
+- The timeline does not yet mix independent A1/A2 audio tracks; linked audio
+  clips are editable but the preview uses the video clip's embedded audio.
 
 Manual Windows checks:
 
@@ -204,7 +338,7 @@ not sample-accurate synchronized editing playback.
 
 ## Known limitations
 
-- **No export, undo/redo, transitions or keyframe animation yet.**
+- **No export, transitions or keyframe animation yet.**
 - Preview currently displays the highest-priority *single* video clip, rather
   than compositing multiple video tracks. It stops at empty timeline gaps.
 - Audio from the currently previewed video is played; independent A1/A2 audio
@@ -216,7 +350,8 @@ not sample-accurate synchronized editing playback.
 - The media importer requires a usable finite duration and local files.
 - Scrubbing starts a new short-lived FFmpeg process after a debounce; a long-
   running native decoder and advanced caching should replace this later.
-- Waveform decorations in the timeline are synthetic UI placeholders.
+- Timeline thumbnails and waveforms are generated asynchronously; previews may
+  initially be empty during decoding and use a bounded in-memory cache.
 - A full compositor, proxy/cache system, GPU preview and audio clock are future
   milestones.
 

@@ -4,6 +4,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
 using CrypticVideo.Models;
+using CrypticVideo.Services;
 
 namespace CrypticVideo.Controls;
 
@@ -24,22 +25,37 @@ public class TimelineView : Control
     private readonly IBrush _greenTop = Brush.Parse("#56D8BD");
     private readonly IBrush _selected = Brush.Parse("#E9EEF9");
     private readonly IBrush _playhead = Brush.Parse("#FA6D75");
-    private bool _draggingClip;
-    private bool _clipWasMoved;
-    private bool _draggingPlayhead;
-    private double _dragOrigin;
-    private double _clipOriginalStart;
+    private readonly IBrush _waveBright = Brush.Parse("#81F4D7");
+    private readonly IBrush _waveOnVideo = Brush.Parse("#C4E9F4");
+    private readonly IBrush _titleBackdrop = Brush.Parse("#BA101824");
+    private double _viewportLeft;
+    private double _viewportWidth = 1200;
+    private const double TrimHandlePixels = 10;
+    private enum Gesture { None, Playhead, Move, TrimStart, TrimEnd }
+    private Gesture _gesture;
+    private Point _dragOrigin;
     private TimelineClip? _activeClip;
+    private readonly HashSet<string> _selected = new(StringComparer.Ordinal);
+    private Dictionary<string, (double Start, double Duration, double SourceIn, int Track)> _original = new();
+    private bool _editChanged;
+    private bool _gestureWasEditing;
+    private double? _snapGuideTime;
     private int _dropTrack = -1;
     private double _dropTime;
     private double _dropDuration;
 
     public EditorProject? Project { get; set; }
+    public TimelineMediaCache? MediaCache { get; set; }
     public string? SelectedClipId { get; private set; }
+    public IReadOnlyCollection<string> SelectedClipIds => _selected;
+    public bool SnappingEnabled { get; set; } = true;
     public event Action? SelectionChanged;
     public event Action? PlayheadChanged;
     public event Action? ClipMoved;
     public event Action? ZoomChanged;
+    public event Action? EditStarting;
+    public event Action? EditCompleted;
+    public event Action? MediaDropStarting;
     public event Action<TimelineClip>? MediaDropped;
 
     public TimelineView()
@@ -57,15 +73,40 @@ public class TimelineView : Control
     private double TimeAt(double x) => Math.Max(0, (x - HeaderWidth) / Pps);
     private double XAt(double seconds) => HeaderWidth + seconds * Pps;
 
+    public void SetViewport(double horizontalOffset, double viewportWidth)
+    {
+        var left = Math.Max(0, horizontalOffset);
+        var width = viewportWidth > 1 ? viewportWidth : 1200;
+        if (Math.Abs(left - _viewportLeft) < .5 &&
+            Math.Abs(width - _viewportWidth) < .5) return;
+        _viewportLeft = left;
+        _viewportWidth = width;
+        InvalidateVisual();
+    }
+
+    private void UpdateExtent()
+    {
+        if (Project is null) return;
+        var last = Project.Clips.Select(c => c.Start + c.Duration)
+            .DefaultIfEmpty(0).Max();
+        // Extend the scrollable timeline beyond 75 seconds and beyond the
+        // last clip, without asking Render to decode offscreen content.
+        Width = Math.Min(3_000_000, Math.Max(1800,
+            HeaderWidth + Math.Max(75, last + 15) * Pps + 80));
+    }
+
     public override void Render(DrawingContext context)
     {
         base.Render(context);
         context.FillRectangle(_bg, new Rect(Bounds.Size));
         if (Project is null) return;
         context.FillRectangle(_header, new Rect(0, 0, Bounds.Width, RulerHeight));
-        var visibleSeconds = Math.Max(0, (Bounds.Width - HeaderWidth) / Pps);
+        var viewLeft = Math.Max(HeaderWidth, _viewportLeft);
+        var viewRight = Math.Min(Bounds.Width, _viewportLeft + _viewportWidth + 100);
         double step = Pps >= 30 ? 2 : Pps >= 14 ? 5 : 10;
-        for (double t = 0; t <= visibleSeconds + step; t += step)
+        var firstTime = Math.Max(0, Math.Floor(TimeAt(viewLeft) / step) * step);
+        var lastTime = TimeAt(viewRight);
+        for (double t = firstTime; t <= lastTime + step; t += step)
         {
             var x = XAt(t);
             context.DrawLine(new Pen(_border, 1), new Point(x, RulerHeight), new Point(x, Bounds.Height));
@@ -89,27 +130,61 @@ public class TimelineView : Control
             foreach (var clip in Project.Clips)
             {
                 var x = XAt(clip.Start);
+                var endX = XAt(clip.Start + clip.Duration);
+                if (endX < viewLeft || x > viewRight) continue;
                 var y = RulerHeight + clip.TrackIndex * TrackHeight + 7;
                 var w = Math.Max(2, clip.Duration * Pps);
                 var rect = new Rect(x, y, w, TrackHeight - 14);
                 context.DrawRectangle(clip.IsAudio ? _green : _blue,
-                    clip.Id == SelectedClipId ? new Pen(_selected, 2) : new Pen(_border), rect, 5, 5);
-                context.FillRectangle(clip.IsAudio ? _greenTop : _blueTop, new Rect(x, y, w, 4));
+                    _selected.Contains(clip.Id) ? new Pen(_selected, 2) : new Pen(_border), rect, 5, 5);
+
+                var asset = Project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
+                // Filmstrips and waveforms are clipped to their owning clip.
+                // The bitmap cache only receives source-time chunks that
+                // intersect the horizontal ScrollViewer viewport.
+                if (asset is not null && !asset.IsMissing && MediaCache is not null)
+                {
+                    using (context.PushClip(new Rect(x + 1, y + 4,
+                        Math.Max(0, w - 2), TrackHeight - 19)))
+                    {
+                        if (!clip.IsAudio && asset.HasVideo)
+                            DrawFilmstrip(context, clip, asset, y, viewLeft, viewRight);
+                        if (asset.HasAudio)
+                            DrawWaveform(context, clip, asset, y,
+                                viewLeft, viewRight, clip.IsAudio);
+                    }
+                }
+
+                context.FillRectangle(_titleBackdrop,
+                    new Rect(x + 1, y + 4, Math.Max(0, w - 2), 18));
+                context.FillRectangle(clip.IsAudio ? _greenTop : _blueTop,
+                    new Rect(x, y, w, 4));
+
                 if (w > 42)
                 {
-                    var text = clip.Name.Length > 24 ? clip.Name[..21] + "…" : clip.Name;
-                    Label(context, text, x + 9, y + 12, 11, Brushes.White);
-                    if (clip.IsAudio)
+                    var title = clip.Name.Length > 25 ? clip.Name[..22] + "…" : clip.Name;
+                    Label(context, title, x + 8, y + 6, 11, Brushes.White);
+                    if (asset is { IsMissing: true })
+                        Label(context, "SOURCE OFFLINE", x + 8, y + 31, 10, _waveBright);
+                    else if (asset is null && !string.IsNullOrEmpty(clip.MediaId))
+                        Label(context, "SOURCE MISSING", x + 8, y + 31, 10, _waveBright);
+                    else if (!clip.IsAudio && (w > 76 || asset is null))
                     {
-                        var centerY = y + 36;
-                        for (var j = 0; j < w - 8; j += 5)
-                        {
-                            var amplitude = 3 + Math.Abs(Math.Sin(j * .17) * Math.Cos(j * .07)) * 8;
-                            context.DrawLine(new Pen(_greenTop, 1), new Point(x + j + 4, centerY - amplitude), new Point(x + j + 4, centerY + amplitude));
-                        }
+                        var fx = Math.Abs(clip.RotationDegrees) > .001 ||
+                                 Math.Abs(clip.Zoom - 1) > .001 ||
+                                 Math.Abs(clip.PositionX) > .001 ||
+                                 Math.Abs(clip.PositionY) > .001 ||
+                                 Math.Abs(clip.VolumeDb) > .001 ? "  •  FX" : "";
+                        Label(context, $"{clip.Duration:0.0}s{fx}",
+                            x + 8, y + 32, 9, Brushes.White);
                     }
-                    else
-                        Label(context, $"{clip.Duration:0.0}s  •  {(string.IsNullOrEmpty(clip.MediaId) ? "DEMO" : "SOURCE VIDEO")}{(Math.Abs(clip.RotationDegrees) > 0.001 || Math.Abs(clip.Zoom - 1) > 0.001 || Math.Abs(clip.PositionX) > 0.001 || Math.Abs(clip.PositionY) > 0.001 || Math.Abs(clip.VolumeDb) > 0.001 ? "  •  FX" : "")}", x + 9, y + 32, 9, Brush.Parse("#C2D6EC"));
+                }
+
+                if (_selected.Contains(clip.Id) && w >= 20)
+                {
+                    // Draw trim handles last so they remain legible on frames.
+                    context.FillRectangle(_selected, new Rect(x, y + 10, 3, TrackHeight - 34));
+                    context.FillRectangle(_selected, new Rect(x + w - 3, y + 10, 3, TrackHeight - 34));
                 }
             }
         }
@@ -131,6 +206,12 @@ public class TimelineView : Control
                 6, 10, _blueTop);
         }
 
+        if (_snapGuideTime is { } guide)
+        {
+            var gx = XAt(guide);
+            context.DrawLine(new Pen(_blueTop, 1), new Point(gx, 0), new Point(gx, Bounds.Height));
+        }
+
         var px = XAt(Project.PlayheadSeconds);
         if (px >= HeaderWidth && px <= Bounds.Width)
         {
@@ -140,6 +221,91 @@ public class TimelineView : Control
         context.FillRectangle(_header, new Rect(0, 0, HeaderWidth - 1, RulerHeight));
         Label(context, "TRACKS", 14, 9, 11, _muted);
         context.DrawLine(new Pen(_border), new Point(HeaderWidth - 1, 0), new Point(HeaderWidth - 1, Bounds.Height));
+    }
+
+    private void DrawFilmstrip(DrawingContext context, TimelineClip clip,
+        MediaAsset asset, double clipY, double viewportLeft, double viewportRight)
+    {
+        if (MediaCache is null) return;
+        var clipX = XAt(clip.Start);
+        var visibleFrom = Math.Max(clipX, viewportLeft);
+        var visibleTo = Math.Min(XAt(clip.Start + clip.Duration), viewportRight);
+        if (visibleTo <= visibleFrom) return;
+
+        // A thumbnail corresponds to each one-second window of original media
+        // time, not timeline time. Trims and splits therefore never reset the
+        // source image to the first frame.
+        var sourceFirst = clip.SourceIn + (visibleFrom - clipX) / Pps;
+        var sourceLast = clip.SourceIn + (visibleTo - clipX) / Pps;
+        var firstTile = Math.Max(0, (int)Math.Floor(sourceFirst));
+        var lastTile = Math.Min((int)Math.Ceiling(asset.DurationSeconds),
+            (int)Math.Ceiling(sourceLast));
+        var inputRect = new Rect(0, 0, TimelineMediaDecoder.ThumbnailWidth,
+            TimelineMediaDecoder.ThumbnailHeight);
+        for (var tile = firstTile; tile < lastTile; tile++)
+        {
+            var frames = MediaCache.GetVideo(asset,
+                tile / TimelineMediaDecoder.ThumbnailsPerChunk);
+            var index = tile % TimelineMediaDecoder.ThumbnailsPerChunk;
+            if (frames is null || index >= frames.Count) continue;
+
+            var sampleFrom = Math.Max(clip.SourceIn, tile);
+            var sampleTo = Math.Min(clip.SourceIn + clip.Duration, tile + 1.0);
+            if (sampleTo <= sampleFrom) continue;
+            var x = XAt(clip.Start + sampleFrom - clip.SourceIn);
+            var width = (sampleTo - sampleFrom) * Pps;
+            context.DrawImage(frames[index], inputRect,
+                new Rect(x, clipY + 5, width, TrackHeight - 21));
+        }
+    }
+
+    private void DrawWaveform(DrawingContext context, TimelineClip clip,
+        MediaAsset asset, double clipY, double viewportLeft, double viewportRight,
+        bool audioTrack)
+    {
+        if (MediaCache is null) return;
+        var clipX = XAt(clip.Start);
+        var fromX = Math.Max(viewportLeft, clipX + 3);
+        var toX = Math.Min(viewportRight, clipX + clip.Duration * Pps - 3);
+        if (toX <= fromX) return;
+
+        var center = audioTrack ? clipY + 35 : clipY + 42;
+        var availableHeight = audioTrack ? 13.5 : 5.5;
+        var gain = Math.Pow(10, Math.Clamp(clip.VolumeDb, -60, 12) / 20);
+        var pen = new Pen(audioTrack ? _waveBright : _waveOnVideo,
+            audioTrack ? 1.5 : 1.0);
+        // Quiet/silent media should read as a flat centreline, not as a
+        // synthetic pattern. Measured peaks are drawn over this guide.
+        if (audioTrack)
+            context.DrawLine(new Pen(_greenTop, .6),
+                new Point(fromX, center), new Point(toX, center));
+        var currentChunk = -1;
+        float[]? peaks = null;
+
+        // One vertical bar every two UI pixels avoids drawing thousands of
+        // hidden waveform samples at high timeline zoom.
+        for (var x = Math.Ceiling(fromX / 2) * 2; x < toX; x += 2)
+        {
+            var sourceTime = clip.SourceIn + (x - clipX) / Pps;
+            if (sourceTime < 0 || sourceTime >= asset.DurationSeconds) continue;
+            var chunk = (int)Math.Floor(sourceTime /
+                TimelineMediaDecoder.WaveformChunkSeconds);
+            if (chunk != currentChunk)
+            {
+                currentChunk = chunk;
+                peaks = MediaCache.GetAudio(asset, chunk);
+            }
+            if (peaks is null) continue;
+            var within = sourceTime - chunk * TimelineMediaDecoder.WaveformChunkSeconds;
+            var sample = Math.Clamp((int)Math.Floor(
+                within * TimelineMediaDecoder.PeaksPerSecond), 0, peaks.Length - 1);
+            // Gamma only changes how the authentic measured peak is displayed;
+            // the waveform itself is decoded from the source PCM.
+            var amplitude = Math.Pow(Math.Clamp(peaks[sample] * gain, 0, 1), 0.65);
+            var height = amplitude * availableHeight;
+            context.DrawLine(pen, new Point(x, center - height),
+                new Point(x, center + height));
+        }
     }
 
     private static void Label(DrawingContext dc, string s, double x, double y, double size, IBrush color)
@@ -206,9 +372,9 @@ public class TimelineView : Control
             e.Handled = true;
             return;
         }
-        var clip = Project.AddToTimeline(asset, track, time);
-        SelectedClipId = clip.Id;
-        SelectionChanged?.Invoke();
+        MediaDropStarting?.Invoke();
+        var clip = Project.AddLinkedToTimeline(asset, track, time);
+        SelectClips(new[] { clip.Id }, clip.Id);
         MediaDropped?.Invoke(clip);
         InvalidateVisual();
         e.DragEffects = DragDropEffects.Copy;
@@ -223,78 +389,264 @@ public class TimelineView : Control
         InvalidateVisual();
     }
 
+    private IReadOnlyList<TimelineClip> Linked(TimelineClip clip) =>
+        Project is null ? Array.Empty<TimelineClip>() :
+            TimelineEditing.WithLinkedClips(Project, new[] { clip.Id });
+
+    private void SelectClick(TimelineClip clip, KeyModifiers modifiers)
+    {
+        if (Project is null) return;
+        if ((modifiers & KeyModifiers.Control) != 0)
+        {
+            var linked = Linked(clip);
+            var remove = _selected.Contains(clip.Id);
+            foreach (var item in linked)
+            {
+                if (remove) _selected.Remove(item.Id);
+                else _selected.Add(item.Id);
+            }
+            SelectedClipId = _selected.Contains(clip.Id) ? clip.Id :
+                _selected.FirstOrDefault();
+        }
+        else if ((modifiers & KeyModifiers.Shift) != 0 &&
+                 SelectedClipId is { } selectedId)
+        {
+            var anchor = Project.Clips.FirstOrDefault(c => c.Id == selectedId);
+            if (anchor is not null)
+            {
+                var left = Math.Min(anchor.Start, clip.Start);
+                var right = Math.Max(anchor.Start, clip.Start);
+                var range = Project.Clips.Where(c => c.TrackIndex == clip.TrackIndex &&
+                    c.Start >= left && c.Start <= right).Select(c => c.Id);
+                foreach (var item in TimelineEditing.WithLinkedClips(Project, range))
+                    _selected.Add(item.Id);
+                SelectedClipId = clip.Id;
+            }
+        }
+        else if (!_selected.Contains(clip.Id))
+        {
+            _selected.Clear();
+            foreach (var item in Linked(clip)) _selected.Add(item.Id);
+            SelectedClipId = clip.Id;
+        }
+        else
+        {
+            SelectedClipId = clip.Id;
+        }
+        SelectionChanged?.Invoke();
+        InvalidateVisual();
+    }
+
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
         base.OnPointerPressed(e);
         if (Project is null || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
         Focus();
-        var p = e.GetPosition(this);
+        var point = e.GetPosition(this);
+        _dragOrigin = point;
         _activeClip = null;
-        if (p.X > HeaderWidth && p.Y >= RulerHeight)
+        _gesture = Gesture.None;
+        _snapGuideTime = null;
+        if (point.X >= HeaderWidth && point.Y >= RulerHeight &&
+            point.Y < RulerHeight + TrackCount * TrackHeight)
         {
-            var track = (int)((p.Y - RulerHeight) / TrackHeight);
-            _activeClip = Project.Clips.LastOrDefault(c => c.TrackIndex == track && p.X >= XAt(c.Start) && p.X <= XAt(c.Start + c.Duration));
+            var track = (int)((point.Y - RulerHeight) / TrackHeight);
+            _activeClip = Project.Clips.LastOrDefault(c => c.TrackIndex == track &&
+                point.X >= XAt(c.Start) && point.X <= XAt(c.Start + c.Duration));
         }
-        if (_activeClip is not null)
+
+        if (_activeClip is { } clip)
         {
-            SelectedClipId = _activeClip.Id;
-            _draggingClip = true;
-            _dragOrigin = p.X;
-            _clipOriginalStart = _activeClip.Start;
-            _clipWasMoved = false;
+            SelectClick(clip, e.KeyModifiers);
+            if ((e.KeyModifiers & (KeyModifiers.Control | KeyModifiers.Shift)) != 0) return;
+            var left = XAt(clip.Start);
+            var right = XAt(clip.Start + clip.Duration);
+            _gesture = Math.Abs(point.X - left) <= TrimHandlePixels ? Gesture.TrimStart :
+                Math.Abs(point.X - right) <= TrimHandlePixels ? Gesture.TrimEnd :
+                Gesture.Move;
+            var group = _gesture == Gesture.Move
+                ? TimelineEditing.WithLinkedClips(Project, _selected)
+                : Linked(clip);
+            _original = group.ToDictionary(c => c.Id,
+                c => (c.Start, c.Duration, c.SourceIn, c.TrackIndex));
+            _editChanged = false;
+            _gestureWasEditing = true;
+            EditStarting?.Invoke();
         }
-        else if (p.X > HeaderWidth)
+        else if (point.X >= HeaderWidth)
         {
+            _selected.Clear();
             SelectedClipId = null;
-            _draggingPlayhead = true;
-            Project.PlayheadSeconds = TimeAt(p.X);
-            PlayheadChanged?.Invoke();
+            SelectionChanged?.Invoke();
+            _gesture = Gesture.Playhead;
+            UpdatePlayhead(point.X, e.KeyModifiers);
         }
-        SelectionChanged?.Invoke();
+        else
+        {
+            return;
+        }
         e.Pointer.Capture(this);
+        InvalidateVisual();
+    }
+
+    private void UpdatePlayhead(double x, KeyModifiers modifiers)
+    {
+        if (Project is null) return;
+        var candidate = TimeAt(x);
+        var snapped = TimelineEditing.Snap(Project, candidate,
+            Array.Empty<string>(), Pps, enabled:
+                SnappingEnabled && (modifiers & KeyModifiers.Shift) == 0,
+            includePlayhead: false);
+        Project.PlayheadSeconds = TimelineEditing.Quantize(Project, snapped);
+        PlayheadChanged?.Invoke();
         InvalidateVisual();
     }
 
     protected override void OnPointerMoved(PointerEventArgs e)
     {
         base.OnPointerMoved(e);
-        if (Project is null) return;
-        var p = e.GetPosition(this);
-        if (_draggingPlayhead)
+        if (Project is null || _gesture == Gesture.None) return;
+        var point = e.GetPosition(this);
+        if (_gesture == Gesture.Playhead)
         {
-            Project.PlayheadSeconds = TimeAt(p.X);
-            PlayheadChanged?.Invoke();
-            InvalidateVisual();
+            UpdatePlayhead(point.X, e.KeyModifiers);
+            return;
         }
-        else if (_draggingClip && _activeClip is not null)
+        if (_activeClip is null || !_original.TryGetValue(_activeClip.Id, out var active))
+            return;
+        var delta = (point.X - _dragOrigin.X) / Pps;
+        var snap = SnappingEnabled && (e.KeyModifiers & KeyModifiers.Shift) == 0;
+        var excluded = _original.Keys;
+        var frame = TimelineEditing.Frame(Project);
+        _snapGuideTime = null;
+
+        if (_gesture == Gesture.Move)
         {
-            var candidate = Math.Max(0, _clipOriginalStart + (p.X - _dragOrigin) / Pps);
-            if ((e.KeyModifiers & KeyModifiers.Shift) == 0)
-                candidate = Math.Round(candidate * Project.FrameRate) / Project.FrameRate;
-            if (Math.Abs(_activeClip.Start - candidate) > 0.00001)
-                _clipWasMoved = true;
-            _activeClip.Start = candidate;
-            InvalidateVisual();
+            var minStart = _original.Values.Min(c => c.Start);
+            var proposed = Math.Max(active.Start - minStart, active.Start + delta);
+            var aligned = TimelineEditing.Snap(Project, proposed, excluded, Pps,
+                proposed + active.Duration, snap);
+            if (Math.Abs(aligned - proposed) > 0.00001) _snapGuideTime = aligned;
+            var offset = TimelineEditing.Quantize(Project,
+                Math.Max(active.Start - minStart, aligned)) - active.Start;
+            var targetTrack = (int)((point.Y - RulerHeight) / TrackHeight);
+            var verticalOffset = targetTrack - active.Track;
+            var validTrack = targetTrack >= 0 && targetTrack < TrackCount &&
+                (active.Track < 3 ? targetTrack < 3 : targetTrack >= 3);
+
+            foreach (var clip in Project.Clips.Where(c => _original.ContainsKey(c.Id)))
+            {
+                var baseline = _original[clip.Id];
+                clip.Start = Math.Max(0, baseline.Start + offset);
+                clip.TrackIndex = baseline.Track;
+                if (!validTrack) continue;
+                if (active.Track < 3)
+                {
+                    if (!clip.IsAudio)
+                        clip.TrackIndex = Math.Clamp(baseline.Track + verticalOffset, 0, 2);
+                    else if (verticalOffset != 0 &&
+                             !string.IsNullOrEmpty(clip.LinkGroupId) &&
+                             clip.LinkGroupId == _activeClip.LinkGroupId)
+                        clip.TrackIndex = targetTrack == 2 ? 4 : 3;
+                }
+                else
+                {
+                    if (clip.IsAudio)
+                        clip.TrackIndex = Math.Clamp(baseline.Track + verticalOffset, 3, 4);
+                    else if (verticalOffset != 0 &&
+                             !string.IsNullOrEmpty(clip.LinkGroupId) &&
+                             clip.LinkGroupId == _activeClip.LinkGroupId)
+                        clip.TrackIndex = targetTrack == 4 ? 2 : 1;
+                }
+            }
         }
+        else
+        {
+            double adjusted;
+            if (_gesture == Gesture.TrimStart)
+            {
+                // Never read before source time zero or create a clip shorter
+                // than one sequence frame, across *all* linked pieces.
+                var lower = _original.Values.Max(c => Math.Max(-c.Start, -c.SourceIn));
+                var upper = _original.Values.Min(c => c.Duration - frame);
+                var proposed = active.Start + Math.Clamp(delta, lower, upper);
+                var aligned = TimelineEditing.Snap(Project, proposed, excluded, Pps,
+                    enabled: snap);
+                if (Math.Abs(aligned - proposed) > 0.00001) _snapGuideTime = aligned;
+                adjusted = Math.Clamp(TimelineEditing.Quantize(Project, aligned) -
+                    active.Start, lower, upper);
+                foreach (var clip in Project.Clips.Where(c => _original.ContainsKey(c.Id)))
+                {
+                    var c = _original[clip.Id];
+                    clip.Start = c.Start + adjusted;
+                    clip.Duration = c.Duration - adjusted;
+                    clip.SourceIn = c.SourceIn + adjusted;
+                }
+            }
+            else
+            {
+                var lower = _original.Values.Max(c => frame - c.Duration);
+                var upper = double.PositiveInfinity;
+                foreach (var clip in Project.Clips.Where(c => _original.ContainsKey(c.Id)))
+                {
+                    var c = _original[clip.Id];
+                    var asset = Project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
+                    if (asset is not null)
+                        upper = Math.Min(upper, asset.DurationSeconds - c.SourceIn - c.Duration);
+                }
+                if (!double.IsFinite(upper)) upper = 3600;
+                upper = Math.Max(lower, upper);
+                var proposed = active.Start + active.Duration + Math.Clamp(delta, lower, upper);
+                var aligned = TimelineEditing.Snap(Project, proposed, excluded, Pps,
+                    enabled: snap);
+                if (Math.Abs(aligned - proposed) > 0.00001) _snapGuideTime = aligned;
+                adjusted = Math.Clamp(TimelineEditing.Quantize(Project, aligned -
+                    (active.Start + active.Duration)), lower, upper);
+                foreach (var clip in Project.Clips.Where(c => _original.ContainsKey(c.Id)))
+                {
+                    var c = _original[clip.Id];
+                    clip.Duration = c.Duration + adjusted;
+                }
+            }
+        }
+
+        _editChanged = Project.Clips.Any(c => _original.TryGetValue(c.Id, out var original) &&
+            (Math.Abs(c.Start - original.Start) > 0.00001 ||
+             Math.Abs(c.Duration - original.Duration) > 0.00001 ||
+             Math.Abs(c.SourceIn - original.SourceIn) > 0.00001 ||
+             c.TrackIndex != original.Track));
+        InvalidateVisual();
+    }
+
+    private void FinishGesture()
+    {
+        var changed = (_gesture is Gesture.Move or Gesture.TrimStart or Gesture.TrimEnd) &&
+                      _editChanged;
+        _gesture = Gesture.None;
+        _activeClip = null;
+        _original.Clear();
+        _snapGuideTime = null;
+        _editChanged = false;
+        if (changed) ClipMoved?.Invoke();
+        // Even an unmodified click closes the gesture transaction opened
+        // on PointerPressed; history ignores identical before/after states.
+        if (_gestureWasEditing) EditCompleted?.Invoke();
+        _gestureWasEditing = false;
+        InvalidateVisual();
     }
 
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
         base.OnPointerReleased(e);
-        _draggingClip = _draggingPlayhead = false;
-        _activeClip = null;
-        if (_clipWasMoved) ClipMoved?.Invoke();
-        _clipWasMoved = false;
+        if (_gesture == Gesture.None) return;
+        FinishGesture();
         e.Pointer.Capture(null);
     }
 
     protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
     {
         base.OnPointerCaptureLost(e);
-        _draggingClip = _draggingPlayhead = false;
-        _activeClip = null;
-        if (_clipWasMoved) ClipMoved?.Invoke();
-        _clipWasMoved = false;
+        if (_gesture != Gesture.None) FinishGesture();
     }
 
     protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
@@ -302,17 +654,29 @@ public class TimelineView : Control
         base.OnPointerWheelChanged(e);
         if (Project is null) return;
         Project.ZoomPixelsPerSecond = Math.Clamp(Project.ZoomPixelsPerSecond + Math.Sign(e.Delta.Y) * 4, 8, 100);
+        UpdateExtent();
         ZoomChanged?.Invoke();
         InvalidateVisual();
         e.Handled = true;
     }
 
-    public void ClearSelection()
+    public void ClearSelection() => SelectClips(Array.Empty<string>());
+
+    public void SelectClips(IEnumerable<string> ids, string? primary = null)
     {
-        SelectedClipId = null;
+        _selected.Clear();
+        if (Project is not null)
+            foreach (var clip in TimelineEditing.WithLinkedClips(Project, ids))
+                _selected.Add(clip.Id);
+        SelectedClipId = primary is not null && _selected.Contains(primary) ?
+            primary : _selected.FirstOrDefault();
         SelectionChanged?.Invoke();
         InvalidateVisual();
     }
 
-    public void Refresh() => InvalidateVisual();
+    public void Refresh()
+    {
+        UpdateExtent();
+        InvalidateVisual();
+    }
 }
