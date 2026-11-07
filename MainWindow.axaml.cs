@@ -660,6 +660,13 @@ public partial class MainWindow : Window
         }
         _viewerImage.IsVisible = true;
         if (_previewPlaceholder is not null) _previewPlaceholder.IsVisible = false;
+
+        // WriteableBitmap pixels change without Image.Source changing.
+        // Avalonia caches the rendered image and won't necessarily redraw it
+        // until the Image visual is explicitly invalidated. Without this,
+        // video can remain visibly stuck on the first decoded frame.
+        _viewerImage.InvalidateVisual();
+
         if (frame.Generation >= 0)
         {
             _project.PlayheadSeconds = frame.TimelineTime;
