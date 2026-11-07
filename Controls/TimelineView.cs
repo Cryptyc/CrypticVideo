@@ -25,6 +25,7 @@ public class TimelineView : Control
     private readonly IBrush _selected = Brush.Parse("#E9EEF9");
     private readonly IBrush _playhead = Brush.Parse("#FA6D75");
     private bool _draggingClip;
+    private bool _clipWasMoved;
     private bool _draggingPlayhead;
     private double _dragOrigin;
     private double _clipOriginalStart;
@@ -37,6 +38,8 @@ public class TimelineView : Control
     public string? SelectedClipId { get; private set; }
     public event Action? SelectionChanged;
     public event Action? PlayheadChanged;
+    public event Action? ClipMoved;
+    public event Action? ZoomChanged;
     public event Action<TimelineClip>? MediaDropped;
 
     public TimelineView()
@@ -238,6 +241,7 @@ public class TimelineView : Control
             _draggingClip = true;
             _dragOrigin = p.X;
             _clipOriginalStart = _activeClip.Start;
+            _clipWasMoved = false;
         }
         else if (p.X > HeaderWidth)
         {
@@ -267,6 +271,8 @@ public class TimelineView : Control
             var candidate = Math.Max(0, _clipOriginalStart + (p.X - _dragOrigin) / Pps);
             if ((e.KeyModifiers & KeyModifiers.Shift) == 0)
                 candidate = Math.Round(candidate * Project.FrameRate) / Project.FrameRate;
+            if (Math.Abs(_activeClip.Start - candidate) > 0.00001)
+                _clipWasMoved = true;
             _activeClip.Start = candidate;
             InvalidateVisual();
         }
@@ -277,6 +283,8 @@ public class TimelineView : Control
         base.OnPointerReleased(e);
         _draggingClip = _draggingPlayhead = false;
         _activeClip = null;
+        if (_clipWasMoved) ClipMoved?.Invoke();
+        _clipWasMoved = false;
         e.Pointer.Capture(null);
     }
 
@@ -285,6 +293,8 @@ public class TimelineView : Control
         base.OnPointerCaptureLost(e);
         _draggingClip = _draggingPlayhead = false;
         _activeClip = null;
+        if (_clipWasMoved) ClipMoved?.Invoke();
+        _clipWasMoved = false;
     }
 
     protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
@@ -292,8 +302,16 @@ public class TimelineView : Control
         base.OnPointerWheelChanged(e);
         if (Project is null) return;
         Project.ZoomPixelsPerSecond = Math.Clamp(Project.ZoomPixelsPerSecond + Math.Sign(e.Delta.Y) * 4, 8, 100);
+        ZoomChanged?.Invoke();
         InvalidateVisual();
         e.Handled = true;
+    }
+
+    public void ClearSelection()
+    {
+        SelectedClipId = null;
+        SelectionChanged?.Invoke();
+        InvalidateVisual();
     }
 
     public void Refresh() => InvalidateVisual();
