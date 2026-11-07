@@ -1,0 +1,264 @@
+using System.Text.Json;
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>
+/// Versioned, human-readable project file. The document stores references to
+/// media, not media bytes. Paths are relative to the project file whenever
+/// possible so that a folder containing the project and media can be moved.
+/// </summary>
+internal static class ProjectFileService
+{
+    public const string Extension = ".crypticvideo";
+    public const int CurrentVersion = 1;
+
+    private static readonly JsonSerializerOptions JsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        PropertyNameCaseInsensitive = true
+    };
+
+    public static string UntitledAutosavePath =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "CrypticVideo", "Autosave", "Untitled.crypticvideo.autosave");
+
+    public static string AutosavePath(string? projectPath) =>
+        projectPath is null ? UntitledAutosavePath : projectPath + ".autosave";
+
+    public static ProjectFile Capture(EditorProject project, string outputPath, bool swapped,
+        double leftWidth, double rightWidth)
+    {
+        var directory = Path.GetDirectoryName(Path.GetFullPath(outputPath))!;
+        return new ProjectFile
+        {
+            Version = CurrentVersion,
+            ProjectName = project.ProjectName,
+            PlayheadSeconds = project.PlayheadSeconds,
+            ZoomPixelsPerSecond = project.ZoomPixelsPerSecond,
+            MediaInspectorSwapped = swapped,
+            LeftDockWidth = leftWidth,
+            RightDockWidth = rightWidth,
+            Media = project.Media.Select(m => new MediaEntry
+            {
+                Id = m.Id,
+                Path = MakePortablePath(directory, m.FilePath),
+                DurationSeconds = m.DurationSeconds,
+                HasVideo = m.HasVideo,
+                HasAudio = m.HasAudio,
+                Width = m.Width,
+                Height = m.Height,
+                FramesPerSecond = m.FramesPerSecond
+            }).ToList(),
+            Clips = project.Clips.Select(c => new ClipEntry
+            {
+                Id = c.Id,
+                Name = c.Name,
+                MediaId = c.MediaId,
+                TrackIndex = c.TrackIndex,
+                Start = c.Start,
+                Duration = c.Duration,
+                SourceIn = c.SourceIn,
+                IsAudio = c.IsAudio,
+                RotationDegrees = c.RotationDegrees,
+                Zoom = c.Zoom,
+                PositionX = c.PositionX,
+                PositionY = c.PositionY,
+                VolumeDb = c.VolumeDb
+            }).ToList()
+        };
+    }
+
+    public static async Task SaveAsync(ProjectFile project, string path,
+        CancellationToken token = default)
+    {
+        var target = Path.GetFullPath(path);
+        var directory = Path.GetDirectoryName(target)!;
+        Directory.CreateDirectory(directory);
+
+        // Same-directory temporary file + atomic replace. An interrupted
+        // serialization cannot truncate the user's previous project file.
+        var temporary = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            var json = JsonSerializer.Serialize(project, JsonOptions);
+            await File.WriteAllTextAsync(temporary, json, token);
+            token.ThrowIfCancellationRequested();
+            File.Move(temporary, target, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(temporary)) File.Delete(temporary);
+        }
+    }
+
+    public static async Task<ProjectFile> ReadAsync(string path, CancellationToken token = default)
+    {
+        var info = new FileInfo(path);
+        if (!info.Exists) throw new FileNotFoundException("The project file was not found.", path);
+        if (info.Length > 32 * 1024 * 1024)
+            throw new InvalidDataException("Project file is unexpectedly large (maximum 32 MB).");
+
+        var json = await File.ReadAllTextAsync(path, token);
+        ProjectFile data;
+        try
+        {
+            data = JsonSerializer.Deserialize<ProjectFile>(json, JsonOptions)
+                ?? throw new InvalidDataException("Empty project document.");
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException("This file is not a valid CrypticVideo project.", ex);
+        }
+        Validate(data);
+        return data;
+    }
+
+    public static EditorProject ToModel(ProjectFile data, string projectPath)
+    {
+        Validate(data);
+        var directory = Path.GetDirectoryName(Path.GetFullPath(projectPath))!;
+        var result = new EditorProject
+        {
+            ProjectName = data.ProjectName,
+            PlayheadSeconds = data.PlayheadSeconds,
+            ZoomPixelsPerSecond = data.ZoomPixelsPerSecond
+        };
+
+        foreach (var item in data.Media)
+            result.Media.Add(new MediaAsset
+            {
+                Id = item.Id,
+                FilePath = Path.GetFullPath(Path.IsPathFullyQualified(item.Path)
+                    ? item.Path : Path.Combine(directory, item.Path)),
+                DurationSeconds = item.DurationSeconds,
+                HasVideo = item.HasVideo,
+                HasAudio = item.HasAudio,
+                Width = item.Width,
+                Height = item.Height,
+                FramesPerSecond = item.FramesPerSecond
+            });
+
+        foreach (var item in data.Clips)
+            result.Clips.Add(new TimelineClip
+            {
+                Id = item.Id,
+                Name = item.Name,
+                MediaId = item.MediaId,
+                TrackIndex = item.TrackIndex,
+                Start = item.Start,
+                Duration = item.Duration,
+                SourceIn = item.SourceIn,
+                IsAudio = item.IsAudio,
+                RotationDegrees = item.RotationDegrees,
+                Zoom = item.Zoom,
+                PositionX = item.PositionX,
+                PositionY = item.PositionY,
+                VolumeDb = item.VolumeDb
+            });
+
+        return result;
+    }
+
+    private static string MakePortablePath(string projectDirectory, string mediaPath)
+    {
+        var absolute = Path.GetFullPath(mediaPath);
+        var relative = Path.GetRelativePath(projectDirectory, absolute);
+        // On Windows, files from another volume must retain absolute paths.
+        return Path.IsPathFullyQualified(relative) ? absolute : relative;
+    }
+
+    private static void Validate(ProjectFile data)
+    {
+        if (data.Version != CurrentVersion)
+            throw new InvalidDataException($"Unsupported project version {data.Version}; expected {CurrentVersion}.");
+        if (data.Media is null || data.Clips is null)
+            throw new InvalidDataException("Project media or timeline data is missing.");
+        if (data.Media.Count > 20000 || data.Clips.Count > 100000)
+            throw new InvalidDataException("The project exceeds supported media or clip limits.");
+        if (string.IsNullOrWhiteSpace(data.ProjectName) || data.ProjectName.Length > 512)
+            throw new InvalidDataException("Invalid project name.");
+        if (!ValidNonnegative(data.PlayheadSeconds) || !double.IsFinite(data.ZoomPixelsPerSecond) ||
+            data.ZoomPixelsPerSecond < 8 || data.ZoomPixelsPerSecond > 100)
+            throw new InvalidDataException("Invalid project playhead or timeline zoom.");
+        if (!double.IsFinite(data.LeftDockWidth) || !double.IsFinite(data.RightDockWidth) ||
+            data.LeftDockWidth < 150 || data.RightDockWidth < 150 ||
+            data.LeftDockWidth > 5000 || data.RightDockWidth > 5000)
+            throw new InvalidDataException("Invalid saved workspace width.");
+
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var item in data.Media)
+        {
+            if (string.IsNullOrWhiteSpace(item.Id) || !ids.Add(item.Id) ||
+                string.IsNullOrWhiteSpace(item.Path) ||
+                !ValidPositive(item.DurationSeconds) ||
+                (!item.HasAudio && !item.HasVideo) ||
+                item.Width < 0 || item.Height < 0 ||
+                !ValidNonnegative(item.FramesPerSecond))
+                throw new InvalidDataException("Invalid or duplicated imported media entry.");
+        }
+
+        var clipIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var clip in data.Clips)
+        {
+            if (string.IsNullOrWhiteSpace(clip.Id) || !clipIds.Add(clip.Id) ||
+                string.IsNullOrWhiteSpace(clip.Name) ||
+                clip.TrackIndex is < 0 or > 4 ||
+                !ValidNonnegative(clip.Start) || !ValidPositive(clip.Duration) ||
+                !ValidNonnegative(clip.SourceIn) ||
+                !double.IsFinite(clip.RotationDegrees) || Math.Abs(clip.RotationDegrees) > 180 ||
+                !double.IsFinite(clip.Zoom) || clip.Zoom < 0.25 || clip.Zoom > 4 ||
+                !double.IsFinite(clip.PositionX) || Math.Abs(clip.PositionX) > 960 ||
+                !double.IsFinite(clip.PositionY) || Math.Abs(clip.PositionY) > 540 ||
+                !double.IsFinite(clip.VolumeDb) || clip.VolumeDb < -60 || clip.VolumeDb > 12 ||
+                (!string.IsNullOrEmpty(clip.MediaId) && !ids.Contains(clip.MediaId)))
+                throw new InvalidDataException("Invalid clip entry or broken media reference.");
+        }
+    }
+
+    private static bool ValidNonnegative(double value) => double.IsFinite(value) && value >= 0;
+    private static bool ValidPositive(double value) => double.IsFinite(value) && value > 0;
+}
+
+internal sealed class ProjectFile
+{
+    public int Version { get; set; } = ProjectFileService.CurrentVersion;
+    public string ProjectName { get; set; } = "Untitled Project";
+    public double PlayheadSeconds { get; set; }
+    public double ZoomPixelsPerSecond { get; set; } = 24;
+    public bool MediaInspectorSwapped { get; set; }
+    public double LeftDockWidth { get; set; } = 310;
+    public double RightDockWidth { get; set; } = 290;
+    public List<MediaEntry> Media { get; set; } = new();
+    public List<ClipEntry> Clips { get; set; } = new();
+}
+
+internal sealed class MediaEntry
+{
+    public string Id { get; set; } = "";
+    public string Path { get; set; } = "";
+    public double DurationSeconds { get; set; }
+    public bool HasVideo { get; set; }
+    public bool HasAudio { get; set; }
+    public int Width { get; set; }
+    public int Height { get; set; }
+    public double FramesPerSecond { get; set; }
+}
+
+internal sealed class ClipEntry
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string MediaId { get; set; } = "";
+    public int TrackIndex { get; set; }
+    public double Start { get; set; }
+    public double Duration { get; set; }
+    public double SourceIn { get; set; }
+    public bool IsAudio { get; set; }
+    public double RotationDegrees { get; set; }
+    public double Zoom { get; set; } = 1;
+    public double PositionX { get; set; }
+    public double PositionY { get; set; }
+    public double VolumeDb { get; set; }
+}
