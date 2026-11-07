@@ -72,8 +72,23 @@ public enum AudioTransitionKind
     Crossfade
 }
 
+/// <summary>
+/// How the segment *leaving* a keyframe interpolates toward the following point.
+/// Linear is the default for projects created before visual curve editing.
+/// </summary>
+public enum KeyframeEasing
+{
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+    Hold
+}
+
 /// <summary>Time in seconds relative to the start of the timeline clip.</summary>
-public sealed record ClipKeyframe(ClipKeyframeProperty Property, double Time, double Value);
+public sealed record ClipKeyframe(
+    ClipKeyframeProperty Property, double Time, double Value,
+    KeyframeEasing Easing = KeyframeEasing.Linear);
 
 public sealed class TimelineClip
 {
@@ -104,32 +119,9 @@ public sealed class TimelineClip
     public double AudioFadeOut { get; set; }
     public List<ClipKeyframe> Keyframes { get; } = new();
 
-    public double EffectValue(ClipKeyframeProperty property, double clipTime)
-    {
-        var initial = property switch
-        {
-            ClipKeyframeProperty.Rotation => RotationDegrees,
-            ClipKeyframeProperty.Zoom => Zoom,
-            ClipKeyframeProperty.PositionX => PositionX,
-            ClipKeyframeProperty.PositionY => PositionY,
-            _ => VolumeDb
-        };
-        var frames = Keyframes.Where(k => k.Property == property)
-            .OrderBy(k => k.Time).ToArray();
-        if (frames.Length == 0) return initial;
-        if (clipTime <= frames[0].Time) return frames[0].Value;
-        for (var i = 1; i < frames.Length; i++)
-        {
-            if (clipTime > frames[i].Time) continue;
-            var before = frames[i - 1];
-            var after = frames[i];
-            var span = after.Time - before.Time;
-            if (span <= 1e-9) return after.Value;
-            var fraction = Math.Clamp((clipTime - before.Time) / span, 0, 1);
-            return before.Value + fraction * (after.Value - before.Value);
-        }
-        return frames[^1].Value;
-    }
+    public double EffectValue(ClipKeyframeProperty property, double clipTime) =>
+        ClipKeyframeMath.Evaluate(GetEffects(),
+            Keyframes, property, clipTime);
 
     public ClipEffects GetEffectsAt(double clipTime)
     {
@@ -150,12 +142,44 @@ public sealed class TimelineClip
             EffectPreset, Math.Clamp(opacity, 0, 1));
     }
 
-    public void SetKeyframe(ClipKeyframeProperty property, double time, double value)
+    public void SetKeyframe(ClipKeyframeProperty property, double time, double value,
+        KeyframeEasing? easing = null)
     {
         time = Math.Clamp(time, 0, Duration);
-        Keyframes.RemoveAll(k => k.Property == property && Math.Abs(k.Time - time) < 1.0 / 60);
-        Keyframes.Add(new ClipKeyframe(property, time, value));
+        var existing = Keyframes.FirstOrDefault(k => k.Property == property &&
+            Math.Abs(k.Time - time) < 1.0 / 60);
+        if (existing is not null) Keyframes.Remove(existing);
+        Keyframes.Add(new ClipKeyframe(property, time,
+            ClipKeyframeMath.ClampValue(property, value),
+            easing ?? existing?.Easing ?? KeyframeEasing.Linear));
         Keyframes.Sort((a, b) => a.Time.CompareTo(b.Time));
+    }
+
+    /// <summary>Moves one point without crossing another keyframe of the
+    /// same property; preserves outgoing easing and the other properties.</summary>
+    public ClipKeyframe MoveKeyframe(ClipKeyframe point, double newTime, double newValue,
+        int framesPerSecond = 30)
+    {
+        if (!Keyframes.Contains(point)) return point;
+        var neighbours = Keyframes.Where(k => k.Property == point.Property &&
+            !ReferenceEquals(k, point) && k != point).OrderBy(k => k.Time).ToArray();
+        var frame = 1.0 / Math.Max(1, framesPerSecond);
+        var previous = neighbours.LastOrDefault(k => k.Time < point.Time);
+        var next = neighbours.FirstOrDefault(k => k.Time > point.Time);
+        var minimum = previous is null ? 0 : previous.Time + frame;
+        var maximum = next is null ? Duration : next.Time - frame;
+        var time = Math.Round(Math.Clamp(newTime, minimum, Math.Max(minimum, maximum)) *
+            framesPerSecond) / framesPerSecond;
+        time = Math.Clamp(time, minimum, Math.Max(minimum, maximum));
+        var moved = point with
+        {
+            Time = time,
+            Value = ClipKeyframeMath.ClampValue(point.Property, newValue)
+        };
+        Keyframes.Remove(point);
+        Keyframes.Add(moved);
+        Keyframes.Sort((a, b) => a.Time.CompareTo(b.Time));
+        return moved;
     }
 
     public bool RemoveKeyframe(ClipKeyframeProperty property, double time) =>
@@ -211,18 +235,14 @@ public sealed class TimelineClip
     /// right-hand keyframes to their new clip-relative time origin.</summary>
     public void KeepKeyframesInRange(double from, double to)
     {
-        var valuesAtStart = Enum.GetValues<ClipKeyframeProperty>()
-            .Where(p => Keyframes.Any(k => k.Property == p))
-            .ToDictionary(p => p, p => EffectValue(p, from));
-        var valuesAtEnd = Enum.GetValues<ClipKeyframeProperty>()
-            .Where(p => Keyframes.Any(k => k.Property == p))
-            .ToDictionary(p => p, p => EffectValue(p, to));
-        var selected = Keyframes.Where(k => k.Time >= from && k.Time <= to)
-            .Select(k => k with { Time = k.Time - from }).ToArray();
+        var original = Keyframes.ToArray();
+        var effects = GetEffects();
+        var rebased = Enum.GetValues<ClipKeyframeProperty>()
+            .SelectMany(property => ClipKeyframeMath.CropAndRebase(
+                effects, original, property, from, to))
+            .OrderBy(k => k.Time).ToArray();
         Keyframes.Clear();
-        Keyframes.AddRange(selected);
-        foreach (var (property, value) in valuesAtStart) SetKeyframe(property, 0, value);
-        foreach (var (property, value) in valuesAtEnd) SetKeyframe(property, to - from, value);
+        Keyframes.AddRange(rebased);
     }
 }
 

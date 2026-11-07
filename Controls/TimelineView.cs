@@ -30,13 +30,19 @@ public class TimelineView : Control
     private readonly IBrush _titleBackdrop = Brush.Parse("#BA101824");
     private readonly IBrush _keyframeBrush = Brush.Parse("#FDD36C");
     private readonly IBrush _fadeBrush = Brush.Parse("#44577EAA");
+    private readonly IBrush _fadeHandleBrush = Brush.Parse("#A3C9FF");
     private double _viewportLeft;
     private double _viewportWidth = 1200;
     private const double TrimHandlePixels = 10;
-    private enum Gesture { None, Playhead, Move, TrimStart, TrimEnd }
+    private enum Gesture
+    {
+        None, Playhead, Move, TrimStart, TrimEnd,
+        Keyframe, TransitionIn, TransitionOut
+    }
     private Gesture _gesture;
     private Point _dragOrigin;
     private TimelineClip? _activeClip;
+    private ClipKeyframe? _draggingKeyframe;
     private readonly HashSet<string> _selected = new(StringComparer.Ordinal);
     private Dictionary<string, (double Start, double Duration, double SourceIn, int Track)> _original = new();
     private bool _editChanged;
@@ -52,9 +58,12 @@ public class TimelineView : Control
     public string? SelectedClipId { get; private set; }
     public IReadOnlyCollection<string> SelectedClipIds => _selected;
     public bool SnappingEnabled { get; set; } = true;
+    public ClipKeyframeProperty ActiveKeyframeProperty { get; set; } = ClipKeyframeProperty.Rotation;
+    public event Action<ClipKeyframeProperty, double>? KeyframeActivated;
     public event Action? SelectionChanged;
     public event Action? PlayheadChanged;
     public event Action? ClipMoved;
+    public event Action<TimelineClip>? AnimationDragChanged;
     public event Action? ZoomChanged;
     public event Action? EditStarting;
     public event Action? EditCompleted;
@@ -171,19 +180,50 @@ public class TimelineView : Control
                 if (transitionActive)
                 {
                     if (fadeIn > 0)
+                    {
+                        var incomingWidth = Math.Min(w, fadeIn * Pps);
                         context.FillRectangle(_fadeBrush,
-                            new Rect(x, y + 22, Math.Min(w, fadeIn * Pps), TrackHeight - 36));
+                            new Rect(x, y + 22, incomingWidth, TrackHeight - 36));
+                        context.DrawLine(new Pen(_fadeHandleBrush, 1.2),
+                            new Point(x, y + TrackHeight - 16),
+                            new Point(x + incomingWidth, y + 22));
+                    }
                     if (fadeOut > 0)
+                    {
+                        var outgoingWidth = Math.Min(w, fadeOut * Pps);
                         context.FillRectangle(_fadeBrush,
-                            new Rect(Math.Max(x, x + w - fadeOut * Pps), y + 22,
-                                Math.Min(w, fadeOut * Pps), TrackHeight - 36));
+                            new Rect(x + w - outgoingWidth, y + 22,
+                                outgoingWidth, TrackHeight - 36));
+                        context.DrawLine(new Pen(_fadeHandleBrush, 1.2),
+                            new Point(x + w - outgoingWidth, y + 22),
+                            new Point(x + w, y + TrackHeight - 16));
+                    }
                 }
-                foreach (var keyframe in clip.Keyframes)
+                // The inspector's active property decides which keyframe
+                // lane is editable. Diamonds stay large enough to grab at
+                // the default 24px/second zoom.
+                foreach (var keyframe in clip.Keyframes.Where(k =>
+                    k.Property == ActiveKeyframeProperty))
                 {
                     var keyframeX = XAt(clip.Start + keyframe.Time);
                     if (keyframeX < viewLeft || keyframeX > viewRight) continue;
-                    context.FillRectangle(_keyframeBrush, new Rect(keyframeX - 2.5,
-                        y + TrackHeight - 26, 5, 5));
+                    var markerY = y + TrackHeight - 25;
+                    var diamond = Geometry.Parse(FormattableString.Invariant(
+                        $"M {keyframeX:0.###},{markerY - 5:0.###} L {keyframeX + 5:0.###},{markerY:0.###} L {keyframeX:0.###},{markerY + 5:0.###} L {keyframeX - 5:0.###},{markerY:0.###} Z"));
+                    context.DrawGeometry(_keyframeBrush, new Pen(_border, 1), diamond);
+                }
+
+                if (_selected.Contains(clip.Id) && w >= 28)
+                {
+                    // Grab near the top third to adjust fade length. The
+                    // middle of either clip edge remains the trim handle.
+                    var handleY = y + 25;
+                    var incomingX = x + (transitionActive ? fadeIn : 0) * Pps;
+                    var outgoingX = x + w - (transitionActive ? fadeOut : 0) * Pps;
+                    context.FillRectangle(_fadeHandleBrush,
+                        new Rect(incomingX - 4, handleY - 4, 8, 8));
+                    context.FillRectangle(_fadeHandleBrush,
+                        new Rect(outgoingX - 4, handleY - 4, 8, 8));
                 }
 
                 if (w > 42)
@@ -468,6 +508,34 @@ public class TimelineView : Control
         InvalidateVisual();
     }
 
+    private ClipKeyframe? HitKeyframe(TimelineClip clip, Point pointer)
+    {
+        var markerY = RulerHeight + clip.TrackIndex * TrackHeight + 7 +
+            TrackHeight - 25;
+        if (Math.Abs(pointer.Y - markerY) > 8) return null;
+        return clip.Keyframes.Where(k => k.Property == ActiveKeyframeProperty)
+            .OrderBy(k => Math.Abs(XAt(clip.Start + k.Time) - pointer.X))
+            .FirstOrDefault(k => Math.Abs(XAt(clip.Start + k.Time) - pointer.X) <= 9);
+    }
+
+    private Gesture HitTransitionHandle(TimelineClip clip, Point pointer)
+    {
+        var clipY = RulerHeight + clip.TrackIndex * TrackHeight + 7;
+        if (Math.Abs(pointer.Y - (clipY + 25)) > 7 ||
+            clip.Duration * Pps < 28) return Gesture.None;
+        var start = XAt(clip.Start);
+        var end = XAt(clip.Start + clip.Duration);
+        var active = clip.IsAudio
+            ? clip.AudioTransition != AudioTransitionKind.None
+            : clip.VideoTransition != VideoTransitionKind.None;
+        var fadeIn = active ? (clip.IsAudio ? clip.AudioFadeIn : clip.VideoFadeIn) : 0;
+        var fadeOut = active ? (clip.IsAudio ? clip.AudioFadeOut : clip.VideoFadeOut) : 0;
+        var incoming = Math.Abs(pointer.X - (start + fadeIn * Pps));
+        var outgoing = Math.Abs(pointer.X - (end - fadeOut * Pps));
+        if (Math.Min(incoming, outgoing) > 9) return Gesture.None;
+        return incoming <= outgoing ? Gesture.TransitionIn : Gesture.TransitionOut;
+    }
+
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
         base.OnPointerPressed(e);
@@ -476,6 +544,7 @@ public class TimelineView : Control
         var point = e.GetPosition(this);
         _dragOrigin = point;
         _activeClip = null;
+        _draggingKeyframe = null;
         _gesture = Gesture.None;
         _snapGuideTime = null;
         if (point.X >= HeaderWidth && point.Y >= RulerHeight &&
@@ -490,19 +559,38 @@ public class TimelineView : Control
         {
             SelectClick(clip, e.KeyModifiers);
             if ((e.KeyModifiers & (KeyModifiers.Control | KeyModifiers.Shift)) != 0) return;
-            var left = XAt(clip.Start);
-            var right = XAt(clip.Start + clip.Duration);
-            _gesture = Math.Abs(point.X - left) <= TrimHandlePixels ? Gesture.TrimStart :
-                Math.Abs(point.X - right) <= TrimHandlePixels ? Gesture.TrimEnd :
-                Gesture.Move;
-            var group = _gesture == Gesture.Move
-                ? TimelineEditing.WithLinkedClips(Project, _selected)
-                : Linked(clip);
-            _original = group.ToDictionary(c => c.Id,
-                c => (c.Start, c.Duration, c.SourceIn, c.TrackIndex));
+            _draggingKeyframe = HitKeyframe(clip, point);
+            if (_draggingKeyframe is { } selectedKeyframe)
+            {
+                _gesture = Gesture.Keyframe;
+                EditStarting?.Invoke();
+                KeyframeActivated?.Invoke(selectedKeyframe.Property,
+                    clip.Start + selectedKeyframe.Time);
+            }
+            else
+            {
+                _gesture = HitTransitionHandle(clip, point);
+                if (_gesture == Gesture.None)
+                {
+                    var left = XAt(clip.Start);
+                    var right = XAt(clip.Start + clip.Duration);
+                    _gesture = Math.Abs(point.X - left) <= TrimHandlePixels ? Gesture.TrimStart :
+                        Math.Abs(point.X - right) <= TrimHandlePixels ? Gesture.TrimEnd :
+                        Gesture.Move;
+                }
+                IReadOnlyList<TimelineClip> group;
+                if (_gesture == Gesture.Move)
+                    group = TimelineEditing.WithLinkedClips(Project, _selected);
+                else if (_gesture is Gesture.TrimStart or Gesture.TrimEnd)
+                    group = Linked(clip);
+                else
+                    group = new[] { clip };
+                _original = group.ToDictionary(c => c.Id,
+                    c => (c.Start, c.Duration, c.SourceIn, c.TrackIndex));
+                EditStarting?.Invoke();
+            }
             _editChanged = false;
             _gestureWasEditing = true;
-            EditStarting?.Invoke();
         }
         else if (point.X >= HeaderWidth)
         {
@@ -543,8 +631,60 @@ public class TimelineView : Control
             UpdatePlayhead(point.X, e.KeyModifiers);
             return;
         }
-        if (_activeClip is null || !_original.TryGetValue(_activeClip.Id, out var active))
+        if (_activeClip is null) return;
+        if (_gesture == Gesture.Keyframe && _draggingKeyframe is { } keyframe)
+        {
+            var proposedTime = TimeAt(point.X) - _activeClip.Start;
+            var updated = _activeClip.MoveKeyframe(keyframe, proposedTime,
+                keyframe.Value, Project.FrameRate);
+            _draggingKeyframe = updated;
+            var moved = updated != keyframe;
+            _editChanged |= moved;
+            if (moved) AnimationDragChanged?.Invoke(_activeClip);
+            InvalidateVisual();
             return;
+        }
+        if (_gesture is Gesture.TransitionIn or Gesture.TransitionOut)
+        {
+            var clip = _activeClip;
+            var beforeIn = clip.IsAudio ? clip.AudioFadeIn : clip.VideoFadeIn;
+            var beforeOut = clip.IsAudio ? clip.AudioFadeOut : clip.VideoFadeOut;
+            var transitionFrame = TimelineEditing.Frame(Project);
+            var candidate = _gesture == Gesture.TransitionIn
+                ? TimeAt(point.X) - clip.Start
+                : clip.Start + clip.Duration - TimeAt(point.X);
+            var seconds = Math.Clamp(Math.Round(candidate / transitionFrame) *
+                transitionFrame, 0, clip.Duration);
+            if (clip.IsAudio)
+            {
+                if (_gesture == Gesture.TransitionIn)
+                    clip.AudioFadeIn = Math.Min(seconds, clip.Duration - clip.AudioFadeOut);
+                else
+                    clip.AudioFadeOut = Math.Min(seconds, clip.Duration - clip.AudioFadeIn);
+                if (clip.AudioFadeIn + clip.AudioFadeOut > 0 &&
+                    clip.AudioTransition == AudioTransitionKind.None)
+                    clip.AudioTransition = AudioTransitionKind.Crossfade;
+            }
+            else
+            {
+                if (_gesture == Gesture.TransitionIn)
+                    clip.VideoFadeIn = Math.Min(seconds, clip.Duration - clip.VideoFadeOut);
+                else
+                    clip.VideoFadeOut = Math.Min(seconds, clip.Duration - clip.VideoFadeIn);
+                if (clip.VideoFadeIn + clip.VideoFadeOut > 0 &&
+                    clip.VideoTransition == VideoTransitionKind.None)
+                    clip.VideoTransition = VideoTransitionKind.Dissolve;
+            }
+            var changedFade = Math.Abs(beforeIn -
+                (clip.IsAudio ? clip.AudioFadeIn : clip.VideoFadeIn)) > .0001 ||
+                Math.Abs(beforeOut -
+                (clip.IsAudio ? clip.AudioFadeOut : clip.VideoFadeOut)) > .0001;
+            _editChanged |= changedFade;
+            if (changedFade) AnimationDragChanged?.Invoke(clip);
+            InvalidateVisual();
+            return;
+        }
+        if (!_original.TryGetValue(_activeClip.Id, out var active)) return;
         var delta = (point.X - _dragOrigin.X) / Pps;
         var snap = SnappingEnabled && (e.KeyModifiers & KeyModifiers.Shift) == 0;
         var excluded = _original.Keys;
@@ -651,8 +791,9 @@ public class TimelineView : Control
 
     private void FinishGesture()
     {
-        var changed = (_gesture is Gesture.Move or Gesture.TrimStart or Gesture.TrimEnd) &&
-                      _editChanged;
+        var changed = (_gesture is Gesture.Move or Gesture.TrimStart or Gesture.TrimEnd
+            or Gesture.Keyframe or Gesture.TransitionIn or Gesture.TransitionOut) &&
+            _editChanged;
         if (changed && (_gesture is Gesture.TrimStart or Gesture.TrimEnd) &&
             Project is not null)
         {
@@ -666,6 +807,7 @@ public class TimelineView : Control
         }
         _gesture = Gesture.None;
         _activeClip = null;
+        _draggingKeyframe = null;
         _original.Clear();
         _snapGuideTime = null;
         _editChanged = false;

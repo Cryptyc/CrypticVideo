@@ -1,4 +1,4 @@
-# CrypticVideo — proxy editing and playback performance milestone 0.10.0
+# CrypticVideo — visual transitions and keyframe curves milestone 0.11.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
@@ -103,6 +103,90 @@ ffprobe-checked for stream compatibility and duration before accepting it.
    project should remain untouched.
 9. Simulate a failed save (e.g. read-only folder); the previous project file
    should remain readable.
+
+## Visual transitions and keyframe curve editor (0.11)
+
+CrypticVideo now supports **direct manipulation** of fades and animation
+points instead of requiring numeric property entry for every change.
+
+**Timeline transition handles:** Select a video or audio clip. Small **blue
+square handles** appear at the start and end of its transition regions, near
+the upper third of the clip. Drag an incoming handle to the right to lengthen
+the fade-in; drag the outgoing handle left to lengthen fade-out. Drag the
+handle back to the edge to reduce the duration to zero. If a clip doesn't
+yet have a transition, the first drag creates a **Cross dissolve** (video)
+or **Crossfade** (audio). Existing transition types such as Fade through
+black remain intact. These handles occupy a different vertical area from
+the clip's usual trimming handles. Fade lengths may extend up to the
+available clip duration, and the inspector slider maxima update accordingly.
+
+**Timeline keyframes:** Choose an animated property under **ANIMATION
+KEYFRAMES** in Clip Effects. Gold **diamond markers** for that property
+appear on the clips. Drag a diamond horizontally to move it by sequence
+frames, without moving other properties, crossing a neighbouring point,
+or changing the original value. Clicking a diamond selects its time
+on the playhead and exposes its outgoing easing in the inspector.
+
+**Animation graph:** Below the keyframe buttons, the interactive graph
+shows the selected property's value over the clip's full duration.
+Click to seek, **double-click to create a new point**, or drag a gold dot
+horizontally *and* vertically to adjust both timing and value. The graph
+uses that property's supported limits (e.g. Zoom 0.25–4× or Volume
+−60 to +12 dB); the time axis is clip-relative.
+
+**Easing modes:** Select a keyframe at the playhead and choose its
+*outgoing* interpolation: **Linear**, **Ease in**, **Ease out**,
+**Ease in + out**, or **Hold**. Hold maintains the current value until
+the next point, where it switches immediately. Ease modes have
+deterministic polynomial curves and work for rotation, zoom, position
+and volume. The selected easing is used by the C# inspector, the
+animation graph, the **live FFmpeg preview**, and **MP4 export**.
+Windowed playback seeks keep the correct easing phase, including when
+the playhead lands between points.
+
+One drag is one Undo/Redo transaction. Easing, graph edits and transition
+durations persist in the same `.crypticvideo` project format; older
+projects with no easing field load as Linear. When a non-linear curve
+is trimmed or split partway through a segment, the clipped portion is
+reconstructed from a small bounded number of frame-aligned points to
+preserve its rendered shape.
+
+**Scope:** This milestone supplies standard easing *presets*, not arbitrary
+cubic Bézier tangent handles; the graph uses fixed value-axis limits.
+To crossfade, the two source clips must still overlap. Only properties
+that already support keyframes (rotation, zoom, position and volume) are
+animated; effect preset selection and opacity are still static.
+
+### Manual Windows visual editing checks
+
+1. Select a video clip with no transition. Drag its blue leading fade
+   square inward. Verify a Cross dissolve is created and that V1 shows
+   through an overlapping V2 clip. Drag the trailing handle; check the
+   inspector's transition sliders show matching seconds.
+2. Repeat on A1/A2, applying two overlapping audio fades. Export and
+   check there is a smooth audible crossfade rather than hard cuts.
+3. Create Rotation keyframes at 0s and 2s, choose Ease in + out for the
+   first point, and verify the graph's S-curve. Scrub, play and export;
+   check their values agree at 0.5s, 1s and 1.5s.
+4. Change easing to Hold; verify an instantaneous jump at the second
+   point in the graph, paused preview and exported video/audio.
+5. Move an existing diamond on the timeline. Verify its time snaps to
+   the 30fps sequence frame, can't cross another point, and changes
+   no other property or linked-clip timing.
+6. Move a graph dot horizontally and vertically, double-click to add a
+   point, change easing and undo each action. Ensure each drag produces
+   exactly one history entry.
+7. Split/trim an eased segment, save/reopen the project, and compare the
+   animation curve before and after. Test both a clipped first segment
+   and a clipped last segment.
+8. Test a volume animation on an audio-only clip and play from the
+   middle of an ease segment. Confirm audio is smoothly modulated, and
+   MP4 export retains the same envelope.
+9. Try different timeline zoom levels, proxy Auto/Off and GPU Auto/Off.
+   Keyframe handles and transition durations should remain editable.
+10. Open a project created with version 0.10 (without an easing field):
+    keyframes should load with Linear interpolation and no project
+    schema upgrade is required.
 
 ## Proxy editing and playback performance (0.10)
 
@@ -297,13 +381,15 @@ Select a timeline clip to open its **Clip Effects** panel. This milestone adds:
   and hold their first/last value outside the animated interval. Use Remove to
   delete the keyframe at the playhead or ◀/▶ to jump between keyframes.
 - **Video transitions:** None, **Cross dissolve** and **Fade through black**,
-  with independently adjustable fade-in/fade-out lengths (0–3 seconds).
+  with independently adjustable fade-in/fade-out lengths, including draggable
+  handles directly on selected timeline clips.
   Dissolve changes clip alpha to reveal the video layer below it; where there
   is no overlapping layer it dissolves to/from the black timeline canvas.
   Fade through black changes the clip picture itself, so underlying video
   remains covered by black during its fade.
 - **Audio transitions:** None, Fade to/from silence and Crossfade (overlap),
-  with adjustable in/out duration. Overlapping audio clips are mixed with
+  with adjustable in/out duration (including timeline handles).
+  Overlapping audio clips are mixed with
   their individual volume envelopes. For a proper crossfade, two clips must
   **overlap on the timeline** for the fade interval. Without overlap, the
   fade still works but passes through silence.
