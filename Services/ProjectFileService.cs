@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 1;
+    public const int CurrentVersion = 2;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -37,6 +37,8 @@ internal static class ProjectFileService
             ProjectName = project.ProjectName,
             PlayheadSeconds = project.PlayheadSeconds,
             ZoomPixelsPerSecond = project.ZoomPixelsPerSecond,
+            AudioTracks = project.AudioTracks.ToList(),
+            MasterAudio = project.MasterAudio,
             MediaInspectorSwapped = swapped,
             LeftDockWidth = Math.Clamp(leftWidth, 150, 5000),
             RightDockWidth = Math.Clamp(rightWidth, 150, 5000),
@@ -137,7 +139,10 @@ internal static class ProjectFileService
         {
             ProjectName = data.ProjectName,
             PlayheadSeconds = data.PlayheadSeconds,
-            ZoomPixelsPerSecond = data.ZoomPixelsPerSecond
+            ZoomPixelsPerSecond = data.ZoomPixelsPerSecond,
+            AudioTracks = (data.AudioTracks ?? Enumerable.Range(0, 5)
+                .Select(_ => new AudioTrackSettings()).ToList()).ToArray(),
+            MasterAudio = data.MasterAudio ?? new MasterAudioSettings()
         };
 
         foreach (var item in data.Media)
@@ -200,8 +205,8 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version != CurrentVersion)
-            throw new InvalidDataException($"Unsupported project version {data.Version}; expected {CurrentVersion}.");
+        if (data.Version is not (1 or CurrentVersion))
+            throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1 or {CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
         if (data.Media.Count > 20000 || data.Clips.Count > 100000)
@@ -215,6 +220,19 @@ internal static class ProjectFileService
             data.LeftDockWidth < 150 || data.RightDockWidth < 150 ||
             data.LeftDockWidth > 5000 || data.RightDockWidth > 5000)
             throw new InvalidDataException("Invalid saved workspace width.");
+
+        if (data.AudioTracks is null || data.AudioTracks.Count != 5 ||
+            data.AudioTracks.Any(s => s is null ||
+                !InRange(s.GainDb, -60, 12) || !InRange(s.Pan, -1, 1) ||
+                !InRange(s.EqLowDb, -15, 15) || !InRange(s.EqMidDb, -15, 15) ||
+                !InRange(s.EqHighDb, -15, 15) ||
+                !InRange(s.CompressorThresholdDb, -48, 0) ||
+                !InRange(s.CompressorRatio, 1, 10) ||
+                !InRange(s.NoiseReductionDb, 0, 30)) ||
+            data.MasterAudio is not { } master ||
+            !InRange(master.GainDb, -24, 12) ||
+            !InRange(master.LimiterCeilingDb, -12, 0))
+            throw new InvalidDataException("Invalid audio mixer settings.");
 
         var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in data.Media)
@@ -294,6 +312,8 @@ internal static class ProjectFileService
         }
     }
 
+    private static bool InRange(double value, double min, double max) =>
+        double.IsFinite(value) && value >= min && value <= max;
     private static bool ValidNonnegative(double value) => double.IsFinite(value) && value >= 0;
     private static bool ValidPositive(double value) => double.IsFinite(value) && value > 0;
 }
@@ -307,6 +327,9 @@ internal sealed class ProjectFile
     public bool MediaInspectorSwapped { get; set; }
     public double LeftDockWidth { get; set; } = 310;
     public double RightDockWidth { get; set; } = 290;
+    public List<AudioTrackSettings> AudioTracks { get; set; } =
+        Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToList();
+    public MasterAudioSettings MasterAudio { get; set; } = new();
     public List<MediaEntry> Media { get; set; } = new();
     public List<ClipEntry> Clips { get; set; } = new();
 }

@@ -70,7 +70,8 @@ internal static class TimelinePreviewGraph
             });
         }
 
-        return new RenderSequence(clips, duration, sequence.FramesPerSecond);
+        return new RenderSequence(clips, duration, sequence.FramesPerSecond,
+            sequence.AudioTracks, sequence.MasterAudio);
     }
 
     private static (double In, double Out, double Lead, double? OutAt)

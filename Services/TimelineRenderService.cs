@@ -21,7 +21,9 @@ internal sealed record RenderClip(
 /// while a user trims or moves clips during the export process.
 /// </summary>
 internal sealed record RenderSequence(IReadOnlyList<RenderClip> Clips,
-    double DurationSeconds, int FramesPerSecond);
+    double DurationSeconds, int FramesPerSecond,
+    IReadOnlyList<AudioTrackSettings>? AudioTracks = null,
+    MasterAudioSettings? MasterAudio = null);
 
 internal sealed record ExportEncoder(string Name, string Label)
 {
@@ -120,7 +122,8 @@ internal static class TimelineRenderService
         var duration = clips.Max(c => c.Start + c.Duration);
         if (!double.IsFinite(duration) || duration <= 0 || duration > 24 * 3600)
             throw new InvalidOperationException("Timeline export duration must be between 0 and 24 hours.");
-        return new RenderSequence(clips.ToArray(), duration, project.FrameRate);
+        return new RenderSequence(clips.ToArray(), duration, project.FrameRate,
+            project.AudioTracks.ToArray(), project.MasterAudio);
     }
 
     public static async Task<IReadOnlyList<ExportEncoder>> DetectEncodersAsync(
@@ -272,62 +275,76 @@ internal static class TimelineRenderService
 
         if (includeAudio)
         {
-        // Linked pairs must not play their source audio twice. If a video has
-        // a linked audio clip, only that A1/A2 clip contributes to the mix.
-        // Legacy/unlinked video clips still export their embedded source audio.
-        var audio = sequence.Clips.Select((clip, index) => (clip, index))
-            .Where(item => item.clip.HasAudio && (
-                item.clip.IsAudio ||
-                string.IsNullOrEmpty(item.clip.LinkGroupId) ||
-                !sequence.Clips.Any(other => other.IsAudio &&
-                    other.LinkGroupId == item.clip.LinkGroupId)))
-            .ToArray();
-
-        for (var n = 0; n < audio.Length; n++)
-        {
-            var (clip, index) = audio[n];
-            var delayMs = Math.Max(0L, (long)Math.Round(clip.Start * 1000));
-            output.Append($"[{index}:a:0]atrim=duration={Number(clip.Duration)},asetpts=PTS-STARTPTS,");
-            output.Append($"aresample=48000,aformat=channel_layouts=stereo,");
-            var gain = ClipEffectFilterBuilder.VolumeExpression(clip.Effects, clip.Keyframes);
-            output.Append($"volume={gain}:eval=frame,");
-            if (clip.AudioTransition != AudioTransitionKind.None)
+            // Linked video/audio clips contribute only the linked audio clip.
+            // Every other audio-bearing source feeds its assigned track bus.
+            var audio = sequence.Clips.Select((clip, index) => (clip, index))
+                .Where(item => item.clip.HasAudio && (
+                    item.clip.IsAudio ||
+                    string.IsNullOrEmpty(item.clip.LinkGroupId) ||
+                    !sequence.Clips.Any(other => other.IsAudio &&
+                        other.LinkGroupId == item.clip.LinkGroupId)))
+                .ToArray();
+            for (var n = 0; n < audio.Length; n++)
             {
-                var inSeconds = Math.Max(0, clip.AudioFadeIn);
-                var outSeconds = Math.Max(0, clip.AudioFadeOut);
-                if (clip.AudioFadeLead > 0)
+                var (clip, index) = audio[n];
+                var delayMs = Math.Max(0L, (long)Math.Round(clip.Start * 1000));
+                output.Append($"[{index}:a:0]atrim=duration={Number(clip.Duration)},asetpts=PTS-STARTPTS,");
+                output.Append("aresample=48000,aformat=channel_layouts=stereo,");
+                var gain = ClipEffectFilterBuilder.VolumeExpression(clip.Effects, clip.Keyframes);
+                output.Append($"volume={gain}:eval=frame,");
+                if (clip.AudioTransition != AudioTransitionKind.None)
                 {
-                    output.Append($"adelay={Number(Math.Round(clip.AudioFadeLead * 1000))}:all=1,");
+                    var inSeconds = Math.Max(0, clip.AudioFadeIn);
+                    var outSeconds = Math.Max(0, clip.AudioFadeOut);
+                    if (clip.AudioFadeLead > 0)
+                        output.Append($"adelay={Number(Math.Round(clip.AudioFadeLead * 1000))}:all=1,");
+                    if (inSeconds > 0)
+                        output.Append($"afade=t=in:st=0:d={Number(inSeconds)},");
+                    if (outSeconds > 0)
+                        output.Append($"afade=t=out:st={Number(clip.AudioFadeOutAt ?? (clip.Duration - outSeconds))}:d={Number(outSeconds)},");
+                    if (clip.AudioFadeLead > 0)
+                        output.Append($"atrim=start={Number(clip.AudioFadeLead)}:duration={Number(clip.Duration)},asetpts=PTS-STARTPTS,");
                 }
-                if (inSeconds > 0)
-                    output.Append($"afade=t=in:st=0:d={Number(inSeconds)},");
-                if (outSeconds > 0)
-                    output.Append($"afade=t=out:st={Number(clip.AudioFadeOutAt ?? (clip.Duration - outSeconds))}:d={Number(outSeconds)},");
-                if (clip.AudioFadeLead > 0)
-                    output.Append($"atrim=start={Number(clip.AudioFadeLead)}:duration={Number(clip.Duration)},asetpts=PTS-STARTPTS,");
+                output.Append($"adelay={delayMs}:all=1[audio{n}];");
             }
-            output.Append($"adelay={delayMs}:all=1[audio{n}];");
-        }
-        if (audio.Length > 1)
-        {
-            for (var i = 0; i < audio.Length; i++) output.Append($"[audio{i}]");
-            output.Append($"amix=inputs={audio.Length}:duration=longest:normalize=0,");
-            output.Append($"alimiter=limit=0.95:level=0:latency=1,");
-            if (padAudio) output.Append($"apad=pad_dur={seconds},");
-            output.Append($"atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
-        }
-        else if (audio.Length == 1)
-        {
-            output.Append($"[audio0]alimiter=limit=0.95:level=0:latency=1,");
-            if (padAudio) output.Append($"apad=pad_dur={seconds},");
-            output.Append($"atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
-        }
-        else if (padAudio)
-        {
-            output.Append($"anullsrc=r=48000:cl=stereo,atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
-        }
-        else if (output.Length > 0 && output[^1] == ';')
-            output.Length--;
+
+            var settingsByTrack = sequence.AudioTracks;
+            AudioTrackSettings Strip(int track) => settingsByTrack is not null &&
+                track < settingsByTrack.Count ? settingsByTrack[track] : new AudioTrackSettings();
+            var anySolo = Enumerable.Range(0, 5).Any(i => Strip(i).Solo);
+            var buses = new List<string>();
+            foreach (var group in audio.Select((item, n) => (item.clip.TrackIndex, n))
+                         .GroupBy(item => item.TrackIndex).OrderBy(group => group.Key))
+            {
+                var strip = Strip(group.Key);
+                if (strip.Mute || (anySolo && !strip.Solo)) continue;
+                var members = group.ToArray();
+                foreach (var member in members)
+                    output.Append($"[audio{member.n}]");
+                if (members.Length > 1)
+                    output.Append($"amix=inputs={members.Length}:duration=longest:normalize=0,");
+                output.Append(AudioMixerFilterBuilder.TrackFilters(strip));
+                output.Append($"[track{group.Key}];");
+                buses.Add($"[track{group.Key}]");
+            }
+
+            if (buses.Count == 0)
+            {
+                // Muting all tracks must produce silence, not an invalid
+                // unmapped [aout] when there are still audio-bearing inputs.
+                if (padAudio || audio.Length > 0)
+                    output.Append($"anullsrc=r=48000:cl=stereo,atrim=duration={seconds},asetpts=PTS-STARTPTS[aout];");
+            }
+            else
+            {
+                foreach (var bus in buses) output.Append(bus);
+                if (buses.Count > 1)
+                    output.Append($"amix=inputs={buses.Count}:duration=longest:normalize=0,");
+                output.Append(AudioMixerFilterBuilder.MasterFilters(
+                    sequence.MasterAudio ?? new MasterAudioSettings()));
+                if (padAudio) output.Append($"apad=pad_dur={seconds},");
+                output.Append($"atrim=duration={seconds},asetpts=PTS-STARTPTS[aout];");
+            }
         }
         return output.ToString().TrimEnd(';');
     }
