@@ -21,6 +21,11 @@ namespace CrypticVideo;
 public partial class MainWindow : Window
 {
     private EditorProject _project = new();
+    private readonly TimelineEditHistory _editHistory = new();
+    private TimelineState? _pendingEdit;
+    private TimelineClipState[] _clipClipboard = Array.Empty<TimelineClipState>();
+    private bool _replayingEdit;
+    private readonly DispatcherTimer _effectHistoryTimer = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private string? _projectPath;
     private bool _dirty;
     private bool _loadingProject;
@@ -65,10 +70,13 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         Timeline.Project = _project;
-        Timeline.SelectionChanged += UpdateInspector;
+        Timeline.SelectionChanged += OnTimelineSelectionChanged;
         Timeline.PlayheadChanged += OnTimelineSeek;
         Timeline.MediaDropped += OnMediaDropped;
-        Timeline.ClipMoved += MarkDirty;
+        Timeline.EditStarting += BeginEdit;
+        Timeline.EditCompleted += CommitEdit;
+        Timeline.ClipMoved += OnTimelineGeometryChanged;
+        Timeline.MediaDropStarting += BeginEdit;
         Timeline.ZoomChanged += MarkDirty;
         DragDrop.SetAllowDrop(this, true);
         DragDrop.AddDragOverHandler(this, ExplorerDragOver);
@@ -92,10 +100,16 @@ public partial class MainWindow : Window
         Opened += async (_, _) => await TryRecoverUntitledAsync();
         _autosaveTimer.Tick += async (_, _) => await AutosaveAsync();
         _autosaveTimer.Start();
+        _effectHistoryTimer.Tick += (_, _) =>
+        {
+            _effectHistoryTimer.Stop();
+            CommitEdit();
+        };
         Closed += (_, _) =>
         {
             _closing = true;
             _autosaveTimer.Stop();
+            _effectHistoryTimer.Stop();
             SetExplorerDropHighlight(false);
             _seekCancellation?.Cancel();
             _effectRefreshCancellation?.Cancel();
@@ -124,7 +138,7 @@ public partial class MainWindow : Window
     {
         Timeline.Refresh();
         UpdateInspector();
-        MarkDirty();
+        if (!_replayingEdit) MarkDirty();
     }
 
     private void ProjectMediaChanged(object? sender, NotifyCollectionChangedEventArgs e)
@@ -309,6 +323,10 @@ public partial class MainWindow : Window
     private void ApplyProject(EditorProject loaded, string? path, bool swapped,
         double leftWidth, double rightWidth, bool isRecovery)
     {
+        _effectHistoryTimer.Stop();
+        _pendingEdit = null;
+        _editHistory.Clear();
+        _clipClipboard = Array.Empty<TimelineClipState>();
         _loadingProject = true;
         try
         {
@@ -511,6 +529,179 @@ public partial class MainWindow : Window
         finally { _closeDialogActive = false; }
     }
 
+    // Each gesture or toolbar command produces one reversible history item.
+    // Project files remain the source of truth for persisted clip geometry;
+    // undo is in-memory and intentionally resets when Open/New is used.
+    private void OnTimelineSelectionChanged()
+    {
+        // Flush the previous clip's slider transaction before switching the
+        // inspector to another selection; each clip keeps its own undo step.
+        if (_effectHistoryTimer.IsEnabled) CommitEdit();
+        UpdateInspector();
+    }
+
+    private void OnTimelineGeometryChanged()
+    {
+        PausePlayback();
+        QueueStillPreview();
+        UpdateInspector();
+    }
+
+    private void BeginEdit()
+    {
+        if (_replayingEdit || _loadingProject) return;
+        if (_pendingEdit is not null) CommitEdit();
+        _pendingEdit = TimelineState.Capture(_project, Timeline.SelectedClipIds);
+    }
+
+    private void BeginEffectEdit()
+    {
+        if (_pendingEdit is null) BeginEdit();
+        _effectHistoryTimer.Stop();
+        _effectHistoryTimer.Start();
+    }
+
+    private void CommitEdit()
+    {
+        if (_pendingEdit is null) return;
+        _effectHistoryTimer.Stop();
+        var original = _pendingEdit;
+        _pendingEdit = null;
+        var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
+        if (_editHistory.Record(original, current)) MarkDirty();
+        Timeline.Refresh();
+        UpdateInspector();
+    }
+
+    private void ApplyHistoryState(TimelineState state)
+    {
+        PausePlayback();
+        _replayingEdit = true;
+        try
+        {
+            state.Restore(_project);
+            Timeline.SelectClips(state.Selection);
+        }
+        finally { _replayingEdit = false; }
+        MarkDirty();
+        Timeline.Refresh();
+        UpdateInspector();
+        QueueStillPreview();
+    }
+
+    private void Undo_Click(object? sender, RoutedEventArgs e)
+    {
+        CommitEdit();
+        var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
+        var previous = _editHistory.Undo(current);
+        if (previous is null) { SetStatus("Nothing to undo."); return; }
+        ApplyHistoryState(previous);
+        SetStatus("Undid timeline edit.");
+    }
+
+    private void Redo_Click(object? sender, RoutedEventArgs e)
+    {
+        CommitEdit();
+        var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
+        var next = _editHistory.Redo(current);
+        if (next is null) { SetStatus("Nothing to redo."); return; }
+        ApplyHistoryState(next);
+        SetStatus("Redid timeline edit.");
+    }
+
+    private void ToggleSnapping_Click(object? sender, RoutedEventArgs e)
+    {
+        Timeline.SnappingEnabled = !Timeline.SnappingEnabled;
+        SnapToggleButton.Content = Timeline.SnappingEnabled ? "Snap: On" : "Snap: Off";
+        SetStatus(Timeline.SnappingEnabled
+            ? "Magnetic snapping enabled (hold Shift during a drag to bypass)."
+            : "Magnetic snapping disabled (edits remain frame-aligned).");
+    }
+
+    private void ExecuteTimelineCommand(Func<bool> edit, string success, string failure,
+        bool clearSelection = false)
+    {
+        BeginEdit();
+        var changed = edit();
+        if (changed && clearSelection) Timeline.ClearSelection();
+        CommitEdit();
+        if (changed)
+        {
+            PausePlayback();
+            QueueStillPreview();
+        }
+        SetStatus(changed ? success : failure);
+    }
+
+    private void CopyClips_Click(object? sender, RoutedEventArgs e)
+    {
+        var clips = TimelineEditing.WithLinkedClips(_project, Timeline.SelectedClipIds);
+        _clipClipboard = clips.Select(TimelineClipState.Capture).ToArray();
+        SetStatus(_clipClipboard.Length == 0 ? "Select clips to copy." :
+            $"Copied {_clipClipboard.Length} clip(s) for pasting in this project.");
+    }
+
+    private void PasteClips_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_clipClipboard.Length == 0) { SetStatus("Copy timeline clips before pasting."); return; }
+        if (_clipClipboard.Any(clip => !string.IsNullOrEmpty(clip.MediaId) &&
+            !_project.Media.Any(m => m.Id == clip.MediaId)))
+        {
+            SetStatus("Copied source media is not available in this project.");
+            return;
+        }
+
+        BeginEdit();
+        var origin = _clipClipboard.Min(c => c.Start);
+        var offset = TimelineEditing.Quantize(_project, _project.PlayheadSeconds) - origin;
+        var newGroups = _clipClipboard.Where(c => !string.IsNullOrEmpty(c.LinkGroupId))
+            .Select(c => c.LinkGroupId).Distinct(StringComparer.Ordinal)
+            .ToDictionary(id => id, _ => Guid.NewGuid().ToString("N"));
+        var newIds = new List<string>();
+
+        foreach (var state in _clipClipboard)
+        {
+            var id = Guid.NewGuid().ToString("N");
+            var moved = state with
+            {
+                Id = id,
+                LinkGroupId = !string.IsNullOrEmpty(state.LinkGroupId) ?
+                    newGroups[state.LinkGroupId] : "",
+                Start = Math.Max(0, state.Start + offset)
+            };
+            _project.Clips.Add(moved.Restore());
+            newIds.Add(id);
+        }
+        Timeline.SelectClips(newIds);
+        CommitEdit();
+        QueueStillPreview();
+        SetStatus($"Pasted {newIds.Count} clip(s) at the playhead, with independent link groups.");
+    }
+
+    private void SelectAllClips_Click(object? sender, RoutedEventArgs e)
+    {
+        Timeline.SelectClips(_project.Clips.Select(c => c.Id));
+        SetStatus($"Selected {Timeline.SelectedClipIds.Count} timeline clips.");
+    }
+
+    private void RippleDelete_Click(object? sender, RoutedEventArgs e) =>
+        ExecuteTimelineCommand(
+            () => TimelineEditing.RippleDelete(_project, Timeline.SelectedClipIds.ToArray()),
+            "Ripple deleted the selected time range across all tracks.",
+            "Select at least one clip before ripple deleting.", clearSelection: true);
+
+    private void LinkClips_Click(object? sender, RoutedEventArgs e) =>
+        ExecuteTimelineCommand(
+            () => TimelineEditing.Link(_project, Timeline.SelectedClipIds.ToArray()),
+            "Linked selected timeline clips.",
+            "Select two or more clips (Ctrl+click) to link.");
+
+    private void UnlinkClips_Click(object? sender, RoutedEventArgs e) =>
+        ExecuteTimelineCommand(
+            () => TimelineEditing.Unlink(_project, Timeline.SelectedClipIds.ToArray()),
+            "Unlinked the selected clips.",
+            "Select a linked clip to unlink its group.");
+
     private void DockAll()
     {
         LeftDock.Content = null;
@@ -676,7 +867,9 @@ public partial class MainWindow : Window
     {
         var asset = _mediaList?.SelectedItem as MediaAsset;
         if (asset is null) { SetStatus("Choose a media file in the bin first."); return; }
-        var clip = _project.AddToTimeline(asset, asset.HasVideo ? 2 : 3);
+        BeginEdit();
+        var clip = _project.AddLinkedToTimeline(asset, asset.HasVideo ? 2 : 3);
+        Timeline.SelectClips(new[] { clip.Id }, clip.Id);
         OnMediaDropped(clip);
     }
 
@@ -741,8 +934,9 @@ public partial class MainWindow : Window
         {
             var clip = SelectedClip();
             if (clip is null) return;
+            BeginEdit();
             clip.ResetEffects();
-            MarkDirty();
+            CommitEdit();
             UpdateInspector();
             QueueEffectRefresh(clip);
             SetStatus($"Reset video and audio effects on {clip.Name}.");
@@ -860,7 +1054,13 @@ public partial class MainWindow : Window
             if (_updatingEffects) return;
             var clip = SelectedClip();
             if (clip is null) return;
+            BeginEffectEdit();
             write(clip, control.Value);
+            if (title == "Volume" && !string.IsNullOrEmpty(clip.LinkGroupId))
+            {
+                foreach (var linked in TimelineEditing.WithLinkedClips(_project, new[] { clip.Id }))
+                    linked.VolumeDb = control.Value;
+            }
             MarkDirty();
             QueueEffectRefresh(clip);
         };
@@ -1110,6 +1310,7 @@ public partial class MainWindow : Window
 
     private void OnMediaDropped(TimelineClip clip)
     {
+        CommitEdit();
         SeekTo(clip.Start);
         var track = clip.TrackIndex switch
         {
@@ -1140,16 +1341,17 @@ public partial class MainWindow : Window
     }
     private void ZoomIn_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Min(100, _project.ZoomPixelsPerSecond + 5); Timeline.Refresh(); MarkDirty(); }
     private void ZoomOut_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Max(8, _project.ZoomPixelsPerSecond - 5); Timeline.Refresh(); MarkDirty(); }
-    private void Split_Click(object? sender, RoutedEventArgs e)
-    {
-        SetStatus(_project.SplitAt(Timeline.SelectedClipId, _project.PlayheadSeconds) ? "Clip split at playhead." : "Select a clip and position the playhead inside it before splitting.");
-        Timeline.Refresh(); UpdateInspector();
-    }
-    private void Delete_Click(object? sender, RoutedEventArgs e)
-    {
-        var clip = _project.Clips.FirstOrDefault(c => c.Id == Timeline.SelectedClipId);
-        if (clip is not null) { _project.Clips.Remove(clip); SetStatus("Timeline clip removed."); }
-    }
+    private void Split_Click(object? sender, RoutedEventArgs e) =>
+        ExecuteTimelineCommand(
+            () => TimelineEditing.Split(_project, Timeline.SelectedClipIds.ToArray(), _project.PlayheadSeconds),
+            "Split selected clips at the playhead (linked audio/video stays aligned).",
+            "Select a clip and position the playhead inside it before splitting.");
+
+    private void Delete_Click(object? sender, RoutedEventArgs e) =>
+        ExecuteTimelineCommand(
+            () => TimelineEditing.Delete(_project, Timeline.SelectedClipIds.ToArray()),
+            "Deleted selected clips (linked clips removed together).",
+            "Select one or more clips before deleting.", clearSelection: true);
     private void StepBack_Click(object? sender, RoutedEventArgs e) => SeekTo(_project.PlayheadSeconds - 1.0 / _project.FrameRate);
     private void StepForward_Click(object? sender, RoutedEventArgs e) => SeekTo(_project.PlayheadSeconds + 1.0 / _project.FrameRate);
     private void Play_Click(object? sender, RoutedEventArgs e)
@@ -1163,9 +1365,9 @@ public partial class MainWindow : Window
         }
     }
     private void Export_Click(object? sender, RoutedEventArgs e) => SetStatus("Export is not implemented yet. No file was created.");
-    private void EditMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Edit commands: select, drag, split with Ctrl+K, delete selected clips.");
+
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.3 — Save/Open .crypticvideo projects, autosave recovery, media relinking and FFmpeg preview.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.4 — linked timeline editing, trim, snap, undo/redo and project saving. See README.");
 
     private void SetPlayButtons()
     {
@@ -1367,26 +1569,43 @@ public partial class MainWindow : Window
 
     private void MainWindow_KeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.Key == Key.S && (e.KeyModifiers & KeyModifiers.Control) != 0)
+        // Do not consume text-editing shortcuts while a numeric property,
+        // media search, or other TextBox has keyboard focus.
+        var editingText = e.Source is TextBox;
+        var ctrl = (e.KeyModifiers & KeyModifiers.Control) != 0;
+        var shift = (e.KeyModifiers & KeyModifiers.Shift) != 0;
+
+        if (ctrl && e.Key == Key.S)
         {
-            if ((e.KeyModifiers & KeyModifiers.Shift) != 0) SaveAsProject_Click(sender, new RoutedEventArgs());
+            if (shift) SaveAsProject_Click(sender, new RoutedEventArgs());
             else SaveProject_Click(sender, new RoutedEventArgs());
-            e.Handled = true;
         }
-        else if (e.Key == Key.O && (e.KeyModifiers & KeyModifiers.Control) != 0)
+        else if (ctrl && e.Key == Key.O) OpenProject_Click(sender, new RoutedEventArgs());
+        else if (ctrl && e.Key == Key.N) NewProject_Click(sender, new RoutedEventArgs());
+        else if (editingText) return;
+        else if (ctrl && e.Key == Key.Z)
         {
-            OpenProject_Click(sender, new RoutedEventArgs()); e.Handled = true;
+            if (shift) Redo_Click(sender, new RoutedEventArgs());
+            else Undo_Click(sender, new RoutedEventArgs());
         }
-        else if (e.Key == Key.N && (e.KeyModifiers & KeyModifiers.Control) != 0)
+        else if (ctrl && e.Key == Key.Y) Redo_Click(sender, new RoutedEventArgs());
+        else if (ctrl && e.Key == Key.C) CopyClips_Click(sender, new RoutedEventArgs());
+        else if (ctrl && e.Key == Key.V) PasteClips_Click(sender, new RoutedEventArgs());
+        else if (ctrl && e.Key == Key.A) SelectAllClips_Click(sender, new RoutedEventArgs());
+        else if (ctrl && e.Key == Key.L)
         {
-            NewProject_Click(sender, new RoutedEventArgs()); e.Handled = true;
+            if (shift) UnlinkClips_Click(sender, new RoutedEventArgs());
+            else LinkClips_Click(sender, new RoutedEventArgs());
         }
-        else if (e.Key == Key.K && (e.KeyModifiers & KeyModifiers.Control) != 0) { Split_Click(sender, new RoutedEventArgs()); e.Handled = true; }
-        else if (e.Key == Key.Delete) { Delete_Click(sender, new RoutedEventArgs()); e.Handled = true; }
-        else if (e.Key == Key.Space && e.Source is not TextBox)
+        else if (ctrl && e.Key == Key.K) Split_Click(sender, new RoutedEventArgs());
+        else if (e.Key == Key.Delete)
         {
-            Play_Click(sender, new RoutedEventArgs());
-            e.Handled = true;
+            if (shift) RippleDelete_Click(sender, new RoutedEventArgs());
+            else Delete_Click(sender, new RoutedEventArgs());
         }
+        else if (!ctrl && e.Key == Key.S) ToggleSnapping_Click(sender, new RoutedEventArgs());
+        else if (!ctrl && e.Key == Key.Space) Play_Click(sender, new RoutedEventArgs());
+        else return;
+        e.Handled = true;
     }
 }

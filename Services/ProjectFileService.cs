@@ -56,6 +56,7 @@ internal static class ProjectFileService
                 Id = c.Id,
                 Name = c.Name,
                 MediaId = c.MediaId,
+                LinkGroupId = c.LinkGroupId,
                 TrackIndex = c.TrackIndex,
                 Start = c.Start,
                 Duration = c.Duration,
@@ -146,6 +147,7 @@ internal static class ProjectFileService
                 Id = item.Id,
                 Name = item.Name,
                 MediaId = item.MediaId,
+                LinkGroupId = item.LinkGroupId ?? "",
                 TrackIndex = item.TrackIndex,
                 Start = item.Start,
                 Duration = item.Duration,
@@ -213,6 +215,7 @@ internal static class ProjectFileService
                 !double.IsFinite(clip.PositionX) || Math.Abs(clip.PositionX) > 960 ||
                 !double.IsFinite(clip.PositionY) || Math.Abs(clip.PositionY) > 540 ||
                 !double.IsFinite(clip.VolumeDb) || clip.VolumeDb < -60 || clip.VolumeDb > 12 ||
+                (clip.LinkGroupId?.Length ?? 0) > 128 ||
                 clip.IsAudio != (clip.TrackIndex >= 3) ||
                 (!string.IsNullOrEmpty(clip.MediaId) && !ids.Contains(clip.MediaId)))
                 throw new InvalidDataException("Invalid clip entry or broken media reference.");
@@ -260,6 +263,7 @@ internal sealed class ClipEntry
     public string Id { get; set; } = "";
     public string Name { get; set; } = "";
     public string MediaId { get; set; } = "";
+    public string LinkGroupId { get; set; } = "";
     public int TrackIndex { get; set; }
     public double Start { get; set; }
     public double Duration { get; set; }
