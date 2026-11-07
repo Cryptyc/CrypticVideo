@@ -212,8 +212,16 @@ internal static class ProjectFileService
                 !double.IsFinite(clip.PositionX) || Math.Abs(clip.PositionX) > 960 ||
                 !double.IsFinite(clip.PositionY) || Math.Abs(clip.PositionY) > 540 ||
                 !double.IsFinite(clip.VolumeDb) || clip.VolumeDb < -60 || clip.VolumeDb > 12 ||
+                clip.IsAudio != (clip.TrackIndex >= 3) ||
                 (!string.IsNullOrEmpty(clip.MediaId) && !ids.Contains(clip.MediaId)))
                 throw new InvalidDataException("Invalid clip entry or broken media reference.");
+
+            if (!string.IsNullOrEmpty(clip.MediaId))
+            {
+                var asset = data.Media.First(m => m.Id == clip.MediaId);
+                if (clip.IsAudio ? !asset.HasAudio : !asset.HasVideo)
+                    throw new InvalidDataException("A clip refers to a media stream that does not exist.");
+            }
         }
     }
 
@@ -223,7 +231,7 @@ internal static class ProjectFileService
 
 internal sealed class ProjectFile
 {
-    public int Version { get; set; } = ProjectFileService.CurrentVersion;
+    public int Version { get; set; }
     public string ProjectName { get; set; } = "Untitled Project";
     public double PlayheadSeconds { get; set; }
     public double ZoomPixelsPerSecond { get; set; } = 24;
