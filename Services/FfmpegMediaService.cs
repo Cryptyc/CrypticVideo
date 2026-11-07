@@ -142,7 +142,8 @@ internal static class FfmpegMediaService
 
     public static Process StartVideo(string path, double seekSeconds, double durationSeconds,
         bool singleFrame, ClipEffects? effects = null,
-        VideoDecodeBackend backend = VideoDecodeBackend.Software)
+        VideoDecodeBackend backend = VideoDecodeBackend.Software,
+        PreviewAnimation? animation = null)
     {
         if (backend == VideoDecodeBackend.Direct3D11 && !OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("D3D11 video decoding requires Windows.");
@@ -173,30 +174,57 @@ internal static class FfmpegMediaService
             "hwdownload,format=nv12|p010le," : "";
         var normalise = $"{download}fps={PreviewFps},scale={PreviewWidth}:{PreviewHeight}:force_original_aspect_ratio=decrease," +
                         $"pad={PreviewWidth}:{PreviewHeight}:(ow-iw)/2:(oh-ih)/2";
-        if (effects is not null && effects.HasVideoTransform)
+        var animatedVideo = animation is not null && animation.VideoKeyframes.Any(
+            k => k.Property != ClipKeyframeProperty.VolumeDb);
+        if ((effects is not null && effects.HasVideoTransform) || animatedVideo ||
+            animation?.VideoTransition is not (null or VideoTransitionKind.None))
         {
-            // First normalise the source image to the monitor's aspect ratio,
-            // then rotate/scale it, and overlay on a BLACK monitor canvas.
-            // Using an overlay (instead of cropping the enlarged image) lets
-            // negative/positive offsets reveal black space naturally.
-            var angle = Signed(Math.Clamp(effects.RotationDegrees, -180, 180) * Math.PI / 180);
-            var zoom = Signed(Math.Clamp(effects.Zoom, 0.25, 4));
-            var x = Signed(Math.Clamp(effects.PositionX, -PreviewWidth, PreviewWidth));
-            var y = Signed(Math.Clamp(effects.PositionY, -PreviewHeight, PreviewHeight));
-            var preset = ClipEffectFilterBuilder.Preset(effects.EffectPreset);
-            var rotation = Math.Abs(effects.RotationDegrees) > .0001
-                ? $",rotate=a={angle}:ow=rotw({angle}):oh=roth({angle}):c=none"
+            // Streaming preview transforms use the source clip's local clock.
+            // Seeking midway through a clip offsets the animation clock.
+            var current = effects ?? new ClipEffects();
+            var source = animation?.VideoBase ?? current;
+            var frames = animation?.VideoKeyframes ?? Array.Empty<ClipKeyframe>();
+            var clock = $"(t+{Signed(animation?.LocalStart ?? 0)})";
+            var angle = ClipEffectFilterBuilder.Curve(source, frames,
+                ClipKeyframeProperty.Rotation, clock);
+            var zoom = ClipEffectFilterBuilder.Curve(source, frames,
+                ClipKeyframeProperty.Zoom, clock);
+            var x = ClipEffectFilterBuilder.Curve(source, frames,
+                ClipKeyframeProperty.PositionX, clock);
+            var y = ClipEffectFilterBuilder.Curve(source, frames,
+                ClipKeyframeProperty.PositionY, clock);
+            var preset = ClipEffectFilterBuilder.Preset(current.EffectPreset);
+            var rotationAnimated = ClipEffectFilterBuilder.Animated(frames, ClipKeyframeProperty.Rotation);
+            var zoomAnimated = ClipEffectFilterBuilder.Animated(frames, ClipKeyframeProperty.Zoom);
+            var rotation = Math.Abs(current.RotationDegrees) > .0001 || rotationAnimated
+                ? rotationAnimated
+                    ? $",rotate=a=({angle})*PI/180:ow=ceil(hypot(iw\\,ih)/2)*2:oh=ow:c=none"
+                    : $",rotate=a=({angle})*PI/180:ow=rotw(({angle})*PI/180):oh=roth(({angle})*PI/180):c=none"
                 : "";
-            var scaling = Math.Abs(effects.Zoom - 1) > .0001
-                ? $",scale=w=trunc(iw*{zoom}):h=trunc(ih*{zoom})"
+            var scaling = Math.Abs(current.Zoom - 1) > .0001 || zoomAnimated
+                ? $",scale=w=trunc(iw*({zoom})):h=trunc(ih*({zoom}))" +
+                  (zoomAnimated ? ":eval=frame" : "")
                 : "";
-            var opacity = effects.Opacity < .99999
-                ? $",colorchannelmixer=aa={Signed(Math.Clamp(effects.Opacity, 0, 1))}"
+            var opacity = current.Opacity < .99999
+                ? $",colorchannelmixer=aa={Signed(Math.Clamp(current.Opacity, 0, 1))}"
                 : "";
+
+            var fades = "";
+            if (animation is { VideoTransition: not VideoTransitionKind.None } &&
+                animation.LocalStart < .0001)
+            {
+                var alpha = animation.VideoTransition == VideoTransitionKind.Dissolve ? ":alpha=1" : "";
+                var incoming = Math.Clamp(animation.VideoFadeIn, 0, animation.Duration);
+                var outgoing = Math.Clamp(animation.VideoFadeOut, 0, animation.Duration - incoming);
+                if (incoming > 0)
+                    fades += $",fade=t=in:st=0:d={Signed(incoming)}{alpha}";
+                if (outgoing > 0)
+                    fades += $",fade=t=out:st={Signed(animation.Duration - outgoing)}:d={Signed(outgoing)}{alpha}";
+            }
             var graph =
-                $"[0:v]{normalise},setsar=1,format=rgba{preset}{rotation}{scaling}{opacity}[fg];" +
+                $"[0:v]{normalise},setsar=1,format=rgba{preset}{rotation}{scaling}{opacity}{fades}[fg];" +
                 $"color=c=black:s={PreviewWidth}x{PreviewHeight}:r={PreviewFps}[bg];" +
-                $"[bg][fg]overlay=x=(W-w)/2+({x}):y=(H-h)/2+({y}):shortest=1,format=bgra[v]";
+                $"[bg][fg]overlay=x=(W-w)/2+({x}):y=(H-h)/2+({y}):eval=frame:shortest=1,format=bgra[v]";
             info.ArgumentList.Add("-filter_complex");
             info.ArgumentList.Add(graph);
             info.ArgumentList.Add("-map");
@@ -204,7 +232,6 @@ internal static class FfmpegMediaService
         }
         else
         {
-            // Preserve the existing lightweight path when transform is identity.
             info.ArgumentList.Add("-vf");
             info.ArgumentList.Add(normalise);
         }
@@ -227,13 +254,32 @@ internal static class FfmpegMediaService
     }
 
     public static Process StartAudio(string path, double seekSeconds, double durationSeconds,
-        double volumeDb = 0)
+        double volumeDb = 0, PreviewAnimation? animation = null)
     {
         var info = NewProcess(FindTool("ffmpeg"));
         foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", Format(seekSeconds),
             "-i", path, "-vn", "-sn", "-dn" })
             info.ArgumentList.Add(arg);
-        if (Math.Abs(volumeDb) > 0.0001)
+        if (animation is not null)
+        {
+            var clock = $"(t+{Signed(animation.LocalStart)})";
+            var gain = ClipEffectFilterBuilder.Curve(animation.AudioBase,
+                animation.AudioKeyframes, ClipKeyframeProperty.VolumeDb, clock);
+            var filter = $"asetpts=PTS-STARTPTS,volume=pow(10\\,({gain})/20):eval=frame";
+            if (animation.AudioTransition != AudioTransitionKind.None &&
+                animation.LocalStart < .0001)
+            {
+                var incoming = Math.Clamp(animation.AudioFadeIn, 0, animation.Duration);
+                var outgoing = Math.Clamp(animation.AudioFadeOut, 0, animation.Duration - incoming);
+                if (incoming > 0)
+                    filter += $",afade=t=in:st=0:d={Signed(incoming)}";
+                if (outgoing > 0)
+                    filter += $",afade=t=out:st={Signed(animation.Duration - outgoing)}:d={Signed(outgoing)}";
+            }
+            info.ArgumentList.Add("-af");
+            info.ArgumentList.Add(filter);
+        }
+        else if (Math.Abs(volumeDb) > 0.0001)
         {
             info.ArgumentList.Add("-af");
             info.ArgumentList.Add($"volume={Signed(Math.Clamp(volumeDb, -60, 12))}dB");
