@@ -144,6 +144,18 @@ played via NAudio.
 
 ### Manual Windows GPU validation
 
+After a local build, a standalone decoder check is available without adding
+any automated build workflow:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/Test-GpuPreview.ps1 -MediaPath "C:\\Video\\clip.mp4"
+```
+
+The script uses the bundled FFmpeg executable when present, checks that
+software decoding produces complete BGRA frames, then independently tests
+D3D11VA decode. On systems without supported hardware it reports a warning
+instead of claiming the hardware decoder passed.
+
 1. On Windows with a modern NVIDIA, AMD or Intel graphics adapter, import a
    hardware-decodable H.264 or HEVC video and add it to V1.
 2. With **GPU: Auto**, play several seconds. Check the footer says
