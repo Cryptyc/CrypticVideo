@@ -50,8 +50,20 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
             _playing = true;
             decodeMode = _decodeMode;
         }
-        _ = Task.Run(() => PlaySegmentAsync(asset, sourcePosition, length,
-            timelinePosition, effects, decodeMode, generation, cancellation.Token));
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await PlaySegmentAsync(asset, sourcePosition, length,
+                    timelinePosition, effects, decodeMode, generation, cancellation.Token);
+            }
+            finally
+            {
+                // Only the decoder task disposes the CTS: Stop() may race
+                // with it, but catches ObjectDisposedException on Cancel().
+                cancellation.Dispose();
+            }
+        });
         return generation;
     }
 
@@ -227,7 +239,8 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
                 }
             }
 
-            if (!token.IsCancellationRequested && finished && generation == Generation)
+            if (!token.IsCancellationRequested && generation == Generation &&
+                (finished || frameIndex / (double)FfmpegMediaService.PreviewFps >= length))
                 SegmentFinished?.Invoke(generation, timelinePosition + length);
         }
         finally
