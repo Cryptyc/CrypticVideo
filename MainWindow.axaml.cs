@@ -815,7 +815,7 @@ public partial class MainWindow : Window
         }
         try
         {
-            _activePlaybackGeneration = _player.Play(asset, source, available, _project.PlayheadSeconds);
+            _activePlaybackGeneration = _player.Play(asset, source, available, _project.PlayheadSeconds, clip.GetEffects());
             SetStatus($"Playing {asset.Name} via FFmpeg (software preview).");
             if (_viewerDetail is not null)
                 _viewerDetail.Text = $"{asset.Width} × {asset.Height}  •  {asset.FramesPerSecond:0.##} FPS source";
@@ -903,16 +903,16 @@ public partial class MainWindow : Window
         _seekCancellation = tokenSource;
         var (clip, asset) = active.Value;
         var position = clip.SourceIn + _project.PlayheadSeconds - clip.Start;
-        _ = ShowStillAsync(asset, position, tokenSource.Token);
+        _ = ShowStillAsync(asset, position, clip.GetEffects(), tokenSource.Token);
     }
 
-    private async Task ShowStillAsync(MediaAsset asset, double position, CancellationToken token)
+    private async Task ShowStillAsync(MediaAsset asset, double position, ClipEffects effects, CancellationToken token)
     {
         try
         {
             // Debounce drag scrubbing to avoid launching FFmpeg for every pointer event.
             await Task.Delay(90, token);
-            var pixels = await FfmpegMediaService.DecodeStillAsync(asset.FilePath, position, token);
+            var pixels = await FfmpegMediaService.DecodeStillAsync(asset.FilePath, position, token, effects);
             if (pixels is null || token.IsCancellationRequested) return;
             Dispatcher.UIThread.Post(() =>
             {
