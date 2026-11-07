@@ -55,7 +55,7 @@ internal static class TimelinePreviewGraph
             clips.Add(original with
             {
                 Start = begin - start,
-                SourceIn = original.SourceIn + skipped,
+                SourceIn = original.IsStillImage ? 0 : original.SourceIn + skipped,
                 Duration = length,
                 HasAudio = audioFromVideo,
                 Keyframes = frames,
