@@ -33,6 +33,7 @@ internal sealed class ProxyMediaService : IDisposable
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
     private readonly SemaphoreSlim _encoder = new(1, 1);
     private readonly CancellationTokenSource _closing = new();
+    private readonly List<CancellationTokenSource> _retired = new();
     private CancellationTokenSource _batch = new();
     private readonly Task _worker;
     private bool _enabled = true;
@@ -61,7 +62,7 @@ internal sealed class ProxyMediaService : IDisposable
     /// Source aspect ratio is preserved; black padding would break overlays.
     /// </summary>
     public static bool IsEligible(MediaAsset asset) =>
-        asset.HasVideo && asset.Width >= 1920 && asset.Height >= 1080 &&
+        asset.HasVideo && (long)asset.Width * asset.Height >= 1920L * 1080 &&
         !string.IsNullOrWhiteSpace(asset.FilePath) && !asset.IsMissing;
 
     public void SetEnabled(bool enabled)
@@ -152,8 +153,9 @@ internal sealed class ProxyMediaService : IDisposable
         var old = _batch;
         _batch = new CancellationTokenSource();
         old.Cancel();
-        // Task cancellation observes a copied token, not the CTS object.
-        old.Dispose();
+        // Keep the canceled source alive until all linked FFmpeg jobs have
+        // exited; disposing while another worker registers can race.
+        _retired.Add(old);
     }
 
     private async Task RunQueueAsync()
