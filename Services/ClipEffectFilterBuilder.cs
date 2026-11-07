@@ -47,7 +47,17 @@ internal static class ClipEffectFilterBuilder
             var a = Number(left.Value);
             var delta = Number(right.Value - left.Value);
             var fraction = $"(({clock}-{start})/({end}-{start}))";
-            var interpolated = $"({a}+({delta})*{fraction})";
+            var eased = left.Easing switch
+            {
+                KeyframeEasing.EaseIn => $"({fraction})*({fraction})",
+                KeyframeEasing.EaseOut =>
+                    $"1-(1-({fraction}))*(1-({fraction}))",
+                KeyframeEasing.EaseInOut =>
+                    $"({fraction})*({fraction})*(3-2*({fraction}))",
+                KeyframeEasing.Hold => "0",
+                _ => fraction
+            };
+            var interpolated = $"({a}+({delta})*({eased}))";
             result = $"if(lt({clock}\\,{end})\\,{interpolated}\\,{result})";
         }
         return $"if(lt({clock}\\,{Number(points[0].Time)})\\,{Number(points[0].Value)}\\,{result})";
