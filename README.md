@@ -122,7 +122,7 @@ use the same FFmpeg filter-graph construction as MP4 export:
   audio-only regions. Scrubbing shows a composite still frame at the selected
   playhead position. Editing any contributing layer refreshes the monitor.
 - **Seeking and performance:** Rather than decoding from the timeline start,
-  the player slices the timeline into 24-second windows, seeks each media
+  the player slices the timeline into 60-second windows, seeks each media
   input directly to its relevant source time, and re-bases keyframe curves.
   It opens an FFmpeg compositor for BGRA video and an independent FFmpeg
   process for the complete PCM audio mix. A small audio prebuffer is started
@@ -162,7 +162,7 @@ render, using the same core graph logic.
    Compare the stopped composite with the corresponding exported frame.
 6. Seek and play within empty timeline gaps and in an audio-only section:
    black video should remain visible while audio continues as appropriate.
-7. Play across the 24-second preview-window boundary and through clip
+7. Play across the 60-second preview-window boundary and through clip
    boundaries. Check that the playhead keeps moving, video redraws and
    the player returns to a usable state if a decoder fails.
 8. Test GPU Auto and GPU Off on compatible/incompatible sources, including
@@ -601,7 +601,7 @@ not sample-accurate synchronized editing playback.
 
 ## Known limitations
 
-- Live preview uses a bounded 24-second FFmpeg composition window. Restarting
+- Live preview uses a bounded 60-second FFmpeg composition window. Restarting
   the decoder when seeking, editing effects or crossing the window boundary
   can cause a short interruption; it is not a zero-copy GPU compositor.
 - The PCM mix and wall-clock video timing are coordinated but not guaranteed
