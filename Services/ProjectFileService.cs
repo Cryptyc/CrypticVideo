@@ -66,7 +66,19 @@ internal static class ProjectFileService
                 Zoom = c.Zoom,
                 PositionX = c.PositionX,
                 PositionY = c.PositionY,
-                VolumeDb = c.VolumeDb
+                VolumeDb = c.VolumeDb,
+                EffectPreset = c.EffectPreset,
+                Opacity = c.Opacity,
+                VideoTransition = c.VideoTransition,
+                VideoFadeIn = c.VideoFadeIn,
+                VideoFadeOut = c.VideoFadeOut,
+                AudioTransition = c.AudioTransition,
+                AudioFadeIn = c.AudioFadeIn,
+                AudioFadeOut = c.AudioFadeOut,
+                Keyframes = c.Keyframes.Select(k => new KeyframeEntry
+                {
+                    Property = k.Property, Time = k.Time, Value = k.Value
+                }).ToList()
             }).ToList()
         };
     }
@@ -142,7 +154,8 @@ internal static class ProjectFileService
             });
 
         foreach (var item in data.Clips)
-            result.Clips.Add(new TimelineClip
+        {
+            var clip = new TimelineClip
             {
                 Id = item.Id,
                 Name = item.Name,
@@ -157,8 +170,20 @@ internal static class ProjectFileService
                 Zoom = item.Zoom,
                 PositionX = item.PositionX,
                 PositionY = item.PositionY,
-                VolumeDb = item.VolumeDb
-            });
+                VolumeDb = item.VolumeDb,
+                EffectPreset = item.EffectPreset,
+                Opacity = item.Opacity,
+                VideoTransition = item.VideoTransition,
+                VideoFadeIn = item.VideoFadeIn,
+                VideoFadeOut = item.VideoFadeOut,
+                AudioTransition = item.AudioTransition,
+                AudioFadeIn = item.AudioFadeIn,
+                AudioFadeOut = item.AudioFadeOut
+            };
+            clip.Keyframes.AddRange((item.Keyframes ?? new()).Select(k =>
+                new ClipKeyframe(k.Property, k.Time, k.Value)));
+            result.Clips.Add(clip);
+        }
 
         return result;
     }
@@ -216,6 +241,14 @@ internal static class ProjectFileService
                 !double.IsFinite(clip.PositionY) || Math.Abs(clip.PositionY) > 540 ||
                 !double.IsFinite(clip.VolumeDb) || clip.VolumeDb < -60 || clip.VolumeDb > 12 ||
                 (clip.LinkGroupId?.Length ?? 0) > 128 ||
+                !Enum.IsDefined(clip.EffectPreset) ||
+                !Enum.IsDefined(clip.VideoTransition) ||
+                !Enum.IsDefined(clip.AudioTransition) ||
+                !double.IsFinite(clip.Opacity) || clip.Opacity is < 0 or > 1 ||
+                !ValidNonnegative(clip.VideoFadeIn) || !ValidNonnegative(clip.VideoFadeOut) ||
+                !ValidNonnegative(clip.AudioFadeIn) || !ValidNonnegative(clip.AudioFadeOut) ||
+                clip.VideoFadeIn + clip.VideoFadeOut > clip.Duration + 1e-6 ||
+                clip.AudioFadeIn + clip.AudioFadeOut > clip.Duration + 1e-6 ||
                 clip.IsAudio != (clip.TrackIndex >= 3) ||
                 (!string.IsNullOrEmpty(clip.MediaId) && !ids.Contains(clip.MediaId)))
                 throw new InvalidDataException("Invalid clip entry or broken media reference.");
@@ -225,6 +258,27 @@ internal static class ProjectFileService
                 var asset = mediaById[clip.MediaId];
                 if (clip.IsAudio ? !asset.HasAudio : !asset.HasVideo)
                     throw new InvalidDataException("A clip refers to a media stream that does not exist.");
+            }
+
+            if ((clip.Keyframes?.Count ?? 0) > 2048)
+                throw new InvalidDataException("A clip has too many keyframes.");
+            var unique = new HashSet<(ClipKeyframeProperty Property, long Frame)>();
+            foreach (var keyframe in clip.Keyframes ?? new())
+            {
+                var permitted = keyframe.Property switch
+                {
+                    ClipKeyframeProperty.Rotation => keyframe.Value is >= -180 and <= 180,
+                    ClipKeyframeProperty.Zoom => keyframe.Value is >= .25 and <= 4,
+                    ClipKeyframeProperty.PositionX => keyframe.Value is >= -960 and <= 960,
+                    ClipKeyframeProperty.PositionY => keyframe.Value is >= -540 and <= 540,
+                    ClipKeyframeProperty.VolumeDb => keyframe.Value is >= -60 and <= 12,
+                    _ => false
+                };
+                if (!Enum.IsDefined(keyframe.Property) || !double.IsFinite(keyframe.Time) ||
+                    keyframe.Time < 0 || keyframe.Time > clip.Duration + 1e-6 ||
+                    !double.IsFinite(keyframe.Value) || !permitted ||
+                    !unique.Add((keyframe.Property, (long)Math.Round(keyframe.Time * 30))))
+                    throw new InvalidDataException("Invalid or duplicate clip keyframe.");
             }
         }
     }
@@ -274,4 +328,20 @@ internal sealed class ClipEntry
     public double PositionX { get; set; }
     public double PositionY { get; set; }
     public double VolumeDb { get; set; }
+    public ClipEffectPreset EffectPreset { get; set; }
+    public double Opacity { get; set; } = 1;
+    public VideoTransitionKind VideoTransition { get; set; }
+    public double VideoFadeIn { get; set; }
+    public double VideoFadeOut { get; set; }
+    public AudioTransitionKind AudioTransition { get; set; }
+    public double AudioFadeIn { get; set; }
+    public double AudioFadeOut { get; set; }
+    public List<KeyframeEntry> Keyframes { get; set; } = new();
+}
+
+internal sealed class KeyframeEntry
+{
+    public ClipKeyframeProperty Property { get; set; }
+    public double Time { get; set; }
+    public double Value { get; set; }
 }
