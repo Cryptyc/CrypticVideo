@@ -1,8 +1,9 @@
-# CrypticVideo — professional timeline editing milestone 0.4.0
+# CrypticVideo — timeline filmstrips and waveforms milestone 0.5.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
-The preview monitor decodes real video using FFmpeg. Project save/load, autosave, source relinking and professional timeline operations
-are supported; export and multi-layer compositing remain future milestones.
+The preview monitor and timeline previews decode real media using FFmpeg. Project
+save/load, autosave, source relinking, professional editing and source filmstrips
+and waveforms are supported; export and compositing remain future milestones.
 
 ## Requirements and bundled FFmpeg
 
@@ -101,6 +102,58 @@ ffprobe-checked for stream compatibility and duration before accepting it.
    project should remain untouched.
 9. Simulate a failed save (e.g. read-only folder); the previous project file
    should remain readable.
+
+## Real timeline thumbnails and waveforms (0.5)
+
+The timeline now shows **actual decoded video frames** and **measured audio
+amplitude peaks** from imported source media, rather than generated UI
+placeholders.
+
+- **Video filmstrips:** FFmpeg decodes a source thumbnail every second, fitted
+  into a 160×90 preview tile. Tiles repeat along V1/V2/V3 so you can find
+  cuts and identify the footage without opening the source in another window.
+- **Audio waveforms:** FFmpeg decodes first-channel audio into 8 kHz mono PCM.
+  Each displayed peak is the maximum absolute sample magnitude across 50 ms
+  (20 peaks/sec). A1/A2 show prominent waveforms. Video clips that contain
+  audio show a smaller waveform beneath the filmstrip.
+- **Source-time accurate:** thumbnails and waveform peaks follow the clip's
+  SourceIn offset and duration. A trimmed or split clip displays the
+  corresponding later section of the original file.
+- **Responsive caching:** visible timeline sections are decoded in 8-second
+  video and 20-second audio chunks, with at most two FFmpeg workers running at
+  once. A bounded in-memory cache retains recently viewed frames and peaks.
+  Scrolling requests new chunks; reopening projects and relinking source media
+  cancels stale work and clears the cache. Missing/offline sources are shown as
+  offline without starting FFmpeg.
+- **Long timelines:** the scrollable width grows with clips beyond the former
+  fixed 1800-pixel editor canvas, and only the currently visible part of the
+  timeline requests thumbnails/waveforms.
+- **No new dependencies or installation:** the bundled ffmpeg.exe is reused;
+  the cache is memory-only and not written into project files.
+
+Initial thumbnail/waveform generation is asynchronous, so newly imported clips
+may show solid colours briefly while FFmpeg fills the visible cache. These
+previews are *editing aids* and do not alter exported media.
+
+### Manual Windows smoke tests
+
+1. Import a clip with clearly changing frames and sound. Drag it to V1.
+   Check that multiple **different** images appear along the video clip and
+   a real waveform appears on its linked A1 audio clip.
+2. Import an audio-only WAV/MP3, drag it to A2, and verify its waveform follows
+   actual loud and quiet portions. Compare against silence.
+3. Trim two seconds from the start and split the clip. Verify filmstrip and
+   waveform no longer start at the original opening frame/sample.
+4. Move, undo, redo, copy and paste the clip. Waveform and thumbnails should
+   keep referring to the correct media and source offsets.
+5. Scroll and zoom through a several-minute timeline. Check responsiveness:
+   only visible chunks decode, offscreen media doesn't cause massive work,
+   and later portions become visible after scrolling.
+6. Save/reopen a .crypticvideo project; verify previews regenerate without
+   storing cached raw video/audio inside project JSON.
+7. Temporarily move a referenced file, reopen the project and relink it.
+   Verify the offline marker appears, then thumbnails and peaks refresh for
+   the new file.
 
 ## Professional timeline editing (0.4)
 
@@ -294,7 +347,8 @@ not sample-accurate synchronized editing playback.
 - The media importer requires a usable finite duration and local files.
 - Scrubbing starts a new short-lived FFmpeg process after a debounce; a long-
   running native decoder and advanced caching should replace this later.
-- Waveform decorations in the timeline are synthetic UI placeholders.
+- Timeline thumbnails and waveforms are generated asynchronously; previews may
+  initially be empty during decoding and use a bounded in-memory cache.
 - A full compositor, proxy/cache system, GPU preview and audio clock are future
   milestones.
 
