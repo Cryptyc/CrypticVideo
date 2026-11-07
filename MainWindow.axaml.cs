@@ -1093,6 +1093,138 @@ public partial class MainWindow : Window
         Foreground = Brush.Parse("#8CA7D7"), Margin = new Thickness(0, 5, 0, 0)
     };
 
+    private ComboBox BuildEffectPicker(string label, string[] options,
+        Action<TimelineClip, int> setter)
+    {
+        var picker = new ComboBox
+        {
+            ItemsSource = options,
+            SelectedIndex = 0,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        picker.SelectionChanged += (_, _) =>
+        {
+            if (_updatingEffects || picker.SelectedIndex < 0) return;
+            var clip = SelectedClip();
+            if (clip is null) return;
+            BeginEdit();
+            setter(clip, picker.SelectedIndex);
+            CommitEdit();
+            QueueEffectRefresh(clip);
+        };
+        ToolTip.SetTip(picker, label);
+        return picker;
+    }
+
+    private static void SetVideoFade(TimelineClip clip, bool incoming, double seconds)
+    {
+        if (incoming) clip.VideoFadeIn = Math.Min(seconds, clip.Duration);
+        else clip.VideoFadeOut = Math.Min(seconds, clip.Duration);
+        if (seconds > 0 && clip.VideoTransition == VideoTransitionKind.None)
+            clip.VideoTransition = VideoTransitionKind.Dissolve;
+        clip.ClampTransitionsToDuration(clip.Duration);
+    }
+
+    private static void SetAudioFade(TimelineClip clip, bool incoming, double seconds)
+    {
+        if (incoming) clip.AudioFadeIn = Math.Min(seconds, clip.Duration);
+        else clip.AudioFadeOut = Math.Min(seconds, clip.Duration);
+        if (seconds > 0 && clip.AudioTransition == AudioTransitionKind.None)
+            clip.AudioTransition = AudioTransitionKind.Fade;
+        clip.ClampTransitionsToDuration(clip.Duration);
+    }
+
+    private static ClipKeyframeProperty? PropertyForSlider(string title) => title switch
+    {
+        "Rotation" => ClipKeyframeProperty.Rotation,
+        "Zoom" => ClipKeyframeProperty.Zoom,
+        "Position X" => ClipKeyframeProperty.PositionX,
+        "Position Y" => ClipKeyframeProperty.PositionY,
+        "Volume" => ClipKeyframeProperty.VolumeDb,
+        _ => null
+    };
+
+    private double ClipRelativeTime(TimelineClip clip) =>
+        Math.Clamp(Math.Round((_project.PlayheadSeconds - clip.Start) * _project.FrameRate) /
+            _project.FrameRate, 0, clip.Duration);
+
+    private ClipKeyframeProperty ActiveKeyframeProperty() =>
+        (ClipKeyframeProperty)Math.Clamp(_keyframePropertyPicker?.SelectedIndex ?? 0, 0, 4);
+
+    private void AddKeyframeAtPlayhead()
+    {
+        var clip = SelectedClip();
+        if (clip is null || _project.PlayheadSeconds < clip.Start ||
+            _project.PlayheadSeconds > clip.Start + clip.Duration)
+        {
+            SetStatus("Select a clip and move the playhead inside it to add a keyframe.");
+            return;
+        }
+        var property = ActiveKeyframeProperty();
+        var time = ClipRelativeTime(clip);
+        var value = clip.EffectValue(property, time);
+        BeginEdit();
+        foreach (var item in property == ClipKeyframeProperty.VolumeDb &&
+                 !string.IsNullOrEmpty(clip.LinkGroupId)
+            ? TimelineEditing.WithLinkedClips(_project, new[] { clip.Id })
+            : new[] { clip })
+            item.SetKeyframe(property, time, value);
+        CommitEdit();
+        QueueEffectRefresh(clip);
+        SetStatus($"Added {property} keyframe at {time:0.00}s in {clip.Name}.");
+    }
+
+    private void RemoveKeyframeAtPlayhead()
+    {
+        var clip = SelectedClip();
+        if (clip is null) return;
+        var property = ActiveKeyframeProperty();
+        var time = ClipRelativeTime(clip);
+        BeginEdit();
+        var changed = false;
+        foreach (var item in property == ClipKeyframeProperty.VolumeDb &&
+                 !string.IsNullOrEmpty(clip.LinkGroupId)
+            ? TimelineEditing.WithLinkedClips(_project, new[] { clip.Id })
+            : new[] { clip })
+            changed |= item.RemoveKeyframe(property, time);
+        CommitEdit();
+        if (changed) QueueEffectRefresh(clip);
+        SetStatus(changed ? "Keyframe removed." : "No keyframe at this playhead position.");
+    }
+
+    private void JumpKeyframe(int direction)
+    {
+        var clip = SelectedClip();
+        if (clip is null) return;
+        var property = ActiveKeyframeProperty();
+        var time = ClipRelativeTime(clip);
+        var frames = clip.Keyframes.Where(k => k.Property == property)
+            .OrderBy(k => k.Time).ToArray();
+        var target = direction < 0
+            ? frames.LastOrDefault(k => k.Time < time - .015)
+            : frames.FirstOrDefault(k => k.Time > time + .015);
+        if (target is not null) SeekTo(clip.Start + target.Time);
+    }
+
+    private void RefreshKeyframeList(TimelineClip? clip)
+    {
+        if (_keyframeListText is null) return;
+        if (clip is null)
+        {
+            _keyframeListText.Text = "Select a timeline clip to edit animation.";
+            return;
+        }
+        var prop = ActiveKeyframeProperty();
+        var frames = clip.Keyframes.Where(k => k.Property == prop)
+            .OrderBy(k => k.Time).ToArray();
+        _keyframeListText.Text = frames.Length == 0
+            ? $"No {prop} keyframes. Add ◆ at the playhead to animate."
+            : $"{frames.Length} {prop} keyframes (clip-relative):\n" +
+              string.Join("\n", frames.Take(12).Select(k =>
+                  $"◆ {k.Time:0.00}s  →  {k.Value:0.##}")) +
+              (frames.Length > 12 ? $"\n… and {frames.Length - 12} more" : "");
+    }
+
     private Control BuildEffectControl(string title, double minimum, double maximum,
         double defaultValue, string unit, Action<TimelineClip, double> write,
         out Slider slider, out TextBox number)
