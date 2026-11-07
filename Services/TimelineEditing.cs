@@ -139,14 +139,17 @@ internal static class TimelineEditing
 
     public static double Snap(EditorProject project, double proposed,
         IEnumerable<string> excludedIds, double pixelsPerSecond, double? otherEdge = null,
-        bool enabled = true)
+        bool enabled = true, bool includePlayhead = true)
     {
         if (!enabled) return proposed;
         var excluded = excludedIds.ToHashSet(StringComparer.Ordinal);
         var threshold = 9.0 / Math.Max(1, pixelsPerSecond);
         var bestDelta = 0.0;
         var best = threshold + 1e-7;
-        var anchors = new List<double> { 0, project.PlayheadSeconds };
+        var anchors = new List<double> { 0 };
+        // The playhead cannot magnetically snap to its previous position
+        // while it is itself being dragged.
+        if (includePlayhead) anchors.Add(project.PlayheadSeconds);
         foreach (var clip in project.Clips)
         {
             if (excluded.Contains(clip.Id)) continue;
