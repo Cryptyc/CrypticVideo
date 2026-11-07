@@ -90,6 +90,27 @@ public enum VideoTransitionKind
     FadeThroughBlack
 }
 
+/// <summary>Immutable, non-destructive channel strip for a timeline track.</summary>
+public sealed record AudioTrackSettings(
+    bool Mute = false,
+    bool Solo = false,
+    double GainDb = 0,
+    double Pan = 0,
+    double EqLowDb = 0,
+    double EqMidDb = 0,
+    double EqHighDb = 0,
+    bool CompressorEnabled = false,
+    double CompressorThresholdDb = -18,
+    double CompressorRatio = 3,
+    bool NoiseReductionEnabled = false,
+    double NoiseReductionDb = 12);
+
+/// <summary>Master fader and optional true-audio-path peak limiter.</summary>
+public sealed record MasterAudioSettings(
+    double GainDb = 0,
+    bool LimiterEnabled = true,
+    double LimiterCeilingDb = -1);
+
 public enum AudioTransitionKind
 {
     None,
@@ -280,6 +301,9 @@ public sealed class EditorProject
     public double ZoomPixelsPerSecond { get; set; } = 24;
     public int FrameRate { get; } = 30;
     public string ProjectName { get; set; } = "Untitled Project";
+    public AudioTrackSettings[] AudioTracks { get; set; } =
+        Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToArray();
+    public MasterAudioSettings MasterAudio { get; set; } = new();
 
     public void AddImportedMedia(MediaAsset asset)
     {

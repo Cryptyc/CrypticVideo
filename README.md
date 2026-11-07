@@ -1,10 +1,11 @@
-# CrypticVideo — text, titles and graphics milestone 0.12.0
+# CrypticVideo — professional audio mixer milestone 0.13.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
 D3D11VA on Windows, with automatic software fallback and clip-local animated effects.
-The preview now composites V1–V3 video layers and mixes A1/A2 audio in realtime;
-project saving, linked editing, filmstrips, waveforms, full MP4 export and lightweight proxies are supported.
+The preview now composites V1–V3 video layers and mixes A1/A2 audio in realtime,
+with individual track processing and a master stereo bus; project saving, linked editing,
+filmstrips, waveforms, full MP4 export and lightweight proxies are supported.
 
 ## Requirements and bundled FFmpeg
 
@@ -50,12 +51,60 @@ Binary source, pin, checksum and licensing details are recorded in
 `third_party/ffmpeg/NOTICE.md`. A later milestone may offer a custom source
 build for a smaller codec-specific distribution.
 
+## Professional audio mixer (0.13)
+
+Open **CLIP PROPERTIES** and scroll to **PROFESSIONAL AUDIO MIXER**.
+Each timeline track has an independent audio bus, including the audio embedded
+in unlinked/legacy V1–V3 clips. Linked video/audio pairs use their A1/A2
+audio stream only, so the source soundtrack is not mixed twice.
+
+- **Mute and solo:** click **M** or **S** in a timeline track header, or use
+  the matching mixer checkboxes. Soloing one or more tracks suppresses all
+  non-solo tracks; mute wins when a track is both muted and soloed.
+- **Track gain and stereo balance:** fader ranges are −60 to +12 dB and
+  full left to full right. The clip Volume automation and fades still apply
+  independently before the track bus.
+- **Three-band EQ:** low shelf at 120 Hz, bell at 1 kHz and high shelf at
+  6 kHz, each adjustable from −15 to +15 dB.
+- **Compressor:** enable per strip and set the threshold (−48 to 0 dB)
+  and ratio (1:1–10:1). Fixed attack/release are 20 ms/250 ms.
+- **Noise reduction:** enable per strip to use FFmpeg's frequency-domain
+  denoising and choose a reduction strength from 0 to 30 dB. Settings are
+  disabled by default, so existing audio does not change unexpectedly.
+- **Master output:** master gain (−24 to +12 dB), optional peak limiter
+  with adjustable ceiling (−12 to 0 dBFS) and **left/right dBFS meters**.
+  The meters measure 16-bit stereo PCM as it is read by the playback device,
+  *after* the master processing, not from queued FFmpeg input.
+
+The signal path is **clip volume automation → clip fades → track summing →
+noise reduction → EQ → compression → track gain/pan → master summing →
+master gain/limiter**. Preview and export share this FFmpeg filter graph.
+Mute, solo, gains and effects are saved with the project; Undo/Redo includes
+audio mixer edits. Existing version-1 projects open with neutral mixer
+settings and save back using version 2.
+
+### Audio mixer verification checklist
+
+1. Add two distinct audio files to A1 and A2. Play and check stereo meters
+   move. Mute one track, then solo it, and confirm the other track is quiet.
+   Mute the soloed track and verify the output is silent, without a graph error.
+2. Adjust the track gain and pan; verify the stereo image and loudness change
+   in playback *and* in an MP4 export.
+3. On a speaking clip, enable EQ, compressor and noise reduction in turn.
+   Confirm each makes an audible change without affecting muted tracks.
+4. Layer loud sources, adjust the master gain and limiter ceiling, and check
+   that master output does not exceed the chosen limit in normal PCM playback.
+5. Save, reopen, undo and redo the changes. Confirm the mixer states survive
+   and that opening an older version-1 project uses neutral strips.
+6. Check silent gaps, all-muted projects, multiple soloed tracks, and legacy
+   unlinked video with embedded audio. Preview must stay in sync with export.
+
 ## Project files, saving and recovery
 
 CrypticVideo can save and reopen a **.crypticvideo** file. The project is
 human-readable, versioned JSON containing media references, track placements,
 clip source-in values, trims/splits, clip effects (rotation, zoom, X/Y, volume),
-sequence playhead/zoom, and the media/effects dock order and widths.
+sequence playhead/zoom, audio mixer strips and master settings, and the media/effects dock order and widths.
 
 Use the **File** menu or keyboard shortcuts:
 

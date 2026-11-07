@@ -69,6 +69,8 @@ public class TimelineView : Control
     public event Action? EditCompleted;
     public event Action? MediaDropStarting;
     public event Action<TimelineClip>? MediaDropped;
+    public event Action<int, bool>? TrackMuteChanged;
+    public event Action<int, bool>? TrackSoloChanged;
 
     public TimelineView()
     {
@@ -134,7 +136,14 @@ public class TimelineView : Control
             context.FillRectangle(_header, new Rect(0, y, HeaderWidth - 1, TrackHeight - 1));
             context.DrawLine(new Pen(_border), new Point(0, y + TrackHeight), new Point(Bounds.Width, y + TrackHeight));
             Label(context, names[i], 14, y + 13, 12, _text);
-            Label(context, i < 3 ? "◉     ◇     ▪" : "◉     ♪     ▪", 14, y + 35, 11, _muted);
+            // M/S are real hit-tested track controls, not decorative symbols.
+            var strip = Project.AudioTracks[i];
+            context.FillRectangle(strip.Mute ? _playhead : _border,
+                new Rect(8, y + 34, 32, 22));
+            context.FillRectangle(strip.Solo ? _greenTop : _border,
+                new Rect(45, y + 34, 32, 22));
+            Label(context, "M", 18, y + 36, 12, strip.Mute ? _header : _text);
+            Label(context, "S", 55, y + 36, 12, strip.Solo ? _header : _text);
         }
 
         using (context.PushClip(new Rect(HeaderWidth, RulerHeight, Math.Max(0, Bounds.Width - HeaderWidth), TrackHeight * TrackCount)))
@@ -545,6 +554,24 @@ public class TimelineView : Control
         if (Project is null || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
         Focus();
         var point = e.GetPosition(this);
+        if (point.X >= 8 && point.X <= 77 &&
+            point.Y >= RulerHeight &&
+            point.Y < RulerHeight + TrackCount * TrackHeight)
+        {
+            var track = (int)((point.Y - RulerHeight) / TrackHeight);
+            var insideRow = (point.Y - RulerHeight) % TrackHeight;
+            if (insideRow >= 34 && insideRow < 56 &&
+                (point.X <= 40 || point.X >= 45))
+            {
+                if (point.X <= 40)
+                    TrackMuteChanged?.Invoke(track, !Project.AudioTracks[track].Mute);
+                else
+                    TrackSoloChanged?.Invoke(track, !Project.AudioTracks[track].Solo);
+                InvalidateVisual();
+                e.Handled = true;
+                return;
+            }
+        }
         _dragOrigin = point;
         _activeClip = null;
         _draggingKeyframe = null;

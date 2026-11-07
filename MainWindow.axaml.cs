@@ -153,6 +153,12 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() => OnSegmentFinished(generation, end));
         _compositePlayer.PlaybackFailed += (generation, message) =>
             Dispatcher.UIThread.Post(() => OnPlaybackFailure(generation, message));
+        _compositePlayer.AudioLevels += (generation, left, right) =>
+            Dispatcher.UIThread.Post(() => UpdateAudioMeters(generation, left, right));
+        Timeline.TrackMuteChanged += (track, value) =>
+            UpdateTrackMix(track, settings => settings with { Mute = value });
+        Timeline.TrackSoloChanged += (track, value) =>
+            UpdateTrackMix(track, settings => settings with { Solo = value });
         _compositePlayer.BackendChanged += (generation, backend, fallbackReason) =>
             Dispatcher.UIThread.Post(() => OnVideoBackendChanged(generation, backend, fallbackReason));
         AttachProjectEvents(_project);
@@ -183,6 +189,7 @@ public partial class MainWindow : Window
             SetExplorerDropHighlight(false);
             _seekCancellation?.Cancel();
             _effectRefreshCancellation?.Cancel();
+            _mixerRefreshCancellation?.Cancel();
             _compositePlayer.Dispose();
             _proxies.Dispose();
             _stillCache.Clear();
@@ -1145,6 +1152,7 @@ public partial class MainWindow : Window
         _audioEffectsSection.Children.Add(BuildEffectControl("Audio fade out", 0, 3, 0, "s",
             (c, v) => SetAudioFade(c, false, v), out _audioFadeOutSlider, out _audioFadeOutValue));
         body.Children.Add(_audioEffectsSection);
+        body.Children.Add(BuildAudioMixerPanel());
 
         var animation = new StackPanel { Spacing = 7 };
         animation.Children.Add(SectionTitle("ANIMATION KEYFRAMES"));
@@ -1804,6 +1812,7 @@ public partial class MainWindow : Window
             if (_audioTransitionPicker is not null)
                 _audioTransitionPicker.SelectedIndex = (int)(clip?.AudioTransition ?? AudioTransitionKind.None);
             RefreshKeyframeList(clip);
+            SyncAudioMixerControls();
             UpdateEasingSelection(clip);
             if (_curveEditor is not null)
             {
@@ -2107,6 +2116,7 @@ public partial class MainWindow : Window
         _playingRequested = false;
         _activePlaybackGeneration = -1;
         _compositePlayer.Stop();
+        ResetAudioMeters();
         SetPlayButtons();
     }
 

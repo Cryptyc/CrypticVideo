@@ -234,23 +234,33 @@ internal sealed class TimelineState
 {
     public TimelineClipState[] Clips { get; }
     public string[] Selection { get; }
+    public AudioTrackSettings[] AudioTracks { get; }
+    public MasterAudioSettings MasterAudio { get; }
 
-    private TimelineState(TimelineClipState[] clips, string[] selection)
+    private TimelineState(TimelineClipState[] clips, string[] selection,
+        AudioTrackSettings[] audioTracks, MasterAudioSettings masterAudio)
     {
         Clips = clips;
         Selection = selection;
+        AudioTracks = audioTracks;
+        MasterAudio = masterAudio;
     }
 
     public static TimelineState Capture(EditorProject project, IEnumerable<string> selection) =>
         new(project.Clips.Select(TimelineClipState.Capture).ToArray(),
-            selection.ToArray());
+            selection.ToArray(), project.AudioTracks.ToArray(), project.MasterAudio);
 
-    public bool SameClips(TimelineState other) => Clips.SequenceEqual(other.Clips);
+    public bool SameClips(TimelineState other) =>
+        Clips.SequenceEqual(other.Clips) &&
+        AudioTracks.SequenceEqual(other.AudioTracks) &&
+        MasterAudio == other.MasterAudio;
 
     public void Restore(EditorProject project)
     {
         project.Clips.Clear();
         foreach (var clip in Clips) project.Clips.Add(clip.Restore());
+        project.AudioTracks = AudioTracks.ToArray();
+        project.MasterAudio = MasterAudio;
     }
 }
 
