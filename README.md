@@ -1,10 +1,10 @@
-# CrypticVideo — effects, keyframes and transitions milestone 0.8.0
+# CrypticVideo — real-time composite preview and mixed audio milestone 0.9.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
-D3D11VA on Windows, with automatic software fallback and clip-local animated effects. Project saving, linked
-editing, thumbnails and waveforms are supported; MP4 offline export now composites video layers
-and mixes timeline audio.
+D3D11VA on Windows, with automatic software fallback and clip-local animated effects.
+The preview now composites V1–V3 video layers and mixes A1/A2 audio in realtime;
+project saving, linked editing, filmstrips, waveforms and full MP4 export are supported.
 
 ## Requirements and bundled FFmpeg
 
@@ -104,6 +104,74 @@ ffprobe-checked for stream compatibility and duration before accepting it.
 9. Simulate a failed save (e.g. read-only folder); the previous project file
    should remain readable.
 
+## Real-time multi-track preview and audio mixing (0.9)
+
+The Preview Monitor now plays **the actual timeline composite** rather than
+selecting only the uppermost video clip. Live playback and paused scrubbing
+use the same FFmpeg filter-graph construction as MP4 export:
+
+- **Video composition:** V1 behind V2 behind V3, with opacity, rotation,
+  animated zoom/position, colour presets, dissolve/fade transitions, and
+  correct ordering of overlapping clips. Empty regions render **black**.
+- **Audio mix:** independently positioned A1/A2 tracks are summed into
+  48 kHz stereo PCM, respecting each clip's gain, keyframes and audio fades.
+  Legacy unlinked video contributes embedded audio. Linked video/audio
+  sources are counted **once**, including across playback-window boundaries.
+  An audio-only timeline plays sound against the black preview canvas.
+- **Transport:** Play continues through black gaps, overlay changes and
+  audio-only regions. Scrubbing shows a composite still frame at the selected
+  playhead position. Editing any contributing layer refreshes the monitor.
+- **Seeking and performance:** Rather than decoding from the timeline start,
+  the player slices the timeline into 60-second windows, seeks each media
+  input directly to its relevant source time, and re-bases keyframe curves.
+  It opens an FFmpeg compositor for BGRA video and an independent FFmpeg
+  process for the complete PCM audio mix. A small audio prebuffer is started
+  against the same playback clock as the first video frame. Late video
+  frames can be dropped instead of accumulating UI work.
+- **Transitions on seek:** When entering the middle of a fade, bounded
+  source-frame/PCM pre-roll preserves its fade phase. Keyframe interpolation
+  resumes at the value for the original clip time.
+- **GPU setting:** GPU Auto attempts D3D11VA **video decoding** for video
+  inputs, retrying the complete video composition in software if a codec or
+  driver does not support GPU frames. Compositing, colour/effect filters and
+  PCM audio mixing are still CPU-based; this is **not a zero-copy GPU mixer**.
+
+The audio PCM and video frame clocks are coordinated on each preview-window
+start, but this implementation is not sample-accurate professional A/V sync.
+Reinitializing FFmpeg on a window boundary or when effects change can cause
+a brief playback interruption. Overlapping 4K sources, heavy blur/rotation
+and multiple colour effects can exceed realtime frame budgets on slower PCs.
+Use the Preview Monitor's **GPU: Off** toggle if hardware decode readback
+makes performance worse. Export remains the authoritative full-quality
+render, using the same core graph logic.
+
+### Manual Windows composite-preview test plan
+
+1. Put a long video on V1 and a 3-second video on V2 starting at 2 seconds.
+   Set V2 Zoom=0.5 and nonzero Position X/Y. Play through its start/end;
+   verify both layers appear together and V2 disappears after its own end.
+2. Apply V2 cross dissolve in/out. Confirm the video underneath is visible
+   during the fades. Compare frames with a rendered MP4 at the same times.
+3. Add independent audio tracks A1 and A2 with different sounds and
+   staggered starts. Play with both tracks audible, change their Volume dB
+   independently, and check the mix follows audio fades/keyframes.
+4. Import a video with embedded audio, create its linked A1/A2 audio clip,
+   and check that source speech/music plays only once, including after
+   splitting, trimming and moving one linked partner.
+5. Scrub into the middle of video/audio fades, animated zoom and movement.
+   Compare the stopped composite with the corresponding exported frame.
+6. Seek and play within empty timeline gaps and in an audio-only section:
+   black video should remain visible while audio continues as appropriate.
+7. Play across the 60-second preview-window boundary and through clip
+   boundaries. Check that the playhead keeps moving, video redraws and
+   the player returns to a usable state if a decoder fails.
+8. Test GPU Auto and GPU Off on compatible/incompatible sources, including
+   a multi-video composite. Confirm transparent automatic software fallback.
+9. Test Pause, Resume, Save/Open, undo/redo, relink missing media, Delete
+   and a new effect while playback is running.
+10. Test a 4K clip and several overlapping sources. Observe dropped frames
+    under load rather than a growing backlog or an unresponsive window.
+
 ## Effects, keyframes and transitions (0.8)
 
 Select a timeline clip to open its **Clip Effects** panel. This milestone adds:
@@ -136,15 +204,10 @@ Copy/paste and Undo/Redo preserve all effect and transition settings. They
 are saved in the existing version-1 \`.crypticvideo\` project schema with
 optional fields, so projects created before this milestone remain readable.
 
-Effects and transform keyframes are evaluated by the FFmpeg preview when
-playing or seeking the selected video clip. Source audio volume curves and
-linked audio fades are also passed to the preview decoder where the linked
-audio remains aligned. The preview **still displays only one video layer and
-does not mix independent A1/A2 tracks**; it therefore cannot accurately
-display the composite result of a cross dissolve between two videos. The
-full video dissolve/fade and audio mix are rendered by **Export MP4**. Seeks
-inside an in-progress transition may show an approximate fade envelope in
-live playback; exported transitions use the correct clip-relative timing.
+Effects and keyframes are evaluated by both the live multi-track compositor
+and Export MP4. Overlapping videos dissolve in the preview and independent
+A1/A2 audio clips are mixed with their volume curves and fade envelopes.
+Playback-window restarts can introduce a short transport interruption.
 
 Large rotations combined with 4× zoom or 4K exports can be CPU/memory
 intensive. If the result is slow to render, try 1080p or reduce the zoom.
@@ -211,10 +274,9 @@ encoder fails, choose an available software encoder and retry. The current
 export supports up to 256 source clip inputs and 24 hours of timeline. It can
 require substantial resources for 4K or many overlapping layers.
 
-**Current preview difference:** offline export composites video layers and
-mixes audio tracks, whereas the live preview still displays the highest video
-layer and only its source audio. Export does not provide realtime GPU effects
-or zero-copy rendering.
+**Preview quality:** Live playback uses a 960×540, 30fps software-filter
+composite whereas export uses the selected full output resolution. It can
+drop late frames and is not a zero-copy GPU effects renderer.
 
 ### Manual Windows export checks
 
@@ -383,8 +445,8 @@ The Edit menu and timeline toolbar expose the most frequent commands.
 - **Linked source media:** dragging a video file with embedded audio onto
   V1/V2/V3 automatically creates linked audio on A1/A2. Both clips can be
   trimmed, moved, split and deleted together. This audio clip is an editable
-  representation; the current preview still plays embedded video audio and
-  does not mix independent audio tracks.
+  representation; live preview and export mix the independent audio track
+  once, avoiding duplicate embedded video audio.
 - Existing clip overlaps are allowed; there is no automatic overwrite.
 
 ### Keyboard shortcuts
@@ -452,8 +514,8 @@ clears on New/Open (it is not stored in .crypticvideo files).
   ruler position, including horizontal scroll.
 - **Double-click** or **Add to timeline** still appends selected media to V1
   (video) or A2 (audio). Imported video with audio now creates a linked A1/A2 clip.
-- The timeline does not yet mix independent A1/A2 audio tracks; linked audio
-  clips are editable but the preview uses the video clip's embedded audio.
+- The timeline now mixes independent A1/A2 clips and linked audio during
+  playback, including gaps and audio-only sequences.
 
 Manual Windows checks:
 
@@ -539,12 +601,11 @@ not sample-accurate synchronized editing playback.
 
 ## Known limitations
 
-- **Live preview does not composite overlapping video layers or mix independent audio tracks.**
-- Preview currently displays the highest-priority *single* video clip, rather
-  than compositing multiple video tracks. It stops at empty timeline gaps.
-- Audio from the currently previewed video is played; independent A1/A2 audio
-  tracks are **not mixed into preview**, and audio-only assets are not yet
-  previewed from the timeline.
+- Live preview uses a bounded 60-second FFmpeg composition window. Restarting
+  the decoder when seeking, editing effects or crossing the window boundary
+  can cause a short interruption; it is not a zero-copy GPU compositor.
+- The PCM mix and wall-clock video timing are coordinated but not guaranteed
+  sample-accurate on every device or under high CPU/GPU load.
 - D3D11VA hardware decoding is optional. Software filters, GPU-to-CPU frame
   transfers, fixed 30fps preview cadence and basic wall-clock/PCM playback
   do **not** guarantee frame-perfect A/V sync or low-latency 4K scrubbing.
@@ -553,8 +614,9 @@ not sample-accurate synchronized editing playback.
   running native decoder and advanced caching should replace this later.
 - Timeline thumbnails and waveforms are generated asynchronously; previews may
   initially be empty during decoding and use a bounded in-memory cache.
-- Realtime GPU compositing, a proxy/cache system and a more accurate audio clock
-  are future milestones. Offline MP4 export now composites the full timeline.
+- Zero-copy GPU compositing, source proxies, background pre-rendering,
+  uninterrupted window hand-off and a device-driven audio clock remain
+  future performance/synchronization milestones.
 
 ## Verification
 

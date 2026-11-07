@@ -11,7 +11,9 @@ internal sealed record RenderClip(
     double Duration, double SourceIn, ClipEffects Effects, bool IsAudio,
     bool HasAudio, string LinkGroupId, IReadOnlyList<ClipKeyframe> Keyframes,
     VideoTransitionKind VideoTransition, double VideoFadeIn, double VideoFadeOut,
-    AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut);
+    AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut,
+    double VideoFadeLead = 0, double? VideoFadeOutAt = null,
+    double AudioFadeLead = 0, double? AudioFadeOutAt = null);
 
 /// <summary>
 /// Immutable edit snapshot. Rendering must not chase live timeline objects
@@ -163,10 +165,14 @@ internal static class TimelineRenderService
     }
 
     /// <summary>Uses a filter-script file to avoid Windows' command-line limit.</summary>
-    public static string BuildFilterGraph(RenderSequence sequence, ExportSettings settings)
+    public static string BuildFilterGraph(RenderSequence sequence, ExportSettings settings,
+        bool includeVideo = true, bool includeAudio = true,
+        bool padAudio = false, bool hardwareVideo = false)
     {
         var output = new StringBuilder();
         var seconds = Number(sequence.DurationSeconds);
+        if (includeVideo)
+        {
         output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds},format=rgba[base0];");
 
         // V1 (track 2) behind V2 (1) behind V3 (0). Later clips on the same
@@ -195,7 +201,9 @@ internal static class TimelineRenderService
             var y = ClipEffectFilterBuilder.Curve(clip.Effects, frames,
                 ClipKeyframeProperty.PositionY, clipClock);
 
-            output.Append($"[{index}:v:0]trim=duration={Number(clip.Duration)},setpts=PTS-STARTPTS,");
+            output.Append($"[{index}:v:0]");
+            if (hardwareVideo) output.Append("hwdownload,format=nv12|p010le,");
+            output.Append($"trim=duration={Number(clip.Duration)},setpts=PTS-STARTPTS,");
             output.Append($"fps={sequence.FramesPerSecond},");
             output.Append($"scale={settings.Width}:{settings.Height}:force_original_aspect_ratio=decrease,setsar=1,format=rgba");
             output.Append(ClipEffectFilterBuilder.Preset(clip.Effects.EffectPreset));
@@ -215,15 +223,21 @@ internal static class TimelineRenderService
             if (clip.Effects.Opacity < 0.99999)
                 output.Append($",colorchannelmixer=aa={Number(clip.Effects.Opacity)}");
 
-            var fadeIn = Math.Clamp(clip.VideoFadeIn, 0, clip.Duration);
-            var fadeOut = Math.Clamp(clip.VideoFadeOut, 0, clip.Duration - fadeIn);
+            var fadeIn = Math.Max(0, clip.VideoFadeIn);
+            var fadeOut = Math.Max(0, clip.VideoFadeOut);
             if (clip.VideoTransition != VideoTransitionKind.None)
             {
+                // Preview windows cut into transition intervals. At most 3s
+                // of cloned pre-roll retains the correct fade phase on seek.
+                if (clip.VideoFadeLead > 0)
+                    output.Append($",tpad=start_duration={Number(clip.VideoFadeLead)}:start_mode=clone");
                 var alpha = clip.VideoTransition == VideoTransitionKind.Dissolve ? ":alpha=1" : "";
                 if (fadeIn > 0)
                     output.Append($",fade=t=in:st=0:d={Number(fadeIn)}{alpha}");
                 if (fadeOut > 0)
-                    output.Append($",fade=t=out:st={Number(clip.Duration - fadeOut)}:d={Number(fadeOut)}{alpha}");
+                    output.Append($",fade=t=out:st={Number(clip.VideoFadeOutAt ?? (clip.Duration - fadeOut))}:d={Number(fadeOut)}{alpha}");
+                if (clip.VideoFadeLead > 0)
+                    output.Append($",trim=start={Number(clip.VideoFadeLead)}:duration={Number(clip.Duration)},setpts=PTS-STARTPTS");
             }
 
             output.Append($",setpts=PTS+{Number(clip.Start)}/TB[video{layer}];");
@@ -233,7 +247,10 @@ internal static class TimelineRenderService
             output.Append($"eval=frame:format=auto:repeatlast=0:eof_action=pass[base{layer + 1}];");
         }
         output.Append($"[base{sorted.Length}]format=yuv420p[vout];");
+        }
 
+        if (includeAudio)
+        {
         // Linked pairs must not play their source audio twice. If a video has
         // a linked audio clip, only that A1/A2 clip contributes to the mix.
         // Legacy/unlinked video clips still export their embedded source audio.
@@ -255,12 +272,18 @@ internal static class TimelineRenderService
             output.Append($"volume={gain}:eval=frame,");
             if (clip.AudioTransition != AudioTransitionKind.None)
             {
-                var inSeconds = Math.Clamp(clip.AudioFadeIn, 0, clip.Duration);
-                var outSeconds = Math.Clamp(clip.AudioFadeOut, 0, clip.Duration - inSeconds);
+                var inSeconds = Math.Max(0, clip.AudioFadeIn);
+                var outSeconds = Math.Max(0, clip.AudioFadeOut);
+                if (clip.AudioFadeLead > 0)
+                {
+                    output.Append($"adelay={Number(Math.Round(clip.AudioFadeLead * 1000))}:all=1,");
+                }
                 if (inSeconds > 0)
                     output.Append($"afade=t=in:st=0:d={Number(inSeconds)},");
                 if (outSeconds > 0)
-                    output.Append($"afade=t=out:st={Number(clip.Duration - outSeconds)}:d={Number(outSeconds)},");
+                    output.Append($"afade=t=out:st={Number(clip.AudioFadeOutAt ?? (clip.Duration - outSeconds))}:d={Number(outSeconds)},");
+                if (clip.AudioFadeLead > 0)
+                    output.Append($"atrim=start={Number(clip.AudioFadeLead)}:duration={Number(clip.Duration)},asetpts=PTS-STARTPTS,");
             }
             output.Append($"adelay={delayMs}:all=1[audio{n}];");
         }
@@ -269,18 +292,23 @@ internal static class TimelineRenderService
             for (var i = 0; i < audio.Length; i++) output.Append($"[audio{i}]");
             output.Append($"amix=inputs={audio.Length}:duration=longest:normalize=0,");
             output.Append($"alimiter=limit=0.95:level=0:latency=1,");
+            if (padAudio) output.Append($"apad=pad_dur={seconds},");
             output.Append($"atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
         }
         else if (audio.Length == 1)
         {
-            output.Append($"[audio0]alimiter=limit=0.95:level=0:latency=1,atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
+            output.Append($"[audio0]alimiter=limit=0.95:level=0:latency=1,");
+            if (padAudio) output.Append($"apad=pad_dur={seconds},");
+            output.Append($"atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
         }
-        else
+        else if (padAudio)
         {
-            // Remove the final separator when there is no audio filter.
-            output.Length -= 1;
+            output.Append($"anullsrc=r=48000:cl=stereo,atrim=duration={seconds},asetpts=PTS-STARTPTS[aout]");
         }
-        return output.ToString();
+        else if (output.Length > 0 && output[^1] == ';')
+            output.Length--;
+        }
+        return output.ToString().TrimEnd(';');
     }
 
     public static bool HasAudio(RenderSequence sequence) => sequence.Clips.Any(clip =>

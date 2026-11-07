@@ -64,7 +64,8 @@ public partial class MainWindow : Window
     private TextBlock? _viewerTimecode;
     private TextBlock? _viewerDetail;
     private bool _swapped;
-    private readonly FfmpegPreviewPlayer _player = new();
+    private readonly FfmpegTimelinePreviewPlayer _compositePlayer = new();
+    private PreviewDecodeMode _decodeMode;
     private readonly TimelineMediaCache _timelineMediaCache = new();
     private WriteableBitmap? _previewBitmap;
     private Image? _viewerImage;
@@ -79,7 +80,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
-        _player.DecodeMode = PlaybackPreferences.Load();
+        _decodeMode = PlaybackPreferences.Load();
         Timeline.Project = _project;
         Timeline.MediaCache = _timelineMediaCache;
         _timelineMediaCache.Updated += () =>
@@ -100,12 +101,13 @@ public partial class MainWindow : Window
         DragDrop.AddDragOverHandler(this, ExplorerDragOver);
         DragDrop.AddDragLeaveHandler(this, (_, _) => SetExplorerDropHighlight(false));
         DragDrop.AddDropHandler(this, ExplorerDrop);
-        _player.FrameReady += frame => Dispatcher.UIThread.InvokeAsync(() => DisplayFrame(frame)).GetTask();
-        _player.SegmentFinished += (generation, end) =>
+        _compositePlayer.FrameReady += frame =>
+            Dispatcher.UIThread.InvokeAsync(() => DisplayFrame(frame)).GetTask();
+        _compositePlayer.SegmentFinished += (generation, end) =>
             Dispatcher.UIThread.Post(() => OnSegmentFinished(generation, end));
-        _player.PlaybackFailed += (generation, message) =>
+        _compositePlayer.PlaybackFailed += (generation, message) =>
             Dispatcher.UIThread.Post(() => OnPlaybackFailure(generation, message));
-        _player.BackendChanged += (generation, backend, fallbackReason) =>
+        _compositePlayer.BackendChanged += (generation, backend, fallbackReason) =>
             Dispatcher.UIThread.Post(() => OnVideoBackendChanged(generation, backend, fallbackReason));
         AttachProjectEvents(_project);
         _panels["media"] = BuildMediaPanel();
@@ -135,7 +137,7 @@ public partial class MainWindow : Window
             SetExplorerDropHighlight(false);
             _seekCancellation?.Cancel();
             _effectRefreshCancellation?.Cancel();
-            _player.Dispose();
+            _compositePlayer.Dispose();
             _timelineMediaCache.Dispose();
             _previewBitmap?.Dispose();
         };
@@ -938,14 +940,14 @@ public partial class MainWindow : Window
             FontSize = 11, MinWidth = 96 };
         _gpuDecodeButton.Click += ToggleGpuDecode_Click;
         ToolTip.SetTip(_gpuDecodeButton,
-            "Auto tries D3D11 hardware video decoding, then falls back to software if unsupported. Click to disable/retry GPU decoding.");
+            "Auto attempts D3D11 video decoding for timeline clips and retries in software on failure. Multi-track composition and audio mixing use FFmpeg CPU filters.");
         UpdateGpuButton();
         Grid.SetColumn(back, 1); Grid.SetColumn(play, 2); Grid.SetColumn(next, 3);
         transport.Children.Add(_gpuDecodeButton);
         transport.Children.Add(back); transport.Children.Add(play); transport.Children.Add(next);
         var footer = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         _viewerTimecode = new TextBlock { FontFamily = new FontFamily("Consolas"), FontSize = 13, Foreground = Brush.Parse("#DCE4F2"), Margin = new Thickness(20, 11) };
-        _viewerDetail = new TextBlock { Text = "FFmpeg preview • 30 FPS", FontSize = 11, Foreground = Brush.Parse("#7C899D"), Margin = new Thickness(20, 11) };
+        _viewerDetail = new TextBlock { Text = "Live composite • V1–V3 + A1/A2 • 30 FPS", FontSize = 11, Foreground = Brush.Parse("#7C899D"), Margin = new Thickness(20, 11) };
         Grid.SetColumn(_viewerDetail, 1); footer.Children.Add(_viewerTimecode); footer.Children.Add(_viewerDetail);
         Grid.SetRow(transport, 1); Grid.SetRow(footer, 2);
         root.Children.Add(preview); root.Children.Add(transport); root.Children.Add(footer);
@@ -1399,12 +1401,14 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() =>
             {
                 if (_closing || token.IsCancellationRequested) return;
-                var active = VideoAt(_project.PlayheadSeconds)?.Clip;
                 var changed = _project.Clips.FirstOrDefault(c => c.Id == changedId);
-                if (active is null || changed is null) return;
-                if (active.Id != changedId &&
-                    (string.IsNullOrEmpty(active.LinkGroupId) ||
-                     active.LinkGroupId != changed.LinkGroupId)) return;
+                // Every visible layer and independent audio track contributes
+                // to the live composite. Editing a lower video track or A2
+                // must refresh too, not only the former topmost video.
+                if (changed is null ||
+                    _project.PlayheadSeconds < changed.Start ||
+                    _project.PlayheadSeconds >= changed.Start + changed.Duration)
+                    return;
                 if (_playingRequested) PlayCurrentSegment();
                 else QueueStillPreview();
             });
@@ -1645,7 +1649,7 @@ public partial class MainWindow : Window
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.8 — Effects presets, animated keyframes, video dissolves and audio crossfades.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.9 — real-time V1–V3 compositing and A1/A2 audio mixing using FFmpeg.");
 
     private void SetPlayButtons()
     {
@@ -1658,7 +1662,7 @@ public partial class MainWindow : Window
     {
         _playingRequested = false;
         _activePlaybackGeneration = -1;
-        _player.Stop();
+        _compositePlayer.Stop();
         SetPlayButtons();
     }
 
@@ -1680,113 +1684,68 @@ public partial class MainWindow : Window
         QueueStillPreview();
     }
 
-    private (TimelineClip Clip, MediaAsset Asset)? VideoAt(double time)
-    {
-        // Smaller track indices are above larger ones (V3 takes precedence over V1).
-        foreach (var clip in _project.Clips
-            .Where(c => !c.IsAudio && time >= c.Start && time < c.Start + c.Duration)
-            .OrderBy(c => c.TrackIndex).ThenByDescending(c => c.Start))
-        {
-            var asset = _project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
-            if (asset is { HasVideo: true } && File.Exists(asset.FilePath))
-                return (clip, asset);
-        }
-        return null;
-    }
-
-    private double SegmentEnd(TimelineClip active, double time)
-    {
-        var end = active.Start + active.Duration;
-        foreach (var clip in _project.Clips)
-        {
-            if (clip.IsAudio || clip.Id == active.Id || clip.Start <= time || clip.Start >= end) continue;
-            if (clip.TrackIndex < active.TrackIndex ||
-                (clip.TrackIndex == active.TrackIndex && clip.Start > active.Start))
-                end = Math.Min(end, clip.Start);
-        }
-        return end;
-    }
-
     private void PlayCurrentSegment()
     {
         if (!_playingRequested || _closing) return;
         _seekCancellation?.Cancel();
-        var active = VideoAt(_project.PlayheadSeconds);
-        if (active is null)
-        {
-            PausePlayback();
-            SetStatus("No linked video clip is under the playhead. Add imported video to V1 and seek inside it.");
-            return;
-        }
-
-        var (clip, asset) = active.Value;
-        var source = clip.SourceIn + (_project.PlayheadSeconds - clip.Start);
-        var available = Math.Min(SegmentEnd(clip, _project.PlayheadSeconds) - _project.PlayheadSeconds,
-            asset.DurationSeconds - source);
-        if (available <= 0.005)
-        {
-            PausePlayback();
-            SetStatus("Reached the end of this source clip.");
-            return;
-        }
         try
         {
-            // The preview's separate video decoder runs the complete curve
-            // from the playhead forward, while the linked A1/A2 instance
-            // supplies the embedded source's audio automation when aligned.
-            var pairedAudio = string.IsNullOrEmpty(clip.LinkGroupId) ? null :
-                _project.Clips.FirstOrDefault(c => c.IsAudio &&
-                    c.LinkGroupId == clip.LinkGroupId &&
-                    Math.Abs(c.Start - clip.Start) < 1.0 / _project.FrameRate &&
-                    Math.Abs(c.SourceIn - clip.SourceIn) < 1.0 / _project.FrameRate);
-            var audioClip = pairedAudio ?? clip;
-            var localOffset = Math.Clamp(_project.PlayheadSeconds - clip.Start, 0, clip.Duration);
-            var animation = new PreviewAnimation(
-                clip.GetEffects(), clip.Keyframes.ToArray(), localOffset, clip.Duration,
-                clip.VideoTransition, clip.VideoFadeIn, clip.VideoFadeOut,
-                audioClip.GetEffects(),
-                audioClip.Keyframes.Where(k => k.Property == ClipKeyframeProperty.VolumeDb).ToArray(),
-                audioClip.AudioTransition, audioClip.AudioFadeIn, audioClip.AudioFadeOut);
-            _activePlaybackGeneration = _player.Play(asset, source, available,
-                _project.PlayheadSeconds, clip.GetEffectsAt(localOffset), animation);
-            SetStatus($"Opening {asset.Name} via FFmpeg ({(_player.DecodeMode == PreviewDecodeMode.Auto ? "GPU Auto" : "software")}).");
+            // The exact same graph feeds live preview and MP4 export. It
+            // composites V1/V2/V3, renders black gaps, and mixes all A1/A2
+            // audio (plus legacy embedded audio) without duplication.
+            var sequence = TimelineRenderService.Capture(_project);
+            if (_project.PlayheadSeconds >= sequence.DurationSeconds - .001)
+            {
+                PausePlayback();
+                SetStatus("Playback reached the end of the timeline.");
+                return;
+            }
+            _activePlaybackGeneration = _compositePlayer.Play(sequence,
+                _project.PlayheadSeconds, _decodeMode);
             if (_viewerDetail is not null)
-                _viewerDetail.Text = $"Opening decoder • {asset.Width} × {asset.Height} source";
+                _viewerDetail.Text = "Opening composite preview • V1–V3 + A1/A2";
+            SetStatus($"Opening composited timeline at {_project.PlayheadSeconds:0.00}s…");
         }
         catch (Exception ex)
         {
             PausePlayback();
-            SetStatus($"Unable to start preview: {ex.Message}");
+            SetStatus($"Unable to start composite preview: {ex.Message}");
         }
     }
 
     private void OnSegmentFinished(int generation, double end)
     {
-        if (_closing || !_playingRequested || generation != _activePlaybackGeneration) return;
+        if (_closing || !_playingRequested ||
+            generation != _activePlaybackGeneration) return;
+
         _project.PlayheadSeconds = end;
         UpdateTimecode();
         Timeline.Refresh();
-        if (VideoAt(end) is null)
+        var final = _project.Clips.Select(c => c.Start + c.Duration)
+            .DefaultIfEmpty(0).Max();
+        if (end >= final - .001)
         {
             PausePlayback();
-            SetStatus("Playback reached the end of the video sequence (gaps are not yet rendered).");
+            SetStatus("Playback reached the end of the complete timeline.");
             return;
         }
+        // Keep the timeline advancing even through black gaps or audio-only
+        // sections; decoder windows are short enough to seek directly ahead.
         PlayCurrentSegment();
     }
 
     private void UpdateGpuButton()
     {
         if (_gpuDecodeButton is null) return;
-        _gpuDecodeButton.Content = _player.DecodeMode == PreviewDecodeMode.Auto
+        _gpuDecodeButton.Content = _decodeMode == PreviewDecodeMode.Auto
             ? "GPU: Auto" : "GPU: Off";
     }
 
     private void ToggleGpuDecode_Click(object? sender, RoutedEventArgs e)
     {
-        var next = _player.DecodeMode == PreviewDecodeMode.Auto
+        var next = _decodeMode == PreviewDecodeMode.Auto
             ? PreviewDecodeMode.Software : PreviewDecodeMode.Auto;
-        _player.DecodeMode = next;
+        _decodeMode = next;
         if (next == PreviewDecodeMode.Auto)
             FfmpegMediaService.RetryGpuDevices(); // User explicitly asked to try again.
         UpdateGpuButton();
@@ -1802,7 +1761,7 @@ public partial class MainWindow : Window
             // Reopen the active clip at the current playhead with the selected
             // decoder, without losing selection, effects, or edit state.
             _activePlaybackGeneration = -1;
-            _player.Stop();
+            _compositePlayer.Stop();
             PlayCurrentSegment();
         }
         else
@@ -1821,17 +1780,17 @@ public partial class MainWindow : Window
         if (backend == VideoDecodeBackend.Direct3D11)
         {
             if (_viewerDetail is not null)
-                _viewerDetail.Text = "GPU decoding (D3D11VA) • 30 FPS preview";
-            SetStatus("Direct3D 11 hardware video decoding active.");
+                _viewerDetail.Text = "Composite • D3D11 decode • 30 FPS • mixed audio";
+            SetStatus("Live composite: D3D11VA video decode and FFmpeg software compositing with mixed audio.");
         }
         else
         {
             if (_viewerDetail is not null)
-                _viewerDetail.Text = "Software decoding • 30 FPS preview";
+                _viewerDetail.Text = "Composite • software decode • 30 FPS • mixed audio";
             if (!string.IsNullOrEmpty(fallbackReason))
                 SetStatus($"GPU decode unavailable; continuing in software. {fallbackReason}");
             else
-                SetStatus("FFmpeg software video decoding active.");
+                SetStatus("Live composite: CPU video decoding and mixed audio.");
         }
     }
 
@@ -1881,37 +1840,59 @@ public partial class MainWindow : Window
     {
         _seekCancellation?.Cancel();
         if (_playingRequested || _closing) return;
-        var active = VideoAt(_project.PlayheadSeconds);
-        if (active is null)
+        if (_project.Clips.Count == 0)
         {
             if (_viewerImage is not null) _viewerImage.IsVisible = false;
             if (_previewPlaceholder is not null)
             {
-                _previewPlaceholder.Text = "NO VIDEO AT PLAYHEAD";
+                _previewPlaceholder.Text = "EMPTY TIMELINE";
                 _previewPlaceholder.IsVisible = true;
             }
             return;
         }
-        var tokenSource = new CancellationTokenSource();
-        _seekCancellation = tokenSource;
-        var (clip, asset) = active.Value;
-        var position = clip.SourceIn + _project.PlayheadSeconds - clip.Start;
-        _ = ShowStillAsync(asset, position,
-            clip.GetEffectsAt(_project.PlayheadSeconds - clip.Start), tokenSource.Token);
+        try
+        {
+            var sequence = TimelineRenderService.Capture(_project);
+            if (_project.PlayheadSeconds >= sequence.DurationSeconds)
+            {
+                if (_viewerImage is not null) _viewerImage.IsVisible = false;
+                if (_previewPlaceholder is not null)
+                {
+                    _previewPlaceholder.Text = "END OF TIMELINE";
+                    _previewPlaceholder.IsVisible = true;
+                }
+                return;
+            }
+            var cancellation = new CancellationTokenSource();
+            _seekCancellation = cancellation;
+            _ = ShowCompositeStillAsync(sequence, _project.PlayheadSeconds,
+                cancellation.Token);
+        }
+        catch (Exception ex)
+        {
+            if (_viewerImage is not null) _viewerImage.IsVisible = false;
+            if (_previewPlaceholder is not null)
+            {
+                _previewPlaceholder.IsVisible = true;
+                _previewPlaceholder.Text = "SOURCE OFFLINE OR UNAVAILABLE";
+            }
+            SetStatus($"Cannot preview timeline: {ex.Message}");
+        }
     }
 
-    private async Task ShowStillAsync(MediaAsset asset, double position, ClipEffects effects, CancellationToken token)
+    private async Task ShowCompositeStillAsync(RenderSequence sequence,
+        double position, CancellationToken token)
     {
         try
         {
-            // Debounce drag scrubbing to avoid launching FFmpeg for every pointer event.
             await Task.Delay(90, token);
-            var pixels = await FfmpegMediaService.DecodeStillAsync(asset.FilePath, position, token, effects, _player.DecodeMode);
+            var pixels = await FfmpegTimelinePreviewPlayer.DecodeStillAsync(
+                sequence, position, _decodeMode, token);
             if (pixels is null || token.IsCancellationRequested) return;
             Dispatcher.UIThread.Post(() =>
             {
-                if (!token.IsCancellationRequested && !_playingRequested)
-                    DisplayFrame(new PreviewFrame(-1, pixels, _project.PlayheadSeconds));
+                if (!_closing && !token.IsCancellationRequested && !_playingRequested)
+                    DisplayFrame(new PreviewFrame(-1, pixels, position));
             });
         }
         catch (OperationCanceledException) { }
@@ -1920,7 +1901,7 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() =>
             {
                 if (!_closing && !token.IsCancellationRequested)
-                    SetStatus($"Still-frame preview failed: {ex.Message}");
+                    SetStatus($"Composite still preview failed: {ex.Message}");
             });
         }
     }
