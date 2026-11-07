@@ -9,7 +9,9 @@ namespace CrypticVideo.Services;
 internal sealed record RenderClip(
     string Name, string SourcePath, int TrackIndex, double Start,
     double Duration, double SourceIn, ClipEffects Effects, bool IsAudio,
-    bool HasAudio, string LinkGroupId);
+    bool HasAudio, string LinkGroupId, IReadOnlyList<ClipKeyframe> Keyframes,
+    VideoTransitionKind VideoTransition, double VideoFadeIn, double VideoFadeOut,
+    AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut);
 
 /// <summary>
 /// Immutable edit snapshot. Rendering must not chase live timeline objects
@@ -82,7 +84,10 @@ internal static class TimelineRenderService
 
             clips.Add(new RenderClip(clip.Name, Path.GetFullPath(asset.FilePath),
                 clip.TrackIndex, clip.Start, clip.Duration, clip.SourceIn,
-                clip.GetEffects(), clip.IsAudio, asset.HasAudio, clip.LinkGroupId));
+                clip.GetEffects() with { EffectPreset = clip.EffectPreset, Opacity = clip.Opacity },
+                clip.IsAudio, asset.HasAudio, clip.LinkGroupId, clip.Keyframes.ToArray(),
+                clip.VideoTransition, clip.VideoFadeIn, clip.VideoFadeOut,
+                clip.AudioTransition, clip.AudioFadeIn, clip.AudioFadeOut));
         }
 
         if (clips.Count > MaxInputs)
@@ -176,25 +181,56 @@ internal static class TimelineRenderService
         for (var layer = 0; layer < sorted.Length; layer++)
         {
             var (clip, index) = sorted[layer];
-            var angle = Number(Math.Clamp(clip.Effects.RotationDegrees, -180, 180) * Math.PI / 180);
-            var zoom = Number(Math.Clamp(clip.Effects.Zoom, .25, 4));
+            var frames = clip.Keyframes;
+            var angle = ClipEffectFilterBuilder.Curve(clip.Effects, frames,
+                ClipKeyframeProperty.Rotation);
+            var zoom = ClipEffectFilterBuilder.Curve(clip.Effects, frames,
+                ClipKeyframeProperty.Zoom);
             var scale = settings.Width / (double)FfmpegMediaService.PreviewWidth;
-            var x = Number(clip.Effects.PositionX * scale);
-            var y = Number(clip.Effects.PositionY * scale);
+            // Overlay evaluates x/y against the sequence clock, unlike
+            // rotate/scale which run before the clip's PTS shift.
+            var clipClock = $"(t-{Number(clip.Start)})";
+            var x = ClipEffectFilterBuilder.Curve(clip.Effects, frames,
+                ClipKeyframeProperty.PositionX, clipClock);
+            var y = ClipEffectFilterBuilder.Curve(clip.Effects, frames,
+                ClipKeyframeProperty.PositionY, clipClock);
 
             output.Append($"[{index}:v:0]trim=duration={Number(clip.Duration)},setpts=PTS-STARTPTS,");
             output.Append($"fps={sequence.FramesPerSecond},");
             output.Append($"scale={settings.Width}:{settings.Height}:force_original_aspect_ratio=decrease,setsar=1,format=rgba");
-            if (clip.Effects.HasVideoTransform)
+            output.Append(ClipEffectFilterBuilder.Preset(clip.Effects.EffectPreset));
+
+            if (Math.Abs(clip.Effects.RotationDegrees) > .0001 ||
+                ClipEffectFilterBuilder.Animated(frames, ClipKeyframeProperty.Rotation))
             {
-                if (Math.Abs(clip.Effects.RotationDegrees) > .0001)
-                    output.Append($",rotate=a={angle}:ow=rotw({angle}):oh=roth({angle}):c=none");
-                if (Math.Abs(clip.Effects.Zoom - 1) > .0001)
-                    output.Append($",scale=w=trunc(iw*{zoom}):h=trunc(ih*{zoom})");
+                output.Append($",rotate=a=({angle})*PI/180:");
+                // Constant enclosing diagonal prevents animated rotation
+                // from clipping corners when its angle changes.
+                output.Append("ow=ceil(hypot(iw\\,ih)/2)*2:oh=ow:c=none");
             }
+            if (Math.Abs(clip.Effects.Zoom - 1) > .0001 ||
+                ClipEffectFilterBuilder.Animated(frames, ClipKeyframeProperty.Zoom))
+                output.Append($",scale=w=trunc(iw*({zoom})):h=trunc(ih*({zoom})):eval=frame");
+
+            if (clip.Effects.Opacity < 0.99999)
+                output.Append($",colorchannelmixer=aa={Number(clip.Effects.Opacity)}");
+
+            var fadeIn = Math.Clamp(clip.VideoFadeIn, 0, clip.Duration);
+            var fadeOut = Math.Clamp(clip.VideoFadeOut, 0, clip.Duration - fadeIn);
+            if (clip.VideoTransition != VideoTransitionKind.None)
+            {
+                var alpha = clip.VideoTransition == VideoTransitionKind.Dissolve ? ":alpha=1" : "";
+                if (fadeIn > 0)
+                    output.Append($",fade=t=in:st=0:d={Number(fadeIn)}{alpha}");
+                if (fadeOut > 0)
+                    output.Append($",fade=t=out:st={Number(clip.Duration - fadeOut)}:d={Number(fadeOut)}{alpha}");
+            }
+
             output.Append($",setpts=PTS+{Number(clip.Start)}/TB[video{layer}];");
-            output.Append($"[base{layer}][video{layer}]overlay=x=(W-w)/2+({x}):y=(H-h)/2+({y}):");
-            output.Append($"format=auto:repeatlast=0:eof_action=pass[base{layer + 1}];");
+            output.Append($"[base{layer}][video{layer}]overlay=");
+            output.Append($"x=(W-w)/2+(({x})*{Number(scale)}):");
+            output.Append($"y=(H-h)/2+(({y})*{Number(scale)}):");
+            output.Append($"eval=frame:format=auto:repeatlast=0:eof_action=pass[base{layer + 1}];");
         }
         output.Append($"[base{sorted.Length}]format=yuv420p[vout];");
 
@@ -215,7 +251,17 @@ internal static class TimelineRenderService
             var delayMs = Math.Max(0L, (long)Math.Round(clip.Start * 1000));
             output.Append($"[{index}:a:0]atrim=duration={Number(clip.Duration)},asetpts=PTS-STARTPTS,");
             output.Append($"aresample=48000,aformat=channel_layouts=stereo,");
-            output.Append($"volume={Number(Math.Clamp(clip.Effects.VolumeDb, -60, 12))}dB,");
+            var gain = ClipEffectFilterBuilder.VolumeExpression(clip.Effects, clip.Keyframes);
+            output.Append($"volume={gain}:eval=frame,");
+            if (clip.AudioTransition != AudioTransitionKind.None)
+            {
+                var inSeconds = Math.Clamp(clip.AudioFadeIn, 0, clip.Duration);
+                var outSeconds = Math.Clamp(clip.AudioFadeOut, 0, clip.Duration - inSeconds);
+                if (inSeconds > 0)
+                    output.Append($"afade=t=in:st=0:d={Number(inSeconds)},");
+                if (outSeconds > 0)
+                    output.Append($"afade=t=out:st={Number(clip.Duration - outSeconds)}:d={Number(outSeconds)},");
+            }
             output.Append($"adelay={delayMs}:all=1[audio{n}];");
         }
         if (audio.Length > 1)
