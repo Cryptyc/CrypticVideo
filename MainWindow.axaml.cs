@@ -1351,6 +1351,22 @@ public partial class MainWindow : Window
             (t, n) => t with { ShadowBlur = n }, out _titleShadowBlur));
         panel.Children.Add(TitleColor("Lower-third panel", "#AA101726",
             (t, c) => t with { PanelColor = c }, out _titlePanelColor));
+        panel.Children.Add(SectionTitle("ONE-CLICK TITLE ANIMATION"));
+        var animationButtons = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 5
+        };
+        foreach (var (name, preset) in new[]
+        {
+            ("Fade", "fade"), ("Slide up", "slide"), ("Pop", "pop")
+        })
+        {
+            var button = new Button { Content = name, Padding = new Thickness(8, 5) };
+            button.Click += (_, _) => ApplyTitleAnimation(preset);
+            animationButtons.Children.Add(button);
+        }
+        panel.Children.Add(animationButtons);
+
         panel.Children.Add(new TextBlock
         {
             Text = "Use #RRGGBB or #AARRGGBB hex colours. Position, zoom, " +
@@ -1360,6 +1376,37 @@ public partial class MainWindow : Window
             Foreground = Brush.Parse("#8090A7")
         });
         return panel;
+    }
+
+    private void ApplyTitleAnimation(string preset)
+    {
+        var clip = SelectedClip();
+        if (clip?.Title is null) return;
+        CommitEdit(); // Close any pending text/slider transaction first.
+        BeginEdit();
+        var seconds = Math.Min(.65, clip.Duration / 2);
+        clip.VideoTransition = VideoTransitionKind.Dissolve;
+        clip.VideoFadeIn = Math.Min(.4, clip.Duration / 3);
+        clip.VideoFadeOut = Math.Min(.4, clip.Duration / 3);
+        if (preset == "slide")
+        {
+            clip.Keyframes.RemoveAll(k => k.Property == ClipKeyframeProperty.PositionY);
+            clip.SetKeyframe(ClipKeyframeProperty.PositionY, 0,
+                Math.Clamp(clip.PositionY + 130, -540, 540),
+                KeyframeEasing.EaseOut);
+            clip.SetKeyframe(ClipKeyframeProperty.PositionY, seconds, clip.PositionY);
+        }
+        else if (preset == "pop")
+        {
+            clip.Keyframes.RemoveAll(k => k.Property == ClipKeyframeProperty.Zoom);
+            clip.SetKeyframe(ClipKeyframeProperty.Zoom, 0,
+                Math.Clamp(clip.Zoom * .7, .25, 4),
+                KeyframeEasing.EaseOut);
+            clip.SetKeyframe(ClipKeyframeProperty.Zoom, seconds, clip.Zoom);
+        }
+        CommitEdit();
+        QueueEffectRefresh(clip);
+        SetStatus($"Applied {preset} animation to {clip.Name}.");
     }
 
     private Control TitleNumber(string label, double min, double max, double initial,
