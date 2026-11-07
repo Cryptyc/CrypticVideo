@@ -153,8 +153,8 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
                                 window.DurationSeconds - currentIndex / (double)Fps);
                         script = await WriteScriptAsync(
                             TimelinePreviewGraph.VideoFilter(attempt, hardware), token);
-                        process = StartProcess(attempt, script, video: true, hardware,
-                            Math.Max(1, expectedFrames - currentIndex));
+                        process = StartProcess(attempt, script, video: true, hardware: hardware,
+                            maxFrames: Math.Max(1, expectedFrames - currentIndex));
                         if (!RememberVideo(process, generation)) return;
                         stderr = ReadLastErrorsAsync(process.StandardError);
 
@@ -306,7 +306,7 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
         {
             script = await WriteScriptAsync(
                 TimelinePreviewGraph.AudioFilter(window), token);
-            process = StartProcess(window, script, video: false, hardware: false, 0);
+            process = StartProcess(window, script, video: false, hardware: false, maxFrames: 0);
             stderr = ReadLastErrorsAsync(process.StandardError);
             output = new WaveOutEvent { DesiredLatency = 90, NumberOfBuffers = 3 };
             var format = new WaveFormat(SampleRate, 16, Channels);
@@ -463,7 +463,7 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
             {
                 script = await WriteScriptAsync(
                     TimelinePreviewGraph.VideoFilter(frameWindow, hardware), token);
-                process = StartProcess(frameWindow, script, video: true, hardware, 1);
+                process = StartProcess(frameWindow, script, video: true, hardware: hardware, maxFrames: 1);
                 using var registration = token.Register(() => FfmpegMediaService.Kill(process));
                 stderr = ReadLastErrorsAsync(process.StandardError);
                 var pixels = new byte[FrameBytes];
