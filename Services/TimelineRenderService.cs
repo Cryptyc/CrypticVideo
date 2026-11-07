@@ -11,7 +11,9 @@ internal sealed record RenderClip(
     double Duration, double SourceIn, ClipEffects Effects, bool IsAudio,
     bool HasAudio, string LinkGroupId, IReadOnlyList<ClipKeyframe> Keyframes,
     VideoTransitionKind VideoTransition, double VideoFadeIn, double VideoFadeOut,
-    AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut);
+    AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut,
+    double VideoFadeLead = 0, double? VideoFadeOutAt = null,
+    double AudioFadeLead = 0, double? AudioFadeOutAt = null);
 
 /// <summary>
 /// Immutable edit snapshot. Rendering must not chase live timeline objects
@@ -221,15 +223,21 @@ internal static class TimelineRenderService
             if (clip.Effects.Opacity < 0.99999)
                 output.Append($",colorchannelmixer=aa={Number(clip.Effects.Opacity)}");
 
-            var fadeIn = Math.Clamp(clip.VideoFadeIn, 0, clip.Duration);
-            var fadeOut = Math.Clamp(clip.VideoFadeOut, 0, clip.Duration - fadeIn);
+            var fadeIn = Math.Max(0, clip.VideoFadeIn);
+            var fadeOut = Math.Max(0, clip.VideoFadeOut);
             if (clip.VideoTransition != VideoTransitionKind.None)
             {
+                // Preview windows cut into transition intervals. At most 3s
+                // of cloned pre-roll retains the correct fade phase on seek.
+                if (clip.VideoFadeLead > 0)
+                    output.Append($",tpad=start_duration={Number(clip.VideoFadeLead)}:start_mode=clone");
                 var alpha = clip.VideoTransition == VideoTransitionKind.Dissolve ? ":alpha=1" : "";
                 if (fadeIn > 0)
                     output.Append($",fade=t=in:st=0:d={Number(fadeIn)}{alpha}");
                 if (fadeOut > 0)
-                    output.Append($",fade=t=out:st={Number(clip.Duration - fadeOut)}:d={Number(fadeOut)}{alpha}");
+                    output.Append($",fade=t=out:st={Number(clip.VideoFadeOutAt ?? (clip.Duration - fadeOut))}:d={Number(fadeOut)}{alpha}");
+                if (clip.VideoFadeLead > 0)
+                    output.Append($",trim=start={Number(clip.VideoFadeLead)}:duration={Number(clip.Duration)},setpts=PTS-STARTPTS");
             }
 
             output.Append($",setpts=PTS+{Number(clip.Start)}/TB[video{layer}];");
@@ -264,12 +272,18 @@ internal static class TimelineRenderService
             output.Append($"volume={gain}:eval=frame,");
             if (clip.AudioTransition != AudioTransitionKind.None)
             {
-                var inSeconds = Math.Clamp(clip.AudioFadeIn, 0, clip.Duration);
-                var outSeconds = Math.Clamp(clip.AudioFadeOut, 0, clip.Duration - inSeconds);
+                var inSeconds = Math.Max(0, clip.AudioFadeIn);
+                var outSeconds = Math.Max(0, clip.AudioFadeOut);
+                if (clip.AudioFadeLead > 0)
+                {
+                    output.Append($"adelay={Number(Math.Round(clip.AudioFadeLead * 1000))}:all=1,");
+                }
                 if (inSeconds > 0)
                     output.Append($"afade=t=in:st=0:d={Number(inSeconds)},");
                 if (outSeconds > 0)
-                    output.Append($"afade=t=out:st={Number(clip.Duration - outSeconds)}:d={Number(outSeconds)},");
+                    output.Append($"afade=t=out:st={Number(clip.AudioFadeOutAt ?? (clip.Duration - outSeconds))}:d={Number(outSeconds)},");
+                if (clip.AudioFadeLead > 0)
+                    output.Append($"atrim=start={Number(clip.AudioFadeLead)}:duration={Number(clip.Duration)},asetpts=PTS-STARTPTS,");
             }
             output.Append($"adelay={delayMs}:all=1[audio{n}];");
         }
