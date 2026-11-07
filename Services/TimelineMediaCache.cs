@@ -47,7 +47,7 @@ internal sealed class TimelineMediaCache : IDisposable
 
     public IReadOnlyList<WriteableBitmap>? GetVideo(MediaAsset media, int chunk)
     {
-        if (_disposed || chunk < 0 || !media.HasVideo || !File.Exists(media.FilePath))
+        if (_disposed || chunk < 0 || !media.HasVideo || string.IsNullOrWhiteSpace(media.FilePath))
             return null;
         var entry = Request(new ChunkKey(media.Id, media.FilePath, chunk, true));
         return entry?.Frames;
@@ -55,7 +55,7 @@ internal sealed class TimelineMediaCache : IDisposable
 
     public float[]? GetAudio(MediaAsset media, int chunk)
     {
-        if (_disposed || chunk < 0 || !media.HasAudio || !File.Exists(media.FilePath))
+        if (_disposed || chunk < 0 || !media.HasAudio || string.IsNullOrWhiteSpace(media.FilePath))
             return null;
         var entry = Request(new ChunkKey(media.Id, media.FilePath, chunk, false));
         return entry?.Peaks;
