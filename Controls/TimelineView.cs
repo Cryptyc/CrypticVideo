@@ -273,6 +273,11 @@ public class TimelineView : Control
         var availableHeight = audioTrack ? 13.5 : 5.5;
         var pen = new Pen(audioTrack ? _waveBright : _waveOnVideo,
             audioTrack ? 1.5 : 1.0);
+        // Quiet/silent media should read as a flat centreline, not as a
+        // synthetic pattern. Measured peaks are drawn over this guide.
+        if (audioTrack)
+            context.DrawLine(new Pen(_greenTop, .6),
+                new Point(fromX, center), new Point(toX, center));
         var currentChunk = -1;
         float[]? peaks = null;
 
