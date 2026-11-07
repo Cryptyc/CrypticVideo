@@ -41,14 +41,14 @@ $temp = Join-Path ([IO.Path]::GetTempPath()) ("crypticvideo-preview-" + [Guid]::
 New-Item -ItemType Directory -Path $temp | Out-Null
 function Check-Preview([string]$name, [bool]$accelerated) {
     $output = Join-Path $temp "$name.bgra"
-    $args = @('-hide_banner', '-loglevel', 'error', '-nostdin')
+    $arguments = @('-hide_banner', '-loglevel', 'error', '-nostdin')
     if ($accelerated) {
-        $args += @('-hwaccel', 'd3d11va', '-hwaccel_output_format', 'd3d11')
+        $arguments += @('-hwaccel', 'd3d11va', '-hwaccel_output_format', 'd3d11')
     }
-    $args += @('-ss', '0', '-i', $MediaPath, '-an', '-sn', '-dn')
+    $arguments += @('-ss', '0', '-i', $MediaPath, '-an', '-sn', '-dn')
     $download = if ($accelerated) { 'hwdownload,format=nv12|p010le,' } else { '' }
     $filter = "${download}fps=30,scale=960:540:force_original_aspect_ratio=decrease,pad=960:540:(ow-iw)/2:(oh-ih)/2"
-    $args += @('-vf', $filter, '-pix_fmt', 'bgra', '-frames:v', '5',
+    $arguments += @('-vf', $filter, '-pix_fmt', 'bgra', '-frames:v', '5',
         '-f', 'rawvideo', '-y', $output)
 
     Write-Host "Checking $name decode..."
