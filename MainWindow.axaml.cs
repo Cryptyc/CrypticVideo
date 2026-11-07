@@ -21,6 +21,10 @@ namespace CrypticVideo;
 public partial class MainWindow : Window
 {
     private EditorProject _project = new();
+    private readonly TimelineEditHistory _editHistory = new();
+    private TimelineState? _pendingEdit;
+    private bool _replayingEdit;
+    private readonly DispatcherTimer _effectHistoryTimer = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private string? _projectPath;
     private bool _dirty;
     private bool _loadingProject;
@@ -68,7 +72,9 @@ public partial class MainWindow : Window
         Timeline.SelectionChanged += UpdateInspector;
         Timeline.PlayheadChanged += OnTimelineSeek;
         Timeline.MediaDropped += OnMediaDropped;
-        Timeline.ClipMoved += MarkDirty;
+        Timeline.EditStarting += BeginEdit;
+        Timeline.EditCompleted += CommitEdit;
+        Timeline.MediaDropStarting += BeginEdit;
         Timeline.ZoomChanged += MarkDirty;
         DragDrop.SetAllowDrop(this, true);
         DragDrop.AddDragOverHandler(this, ExplorerDragOver);
@@ -92,10 +98,16 @@ public partial class MainWindow : Window
         Opened += async (_, _) => await TryRecoverUntitledAsync();
         _autosaveTimer.Tick += async (_, _) => await AutosaveAsync();
         _autosaveTimer.Start();
+        _effectHistoryTimer.Tick += (_, _) =>
+        {
+            _effectHistoryTimer.Stop();
+            CommitEdit();
+        };
         Closed += (_, _) =>
         {
             _closing = true;
             _autosaveTimer.Stop();
+            _effectHistoryTimer.Stop();
             SetExplorerDropHighlight(false);
             _seekCancellation?.Cancel();
             _effectRefreshCancellation?.Cancel();
@@ -309,6 +321,9 @@ public partial class MainWindow : Window
     private void ApplyProject(EditorProject loaded, string? path, bool swapped,
         double leftWidth, double rightWidth, bool isRecovery)
     {
+        _effectHistoryTimer.Stop();
+        _pendingEdit = null;
+        _editHistory.Clear();
         _loadingProject = true;
         try
         {
@@ -676,7 +691,9 @@ public partial class MainWindow : Window
     {
         var asset = _mediaList?.SelectedItem as MediaAsset;
         if (asset is null) { SetStatus("Choose a media file in the bin first."); return; }
-        var clip = _project.AddToTimeline(asset, asset.HasVideo ? 2 : 3);
+        BeginEdit();
+        var clip = _project.AddLinkedToTimeline(asset, asset.HasVideo ? 2 : 3);
+        Timeline.SelectClips(new[] { clip.Id }, clip.Id);
         OnMediaDropped(clip);
     }
 
@@ -741,8 +758,9 @@ public partial class MainWindow : Window
         {
             var clip = SelectedClip();
             if (clip is null) return;
+            BeginEdit();
             clip.ResetEffects();
-            MarkDirty();
+            CommitEdit();
             UpdateInspector();
             QueueEffectRefresh(clip);
             SetStatus($"Reset video and audio effects on {clip.Name}.");
@@ -860,6 +878,7 @@ public partial class MainWindow : Window
             if (_updatingEffects) return;
             var clip = SelectedClip();
             if (clip is null) return;
+            BeginEffectEdit();
             write(clip, control.Value);
             MarkDirty();
             QueueEffectRefresh(clip);
@@ -1110,6 +1129,7 @@ public partial class MainWindow : Window
 
     private void OnMediaDropped(TimelineClip clip)
     {
+        CommitEdit();
         SeekTo(clip.Start);
         var track = clip.TrackIndex switch
         {
