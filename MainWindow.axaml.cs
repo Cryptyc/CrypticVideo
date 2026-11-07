@@ -57,6 +57,7 @@ public partial class MainWindow : Window
     private TextBlock? _viewerDetail;
     private bool _swapped;
     private readonly FfmpegPreviewPlayer _player = new();
+    private readonly TimelineMediaCache _timelineMediaCache = new();
     private WriteableBitmap? _previewBitmap;
     private Image? _viewerImage;
     private TextBlock? _previewPlaceholder;
@@ -70,6 +71,13 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         Timeline.Project = _project;
+        Timeline.MediaCache = _timelineMediaCache;
+        _timelineMediaCache.Updated += () =>
+        {
+            if (!_closing) Timeline.InvalidateVisual();
+        };
+        TimelineScroll.ScrollChanged += (_, _) => UpdateTimelineViewport();
+        TimelineScroll.SizeChanged += (_, _) => UpdateTimelineViewport();
         Timeline.SelectionChanged += OnTimelineSelectionChanged;
         Timeline.PlayheadChanged += OnTimelineSeek;
         Timeline.MediaDropped += OnMediaDropped;
@@ -92,6 +100,8 @@ public partial class MainWindow : Window
         _panels["viewer"] = BuildViewerPanel();
         _panels["inspector"] = BuildInspectorPanel();
         DockAll();
+        Timeline.Refresh();
+        UpdateTimelineViewport();
         UpdateTimecode();
         UpdateInspector();
         UpdateProjectTitle();
@@ -114,6 +124,7 @@ public partial class MainWindow : Window
             _seekCancellation?.Cancel();
             _effectRefreshCancellation?.Cancel();
             _player.Dispose();
+            _timelineMediaCache.Dispose();
             _previewBitmap?.Dispose();
         };
     }
@@ -144,6 +155,7 @@ public partial class MainWindow : Window
     private void ProjectMediaChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
         RefreshMediaBin();
+        Timeline.Refresh();
         MarkDirty();
     }
 
@@ -335,6 +347,7 @@ public partial class MainWindow : Window
             _effectRefreshCancellation?.Cancel();
             DetachProjectEvents(_project);
             _project = loaded;
+            _timelineMediaCache.Clear();
             _projectPath = path;
             Timeline.Project = loaded;
             AttachProjectEvents(loaded);
@@ -466,6 +479,8 @@ public partial class MainWindow : Window
                 FramesPerSecond = probed.FramesPerSecond
             };
             _project.Media[index] = updated;
+            _timelineMediaCache.Clear();
+            Timeline.Refresh();
             if (_mediaList is not null) _mediaList.SelectedItem = updated;
             QueueStillPreview();
             SetStatus($"Relinked {original.Name} to {path}");
@@ -701,6 +716,11 @@ public partial class MainWindow : Window
             () => TimelineEditing.Unlink(_project, Timeline.SelectedClipIds.ToArray()),
             "Unlinked the selected clips.",
             "Select a linked clip to unlink its group.");
+
+    private void UpdateTimelineViewport()
+    {
+        Timeline.SetViewport(TimelineScroll.Offset.X, TimelineScroll.Viewport.Width);
+    }
 
     private void DockAll()
     {
