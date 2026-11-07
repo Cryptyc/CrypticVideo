@@ -199,6 +199,7 @@ internal static class ProjectFileService
                 throw new InvalidDataException("Invalid or duplicated imported media entry.");
         }
 
+        var mediaById = data.Media.ToDictionary(item => item.Id, StringComparer.Ordinal);
         var clipIds = new HashSet<string>(StringComparer.Ordinal);
         foreach (var clip in data.Clips)
         {
@@ -218,7 +219,7 @@ internal static class ProjectFileService
 
             if (!string.IsNullOrEmpty(clip.MediaId))
             {
-                var asset = data.Media.First(m => m.Id == clip.MediaId);
+                var asset = mediaById[clip.MediaId];
                 if (clip.IsAudio ? !asset.HasAudio : !asset.HasVideo)
                     throw new InvalidDataException("A clip refers to a media stream that does not exist.");
             }
