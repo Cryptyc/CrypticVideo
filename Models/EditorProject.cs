@@ -186,6 +186,16 @@ public sealed class TimelineClip
         return this;
     }
 
+    public void ClampTransitionsToDuration(double duration)
+    {
+        // Each pair of fades must fit inside a shortened clip. Choosing to
+        // preserve the incoming transition first matches the trim workflow.
+        VideoFadeIn = Math.Clamp(VideoFadeIn, 0, duration);
+        VideoFadeOut = Math.Clamp(VideoFadeOut, 0, duration - VideoFadeIn);
+        AudioFadeIn = Math.Clamp(AudioFadeIn, 0, duration);
+        AudioFadeOut = Math.Clamp(AudioFadeOut, 0, duration - AudioFadeIn);
+    }
+
     /// <summary>Preserve interpolation at the split boundary while shifting
     /// right-hand keyframes to their new clip-relative time origin.</summary>
     public void KeepKeyframesInRange(double from, double to)
