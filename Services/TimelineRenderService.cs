@@ -170,9 +170,9 @@ internal static class TimelineRenderService
         bool padAudio = false, bool hardwareVideo = false)
     {
         var output = new StringBuilder();
+        var seconds = Number(sequence.DurationSeconds);
         if (includeVideo)
         {
-        var seconds = Number(sequence.DurationSeconds);
         output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds},format=rgba[base0];");
 
         // V1 (track 2) behind V2 (1) behind V3 (0). Later clips on the same
