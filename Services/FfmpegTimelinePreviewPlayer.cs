@@ -245,6 +245,7 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
                         {
                             try { await stderr; }
                             catch (IOException) { }
+                            catch (ObjectDisposedException) { }
                         }
                         lock (_gate)
                         {
@@ -378,6 +379,7 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
             {
                 try { await stderr; }
                 catch (IOException) { }
+                catch (ObjectDisposedException) { }
             }
             process?.Dispose();
             Delete(script);
@@ -491,7 +493,9 @@ internal sealed class FfmpegTimelinePreviewPlayer : IDisposable
                 FfmpegMediaService.Kill(process);
                 if (stderr is not null)
                 {
-                    try { await stderr; } catch (IOException) { }
+                    try { await stderr; }
+                    catch (IOException) { }
+                    catch (ObjectDisposedException) { }
                 }
                 process?.Dispose();
                 Delete(script);
