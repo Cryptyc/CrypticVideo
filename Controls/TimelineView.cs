@@ -106,7 +106,7 @@ public class TimelineView : Control
                         }
                     }
                     else
-                        Label(context, $"{clip.Duration:0.0}s  •  {(string.IsNullOrEmpty(clip.MediaId) ? "DEMO" : "SOURCE VIDEO")}", x + 9, y + 32, 9, Brush.Parse("#C2D6EC"));
+                        Label(context, $"{clip.Duration:0.0}s  •  {(string.IsNullOrEmpty(clip.MediaId) ? "DEMO" : "SOURCE VIDEO")}{(Math.Abs(clip.RotationDegrees) > 0.001 || Math.Abs(clip.Zoom - 1) > 0.001 || Math.Abs(clip.PositionX) > 0.001 || Math.Abs(clip.PositionY) > 0.001 || Math.Abs(clip.VolumeDb) > 0.001 ? "  •  FX" : "")}", x + 9, y + 32, 9, Brush.Parse("#C2D6EC"));
                 }
             }
         }

@@ -128,14 +128,47 @@ internal static class FfmpegMediaService
         RedirectStandardInput = false
     };
 
-    public static Process StartVideo(string path, double seekSeconds, double durationSeconds, bool singleFrame)
+    public static Process StartVideo(string path, double seekSeconds, double durationSeconds,
+        bool singleFrame, ClipEffects? effects = null)
     {
         var info = NewProcess(FindTool("ffmpeg"));
-        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", Format(seekSeconds),
-            "-i", path, "-an", "-sn", "-dn",
-            "-vf", $"fps={PreviewFps},scale={PreviewWidth}:{PreviewHeight}:force_original_aspect_ratio=decrease,pad={PreviewWidth}:{PreviewHeight}:(ow-iw)/2:(oh-ih)/2",
-            "-pix_fmt", "bgra", "-f", "rawvideo" })
+        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-ss", Format(seekSeconds), "-i", path, "-an", "-sn", "-dn" })
             info.ArgumentList.Add(arg);
+
+        var normalise = $"fps={PreviewFps},scale={PreviewWidth}:{PreviewHeight}:force_original_aspect_ratio=decrease," +
+                        $"pad={PreviewWidth}:{PreviewHeight}:(ow-iw)/2:(oh-ih)/2";
+        if (effects is not null && effects.HasVideoTransform)
+        {
+            // First normalise the source image to the monitor's aspect ratio,
+            // then rotate/scale it, and overlay on a BLACK monitor canvas.
+            // Using an overlay (instead of cropping the enlarged image) lets
+            // negative/positive offsets reveal black space naturally.
+            var angle = Signed(Math.Clamp(effects.RotationDegrees, -180, 180) * Math.PI / 180);
+            var zoom = Signed(Math.Clamp(effects.Zoom, 0.25, 4));
+            var x = Signed(Math.Clamp(effects.PositionX, -PreviewWidth, PreviewWidth));
+            var y = Signed(Math.Clamp(effects.PositionY, -PreviewHeight, PreviewHeight));
+            var graph =
+                $"[0:v]{normalise},setsar=1,format=rgba," +
+                $"rotate=a={angle}:ow=rotw({angle}):oh=roth({angle}):c=none," +
+                $"scale=w=trunc(iw*{zoom}):h=trunc(ih*{zoom})[fg];" +
+                $"color=c=black:s={PreviewWidth}x{PreviewHeight}:r={PreviewFps}[bg];" +
+                $"[bg][fg]overlay=x=(W-w)/2+({x}):y=(H-h)/2+({y}):shortest=1,format=bgra[v]";
+            info.ArgumentList.Add("-filter_complex");
+            info.ArgumentList.Add(graph);
+            info.ArgumentList.Add("-map");
+            info.ArgumentList.Add("[v]");
+        }
+        else
+        {
+            // Preserve the existing lightweight path when transform is identity.
+            info.ArgumentList.Add("-vf");
+            info.ArgumentList.Add(normalise);
+        }
+        info.ArgumentList.Add("-pix_fmt");
+        info.ArgumentList.Add("bgra");
+        info.ArgumentList.Add("-f");
+        info.ArgumentList.Add("rawvideo");
         if (singleFrame)
         {
             info.ArgumentList.Add("-frames:v");
@@ -150,19 +183,28 @@ internal static class FfmpegMediaService
         return Process.Start(info) ?? throw new InvalidOperationException("Could not start FFmpeg video decoder.");
     }
 
-    public static Process StartAudio(string path, double seekSeconds, double durationSeconds)
+    public static Process StartAudio(string path, double seekSeconds, double durationSeconds,
+        double volumeDb = 0)
     {
         var info = NewProcess(FindTool("ffmpeg"));
         foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin", "-ss", Format(seekSeconds),
-            "-i", path, "-vn", "-sn", "-dn", "-ar", "48000", "-ac", "2",
+            "-i", path, "-vn", "-sn", "-dn" })
+            info.ArgumentList.Add(arg);
+        if (Math.Abs(volumeDb) > 0.0001)
+        {
+            info.ArgumentList.Add("-af");
+            info.ArgumentList.Add($"volume={Signed(Math.Clamp(volumeDb, -60, 12))}dB");
+        }
+        foreach (var arg in new[] { "-ar", "48000", "-ac", "2",
             "-acodec", "pcm_s16le", "-t", Format(durationSeconds), "-f", "s16le", "pipe:1" })
             info.ArgumentList.Add(arg);
         return Process.Start(info) ?? throw new InvalidOperationException("Could not start FFmpeg audio decoder.");
     }
 
-    public static async Task<byte[]?> DecodeStillAsync(string path, double seconds, CancellationToken token)
+    public static async Task<byte[]?> DecodeStillAsync(string path, double seconds, CancellationToken token,
+        ClipEffects? effects = null)
     {
-        using var process = StartVideo(path, seconds, 0, singleFrame: true);
+        using var process = StartVideo(path, seconds, 0, singleFrame: true, effects: effects);
         var stderr = process.StandardError.ReadToEndAsync();
         try
         {
@@ -187,5 +229,6 @@ internal static class FfmpegMediaService
         catch (System.ComponentModel.Win32Exception) { }
     }
 
+    private static string Signed(double value) => value.ToString("0.######", CultureInfo.InvariantCulture);
     private static string Format(double value) => Math.Max(0, value).ToString("0.######", CultureInfo.InvariantCulture);
 }

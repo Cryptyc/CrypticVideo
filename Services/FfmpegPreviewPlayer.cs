@@ -28,7 +28,7 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
     public int Generation => Volatile.Read(ref _generation);
     public bool IsPlaying { get { lock (_sync) return _playing; } }
 
-    public int Play(MediaAsset asset, double sourcePosition, double length, double timelinePosition)
+    public int Play(MediaAsset asset, double sourcePosition, double length, double timelinePosition, ClipEffects effects)
     {
         Stop();
         var cancellation = new CancellationTokenSource();
@@ -40,7 +40,7 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
             _playing = true;
         }
         _ = Task.Run(() => PlaySegmentAsync(asset, sourcePosition, length, timelinePosition,
-            generation, cancellation.Token));
+            effects, generation, cancellation.Token));
         return generation;
     }
 
@@ -89,14 +89,14 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
     }
 
     private async Task PlaySegmentAsync(MediaAsset asset, double sourcePosition, double length,
-        double timelinePosition, int generation, CancellationToken token)
+        double timelinePosition, ClipEffects effects, int generation, CancellationToken token)
     {
         Process? process = null;
         Task? audio = null;
         var naturalEnd = false;
         try
         {
-            process = FfmpegMediaService.StartVideo(asset.FilePath, sourcePosition, length, singleFrame: false);
+            process = FfmpegMediaService.StartVideo(asset.FilePath, sourcePosition, length, singleFrame: false, effects: effects);
             if (!SetVideo(process, generation)) return;
             var errors = process.StandardError.ReadToEndAsync();
             var clock = Stopwatch.StartNew();
@@ -111,7 +111,7 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
                 var due = TimeSpan.FromSeconds(frameIndex / (double)FfmpegMediaService.PreviewFps) - clock.Elapsed;
                 if (due > TimeSpan.Zero) await Task.Delay(due, token);
                 if (frameIndex == 0 && asset.HasAudio)
-                    audio = Task.Run(() => PlayAudioAsync(asset.FilePath, sourcePosition, length, generation, token), token);
+                    audio = Task.Run(() => PlayAudioAsync(asset.FilePath, sourcePosition, length, effects.VolumeDb, generation, token), token);
                 var onFrame = FrameReady;
                 if (generation == Generation && onFrame is not null)
                     await onFrame(new PreviewFrame(generation, buffer,
@@ -163,13 +163,13 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
     }
 
     private async Task PlayAudioAsync(string path, double sourcePosition, double length,
-        int generation, CancellationToken token)
+        double volumeDb, int generation, CancellationToken token)
     {
         Process? process = null;
         WaveOutEvent? output = null;
         try
         {
-            process = FfmpegMediaService.StartAudio(path, sourcePosition, length);
+            process = FfmpegMediaService.StartAudio(path, sourcePosition, length, volumeDb);
             _ = process.StandardError.ReadToEndAsync();
             output = new WaveOutEvent { DesiredLatency = 120, NumberOfBuffers = 3 };
             var format = new WaveFormat(48000, 16, 2);

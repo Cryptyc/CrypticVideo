@@ -78,6 +78,47 @@ Manual Windows checks:
    track cursor and no new clip.
 6. Float the media bin and repeat the Explorer import and timeline drag workflow.
 
+## Clip Effects panel
+
+Select any clip on the timeline to edit its properties in the **Clip Effects**
+panel at the right of the editing workspace. As with the existing docks, use
+the ↗ control to float this panel into its own window, or close the floating
+window to dock it again.
+
+- **Rotation:** -180° to +180°, around the centre of the source image.
+- **Zoom:** 0.25× to 4×, with the source resized around the centre.
+- **Position X / Y:** move the transformed image horizontally or vertically,
+  in preview pixels. Outside the image, the monitor shows black.
+- **Volume:** -60 dB to +12 dB, applied to the source clip's embedded audio.
+  The default is 0 dB (unchanged); high gains may clip audio.
+- Sliders and editable numerical fields can both change values. Each control
+  has its own reset button, and **Reset all** restores defaults.
+- Effects belong to the **timeline clip instance**, not to the imported asset:
+  multiple copies of the same source can look/sound different. Splitting a
+  clip preserves its settings on both halves.
+- While playback is running or paused, changing properties on the clip under
+  the playhead updates the FFmpeg preview after a short debounce. No
+  permanent edits are made to the imported source file.
+
+**Current limitations:** No animation/keyframes, no effect persistence across
+application restarts (project save/load is not implemented), no exported
+rendering, and no mixdown of independent A1/A2 timeline audio clips. The
+volume control is audible for video clips with embedded audio; audio-only
+timeline clips store their levels for a future dedicated audio mixer.
+
+### Manual effect verification (Windows)
+
+1. Import a video with speech or music and add it to V1.
+2. Position the playhead within the clip, select it, and rotate by 30°.
+   Confirm the image rotates in a still preview and while playing.
+3. Test 2× zoom, 0.5× zoom, and both positive/negative X/Y positions.
+4. Reduce volume by 12 dB, then increase it; confirm embedded audio level
+   changes. Reset it to 0 dB.
+5. Make two timeline instances of the same media; change only one instance
+   and confirm the second retains its default settings.
+6. Split a modified clip and confirm both halves retain the effect values.
+7. Float/re-dock the Clip Effects panel, then use Reset all.
+
 ## Try real playback
 
 1. Choose **Import Media** and select an MP4/MOV/MKV/WebM file.

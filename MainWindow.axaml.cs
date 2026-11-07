@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
@@ -30,6 +31,12 @@ public partial class MainWindow : Window
     private Point _mediaDragOrigin;
     private TextBlock? _mediaCount;
     private TextBlock? _inspectorBody;
+    private StackPanel? _videoEffectsSection;
+    private StackPanel? _audioEffectsSection;
+    private Slider? _rotationSlider, _zoomSlider, _positionXSlider, _positionYSlider, _volumeSlider;
+    private TextBox? _rotationValue, _zoomValue, _positionXValue, _positionYValue, _volumeValue;
+    private CancellationTokenSource? _effectRefreshCancellation;
+    private bool _updatingEffects;
     private TextBlock? _viewerTimecode;
     private TextBlock? _viewerDetail;
     private bool _swapped;
@@ -73,6 +80,7 @@ public partial class MainWindow : Window
             _closing = true;
             SetExplorerDropHighlight(false);
             _seekCancellation?.Cancel();
+            _effectRefreshCancellation?.Cancel();
             _player.Dispose();
             _previewBitmap?.Dispose();
         };
@@ -113,7 +121,7 @@ public partial class MainWindow : Window
         };
     }
 
-    private static string DisplayName(string key) => key switch { "media" => "Media Bin", "viewer" => "Preview Monitor", _ => "Inspector" };
+    private static string DisplayName(string key) => key switch { "media" => "Media Bin", "viewer" => "Preview Monitor", _ => "Clip Effects" };
 
     private void FloatPanel(string key)
     {
@@ -283,29 +291,232 @@ public partial class MainWindow : Window
 
     private Control BuildInspectorPanel()
     {
-        var root = new Grid { RowDefinitions = new RowDefinitions("44,*,Auto") };
-        var tabs = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*,*") };
-        foreach (var (label, index) in new[] { ("Video", 0), ("Audio", 1), ("Effects", 2) })
+        var root = new Grid { RowDefinitions = new RowDefinitions("44,*") };
+
+        var toolbar = new Grid
         {
-            var tab = new Border { Background = index == 0 ? Brush.Parse("#273348") : Brush.Parse("#1B202A"), Padding = new Thickness(4, 11) };
-            tab.Child = new TextBlock { Text = label, TextAlignment = TextAlignment.Center, Foreground = Brush.Parse(index == 0 ? "#D5E4FF" : "#8190A6"), FontSize = 11 };
-            Grid.SetColumn(tab, index); tabs.Children.Add(tab);
-        }
-        _inspectorBody = new TextBlock { Text = "Select a timeline clip to inspect", Margin = new Thickness(15, 22), TextWrapping = TextWrapping.Wrap,
-            FontSize = 12, LineHeight = 23, Foreground = Brush.Parse("#A1AEC1") };
-        var info = new TextBlock { Text = "INSPECTOR · READ-ONLY IN THIS MILESTONE", Margin = new Thickness(14, 12), FontSize = 9, Foreground = Brush.Parse("#6B788D") };
-        Grid.SetRow(_inspectorBody, 1); Grid.SetRow(info, 2);
-        root.Children.Add(tabs); root.Children.Add(_inspectorBody); root.Children.Add(info);
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            Background = Brush.Parse("#202632"),
+            Margin = new Thickness(0)
+        };
+        toolbar.Children.Add(new TextBlock
+        {
+            Text = "CLIP PROPERTIES", Margin = new Thickness(14, 12),
+            FontSize = 11, FontWeight = FontWeight.SemiBold,
+            Foreground = Brush.Parse("#DCE4F2")
+        });
+        var resetAll = new Button { Content = "Reset all", Margin = new Thickness(6, 4, 10, 4) };
+        resetAll.Click += (_, _) =>
+        {
+            var clip = SelectedClip();
+            if (clip is null) return;
+            clip.ResetEffects();
+            UpdateInspector();
+            QueueEffectRefresh(clip);
+            SetStatus($"Reset video and audio effects on {clip.Name}.");
+        };
+        Grid.SetColumn(resetAll, 1);
+        toolbar.Children.Add(resetAll);
+        root.Children.Add(toolbar);
+
+        var body = new StackPanel { Spacing = 14, Margin = new Thickness(14, 16, 14, 20) };
+        _inspectorBody = new TextBlock
+        {
+            Text = "Select a timeline clip to edit its properties.",
+            FontSize = 11, Foreground = Brush.Parse("#A1AEC1"),
+            TextWrapping = TextWrapping.Wrap, LineHeight = 17
+        };
+        body.Children.Add(_inspectorBody);
+
+        _videoEffectsSection = new StackPanel { Spacing = 10 };
+        _videoEffectsSection.Children.Add(SectionTitle("VIDEO TRANSFORM"));
+        _videoEffectsSection.Children.Add(BuildEffectControl("Rotation", -180, 180, 0, "°",
+            (c, v) => c.RotationDegrees = v, out _rotationSlider, out _rotationValue));
+        _videoEffectsSection.Children.Add(BuildEffectControl("Zoom", 0.25, 4, 1, "×",
+            (c, v) => c.Zoom = v, out _zoomSlider, out _zoomValue));
+        _videoEffectsSection.Children.Add(BuildEffectControl("Position X", -960, 960, 0, "px",
+            (c, v) => c.PositionX = v, out _positionXSlider, out _positionXValue));
+        _videoEffectsSection.Children.Add(BuildEffectControl("Position Y", -540, 540, 0, "px",
+            (c, v) => c.PositionY = v, out _positionYSlider, out _positionYValue));
+        body.Children.Add(_videoEffectsSection);
+
+        _audioEffectsSection = new StackPanel { Spacing = 10 };
+        _audioEffectsSection.Children.Add(SectionTitle("AUDIO LEVELS"));
+        _audioEffectsSection.Children.Add(BuildEffectControl("Volume", -60, 12, 0, "dB",
+            (c, v) => c.VolumeDb = v, out _volumeSlider, out _volumeValue));
+        body.Children.Add(_audioEffectsSection);
+
+        body.Children.Add(new TextBlock
+        {
+            Text = "Edits apply to the selected clip only. Video transforms are previewed in FFmpeg; " +
+                   "volume affects its embedded audio. Keyframes and the independent audio-track mix are not implemented yet.",
+            TextWrapping = TextWrapping.Wrap, FontSize = 10, LineHeight = 16,
+            Foreground = Brush.Parse("#728096")
+        });
+
+        var scroll = new ScrollViewer
+        {
+            Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
+        Grid.SetRow(scroll, 1);
+        root.Children.Add(scroll);
         return PanelFrame("inspector", root);
     }
+
+    private static TextBlock SectionTitle(string title) => new()
+    {
+        Text = title, FontSize = 10, FontWeight = FontWeight.Bold,
+        Foreground = Brush.Parse("#8CA7D7"), Margin = new Thickness(0, 5, 0, 0)
+    };
+
+    private Control BuildEffectControl(string title, double minimum, double maximum,
+        double defaultValue, string unit, Action<TimelineClip, double> write,
+        out Slider slider, out TextBox number)
+    {
+        var layout = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,82,Auto"),
+            RowDefinitions = new RowDefinitions("Auto,Auto"),
+            RowSpacing = 5,
+            ColumnSpacing = 7
+        };
+        layout.Children.Add(new TextBlock
+        {
+            Text = title, FontSize = 12, Foreground = Brush.Parse("#DCE4F2"),
+            VerticalAlignment = VerticalAlignment.Center
+        });
+
+        var control = new Slider
+        {
+            Minimum = minimum, Maximum = maximum, Value = defaultValue,
+            SmallChange = title == "Zoom" ? 0.05 : title == "Volume" ? 0.5 : 1,
+            LargeChange = title == "Zoom" ? 0.25 : title == "Volume" ? 3 : 10,
+            HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 1)
+        };
+        var entry = new TextBox
+        {
+            Text = NumberText(defaultValue), Width = 66, FontSize = 11,
+            HorizontalContentAlignment = HorizontalAlignment.Right,
+            Padding = new Thickness(5, 3)
+        };
+        var unitLabel = new TextBlock
+        {
+            Text = unit, FontSize = 10, Foreground = Brush.Parse("#77859B"),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var reset = new Button
+        {
+            Content = "↺", Classes = { "ghost" }, Padding = new Thickness(4, 2)
+        };
+        ToolTip.SetTip(reset, $"Reset {title}");
+        reset.Click += (_, _) => control.Value = defaultValue;
+
+        var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3 };
+        right.Children.Add(entry);
+        right.Children.Add(unitLabel);
+        Grid.SetColumn(right, 1);
+        Grid.SetColumn(reset, 2);
+        Grid.SetRow(control, 1);
+        Grid.SetColumnSpan(control, 3);
+        layout.Children.Add(right);
+        layout.Children.Add(reset);
+        layout.Children.Add(control);
+
+        control.ValueChanged += (_, _) =>
+        {
+            entry.Text = NumberText(control.Value);
+            if (_updatingEffects) return;
+            var clip = SelectedClip();
+            if (clip is null) return;
+            write(clip, control.Value);
+            QueueEffectRefresh(clip);
+        };
+
+        void CommitEntry()
+        {
+            if (double.TryParse(entry.Text, NumberStyles.Float, CultureInfo.CurrentCulture,
+                out var value) && double.IsFinite(value))
+                control.Value = Math.Clamp(value, minimum, maximum);
+            entry.Text = NumberText(control.Value);
+        }
+        entry.LostFocus += (_, _) => CommitEntry();
+        entry.KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Enter) return;
+            CommitEntry();
+            e.Handled = true;
+        };
+
+        slider = control;
+        number = entry;
+        return layout;
+    }
+
+    private static string NumberText(double number) =>
+        number.ToString("0.##", CultureInfo.CurrentCulture);
+
+    private TimelineClip? SelectedClip() =>
+        _project.Clips.FirstOrDefault(clip => clip.Id == Timeline.SelectedClipId);
 
     private void UpdateInspector()
     {
         if (_inspectorBody is null) return;
-        var clip = _project.Clips.FirstOrDefault(c => c.Id == Timeline.SelectedClipId);
+        var clip = SelectedClip();
+        var asset = clip is null ? null : _project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
         _inspectorBody.Text = clip is null
-            ? "No selection\n\nChoose a clip in the timeline to inspect its timing and source information.\n\nDouble-click media in the bin to append it to the primary video track."
-            : $"CLIP\n{clip.Name}\n\nTRACK\n{(clip.IsAudio ? "Audio" : "Video")} {clip.TrackIndex + 1}\n\nSTART\n{clip.Start:0.000} sec\n\nDURATION\n{clip.Duration:0.000} sec (source duration)\n\nSOURCE IN\n{clip.SourceIn:0.000} sec\n\nUse Ctrl+K to split at playhead.";
+            ? "No selection\n\nChoose a clip in the timeline to adjust its video and audio properties."
+            : $"SOURCE  {clip.Name}\nTRACK  {(clip.TrackIndex switch { 0 => "V3", 1 => "V2", 2 => "V1", 3 => "A2", _ => "A1" })}\n" +
+              $"START  {clip.Start:0.000}s   LENGTH  {clip.Duration:0.000}s";
+
+        if (_videoEffectsSection is not null)
+            _videoEffectsSection.IsVisible = clip is { IsAudio: false };
+        if (_audioEffectsSection is not null)
+            _audioEffectsSection.IsVisible = clip is not null && (asset?.HasAudio ?? false);
+
+        _updatingEffects = true;
+        try
+        {
+            SetEffectValue(_rotationSlider, _rotationValue, clip?.RotationDegrees ?? 0);
+            SetEffectValue(_zoomSlider, _zoomValue, clip?.Zoom ?? 1);
+            SetEffectValue(_positionXSlider, _positionXValue, clip?.PositionX ?? 0);
+            SetEffectValue(_positionYSlider, _positionYValue, clip?.PositionY ?? 0);
+            SetEffectValue(_volumeSlider, _volumeValue, clip?.VolumeDb ?? 0);
+        }
+        finally { _updatingEffects = false; }
+    }
+
+    private static void SetEffectValue(Slider? slider, TextBox? field, double value)
+    {
+        if (slider is not null) slider.Value = value;
+        if (field is not null) field.Text = NumberText(value);
+    }
+
+    private void QueueEffectRefresh(TimelineClip changedClip)
+    {
+        Timeline.Refresh();
+        _effectRefreshCancellation?.Cancel();
+        var cancellation = new CancellationTokenSource();
+        _effectRefreshCancellation = cancellation;
+        var changedId = changedClip.Id;
+        _ = RefreshEffectPreviewAsync(changedId, cancellation.Token);
+    }
+
+    private async Task RefreshEffectPreviewAsync(string changedId, CancellationToken token)
+    {
+        try
+        {
+            // Restart at the current sequence position only after a short
+            // delay: moving a slider should not start dozens of FFmpeg processes.
+            await Task.Delay(160, token);
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (_closing || token.IsCancellationRequested) return;
+                if (VideoAt(_project.PlayheadSeconds)?.Clip.Id != changedId) return;
+                if (_playingRequested) PlayCurrentSegment();
+                else QueueStillPreview();
+            });
+        }
+        catch (OperationCanceledException) { }
     }
 
     private void UpdateTimecode()
@@ -606,7 +817,7 @@ public partial class MainWindow : Window
         }
         try
         {
-            _activePlaybackGeneration = _player.Play(asset, source, available, _project.PlayheadSeconds);
+            _activePlaybackGeneration = _player.Play(asset, source, available, _project.PlayheadSeconds, clip.GetEffects());
             SetStatus($"Playing {asset.Name} via FFmpeg (software preview).");
             if (_viewerDetail is not null)
                 _viewerDetail.Text = $"{asset.Width} × {asset.Height}  •  {asset.FramesPerSecond:0.##} FPS source";
@@ -694,16 +905,16 @@ public partial class MainWindow : Window
         _seekCancellation = tokenSource;
         var (clip, asset) = active.Value;
         var position = clip.SourceIn + _project.PlayheadSeconds - clip.Start;
-        _ = ShowStillAsync(asset, position, tokenSource.Token);
+        _ = ShowStillAsync(asset, position, clip.GetEffects(), tokenSource.Token);
     }
 
-    private async Task ShowStillAsync(MediaAsset asset, double position, CancellationToken token)
+    private async Task ShowStillAsync(MediaAsset asset, double position, ClipEffects effects, CancellationToken token)
     {
         try
         {
             // Debounce drag scrubbing to avoid launching FFmpeg for every pointer event.
             await Task.Delay(90, token);
-            var pixels = await FfmpegMediaService.DecodeStillAsync(asset.FilePath, position, token);
+            var pixels = await FfmpegMediaService.DecodeStillAsync(asset.FilePath, position, token, effects);
             if (pixels is null || token.IsCancellationRequested) return;
             Dispatcher.UIThread.Post(() =>
             {
