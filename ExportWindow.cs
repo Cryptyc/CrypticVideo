@@ -154,9 +154,15 @@ internal sealed class ExportWindow : Window
             if (args.Property == TextBox.TextProperty) UpdateEstimate();
         };
         Opened += async (_, _) => await DiscoverEncodersAsync();
-        Closing += (_, _) =>
+        Closing += (_, e) =>
         {
-            if (_busy) _renderCancellation?.Cancel();
+            if (!_busy) return;
+            // The dialog stays open until FFmpeg exits and the temporary MP4
+            // has been cleaned up; the window's close button also cancels.
+            e.Cancel = true;
+            _cancelButton.IsEnabled = false;
+            _cancelButton.Content = "Canceling…";
+            _renderCancellation?.Cancel();
         };
         UpdateRecommendedBitrate();
     }
