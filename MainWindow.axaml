@@ -27,6 +27,8 @@
               <MenuItem Header="Redo  Ctrl+Y" Click="Redo_Click"/>
               <Separator/>
               <MenuItem Header="Select all clips  Ctrl+A" Click="SelectAllClips_Click"/>
+              <MenuItem Header="Copy clips  Ctrl+C" Click="CopyClips_Click"/>
+              <MenuItem Header="Paste clips  Ctrl+V" Click="PasteClips_Click"/>
               <MenuItem Header="Split at playhead  Ctrl+K" Click="Split_Click"/>
               <MenuItem Header="Delete selected  Del" Click="Delete_Click"/>
               <MenuItem Header="Ripple delete  Shift+Del" Click="RippleDelete_Click"/>
