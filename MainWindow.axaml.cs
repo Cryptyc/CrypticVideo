@@ -136,7 +136,7 @@ public partial class MainWindow : Window
     {
         Timeline.Refresh();
         UpdateInspector();
-        MarkDirty();
+        if (!_replayingEdit) MarkDirty();
     }
 
     private void ProjectMediaChanged(object? sender, NotifyCollectionChangedEventArgs e)
@@ -525,6 +525,113 @@ public partial class MainWindow : Window
         }
         finally { _closeDialogActive = false; }
     }
+
+    // Each gesture or toolbar command produces one reversible history item.
+    // Project files remain the source of truth for persisted clip geometry;
+    // undo is in-memory and intentionally resets when Open/New is used.
+    private void BeginEdit()
+    {
+        if (_replayingEdit || _loadingProject) return;
+        if (_pendingEdit is not null) CommitEdit();
+        _pendingEdit = TimelineState.Capture(_project, Timeline.SelectedClipIds);
+    }
+
+    private void BeginEffectEdit()
+    {
+        if (_pendingEdit is null) BeginEdit();
+        _effectHistoryTimer.Stop();
+        _effectHistoryTimer.Start();
+    }
+
+    private void CommitEdit()
+    {
+        if (_pendingEdit is null) return;
+        _effectHistoryTimer.Stop();
+        var original = _pendingEdit;
+        _pendingEdit = null;
+        var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
+        if (_editHistory.Record(original, current)) MarkDirty();
+        Timeline.Refresh();
+        UpdateInspector();
+    }
+
+    private void ApplyHistoryState(TimelineState state)
+    {
+        PausePlayback();
+        _replayingEdit = true;
+        try
+        {
+            state.Restore(_project);
+            Timeline.SelectClips(state.Selection);
+        }
+        finally { _replayingEdit = false; }
+        MarkDirty();
+        Timeline.Refresh();
+        UpdateInspector();
+        QueueStillPreview();
+    }
+
+    private void Undo_Click(object? sender, RoutedEventArgs e)
+    {
+        CommitEdit();
+        var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
+        var previous = _editHistory.Undo(current);
+        if (previous is null) { SetStatus("Nothing to undo."); return; }
+        ApplyHistoryState(previous);
+        SetStatus("Undid timeline edit.");
+    }
+
+    private void Redo_Click(object? sender, RoutedEventArgs e)
+    {
+        CommitEdit();
+        var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
+        var next = _editHistory.Redo(current);
+        if (next is null) { SetStatus("Nothing to redo."); return; }
+        ApplyHistoryState(next);
+        SetStatus("Redid timeline edit.");
+    }
+
+    private void ToggleSnapping_Click(object? sender, RoutedEventArgs e)
+    {
+        Timeline.SnappingEnabled = !Timeline.SnappingEnabled;
+        SnapToggleButton.Content = Timeline.SnappingEnabled ? "Snap: On" : "Snap: Off";
+        SetStatus(Timeline.SnappingEnabled
+            ? "Magnetic snapping enabled (hold Shift during a drag to bypass)."
+            : "Magnetic snapping disabled (edits remain frame-aligned).");
+    }
+
+    private void ExecuteTimelineCommand(Func<bool> edit, string success, string failure,
+        bool clearSelection = false)
+    {
+        BeginEdit();
+        var changed = edit();
+        if (changed && clearSelection) Timeline.ClearSelection();
+        CommitEdit();
+        if (changed)
+        {
+            PausePlayback();
+            QueueStillPreview();
+        }
+        SetStatus(changed ? success : failure);
+    }
+
+    private void RippleDelete_Click(object? sender, RoutedEventArgs e) =>
+        ExecuteTimelineCommand(
+            () => TimelineEditing.RippleDelete(_project, Timeline.SelectedClipIds.ToArray()),
+            "Ripple deleted the selected time range across all tracks.",
+            "Select at least one clip before ripple deleting.", clearSelection: true);
+
+    private void LinkClips_Click(object? sender, RoutedEventArgs e) =>
+        ExecuteTimelineCommand(
+            () => TimelineEditing.Link(_project, Timeline.SelectedClipIds.ToArray()),
+            "Linked selected timeline clips.",
+            "Select two or more clips (Ctrl+click) to link.");
+
+    private void UnlinkClips_Click(object? sender, RoutedEventArgs e) =>
+        ExecuteTimelineCommand(
+            () => TimelineEditing.Unlink(_project, Timeline.SelectedClipIds.ToArray()),
+            "Unlinked the selected clips.",
+            "Select a linked clip to unlink its group.");
 
     private void DockAll()
     {
