@@ -131,13 +131,24 @@ public sealed class TimelineClip
         return frames[^1].Value;
     }
 
-    public ClipEffects GetEffectsAt(double clipTime) => new(
-        EffectValue(ClipKeyframeProperty.Rotation, clipTime),
-        EffectValue(ClipKeyframeProperty.Zoom, clipTime),
-        EffectValue(ClipKeyframeProperty.PositionX, clipTime),
-        EffectValue(ClipKeyframeProperty.PositionY, clipTime),
-        EffectValue(ClipKeyframeProperty.VolumeDb, clipTime),
-        EffectPreset, Opacity);
+    public ClipEffects GetEffectsAt(double clipTime)
+    {
+        var opacity = Opacity;
+        if (VideoTransition != VideoTransitionKind.None)
+        {
+            if (VideoFadeIn > 0)
+                opacity *= Math.Clamp(clipTime / VideoFadeIn, 0, 1);
+            if (VideoFadeOut > 0)
+                opacity *= Math.Clamp((Duration - clipTime) / VideoFadeOut, 0, 1);
+        }
+        return new ClipEffects(
+            EffectValue(ClipKeyframeProperty.Rotation, clipTime),
+            EffectValue(ClipKeyframeProperty.Zoom, clipTime),
+            EffectValue(ClipKeyframeProperty.PositionX, clipTime),
+            EffectValue(ClipKeyframeProperty.PositionY, clipTime),
+            EffectValue(ClipKeyframeProperty.VolumeDb, clipTime),
+            EffectPreset, Math.Clamp(opacity, 0, 1));
+    }
 
     public void SetKeyframe(ClipKeyframeProperty property, double time, double value)
     {
@@ -150,7 +161,8 @@ public sealed class TimelineClip
     public bool RemoveKeyframe(ClipKeyframeProperty property, double time) =>
         Keyframes.RemoveAll(k => k.Property == property && Math.Abs(k.Time - time) < 1.0 / 60) > 0;
 
-    public ClipEffects GetEffects() => new(RotationDegrees, Zoom, PositionX, PositionY, VolumeDb);
+    public ClipEffects GetEffects() => new(RotationDegrees, Zoom, PositionX, PositionY,
+        VolumeDb, EffectPreset, Opacity);
 
     public void ResetEffects()
     {
