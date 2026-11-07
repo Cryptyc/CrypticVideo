@@ -389,6 +389,8 @@ public partial class MainWindow : Window
         var control = new Slider
         {
             Minimum = minimum, Maximum = maximum, Value = defaultValue,
+            SmallChange = title == "Zoom" ? 0.05 : title == "Volume" ? 0.5 : 1,
+            LargeChange = title == "Zoom" ? 0.25 : title == "Volume" ? 3 : 10,
             HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 1)
         };
         var entry = new TextBox
