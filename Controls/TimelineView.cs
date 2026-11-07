@@ -651,7 +651,7 @@ public class TimelineView : Control
     {
         var changed = (_gesture is Gesture.Move or Gesture.TrimStart or Gesture.TrimEnd) &&
                       _editChanged;
-        if (changed && _gesture is Gesture.TrimStart or Gesture.TrimEnd &&
+        if (changed && (_gesture is Gesture.TrimStart or Gesture.TrimEnd) &&
             Project is not null)
         {
             foreach (var clip in Project.Clips.Where(c => _original.ContainsKey(c.Id)))
