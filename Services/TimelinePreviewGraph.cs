@@ -99,43 +99,27 @@ internal static class TimelinePreviewGraph
 
     private static ClipKeyframe[] SliceFrames(RenderClip clip, double skipped, double length)
     {
+        // Keep the keyframe before and after the visible interval. Recreating
+        // just endpoint values would restart EaseIn/EaseOut easing and change
+        // the preview when seeking into the middle of a curved segment.
+        // Negative/out-of-window times here are transient render coordinates,
+        // never written into a saved .crypticvideo project.
         var result = new List<ClipKeyframe>();
+        var end = skipped + length;
         foreach (var property in Enum.GetValues<ClipKeyframeProperty>())
         {
-            var points = clip.Keyframes
-                .Where(key => key.Property == property)
-                .OrderBy(key => key.Time).ToArray();
-            if (points.Length == 0) continue;
-            result.Add(new ClipKeyframe(property, 0,
-                ValueAt(ClipEffectFilterBuilder.BaseValue(clip.Effects, property),
-                    points, skipped)));
-            foreach (var point in points)
-            {
-                if (point.Time > skipped + 1e-6 &&
-                    point.Time < skipped + length - 1e-6)
-                    result.Add(point with { Time = point.Time - skipped });
-            }
-            result.Add(new ClipKeyframe(property, length,
-                ValueAt(ClipEffectFilterBuilder.BaseValue(clip.Effects, property),
-                    points, skipped + length)));
+            var points = clip.Keyframes.Where(k => k.Property == property)
+                .OrderBy(k => k.Time).ToArray();
+            var before = points.LastOrDefault(k => k.Time < skipped);
+            if (before is not null)
+                result.Add(before with { Time = before.Time - skipped });
+            result.AddRange(points.Where(k => k.Time >= skipped && k.Time <= end)
+                .Select(k => k with { Time = k.Time - skipped }));
+            var after = points.FirstOrDefault(k => k.Time > end);
+            if (after is not null)
+                result.Add(after with { Time = after.Time - skipped });
         }
         return result.ToArray();
-    }
-
-    private static double ValueAt(double original, ClipKeyframe[] points, double time)
-    {
-        if (points.Length == 0) return original;
-        if (time <= points[0].Time) return points[0].Value;
-        for (var i = 1; i < points.Length; i++)
-        {
-            if (time > points[i].Time) continue;
-            var span = points[i].Time - points[i - 1].Time;
-            var fraction = span < 1e-8 ? 1 :
-                Math.Clamp((time - points[i - 1].Time) / span, 0, 1);
-            return points[i - 1].Value +
-                (points[i].Value - points[i - 1].Value) * fraction;
-        }
-        return points[^1].Value;
     }
 
     public static string VideoFilter(RenderSequence slice, bool hardwareDecoding = false)
