@@ -1042,6 +1042,7 @@ public partial class MainWindow : Window
             ItemsSource = new[] { "Rotation", "Zoom", "Position X", "Position Y", "Volume" },
             SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch
         };
+        _keyframePropertyPicker.SelectionChanged += (_, _) => RefreshKeyframeList(SelectedClip());
         animation.Children.Add(_keyframePropertyPicker);
         var keyframeButtons = new StackPanel
         {
@@ -1285,11 +1286,22 @@ public partial class MainWindow : Window
             var clip = SelectedClip();
             if (clip is null) return;
             BeginEffectEdit();
-            write(clip, control.Value);
+            var property = PropertyForSlider(title);
+            var animated = property is { } p && clip.Keyframes.Any(k => k.Property == p);
+            var time = ClipRelativeTime(clip);
+            if (animated && property is { } key)
+                clip.SetKeyframe(key, time, control.Value);
+            else
+                write(clip, control.Value);
+
             if (title == "Volume" && !string.IsNullOrEmpty(clip.LinkGroupId))
             {
                 foreach (var linked in TimelineEditing.WithLinkedClips(_project, new[] { clip.Id }))
-                    linked.VolumeDb = control.Value;
+                {
+                    if (linked.Id == clip.Id) continue;
+                    if (animated) linked.SetKeyframe(ClipKeyframeProperty.VolumeDb, time, control.Value);
+                    else linked.VolumeDb = control.Value;
+                }
             }
             MarkDirty();
             QueueEffectRefresh(clip);
@@ -1339,11 +1351,24 @@ public partial class MainWindow : Window
         _updatingEffects = true;
         try
         {
-            SetEffectValue(_rotationSlider, _rotationValue, clip?.RotationDegrees ?? 0);
-            SetEffectValue(_zoomSlider, _zoomValue, clip?.Zoom ?? 1);
-            SetEffectValue(_positionXSlider, _positionXValue, clip?.PositionX ?? 0);
-            SetEffectValue(_positionYSlider, _positionYValue, clip?.PositionY ?? 0);
-            SetEffectValue(_volumeSlider, _volumeValue, clip?.VolumeDb ?? 0);
+            var values = clip?.GetEffectsAt(clip is null ? 0 : ClipRelativeTime(clip));
+            SetEffectValue(_rotationSlider, _rotationValue, values?.RotationDegrees ?? 0);
+            SetEffectValue(_zoomSlider, _zoomValue, values?.Zoom ?? 1);
+            SetEffectValue(_positionXSlider, _positionXValue, values?.PositionX ?? 0);
+            SetEffectValue(_positionYSlider, _positionYValue, values?.PositionY ?? 0);
+            SetEffectValue(_volumeSlider, _volumeValue, values?.VolumeDb ?? 0);
+            SetEffectValue(_opacitySlider, _opacityValue, clip?.Opacity ?? 1);
+            SetEffectValue(_videoFadeInSlider, _videoFadeInValue, clip?.VideoFadeIn ?? 0);
+            SetEffectValue(_videoFadeOutSlider, _videoFadeOutValue, clip?.VideoFadeOut ?? 0);
+            SetEffectValue(_audioFadeInSlider, _audioFadeInValue, clip?.AudioFadeIn ?? 0);
+            SetEffectValue(_audioFadeOutSlider, _audioFadeOutValue, clip?.AudioFadeOut ?? 0);
+            if (_effectPresetPicker is not null)
+                _effectPresetPicker.SelectedIndex = (int)(clip?.EffectPreset ?? ClipEffectPreset.None);
+            if (_videoTransitionPicker is not null)
+                _videoTransitionPicker.SelectedIndex = (int)(clip?.VideoTransition ?? VideoTransitionKind.None);
+            if (_audioTransitionPicker is not null)
+                _audioTransitionPicker.SelectedIndex = (int)(clip?.AudioTransition ?? AudioTransitionKind.None);
+            RefreshKeyframeList(clip);
         }
         finally { _updatingEffects = false; }
     }
@@ -1638,6 +1663,7 @@ public partial class MainWindow : Window
         _project.PlayheadSeconds = Math.Max(0, time);
         UpdateTimecode();
         Timeline.Refresh();
+        UpdateInspector();
         QueueStillPreview();
     }
 
@@ -1645,6 +1671,7 @@ public partial class MainWindow : Window
     {
         PausePlayback();
         UpdateTimecode();
+        UpdateInspector();
         QueueStillPreview();
     }
 
@@ -1699,7 +1726,8 @@ public partial class MainWindow : Window
         }
         try
         {
-            _activePlaybackGeneration = _player.Play(asset, source, available, _project.PlayheadSeconds, clip.GetEffects());
+            _activePlaybackGeneration = _player.Play(asset, source, available, _project.PlayheadSeconds,
+                clip.GetEffectsAt(_project.PlayheadSeconds - clip.Start));
             SetStatus($"Opening {asset.Name} via FFmpeg ({(_player.DecodeMode == PreviewDecodeMode.Auto ? "GPU Auto" : "software")}).");
             if (_viewerDetail is not null)
                 _viewerDetail.Text = $"Opening decoder • {asset.Width} × {asset.Height} source";
@@ -1847,7 +1875,8 @@ public partial class MainWindow : Window
         _seekCancellation = tokenSource;
         var (clip, asset) = active.Value;
         var position = clip.SourceIn + _project.PlayheadSeconds - clip.Start;
-        _ = ShowStillAsync(asset, position, clip.GetEffects(), tokenSource.Token);
+        _ = ShowStillAsync(asset, position,
+            clip.GetEffectsAt(_project.PlayheadSeconds - clip.Start), tokenSource.Token);
     }
 
     private async Task ShowStillAsync(MediaAsset asset, double position, ClipEffects effects, CancellationToken token)
