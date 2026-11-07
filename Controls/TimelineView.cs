@@ -180,9 +180,9 @@ public class TimelineView : Control
                 }
                 foreach (var keyframe in clip.Keyframes)
                 {
-                    var px = XAt(clip.Start + keyframe.Time);
-                    if (px < viewLeft || px > viewRight) continue;
-                    context.FillRectangle(_keyframeBrush, new Rect(px - 2.5,
+                    var keyframeX = XAt(clip.Start + keyframe.Time);
+                    if (keyframeX < viewLeft || keyframeX > viewRight) continue;
+                    context.FillRectangle(_keyframeBrush, new Rect(keyframeX - 2.5,
                         y + TrackHeight - 26, 5, 5));
                 }
 
