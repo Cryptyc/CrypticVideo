@@ -1048,6 +1048,11 @@ public partial class MainWindow : Window
             if (clip is null) return;
             BeginEffectEdit();
             write(clip, control.Value);
+            if (title == "Volume" && !string.IsNullOrEmpty(clip.LinkGroupId))
+            {
+                foreach (var linked in TimelineEditing.WithLinkedClips(_project, new[] { clip.Id }))
+                    linked.VolumeDb = control.Value;
+            }
             MarkDirty();
             QueueEffectRefresh(clip);
         };
