@@ -4,6 +4,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
 using CrypticVideo.Models;
+using CrypticVideo.Services;
 
 namespace CrypticVideo.Controls;
 
@@ -24,22 +25,30 @@ public class TimelineView : Control
     private readonly IBrush _greenTop = Brush.Parse("#56D8BD");
     private readonly IBrush _selected = Brush.Parse("#E9EEF9");
     private readonly IBrush _playhead = Brush.Parse("#FA6D75");
-    private bool _draggingClip;
-    private bool _clipWasMoved;
-    private bool _draggingPlayhead;
-    private double _dragOrigin;
-    private double _clipOriginalStart;
+    private const double TrimHandlePixels = 10;
+    private enum Gesture { None, Playhead, Move, TrimStart, TrimEnd }
+    private Gesture _gesture;
+    private Point _dragOrigin;
     private TimelineClip? _activeClip;
+    private readonly HashSet<string> _selected = new(StringComparer.Ordinal);
+    private Dictionary<string, (double Start, double Duration, double SourceIn, int Track)> _original = new();
+    private bool _editChanged;
+    private double? _snapGuideTime;
     private int _dropTrack = -1;
     private double _dropTime;
     private double _dropDuration;
 
     public EditorProject? Project { get; set; }
     public string? SelectedClipId { get; private set; }
+    public IReadOnlyCollection<string> SelectedClipIds => _selected;
+    public bool SnappingEnabled { get; set; } = true;
     public event Action? SelectionChanged;
     public event Action? PlayheadChanged;
     public event Action? ClipMoved;
     public event Action? ZoomChanged;
+    public event Action? EditStarting;
+    public event Action? EditCompleted;
+    public event Action? MediaDropStarting;
     public event Action<TimelineClip>? MediaDropped;
 
     public TimelineView()
@@ -93,7 +102,14 @@ public class TimelineView : Control
                 var w = Math.Max(2, clip.Duration * Pps);
                 var rect = new Rect(x, y, w, TrackHeight - 14);
                 context.DrawRectangle(clip.IsAudio ? _green : _blue,
-                    clip.Id == SelectedClipId ? new Pen(_selected, 2) : new Pen(_border), rect, 5, 5);
+                    _selected.Contains(clip.Id) ? new Pen(_selected, 2) : new Pen(_border), rect, 5, 5);
+                if (_selected.Contains(clip.Id) && w >= 20)
+                {
+                    // Dedicated trim handles; selected clips can also be
+                    // moved as a group from anywhere in their centre area.
+                    context.FillRectangle(_selected, new Rect(x, y + 10, 3, TrackHeight - 34));
+                    context.FillRectangle(_selected, new Rect(x + w - 3, y + 10, 3, TrackHeight - 34));
+                }
                 context.FillRectangle(clip.IsAudio ? _greenTop : _blueTop, new Rect(x, y, w, 4));
                 if (w > 42)
                 {
@@ -129,6 +145,12 @@ public class TimelineView : Control
             Label(context, $"DROP  {TimeSpan.FromSeconds(_dropTime):mm\\:ss\\.ff}",
                 Math.Clamp(x + 6, HeaderWidth + 5, Math.Max(HeaderWidth + 5, Bounds.Width - 130)),
                 6, 10, _blueTop);
+        }
+
+        if (_snapGuideTime is { } guide)
+        {
+            var gx = XAt(guide);
+            context.DrawLine(new Pen(_blueTop, 1), new Point(gx, 0), new Point(gx, Bounds.Height));
         }
 
         var px = XAt(Project.PlayheadSeconds);
@@ -206,7 +228,8 @@ public class TimelineView : Control
             e.Handled = true;
             return;
         }
-        var clip = Project.AddToTimeline(asset, track, time);
+        MediaDropStarting?.Invoke();
+        var clip = Project.AddLinkedToTimeline(asset, track, time);
         SelectedClipId = clip.Id;
         SelectionChanged?.Invoke();
         MediaDropped?.Invoke(clip);
