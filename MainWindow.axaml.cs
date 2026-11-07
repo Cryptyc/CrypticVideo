@@ -1684,33 +1684,6 @@ public partial class MainWindow : Window
         QueueStillPreview();
     }
 
-    private (TimelineClip Clip, MediaAsset Asset)? VideoAt(double time)
-    {
-        // Smaller track indices are above larger ones (V3 takes precedence over V1).
-        foreach (var clip in _project.Clips
-            .Where(c => !c.IsAudio && time >= c.Start && time < c.Start + c.Duration)
-            .OrderBy(c => c.TrackIndex).ThenByDescending(c => c.Start))
-        {
-            var asset = _project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
-            if (asset is { HasVideo: true } && File.Exists(asset.FilePath))
-                return (clip, asset);
-        }
-        return null;
-    }
-
-    private double SegmentEnd(TimelineClip active, double time)
-    {
-        var end = active.Start + active.Duration;
-        foreach (var clip in _project.Clips)
-        {
-            if (clip.IsAudio || clip.Id == active.Id || clip.Start <= time || clip.Start >= end) continue;
-            if (clip.TrackIndex < active.TrackIndex ||
-                (clip.TrackIndex == active.TrackIndex && clip.Start > active.Start))
-                end = Math.Min(end, clip.Start);
-        }
-        return end;
-    }
-
     private void PlayCurrentSegment()
     {
         if (!_playingRequested || _closing) return;
