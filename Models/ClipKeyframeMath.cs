@@ -60,6 +60,8 @@ internal static class ClipKeyframeMath
             var before = points[i - 1];
             var after = points[i];
             if (time > after.Time) continue;
+            // Hold jumps *on* the destination keyframe, not one frame late.
+            if (time >= after.Time - 1e-9) return after.Value;
             var duration = after.Time - before.Time;
             if (duration <= 1e-9) return after.Value;
             var fraction = Ease((time - before.Time) / duration, before.Easing);
