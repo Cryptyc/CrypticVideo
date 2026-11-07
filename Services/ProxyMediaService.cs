@@ -190,7 +190,12 @@ internal sealed class ProxyMediaService : IDisposable
                 }
                 finally
                 {
-                    lock (_gate) _scheduled.Remove(job.Key);
+                    lock (_gate)
+                    {
+                        // A Clear/Rebuild may have queued a new generation
+                        // of the same source while this old job was ending.
+                        if (job.Epoch == _epoch) _scheduled.Remove(job.Key);
+                    }
                 }
             }
         }
@@ -337,7 +342,12 @@ internal sealed class ProxyMediaService : IDisposable
                 TryDelete(file.FullName);
             }
             foreach (var temp in Directory.EnumerateFiles(CacheDirectory, "*.tmp.mp4"))
-                TryDelete(temp);
+            {
+                // Another editor process may currently be encoding into a
+                // temporary proxy. Delete only truly abandoned partials.
+                if (File.GetLastWriteTimeUtc(temp) < DateTime.UtcNow.AddDays(-1))
+                    TryDelete(temp);
+            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -370,5 +380,12 @@ internal sealed class ProxyMediaService : IDisposable
         _channel.Writer.TryComplete();
         // The worker owns its FFmpeg process and temporary file until it
         // observes cancellation; Dispose does not block Avalonia shutdown.
+        _ = _worker.ContinueWith(_ =>
+        {
+            foreach (var old in _retired) old.Dispose();
+            _batch.Dispose();
+            _closing.Dispose();
+            _encoder.Dispose();
+        }, TaskScheduler.Default);
     }
 }
