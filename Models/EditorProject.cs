@@ -168,7 +168,7 @@ public sealed class TimelineClip
         Keyframes.Clear();
     }
 
-    public TimelineClip Copy(double start, double duration, double sourceIn) => new()
+    public TimelineClip Copy(double start, double duration, double sourceIn) => new TimelineClip
     {
         Name = Name, MediaId = MediaId, TrackIndex = TrackIndex,
         Start = start, Duration = duration, SourceIn = sourceIn, IsAudio = IsAudio,
