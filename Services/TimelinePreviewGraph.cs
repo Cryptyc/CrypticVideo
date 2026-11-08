@@ -95,10 +95,15 @@ internal static class TimelinePreviewGraph
             .Where(time => time > position + minimum &&
                 time < position + ceiling - 1.0 / fps)
             .DefaultIfEmpty(double.PositiveInfinity).Min();
-        if (double.IsFinite(boundary) && complexity >= 4)
+        var atBoundary = double.IsFinite(boundary) && complexity >= 4;
+        if (atBoundary)
             ceiling = Math.Min(ceiling, boundary - position);
 
-        var frames = Math.Max(1, (int)Math.Round(ceiling * fps));
+        // Snap DOWN at an edit point. Rounding up could pull the first
+        // frames of the next clip into this process and defeat pruning.
+        var frames = Math.Max(1, (int)(atBoundary
+            ? Math.Floor(ceiling * fps + 1e-6)
+            : Math.Round(ceiling * fps)));
         return Math.Min(WindowSeconds, frames / (double)fps);
     }
 

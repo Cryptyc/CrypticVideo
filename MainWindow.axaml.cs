@@ -2647,7 +2647,14 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() =>
             {
                 if (ReferenceEquals(_seekCancellation, cancellation))
+                {
                     _seekBurstActive = false;
+                    _seekCancellation = null;
+                }
+                // A completed burst no longer owns a native process or
+                // cancellation registration. Dispose each CTS even when
+                // it was superseded by another seek.
+                cancellation.Dispose();
             });
         }
     }
