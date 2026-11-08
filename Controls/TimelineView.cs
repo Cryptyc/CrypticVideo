@@ -57,7 +57,7 @@ public partial class TimelineView : Control
     public EditorProject? Project { get; set; }
     internal TimelineMediaCache? MediaCache { get; set; }
     internal Func<MediaAsset, string?>? ProxyVideoLookup { get; set; }
-    public TimelineThumbnailMode ThumbnailMode { get; set; } = TimelineThumbnailMode.FirstFrame;
+    internal TimelineThumbnailMode ThumbnailMode { get; set; } = TimelineThumbnailMode.FirstFrame;
     public string? SelectedClipId { get; private set; }
     public IReadOnlyCollection<string> SelectedClipIds => _selected;
     public bool SnappingEnabled { get; set; } = true;
