@@ -256,12 +256,23 @@ internal static class ProjectFileService
                     seq.LockedTracks is null || seq.LockedTracks.Length != 5 ||
                     seq.AudioTracks is null || seq.AudioTracks.Count != 5 ||
                     seq.AudioTracks.Any(a => a is null ||
-                        !InRange(a.GainDb, -60, 12) || !InRange(a.Pan, -1, 1)) ||
-                    seq.MasterAudio is null ||
+                        !InRange(a.GainDb, -60, 12) || !InRange(a.Pan, -1, 1) ||
+                        !InRange(a.EqLowDb, -15, 15) ||
+                        !InRange(a.EqMidDb, -15, 15) ||
+                        !InRange(a.EqHighDb, -15, 15) ||
+                        !InRange(a.CompressorThresholdDb, -48, 0) ||
+                        !InRange(a.CompressorRatio, 1, 10) ||
+                        !InRange(a.NoiseReductionDb, 0, 30)) ||
+                    seq.MasterAudio is not { } bus ||
+                    !InRange(bus.GainDb, -24, 12) ||
+                    !InRange(bus.LimiterCeilingDb, -12, 0) ||
                     seq.Markers is null || seq.Markers.Count > 10000 ||
                     seq.Markers.Any(m => m is null ||
-                        string.IsNullOrWhiteSpace(m.Id) || m.Name.Length > 128 ||
-                        !ValidNonnegative(m.Time))) ||
+                        string.IsNullOrWhiteSpace(m.Id) || m.Id.Length > 128 ||
+                        string.IsNullOrWhiteSpace(m.Name) || m.Name.Length > 128 ||
+                        !ValidNonnegative(m.Time) || m.Time > 24 * 3600) ||
+                    seq.Markers.Select(m => m.Id).Distinct(StringComparer.Ordinal)
+                        .Count() != seq.Markers.Count)) ||
                 sequenceFiles.Select(seq => seq.Id).Distinct(StringComparer.Ordinal).Count() != sequenceFiles.Count ||
                 !sequenceFiles.Any(seq => seq.Id == data.ActiveSequenceId))
                 throw new InvalidDataException("Invalid project sequence definitions.");
