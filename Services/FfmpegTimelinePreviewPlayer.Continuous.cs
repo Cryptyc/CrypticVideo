@@ -379,6 +379,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     }
 
                     if (token.IsCancellationRequested) return;
+                    // Some filters/codecs round their final packet up
+                    // past the requested sample count. Drain any surplus
+                    // instead of blocking FFmpeg on its stdout pipe.
+                    await process.StandardOutput.BaseStream.CopyToAsync(
+                        Stream.Null, token);
                     await process.WaitForExitAsync(token);
                     if (process.ExitCode != 0 || remaining > bytesPerSecond / 100)
                         throw new InvalidOperationException(
@@ -436,9 +441,13 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     {
         private readonly WaveOutEvent _output;
         private readonly int _bytesPerSecond;
+        private readonly Stopwatch _watch = Stopwatch.StartNew();
         private readonly long _initial;
         private long _previous;
         private long _wraps;
+        private double _lastSeconds;
+        private double _lastAdvanceAt;
+        private bool _deviceUnavailable;
 
         public DeviceAudioClock(WaveOutEvent output, int bytesPerSecond)
         {
@@ -451,14 +460,40 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         {
             get
             {
-                var position = _output.GetPosition();
-                // Some winmm drivers expose a 32-bit wrapping byte
-                // position. A 24-hour project must survive those wraps.
-                if (position < _previous && _previous - position > int.MaxValue)
-                    _wraps += 1L << 32;
-                _previous = position;
-                return Math.Max(0, (_wraps + position - _initial) /
-                    (double)_bytesPerSecond);
+                if (_deviceUnavailable)
+                    return _lastSeconds + _watch.Elapsed.TotalSeconds -
+                        _lastAdvanceAt;
+
+                try
+                {
+                    var position = _output.GetPosition();
+                    // Some winmm drivers expose a wrapping 32-bit byte
+                    // position. A long recording must survive those wraps.
+                    if (position < _previous &&
+                        _previous - position > int.MaxValue)
+                        _wraps += 1L << 32;
+                    _previous = position;
+                    var elapsed = Math.Max(0, (_wraps + position - _initial) /
+                        (double)_bytesPerSecond);
+                    if (elapsed > _lastSeconds + .0001)
+                    {
+                        _lastSeconds = elapsed;
+                        _lastAdvanceAt = _watch.Elapsed.TotalSeconds;
+                    }
+                    else if (_watch.Elapsed.TotalSeconds - _lastAdvanceAt > .75)
+                    {
+                        // Unplugged/unresponsive device: do not leave the
+                        // video presentation thread waiting indefinitely.
+                        // Continue from its last confirmed played sample.
+                        _deviceUnavailable = true;
+                    }
+                }
+                catch (Exception)
+                {
+                    _deviceUnavailable = true;
+                    _lastAdvanceAt = _watch.Elapsed.TotalSeconds;
+                }
+                return _lastSeconds;
             }
         }
     }
