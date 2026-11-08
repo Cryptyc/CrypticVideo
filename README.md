@@ -203,6 +203,9 @@ scopes are future work.
    overlays, audio tracks, and mixed layers still work.
 7. Test with proxy enabled and export at full resolution using the
    bundled FFmpeg 9 binary.
+8. Run `powershell -ExecutionPolicy Bypass -File scripts\\Test-ColourGrading.ps1`
+   to verify bundled FFmpeg handles neutral, cinematic, warm and
+   extreme grade chains and actually changes output pixels.
 
 ## Requirements and bundled FFmpeg
 
