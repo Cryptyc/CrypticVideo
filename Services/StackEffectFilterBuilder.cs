@@ -81,6 +81,11 @@ internal static class StackEffectFilterBuilder
         var filters = "";
         foreach (var effect in effects ?? Array.Empty<StackEffect>())
         {
+            // A video clip may contribute embedded audio when no linked
+            // A1/A2 partner exists. Its video filters do not belong on the
+            // audio branch; ignore those without hiding malformed audio FX.
+            if (effect is null || !StackEffectRules.IsAudio(effect.Kind))
+                continue;
             if (!StackEffectRules.IsValid(effect, isAudio: true))
                 throw new ArgumentException("Invalid audio effect stack.");
             if (!effect.Enabled) continue;
