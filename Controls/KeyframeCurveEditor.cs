@@ -23,7 +23,7 @@ internal sealed class KeyframeCurveEditor : Control
     private ClipKeyframe? _dragging;
     private bool _changed;
 
-    public TimelineClip? Clip { get; set; }
+    public TimelineClip? EditedClip { get; set; }
     public ClipKeyframeProperty Property { get; set; }
     public int FrameRate { get; set; } = 30;
     public double PlayheadTime { get; set; }
@@ -45,8 +45,8 @@ internal sealed class KeyframeCurveEditor : Control
 
     private double TimeAt(double x)
     {
-        if (Clip is null) return 0;
-        return Math.Clamp((x - Graph.X) / Graph.Width, 0, 1) * Clip.Duration;
+        if (EditedClip is null) return 0;
+        return Math.Clamp((x - Graph.X) / Graph.Width, 0, 1) * EditedClip.Duration;
     }
 
     private double ValueAt(double y)
@@ -60,7 +60,7 @@ internal sealed class KeyframeCurveEditor : Control
     {
         var (min, max) = ClipKeyframeMath.Range(Property);
         var fraction = Math.Clamp((value - min) / (max - min), 0, 1);
-        return new Point(Graph.X + time / Math.Max(1e-6, Clip?.Duration ?? 1) * Graph.Width,
+        return new Point(Graph.X + time / Math.Max(1e-6, EditedClip?.Duration ?? 1) * Graph.Width,
             Graph.Bottom - fraction * Graph.Height);
     }
 
@@ -87,7 +87,7 @@ internal sealed class KeyframeCurveEditor : Control
                 CultureInfo.CurrentCulture), 2, y - 6, _label);
         }
 
-        var clip = Clip;
+        var clip = EditedClip;
         if (clip is null || clip.Duration <= 0)
         {
             Label(context, "Select a clip to edit its animation", rect.X + 10,
@@ -141,8 +141,8 @@ internal sealed class KeyframeCurveEditor : Control
 
     private ClipKeyframe? Hit(Point point)
     {
-        if (Clip is null) return null;
-        return Clip.Keyframes.Where(k => k.Property == Property)
+        if (EditedClip is null) return null;
+        return EditedClip.Keyframes.Where(k => k.Property == Property)
             .OrderBy(k => Math.Pow(ToPoint(k.Time, k.Value).X - point.X, 2) +
                           Math.Pow(ToPoint(k.Time, k.Value).Y - point.Y, 2))
             .FirstOrDefault(k =>
@@ -157,14 +157,14 @@ internal sealed class KeyframeCurveEditor : Control
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
         base.OnPointerPressed(e);
-        if (Clip is null || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
+        if (EditedClip is null || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
         Focus();
         var point = e.GetPosition(this);
         if (!Graph.Contains(point)) return;
         var hit = Hit(point);
         if (hit is not null)
         {
-            SeekRequested?.Invoke(Clip.Start + hit.Time);
+            SeekRequested?.Invoke(EditedClip.Start + hit.Time);
             _dragging = hit;
             _changed = false;
             EditStarting?.Invoke();
@@ -177,22 +177,22 @@ internal sealed class KeyframeCurveEditor : Control
         if (e.ClickCount >= 2)
         {
             EditStarting?.Invoke();
-            Clip.SetKeyframe(Property, time, ValueAt(point.Y));
+            EditedClip.SetKeyframe(Property, time, ValueAt(point.Y));
             Edited?.Invoke();
             EditCompleted?.Invoke();
             InvalidateVisual();
         }
-        SeekRequested?.Invoke(Clip.Start + time);
+        SeekRequested?.Invoke(EditedClip.Start + time);
         e.Handled = true;
     }
 
     protected override void OnPointerMoved(PointerEventArgs e)
     {
         base.OnPointerMoved(e);
-        if (Clip is null || _dragging is null) return;
+        if (EditedClip is null || _dragging is null) return;
         var position = e.GetPosition(this);
         var original = _dragging;
-        var moved = Clip.MoveKeyframe(original, TimeAt(position.X),
+        var moved = EditedClip.MoveKeyframe(original, TimeAt(position.X),
             ValueAt(position.Y), FrameRate);
         _dragging = moved;
         if (moved == original) return;
@@ -208,8 +208,8 @@ internal sealed class KeyframeCurveEditor : Control
         var point = _dragging;
         _dragging = null;
         EditCompleted?.Invoke();
-        if (_changed && Clip is not null)
-            SeekRequested?.Invoke(Clip.Start + point.Time);
+        if (_changed && EditedClip is not null)
+            SeekRequested?.Invoke(EditedClip.Start + point.Time);
         _changed = false;
         InvalidateVisual();
     }
