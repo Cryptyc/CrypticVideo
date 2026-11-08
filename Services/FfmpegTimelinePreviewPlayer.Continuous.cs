@@ -217,6 +217,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 var frameIndex = 0;
                 var hardware = mode == PreviewDecodeMode.Auto &&
                     OperatingSystem.IsWindows() &&
+                    !window.Clips.Any(c => c.NestedSequence is not null) &&
                     !window.Clips.Any(c => !c.IsAudio &&
                         (c.PreviewVideoPath is not null || c.IsStillImage)) &&
                     window.Clips.Any(c => !c.IsAudio) &&
