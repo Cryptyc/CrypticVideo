@@ -2204,7 +2204,7 @@ public partial class MainWindow : Window
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.22 — ordered, repeatable clip effect stacks with per-instance controls.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.23 — faster composite preview, bounded decoding, and instant cached scrubbing.");
 
     private void SetPlayButtons()
     {
