@@ -295,6 +295,9 @@ internal static class TimelineRenderService
             output.Append(ClipEffectFilterBuilder.Preset(clip.Effects.EffectPreset));
             // Per-clip correction before compositing; preview and export share this path.
             output.Append(ClipEffectFilterBuilder.ColourGrade(clip.Effects.Grade));
+            // The new ordered stack runs after legacy style/base grade and
+            // before transforms/compositing, preserving effect order.
+            output.Append(StackEffectFilterBuilder.Video(clip.Effects.EffectStack));
 
             if (Math.Abs(clip.Effects.RotationDegrees) > .0001 ||
                 ClipEffectFilterBuilder.Animated(frames, ClipKeyframeProperty.Rotation))
@@ -364,7 +367,9 @@ internal static class TimelineRenderService
                 output.Append($"[{index}:a:0]atrim=duration={Number(clip.Duration)},asetpts=PTS-STARTPTS,");
                 output.Append("aresample=48000,aformat=channel_layouts=stereo,");
                 var gain = ClipEffectFilterBuilder.VolumeExpression(clip.Effects, clip.Keyframes);
-                output.Append($"volume={gain}:eval=frame,");
+                output.Append($"volume={gain}:eval=frame");
+                output.Append(StackEffectFilterBuilder.Audio(clip.Effects.EffectStack));
+                output.Append(",");
                 if (clip.AudioTransition != AudioTransitionKind.None)
                 {
                     var inSeconds = Math.Max(0, clip.AudioFadeIn);
