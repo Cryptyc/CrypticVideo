@@ -1682,11 +1682,18 @@ public partial class MainWindow : Window
             VerticalAlignment = VerticalAlignment.Center
         });
 
+        // Grading spans fractional ranges; keyboard and wheel adjustments
+        // must not jump directly between extremes on these sliders.
+        var grading = title is "Exposure" or "Contrast" or "Saturation" or
+            "Vibrance" or "Gamma" or "Temperature" or "Tint" or
+            "Shadows" or "Highlights";
         var control = new Slider
         {
             Minimum = minimum, Maximum = maximum, Value = defaultValue,
-            SmallChange = title == "Zoom" ? 0.05 : title == "Volume" ? 0.5 : 1,
-            LargeChange = title == "Zoom" ? 0.25 : title == "Volume" ? 3 : 10,
+            SmallChange = grading ? 0.02 : title == "Zoom" ? 0.05 :
+                title == "Volume" ? 0.5 : 1,
+            LargeChange = grading ? 0.2 : title == "Zoom" ? 0.25 :
+                title == "Volume" ? 3 : 10,
             HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 1)
         };
         var entry = new TextBox
