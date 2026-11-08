@@ -173,9 +173,12 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() => OnVideoBackendChanged(generation, backend, fallbackReason));
         AttachProjectEvents(_project);
         _panels["media"] = BuildMediaPanel();
+        _panels["effects"] = BuildEffectsPanel();
         _panels["viewer"] = BuildViewerPanel();
         _panels["inspector"] = BuildInspectorPanel();
+        Timeline.EffectDropped += OnTimelineEffectDropped;
         DockAll();
+        UpdateEffectsWorkspaceButtons();
         Timeline.Refresh();
         UpdateTimelineViewport();
         UpdateTimecode();
@@ -821,9 +824,13 @@ public partial class MainWindow : Window
         LeftDock.Content = null;
         CenterDock.Content = null;
         RightDock.Content = null;
-        SetDock(LeftDock, _swapped ? "inspector" : "media");
+        // The Effects workspace swaps the media browser for the effects
+        // browser while leaving the timeline, viewer, and inspector intact.
+        // Respect the user's Media ↔ Inspector dock swap as well.
+        var browser = _effectsBrowserVisible ? "effects" : "media";
+        SetDock(LeftDock, _swapped ? "inspector" : browser);
         SetDock(CenterDock, "viewer");
-        SetDock(RightDock, _swapped ? "media" : "inspector");
+        SetDock(RightDock, _swapped ? browser : "inspector");
     }
 
     private void SetDock(ContentControl host, string key)
@@ -851,7 +858,13 @@ public partial class MainWindow : Window
         };
     }
 
-    private static string DisplayName(string key) => key switch { "media" => "Media Bin", "viewer" => "Preview Monitor", _ => "Clip Effects" };
+    private static string DisplayName(string key) => key switch
+    {
+        "media" => "Media Bin",
+        "effects" => "Effects Browser",
+        "viewer" => "Preview Monitor",
+        _ => "Clip Effects"
+    };
 
     private void FloatPanel(string key)
     {
