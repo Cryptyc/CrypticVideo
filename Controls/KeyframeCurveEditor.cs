@@ -145,7 +145,13 @@ internal sealed class KeyframeCurveEditor : Control
         return Clip.Keyframes.Where(k => k.Property == Property)
             .OrderBy(k => Math.Pow(ToPoint(k.Time, k.Value).X - point.X, 2) +
                           Math.Pow(ToPoint(k.Time, k.Value).Y - point.Y, 2))
-            .FirstOrDefault(k => (ToPoint(k.Time, k.Value) - point).Length <= 10);
+            .FirstOrDefault(k =>
+            {
+                var location = ToPoint(k.Time, k.Value);
+                var dx = location.X - point.X;
+                var dy = location.Y - point.Y;
+                return dx * dx + dy * dy <= 100;
+            });
     }
 
     protected override void OnPointerPressed(PointerPressedEventArgs e)
