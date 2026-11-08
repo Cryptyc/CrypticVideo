@@ -198,11 +198,39 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             throw new InvalidOperationException("Could not launch FFmpeg timeline compositor.");
     }
 
-    /// <summary>One exact composite frame for paused scrubbing.</summary>
+    /// <summary>Decode an exact composite frame (single-frame compatibility API).</summary>
     public static async Task<byte[]?> DecodeStillAsync(RenderSequence sequence,
         double position, PreviewDecodeMode mode, CancellationToken token)
     {
-        var frameWindow = TimelinePreviewGraph.Slice(sequence, position, 1.0 / Fps);
+        byte[]? first = null;
+        await DecodeStillBurstAsync(sequence, position, 1, mode,
+            (_, pixels) =>
+            {
+                first = pixels;
+                return Task.CompletedTask;
+            }, token);
+        return first;
+    }
+
+    /// <summary>
+    /// A single FFmpeg seek can decode several adjacent timeline frames.
+    /// Emit each completed frame immediately so scrubbing remains responsive
+    /// while later frames warm the cache. The caller owns cached buffers;
+    /// unlike realtime pooled playback pixels they are not returned/reused.
+    /// </summary>
+    public static async Task DecodeStillBurstAsync(RenderSequence sequence,
+        double position, int requestedFrames, PreviewDecodeMode mode,
+        Func<int, byte[], Task> acceptFrame, CancellationToken token)
+    {
+        if (requestedFrames is < 1 or > 12)
+            throw new ArgumentOutOfRangeException(nameof(requestedFrames));
+
+        var frameWindow = TimelinePreviewGraph.ForVideo(
+            TimelinePreviewGraph.Slice(sequence, position,
+                requestedFrames / (double)Fps));
+        var count = Math.Min(requestedFrames, Math.Max(1,
+            (int)Math.Ceiling(frameWindow.DurationSeconds * Fps - .0001)));
+
         var tryHardware = mode == PreviewDecodeMode.Auto &&
             OperatingSystem.IsWindows() &&
             !frameWindow.Clips.Any(c => c.NestedSequence is not null) &&
@@ -211,10 +239,10 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             frameWindow.Clips.Any(c => !c.IsAudio) &&
             frameWindow.Clips.Where(c => !c.IsAudio)
                 .All(c => FfmpegMediaService.CanUseD3D11(c.SourcePath));
-        for (var attempt = 0; attempt < 2; attempt++)
+
+        for (var attempt = 0; attempt < (tryHardware ? 2 : 1); attempt++)
         {
             var hardware = tryHardware && attempt == 0;
-            if (!tryHardware && attempt > 0) break;
             Process? process = null;
             Task<string>? stderr = null;
             string? script = null;
@@ -222,28 +250,40 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             {
                 script = await WriteScriptAsync(
                     TimelinePreviewGraph.VideoFilter(frameWindow, hardware), token);
-                process = StartProcess(frameWindow, script, video: true, hardware: hardware, maxFrames: 1);
-                using var registration = token.Register(() => FfmpegMediaService.Kill(process));
+                process = StartProcess(frameWindow, script,
+                    video: true, hardware: hardware, maxFrames: count);
+                using var registration = token.Register(
+                    () => FfmpegMediaService.Kill(process));
                 stderr = ReadLastErrorsAsync(process.StandardError);
-                var pixels = new byte[FrameBytes];
-                try
+                var received = 0;
+                for (var index = 0; index < count; index++)
                 {
-                    await process.StandardOutput.BaseStream.ReadExactlyAsync(pixels, token);
+                    token.ThrowIfCancellationRequested();
+                    var pixels = new byte[FrameBytes];
+                    try
+                    {
+                        await process.StandardOutput.BaseStream.ReadExactlyAsync(
+                            pixels, token);
+                    }
+                    catch (EndOfStreamException) { break; }
+
+                    await acceptFrame(index, pixels);
+                    received++;
                 }
-                catch (EndOfStreamException) { pixels = Array.Empty<byte>(); }
                 await process.WaitForExitAsync(token);
-                if (process.ExitCode != 0 || pixels.Length != FrameBytes)
+                if (process.ExitCode != 0 || received == 0)
                     throw new InvalidOperationException(
-                        $"Composite still decoder failed: " +
+                        "FFmpeg composite still decoder failed: " +
                         (stderr is null ? "" : await stderr));
-                return pixels;
+                return;
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception) when (hardware && !token.IsCancellationRequested)
             {
                 foreach (var clip in frameWindow.Clips.Where(c => !c.IsAudio))
                     FfmpegMediaService.RememberGpuFailure(clip.SourcePath);
-                // Retry in CPU mode, keeping the same exact timeline position.
+                // Retain any frames already delivered; CPU retry can
+                // overwrite those exact frame keys safely if needed.
             }
             finally
             {
@@ -258,7 +298,6 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 Delete(script);
             }
         }
-        return null;
     }
 
     private static async Task<string> WriteScriptAsync(string contents,
