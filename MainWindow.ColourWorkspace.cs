@@ -23,7 +23,8 @@ public partial class MainWindow
     private CheckBox? _workspaceGradeEnabled;
     private TextBlock? _workspaceGradeHint;
     private TextBlock? _workspaceLutName;
-    private Button? _workspaceRemoveLut;
+    private Button? _workspaceRemoveLut, _workspaceImportLut,
+        _workspaceResetCurves, _workspaceResetAdvanced, _workspaceResetGrade;
     private ComboBox? _workspaceCurveChannel;
     private ColorCurvesView? _workspaceCurve;
     private readonly Dictionary<string, (Slider Slider, TextBlock Label)>
@@ -95,6 +96,14 @@ public partial class MainWindow
             });
         };
         body.Children.Add(_workspaceGradeEnabled);
+        _workspaceResetGrade = new Button { Content = "Reset complete grade" };
+        _workspaceResetGrade.Click += (_, _) =>
+        {
+            var clip = ColorTarget();
+            if (clip is not null)
+                ApplyWorkspaceGrade(clip, new ColorGrade());
+        };
+        body.Children.Add(_workspaceResetGrade);
 
         body.Children.Add(SectionTitle("PRIMARY CORRECTION"));
         AddWorkspaceSlider(body, "Exposure", -2, 2, g => g.Exposure,
@@ -204,6 +213,7 @@ public partial class MainWindow
         _workspaceCurve.Changed += curves => SetWorkspaceGrade(
             grade => grade with { Curves = curves });
         var resetCurves = new Button { Content = "Reset curves" };
+        _workspaceResetCurves = resetCurves;
         resetCurves.Click += (_, _) =>
         {
             var clip = ColorTarget();
@@ -229,6 +239,7 @@ public partial class MainWindow
         };
         body.Children.Add(_workspaceLutName);
         var import = new Button { Content = "Import .cube LUT" };
+        _workspaceImportLut = import;
         import.Click += ImportCubeLut_Click;
         _workspaceRemoveLut = new Button { Content = "Remove LUT" };
         _workspaceRemoveLut.Click += (_, _) =>
@@ -243,6 +254,7 @@ public partial class MainWindow
             Children = { import, _workspaceRemoveLut }
         });
         var resetAdvanced = new Button { Content = "Reset curves, wheels and LUT" };
+        _workspaceResetAdvanced = resetAdvanced;
         resetAdvanced.Click += (_, _) =>
         {
             var clip = ColorTarget();
@@ -461,6 +473,19 @@ public partial class MainWindow
         if (_workspaceRemoveLut is not null)
             _workspaceRemoveLut.IsEnabled = editable &&
                 !string.IsNullOrEmpty(grade.CubeLutPath);
+        if (_workspaceImportLut is not null)
+            _workspaceImportLut.IsEnabled = editable;
+        if (_workspaceResetCurves is not null)
+            _workspaceResetCurves.IsEnabled = editable &&
+                !(grade.Curves?.IsNeutral ?? true);
+        if (_workspaceResetAdvanced is not null)
+            _workspaceResetAdvanced.IsEnabled = editable &&
+                (!(grade.Curves?.IsNeutral ?? true) ||
+                 !(grade.Wheels?.IsNeutral ?? true) ||
+                 !string.IsNullOrEmpty(grade.CubeLutPath));
+        if (_workspaceResetGrade is not null)
+            _workspaceResetGrade.IsEnabled = editable &&
+                grade != new ColorGrade();
     }
 
     private void UpdateVideoScopes(PreviewFrame frame)
