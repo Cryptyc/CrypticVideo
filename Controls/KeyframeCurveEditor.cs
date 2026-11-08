@@ -15,11 +15,11 @@ namespace CrypticVideo.Controls;
 internal sealed class KeyframeCurveEditor : Control
 {
     private readonly IBrush _background = Brush.Parse("#121925");
-    private readonly IBrush _grid = Brush.Parse("#314054");
+    private readonly IBrush _grid = Brush.Parse("#415675");
     private readonly IBrush _curve = Brush.Parse("#70B9FA");
     private readonly IBrush _point = Brush.Parse("#FFD173");
     private readonly IBrush _playhead = Brush.Parse("#FC777C");
-    private readonly IBrush _label = Brush.Parse("#9EACC0");
+    private readonly IBrush _label = Brush.Parse("#B7C9DF");
     private ClipKeyframe? _dragging;
     private bool _changed;
 

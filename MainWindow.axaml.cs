@@ -69,6 +69,8 @@ public partial class MainWindow : Window
         _audioTransitionPicker, _keyframePropertyPicker;
     private TextBlock? _keyframeListText;
     private ComboBox? _keyframeEasingPicker;
+    private Button? _keyframePreviousButton, _keyframeAddButton,
+        _keyframeRemoveButton, _keyframeNextButton;
     private KeyframeCurveEditor? _curveEditor;
     private CancellationTokenSource? _effectRefreshCancellation;
     private bool _updatingEffects;
@@ -853,7 +855,7 @@ public partial class MainWindow : Window
             CornerRadius = new CornerRadius(7), Child = new StackPanel
             {
                 HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
-                Spacing = 14, Children = { new TextBlock { Text = $"{DisplayName(key)} is floating", Foreground = Brush.Parse("#7B899D") }, restore }
+                Spacing = 14, Children = { new TextBlock { Text = $"{DisplayName(key)} is floating", Foreground = Brush.Parse("#A7B8D0") }, restore }
             }
         };
     }
@@ -928,8 +930,8 @@ public partial class MainWindow : Window
         _mediaSearchBox = search;
         search.TextChanged += (_, _) => RefreshMediaBin(search.Text);
         var info = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(13, 8) };
-        info.Children.Add(new TextBlock { Text = "DROP EXPLORER FILES HERE", FontWeight = FontWeight.SemiBold, FontSize = 9, Foreground = Brush.Parse("#77859B") });
-        _mediaCount = new TextBlock { FontSize = 10, Foreground = Brush.Parse("#77859B") };
+        info.Children.Add(new TextBlock { Text = "DROP EXPLORER FILES HERE", FontWeight = FontWeight.SemiBold, FontSize = 9, Foreground = Brush.Parse("#A8B8CF") });
+        _mediaCount = new TextBlock { FontSize = 10, Foreground = Brush.Parse("#A8B8CF") };
         Grid.SetColumn(_mediaCount, 1); info.Children.Add(_mediaCount);
 
         _mediaList = new ListBox { Margin = new Thickness(8, 1) };
@@ -947,7 +949,7 @@ public partial class MainWindow : Window
                 Text = asset.IsMissing ? "SOURCE OFFLINE — SELECT AND CLICK RELINK" :
                        asset.IsStillImage ? "STILL GRAPHIC  •  DRAG TO V1–V3" :
                        $"{(asset.HasVideo ? "VIDEO" : "AUDIO")}  •  {asset.DurationSeconds:0.00}s  •  DRAG TO TIMELINE",
-                FontSize = 9, Foreground = Brush.Parse("#8290A7")
+                FontSize = 9, Foreground = Brush.Parse("#ABBBD3")
             };
             var content = new Border
             {
@@ -1055,7 +1057,7 @@ public partial class MainWindow : Window
         _previewPlaceholder = new TextBlock
         {
             Text = "IMPORT MEDIA AND ADD A CLIP TO THE TIMELINE",
-            FontSize = 12, Foreground = Brush.Parse("#8C99AE"),
+            FontSize = 12, Foreground = Brush.Parse("#A9BCD3"),
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center,
             TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.Wrap,
@@ -1103,7 +1105,7 @@ public partial class MainWindow : Window
         transport.Children.Add(back); transport.Children.Add(play); transport.Children.Add(next);
         var footer = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         _viewerTimecode = new TextBlock { FontFamily = new FontFamily("Consolas"), FontSize = 13, Foreground = Brush.Parse("#DCE4F2"), Margin = new Thickness(20, 11) };
-        _viewerDetail = new TextBlock { Text = "Live composite • V1–V3 + A1/A2 • 30 FPS", FontSize = 11, Foreground = Brush.Parse("#7C899D"), Margin = new Thickness(20, 11) };
+        _viewerDetail = new TextBlock { Text = "Live composite • V1–V3 + A1/A2 • 30 FPS", FontSize = 11, Foreground = Brush.Parse("#A6B8D0"), Margin = new Thickness(20, 11) };
         Grid.SetColumn(_viewerDetail, 1); footer.Children.Add(_viewerTimecode); footer.Children.Add(_viewerDetail);
         Grid.SetRow(transport, 1); Grid.SetRow(footer, 2);
         root.Children.Add(preview); root.Children.Add(transport); root.Children.Add(footer);
@@ -1230,6 +1232,10 @@ public partial class MainWindow : Window
         remove.Click += (_, _) => RemoveKeyframeAtPlayhead();
         var next = new Button { Content = "▶", Padding = new Thickness(9, 4) };
         next.Click += (_, _) => JumpKeyframe(1);
+        _keyframePreviousButton = prev;
+        _keyframeAddButton = add;
+        _keyframeRemoveButton = remove;
+        _keyframeNextButton = next;
         keyframeButtons.Children.Add(prev);
         keyframeButtons.Children.Add(add);
         keyframeButtons.Children.Add(remove);
@@ -1290,7 +1296,7 @@ public partial class MainWindow : Window
                    "Double-click the graph to create a keyframe. Choose easing for the point at the playhead. " +
                    "Overlapping clips are needed for cross dissolves and crossfades.",
             TextWrapping = TextWrapping.Wrap, FontSize = 10, LineHeight = 16,
-            Foreground = Brush.Parse("#728096")
+            Foreground = Brush.Parse("#A6B8D0")
         });
 
         var scroll = new ScrollViewer
@@ -1425,7 +1431,7 @@ public partial class MainWindow : Window
                    "rotation, opacity and video fades below animate this title " +
                    "using the standard keyframe graph.",
             TextWrapping = TextWrapping.Wrap, FontSize = 10,
-            Foreground = Brush.Parse("#8090A7")
+            Foreground = Brush.Parse("#A9BBD4")
         });
         return panel;
     }
@@ -1654,7 +1660,8 @@ public partial class MainWindow : Window
         _updatingEffects = true;
         try
         {
-            _keyframeEasingPicker.IsEnabled = keyframe is not null;
+            _keyframeEasingPicker.IsEnabled = keyframe is not null &&
+                clip is not null && !_project.LockedTracks[clip.TrackIndex];
             _keyframeEasingPicker.SelectedIndex =
                 (int)(keyframe?.Easing ?? KeyframeEasing.Linear);
         }
@@ -1719,7 +1726,7 @@ public partial class MainWindow : Window
         };
         var unitLabel = new TextBlock
         {
-            Text = unit, FontSize = 10, Foreground = Brush.Parse("#77859B"),
+            Text = unit, FontSize = 10, Foreground = Brush.Parse("#A8B8CF"),
             VerticalAlignment = VerticalAlignment.Center
         };
         var reset = new Button
@@ -1817,7 +1824,21 @@ public partial class MainWindow : Window
         if (_titleEffectsSection is not null) _titleEffectsSection.IsEnabled = clipUnlocked;
         if (_videoEffectsSection is not null) _videoEffectsSection.IsEnabled = clipUnlocked;
         if (_audioEffectsSection is not null) _audioEffectsSection.IsEnabled = clipUnlocked;
-        if (_animationEffectsSection is not null) _animationEffectsSection.IsEnabled = clipUnlocked;
+        // Keep the animation heading, graph and explanatory text readable
+        // even when no clip is selected. Only the editing controls should
+        // become disabled (a disabled parent dims all descendants).
+        if (_keyframePropertyPicker is not null)
+            _keyframePropertyPicker.IsEnabled = clip is not null;
+        if (_keyframePreviousButton is not null)
+            _keyframePreviousButton.IsEnabled = clip is not null;
+        if (_keyframeNextButton is not null)
+            _keyframeNextButton.IsEnabled = clip is not null;
+        if (_keyframeAddButton is not null)
+            _keyframeAddButton.IsEnabled = clipUnlocked;
+        if (_keyframeRemoveButton is not null)
+            _keyframeRemoveButton.IsEnabled = clipUnlocked;
+        if (_curveEditor is not null)
+            _curveEditor.IsEnabled = clip is null || clipUnlocked;
         if (_resetClipEffectsButton is not null) _resetClipEffectsButton.IsEnabled = clipUnlocked;
 
         _updatingEffects = true;
