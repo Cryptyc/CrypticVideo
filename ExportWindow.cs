@@ -202,11 +202,46 @@ internal sealed class ExportWindow : Window
         body.Children.Add(buttons);
         Content = new ScrollViewer { Content = body };
 
-        _resolution.SelectionChanged += (_, _) => UpdateRecommendedBitrate();
-        _quality.SelectionChanged += (_, _) => UpdateRecommendedBitrate();
+        _profile.SelectionChanged += (_, _) =>
+        {
+            if (!_applyingProfile && _profile.SelectedIndex >= 0 &&
+                _profile.SelectedIndex < ExportProfiles.BuiltIn.Count)
+                ApplyProfile(ExportProfiles.BuiltIn[_profile.SelectedIndex]);
+        };
+        _resolution.SelectionChanged += (_, _) =>
+        {
+            if (_applyingProfile) return;
+            UpdateRecommendedBitrate();
+            MarkCustom();
+        };
+        _quality.SelectionChanged += (_, _) =>
+        {
+            if (_applyingProfile) return;
+            UpdateRecommendedBitrate();
+            MarkCustom();
+        };
+        _codec.SelectionChanged += (_, _) =>
+        {
+            if (!_applyingProfile) MarkCustom();
+            UpdateEncoderAvailability();
+        };
+        _mode.SelectionChanged += (_, _) =>
+        {
+            _manualEncoderField.IsVisible =
+                EncodingMode() == ExportEncoderMode.Manual;
+            UpdateEncoderAvailability();
+        };
+        _encoder.SelectionChanged += (_, _) => UpdateEncoderAvailability();
+        _audioBitrate.SelectionChanged += (_, _) =>
+        {
+            if (!_applyingProfile) MarkCustom();
+            UpdateEstimate();
+        };
         _bitrate.PropertyChanged += (_, args) =>
         {
-            if (args.Property == TextBox.TextProperty) UpdateEstimate();
+            if (args.Property != TextBox.TextProperty) return;
+            if (!_settingBitrate && !_applyingProfile) MarkCustom();
+            UpdateEstimate();
         };
         Opened += async (_, _) => await DiscoverEncodersAsync();
         Closing += (_, e) =>
@@ -219,7 +254,7 @@ internal sealed class ExportWindow : Window
             _cancelButton.Content = "Canceling…";
             _renderCancellation?.Cancel();
         };
-        UpdateRecommendedBitrate();
+        ApplyProfile(ExportProfiles.BuiltIn[1]);
     }
 
     private static Control Field(string title, Control control)
@@ -234,15 +269,94 @@ internal sealed class ExportWindow : Window
         return stack;
     }
 
+    private void ApplyProfile(ExportProfile profile)
+    {
+        _applyingProfile = true;
+        try
+        {
+            _resolution.SelectedIndex = Resolutions.ToList().FindIndex(r =>
+                r.Width == profile.Width && r.Height == profile.Height);
+            _codec.SelectedIndex = (int)profile.Codec;
+            _quality.SelectedIndex = 1;
+            _audioBitrate.SelectedIndex = Array.IndexOf(AudioBitrates,
+                profile.AudioBitrateKbps);
+            SetBitrate(profile.VideoBitrateKbps);
+            _profileDescription.Text = profile.Description;
+        }
+        finally { _applyingProfile = false; }
+        UpdateEstimate();
+        UpdateEncoderAvailability();
+    }
+
+    private void MarkCustom()
+    {
+        if (_applyingProfile || _profile.SelectedIndex == ExportProfiles.BuiltIn.Count)
+            return;
+        _applyingProfile = true;
+        try
+        {
+            _profile.SelectedIndex = ExportProfiles.BuiltIn.Count;
+            _profileDescription.Text =
+                "Custom output. Resolution, codec, bitrate and audio can be adjusted.";
+        }
+        finally { _applyingProfile = false; }
+    }
+
+    private void SetBitrate(int kbps)
+    {
+        _settingBitrate = true;
+        try
+        {
+            _bitrate.Text = (kbps / 1000d).ToString("0.###",
+                CultureInfo.CurrentCulture);
+        }
+        finally { _settingBitrate = false; }
+    }
+
     private void UpdateRecommendedBitrate()
     {
         var resolution = Resolutions[Math.Clamp(_resolution.SelectedIndex, 0,
-            Resolutions.Length - 1)];
+            Resolutions.Count - 1)];
         var quality = Math.Clamp(_quality.SelectedIndex, 0, QualityNames.Length - 1);
-        _bitrate.Text = (TimelineRenderService.RecommendedBitrateKbps(
-                resolution.Width, resolution.Height, quality) / 1000d)
-            .ToString("0.#", CultureInfo.CurrentCulture);
+        SetBitrate(TimelineRenderService.RecommendedBitrateKbps(
+            resolution.Width, resolution.Height, quality));
         UpdateEstimate();
+    }
+
+    private ExportEncoderMode EncodingMode() =>
+        (ExportEncoderMode)Math.Clamp(_mode.SelectedIndex, 0, Modes.Length - 1);
+
+    private ExportVideoCodec OutputCodec() =>
+        _codec.SelectedIndex == 1 ? ExportVideoCodec.Hevc : ExportVideoCodec.H264;
+
+    private int AudioBitrateKbps() =>
+        AudioBitrates[Math.Clamp(_audioBitrate.SelectedIndex, 0, AudioBitrates.Length - 1)];
+
+    private void UpdateEncoderAvailability()
+    {
+        if (_busy || _finished) return;
+        var mode = EncodingMode();
+        var selected = _encoder.SelectedItem as ExportEncoder;
+        var test = new ExportSettings("check.mp4",
+            selected?.Name ?? "auto", 1920, 1080, 8000,
+            Codec: OutputCodec(), Mode: mode);
+        var candidates = ExportProfiles.Candidates(test, _availableEncoders);
+        _startButton.IsEnabled = candidates.Count > 0;
+        _encoder.IsEnabled = mode == ExportEncoderMode.Manual &&
+            _availableEncoders.Count > 0;
+        if (_availableEncoders.Count > 0 && candidates.Count == 0)
+            _progressText.Text = "No matching FFmpeg encoder found. Change codec or mode.";
+        else if (_availableEncoders.Count > 0)
+            _progressText.Text = mode switch
+            {
+                ExportEncoderMode.Automatic =>
+                    "Automatic: test GPU encoders first, then use software if needed.",
+                ExportEncoderMode.HardwareOnly =>
+                    "GPU only: an available graphics driver is required.",
+                ExportEncoderMode.SoftwareOnly =>
+                    "CPU encoding with no GPU dependency.",
+                _ => "Specific encoder: driver/device support is tested at export."
+            };
     }
 
     private void UpdateEstimate()
@@ -253,11 +367,13 @@ internal sealed class ExportWindow : Window
             _estimateText.Text = "Enter a video bitrate from 0.5 to 120 Mbps.";
             return;
         }
-        var estimatedMB = (bitrate.Value * 1000.0 + 192) *
-            _sequence.DurationSeconds / (8 * 1024);
+        var estimatedMB = (bitrate.Value + AudioBitrateKbps()) *
+            _sequence.DurationSeconds / (8d * 1024);
+        var resolution = Resolutions[Math.Clamp(_resolution.SelectedIndex, 0,
+            Resolutions.Count - 1)];
         _estimateText.Text = $"Estimated file size: ~{estimatedMB:0} MB " +
-            "(depends on encoder and source complexity). " +
-            "30 fps • MP4 container • AAC audio.";
+            $"• {resolution.Width}×{resolution.Height} • {_sequence.FramesPerSecond} fps" +
+            $" • {AudioBitrateKbps()} kbps AAC. Actual size depends on content.";
     }
 
     private int? ParseBitrate()
