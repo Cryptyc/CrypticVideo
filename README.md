@@ -1,4 +1,4 @@
-# CrypticVideo — export presets and hardware encoding milestone 0.17.0
+# CrypticVideo — timeline thumbnail and export options milestone 0.18.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
@@ -206,6 +206,68 @@ scopes are future work.
 8. Run `powershell -ExecutionPolicy Bypass -File scripts\\Test-ColourGrading.ps1`
    to verify bundled FFmpeg handles neutral, cinematic, warm and
    extreme grade chains and actually changes output pixels.
+
+## Options: timeline thumbnails and export encoding
+
+Open **Options → Preferences…** to change editor-wide preferences. Choices
+are stored at `%LOCALAPPDATA%\\CrypticVideo\\editor-settings.json`, not in a
+project file, and persist between launches. A missing or invalid settings
+file falls back to the defaults.
+
+### Timeline thumbnails (default: First frame only)
+
+- **First frame only (recommended):** Each visible video clip displays one
+  thumbnail at its actual clip start, decoded at that clip's **Source In**
+  time. A clip trimmed to the middle of a source therefore shows the new
+  first frame, not the beginning of the original recording. Only one image
+  is decoded/cached per requested source-in point; the former eight-frame
+  chunks are not loaded.
+- **Filmstrip:** Restores the previous strip of source thumbnails, decoded
+  in up-to-eight-frame chunks across each visible clip.
+- **None:** Never requests or displays video thumbnails on the timeline.
+  Video clip outlines, labels, FX/transition indicators and audio waveforms
+  still appear.
+
+First-frame mode only queues a video decode when the **start of the clip**
+is inside the horizontal timeline viewport. Scrolling through the middle
+of a long clip does not trigger hidden first-frame thumbnail work.
+Changing modes immediately cancels pending timeline cache decodes and
+refreshes the timeline. This option does **not** change the preview monitor,
+rendered video, waveform calculation, proxy settings or final export.
+
+### Default video export encoding
+
+- **Hardware accelerated (default):** Opens the Export dialog in the
+  existing **Automatic** mode: attempt a compatible hardware encoder
+  first, then safely fall back to CPU/software encoding if unavailable.
+- **Software encoding:** Opens the Export dialog in **Software only**
+  mode, without trying NVIDIA/Intel/AMD hardware encoders.
+
+The Export dialog retains its own acceleration selector (Automatic,
+GPU only, Software only, Specific encoder). Changing that selector affects
+that particular export and does not silently overwrite the saved option.
+
+### Options regression checks
+
+1. Start without an editor settings file. Verify the timeline shows one
+   thumbnail at each video clip start and exports default to Automatic.
+2. Place a long video on V1, trim its beginning, and inspect the first
+   thumbnail. Verify it comes from the new Source In point; zooming out
+   should not spawn repeated one-second filmstrip requests.
+3. Scroll so the clip's start is out of view, then scroll it into view.
+   Verify first-frame requests occur only when its start is visible.
+4. Select **Filmstrip** and verify the original repeated thumbnails
+   appear across the clip; then choose **None** and verify all video
+   thumbnail requests stop while clip labels and audio waveforms remain.
+5. Save options, restart CrypticVideo, and confirm both choices persist.
+   Open a different project and check the choices are still active.
+6. Choose **Software encoding** in Options, open Export and confirm it
+   defaults to Software only; change the export dialog to GPU only and
+   verify the global option remains Software on reopening Export.
+7. Choose **Hardware accelerated** in Options, reopen Export and verify
+   Automatic is selected and hardware fallback remains available.
+8. With 4K sources and several clips, compare FFmpeg activity while
+   navigating the timeline in First frame vs Filmstrip mode.
 
 ## Requirements and bundled FFmpeg
 

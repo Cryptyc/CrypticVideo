@@ -23,6 +23,57 @@ internal static class TimelineMediaDecoder
     public const int WaveformChunkSeconds = 20;
     public const int PeaksPerChunk = WaveformChunkSeconds * PeaksPerSecond;
 
+    /// <summary>
+    /// Fast single-clip thumbnail: seek to its actual SourceIn and decode
+    /// precisely ONE frame. The normal filmstrip path reads eight frames
+    /// per source chunk and remains available as an explicit option.
+    /// </summary>
+    public static async Task<byte[]> ReadVideoFrameAsync(
+        string filePath, double sourceSeconds, CancellationToken token)
+    {
+        var info = NewStartInfo();
+        if (GraphicOverlayService.IsImageFile(filePath))
+        {
+            info.ArgumentList.Add("-i");
+            info.ArgumentList.Add(filePath);
+        }
+        else
+        {
+            info.ArgumentList.Add("-ss");
+            info.ArgumentList.Add(Invariant(sourceSeconds));
+            info.ArgumentList.Add("-i");
+            info.ArgumentList.Add(filePath);
+        }
+        foreach (var arg in new[]
+        {
+            "-map", "0:v:0", "-an", "-sn", "-dn",
+            "-vf", $"scale={ThumbnailWidth}:{ThumbnailHeight}:force_original_aspect_ratio=decrease," +
+                   $"pad={ThumbnailWidth}:{ThumbnailHeight}:(ow-iw)/2:(oh-ih)/2,setsar=1",
+            "-pix_fmt", "bgra", "-frames:v", "1",
+            "-f", "rawvideo", "pipe:1"
+        })
+            info.ArgumentList.Add(arg);
+
+        using var process = Process.Start(info) ??
+            throw new InvalidOperationException("FFmpeg thumbnail decoder failed to start.");
+        using var cancel = token.Register(() => FfmpegMediaService.Kill(process));
+        var errors = process.StandardError.ReadToEndAsync();
+        try
+        {
+            var frame = new byte[ThumbnailFrameBytes];
+            await process.StandardOutput.BaseStream.ReadExactlyAsync(frame, token);
+            await process.WaitForExitAsync(token);
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException(
+                    $"FFmpeg thumbnail decode failed: {(await errors).Trim()}");
+            return frame;
+        }
+        finally
+        {
+            FfmpegMediaService.Kill(process);
+        }
+    }
+
     public static async Task<byte[][]> ReadVideoChunkAsync(
         string filePath, int chunk, CancellationToken token)
     {

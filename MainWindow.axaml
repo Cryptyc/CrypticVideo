@@ -46,6 +46,11 @@
               <MenuItem Header="Toggle magnetic snapping  S" Click="ToggleSnapping_Click"/>
             </MenuItem>
           </Menu>
+          <Menu Background="Transparent" VerticalAlignment="Center">
+            <MenuItem Header="Options">
+              <MenuItem Header="Preferences…" Click="Options_Click"/>
+            </MenuItem>
+          </Menu>
           <Button Classes="ghost" Content="View" Click="ViewMenu_Click"/>
           <Button Classes="ghost" Content="Help" Click="Help_Click"/>
         </StackPanel>
@@ -137,7 +142,7 @@
     <Border Grid.Row="5" Background="#171B24" BorderBrush="#303848" BorderThickness="0,1,0,0">
       <Grid ColumnDefinitions="*,Auto" Margin="12,0">
         <TextBlock x:Name="StatusText" Text="Ready  •  File → Open/Save Project, or drag media from Explorer into the Media Bin." Foreground="#8D9AAF" FontSize="10" VerticalAlignment="Center"/>
-        <TextBlock Grid.Column="1" Text="CRYPTICVIDEO  0.17.0  •  WINDOWS" FontSize="10" Foreground="#697588" VerticalAlignment="Center"/>
+        <TextBlock Grid.Column="1" Text="CRYPTICVIDEO  0.18.0  •  WINDOWS" FontSize="10" Foreground="#697588" VerticalAlignment="Center"/>
       </Grid>
     </Border>
   </Grid>

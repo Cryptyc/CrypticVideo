@@ -55,7 +55,8 @@ internal sealed class ExportWindow : Window
         "High — detailed video", "Maximum — larger files"
     };
 
-    public ExportWindow(RenderSequence sequence, string projectName)
+    public ExportWindow(RenderSequence sequence, string projectName,
+        ExportEncodingPreference defaultEncoding = ExportEncodingPreference.HardwarePreferred)
     {
         _sequence = sequence;
         _projectName = projectName;
@@ -113,7 +114,9 @@ internal sealed class ExportWindow : Window
         _mode = new ComboBox
         {
             ItemsSource = Modes,
-            SelectedIndex = 0,
+            SelectedIndex = defaultEncoding == ExportEncodingPreference.SoftwareOnly
+                ? (int)ExportEncoderMode.SoftwareOnly
+                : (int)ExportEncoderMode.Automatic,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
         body.Children.Add(Field("Encoding acceleration", _mode));
