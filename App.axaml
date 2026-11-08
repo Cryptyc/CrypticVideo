@@ -14,9 +14,9 @@
       <Setter Property="Foreground" Value="#EAF0FA"/>
       <Setter Property="FontFamily" Value="Inter"/>
     </Style>
-    <Style Selector="TextBlock">
-      <Setter Property="Foreground" Value="#DFE8F6"/>
-    </Style>
+    <!-- TextBlock foreground is inherited from the active control/window.
+         Avoid a blanket TextBlock setter that would override Button/Menu
+         selected/disabled foreground colours inside Fluent templates. -->
 
     <!-- Contrast is carried by BOTH the caption and the control boundary.
          Disabled controls stay legible but visibly less prominent. -->
@@ -58,6 +58,12 @@
     <Style Selector="Button.accent:pointerover">
       <Setter Property="Background" Value="#567DF0"/>
       <Setter Property="BorderBrush" Value="#BCD3FF"/>
+    </Style>
+    <Style Selector="Button.accent:disabled">
+      <Setter Property="Background" Value="#324769"/>
+      <Setter Property="Foreground" Value="#C2D1E9"/>
+      <Setter Property="BorderBrush" Value="#546887"/>
+      <Setter Property="Opacity" Value="0.85"/>
     </Style>
 
     <Style Selector="Button.ghost">

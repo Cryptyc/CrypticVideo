@@ -19,7 +19,7 @@ public partial class TimelineView : Control
     private readonly IBrush _header = Brush.Parse("#1B202B");
     private readonly IBrush _border = Brush.Parse("#2A303E");
     private readonly IBrush _text = Brush.Parse("#B6C0D0");
-    private readonly IBrush _muted = Brush.Parse("#798496");
+    private readonly IBrush _muted = Brush.Parse("#A2B5D0");
     private readonly IBrush _blue = Brush.Parse("#355F96");
     private readonly IBrush _blueTop = Brush.Parse("#6AA8FA");
     private readonly IBrush _green = Brush.Parse("#245D57");

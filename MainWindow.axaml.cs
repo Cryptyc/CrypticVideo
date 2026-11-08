@@ -2183,7 +2183,7 @@ public partial class MainWindow : Window
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.19 — searchable Effects Browser with drag-and-drop clip effects.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.20 — high-contrast dark controls, readable inspector and clear focus states.");
 
     private void SetPlayButtons()
     {
