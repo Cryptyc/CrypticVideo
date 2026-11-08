@@ -51,7 +51,6 @@ public partial class MainWindow : Window
     private StackPanel? _videoEffectsSection;
     private StackPanel? _audioEffectsSection;
     private StackPanel? _titleEffectsSection;
-    private StackPanel? _animationEffectsSection;
     private Button? _resetClipEffectsButton;
     private TextBox? _titleText, _titleColor, _titleOutlineColor,
         _titleShadowColor, _titlePanelColor;
@@ -1200,7 +1199,6 @@ public partial class MainWindow : Window
         body.Children.Add(BuildAudioMixerPanel());
 
         var animation = new StackPanel { Spacing = 7 };
-        _animationEffectsSection = animation;
         animation.Children.Add(SectionTitle("ANIMATION KEYFRAMES"));
         _keyframePropertyPicker = new ComboBox
         {

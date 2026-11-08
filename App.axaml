@@ -122,6 +122,11 @@
       <Setter Property="Background" Value="#35619A"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
     </Style>
+    <Style Selector="ComboBoxItem:disabled">
+      <Setter Property="Background" Value="#222D3E"/>
+      <Setter Property="Foreground" Value="#B6C6DD"/>
+      <Setter Property="Opacity" Value="0.86"/>
+    </Style>
 
     <Style Selector="TextBox">
       <Setter Property="Background" Value="#222D40"/>
