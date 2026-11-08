@@ -442,6 +442,23 @@ public sealed class EditorProject
         return !ReachesDestination(sourceId);
     }
 
+    private bool SequenceHasAudio(EditorSequence sequence)
+    {
+        // A source can carry audio as an explicit A1/A2 clip, as embedded
+        // unlinked audio in a video asset, or through another nested clip.
+        return sequence.Clips.Any(clip =>
+            clip.IsAudio ||
+            (!string.IsNullOrEmpty(clip.MediaId) &&
+             Media.Any(asset => asset.Id == clip.MediaId && asset.HasAudio) &&
+             (string.IsNullOrEmpty(clip.LinkGroupId) ||
+              !sequence.Clips.Any(other => other.IsAudio &&
+                  other.LinkGroupId == clip.LinkGroupId))) ||
+            (!string.IsNullOrEmpty(clip.SourceSequenceId) &&
+             Sequences.FirstOrDefault(child =>
+                 child.Id == clip.SourceSequenceId) is { } nested &&
+             SequenceHasAudio(nested)));
+    }
+
     public TimelineClip AddSequenceToTimeline(EditorSequence source,
         int track = 2, double? start = null)
     {
@@ -453,7 +470,7 @@ public sealed class EditorProject
         if (!double.IsFinite(duration) || duration <= 0)
             throw new InvalidOperationException("Add clips to the source sequence before nesting it.");
 
-        var hasAudio = source.Clips.Any(clip => clip.IsAudio);
+        var hasAudio = SequenceHasAudio(source);
         if (track >= 3 && !hasAudio)
             throw new InvalidOperationException("The source sequence contains no audio track clips.");
         if (track < 3 && hasAudio && LockedTracks[track == 2 ? 4 : 3])

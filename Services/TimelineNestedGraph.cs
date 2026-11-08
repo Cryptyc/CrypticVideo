@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 

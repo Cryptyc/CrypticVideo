@@ -768,6 +768,13 @@ public partial class MainWindow : Window
             SetStatus("Copied source media is not available in this project.");
             return;
         }
+        if (_clipClipboard.Any(clip =>
+            !string.IsNullOrEmpty(clip.SourceSequenceId) &&
+            !_project.CanNest(clip.SourceSequenceId, _project.ActiveSequenceId)))
+        {
+            SetStatus("Cannot paste a nested clip that would create a reference cycle.");
+            return;
+        }
 
         BeginEdit();
         var origin = _clipClipboard.Min(c => c.Start);
@@ -1822,7 +1829,8 @@ public partial class MainWindow : Window
         if (_videoEffectsSection is not null)
             _videoEffectsSection.IsVisible = clip is { IsAudio: false };
         if (_audioEffectsSection is not null)
-            _audioEffectsSection.IsVisible = clip is not null && (asset?.HasAudio ?? false);
+            _audioEffectsSection.IsVisible = clip is not null &&
+            (clip.IsAudio || (asset?.HasAudio ?? false));
         var clipUnlocked = clip is not null && !_project.LockedTracks[clip.TrackIndex];
         if (_titleEffectsSection is not null) _titleEffectsSection.IsEnabled = clipUnlocked;
         if (_videoEffectsSection is not null) _videoEffectsSection.IsEnabled = clipUnlocked;
@@ -2236,13 +2244,18 @@ public partial class MainWindow : Window
         }
         if (paths.Count == 0) return source;
 
-        return source with
+        // Proxy substitution must traverse nested sequences too; their
+        // leaf inputs remain ordinary media files in the shared project.
+        RenderSequence WithProxies(RenderSequence sequence) => sequence with
         {
-            Clips = source.Clips.Select(clip =>
-                !clip.IsAudio && paths.TryGetValue(clip.SourcePath, out var proxy)
-                    ? clip with { PreviewVideoPath = proxy }
-                    : clip).ToArray()
+            Clips = sequence.Clips.Select(clip =>
+                clip.NestedSequence is { } child
+                    ? clip with { NestedSequence = WithProxies(child) }
+                    : !clip.IsAudio && paths.TryGetValue(clip.SourcePath, out var proxy)
+                        ? clip with { PreviewVideoPath = proxy }
+                        : clip).ToArray()
         };
+        return WithProxies(source);
     }
 
     private void UpdateProxyButton()
