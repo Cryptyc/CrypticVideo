@@ -1816,7 +1816,7 @@ public partial class MainWindow : Window
             UpdateEasingSelection(clip);
             if (_curveEditor is not null)
             {
-                _curveEditor.Clip = clip;
+                _curveEditor.EditedClip = clip;
                 _curveEditor.Property = ActiveKeyframeProperty();
                 _curveEditor.PlayheadTime = _project.PlayheadSeconds;
                 _curveEditor.FrameRate = _project.FrameRate;
