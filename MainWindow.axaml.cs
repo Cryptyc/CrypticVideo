@@ -2137,7 +2137,7 @@ public partial class MainWindow : Window
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.14 — markers, track locks, ripple/rolling/slip/slide trims, keyboard transport.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.15 — seamless timeline playback and audio-device-synchronised video.");
 
     private void SetPlayButtons()
     {
@@ -2287,8 +2287,8 @@ public partial class MainWindow : Window
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
                 _project.PlayheadSeconds, _decodeMode);
             if (_viewerDetail is not null)
-                _viewerDetail.Text = "Opening composite preview • V1–V3 + A1/A2";
-            SetStatus($"Opening composited timeline at {_project.PlayheadSeconds:0.00}s…");
+                _viewerDetail.Text = "Buffering composite preview • continuous audio clock";
+            SetStatus($"Buffering continuous timeline preview at {_project.PlayheadSeconds:0.00}s…");
         }
         catch (Exception ex)
         {
@@ -2305,17 +2305,11 @@ public partial class MainWindow : Window
         _project.PlayheadSeconds = end;
         UpdateTimecode();
         Timeline.Refresh();
-        var final = _project.Clips.Select(c => c.Start + c.Duration)
-            .DefaultIfEmpty(0).Max();
-        if (end >= final - .001)
-        {
-            PausePlayback();
-            SetStatus("Playback reached the end of the complete timeline.");
-            return;
-        }
-        // Keep the timeline advancing even through black gaps or audio-only
-        // sections; decoder windows are short enough to seek directly ahead.
-        PlayCurrentSegment();
+        // The player owns all internal FFmpeg windows. This callback occurs
+        // after the actual audio output clock reaches the sequence end.
+        // Do not restart the player at a window boundary.
+        PausePlayback();
+        SetStatus("Playback reached the end of the complete timeline.");
     }
 
     private void UpdateGpuButton()
@@ -2364,13 +2358,13 @@ public partial class MainWindow : Window
         if (backend == VideoDecodeBackend.Direct3D11)
         {
             if (_viewerDetail is not null)
-                _viewerDetail.Text = "Composite • D3D11 decode • 30 FPS • mixed audio";
+                _viewerDetail.Text = "Composite • D3D11 decode • audio-synced 30 FPS";
             SetStatus("Live composite: D3D11VA video decode and FFmpeg software compositing with mixed audio.");
         }
         else
         {
             if (_viewerDetail is not null)
-                _viewerDetail.Text = "Composite • software decode • 30 FPS • mixed audio";
+                _viewerDetail.Text = "Composite • software decode • audio-synced 30 FPS";
             if (!string.IsNullOrEmpty(fallbackReason))
                 SetStatus($"GPU decode unavailable; continuing in software. {fallbackReason}");
             else

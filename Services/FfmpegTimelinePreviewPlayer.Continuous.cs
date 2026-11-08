@@ -1,0 +1,500 @@
+using System.Buffers;
+using System.Diagnostics;
+using System.Threading.Channels;
+using NAudio.Wave;
+
+namespace CrypticVideo.Services;
+
+/// <summary>
+/// Continuous sequence playback with bounded lookahead. FFmpeg subprocesses
+/// can be replaced at window boundaries without restarting the soundcard or
+/// the presentation clock. Audio PCM is generated ahead, while video frames
+/// are queued in a bounded channel to pre-open the next decoder window.
+/// </summary>
+internal sealed partial class FfmpegTimelinePreviewPlayer
+{
+    private const int BufferedVideoFrames = 60;
+    private const double AudioPrimeSeconds = .35;
+    private const double AudioLookAheadSeconds = 2.5;
+
+    private async Task PlayContinuouslyAsync(RenderSequence sequence, double start,
+        PreviewDecodeMode mode, int generation, CancellationToken token)
+    {
+        var origin = Math.Round(start * Fps) / Fps;
+        var channel = Channel.CreateBounded<PreviewFrame>(
+            new BoundedChannelOptions(BufferedVideoFrames)
+            {
+                SingleReader = true,
+                SingleWriter = true,
+                FullMode = BoundedChannelFullMode.Wait
+            });
+        var audioFormat = new WaveFormat(SampleRate, BytesPerSample * 8, Channels);
+        var pcm = new BufferedWaveProvider(audioFormat)
+        {
+            BufferDuration = TimeSpan.FromSeconds(4),
+            DiscardOnBufferOverflow = false,
+            ReadFully = true
+        };
+        using var workersCancel = CancellationTokenSource.CreateLinkedTokenSource(token);
+        using var audioCancel = CancellationTokenSource.CreateLinkedTokenSource(
+            workersCancel.Token);
+        var audioPrimed = new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var videoWorker = Task.Run(() => ProduceVideoAsync(sequence, origin,
+            mode, generation, channel.Writer, workersCancel.Token));
+        var audioWorker = Task.Run(() => ProduceAudioAsync(sequence, origin,
+            pcm, audioPrimed, generation, audioCancel.Token));
+
+        WaveOutEvent? output = null;
+        DeviceAudioClock? audioClock = null;
+        var fallbackClock = new Stopwatch();
+        var clockStarted = false;
+        var shownFrames = 0;
+        try
+        {
+            await foreach (var frame in channel.Reader.ReadAllAsync(token))
+            {
+                try
+                {
+                    if (!clockStarted)
+                    {
+                        // The first decoded video frame establishes the
+                        // playback start. Do not begin the output device until
+                        // at least a small audio prebuffer has been decoded,
+                        // or a bounded startup timeout has elapsed.
+                        var ready = false;
+                        try
+                        {
+                            ready = await audioPrimed.Task.WaitAsync(
+                                TimeSpan.FromMilliseconds(1800), token);
+                        }
+                        catch (TimeoutException)
+                        {
+                            // No audio device or slow audio graph: preserve
+                            // video-only playback rather than waiting forever.
+                        }
+
+                        if (ready)
+                        {
+                            try
+                            {
+                                output = new WaveOutEvent
+                                {
+                                    DesiredLatency = 90,
+                                    NumberOfBuffers = 3
+                                };
+                                output.Init(new StereoPeakMeter(pcm,
+                                    (left, right) =>
+                                    {
+                                        if (generation == Generation)
+                                            AudioLevels?.Invoke(generation, left, right);
+                                    }));
+                                if (!RememberOutput(output, generation)) return;
+                                audioClock = new DeviceAudioClock(output,
+                                    audioFormat.AverageBytesPerSecond);
+                                output.Play();
+                            }
+                            catch (Exception ex)
+                            {
+                                PlaybackFailed?.Invoke(generation,
+                                    "Audio preview: " + ex.Message);
+                                try { output?.Stop(); } catch (Exception) { }
+                                output?.Dispose();
+                                output = null;
+                                audioClock = null;
+                                audioCancel.Cancel();
+                            }
+                        }
+                        else
+                            audioCancel.Cancel();
+
+                        fallbackClock.Start();
+                        clockStarted = true;
+                    }
+
+                    var due = Math.Max(0, frame.TimelineTime - origin);
+                    double Elapsed() => audioClock?.Seconds ??
+                        fallbackClock.Elapsed.TotalSeconds;
+
+                    // WaveOut's output position (bytes played at 48 kHz) is
+                    // the master clock. Backpressure on the video producer
+                    // holds memory use down without stretching the audio.
+                    while (!token.IsCancellationRequested)
+                    {
+                        var remaining = due - Elapsed();
+                        if (remaining <= .002) break;
+                        await Task.Delay(TimeSpan.FromMilliseconds(
+                            Math.Clamp(remaining * 1000, 1, 16)), token);
+                    }
+
+                    if (token.IsCancellationRequested || generation != Generation)
+                        return;
+                    var late = Elapsed() - due;
+                    // When the video decoder stalls, drop stale frames and
+                    // catch up to the audible clock instead of letting the
+                    // audio run increasingly ahead of the image.
+                    if (shownFrames == 0 || late < .095)
+                    {
+                        var callback = FrameReady;
+                        if (callback is not null) await callback(frame);
+                        shownFrames++;
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(frame.Pixels);
+                }
+            }
+
+            // The last video frame is before the final PCM sample. Keep
+            // the device open until the actual playback clock reaches the
+            // sequence end, so the last audio tail is not truncated.
+            if (clockStarted)
+            {
+                var end = Math.Max(0, sequence.DurationSeconds - origin);
+                double Elapsed() => audioClock?.Seconds ??
+                    fallbackClock.Elapsed.TotalSeconds;
+                while (!token.IsCancellationRequested &&
+                       generation == Generation && Elapsed() < end - .002)
+                    await Task.Delay(15, token);
+            }
+
+            if (!token.IsCancellationRequested && generation == Generation)
+                SegmentFinished?.Invoke(generation, sequence.DurationSeconds);
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested && generation == Generation)
+                PlaybackFailed?.Invoke(generation, ex.Message);
+        }
+        finally
+        {
+            workersCancel.Cancel();
+            audioCancel.Cancel();
+            // Stop may have already killed the active FFmpeg children.
+            // Wait for both producers so no old-generation task can keep
+            // writing PCM or touching a process after the output is disposed.
+            try { await videoWorker; }
+            catch (OperationCanceledException) { }
+            catch (Exception) { }
+            try { await audioWorker; }
+            catch (OperationCanceledException) { }
+            catch (Exception) { }
+
+            while (channel.Reader.TryRead(out var frame))
+                ArrayPool<byte>.Shared.Return(frame.Pixels);
+
+            try { output?.Stop(); } catch (Exception) { }
+            output?.Dispose();
+            lock (_gate)
+            {
+                if (generation == _generation)
+                {
+                    _playing = false;
+                    _video = null;
+                    _audio = null;
+                    _output = null;
+                }
+            }
+        }
+    }
+
+    private async Task ProduceVideoAsync(RenderSequence sequence, double start,
+        PreviewDecodeMode mode, int generation,
+        ChannelWriter<PreviewFrame> writer, CancellationToken token)
+    {
+        try
+        {
+            var position = start;
+            while (!token.IsCancellationRequested &&
+                   position < sequence.DurationSeconds - .25 / Fps)
+            {
+                var window = TimelinePreviewGraph.Slice(sequence, position);
+                var expectedFrames = Math.Max(1,
+                    (int)Math.Ceiling(window.DurationSeconds * Fps - .0001));
+                var frameIndex = 0;
+                var hardware = mode == PreviewDecodeMode.Auto &&
+                    OperatingSystem.IsWindows() &&
+                    !window.Clips.Any(c => !c.IsAudio &&
+                        (c.PreviewVideoPath is not null || c.IsStillImage)) &&
+                    window.Clips.Any(c => !c.IsAudio) &&
+                    window.Clips.Where(c => !c.IsAudio)
+                        .All(c => FfmpegMediaService.CanUseD3D11(c.SourcePath));
+                string? previousFailure = null;
+
+                while (!token.IsCancellationRequested && frameIndex < expectedFrames)
+                {
+                    var backend = hardware
+                        ? VideoDecodeBackend.Direct3D11 : VideoDecodeBackend.Software;
+                    var currentIndex = frameIndex;
+                    Process? process = null;
+                    Task<string>? stderr = null;
+                    string? script = null;
+                    try
+                    {
+                        var attempt = currentIndex == 0 ? window :
+                            TimelinePreviewGraph.Slice(window,
+                                currentIndex / (double)Fps,
+                                window.DurationSeconds - currentIndex / (double)Fps);
+                        script = await WriteScriptAsync(
+                            TimelinePreviewGraph.VideoFilter(attempt, hardware), token);
+                        process = StartProcess(attempt, script,
+                            video: true, hardware: hardware,
+                            maxFrames: expectedFrames - currentIndex);
+                        if (!RememberVideo(process, generation)) return;
+                        using var cancellation = token.Register(
+                            () => FfmpegMediaService.Kill(process));
+                        stderr = ReadLastErrorsAsync(process.StandardError);
+
+                        var announced = false;
+                        while (!token.IsCancellationRequested &&
+                               frameIndex < expectedFrames)
+                        {
+                            var pixels = ArrayPool<byte>.Shared.Rent(FrameBytes);
+                            var queued = false;
+                            try
+                            {
+                                try
+                                {
+                                    await process.StandardOutput.BaseStream.ReadExactlyAsync(
+                                        pixels.AsMemory(0, FrameBytes), token);
+                                }
+                                catch (EndOfStreamException) { break; }
+
+                                if (!announced)
+                                {
+                                    BackendChanged?.Invoke(generation, backend,
+                                        previousFailure);
+                                    announced = true;
+                                }
+                                await writer.WriteAsync(new PreviewFrame(
+                                    generation, pixels,
+                                    position + frameIndex / (double)Fps), token);
+                                queued = true;
+                                frameIndex++;
+                            }
+                            finally
+                            {
+                                if (!queued) ArrayPool<byte>.Shared.Return(pixels);
+                            }
+                        }
+
+                        if (token.IsCancellationRequested) return;
+                        await process.WaitForExitAsync(token);
+                        if (process.ExitCode != 0 || frameIndex == currentIndex ||
+                            frameIndex < expectedFrames - 1)
+                            throw new InvalidOperationException(
+                                $"FFmpeg composite {backend} decoder failed at frame " +
+                                $"{frameIndex}/{expectedFrames}: " +
+                                (stderr is null ? "" : await stderr));
+                        break;
+                    }
+                    catch (OperationCanceledException) { return; }
+                    catch (Exception ex) when (!token.IsCancellationRequested)
+                    {
+                        if (!hardware) throw;
+                        foreach (var clip in window.Clips.Where(c => !c.IsAudio))
+                            FfmpegMediaService.RememberGpuFailure(clip.SourcePath);
+                        previousFailure = ShortMessage(ex.Message);
+                        hardware = false;
+                    }
+                    finally
+                    {
+                        FfmpegMediaService.Kill(process);
+                        if (stderr is not null)
+                        {
+                            try { await stderr; }
+                            catch (IOException) { }
+                            catch (ObjectDisposedException) { }
+                        }
+                        lock (_gate)
+                        {
+                            if (ReferenceEquals(_video, process)) _video = null;
+                        }
+                        process?.Dispose();
+                        Delete(script);
+                    }
+                }
+                position = Math.Round((position + window.DurationSeconds) * Fps) / Fps;
+            }
+            writer.TryComplete();
+        }
+        catch (OperationCanceledException) { writer.TryComplete(); }
+        catch (Exception ex) { writer.TryComplete(ex); }
+    }
+
+    private async Task ProduceAudioAsync(RenderSequence sequence, double start,
+        BufferedWaveProvider pcm, TaskCompletionSource<bool> primed,
+        int generation, CancellationToken token)
+    {
+        Process? process = null;
+        Task<string>? stderr = null;
+        string? script = null;
+        try
+        {
+            var position = start;
+            var block = new byte[16384];
+            var bytesPerSecond = SampleRate * Channels * BytesPerSample;
+            var primeBytes = (int)(bytesPerSecond * AudioPrimeSeconds);
+            var maxBufferedBytes = (int)(bytesPerSecond * AudioLookAheadSeconds);
+            while (!token.IsCancellationRequested &&
+                   position < sequence.DurationSeconds - .25 / Fps)
+            {
+                var window = TimelinePreviewGraph.Slice(sequence, position);
+                var end = position + window.DurationSeconds;
+                var startSample = (long)Math.Round(position * SampleRate);
+                var endSample = (long)Math.Round(end * SampleRate);
+                var remaining = (endSample - startSample) *
+                    Channels * BytesPerSample;
+
+                try
+                {
+                    script = await WriteScriptAsync(
+                        TimelinePreviewGraph.AudioFilter(window), token);
+                    process = StartProcess(window, script, video: false,
+                        hardware: false, maxFrames: 0);
+                    if (!RememberAudio(process, generation)) return;
+                    using var cancellation = token.Register(
+                        () => FfmpegMediaService.Kill(process));
+                    stderr = ReadLastErrorsAsync(process.StandardError);
+
+                    while (remaining > 0 && !token.IsCancellationRequested)
+                    {
+                        // Decode several seconds ahead of the output device,
+                        // including the NEXT window before the current audio
+                        // reaches its boundary. Never discard overflow bytes.
+                        while (pcm.BufferedBytes > maxBufferedBytes)
+                            await Task.Delay(10, token);
+
+                        var request = (int)Math.Min(block.Length, remaining);
+                        var count = await process.StandardOutput.BaseStream.ReadAsync(
+                            block.AsMemory(0, request), token);
+                        if (count == 0) break;
+                        pcm.AddSamples(block, 0, count);
+                        remaining -= count;
+                        if (pcm.BufferedBytes >= primeBytes)
+                            primed.TrySetResult(true);
+                    }
+
+                    if (token.IsCancellationRequested) return;
+                    // Some filters/codecs round their final packet up
+                    // past the requested sample count. Drain any surplus
+                    // instead of blocking FFmpeg on its stdout pipe.
+                    await process.StandardOutput.BaseStream.CopyToAsync(
+                        Stream.Null, token);
+                    await process.WaitForExitAsync(token);
+                    if (process.ExitCode != 0 || remaining > bytesPerSecond / 100)
+                        throw new InvalidOperationException(
+                            $"FFmpeg audio mix incomplete ({remaining} bytes missing): " +
+                            (stderr is null ? "" : await stderr));
+
+                    // If FFmpeg ended a fraction of a frame early, keep the
+                    // PCM sample timeline exact instead of carrying drift
+                    // into every subsequent decoder window.
+                    if (remaining > 0)
+                        pcm.AddSamples(new byte[(int)remaining], 0, (int)remaining);
+                }
+                finally
+                {
+                    FfmpegMediaService.Kill(process);
+                    if (stderr is not null)
+                    {
+                        try { await stderr; }
+                        catch (IOException) { }
+                        catch (ObjectDisposedException) { }
+                    }
+                    lock (_gate)
+                    {
+                        if (ReferenceEquals(_audio, process)) _audio = null;
+                    }
+                    process?.Dispose();
+                    Delete(script);
+                    process = null;
+                    stderr = null;
+                    script = null;
+                }
+                position = Math.Round(end * Fps) / Fps;
+            }
+            primed.TrySetResult(pcm.BufferedBytes > 0);
+        }
+        catch (OperationCanceledException) { primed.TrySetResult(false); }
+        catch (Exception ex)
+        {
+            primed.TrySetResult(false);
+            if (!token.IsCancellationRequested && generation == Generation)
+                PlaybackFailed?.Invoke(generation, "Audio preview: " + ex.Message);
+        }
+        finally
+        {
+            primed.TrySetResult(false);
+        }
+    }
+
+    /// <summary>
+    /// Hardware waveOutGetPosition reports bytes actually played (rather
+    /// than the number of bytes queued by FFmpeg). It is sampled on the
+    /// presentation worker, so all video frames follow that same clock.
+    /// </summary>
+    private sealed class DeviceAudioClock
+    {
+        private readonly WaveOutEvent _output;
+        private readonly int _bytesPerSecond;
+        private readonly Stopwatch _watch = Stopwatch.StartNew();
+        private readonly long _initial;
+        private long _previous;
+        private long _wraps;
+        private double _lastSeconds;
+        private double _lastAdvanceAt;
+        private bool _deviceUnavailable;
+
+        public DeviceAudioClock(WaveOutEvent output, int bytesPerSecond)
+        {
+            _output = output;
+            _bytesPerSecond = bytesPerSecond;
+            _initial = _previous = output.GetPosition();
+        }
+
+        public double Seconds
+        {
+            get
+            {
+                if (_deviceUnavailable)
+                    return _lastSeconds + _watch.Elapsed.TotalSeconds -
+                        _lastAdvanceAt;
+
+                try
+                {
+                    var position = _output.GetPosition();
+                    // Some winmm drivers expose a wrapping 32-bit byte
+                    // position. A long recording must survive those wraps.
+                    if (position < _previous &&
+                        _previous - position > int.MaxValue)
+                        _wraps += 1L << 32;
+                    _previous = position;
+                    var elapsed = Math.Max(0, (_wraps + position - _initial) /
+                        (double)_bytesPerSecond);
+                    if (elapsed > _lastSeconds + .0001)
+                    {
+                        _lastSeconds = elapsed;
+                        _lastAdvanceAt = _watch.Elapsed.TotalSeconds;
+                    }
+                    else if (_watch.Elapsed.TotalSeconds - _lastAdvanceAt > .75)
+                    {
+                        // Unplugged/unresponsive device: do not leave the
+                        // video presentation thread waiting indefinitely.
+                        // Continue from its last confirmed played sample.
+                        _deviceUnavailable = true;
+                    }
+                }
+                catch (Exception)
+                {
+                    _deviceUnavailable = true;
+                    _lastAdvanceAt = _watch.Elapsed.TotalSeconds;
+                }
+                return _lastSeconds;
+            }
+        }
+    }
+}
