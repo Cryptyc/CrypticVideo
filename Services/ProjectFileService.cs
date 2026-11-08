@@ -400,7 +400,7 @@ internal static class ProjectFileService
                     throw new InvalidDataException("Nested sequences contain a reference cycle.");
                 foreach (var reference in byId[id].Clips
                     .Select(c => c.SourceSequenceId)
-                    .Where(id => !string.IsNullOrEmpty(id)))
+                    .Where(sourceId => !string.IsNullOrEmpty(sourceId)))
                     Walk(reference!);
                 visiting.Remove(id);
                 visited.Add(id);
