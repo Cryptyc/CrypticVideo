@@ -613,7 +613,8 @@ of protection against variable decoder startup time.
 ### Faster still scrubbing and less UI overhead
 
 When paused and seeking to an uncached position, FFmpeg now decodes a
-**short progressive burst of up to ten adjacent frames from one seek**.
+**short progressive burst of up to ten adjacent frames from one seek**
+(or four frames when the current edit is particularly complex).
 The first frame appears as soon as it is ready; later frames are kept
 in the composite-frame LRU. If the user steps to another position
 already being warmed, the editor keeps the existing FFmpeg task alive,
