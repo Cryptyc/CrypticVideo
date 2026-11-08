@@ -84,7 +84,7 @@ internal sealed class ExportWindow : Window
         {
             Text = $"Complete timeline • {sequence.Clips.Count} clips • " +
                    $"{durationText} • {sequence.FramesPerSecond} fps",
-            Foreground = Brush.Parse("#91A0B7"), FontSize = 11
+            Foreground = Brush.Parse("#B2C2D8"), FontSize = 11
         });
 
         _profile = new ComboBox
@@ -97,7 +97,7 @@ internal sealed class ExportWindow : Window
         body.Children.Add(Field("Export preset", _profile));
         _profileDescription = new TextBlock
         {
-            Foreground = Brush.Parse("#91A7C6"),
+            Foreground = Brush.Parse("#B1C9E9"),
             TextWrapping = TextWrapping.Wrap,
             FontSize = 11
         };
@@ -162,7 +162,7 @@ internal sealed class ExportWindow : Window
 
         _estimateText = new TextBlock
         {
-            Foreground = Brush.Parse("#8598B2"), FontSize = 11,
+            Foreground = Brush.Parse("#AFC0D8"), FontSize = 11,
             TextWrapping = TextWrapping.Wrap
         };
         body.Children.Add(_estimateText);
@@ -172,7 +172,7 @@ internal sealed class ExportWindow : Window
                    "falls back to software if necessary. FFmpeg's encoder list " +
                    "only indicates compiled support, not compatible drivers. " +
                    "All video layers, transitions, colour and audio tracks export.",
-            Foreground = Brush.Parse("#8C9AB0"), FontSize = 11,
+            Foreground = Brush.Parse("#B0C0D9"), FontSize = 11,
             TextWrapping = TextWrapping.Wrap, LineHeight = 16
         });
 

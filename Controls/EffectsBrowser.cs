@@ -54,7 +54,7 @@ internal sealed class EffectsBrowser : UserControl
                    "Dropping another effect in the same group replaces it.",
             TextWrapping = TextWrapping.Wrap,
             FontSize = 10,
-            Foreground = Brush.Parse("#7F8FA8"),
+            Foreground = Brush.Parse("#A4B7D0"),
             Margin = new Thickness(12, 6, 12, 11)
         };
 
@@ -89,7 +89,7 @@ internal sealed class EffectsBrowser : UserControl
             {
                 Text = "No matching effects.",
                 Margin = new Thickness(8),
-                Foreground = Brush.Parse("#8B9AB0")
+                Foreground = Brush.Parse("#AFC2D8")
             });
             return;
         }
@@ -121,7 +121,7 @@ internal sealed class EffectsBrowser : UserControl
         {
             Text = effect.Description,
             FontSize = 10,
-            Foreground = Brush.Parse("#90A0BA"),
+            Foreground = Brush.Parse("#A9BCD6"),
             TextWrapping = TextWrapping.Wrap
         };
         var row = new Border

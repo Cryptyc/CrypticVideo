@@ -1,4 +1,4 @@
-# CrypticVideo — drag-and-drop Effects Browser milestone 0.19.0
+# CrypticVideo — high-contrast dark UI milestone 0.20.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
@@ -336,6 +336,57 @@ dedicated workspaces; the new **Effects** button is interactive.
    values persist independently and Undo/Redo work as expected.
 9. Confirm dragging media from Explorer and the Media Bin to the timeline
    still works normally after adding effect drag support.
+
+## Dark UI contrast and readability (0.20)
+
+CrypticVideo now **always uses Avalonia Fluent's Dark theme variant**,
+independent of the Windows light/dark preference. The application previously
+painted dark panel backgrounds without explicitly choosing the matching Fluent
+control theme; when Windows used a light preference, native ComboBoxes,
+buttons and disabled fields could display **near-black text on dark panels**
+(as seen in Animation Keyframes).
+
+The shared `App.axaml` styles establish a consistent high-contrast palette
+for **buttons, dropdowns and dropdown items, text fields, checkboxes,
+menu items, list selection, tooltips and splitters**. Key improvements:
+
+- Light foreground text and visible control edges even on nested dark panels.
+- Clearer hover, pressed, selected and keyboard-focus states (blue focus
+  outlines); the existing blue primary actions retain their distinctive colour.
+- Disabled buttons/fields remain visibly unavailable, but their captions
+  retain enough contrast to read what they would do.
+- Improved secondary text in workspace navigation, timeline toolbars, status
+  messages, Media Bin metadata, inspector hints and Export dialog descriptions.
+- The **Animation Keyframes** section no longer disables its entire visual
+  tree when there is no selected clip. The chart/help text remain readable;
+  editing buttons and the property selector are individually enabled only
+  when appropriate. Locked clips cannot be edited in the graph or via the
+  keyframe/easing controls.
+
+The change affects only UI rendering and control states, not project saves,
+clip effects, keyframe data, export encoding or FFmpeg preview behaviour.
+The dark style applies to **all app windows and floating panels**, including
+Options and Export, and works on Windows set to either Light or Dark.
+
+### Contrast regression checklist (Windows)
+
+1. Change Windows to **Light** and launch CrypticVideo. Ensure dropdown
+   values, arrows, buttons and disabled controls remain light-on-dark;
+   repeat in Windows Dark mode.
+2. Open the Clip Properties inspector **with no selected clip** and scroll
+   to Animation Keyframes: heading, dropdown label, navigation buttons and
+   empty graph message must remain readable. Editing actions remain disabled.
+3. Select a video clip. Check Rotation/Zoom, keyframe controls, grade sliders,
+   combo popups, hover/press/focus, and keyboard navigation. Locked tracks
+   must disable editing without obscuring the chart or captions.
+4. Open **File**, **Edit**, **Options**, and an effects/dropdown list. Verify
+   normal and highlighted menu text, selected rows, and tooltips are legible.
+5. Inspect the Media Bin, Effects Browser, workspace toolbar, timeline labels,
+   status bar, Export dialog, Options dialog and floating Clip Properties.
+6. Change hover, focus, selected and disabled states; verify controls remain
+   visibly distinct and no light-on-light or black-on-black text is shown.
+7. Confirm playback, audio controls, colour grade, drag/drop editing, Undo,
+   project save/load, and export continue to work as before.
 
 ## Requirements and bundled FFmpeg
 
