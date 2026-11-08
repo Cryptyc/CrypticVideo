@@ -13,7 +13,10 @@ namespace CrypticVideo.Services;
 /// </summary>
 internal sealed partial class FfmpegTimelinePreviewPlayer
 {
-    private const int BufferedVideoFrames = 60;
+    // 18 BGRA frames are ~36 MiB at 960x540, versus ~120 MiB
+    // previously queued by the 60-frame channel. This also limits
+    // stale video latency when the audio clock runs ahead.
+    private const int BufferedVideoFrames = 18;
     private const double AudioPrimeSeconds = .35;
     private const double AudioLookAheadSeconds = 2.5;
 
@@ -211,7 +214,10 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             while (!token.IsCancellationRequested &&
                    position < sequence.DurationSeconds - .25 / Fps)
             {
-                var window = TimelinePreviewGraph.Slice(sequence, position);
+                var windowSeconds = TimelinePreviewGraph.VideoWindowSeconds(
+                    sequence, position);
+                var window = TimelinePreviewGraph.Slice(sequence, position,
+                    windowSeconds);
                 var expectedFrames = Math.Max(1,
                     (int)Math.Ceiling(window.DurationSeconds * Fps - .0001));
                 var frameIndex = 0;
@@ -239,9 +245,13 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                             TimelinePreviewGraph.Slice(window,
                                 currentIndex / (double)Fps,
                                 window.DurationSeconds - currentIndex / (double)Fps);
+                        // Build a stream-specific graph before assigning
+                        // FFmpeg input indices. Audio-only sources never
+                        // start decoders in the video worker.
+                        var videoAttempt = TimelinePreviewGraph.ForVideo(attempt);
                         script = await WriteScriptAsync(
-                            TimelinePreviewGraph.VideoFilter(attempt, hardware), token);
-                        process = StartProcess(attempt, script,
+                            TimelinePreviewGraph.VideoFilter(videoAttempt, hardware), token);
+                        process = StartProcess(videoAttempt, script,
                             video: true, hardware: hardware,
                             maxFrames: expectedFrames - currentIndex);
                         if (!RememberVideo(process, generation)) return;
@@ -352,9 +362,12 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
 
                 try
                 {
+                    // Avoid opening silent/muted/unlinked video inputs
+                    // and unused track media in the audio subprocess.
+                    var audioWindow = TimelinePreviewGraph.ForAudio(window);
                     script = await WriteScriptAsync(
-                        TimelinePreviewGraph.AudioFilter(window), token);
-                    process = StartProcess(window, script, video: false,
+                        TimelinePreviewGraph.AudioFilter(audioWindow), token);
+                    process = StartProcess(audioWindow, script, video: false,
                         hardware: false, maxFrames: 0);
                     if (!RememberAudio(process, generation)) return;
                     using var cancellation = token.Register(
