@@ -270,7 +270,7 @@ public partial class TimelineView : Control
                                  clip.EffectPreset != ClipEffectPreset.None ||
                                  clip.Opacity < .999 ||
                                  clip.Keyframes.Count > 0 ||
-                                 transitionActive ? "  •  FX" : "";
+                                 (transitionActive || clip.Grade is { IsNeutral: false }) ? "  •  FX" : "";
                         Label(context, $"{clip.Duration:0.0}s{fx}",
                             x + 8, y + 32, 9, Brushes.White);
                     }

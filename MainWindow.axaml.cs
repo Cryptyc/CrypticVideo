@@ -1152,6 +1152,7 @@ public partial class MainWindow : Window
         _effectPresetPicker = BuildEffectPicker("Style", Enum.GetNames<ClipEffectPreset>(),
             (clip, index) => clip.EffectPreset = (ClipEffectPreset)index);
         _videoEffectsSection.Children.Add(_effectPresetPicker);
+        _videoEffectsSection.Children.Add(BuildColorGradePanel());
         _videoEffectsSection.Children.Add(BuildEffectControl("Opacity", 0, 1, 1, "×",
             (c, v) => c.Opacity = v, out _opacitySlider, out _opacityValue));
         _videoEffectsSection.Children.Add(SectionTitle("VIDEO TRANSITIONS"));
@@ -1841,6 +1842,7 @@ public partial class MainWindow : Window
             SetEffectValue(_audioFadeOutSlider, _audioFadeOutValue, clip?.AudioFadeOut ?? 0);
             if (_effectPresetPicker is not null)
                 _effectPresetPicker.SelectedIndex = (int)(clip?.EffectPreset ?? ClipEffectPreset.None);
+            SyncColorGradeControls(clip);
             if (_videoTransitionPicker is not null)
                 _videoTransitionPicker.SelectedIndex = (int)(clip?.VideoTransition ?? VideoTransitionKind.None);
             if (_audioTransitionPicker is not null)
@@ -2137,7 +2139,7 @@ public partial class MainWindow : Window
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.15 — seamless timeline playback and audio-device-synchronised video.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.16 — colour grading, looks and audio-synchronised playback.");
 
     private void SetPlayButtons()
     {
