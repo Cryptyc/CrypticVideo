@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 2;
+    public const int CurrentVersion = 3;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -39,6 +39,8 @@ internal static class ProjectFileService
             ZoomPixelsPerSecond = project.ZoomPixelsPerSecond,
             AudioTracks = project.AudioTracks.ToList(),
             MasterAudio = project.MasterAudio,
+            LockedTracks = project.LockedTracks.ToArray(),
+            Markers = project.Markers.ToList(),
             MediaInspectorSwapped = swapped,
             LeftDockWidth = Math.Clamp(leftWidth, 150, 5000),
             RightDockWidth = Math.Clamp(rightWidth, 150, 5000),
@@ -142,8 +144,11 @@ internal static class ProjectFileService
             ZoomPixelsPerSecond = data.ZoomPixelsPerSecond,
             AudioTracks = (data.AudioTracks ?? Enumerable.Range(0, 5)
                 .Select(_ => new AudioTrackSettings()).ToList()).ToArray(),
-            MasterAudio = data.MasterAudio ?? new MasterAudioSettings()
+            MasterAudio = data.MasterAudio ?? new MasterAudioSettings(),
+            LockedTracks = (data.LockedTracks ?? new bool[5]).ToArray()
         };
+
+        result.Markers.AddRange(data.Markers ?? new List<TimelineMarker>());
 
         foreach (var item in data.Media)
             result.Media.Add(new MediaAsset
@@ -205,8 +210,8 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or CurrentVersion))
-            throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1 or {CurrentVersion}.");
+        if (data.Version is not (1 or 2 or CurrentVersion))
+            throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1, 2 or {CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
         if (data.Media.Count > 20000 || data.Clips.Count > 100000)
@@ -233,6 +238,16 @@ internal static class ProjectFileService
             !InRange(master.GainDb, -24, 12) ||
             !InRange(master.LimiterCeilingDb, -12, 0))
             throw new InvalidDataException("Invalid audio mixer settings.");
+
+        if (data.LockedTracks is null || data.LockedTracks.Length != 5 ||
+            data.Markers is null || data.Markers.Count > 10000 ||
+            data.Markers.Any(marker => marker is null ||
+                string.IsNullOrWhiteSpace(marker.Id) || marker.Id.Length > 128 ||
+                string.IsNullOrWhiteSpace(marker.Name) || marker.Name.Length > 128 ||
+                !ValidNonnegative(marker.Time) || marker.Time > 24 * 3600) ||
+            data.Markers.Select(m => m.Id).Distinct(StringComparer.Ordinal).Count() !=
+                data.Markers.Count)
+            throw new InvalidDataException("Invalid timeline markers or track locks.");
 
         var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in data.Media)
@@ -330,6 +345,8 @@ internal sealed class ProjectFile
     public List<AudioTrackSettings> AudioTracks { get; set; } =
         Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToList();
     public MasterAudioSettings MasterAudio { get; set; } = new();
+    public bool[] LockedTracks { get; set; } = new bool[5];
+    public List<TimelineMarker> Markers { get; set; } = new();
     public List<MediaEntry> Media { get; set; } = new();
     public List<ClipEntry> Clips { get; set; } = new();
 }

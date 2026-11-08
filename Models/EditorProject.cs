@@ -293,6 +293,9 @@ public sealed class TimelineClip
     }
 }
 
+/// <summary>A named, frame-aligned sequence marker.</summary>
+public sealed record TimelineMarker(string Id, double Time, string Name);
+
 public sealed class EditorProject
 {
     public ObservableCollection<MediaAsset> Media { get; } = new();
@@ -301,6 +304,9 @@ public sealed class EditorProject
     public double ZoomPixelsPerSecond { get; set; } = 24;
     public int FrameRate { get; } = 30;
     public string ProjectName { get; set; } = "Untitled Project";
+    /// <summary>Locks prevent mutations to clips on the corresponding track.</summary>
+    public bool[] LockedTracks { get; set; } = new bool[5];
+    public List<TimelineMarker> Markers { get; } = new();
     public AudioTrackSettings[] AudioTracks { get; set; } =
         Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToArray();
     public MasterAudioSettings MasterAudio { get; set; } = new();
@@ -320,6 +326,8 @@ public sealed class EditorProject
     {
         if (track is < 0 or > 4)
             throw new ArgumentOutOfRangeException(nameof(track));
+        if (LockedTracks[track])
+            throw new InvalidOperationException("Unlock the destination track before inserting media.");
         var audioTrack = track >= 3;
         if (audioTrack ? !asset.HasAudio : !asset.HasVideo)
             throw new ArgumentException("The selected media has no compatible stream for this track.", nameof(asset));
@@ -354,6 +362,8 @@ public sealed class EditorProject
     /// </summary>
     public TimelineClip AddLinkedToTimeline(MediaAsset asset, int track = 2, double? start = null)
     {
+        if (track < 3 && asset.HasAudio && LockedTracks[track == 2 ? 4 : 3])
+            throw new InvalidOperationException("Unlock the linked audio track before inserting media.");
         var primary = AddToTimeline(asset, track, start);
         if (track < 3 && asset.HasAudio)
         {
@@ -372,6 +382,8 @@ public sealed class EditorProject
     {
         if (track is < 0 or > 2)
             throw new ArgumentOutOfRangeException(nameof(track));
+        if (LockedTracks[track])
+            throw new InvalidOperationException("Unlock the destination track before inserting a title.");
         var last = Clips.Where(c => c.TrackIndex == track)
             .Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max();
         var clip = new TimelineClip
@@ -388,6 +400,7 @@ public sealed class EditorProject
     {
         var clip = Clips.FirstOrDefault(c => c.Id == selectedClipId);
         if (clip is null || time <= clip.Start + 0.05 || time >= clip.Start + clip.Duration - 0.05) return false;
+        if (LockedTracks[clip.TrackIndex]) return false;
         var offset = time - clip.Start;
         var right = clip.Copy(time, clip.Duration - offset, clip.SourceIn + offset);
         clip.Duration = offset;
