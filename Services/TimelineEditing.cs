@@ -250,7 +250,7 @@ internal sealed record TimelineClipState(
     string Id, string Name, string MediaId, string LinkGroupId, int TrackIndex,
     double Start, double Duration, double SourceIn, bool IsAudio,
     double RotationDegrees, double Zoom, double PositionX, double PositionY, double VolumeDb,
-    ClipEffectPreset EffectPreset, double Opacity,
+    ClipEffectPreset EffectPreset, double Opacity, ColorGrade Grade,
     VideoTransitionKind VideoTransition, double VideoFadeIn, double VideoFadeOut,
     AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut,
     string KeyframesJson, TitleGraphic? Title)
@@ -259,7 +259,7 @@ internal sealed record TimelineClipState(
         c.Id, c.Name, c.MediaId, c.LinkGroupId, c.TrackIndex, c.Start,
         c.Duration, c.SourceIn, c.IsAudio, c.RotationDegrees,
         c.Zoom, c.PositionX, c.PositionY, c.VolumeDb,
-        c.EffectPreset, c.Opacity, c.VideoTransition, c.VideoFadeIn, c.VideoFadeOut,
+        c.EffectPreset, c.Opacity, c.Grade, c.VideoTransition, c.VideoFadeIn, c.VideoFadeOut,
         c.AudioTransition, c.AudioFadeIn, c.AudioFadeOut,
         JsonSerializer.Serialize(c.Keyframes.OrderBy(k => k.Property).ThenBy(k => k.Time)),
         c.Title);
@@ -273,7 +273,7 @@ internal sealed record TimelineClipState(
             IsAudio = IsAudio, RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             Title = Title,
-            EffectPreset = EffectPreset, Opacity = Opacity,
+            EffectPreset = EffectPreset, Opacity = Opacity, Grade = Grade,
             VideoTransition = VideoTransition, VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,
             AudioTransition = AudioTransition, AudioFadeIn = AudioFadeIn, AudioFadeOut = AudioFadeOut
         };

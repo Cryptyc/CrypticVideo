@@ -25,6 +25,66 @@ public sealed class MediaAsset
 /// playback or seeking begins, even while the editor changes other clips.
 /// X/Y coordinates are preview pixels measured from the centred image.
 /// </summary>
+
+public enum ColorLook { Neutral, Cinematic, Warm, Cool, Vintage, Punchy, Custom }
+
+/// <summary>
+/// Immutable, non-destructive clip-local colour correction values.
+/// Exposure is in stops; contrast, saturation and gamma are multipliers.
+/// Temperature, tint and tone controls are normalized -1 to +1.
+/// </summary>
+public sealed record ColorGrade(
+    double Exposure = 0, double Contrast = 1, double Saturation = 1,
+    double Gamma = 1, double Temperature = 0, double Tint = 0,
+    double Shadows = 0, double Highlights = 0, double Vibrance = 0,
+    bool Enabled = true, ColorLook Look = ColorLook.Neutral)
+{
+    // Runtime-only flag: avoid duplicating a derived value in project JSON.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsNeutral => !Enabled ||
+        (Math.Abs(Exposure) < 1e-6 && Math.Abs(Contrast - 1) < 1e-6 &&
+         Math.Abs(Saturation - 1) < 1e-6 && Math.Abs(Gamma - 1) < 1e-6 &&
+         Math.Abs(Temperature) < 1e-6 && Math.Abs(Tint) < 1e-6 &&
+         Math.Abs(Shadows) < 1e-6 && Math.Abs(Highlights) < 1e-6 &&
+         Math.Abs(Vibrance) < 1e-6);
+
+    public static ColorGrade FromLook(ColorLook look, bool enabled = true) =>
+        look switch
+        {
+            ColorLook.Cinematic => new(Exposure: -0.1, Contrast: 1.18,
+                Saturation: 0.90, Gamma: 0.96, Temperature: -0.16,
+                Shadows: -0.09, Highlights: -0.08, Vibrance: 0.14,
+                Enabled: enabled, Look: look),
+            ColorLook.Warm => new(Temperature: 0.40, Tint: 0.07,
+                Saturation: 1.10, Vibrance: 0.12, Enabled: enabled, Look: look),
+            ColorLook.Cool => new(Temperature: -0.40, Tint: -0.04,
+                Saturation: 0.94, Enabled: enabled, Look: look),
+            ColorLook.Vintage => new(Contrast: 0.89, Saturation: 0.74,
+                Gamma: 1.10, Temperature: 0.25, Shadows: 0.08,
+                Highlights: -0.14, Enabled: enabled, Look: look),
+            ColorLook.Punchy => new(Contrast: 1.30, Saturation: 1.18,
+                Shadows: -0.06, Vibrance: 0.24,
+                Enabled: enabled, Look: look),
+            _ => new(Enabled: enabled, Look: look)
+        };
+
+    public static bool IsValid(ColorGrade? grade)
+    {
+        if (grade is null || !Enum.IsDefined(grade.Look)) return false;
+        static bool In(double value, double min, double max) =>
+            double.IsFinite(value) && value >= min && value <= max;
+        return In(grade.Exposure, -2, 2) &&
+            In(grade.Contrast, 0.5, 1.5) &&
+            In(grade.Saturation, 0, 2) &&
+            In(grade.Gamma, 0.5, 2) &&
+            In(grade.Temperature, -1, 1) &&
+            In(grade.Tint, -1, 1) &&
+            In(grade.Shadows, -1, 1) &&
+            In(grade.Highlights, -1, 1) &&
+            In(grade.Vibrance, -1, 1);
+    }
+}
+
 public sealed record ClipEffects(
     double RotationDegrees = 0,
     double Zoom = 1,
@@ -32,14 +92,15 @@ public sealed record ClipEffects(
     double PositionY = 0,
     double VolumeDb = 0,
     ClipEffectPreset EffectPreset = ClipEffectPreset.None,
-    double Opacity = 1)
+    double Opacity = 1, ColorGrade? Grade = null)
 {
     public bool HasVideoTransform => Math.Abs(RotationDegrees) > 0.0001 ||
                                      Math.Abs(Zoom - 1) > 0.0001 ||
                                      Math.Abs(PositionX) > 0.0001 ||
                                      Math.Abs(PositionY) > 0.0001 ||
                                      EffectPreset != ClipEffectPreset.None ||
-                                     Math.Abs(Opacity - 1) > 0.0001;
+                                     Math.Abs(Opacity - 1) > 0.0001 ||
+                                     Grade is { IsNeutral: false };
 }
 
 public enum ClipEffectPreset
@@ -158,6 +219,7 @@ public sealed class TimelineClip
     public double VolumeDb { get; set; }
     public ClipEffectPreset EffectPreset { get; set; }
     public double Opacity { get; set; } = 1;
+    public ColorGrade Grade { get; set; } = new();
     public VideoTransitionKind VideoTransition { get; set; }
     public double VideoFadeIn { get; set; }
     public double VideoFadeOut { get; set; }
@@ -186,7 +248,7 @@ public sealed class TimelineClip
             EffectValue(ClipKeyframeProperty.PositionX, clipTime),
             EffectValue(ClipKeyframeProperty.PositionY, clipTime),
             EffectValue(ClipKeyframeProperty.VolumeDb, clipTime),
-            EffectPreset, Math.Clamp(opacity, 0, 1));
+            EffectPreset, Math.Clamp(opacity, 0, 1), Grade);
     }
 
     public void SetKeyframe(ClipKeyframeProperty property, double time, double value,
@@ -233,7 +295,7 @@ public sealed class TimelineClip
         Keyframes.RemoveAll(k => k.Property == property && Math.Abs(k.Time - time) < 1.0 / 60) > 0;
 
     public ClipEffects GetEffects() => new(RotationDegrees, Zoom, PositionX, PositionY,
-        VolumeDb, EffectPreset, Opacity);
+        VolumeDb, EffectPreset, Opacity, Grade);
 
     public void ResetEffects()
     {
@@ -244,6 +306,7 @@ public sealed class TimelineClip
         VolumeDb = 0;
         EffectPreset = ClipEffectPreset.None;
         Opacity = 1;
+        Grade = new();
         VideoTransition = VideoTransitionKind.None;
         VideoFadeIn = VideoFadeOut = 0;
         AudioTransition = AudioTransitionKind.None;
@@ -260,7 +323,7 @@ public sealed class TimelineClip
             LinkGroupId = LinkGroupId, Title = Title,
             RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
-            EffectPreset = EffectPreset, Opacity = Opacity,
+            EffectPreset = EffectPreset, Opacity = Opacity, Grade = Grade,
             VideoTransition = VideoTransition, VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,
             AudioTransition = AudioTransition, AudioFadeIn = AudioFadeIn, AudioFadeOut = AudioFadeOut
         };

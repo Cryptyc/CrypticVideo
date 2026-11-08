@@ -22,6 +22,47 @@ internal static class ClipEffectFilterBuilder
         _ => ""
     };
 
+
+    /// <summary>
+    /// Non-destructive primary correction using standard FFmpeg 9 filters.
+    /// Unchanged/disabled grades omit the entire chain.
+    /// </summary>
+    public static string ColourGrade(ColorGrade? grade)
+    {
+        if (grade is null || grade.IsNeutral) return "";
+        if (!ColorGrade.IsValid(grade))
+            throw new ArgumentOutOfRangeException(nameof(grade));
+        var result = "";
+        if (Math.Abs(grade.Exposure) > 1e-6)
+            result += ",exposure=exposure=" + Number(grade.Exposure);
+        if (Math.Abs(grade.Contrast - 1) > 1e-6 ||
+            Math.Abs(grade.Saturation - 1) > 1e-6 ||
+            Math.Abs(grade.Gamma - 1) > 1e-6)
+            result += ",eq=contrast=" + Number(grade.Contrast) +
+                ":saturation=" + Number(grade.Saturation) +
+                ":gamma=" + Number(grade.Gamma);
+        if (Math.Abs(grade.Vibrance) > 1e-6)
+            result += ",vibrance=intensity=" + Number(grade.Vibrance);
+        if (Math.Abs(grade.Temperature) > 1e-6 ||
+            Math.Abs(grade.Tint) > 1e-6 ||
+            Math.Abs(grade.Shadows) > 1e-6 ||
+            Math.Abs(grade.Highlights) > 1e-6)
+        {
+            var red = grade.Temperature * .45;
+            var green = -grade.Tint * .40;
+            var blue = -grade.Temperature * .45;
+            var shadows = grade.Shadows * .35;
+            var highlights = grade.Highlights * .35;
+            result += ",colorbalance=rs=" + Number(shadows) +
+                ":gs=" + Number(shadows) + ":bs=" + Number(shadows) +
+                ":rm=" + Number(red) + ":gm=" + Number(green) +
+                ":bm=" + Number(blue) +
+                ":rh=" + Number(highlights) + ":gh=" + Number(highlights) +
+                ":bh=" + Number(highlights) + ":pl=0";
+        }
+        return result;
+    }
+
     public static double BaseValue(ClipEffects values, ClipKeyframeProperty property) => property switch
     {
         ClipKeyframeProperty.Rotation => values.RotationDegrees,

@@ -1,4 +1,4 @@
-# CrypticVideo — continuous audio-synchronised preview milestone 0.15.0
+# CrypticVideo — colour correction and grading milestone 0.16.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
@@ -158,6 +158,54 @@ rare boundaries. This is distinct from the previous stop/reopen gap.
 6. Compare a few frames near cuts and transitions with the exported MP4.
    Ensure the last audio tail finishes before the player reports the
    end of the entire timeline.
+
+## Colour correction and grading (0.16)
+
+Select a video clip (V1–V3) and open **COLOUR CORRECTION & GRADING**
+in Clip Properties. Grading is non-destructive and per clip. The
+**same FFmpeg filter graph** drives paused preview, realtime playback
+and export; source media is never rewritten.
+
+- **Primary controls:** Exposure in stops (-2 to +2), Contrast
+  (0.5–1.5), Saturation (0–2), Gamma (0.5–2), Vibrance (-1 to +1),
+  Temperature (warm/cool), Tint (green/magenta), Shadows and Highlights.
+- **Looks:** Neutral, Cinematic, Warm, Cool, Vintage and Punchy.
+  Changing a slider marks the look **Custom**, retaining other values.
+- **Enable grade** bypasses corrections for A/B comparison without
+  losing them. **Reset grade** returns to neutral, independently of
+  full clip **Reset all**.
+- Grade settings persist through save/reopen, autosave, undo/redo,
+  copy/paste and split. Locked video tracks cannot be graded. The
+  timeline shows **FX** for an enabled, non-neutral grade.
+- Project JSON version **4** stores a clip-local grade. Version 1–3
+  files open with neutral defaults; non-finite or invalid grade
+  values are rejected. Audio tracks are unaffected.
+
+The FFmpeg 9 pipeline applies existing style presets, then exposure,
+contrast/saturation/gamma, vibrance and tonal colour balance before
+video transforms, opacity, fades and compositing. Neutral or disabled
+grades add no filter cost. LUT import, HDR colour management and RGB
+scopes are future work.
+
+### Colour grade regression checklist
+
+1. Adjust exposure, contrast and temperature on a video clip; verify
+   still preview, playback and exported MP4 show the same correction.
+2. Apply Warm, Cinematic and Vintage; move Saturation and confirm that
+   the look changes to Custom without resetting other settings.
+3. Bypass grade and enable it again; verify values are retained.
+   Reset grade and confirm the image returns to normal.
+4. Copy/paste and split a graded clip; edit a single copy, undo/redo,
+   and confirm other copies do not change.
+5. Save/reopen and verify values and look selection; load a v1/v2/v3
+   project and confirm neutral defaults. Test invalid saved values.
+6. Lock the track and verify controls are disabled. Check title
+   overlays, audio tracks, and mixed layers still work.
+7. Test with proxy enabled and export at full resolution using the
+   bundled FFmpeg 9 binary.
+8. Run `powershell -ExecutionPolicy Bypass -File scripts\\Test-ColourGrading.ps1`
+   to verify bundled FFmpeg handles neutral, cinematic, warm and
+   extreme grade chains and actually changes output pixels.
 
 ## Requirements and bundled FFmpeg
 

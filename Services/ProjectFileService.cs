@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 3;
+    public const int CurrentVersion = 4;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -73,6 +73,7 @@ internal static class ProjectFileService
                 VolumeDb = c.VolumeDb,
                 EffectPreset = c.EffectPreset,
                 Opacity = c.Opacity,
+                Grade = c.Grade,
                 VideoTransition = c.VideoTransition,
                 VideoFadeIn = c.VideoFadeIn,
                 VideoFadeOut = c.VideoFadeOut,
@@ -184,6 +185,7 @@ internal static class ProjectFileService
                 VolumeDb = item.VolumeDb,
                 EffectPreset = item.EffectPreset,
                 Opacity = item.Opacity,
+                Grade = item.Grade ?? new ColorGrade(),
                 VideoTransition = item.VideoTransition,
                 VideoFadeIn = item.VideoFadeIn,
                 VideoFadeOut = item.VideoFadeOut,
@@ -210,8 +212,8 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or CurrentVersion))
-            throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1, 2 or {CurrentVersion}.");
+        if (data.Version is not (1 or 2 or 3 or CurrentVersion))
+            throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1, 2, 3 or {CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
         if (data.Media.Count > 20000 || data.Clips.Count > 100000)
@@ -277,6 +279,8 @@ internal static class ProjectFileService
                 !double.IsFinite(clip.VolumeDb) || clip.VolumeDb < -60 || clip.VolumeDb > 12 ||
                 (clip.LinkGroupId?.Length ?? 0) > 128 ||
                 !Enum.IsDefined(clip.EffectPreset) ||
+                (clip.Grade is not null && !ColorGrade.IsValid(clip.Grade)) ||
+                (clip.IsAudio && clip.Grade is { IsNeutral: false }) ||
                 !Enum.IsDefined(clip.VideoTransition) ||
                 !Enum.IsDefined(clip.AudioTransition) ||
                 !double.IsFinite(clip.Opacity) || clip.Opacity is < 0 or > 1 ||
@@ -381,6 +385,7 @@ internal sealed class ClipEntry
     public double VolumeDb { get; set; }
     public ClipEffectPreset EffectPreset { get; set; }
     public double Opacity { get; set; } = 1;
+    public ColorGrade? Grade { get; set; }
     public VideoTransitionKind VideoTransition { get; set; }
     public double VideoFadeIn { get; set; }
     public double VideoFadeOut { get; set; }
