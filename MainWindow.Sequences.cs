@@ -90,7 +90,10 @@ public partial class MainWindow
             MarkDirty();
             SwitchToSequence(created.Id);
         }
-        catch (ArgumentException ex) { SetStatus(ex.Message); }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+        {
+            SetStatus(ex.Message);
+        }
     }
 
     private async void RenameSequence_Click(object? sender, RoutedEventArgs e)

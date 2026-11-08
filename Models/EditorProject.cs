@@ -403,6 +403,8 @@ public sealed class EditorProject
 
     public EditorSequence CreateSequence(string name)
     {
+        if (Sequences.Count >= 128)
+            throw new InvalidOperationException("A project supports at most 128 sequences.");
         name = name.Trim();
         if (name.Length is < 1 or > 128)
             throw new ArgumentException("Sequence names must be 1–128 characters.", nameof(name));
@@ -471,6 +473,8 @@ public sealed class EditorProject
             throw new InvalidOperationException("Add clips to the source sequence before nesting it.");
 
         var hasAudio = SequenceHasAudio(source);
+        if (track < 3 && !source.Clips.Any(clip => !clip.IsAudio))
+            throw new InvalidOperationException("The source sequence has no video.");
         if (track >= 3 && !hasAudio)
             throw new InvalidOperationException("The source sequence contains no audio track clips.");
         if (track < 3 && hasAudio && LockedTracks[track == 2 ? 4 : 3])
