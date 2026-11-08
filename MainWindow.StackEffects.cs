@@ -32,13 +32,14 @@ public partial class MainWindow
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             MinWidth = 110,
-            ToolTip = "Select a filter to add to this clip"
+            // Tooltip is attached below, after creating the control.
         };
         var add = new Button
         {
-            Content = "+ Add", MinWidth = 70,
-            ToolTip = "Add the selected filter after the last effect"
+            Content = "+ Add", MinWidth = 70
         };
+        ToolTip.SetTip(_stackAddPicker, "Select a filter to add to this clip");
+        ToolTip.SetTip(add, "Add the selected filter after the last effect");
         add.Click += (_, _) =>
         {
             var clip = SelectedClip();
@@ -48,7 +49,7 @@ public partial class MainWindow
                 return;
             ApplyTimelineEffect(clip, _stackChoices[_stackAddPicker.SelectedIndex]);
         };
-        var addRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 6 };
+        var addRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         addRow.Children.Add(_stackAddPicker);
         Grid.SetColumn(add, 1);
         addRow.Children.Add(add);
@@ -127,21 +128,26 @@ public partial class MainWindow
         {
             Content = "On", IsChecked = effect.Enabled,
             IsEnabled = editable, VerticalAlignment = VerticalAlignment.Center,
-            ToolTip = "Bypass this instance without deleting it"
+            // Tooltip is attached below.
         };
         enabled.Checked += (_, _) => ChangeStack(id, e => e with { Enabled = true });
         enabled.Unchecked += (_, _) => ChangeStack(id, e => e with { Enabled = false });
 
         var up = new Button { Content = "↑", Padding = new Thickness(6, 2),
-            IsEnabled = editable && position > 0, ToolTip = "Move effect up" };
+            IsEnabled = editable && position > 0 };
         var down = new Button { Content = "↓", Padding = new Thickness(6, 2),
-            IsEnabled = editable && position < count - 1, ToolTip = "Move effect down" };
+            IsEnabled = editable && position < count - 1 };
         var duplicate = new Button { Content = "⧉", Padding = new Thickness(6, 2),
             IsEnabled = editable && count < StackEffectRules.MaxPerClip,
-            ToolTip = "Duplicate this effect as another independent instance" };
+            // Tooltip is attached below. };
         var remove = new Button { Content = "×", Padding = new Thickness(6, 2),
-            IsEnabled = editable, ToolTip = "Remove this effect instance" };
+            IsEnabled = editable };
 
+        ToolTip.SetTip(enabled, "Bypass this effect instance");
+        ToolTip.SetTip(up, "Move effect up");
+        ToolTip.SetTip(down, "Move effect down");
+        ToolTip.SetTip(duplicate, "Duplicate as an independent effect instance");
+        ToolTip.SetTip(remove, "Remove this effect instance");
         up.Click += (_, _) => MutateStack(c =>
         {
             var i = c.EffectStack.FindIndex(item => item.Id == id);
@@ -172,7 +178,6 @@ public partial class MainWindow
         var headingRow = new Grid
         {
             ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto,Auto,Auto,Auto"),
-            ColumnSpacing = 3
         };
         headingRow.Children.Add(heading);
         foreach (var (control, col) in new (Control, int)[]
@@ -198,8 +203,7 @@ public partial class MainWindow
             Foreground = Brush.Parse("#D2E1F6"),
             FontSize = 11, VerticalAlignment = VerticalAlignment.Center
         };
-        var sliderRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"),
-            ColumnSpacing = 6 };
+        var sliderRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         sliderRow.Children.Add(slider);
         Grid.SetColumn(value, 1);
         sliderRow.Children.Add(value);
@@ -288,8 +292,7 @@ public partial class MainWindow
                 }
             });
         };
-        var line = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"),
-            ColumnSpacing = 6 };
+        var line = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         line.Children.Add(slider);
         Grid.SetColumn(value, 1);
         line.Children.Add(value);

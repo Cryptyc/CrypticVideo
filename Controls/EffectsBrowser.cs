@@ -33,8 +33,8 @@ internal sealed class EffectsBrowser : UserControl
 
         var help = new TextBlock
         {
-            Text = "Drag an effect onto a video or audio clip. " +
-                   "Double-click to apply to the selected clip.",
+            Text = "Drag effects onto a clip, or double-click to add. " +
+                   "Drop again to stack multiple independent instances.",
             TextWrapping = TextWrapping.Wrap,
             Foreground = Brush.Parse("#94A5BE"),
             FontSize = 11,
@@ -50,8 +50,8 @@ internal sealed class EffectsBrowser : UserControl
         };
         var foot = new TextBlock
         {
-            Text = "Video styles and colour looks can be combined. " +
-                   "Dropping another effect in the same group replaces it.",
+            Text = "Effects run in stack order. Adjust, bypass, duplicate " +
+                   "or reorder each instance in Clip Properties.",
             TextWrapping = TextWrapping.Wrap,
             FontSize = 10,
             Foreground = Brush.Parse("#A4B7D0"),
