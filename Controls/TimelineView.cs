@@ -81,7 +81,7 @@ public partial class TimelineView : Control
     public event Action<int, bool>? TrackSoloChanged;
     public event Action<int, bool>? TrackLockChanged;
     public event Action<TimelineMarker>? MarkerEditRequested;
-    public event Action<string>? SequenceClipOpened;
+    public event Action<string, double>? SequenceClipOpened;
     public event Action<string>? EditRejected;
 
     public TimelineView()
@@ -114,7 +114,11 @@ public partial class TimelineView : Control
                 point.X >= XAt(c.Start) && point.X <= XAt(c.Start + c.Duration));
             if (!string.IsNullOrEmpty(clip?.SourceSequenceId))
             {
-                SequenceClipOpened?.Invoke(clip.SourceSequenceId);
+                // Open the corresponding source frame, not merely the
+                // last position previously viewed inside that sequence.
+                var sourceTime = Math.Max(0, clip.SourceIn +
+                    TimeAt(point.X) - clip.Start);
+                SequenceClipOpened?.Invoke(clip.SourceSequenceId, sourceTime);
                 e.Handled = true;
             }
         };

@@ -168,7 +168,7 @@ public partial class MainWindow : Window
             UpdateTrackMix(track, settings => settings with { Solo = value });
         Timeline.TrackLockChanged += ToggleTrackLock;
         Timeline.MarkerEditRequested += marker => _ = RenameMarkerAsync(marker);
-        Timeline.SequenceClipOpened += SwitchToSequence;
+        Timeline.SequenceClipOpened += OpenNestedSequence;
         Timeline.EditRejected += SetStatus;
         _reverseTimer.Tick += (_, _) => AdvanceReverseShuttle();
         _compositePlayer.BackendChanged += (generation, backend, fallbackReason) =>

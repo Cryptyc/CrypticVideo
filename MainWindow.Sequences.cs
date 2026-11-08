@@ -45,6 +45,15 @@ public partial class MainWindow
         SwitchToSequence(sequence.Id);
     }
 
+    private void OpenNestedSequence(string id, double sourceTime)
+    {
+        var source = _project.Sequences.FirstOrDefault(s => s.Id == id);
+        if (source is null) return;
+        source.PlayheadSeconds = Math.Clamp(sourceTime, 0,
+            Math.Max(0, source.DurationSeconds - 1.0 / _project.FrameRate));
+        SwitchToSequence(id);
+    }
+
     private void SwitchToSequence(string id)
     {
         if (id == _project.ActiveSequenceId) return;
