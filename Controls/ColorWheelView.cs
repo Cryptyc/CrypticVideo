@@ -15,6 +15,10 @@ internal sealed class ColorWheelView : Control
     private static readonly IBrush Interior = Brush.Parse("#202B3C");
     private static readonly IBrush Crosshair = Brush.Parse("#6F86A5");
     private static readonly IBrush Puck = Brush.Parse("#F4F8FF");
+    private static readonly IPen PuckBorder = new Pen(Brush.Parse("#141C2A"), 2);
+    private static readonly IPen[] HuePens = Enumerable.Range(0, 96)
+        .Select(i => (IPen)new Pen(new SolidColorBrush(Hue(i / 96.0)), 3))
+        .ToArray();
     private double _x, _y;
 
     public double XValue => _x;
@@ -51,8 +55,7 @@ internal sealed class ColorWheelView : Control
         for (var i = 0; i < 96; i++)
         {
             var angle = i * Math.PI * 2 / 96;
-            var color = Hue((double)i / 96);
-            var pen = new Pen(new SolidColorBrush(color), 3);
+            var pen = HuePens[i];
             var sine = Math.Sin(angle);
             var cosine = Math.Cos(angle);
             context.DrawLine(pen,
@@ -70,8 +73,7 @@ internal sealed class ColorWheelView : Control
         var dot = new Point(center.X + _x * radius * .84,
             center.Y - _y * radius * .84);
         context.DrawLine(new Pen(Puck, 1), center, dot);
-        context.DrawEllipse(Puck, new Pen(Brush.Parse("#141C2A"), 2),
-            dot, 5, 5);
+        context.DrawEllipse(Puck, PuckBorder, dot, 5, 5);
     }
 
     private static Color Hue(double hue)

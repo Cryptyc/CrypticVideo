@@ -15,6 +15,8 @@ internal sealed class ColorCurvesView : Control
 {
     private static readonly IBrush Grid = Brush.Parse("#344661");
     private static readonly IBrush Neutral = Brush.Parse("#62718A");
+    private static readonly IBrush PlotBackground = Brush.Parse("#0F1929");
+    private static readonly IPen PointBorder = new Pen(Brush.Parse("#111827"), 1);
     private static readonly IBrush[] ChannelBrushes =
     {
         Brush.Parse("#F0F4FF"), Brush.Parse("#F28B90"),
@@ -49,7 +51,7 @@ internal sealed class ColorCurvesView : Control
     {
         base.Render(context);
         var r = Plot;
-        context.DrawRectangle(Brush.Parse("#0F1929"), new Pen(Grid, 1), r);
+        context.DrawRectangle(PlotBackground, new Pen(Grid, 1), r);
         for (var i = 1; i < 4; i++)
         {
             var x = r.Left + r.Width * i / 4;
@@ -78,7 +80,7 @@ internal sealed class ColorCurvesView : Control
             context.DrawLine(pen, last, point);
             if (i < 4)
                 context.DrawEllipse(ChannelBrushes[_channel],
-                    new Pen(Brush.Parse("#111827"), 1), point, 4.5, 4.5);
+                    PointBorder, point, 4.5, 4.5);
             last = point;
         }
     }
