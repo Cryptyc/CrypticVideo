@@ -2,6 +2,7 @@ using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Platform.Storage;
 using Avalonia.Media;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
@@ -70,6 +71,7 @@ public partial class TimelineView : Control
     public event Action? EditCompleted;
     public event Action? MediaDropStarting;
     public event Action<TimelineClip>? MediaDropped;
+    public event Action<string[], int, double>? ExplorerFilesDropped;
     public event Action<int, bool>? TrackMuteChanged;
     public event Action<int, bool>? TrackSoloChanged;
     public event Action<int, bool>? TrackLockChanged;
@@ -411,35 +413,83 @@ public partial class TimelineView : Control
         dc.DrawText(text, new Point(x, y));
     }
 
-    private bool TryGetMediaDrop(DragEventArgs e, out MediaAsset asset, out int track, out double time)
+    private bool TryGetDropLocation(DragEventArgs e, out int track, out double time)
     {
-        asset = null!;
         track = -1;
         time = 0;
         if (Project is null) return false;
-        var draggedId = e.DataTransfer.TryGetValue(MediaDragData.AssetId);
-        var dragged = Project.Media.FirstOrDefault(m => m.Id == draggedId);
-        if (dragged is null) return false;
-
         var position = e.GetPosition(this);
         if (position.X < HeaderWidth || position.X > Bounds.Width ||
             position.Y < RulerHeight || position.Y >= RulerHeight + TrackHeight * TrackCount)
             return false;
-
         track = (int)((position.Y - RulerHeight) / TrackHeight);
-        if (track < 3 ? !dragged.HasVideo : !dragged.HasAudio) return false;
-        if (Project.LockedTracks[track] ||
-            (track < 3 && dragged.HasAudio &&
-             Project.LockedTracks[track == 2 ? 4 : 3])) return false;
-        asset = dragged;
-        time = Math.Round(TimeAt(position.X) * Project.FrameRate,
-            MidpointRounding.AwayFromZero) / Project.FrameRate;
+        if (Project.LockedTracks[track]) return false;
+        time = TimelineEditing.Quantize(Project, TimeAt(position.X));
         return true;
+    }
+
+    private bool TryGetMediaDrop(DragEventArgs e, out MediaAsset asset, out int track, out double time)
+    {
+        asset = null!;
+        if (!TryGetDropLocation(e, out track, out time) || Project is null)
+            return false;
+        var draggedId = e.DataTransfer.TryGetValue(MediaDragData.AssetId);
+        var dragged = Project.Media.FirstOrDefault(m => m.Id == draggedId);
+        if (dragged is null || (track < 3 ? !dragged.HasVideo : !dragged.HasAudio))
+            return false;
+        if (track < 3 && dragged.HasAudio &&
+            Project.LockedTracks[track == 2 ? 4 : 3]) return false;
+        asset = dragged;
+        return true;
+    }
+
+    private bool TryGetExplorerFileDrop(DragEventArgs e, out string[] paths,
+        out int track, out double time)
+    {
+        // Read Windows Explorer's real file list; do not assume that it has
+        // the app-specific media-ID drag payload used by the Media Bin.
+        paths = e.DataTransfer.TryGetFiles()?.OfType<IStorageFile>()
+            .Select(file => file.TryGetLocalPath())
+            .Where(path => !string.IsNullOrWhiteSpace(path))
+            .Select(path => path!)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray() ?? Array.Empty<string>();
+        if (!TryGetDropLocation(e, out track, out time)) return false;
+        return paths.Any(path => MediaFileTypes.CanPlaceOnTrack(path, track));
     }
 
     private void TimelineDragOver(object? sender, DragEventArgs e)
     {
-        // Explorer file drops bubble to MainWindow: only accept our own media payload.
+        if (e.DataTransfer.Contains(DataFormat.File))
+        {
+            if (TryGetExplorerFileDrop(e, out var paths, out var track, out var time))
+            {
+                e.DragEffects = DragDropEffects.Copy;
+                // Duration is unknown until ffprobe completes. Show a
+                // five-second placeholder (the still-image default).
+                var first = paths.First(path => MediaFileTypes.CanPlaceOnTrack(path, track));
+                var imported = Project?.Media.FirstOrDefault(asset =>
+                    string.Equals(asset.FilePath, first, StringComparison.OrdinalIgnoreCase));
+                var duration = imported is null ? 5 :
+                    imported.IsStillImage ? 5 : imported.DurationSeconds;
+                if (_dropTrack != track || _dropTime != time || _dropDuration != duration)
+                {
+                    _dropTrack = track;
+                    _dropTime = time;
+                    _dropDuration = duration;
+                    InvalidateVisual();
+                }
+            }
+            else
+            {
+                e.DragEffects = DragDropEffects.None;
+                ResetDropPreview();
+            }
+            // Consume the routed event so MainWindow doesn't highlight the
+            // Media Bin or intercept a timeline-targeted Explorer drop.
+            e.Handled = true;
+            return;
+        }
         if (!e.DataTransfer.Contains(MediaDragData.AssetId)) return;
         if (TryGetMediaDrop(e, out var asset, out var track, out var time))
         {
@@ -462,6 +512,18 @@ public partial class TimelineView : Control
 
     private void TimelineDrop(object? sender, DragEventArgs e)
     {
+        if (e.DataTransfer.Contains(DataFormat.File))
+        {
+            // Resolve paths during the synchronous drop event; Avalonia's
+            // IDataTransfer is not valid once this callback returns.
+            var valid = TryGetExplorerFileDrop(e, out var paths, out var track, out var time);
+            ResetDropPreview();
+            e.DragEffects = valid ? DragDropEffects.Copy : DragDropEffects.None;
+            e.Handled = true;
+            if (valid) ExplorerFilesDropped?.Invoke(paths, track, time);
+            else EditRejected?.Invoke("Drop a supported media file onto an unlocked, compatible timeline track.");
+            return;
+        }
         if (!e.DataTransfer.Contains(MediaDragData.AssetId)) return;
         var valid = TryGetMediaDrop(e, out var asset, out var track, out var time);
         ResetDropPreview();

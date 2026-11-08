@@ -73,6 +73,46 @@ the existing undo history and autosave.
    should partially insert a video/audio link pair. Test J/K/L transport,
    frame stepping, edit-point/marker navigation and seek cancellation.
 
+## Drag files directly from Windows File Explorer onto the timeline
+
+Drag local media files from **Windows File Explorer** and drop them directly
+onto an unlocked timeline track at the intended time. You do not need to
+import them into the Media Bin first.
+
+- Video and images go onto **V1–V3**. Audio goes onto **A1–A2**.
+  Video containers with audio can also be placed on audio tracks when they
+  contain a usable audio stream.
+- The timeline highlights the potential position while dragging. Drop
+  location is **frame-aligned**, respects track locks and supports gaps and
+  intentional clip overlaps. Unprobed media uses a five-second placement
+  placeholder; its actual length is used after FFprobe finishes.
+- A dropped file is **probed and imported automatically**. Previously imported
+  files are reused rather than duplicated. Video with embedded audio creates
+  the same linked video/audio pair as a Media Bin drop.
+- Multi-file drops are placed **sequentially** on the chosen track. Unsupported
+  files and incompatible media streams are skipped with a status message.
+- Placement is undoable as a timeline operation. Undo removes the placed clips
+  but leaves newly imported assets available in the Media Bin.
+- Drops on the Media Bin or elsewhere in the main window retain the existing
+  **import-only** behaviour.
+
+### Explorer drop regression checks
+
+1. Drag a new MP4 from Explorer to an empty V1 location and confirm a new
+   video clip plus linked A1 audio, at the correct frame. Check Media Bin
+   contains the new file, preview works and undo removes both clips.
+2. Drop the same MP4 again; verify no duplicate Media Bin asset and the
+   second clip is independently selectable.
+3. Drop WAV/MP3 onto A2 and an image onto V3. Check both are compatible.
+   Try WAV onto V1 and JPG onto A1; neither should be placed.
+4. Lock V1, then try an MP4 drop onto it. Unlock V1, lock the companion A1
+   track and try again. No partial video/audio pair should be created.
+5. Drag multiple files from Explorer; verify sequential placements and
+   a useful summary when a file is unsupported or invalid.
+6. Drop files onto the Media Bin itself; verify they import without
+   creating timeline clips. Save/reopen the project and verify source
+   paths, clip positions, and linked groups persist.
+
 ## Requirements and bundled FFmpeg
 
 - Windows 10/11 x64; .NET 8 SDK for development, .NET 8 runtime for published app

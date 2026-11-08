@@ -134,6 +134,8 @@ public partial class MainWindow : Window
         };
         Timeline.PlayheadChanged += OnTimelineSeek;
         Timeline.MediaDropped += OnMediaDropped;
+        Timeline.ExplorerFilesDropped += (paths, track, time) =>
+            _ = AddExplorerFilesToTimelineAsync(paths, track, time);
         Timeline.EditStarting += BeginEdit;
         Timeline.EditCompleted += CommitEdit;
         Timeline.ClipMoved += OnTimelineGeometryChanged;
@@ -1910,13 +1912,8 @@ public partial class MainWindow : Window
     private void SetStatus(string message) => StatusText.Text = message;
 
 
-    private static readonly HashSet<string> AcceptedMediaExtensions = new(
-        new[] { ".mp4", ".m4v", ".mov", ".mkv", ".avi", ".webm", ".mxf",
-                ".mpg", ".mpeg", ".wmv", ".mts", ".m2ts", ".flv",
-                ".mp3", ".wav", ".flac", ".aac", ".ogg", ".opus",
-                ".m4a", ".aif", ".aiff",
-                ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff" },
-        StringComparer.OrdinalIgnoreCase);
+    private static readonly HashSet<string> AcceptedMediaExtensions =
+        MediaFileTypes.Extensions;
 
     private async void Import_Click(object? sender, RoutedEventArgs e)
     {
