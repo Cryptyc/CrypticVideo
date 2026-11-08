@@ -204,9 +204,12 @@ internal sealed class ExportWindow : Window
 
         _profile.SelectionChanged += (_, _) =>
         {
-            if (!_applyingProfile && _profile.SelectedIndex >= 0 &&
-                _profile.SelectedIndex < ExportProfiles.BuiltIn.Count)
+            if (_applyingProfile || _profile.SelectedIndex < 0) return;
+            if (_profile.SelectedIndex < ExportProfiles.BuiltIn.Count)
                 ApplyProfile(ExportProfiles.BuiltIn[_profile.SelectedIndex]);
+            else
+                _profileDescription.Text =
+                    "Custom output. Resolution, codec, bitrate and audio can be adjusted.";
         };
         _resolution.SelectionChanged += (_, _) =>
         {
@@ -229,6 +232,7 @@ internal sealed class ExportWindow : Window
         {
             _manualEncoderField.IsVisible =
                 EncodingMode() == ExportEncoderMode.Manual;
+            _codec.IsEnabled = EncodingMode() != ExportEncoderMode.Manual;
             UpdateEncoderAvailability();
         };
         _encoder.SelectionChanged += (_, _) => UpdateEncoderAvailability();
@@ -332,7 +336,7 @@ internal sealed class ExportWindow : Window
     private int AudioBitrateKbps() =>
         AudioBitrates[Math.Clamp(_audioBitrate.SelectedIndex, 0, AudioBitrates.Length - 1)];
 
-    private void UpdateEncoderAvailability()
+    private void UpdateEncoderAvailability(bool showHint = true)
     {
         if (_busy || _finished) return;
         var mode = EncodingMode();
@@ -344,6 +348,7 @@ internal sealed class ExportWindow : Window
         _startButton.IsEnabled = candidates.Count > 0;
         _encoder.IsEnabled = mode == ExportEncoderMode.Manual &&
             _availableEncoders.Count > 0;
+        if (!showHint) return;
         if (_availableEncoders.Count > 0 && candidates.Count == 0)
             _progressText.Text = "No matching FFmpeg encoder found. Change codec or mode.";
         else if (_availableEncoders.Count > 0)
@@ -510,13 +515,13 @@ internal sealed class ExportWindow : Window
             if (!_finished)
             {
                 _profile.IsEnabled = true;
-                _codec.IsEnabled = true;
+                _codec.IsEnabled = EncodingMode() != ExportEncoderMode.Manual;
                 _mode.IsEnabled = true;
                 _audioBitrate.IsEnabled = true;
                 _resolution.IsEnabled = true;
                 _quality.IsEnabled = true;
                 _bitrate.IsEnabled = true;
-                UpdateEncoderAvailability();
+                UpdateEncoderAvailability(showHint: false);
             }
         }
     }
