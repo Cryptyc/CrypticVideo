@@ -7,7 +7,10 @@ namespace CrypticVideo.Services;
 /// </summary>
 internal sealed class CompositeStillCache
 {
-    private const int Capacity = 12; // ~24 MB at 960x540 BGRA
+    // ~71 MiB at 960x540 BGRA. Larger than the old twelve-frame
+    // LRU so one decoder burst and several recent playback samples
+    // survive short back-and-forth scrubs without relaunching FFmpeg.
+    private const int Capacity = 36;
     private readonly record struct Key(long ProjectRevision, int Frame, int ProxyRevision);
     private readonly Dictionary<Key, (byte[] Pixels, long Access)> _frames = new();
     private long _access;

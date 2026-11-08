@@ -1,4 +1,4 @@
-# CrypticVideo — stackable video and audio effects milestone 0.22.0
+# CrypticVideo — faster composite playback and seek performance milestone 0.23.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
@@ -563,6 +563,117 @@ after the original clip volume, before fades and the track/master mixer.
    separately from source effects.
 10. Test locked tracks, incompatible drag targets and the 32-effect limit.
     Confirm no invalid clip modifications are accepted.
+
+## Playback and scrubbing performance (0.23)
+
+This release optimizes the **existing FFmpeg composite preview pipeline**;
+it does not change the final export renderer, project format, visual effects
+or colour grading, and does not introduce a new GPU compositing engine.
+
+### Stream-aware FFmpeg inputs
+
+The real-time player normally uses **two independent FFmpeg workers**:
+one builds the video composite (V1–V3 and any nested video sequence), and
+the other mixes the audio bus (A1/A2 and linked/embedded sound).
+Previously **both workers opened every source file** in the timeline
+slice, even if that source could never contribute to their output.
+Extra open decoders increase CPU and disk pressure, particularly with
+4K multi-track footage and lots of audio clips.
+
+The new `TimelinePreviewGraph.ForVideo` and `ForAudio` methods prune
+non-contributing source clips *before* numbering FFmpeg input streams
+and generating the filter graph. Video-only preview opens no audio-only
+sources; audio preview omits silent-only video, muted/non-solo tracks and
+embedded audio suppressed by an explicitly linked audio clip. Nested
+sequences are recursively pruned at each level, preserving the child
+sequence's own mute/solo and audio mixer rules. Paused still previews
+also use video-only inputs. When an entire sequence has **no audible
+sources** (video-only or muted tracks), the audio worker and WaveOut
+device are omitted entirely, and video follows the existing monotonic
+stopwatch clock instead of generating a silent PCM stream.
+
+### Adaptively sized decoder windows
+
+A simple long clip still uses **60-second decoder windows** to avoid
+unnecessary FFmpeg startups. Complex edits with many video clips,
+overlays, effects and nested sequences use **12, 20 or 30-second windows**
+to reduce the number of unrelated media decoders and size of the active
+graph. When worthwhile, a window ends at a clip boundary, without
+creating tiny windows for every cut. Black gaps use a cheap synthetic
+video window up to the next clip start instead of opening future inputs
+early.
+
+**Audio remains continuously synchronized** to the same device sample
+clock, using its independent 60-second mix windows and existing buffer.
+The player also reduces the decoded video lookahead channel from
+60 raw BGRA frames (roughly 119 MiB at 960×540) to **24 frames**
+(about 47 MiB), limiting stale backpressure while retaining 0.8 seconds
+of protection against variable decoder startup time.
+
+### Faster still scrubbing and less UI overhead
+
+When paused and seeking to an uncached position, FFmpeg now decodes a
+**short progressive burst of up to ten adjacent frames from one seek**
+(or four frames when the current edit is particularly complex).
+The first frame appears as soon as it is ready; later frames are kept
+in the composite-frame LRU. If the user steps to another position
+already being warmed, the editor keeps the existing FFmpeg task alive,
+rather than killing and launching a new decoder for every frame step.
+New unrelated seeks still cancel the old work. The cache grows from
+12 to **36 frames** (roughly 71 MiB at 960×540) and periodically saves
+copies of nearby already-displayed frames during playback for instant
+step-back and short scrubs. Pixel arrays are copied before the real-time
+decoder returns its buffers to the ArrayPool.
+
+On the UI thread, the framebuffer takes **one contiguous BGRA copy**
+where the bitmap stride permits (rather than hundreds of small copies
+per displayed frame). The preview image still presents every decoded
+frame that arrives on time; heavy timeline ruler/timecode redraw work
+is capped at approximately **10 updates/second** rather than 30.
+Pausing commits the exact final playhead time.
+
+All still-cache keys include project revision, video frame and proxy
+revision, and warmed frames are discarded after seek cancellation,
+project edits, active-sequence changes or proxy switches. The FFmpeg
+input/output flag set remains compatible with the existing bundled
+FFmpeg 9 command-line mode.
+
+### Windows manual playback regression checks
+
+1. Open a long single video clip, play for at least 70 seconds and
+   verify continuous 30 fps visual updates (when hardware permits),
+   uninterrupted audio and correct playhead timing past 60 seconds.
+2. Create a busy 3-video-track + A1/A2 sequence with short cuts,
+   overlays, animated transforms, transitions and grading. Check cuts
+   and 12/20/30-second decoder boundaries for black frames, freezes,
+   audio drift and unintended restarts of the audio device.
+3. Add multiple audio-only sources to the same section as V1/V2 clips.
+   Confirm video still composites identically and that the video worker
+   no longer needs audio-only input files. Also play a fully video-only
+   project: its audio-mix subprocess and WaveOut output should not start.
+4. Mute A2 and solo A1, then toggle both states during playback. Confirm
+   the correct audio mix and no duplicate embedded linked audio.
+5. Nest a sequence containing video, layered audio and a mute/solo
+   configuration. Preview its parent and verify nested visual/audio
+   output remains identical, including after a source edit.
+6. Pause, press single-frame forward repeatedly through a clip, then
+   step back. Frames should appear without a fresh FFmpeg startup for
+   every position inside the cached/actively warmed range.
+7. Scrub quickly across several distant clips. Ensure stale frame
+   decode results cannot overwrite the current playhead, after edits,
+   project changes or proxy enable/disable.
+8. Play a complex sequence, pause and scrub back a few frames. Confirm
+   paused still previews can reuse recently displayed composite frames.
+9. Inspect memory usage while playing a long video sequence. The queued
+   raw frame lookahead should be bounded to 24 frames; allow for the
+   separate cache, decoder processes and audio ring buffer.
+10. Check black gaps, audio-only projects and nested cuts. Confirm
+    final MP4 export quality/length is unchanged; GPU decoding Auto/Off,
+    proxies and Windows audio device fallbacks still work.
+
+Performance gains depend on media codecs, drive speed, source resolution,
+effects and hardware; this is an architectural improvement, **not a
+measured claim of a particular FPS increase**. No CI/workflow was added.
 
 ## Requirements and bundled FFmpeg
 
