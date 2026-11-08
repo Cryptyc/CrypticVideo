@@ -1,4 +1,4 @@
-# CrypticVideo — export presets and hardware encoding milestone 0.17.0
+# CrypticVideo — timeline thumbnail and export options milestone 0.18.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
