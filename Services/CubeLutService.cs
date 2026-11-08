@@ -78,7 +78,10 @@ internal static class CubeLutService
         }
         var input = Path.GetFullPath(destination).Replace('\\', '/')
             .Replace(":", "\\:");
-        return ",format=rgb24,lut3d=file='" + input +
+        // FFmpeg accepts RGBA for lut3d and preserves its alpha plane.
+        // An explicit format=rgb24 here would make transparent overlays
+        // opaque, so leave pixel-format negotiation to the filter itself.
+        return ",lut3d=file='" + input +
             "':interp=tetrahedral";
     }
 }
