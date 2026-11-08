@@ -1,0 +1,261 @@
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+internal enum TimelineTool { Select, Ripple, Roll, Slip, Slide }
+
+/// <summary>
+/// Transactional edit plan for advanced timeline gestures. Baselines are
+/// captured once on mouse-down: repeated drag samples are never accumulated,
+/// so returning the pointer to its origin restores the original geometry.
+/// An edit that would partially modify a linked group or a locked track is
+/// rejected before the first mutation.
+/// </summary>
+internal sealed class AdvancedTimelineEdit
+{
+    private const double Epsilon = 1e-6;
+    private sealed record Baseline(TimelineClip Clip, double Start,
+        double Duration, double SourceIn);
+    private sealed record Pair(Baseline Left, Baseline Right);
+
+    private readonly EditorProject _project;
+    private readonly TimelineTool _tool;
+    private readonly bool _leftEdge;
+    private readonly List<Baseline> _targets;
+    private readonly List<Baseline> _followers;
+    private readonly List<Pair> _pairs;
+    private readonly Dictionary<string, Baseline> _all;
+    private readonly TimelineMarker[] _originalMarkers;
+    private readonly double _minimum;
+    private readonly double _maximum;
+    private double _applied;
+
+    private AdvancedTimelineEdit(EditorProject project, TimelineTool tool,
+        bool leftEdge, List<Baseline> targets, List<Baseline> followers,
+        List<Pair> pairs, Dictionary<string, Baseline> all,
+        double min, double max)
+    {
+        _project = project;
+        _tool = tool;
+        _leftEdge = leftEdge;
+        _targets = targets;
+        _followers = followers;
+        _pairs = pairs;
+        _all = all;
+        _minimum = Math.Ceiling(min * project.FrameRate - Epsilon) / project.FrameRate;
+        _maximum = Math.Floor(max * project.FrameRate + Epsilon) / project.FrameRate;
+        _originalMarkers = project.Markers.ToArray();
+    }
+
+    public bool HasChanges => Math.Abs(_applied) > Epsilon;
+    public IEnumerable<string> AffectedClipIds => _all.Keys;
+
+    public static AdvancedTimelineEdit? Create(EditorProject project,
+        TimelineClip active, TimelineTool tool, bool leftEdge)
+    {
+        if (tool == TimelineTool.Select) return null;
+        var frame = TimelineEditing.Frame(project);
+        var epsilon = frame * .25;
+        var group = TimelineEditing.WithLinkedClips(project, new[] { active.Id });
+        if (group.Count == 0 || group.Any(c => project.LockedTracks[c.TrackIndex]))
+            return null;
+        // Linked pairs have identical edit boundaries. Editing either half
+        // must preserve both halves of the pair.
+        if (group.Any(c => Math.Abs(c.Start - active.Start) > epsilon ||
+            Math.Abs(c.Duration - active.Duration) > epsilon))
+            return null;
+        var all = new Dictionary<string, Baseline>(StringComparer.Ordinal);
+        Baseline Add(TimelineClip c)
+        {
+            if (!all.TryGetValue(c.Id, out var baseline))
+                all[c.Id] = baseline = new Baseline(c, c.Start, c.Duration, c.SourceIn);
+            return baseline;
+        }
+        var targets = group.Select(Add).ToList();
+        var followers = new List<Baseline>();
+        var pairs = new List<Pair>();
+        double min = double.NegativeInfinity;
+        double max = double.PositiveInfinity;
+        void Lower(double v) => min = Math.Max(min, v);
+        void Upper(double v) => max = Math.Min(max, v);
+
+        double ExtendRight(Baseline c)
+        {
+            var asset = project.Media.FirstOrDefault(m => m.Id == c.Clip.MediaId);
+            return asset is null || asset.IsStillImage
+                ? 24 * 3600
+                : Math.Max(0, asset.DurationSeconds - c.SourceIn - c.Duration);
+        }
+
+        TimelineClip? Adjacent(TimelineClip c, bool before)
+        {
+            var edge = before ? c.Start : c.Start + c.Duration;
+            var matches = project.Clips.Where(other => other.Id != c.Id &&
+                other.TrackIndex == c.TrackIndex &&
+                Math.Abs((before ? other.Start + other.Duration : other.Start) -
+                    edge) <= epsilon).ToArray();
+            return matches.Length == 1 ? matches[0] : null;
+        }
+
+        if (tool == TimelineTool.Slip)
+        {
+            foreach (var target in targets)
+            {
+                var asset = project.Media.FirstOrDefault(m =>
+                    m.Id == target.Clip.MediaId);
+                if (asset is null || asset.IsStillImage ||
+                    target.Clip.Title is not null) return null;
+                Lower(-target.SourceIn);
+                Upper(ExtendRight(target));
+            }
+        }
+        else if (tool == TimelineTool.Ripple)
+        {
+            var end = active.Start + active.Duration;
+            foreach (var clip in project.Clips.Where(c => !all.ContainsKey(c.Id) &&
+                c.Start >= end - epsilon))
+                followers.Add(Add(clip));
+            foreach (var target in targets)
+            {
+                if (leftEdge)
+                {
+                    Lower(-target.SourceIn);
+                    Upper(target.Duration - frame);
+                }
+                else
+                {
+                    Lower(frame - target.Duration);
+                    Upper(ExtendRight(target));
+                }
+            }
+            foreach (var follower in followers)
+            {
+                if (leftEdge) Upper(follower.Start);
+                else Lower(-follower.Start);
+            }
+        }
+        else
+        {
+            foreach (var target in targets)
+            {
+                if (tool == TimelineTool.Roll)
+                {
+                    var other = Adjacent(target.Clip, before: leftEdge);
+                    if (other is null) return null;
+                    var neighbor = Add(other);
+                    var pair = leftEdge ? new Pair(neighbor, target) :
+                        new Pair(target, neighbor);
+                    pairs.Add(pair);
+                    Lower(frame - pair.Left.Duration);
+                    Lower(-pair.Right.SourceIn);
+                    Upper(ExtendRight(pair.Left));
+                    Upper(pair.Right.Duration - frame);
+                }
+                else if (tool == TimelineTool.Slide)
+                {
+                    var previous = Adjacent(target.Clip, before: true);
+                    var next = Adjacent(target.Clip, before: false);
+                    if (previous is null || next is null) return null;
+                    var prev = Add(previous);
+                    var right = Add(next);
+                    pairs.Add(new Pair(prev, right));
+                    Lower(frame - prev.Duration);
+                    Lower(-right.SourceIn);
+                    Lower(-target.Start);
+                    Upper(ExtendRight(prev));
+                    Upper(right.Duration - frame);
+                }
+            }
+        }
+
+        // Reject changes that would silently detach linked partners or touch
+        // a locked track, including downstream ripple followers and neighbors.
+        if (all.Values.Any(b => project.LockedTracks[b.Clip.TrackIndex]))
+            return null;
+        foreach (var entry in all.Values)
+        {
+            if (string.IsNullOrEmpty(entry.Clip.LinkGroupId)) continue;
+            if (project.Clips.Any(c => c.LinkGroupId == entry.Clip.LinkGroupId &&
+                !all.ContainsKey(c.Id)))
+                return null;
+        }
+        if (min > max || min > 0 || max < 0)
+            return null;
+        var plan = new AdvancedTimelineEdit(project, tool, leftEdge, targets,
+            followers, pairs, all, min, max);
+        return plan._minimum <= plan._maximum ? plan : null;
+    }
+
+    public double Apply(double seconds)
+    {
+        var delta = Math.Clamp(
+            Math.Round(seconds * _project.FrameRate, MidpointRounding.AwayFromZero) /
+                _project.FrameRate, _minimum, _maximum);
+        foreach (var baseLine in _all.Values)
+        {
+            baseLine.Clip.Start = baseLine.Start;
+            baseLine.Clip.Duration = baseLine.Duration;
+            baseLine.Clip.SourceIn = baseLine.SourceIn;
+        }
+        if (_tool == TimelineTool.Slip)
+        {
+            foreach (var c in _targets) c.Clip.SourceIn = c.SourceIn + delta;
+        }
+        else if (_tool == TimelineTool.Ripple)
+        {
+            foreach (var c in _targets)
+            {
+                if (_leftEdge)
+                {
+                    c.Clip.SourceIn = c.SourceIn + delta;
+                    c.Clip.Duration = c.Duration - delta;
+                }
+                else c.Clip.Duration = c.Duration + delta;
+            }
+            var shift = _leftEdge ? -delta : delta;
+            foreach (var c in _followers) c.Clip.Start = c.Start + shift;
+            _project.Markers.Clear();
+            _project.Markers.AddRange(_originalMarkers.Select(marker =>
+                marker.Time >= _targets[0].Start + _targets[0].Duration - Epsilon
+                    ? marker with { Time = marker.Time + shift } : marker));
+        }
+        else if (_tool == TimelineTool.Roll)
+        {
+            foreach (var (left, right) in _pairs)
+            {
+                left.Clip.Duration = left.Duration + delta;
+                right.Clip.Start = right.Start + delta;
+                right.Clip.Duration = right.Duration - delta;
+                right.Clip.SourceIn = right.SourceIn + delta;
+            }
+        }
+        else if (_tool == TimelineTool.Slide)
+        {
+            foreach (var c in _targets) c.Clip.Start = c.Start + delta;
+            foreach (var (previous, next) in _pairs)
+            {
+                previous.Clip.Duration = previous.Duration + delta;
+                next.Clip.Start = next.Start + delta;
+                next.Clip.Duration = next.Duration - delta;
+                next.Clip.SourceIn = next.SourceIn + delta;
+            }
+        }
+        _applied = delta;
+        return delta;
+    }
+
+    public void Complete()
+    {
+        if (!HasChanges || _tool == TimelineTool.Slip) return;
+        foreach (var c in _all.Values)
+        {
+            if (Math.Abs(c.Clip.Duration - c.Duration) < Epsilon &&
+                Math.Abs(c.Clip.SourceIn - c.SourceIn) < Epsilon) continue;
+            var offset = c.Clip.SourceIn - c.SourceIn;
+            // Rebase only once after release so drag-preview doesn't destroy
+            // the original curve/keyframe data during subsequent pointer moves.
+            c.Clip.KeepKeyframesInRange(offset, offset + c.Clip.Duration);
+            c.Clip.ClampTransitionsToDuration(c.Clip.Duration);
+        }
+    }
+}
