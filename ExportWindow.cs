@@ -20,9 +20,14 @@ internal sealed class ExportWindow : Window
     private readonly RenderSequence _sequence;
     private readonly string _projectName;
     private readonly ComboBox _encoder;
+    private readonly ComboBox _profile, _codec, _mode, _audioBitrate;
+    private readonly TextBlock _profileDescription;
+    private readonly Control _manualEncoderField;
     private readonly ComboBox _resolution;
     private readonly ComboBox _quality;
     private readonly TextBox _bitrate;
+    private IReadOnlyList<ExportEncoder> _availableEncoders = Array.Empty<ExportEncoder>();
+    private bool _applyingProfile, _settingBitrate;
     private readonly ProgressBar _progressBar;
     private readonly TextBlock _progressText;
     private readonly TextBlock _estimateText;
@@ -33,11 +38,15 @@ internal sealed class ExportWindow : Window
     private bool _finished;
     public string? ExportedPath { get; private set; }
 
-    private static readonly (int Width, int Height, string Label)[] Resolutions =
+    private static readonly IReadOnlyList<ExportResolution> Resolutions =
+        ExportProfiles.Resolutions;
+    private static readonly int[] AudioBitrates = { 128, 192, 256, 320 };
+    private static readonly string[] Modes =
     {
-        (1280, 720, "HD — 1280 × 720"),
-        (1920, 1080, "Full HD — 1920 × 1080"),
-        (3840, 2160, "4K — 3840 × 2160")
+        "Automatic — GPU first, software fallback",
+        "GPU only — no software fallback",
+        "Software only",
+        "Specific FFmpeg encoder (advanced)"
     };
 
     private static readonly string[] QualityNames =
@@ -51,9 +60,9 @@ internal sealed class ExportWindow : Window
         _sequence = sequence;
         _projectName = projectName;
         Title = "Export Video — CrypticVideo";
-        Width = 580;
-        Height = 525;
-        MinWidth = 525;
+        Width = 620;
+        Height = 740;
+        MinWidth = 565;
         CanResize = false;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         Background = Brush.Parse("#171B24");
@@ -77,9 +86,47 @@ internal sealed class ExportWindow : Window
             Foreground = Brush.Parse("#91A0B7"), FontSize = 11
         });
 
-        _encoder = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch,
-            IsEnabled = false, PlaceholderText = "Detecting available FFmpeg encoders…" };
-        body.Children.Add(Field("Video encoder", _encoder));
+        _profile = new ComboBox
+        {
+            ItemsSource = ExportProfiles.BuiltIn.Select(p => p.Label)
+                .Append("Custom settings").ToArray(),
+            SelectedIndex = 1,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        body.Children.Add(Field("Export preset", _profile));
+        _profileDescription = new TextBlock
+        {
+            Foreground = Brush.Parse("#91A7C6"),
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 11
+        };
+        body.Children.Add(_profileDescription);
+
+        _codec = new ComboBox
+        {
+            ItemsSource = new[] { "H.264 / AVC", "H.265 / HEVC" },
+            SelectedIndex = 0,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        body.Children.Add(Field("Video codec", _codec));
+
+        _mode = new ComboBox
+        {
+            ItemsSource = Modes,
+            SelectedIndex = 0,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        body.Children.Add(Field("Encoding acceleration", _mode));
+
+        _encoder = new ComboBox
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            IsEnabled = false,
+            PlaceholderText = "Detecting available FFmpeg encoders…"
+        };
+        _manualEncoderField = Field("Specific FFmpeg encoder", _encoder);
+        _manualEncoderField.IsVisible = false;
+        body.Children.Add(_manualEncoderField);
 
         _resolution = new ComboBox
         {
@@ -102,6 +149,14 @@ internal sealed class ExportWindow : Window
         };
         body.Children.Add(Field("Video bitrate (Mbps)", _bitrate));
 
+        _audioBitrate = new ComboBox
+        {
+            ItemsSource = AudioBitrates.Select(v => $"{v} kbps AAC").ToArray(),
+            SelectedIndex = 1,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        body.Children.Add(Field("Audio quality", _audioBitrate));
+
         _estimateText = new TextBlock
         {
             Foreground = Brush.Parse("#8598B2"), FontSize = 11,
@@ -110,10 +165,10 @@ internal sealed class ExportWindow : Window
         body.Children.Add(_estimateText);
         body.Children.Add(new TextBlock
         {
-            Text = "Quality presets suggest a bitrate; you can type your own. " +
-                   "The selected encoder determines the video format. " +
-                   "Audio is AAC at 192 kbps. Export includes all timeline video layers " +
-                   "and independently mixed audio tracks.",
+            Text = "Automatic mode tests the GPU at export resolution and " +
+                   "falls back to software if necessary. FFmpeg's encoder list " +
+                   "only indicates compiled support, not compatible drivers. " +
+                   "All video layers, transitions, colour and audio tracks export.",
             Foreground = Brush.Parse("#8C9AB0"), FontSize = 11,
             TextWrapping = TextWrapping.Wrap, LineHeight = 16
         });
