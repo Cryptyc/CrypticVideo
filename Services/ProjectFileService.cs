@@ -272,7 +272,7 @@ internal static class ProjectFileService
                         string.IsNullOrWhiteSpace(m.Name) || m.Name.Length > 128 ||
                         !ValidNonnegative(m.Time) || m.Time > 24 * 3600) ||
                     seq.Markers.Select(m => m.Id).Distinct(StringComparer.Ordinal)
-                        .Count() != seq.Markers.Count)) ||
+                        .Count() != seq.Markers.Count) ||
                 sequenceFiles.Select(seq => seq.Id).Distinct(StringComparer.Ordinal).Count() != sequenceFiles.Count ||
                 !sequenceFiles.Any(seq => seq.Id == data.ActiveSequenceId))
                 throw new InvalidDataException("Invalid project sequence definitions.");
