@@ -12,6 +12,7 @@ public partial class MainWindow
     private StackPanel? _stackEffectPanel;
     private StackPanel? _stackEffectRows;
     private ComboBox? _stackAddPicker;
+    private Button? _stackAddButton;
     private TimelineEffectDefinition[] _stackChoices = Array.Empty<TimelineEffectDefinition>();
 
     private Control BuildStackEffectsPanel()
@@ -38,6 +39,7 @@ public partial class MainWindow
         {
             Content = "+ Add", MinWidth = 70
         };
+        _stackAddButton = add;
         ToolTip.SetTip(_stackAddPicker, "Select a filter to add to this clip");
         ToolTip.SetTip(add, "Add the selected filter after the last effect");
         add.Click += (_, _) =>
@@ -76,7 +78,8 @@ public partial class MainWindow
         if (clip is null || clip.Title is not null) return;
 
         var editable = !_project.LockedTracks[clip.TrackIndex];
-        _stackEffectPanel.IsEnabled = editable;
+        // Keep descriptions legible when the track is locked. Disable
+        // individual inputs instead of dimming the whole panel.
         var selected = _stackAddPicker.SelectedIndex >= 0 &&
             _stackAddPicker.SelectedIndex < _stackChoices.Length
             ? _stackChoices[_stackAddPicker.SelectedIndex].Id : null;
@@ -89,6 +92,8 @@ public partial class MainWindow
         _stackAddPicker.SelectedIndex = index >= 0 ? index :
             _stackChoices.Length > 0 ? 0 : -1;
         _stackAddPicker.IsEnabled = editable && _stackChoices.Length > 0;
+        if (_stackAddButton is not null)
+            _stackAddButton.IsEnabled = editable && _stackChoices.Length > 0;
         _stackEffectRows.Children.Clear();
 
         if (clip.EffectStack.Count == 0)
@@ -223,23 +228,23 @@ public partial class MainWindow
             effect.Grade is { } colour)
         {
             var lookDetails = new StackPanel { Spacing = 6 };
-            AddLookSlider(lookDetails, id, "Exposure", -2, 2, colour.Exposure,
+            AddLookSlider(lookDetails, id, editable, "Exposure", -2, 2, colour.Exposure,
                 (g, amount) => g with { Exposure = amount });
-            AddLookSlider(lookDetails, id, "Contrast", .5, 1.5, colour.Contrast,
+            AddLookSlider(lookDetails, id, editable, "Contrast", .5, 1.5, colour.Contrast,
                 (g, amount) => g with { Contrast = amount });
-            AddLookSlider(lookDetails, id, "Saturation", 0, 2, colour.Saturation,
+            AddLookSlider(lookDetails, id, editable, "Saturation", 0, 2, colour.Saturation,
                 (g, amount) => g with { Saturation = amount });
-            AddLookSlider(lookDetails, id, "Gamma", .5, 2, colour.Gamma,
+            AddLookSlider(lookDetails, id, editable, "Gamma", .5, 2, colour.Gamma,
                 (g, amount) => g with { Gamma = amount });
-            AddLookSlider(lookDetails, id, "Temperature", -1, 1, colour.Temperature,
+            AddLookSlider(lookDetails, id, editable, "Temperature", -1, 1, colour.Temperature,
                 (g, amount) => g with { Temperature = amount });
-            AddLookSlider(lookDetails, id, "Tint", -1, 1, colour.Tint,
+            AddLookSlider(lookDetails, id, editable, "Tint", -1, 1, colour.Tint,
                 (g, amount) => g with { Tint = amount });
-            AddLookSlider(lookDetails, id, "Shadows", -1, 1, colour.Shadows,
+            AddLookSlider(lookDetails, id, editable, "Shadows", -1, 1, colour.Shadows,
                 (g, amount) => g with { Shadows = amount });
-            AddLookSlider(lookDetails, id, "Highlights", -1, 1, colour.Highlights,
+            AddLookSlider(lookDetails, id, editable, "Highlights", -1, 1, colour.Highlights,
                 (g, amount) => g with { Highlights = amount });
-            AddLookSlider(lookDetails, id, "Vibrance", -1, 1, colour.Vibrance,
+            AddLookSlider(lookDetails, id, editable, "Vibrance", -1, 1, colour.Vibrance,
                 (g, amount) => g with { Vibrance = amount });
             controls.Children.Add(new Expander
             {
@@ -263,7 +268,7 @@ public partial class MainWindow
         amount.ToString("0.##", System.Globalization.CultureInfo.CurrentCulture) +
         (unit.Length > 0 ? " " + unit : "");
 
-    private void AddLookSlider(StackPanel controls, string id, string label,
+    private void AddLookSlider(StackPanel controls, string id, bool editable, string label,
         double min, double max, double initial,
         Func<ColorGrade, double, ColorGrade> change)
     {
@@ -275,7 +280,8 @@ public partial class MainWindow
         var slider = new Slider
         {
             Minimum = min, Maximum = max, Value = initial,
-            HorizontalAlignment = HorizontalAlignment.Stretch
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            IsEnabled = editable
         };
         var value = new TextBlock
         {

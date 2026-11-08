@@ -82,7 +82,7 @@ internal sealed record TimelineEffectDefinition(
                 var look = (ColorLook)Value;
                 if (look == ColorLook.Neutral)
                 {
-                    var changed = !clip.Grade.IsNeutral;
+                    var changed = clip.Grade != new ColorGrade();
                     clip.Grade = new ColorGrade();
                     changed |= clip.EffectStack.RemoveAll(effect =>
                         effect.Kind == StackEffectKind.ColourLook) > 0;
