@@ -1,4 +1,4 @@
-# CrypticVideo — colour correction and grading milestone 0.16.0
+# CrypticVideo — export presets and hardware encoding milestone 0.17.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
@@ -783,21 +783,63 @@ intensive. If the result is slow to render, try 1080p or reduce the zoom.
 
 ## MP4 export and rendering (0.7)
 
-Click **Export MP4**, **File → Export Video**, or press **Ctrl+E**. The export
-dialog offers **encoder**, **quality preset**, **video bitrate**, and **resolution**.
+Click **Export MP4**, **File → Export Video**, or press **Ctrl+E**.
+The dialog now has built-in **delivery presets** with automatic encoder selection:
 
-- **Encoder:** automatically detects encoders compiled into the bundled
-  FFmpeg. Options may include H.264 software (libx264/OpenH264), HEVC, NVENC,
-  Intel Quick Sync, AMD AMF, Media Foundation, and MPEG-4 Part 2. The LGPL
-  bundle may exclude GPL-only libx264/libx265. Hardware encoders can appear
-  in the list even when the machine lacks the needed GPU/driver.
-- **Quality:** Draft, Standard, High or Maximum. Presets suggest practical
-  H.264-oriented target bitrates based on output resolution.
-- **Bitrate:** editable 0.5–120 Mbps. Changing quality or resolution updates
-  the suggestion; manual values override it for the current export. This is
-  a target encoder bitrate, not a CRF constant-quality setting.
-- **Resolution:** 720p, 1080p or 4K; MP4 at 30 fps with YUV420p video and
-  AAC stereo audio (192 kbps) when the timeline has audio.
+| Export preset | Output | Suggested video | Audio | Codec |
+| --- | --- | --- | --- | --- |
+| Quick review | 1280×720 | 3.5 Mbps | AAC 128 kbps | H.264 |
+| Web / YouTube | 1920×1080 | 10 Mbps | AAC 192 kbps | H.264 |
+| High quality | 1920×1080 | 18 Mbps | AAC 256 kbps | H.264 |
+| 4K UHD H.264 | 3840×2160 | 45 Mbps | AAC 256 kbps | H.264 |
+| 4K UHD HEVC | 3840×2160 | 30 Mbps | AAC 256 kbps | HEVC |
+| Vertical social | 1080×1920 | 12 Mbps | AAC 192 kbps | H.264 |
+| Square social | 1080×1080 | 8.5 Mbps | AAC 192 kbps | H.264 |
+
+You can change codec, resolution, **quality**, target video bitrate
+(0.5–120 Mbps) and AAC bitrate (128/192/256/320 kbps) after choosing a
+preset. That switches the preset selector to **Custom settings**, without
+erasing your other values. Selecting another preset restores its complete
+recommendations. The default is Web / YouTube 1080p.
+
+Portrait and square exports preserve the source footage's aspect ratio
+(**letterboxed where needed**, not cropped). The normal timeline composite,
+titles, colour grades, transitions and mixed audio still render. Exports
+remain MP4 at the project's 30 fps, with YUV420p video and 48 kHz stereo
+AAC when the sequence contains audio.
+
+### Hardware-accelerated encoding
+
+Choose **Encoding acceleration**:
+
+- **Automatic (default):** try available NVIDIA NVENC, Intel Quick Sync
+  and AMD AMF encoders for the chosen H.264/HEVC codec. The renderer verifies
+  the actual GPU driver by **encoding a real test frame at the export
+  resolution**. If unavailable—or if the full GPU export fails—it retries
+  with another available encoder, ultimately falling back to software.
+- **GPU only:** require one of the tested GPU encoders. Try other matching
+  GPUs if a device is unavailable, but never silently switch to CPU.
+- **Software only:** use libx264/libopenh264 for H.264 or libx265 for HEVC,
+  if included with the FFmpeg build. For H.264, MPEG-4 Part 2 is an explicit
+  last-resort **compatibility fallback** when no H.264 encoder works.
+- **Specific FFmpeg encoder:** manually select any compiled encoder,
+  including Windows Media Foundation encoders. This advanced mode does not
+  change encoder without your consent, and can use a codec other than the
+  main codec selector.
+
+The compiled `ffmpeg -encoders` list alone is not proof of hardware support:
+runtime probes validate the actual output dimensions and device. The dialog
+reports which encoder produced the MP4, whether GPU was used, and whether
+a fallback occurred. **HEVC exports do not silently switch to H.264**; if
+no HEVC hardware or libx265 works, choose an H.264 preset instead. If H.264
+falls all the way back to MPEG-4 Part 2, the completion message identifies
+that compatibility codec.
+
+Hardware encoding accelerates the **final video encoding stage**, not
+necessarily the software FFmpeg composite/filter processing; render speed
+still depends on input decoding, effects, disk throughput and the GPU.
+H.264/HEVC MP4 uses a two-second GOP, HEVC is tagged `hvc1` for improved
+player compatibility, and MP4 uses `+faststart` for web playback.
 
 Export creates a **complete video composition** from V1/V2/V3, preserving
 clip source-in offsets, trims, splits, rotations, zoom and X/Y positions.
@@ -813,11 +855,13 @@ selected file **only on success**. Cancellation or failure leaves the previous
 output and all original media intact. The export dialog is modal, and a
 snapshot ensures the render uses the timeline as it stood when Export opened.
 
-Encoder discovery checks which formats FFmpeg was compiled to support, but
-hardware drivers are only verified when encoding begins. If a hardware
-encoder fails, choose an available software encoder and retry. The current
-export supports up to 256 source clip inputs and 24 hours of timeline. It can
-require substantial resources for 4K or many overlapping layers.
+An encoder failure never overwrites the previously completed destination:
+**each render attempt uses a new temporary MP4**, which is only moved into
+place on success. If automatic mode retries after GPU failure, the timeline
+starts encoding again from zero and the progress bar resets. Cancellation
+stops the current process and prevents further attempts. The exporter
+supports up to 256 source clip inputs and 24 hours of timeline. 4K and
+large compositions can require considerable CPU/GPU and memory resources.
 
 **Preview quality:** Live playback uses a 960×540, 30fps software-filter
 composite whereas export uses the selected full output resolution. It can
@@ -835,12 +879,23 @@ drop late frames and is not a zero-copy GPU effects renderer.
    confirm picture-in-picture and correct layer order.
 5. Mix delayed A2 music with linked V1/A1 dialogue; verify both are audible
    with the configured gain, without doubling the video's embedded audio.
-6. Choose Draft/Maximum, type a custom bitrate and verify values are passed
-   into the output. Test an unavailable hardware encoder and retry in software.
-7. Cancel midway through rendering; confirm the prior destination file is
-   untouched and no incomplete .mp4 remains.
-8. Check empty timelines, demo clips and missing media report validation errors.
-9. Save and reopen a project, then export it; compare trims/effects/audio.
+6. Choose Quick review, Web, 4K HEVC and Vertical presets. Verify the
+   codec, dimensions, video and AAC bitrates with ffprobe. Portrait/square
+   output must letterbox landscape media without squashing it.
+7. Change the output codec, resolution, quality and manual bitrate and verify
+   the preset changes to Custom; choose Web again to restore settings.
+8. Test GPU-only on a machine without a compatible GPU: it must stop with
+   an informative error. Test Automatic: it must fall back and report the
+   final encoder, without corrupting an existing destination. Manually
+   select a specific encoder and verify that no fallback occurs.
+9. Choose Draft/Maximum and a custom bitrate and inspect FFmpeg settings.
+10. Cancel midway through a hardware or CPU retry; confirm the previous
+    destination remains unchanged and no incomplete .mp4 remains.
+11. Check empty timelines, demo clips and missing media validation errors.
+12. Save and reopen a project, then export it; compare trims/effects/audio.
+13. Run `powershell -ExecutionPolicy Bypass -File scripts\\Test-ExportEncoders.ps1`
+    on Windows to verify the bundled FFmpeg's software encoder and probe
+    any available GPU encoder at an actual HD or 4K resolution.
 
 ## Windows GPU-assisted video playback (0.6)
 

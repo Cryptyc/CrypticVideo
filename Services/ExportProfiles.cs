@@ -1,0 +1,153 @@
+using System.Diagnostics;
+using System.Globalization;
+
+namespace CrypticVideo.Services;
+
+/// <summary>The requested output codec for automatic encoder selection.</summary>
+internal enum ExportVideoCodec { H264, Hevc }
+
+/// <summary>
+/// Auto prefers a tested GPU encoder and retries a software encoder on failure.
+/// Hardware/Software restrict candidates; Manual uses the chosen FFmpeg name.
+/// </summary>
+internal enum ExportEncoderMode { Automatic, HardwareOnly, SoftwareOnly, Manual }
+
+internal sealed record ExportProfile(
+    string Id, string Label, string Description,
+    int Width, int Height, int VideoBitrateKbps,
+    int AudioBitrateKbps, ExportVideoCodec Codec)
+{
+    public override string ToString() => Label;
+}
+
+internal sealed record ExportResolution(int Width, int Height, string Label)
+{
+    public override string ToString() => Label;
+}
+
+internal static class ExportProfiles
+{
+    public static readonly IReadOnlyList<ExportResolution> Resolutions = new[]
+    {
+        new ExportResolution(1280, 720, "HD 720p · 16:9"),
+        new ExportResolution(1920, 1080, "Full HD 1080p · 16:9"),
+        new ExportResolution(3840, 2160, "4K UHD · 16:9"),
+        new ExportResolution(1080, 1920, "Vertical 1080 × 1920 · 9:16"),
+        new ExportResolution(1080, 1080, "Square 1080 × 1080 · 1:1")
+    };
+
+    public static readonly IReadOnlyList<ExportProfile> BuiltIn = new[]
+    {
+        new ExportProfile("review", "Quick review · 720p",
+            "Smaller H.264 MP4 for review and sharing.", 1280, 720, 3500, 128, ExportVideoCodec.H264),
+        new ExportProfile("web", "Web / YouTube · 1080p",
+            "Balanced H.264 for web playback.", 1920, 1080, 10000, 192, ExportVideoCodec.H264),
+        new ExportProfile("hq", "High quality · 1080p",
+            "Higher bitrate H.264 for detailed edits.", 1920, 1080, 18000, 256, ExportVideoCodec.H264),
+        new ExportProfile("4k", "4K UHD · H.264",
+            "High-quality 4K H.264 export.", 3840, 2160, 45000, 256, ExportVideoCodec.H264),
+        new ExportProfile("hevc", "4K UHD · HEVC",
+            "More efficient 4K HEVC; requires a compatible encoder.",
+            3840, 2160, 30000, 256, ExportVideoCodec.Hevc),
+        new ExportProfile("vertical", "Vertical social · 1080p",
+            "9:16 portrait canvas; landscape footage is letterboxed, not cropped.",
+            1080, 1920, 12000, 192, ExportVideoCodec.H264),
+        new ExportProfile("square", "Square social · 1080p",
+            "1:1 square canvas; source aspect ratio is preserved.",
+            1080, 1080, 8500, 192, ExportVideoCodec.H264)
+    };
+
+    private static readonly string[] H264Gpu =
+        { "h264_nvenc", "h264_qsv", "h264_amf" };
+    private static readonly string[] HevcGpu =
+        { "hevc_nvenc", "hevc_qsv", "hevc_amf" };
+    private static readonly string[] H264Software =
+        { "libx264", "libopenh264", "mpeg4" };
+    private static readonly string[] HevcSoftware =
+        { "libx265" };
+
+    public static bool IsGpu(string name) =>
+        H264Gpu.Contains(name, StringComparer.Ordinal) ||
+        HevcGpu.Contains(name, StringComparer.Ordinal);
+
+    public static bool NeedsProbe(string name) =>
+        IsGpu(name) || name.EndsWith("_mf", StringComparison.Ordinal);
+
+    public static bool IsCompatibilityFallback(string name) => name == "mpeg4";
+
+    public static IReadOnlyList<ExportEncoder> Candidates(
+        ExportSettings settings, IReadOnlyList<ExportEncoder> available)
+    {
+        if (settings.Mode == ExportEncoderMode.Manual)
+            return available.Where(e => e.Name == settings.Encoder).ToArray();
+
+        var gpu = settings.Codec == ExportVideoCodec.Hevc ? HevcGpu : H264Gpu;
+        var software = settings.Codec == ExportVideoCodec.Hevc ? HevcSoftware : H264Software;
+        IEnumerable<string> names = settings.Mode switch
+        {
+            ExportEncoderMode.HardwareOnly => gpu,
+            ExportEncoderMode.SoftwareOnly => software,
+            _ => gpu.Concat(software)
+        };
+        var found = available.ToDictionary(e => e.Name, StringComparer.Ordinal);
+        return names.Where(found.ContainsKey).Select(name => found[name]).ToArray();
+    }
+
+    /// <summary>
+    /// Encoder listing only checks compilation, not the graphics driver.
+    /// Encode a real synthetic frame at the requested size before starting a
+    /// full timeline render. Never perform a probe on the UI thread.
+    /// </summary>
+    public static async Task<(bool Success, string Reason)> ProbeAsync(
+        string encoder, int width, int height, int bitrateKbps,
+        CancellationToken cancellationToken)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        var token = timeout.Token;
+        Process? process = null;
+        try
+        {
+            var info = new ProcessStartInfo
+            {
+                FileName = FfmpegMediaService.FindTool("ffmpeg"),
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardError = true
+            };
+            foreach (var arg in new[]
+            {
+                "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-f", "lavfi", "-i", $"color=c=black:s={width}x{height}:r=30:d=0.1",
+                "-frames:v", "1", "-an",
+                "-c:v", encoder, "-b:v", bitrateKbps.ToString(CultureInfo.InvariantCulture) + "k",
+                "-pix_fmt", "yuv420p", "-f", "null", "-"
+            })
+                info.ArgumentList.Add(arg);
+            process = Process.Start(info) ??
+                throw new InvalidOperationException("FFmpeg encoder probe could not start.");
+            using var kill = token.Register(() => FfmpegMediaService.Kill(process));
+            var errors = process.StandardError.ReadToEndAsync(token);
+            await process.WaitForExitAsync(token);
+            var detail = (await errors).Trim();
+            return process.ExitCode == 0
+                ? (true, "")
+                : (false, string.IsNullOrWhiteSpace(detail)
+                    ? $"Encoder process exited {process.ExitCode}." : detail);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return (false, "Hardware encoder probe timed out.");
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+        finally
+        {
+            FfmpegMediaService.Kill(process);
+            process?.Dispose();
+        }
+    }
+}

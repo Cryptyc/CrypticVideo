@@ -32,7 +32,12 @@ internal sealed record ExportEncoder(string Name, string Label)
 
 internal sealed record ExportSettings(
     string Destination, string Encoder, int Width, int Height, int VideoBitrateKbps,
-    int AudioBitrateKbps = 192);
+    int AudioBitrateKbps = 192,
+    ExportVideoCodec Codec = ExportVideoCodec.H264,
+    ExportEncoderMode Mode = ExportEncoderMode.Manual);
+
+internal sealed record ExportResult(string Encoder, bool UsedGpu, bool FellBack,
+    bool CompatibilityCodec);
 
 internal sealed record RenderProgress(double Fraction, string Detail);
 
@@ -172,14 +177,17 @@ internal static class TimelineRenderService
 
     public static void ValidateSettings(RenderSequence sequence, ExportSettings settings)
     {
-        if (settings.Width is not (1280 or 1920 or 3840) ||
-            settings.Height != settings.Width * 9 / 16)
-            throw new ArgumentException("Choose a supported 16:9 output resolution.");
+        if (!ExportProfiles.Resolutions.Any(r =>
+                r.Width == settings.Width && r.Height == settings.Height))
+            throw new ArgumentException("Choose a supported export resolution.");
         if (settings.VideoBitrateKbps is < 500 or > 120000 ||
             settings.AudioBitrateKbps is < 64 or > 320)
             throw new ArgumentException("Video bitrate must be 0.5–120 Mbps and audio 64–320 kbps.");
-        if (!SupportedVideoEncoders.Any(e => e.Name == settings.Encoder))
-            throw new ArgumentException("Unsupported video encoder.");
+        if (!Enum.IsDefined(settings.Mode) || !Enum.IsDefined(settings.Codec))
+            throw new ArgumentException("Unsupported export codec or encoder selection mode.");
+        if (settings.Mode == ExportEncoderMode.Manual &&
+            !SupportedVideoEncoders.Any(e => e.Name == settings.Encoder))
+            throw new ArgumentException("Unsupported manual video encoder.");
         if (!Path.GetExtension(settings.Destination).Equals(".mp4", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("The output must be an .mp4 file.");
         var output = Path.GetFullPath(settings.Destination);
@@ -361,15 +369,81 @@ internal static class TimelineRenderService
             string.IsNullOrEmpty(clip.LinkGroupId) ||
             !sequence.Clips.Any(other => other.IsAudio && other.LinkGroupId == clip.LinkGroupId)));
 
-    public static async Task RenderAsync(RenderSequence sequence, ExportSettings settings,
-        IProgress<RenderProgress>? progress, CancellationToken token)
+    public static async Task<ExportResult> RenderAsync(RenderSequence sequence,
+        ExportSettings settings, IProgress<RenderProgress>? progress,
+        CancellationToken token)
     {
         ValidateSettings(sequence, settings);
-        var encoderSet = await DetectEncodersAsync(token);
-        if (!encoderSet.Any(e => e.Name == settings.Encoder))
-            throw new InvalidOperationException(
-                $"The bundled FFmpeg build doesn't include encoder '{settings.Encoder}'. Choose another encoder.");
+        var available = await DetectEncodersAsync(token);
+        var candidates = ExportProfiles.Candidates(settings, available);
+        if (candidates.Count == 0)
+            throw new InvalidOperationException(settings.Mode switch
+            {
+                ExportEncoderMode.HardwareOnly =>
+                    "No compatible GPU encoder is compiled into this FFmpeg build. Select Automatic or Software.",
+                ExportEncoderMode.SoftwareOnly =>
+                    "No compatible software encoder was found for the requested codec. Select H.264 or Automatic.",
+                ExportEncoderMode.Manual =>
+                    $"The bundled FFmpeg build does not include '{settings.Encoder}'.",
+                _ => "No usable encoder is compiled for this format. Try H.264 or Manual compatibility."
+            });
 
+        string? lastFailure = null;
+        for (var index = 0; index < candidates.Count; index++)
+        {
+            token.ThrowIfCancellationRequested();
+            var candidate = candidates[index];
+            if (ExportProfiles.NeedsProbe(candidate.Name))
+            {
+                progress?.Report(new RenderProgress(0,
+                    $"Checking {candidate.Label} on this machine…"));
+                var probe = await ExportProfiles.ProbeAsync(candidate.Name,
+                    settings.Width, settings.Height, settings.VideoBitrateKbps, token);
+                if (!probe.Success)
+                {
+                    lastFailure = $"{candidate.Name}: {probe.Reason}";
+                    progress?.Report(new RenderProgress(0,
+                        $"Encoder unavailable ({candidate.Name}). Trying another…"));
+                    continue;
+                }
+            }
+
+            try
+            {
+                progress?.Report(new RenderProgress(0,
+                    $"Encoding with {candidate.Label}" +
+                    (index == 0 ? "…" : " (fallback)…")));
+                await RenderAttemptAsync(sequence,
+                    settings with { Encoder = candidate.Name }, progress, token);
+                return new ExportResult(candidate.Name,
+                    ExportProfiles.IsGpu(candidate.Name),
+                    index != 0,
+                    ExportProfiles.IsCompatibilityFallback(candidate.Name));
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) when (settings.Mode != ExportEncoderMode.Manual &&
+                                       !token.IsCancellationRequested)
+            {
+                lastFailure = $"{candidate.Name}: {ex.Message}";
+                progress?.Report(new RenderProgress(0,
+                    $"Render failed with {candidate.Name}. Trying an alternative…"));
+            }
+        }
+
+        throw new InvalidOperationException(
+            "No compatible video encoder could complete the export. " +
+            (lastFailure ?? "Check FFmpeg installation and graphics drivers."));
+    }
+
+    /// <summary>
+    /// One transactional output attempt, always writing a fresh temporary MP4.
+    /// A failed GPU render can be retried with software without replacing a
+    /// previous export or leaking an incomplete .mp4 into the destination.
+    /// </summary>
+    private static async Task RenderAttemptAsync(RenderSequence sequence,
+        ExportSettings settings, IProgress<RenderProgress>? progress,
+        CancellationToken token)
+    {
         var destination = Path.GetFullPath(settings.Destination);
         var outputDirectory = Path.GetDirectoryName(destination)!;
         Directory.CreateDirectory(outputDirectory);
@@ -427,8 +501,17 @@ internal static class TimelineRenderService
             foreach (var arg in new[] { "-c:v", settings.Encoder,
                 "-b:v", settings.VideoBitrateKbps.ToString(CultureInfo.InvariantCulture) + "k",
                 "-pix_fmt", "yuv420p", "-r", sequence.FramesPerSecond.ToString(),
+                // A two-second GOP permits reasonable seeking and upload playback.
+                "-g", (sequence.FramesPerSecond * 2).ToString(CultureInfo.InvariantCulture),
                 "-t", Number(sequence.DurationSeconds) })
                 info.ArgumentList.Add(arg);
+            if (settings.Encoder == "libx265" ||
+                settings.Encoder.StartsWith("hevc_", StringComparison.Ordinal))
+            {
+                // HEVC in MP4 uses hvc1 for broader Apple/QuickTime support.
+                info.ArgumentList.Add("-tag:v");
+                info.ArgumentList.Add("hvc1");
+            }
 
             if (HasAudio(sequence))
             {
