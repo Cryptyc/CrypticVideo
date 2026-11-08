@@ -2137,7 +2137,7 @@ public partial class MainWindow : Window
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.14 — markers, track locks, ripple/rolling/slip/slide trims, keyboard transport.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.15 — seamless timeline playback and audio-device-synchronised video.");
 
     private void SetPlayButtons()
     {
@@ -2305,17 +2305,9 @@ public partial class MainWindow : Window
         _project.PlayheadSeconds = end;
         UpdateTimecode();
         Timeline.Refresh();
-        var final = _project.Clips.Select(c => c.Start + c.Duration)
-            .DefaultIfEmpty(0).Max();
-        if (end >= final - .001)
-        {
-            PausePlayback();
-            SetStatus("Playback reached the end of the complete timeline.");
-            return;
-        }
-        // The player now owns the entire sequence, including every internal
-        // 60-second FFmpeg window. Audio is one uninterrupted output device,
-        // so this completion callback means we reached the actual end.
+        // The player owns all internal FFmpeg windows. This callback occurs
+        // after the actual audio output clock reaches the sequence end.
+        // Do not restart the player at a window boundary.
         PausePlayback();
         SetStatus("Playback reached the end of the complete timeline.");
     }

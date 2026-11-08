@@ -1,4 +1,4 @@
-# CrypticVideo — advanced timeline editing milestone 0.14.0
+# CrypticVideo — continuous audio-synchronised preview milestone 0.15.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
