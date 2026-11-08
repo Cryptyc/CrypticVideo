@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 6;
+    public const int CurrentVersion = 7;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -67,12 +67,25 @@ internal static class ProjectFileService
                 Markers = seq.Markers.ToList(),
                 AudioTracks = seq.AudioTracks.ToList(),
                 MasterAudio = seq.MasterAudio,
-                Clips = seq.Clips.Select(CaptureClip).ToList()
+                Clips = seq.Clips.Select(clip => CaptureClip(clip, directory)).ToList()
             }).ToList()
         };
     }
 
-    private static ClipEntry CaptureClip(TimelineClip c) => new()
+    private static ColorGrade? PortableGrade(ColorGrade? grade, string directory)
+    {
+        if (grade?.CubeLutPath is not { Length: > 0 } path) return grade;
+        return grade with { CubeLutPath = MakePortablePath(directory, path) };
+    }
+
+    private static ColorGrade? AbsoluteGrade(ColorGrade? grade, string directory)
+    {
+        if (grade?.CubeLutPath is not { Length: > 0 } path) return grade;
+        return grade with { CubeLutPath = Path.GetFullPath(
+            Path.IsPathFullyQualified(path) ? path : Path.Combine(directory, path)) };
+    }
+
+    private static ClipEntry CaptureClip(TimelineClip c, string directory) => new()
     {
         Id = c.Id, Name = c.Name, MediaId = c.MediaId,
         SourceSequenceId = c.SourceSequenceId,
@@ -82,8 +95,11 @@ internal static class ProjectFileService
         RotationDegrees = c.RotationDegrees, Zoom = c.Zoom,
         PositionX = c.PositionX, PositionY = c.PositionY,
         VolumeDb = c.VolumeDb, EffectPreset = c.EffectPreset,
-        Opacity = c.Opacity, Grade = c.Grade,
-        EffectStack = c.EffectStack.ToList(),
+        Opacity = c.Opacity, Grade = PortableGrade(c.Grade, directory),
+        EffectStack = c.EffectStack.Select(effect => effect with
+        {
+            Grade = PortableGrade(effect.Grade, directory)
+        }).ToList(),
         VideoTransition = c.VideoTransition,
         VideoFadeIn = c.VideoFadeIn, VideoFadeOut = c.VideoFadeOut,
         AudioTransition = c.AudioTransition,
@@ -189,7 +205,7 @@ internal static class ProjectFileService
                 };
                 seq.Markers.AddRange(entry.Markers);
                 foreach (var clip in entry.Clips)
-                    seq.Clips.Add(RestoreClip(clip));
+                    seq.Clips.Add(RestoreClip(clip, directory));
                 result.Sequences.Add(seq);
             }
             result.SelectSequence(data.ActiveSequenceId);
@@ -197,13 +213,13 @@ internal static class ProjectFileService
         else
         {
             foreach (var item in data.Clips)
-                result.Clips.Add(RestoreClip(item));
+                result.Clips.Add(RestoreClip(item, directory));
         }
 
         return result;
     }
 
-    private static TimelineClip RestoreClip(ClipEntry item)
+    private static TimelineClip RestoreClip(ClipEntry item, string directory)
     {
         var clip = new TimelineClip
         {
@@ -215,7 +231,7 @@ internal static class ProjectFileService
             IsAudio = item.IsAudio, RotationDegrees = item.RotationDegrees,
             Zoom = item.Zoom, PositionX = item.PositionX, PositionY = item.PositionY,
             VolumeDb = item.VolumeDb, EffectPreset = item.EffectPreset,
-            Opacity = item.Opacity, Grade = item.Grade ?? new ColorGrade(),
+            Opacity = item.Opacity, Grade = AbsoluteGrade(item.Grade, directory) ?? new ColorGrade(),
             VideoTransition = item.VideoTransition,
             VideoFadeIn = item.VideoFadeIn, VideoFadeOut = item.VideoFadeOut,
             AudioTransition = item.AudioTransition,
@@ -224,7 +240,8 @@ internal static class ProjectFileService
         };
         clip.Keyframes.AddRange((item.Keyframes ?? new()).Select(k =>
             new ClipKeyframe(k.Property, k.Time, k.Value, k.Easing)));
-        clip.EffectStack.AddRange(item.EffectStack ?? new List<StackEffect>());
+        clip.EffectStack.AddRange((item.EffectStack ?? new List<StackEffect>()).Select(
+            effect => effect with { Grade = AbsoluteGrade(effect.Grade, directory) }));
         return clip;
     }
 
@@ -238,7 +255,7 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or 3 or 4 or 5 or CurrentVersion))
+        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or CurrentVersion))
             throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1–{CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
