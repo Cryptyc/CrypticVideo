@@ -81,6 +81,7 @@ public partial class TimelineView : Control
     public event Action<int, bool>? TrackSoloChanged;
     public event Action<int, bool>? TrackLockChanged;
     public event Action<TimelineMarker>? MarkerEditRequested;
+    public event Action<string, double>? SequenceClipOpened;
     public event Action<string>? EditRejected;
 
     public TimelineView()
@@ -98,9 +99,28 @@ public partial class TimelineView : Control
         DragDrop.AddDropHandler(this, TimelineDrop);
         DoubleTapped += (_, e) =>
         {
-            if (FindMarker(e.GetPosition(this)) is not { } marker) return;
-            MarkerEditRequested?.Invoke(marker);
-            e.Handled = true;
+            var point = e.GetPosition(this);
+            if (FindMarker(point) is { } marker)
+            {
+                MarkerEditRequested?.Invoke(marker);
+                e.Handled = true;
+                return;
+            }
+            if (Project is null || point.X < HeaderWidth ||
+                point.Y < RulerHeight ||
+                point.Y >= RulerHeight + TrackCount * TrackHeight) return;
+            var track = (int)((point.Y - RulerHeight) / TrackHeight);
+            var clip = Project.Clips.LastOrDefault(c => c.TrackIndex == track &&
+                point.X >= XAt(c.Start) && point.X <= XAt(c.Start + c.Duration));
+            if (clip is { SourceSequenceId: { Length: > 0 } sourceId })
+            {
+                // Open the corresponding source frame, not merely the
+                // last position previously viewed inside that sequence.
+                var sourceTime = Math.Max(0, clip.SourceIn +
+                    TimeAt(point.X) - clip.Start);
+                SequenceClipOpened?.Invoke(sourceId, sourceTime);
+                e.Handled = true;
+            }
         };
     }
 
@@ -179,7 +199,9 @@ public partial class TimelineView : Control
                 var y = RulerHeight + clip.TrackIndex * TrackHeight + 7;
                 var w = Math.Max(2, clip.Duration * Pps);
                 var rect = new Rect(x, y, w, TrackHeight - 14);
-                context.DrawRectangle(clip.IsAudio ? _green : _blue,
+                var nested = !string.IsNullOrEmpty(clip.SourceSequenceId);
+                context.DrawRectangle(nested ? Brush.Parse("#465A82") :
+                        clip.IsAudio ? _green : _blue,
                     _selected.Contains(clip.Id) ? new Pen(_selectionBrush, 2) : new Pen(_border), rect, 5, 5);
 
                 var asset = Project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
@@ -271,15 +293,21 @@ public partial class TimelineView : Control
 
                 if (w > 42)
                 {
-                    var label = clip.Title is { } graphic
-                        ? "T  " + graphic.Text.Split('\n')[0]
-                        : clip.Name;
+                    var label = nested ? "▣  " +
+                        (Project.Sequences.FirstOrDefault(seq =>
+                            seq.Id == clip.SourceSequenceId)?.Name ?? clip.Name) :
+                        clip.Title is { } graphic
+                            ? "T  " + graphic.Text.Split('\n')[0]
+                            : clip.Name;
                     var title = label.Length > 25 ? label[..22] + "…" : label;
                     Label(context, title, x + 8, y + 6, 11, Brushes.White);
                     if (asset is { IsMissing: true })
                         Label(context, "SOURCE OFFLINE", x + 8, y + 31, 10, _waveBright);
                     else if (asset is null && !string.IsNullOrEmpty(clip.MediaId))
                         Label(context, "SOURCE MISSING", x + 8, y + 31, 10, _waveBright);
+                    else if (nested && w > 76)
+                        Label(context, "NESTED SEQUENCE  •  DOUBLE-CLICK TO OPEN",
+                            x + 8, y + 31, 9, Brushes.White);
                     else if (!clip.IsAudio && (w > 76 || asset is null))
                     {
                         var fx = Math.Abs(clip.RotationDegrees) > .001 ||
@@ -1041,6 +1069,14 @@ public partial class TimelineView : Control
                     var asset = Project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
                     if (asset is not null)
                         upper = Math.Min(upper, asset.DurationSeconds - c.SourceIn - c.Duration);
+                    else if (!string.IsNullOrEmpty(clip.SourceSequenceId))
+                    {
+                        var child = Project.Sequences.FirstOrDefault(seq =>
+                            seq.Id == clip.SourceSequenceId);
+                        if (child is not null)
+                            upper = Math.Min(upper,
+                                child.DurationSeconds - c.SourceIn - c.Duration);
+                    }
                 }
                 if (!double.IsFinite(upper)) upper = 3600;
                 upper = Math.Max(lower, upper);

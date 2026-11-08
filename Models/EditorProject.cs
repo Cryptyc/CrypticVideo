@@ -202,6 +202,8 @@ public sealed class TimelineClip
     public string Id { get; init; } = Guid.NewGuid().ToString("N");
     public string Name { get; init; } = "";
     public string MediaId { get; init; } = "";
+    /// <summary>A sequence reference is independent of MediaId and Title.</summary>
+    public string? SourceSequenceId { get; init; }
     public int TrackIndex { get; set; }
     public double Start { get; set; }
     public double Duration { get; set; }
@@ -318,7 +320,8 @@ public sealed class TimelineClip
     {
         var copy = new TimelineClip
         {
-            Name = Name, MediaId = MediaId, TrackIndex = TrackIndex,
+            Name = Name, MediaId = MediaId, SourceSequenceId = SourceSequenceId,
+            TrackIndex = TrackIndex,
             Start = start, Duration = duration, SourceIn = sourceIn, IsAudio = IsAudio,
             LinkGroupId = LinkGroupId, Title = Title,
             RotationDegrees = RotationDegrees, Zoom = Zoom,
@@ -359,20 +362,182 @@ public sealed class TimelineClip
 /// <summary>A named, frame-aligned sequence marker.</summary>
 public sealed record TimelineMarker(string Id, double Time, string Name);
 
-public sealed class EditorProject
+/// <summary>
+/// A named timeline with its own edits, mixer, markers, playhead and zoom.
+/// Media stays shared at project scope. Sequence IDs remain stable on rename.
+/// </summary>
+public sealed class EditorSequence
 {
-    public ObservableCollection<MediaAsset> Media { get; } = new();
+    public string Id { get; init; } = Guid.NewGuid().ToString("N");
+    public string Name { get; set; } = "Sequence";
     public ObservableCollection<TimelineClip> Clips { get; } = new();
     public double PlayheadSeconds { get; set; }
     public double ZoomPixelsPerSecond { get; set; } = 24;
-    public int FrameRate { get; } = 30;
-    public string ProjectName { get; set; } = "Untitled Project";
-    /// <summary>Locks prevent mutations to clips on the corresponding track.</summary>
     public bool[] LockedTracks { get; set; } = new bool[5];
     public List<TimelineMarker> Markers { get; } = new();
     public AudioTrackSettings[] AudioTracks { get; set; } =
         Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToArray();
     public MasterAudioSettings MasterAudio { get; set; } = new();
+
+    public double DurationSeconds => Clips.Select(clip => clip.Start + clip.Duration)
+        .DefaultIfEmpty(0).Max();
+
+    public override string ToString() => Name;
+}
+
+public sealed class EditorProject
+{
+    public ObservableCollection<MediaAsset> Media { get; } = new();
+    public ObservableCollection<EditorSequence> Sequences { get; } = new();
+
+    private string _activeSequenceId = "";
+    public string ActiveSequenceId => _activeSequenceId;
+    public EditorSequence ActiveSequence => Sequences.First(seq => seq.Id == _activeSequenceId);
+
+    public EditorProject()
+    {
+        var first = new EditorSequence { Name = "Sequence 01" };
+        Sequences.Add(first);
+        _activeSequenceId = first.Id;
+    }
+
+    public EditorSequence CreateSequence(string name)
+    {
+        if (Sequences.Count >= 128)
+            throw new InvalidOperationException("A project supports at most 128 sequences.");
+        name = name.Trim();
+        if (name.Length is < 1 or > 128)
+            throw new ArgumentException("Sequence names must be 1–128 characters.", nameof(name));
+        var sequence = new EditorSequence { Name = name };
+        Sequences.Add(sequence);
+        return sequence;
+    }
+
+    public void SelectSequence(string id)
+    {
+        if (!Sequences.Any(seq => seq.Id == id))
+            throw new ArgumentException("Unknown sequence ID.", nameof(id));
+        _activeSequenceId = id;
+    }
+
+    /// <summary>
+    /// A reference from the destination to the source is forbidden if the
+    /// source already depends on the destination. This guards direct and
+    /// indirect cycles before they reach the recursive FFmpeg graph.
+    /// </summary>
+    public bool CanNest(string sourceId, string destinationId)
+    {
+        if (!Sequences.Any(s => s.Id == sourceId) ||
+            !Sequences.Any(s => s.Id == destinationId) ||
+            sourceId == destinationId)
+            return false;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        bool ReachesDestination(string id)
+        {
+            if (id == destinationId) return true;
+            if (!seen.Add(id)) return false;
+            var sequence = Sequences.FirstOrDefault(s => s.Id == id);
+            return sequence is not null && sequence.Clips.Any(c =>
+                !string.IsNullOrEmpty(c.SourceSequenceId) &&
+                ReachesDestination(c.SourceSequenceId!));
+        }
+        return !ReachesDestination(sourceId);
+    }
+
+    private bool SequenceHasAudio(EditorSequence sequence)
+    {
+        // A source can carry audio as an explicit A1/A2 clip, as embedded
+        // unlinked audio in a video asset, or through another nested clip.
+        return sequence.Clips.Any(clip =>
+            clip.IsAudio ||
+            (!string.IsNullOrEmpty(clip.MediaId) &&
+             Media.Any(asset => asset.Id == clip.MediaId && asset.HasAudio) &&
+             (string.IsNullOrEmpty(clip.LinkGroupId) ||
+              !sequence.Clips.Any(other => other.IsAudio &&
+                  other.LinkGroupId == clip.LinkGroupId))) ||
+            (!string.IsNullOrEmpty(clip.SourceSequenceId) &&
+             Sequences.FirstOrDefault(child =>
+                 child.Id == clip.SourceSequenceId) is { } nested &&
+             SequenceHasAudio(nested)));
+    }
+
+    public TimelineClip AddSequenceToTimeline(EditorSequence source,
+        int track = 2, double? start = null)
+    {
+        if (track is < 0 or > 4 || LockedTracks[track])
+            throw new InvalidOperationException("Choose an unlocked video or audio track.");
+        if (!CanNest(source.Id, ActiveSequenceId))
+            throw new InvalidOperationException("Nesting this sequence would create a cycle.");
+        var duration = source.DurationSeconds;
+        if (!double.IsFinite(duration) || duration <= 0)
+            throw new InvalidOperationException("Add clips to the source sequence before nesting it.");
+
+        var hasAudio = SequenceHasAudio(source);
+        if (track < 3 && !source.Clips.Any(clip => !clip.IsAudio))
+            throw new InvalidOperationException("The source sequence has no video.");
+        if (track >= 3 && !hasAudio)
+            throw new InvalidOperationException("The source sequence contains no audio track clips.");
+        if (track < 3 && hasAudio && LockedTracks[track == 2 ? 4 : 3])
+            throw new InvalidOperationException("Unlock the paired audio track before nesting.");
+
+        var at = start ?? Clips.Where(c => c.TrackIndex == track)
+            .Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max();
+        if (!double.IsFinite(at)) throw new ArgumentOutOfRangeException(nameof(start));
+        at = Math.Round(Math.Max(0, at) * FrameRate,
+            MidpointRounding.AwayFromZero) / FrameRate;
+
+        var group = track < 3 && hasAudio ? Guid.NewGuid().ToString("N") : "";
+        var clip = new TimelineClip
+        {
+            Name = source.Name,
+            SourceSequenceId = source.Id,
+            TrackIndex = track, Start = at, Duration = duration,
+            IsAudio = track >= 3, LinkGroupId = group
+        };
+        Clips.Add(clip);
+        if (track < 3 && hasAudio)
+        {
+            Clips.Add(new TimelineClip
+            {
+                Name = source.Name + " (audio)", SourceSequenceId = source.Id,
+                TrackIndex = track == 2 ? 4 : 3, Start = at, Duration = duration,
+                IsAudio = true, LinkGroupId = group
+            });
+        }
+        return clip;
+    }
+
+    // Compatibility facade: all existing timeline, editing and playback
+    // services work against whichever sequence is currently active.
+    public ObservableCollection<TimelineClip> Clips => ActiveSequence.Clips;
+    public double PlayheadSeconds
+    {
+        get => ActiveSequence.PlayheadSeconds;
+        set => ActiveSequence.PlayheadSeconds = value;
+    }
+    public double ZoomPixelsPerSecond
+    {
+        get => ActiveSequence.ZoomPixelsPerSecond;
+        set => ActiveSequence.ZoomPixelsPerSecond = value;
+    }
+    public int FrameRate => 30;
+    public string ProjectName { get; set; } = "Untitled Project";
+    public bool[] LockedTracks
+    {
+        get => ActiveSequence.LockedTracks;
+        set => ActiveSequence.LockedTracks = value;
+    }
+    public List<TimelineMarker> Markers => ActiveSequence.Markers;
+    public AudioTrackSettings[] AudioTracks
+    {
+        get => ActiveSequence.AudioTracks;
+        set => ActiveSequence.AudioTracks = value;
+    }
+    public MasterAudioSettings MasterAudio
+    {
+        get => ActiveSequence.MasterAudio;
+        set => ActiveSequence.MasterAudio = value;
+    }
 
     public void AddImportedMedia(MediaAsset asset)
     {

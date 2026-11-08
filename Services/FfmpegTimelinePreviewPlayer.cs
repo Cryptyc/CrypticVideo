@@ -136,7 +136,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         })
             info.ArgumentList.Add(arg);
 
-        foreach (var clip in slice.Clips)
+        foreach (var clip in TimelineNestedGraph.LeafInputs(slice))
         {
             // Preview only: the video renderer can read the time-aligned
             // low-resolution proxy. The separate audio mixer always opens
@@ -205,6 +205,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         var frameWindow = TimelinePreviewGraph.Slice(sequence, position, 1.0 / Fps);
         var tryHardware = mode == PreviewDecodeMode.Auto &&
             OperatingSystem.IsWindows() &&
+            !frameWindow.Clips.Any(c => c.NestedSequence is not null) &&
             !frameWindow.Clips.Any(c => !c.IsAudio &&
                 (c.PreviewVideoPath is not null || c.IsStillImage)) &&
             frameWindow.Clips.Any(c => !c.IsAudio) &&

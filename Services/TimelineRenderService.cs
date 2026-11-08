@@ -14,7 +14,8 @@ internal sealed record RenderClip(
     AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut,
     double VideoFadeLead = 0, double? VideoFadeOutAt = null,
     double AudioFadeLead = 0, double? AudioFadeOutAt = null,
-    string? PreviewVideoPath = null, bool IsStillImage = false);
+    string? PreviewVideoPath = null, bool IsStillImage = false,
+    RenderSequence? NestedSequence = null);
 
 /// <summary>
 /// Immutable edit snapshot. Rendering must not chase live timeline objects
@@ -66,69 +67,108 @@ internal static class TimelineRenderService
         ("hevc_mf", "H.265 / HEVC — Windows Media Foundation")
     };
 
-    public static RenderSequence Capture(EditorProject project)
+    public static RenderSequence Capture(EditorProject project) =>
+        CaptureSequence(project, project.ActiveSequence, new HashSet<string>(StringComparer.Ordinal));
+
+    private static RenderSequence CaptureSequence(EditorProject project,
+        EditorSequence sequence, HashSet<string> visiting)
     {
-        if (project.Clips.Count == 0)
-            throw new InvalidOperationException("Add media to the timeline before exporting.");
-
-        var assets = project.Media.ToDictionary(m => m.Id, StringComparer.Ordinal);
-        var clips = new List<RenderClip>();
-
-        foreach (var clip in project.Clips)
+        if (!visiting.Add(sequence.Id))
+            throw new InvalidOperationException("A nested sequence reference cycle was found.");
+        try
         {
-            if (!double.IsFinite(clip.Start) || clip.Start < 0 ||
-                !double.IsFinite(clip.Duration) || clip.Duration <= 0 ||
-                !double.IsFinite(clip.SourceIn) || clip.SourceIn < 0)
-                throw new InvalidOperationException($"Clip '{clip.Name}' has invalid timing.");
+            if (sequence.Clips.Count == 0)
+                throw new InvalidOperationException(
+                    $"Add media to sequence '{sequence.Name}' before rendering.");
 
-            MediaAsset? asset = null;
-            string source;
-            bool still;
-            if (clip.Title is { } title)
+            var assets = project.Media.ToDictionary(m => m.Id, StringComparer.Ordinal);
+            var clips = new List<RenderClip>();
+            foreach (var clip in sequence.Clips)
             {
-                if (clip.IsAudio || clip.TrackIndex >= 3 || clip.MediaId.Length != 0)
-                    throw new InvalidOperationException("Titles must be on a video track without a media ID.");
-                source = GraphicOverlayService.GetOrCreateTitle(title);
-                still = true;
-            }
-            else
-            {
-                if (!assets.TryGetValue(clip.MediaId, out asset))
-                    throw new InvalidOperationException(
-                        $"'{clip.Name}' has no imported media source. Remove demo clips before exporting.");
-                if (!File.Exists(asset.FilePath))
-                    throw new FileNotFoundException(
-                        $"Source media '{asset.Name}' is offline. Relink it before exporting.",
-                        asset.FilePath);
-                still = asset.IsStillImage;
-                if (!still && clip.SourceIn + clip.Duration > asset.DurationSeconds + .05)
-                    throw new InvalidOperationException(
-                        $"Clip '{clip.Name}' extends outside its source media. Trim or relink it.");
-                if (clip.IsAudio && !asset.HasAudio || !clip.IsAudio && !asset.HasVideo)
-                    throw new InvalidOperationException(
-                        $"Clip '{clip.Name}' has an incompatible media stream.");
-                source = Path.GetFullPath(asset.FilePath);
+                if (!double.IsFinite(clip.Start) || clip.Start < 0 ||
+                    !double.IsFinite(clip.Duration) || clip.Duration <= 0 ||
+                    !double.IsFinite(clip.SourceIn) || clip.SourceIn < 0)
+                    throw new InvalidOperationException($"Clip '{clip.Name}' has invalid timing.");
+
+                MediaAsset? asset = null;
+                RenderSequence? nested = null;
+                string source;
+                bool still;
+                bool hasAudio;
+                if (!string.IsNullOrEmpty(clip.SourceSequenceId))
+                {
+                    var child = project.Sequences.FirstOrDefault(seq =>
+                        seq.Id == clip.SourceSequenceId) ??
+                        throw new InvalidOperationException(
+                            $"Clip '{clip.Name}' references a deleted sequence.");
+                    nested = CaptureSequence(project, child, visiting);
+                    if (clip.SourceIn + clip.Duration > nested.DurationSeconds + .05)
+                        throw new InvalidOperationException(
+                            $"Nested clip '{clip.Name}' exceeds sequence '{child.Name}'. " +
+                            "Trim the reference clip or restore the source sequence duration.");
+                    source = "";
+                    still = false;
+                    hasAudio = HasAudio(nested);
+                    if (clip.IsAudio && !hasAudio)
+                        throw new InvalidOperationException(
+                            $"Sequence '{child.Name}' contains no audio for '{clip.Name}'.");
+                }
+                else if (clip.Title is { } title)
+                {
+                    if (clip.IsAudio || clip.TrackIndex >= 3 || clip.MediaId.Length != 0)
+                        throw new InvalidOperationException(
+                            "Titles must be on a video track without a media ID.");
+                    source = GraphicOverlayService.GetOrCreateTitle(title);
+                    still = true;
+                    hasAudio = false;
+                }
+                else
+                {
+                    if (!assets.TryGetValue(clip.MediaId, out asset))
+                        throw new InvalidOperationException(
+                            $"'{clip.Name}' has no imported media source. Remove demo clips before exporting.");
+                    if (!File.Exists(asset.FilePath))
+                        throw new FileNotFoundException(
+                            $"Source media '{asset.Name}' is offline. Relink it before exporting.",
+                            asset.FilePath);
+                    still = asset.IsStillImage;
+                    if (!still && clip.SourceIn + clip.Duration > asset.DurationSeconds + .05)
+                        throw new InvalidOperationException(
+                            $"Clip '{clip.Name}' extends outside its source media. Trim or relink it.");
+                    if (clip.IsAudio && !asset.HasAudio || !clip.IsAudio && !asset.HasVideo)
+                        throw new InvalidOperationException(
+                            $"Clip '{clip.Name}' has an incompatible media stream.");
+                    source = Path.GetFullPath(asset.FilePath);
+                    hasAudio = asset.HasAudio;
+                }
+
+                clips.Add(new RenderClip(clip.Name, source,
+                    clip.TrackIndex, clip.Start, clip.Duration,
+                    still ? 0 : clip.SourceIn,
+                    clip.GetEffects(), clip.IsAudio, hasAudio,
+                    clip.LinkGroupId, clip.Keyframes.ToArray(),
+                    clip.VideoTransition, clip.VideoFadeIn, clip.VideoFadeOut,
+                    clip.AudioTransition, clip.AudioFadeIn, clip.AudioFadeOut,
+                    IsStillImage: still, NestedSequence: nested));
             }
 
-            clips.Add(new RenderClip(clip.Name, source,
-                clip.TrackIndex, clip.Start, clip.Duration,
-                still ? 0 : clip.SourceIn,
-                clip.GetEffects(), clip.IsAudio, asset?.HasAudio ?? false,
-                clip.LinkGroupId, clip.Keyframes.ToArray(),
-                clip.VideoTransition, clip.VideoFadeIn, clip.VideoFadeOut,
-                clip.AudioTransition, clip.AudioFadeIn, clip.AudioFadeOut,
-                IsStillImage: still));
+            var duration = clips.Max(c => c.Start + c.Duration);
+            if (!double.IsFinite(duration) || duration <= 0 || duration > 24 * 3600)
+                throw new InvalidOperationException(
+                    "Timeline duration must be between 0 and 24 hours.");
+            var render = new RenderSequence(clips.ToArray(), duration, project.FrameRate,
+                sequence.AudioTracks.ToArray(), sequence.MasterAudio);
+            var sources = TimelineNestedGraph.LeafInputs(render);
+            if (sources.Count > MaxInputs)
+                throw new InvalidOperationException(
+                    $"Rendering {sequence.Name} needs {sources.Count} media inputs; " +
+                    $"the renderer supports at most {MaxInputs}.");
+            return render;
         }
-
-        if (clips.Count > MaxInputs)
-            throw new InvalidOperationException(
-                $"This export has {clips.Count} clips. The current renderer supports up to {MaxInputs} media inputs.");
-
-        var duration = clips.Max(c => c.Start + c.Duration);
-        if (!double.IsFinite(duration) || duration <= 0 || duration > 24 * 3600)
-            throw new InvalidOperationException("Timeline export duration must be between 0 and 24 hours.");
-        return new RenderSequence(clips.ToArray(), duration, project.FrameRate,
-            project.AudioTracks.ToArray(), project.MasterAudio);
+        finally
+        {
+            visiting.Remove(sequence.Id);
+        }
     }
 
     public static async Task<IReadOnlyList<ExportEncoder>> DetectEncodersAsync(
@@ -191,13 +231,27 @@ internal static class TimelineRenderService
         if (!Path.GetExtension(settings.Destination).Equals(".mp4", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("The output must be an .mp4 file.");
         var output = Path.GetFullPath(settings.Destination);
-        if (sequence.Clips.Any(c => string.Equals(
+        // Nested sequences have no direct SourcePath. Inspect ALL real leaf
+        // inputs so exporting a parent cannot overwrite media used inside
+        // one of its descendants.
+        if (TimelineNestedGraph.LeafInputs(sequence).Any(c => string.Equals(
                 c.SourcePath, output, StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("Cannot export over a source video or audio file.");
     }
 
     /// <summary>Uses a filter-script file to avoid Windows' command-line limit.</summary>
     public static string BuildFilterGraph(RenderSequence sequence, ExportSettings settings,
+        bool includeVideo = true, bool includeAudio = true,
+        bool padAudio = false, bool hardwareVideo = false)
+    {
+        if (sequence.Clips.Any(c => c.NestedSequence is not null))
+            return TimelineNestedGraph.Build(sequence, settings, includeVideo,
+                includeAudio, padAudio, hardwareVideo);
+        return BuildPlainFilterGraph(sequence, settings, includeVideo,
+            includeAudio, padAudio, hardwareVideo);
+    }
+
+    internal static string BuildPlainFilterGraph(RenderSequence sequence, ExportSettings settings,
         bool includeVideo = true, bool includeAudio = true,
         bool padAudio = false, bool hardwareVideo = false)
     {
@@ -470,7 +524,7 @@ internal static class TimelineRenderService
 
             // Each clip is its own input. Pre-input seek/limit prevents reading
             // the full source for a trim late in a long recording.
-            foreach (var clip in sequence.Clips)
+            foreach (var clip in TimelineNestedGraph.LeafInputs(sequence))
             {
                 if (clip.IsStillImage)
                 {

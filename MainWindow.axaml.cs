@@ -22,7 +22,7 @@ namespace CrypticVideo;
 public partial class MainWindow : Window
 {
     private EditorProject _project = new();
-    private readonly TimelineEditHistory _editHistory = new();
+    private TimelineEditHistory _editHistory = new();
     private TimelineState? _pendingEdit;
     private TimelineClipState[] _clipClipboard = Array.Empty<TimelineClipState>();
     private bool _replayingEdit;
@@ -168,6 +168,7 @@ public partial class MainWindow : Window
             UpdateTrackMix(track, settings => settings with { Solo = value });
         Timeline.TrackLockChanged += ToggleTrackLock;
         Timeline.MarkerEditRequested += marker => _ = RenameMarkerAsync(marker);
+        Timeline.SequenceClipOpened += OpenNestedSequence;
         Timeline.EditRejected += SetStatus;
         _reverseTimer.Tick += (_, _) => AdvanceReverseShuttle();
         _compositePlayer.BackendChanged += (generation, backend, fallbackReason) =>
@@ -180,6 +181,7 @@ public partial class MainWindow : Window
         Timeline.EffectDropped += OnTimelineEffectDropped;
         DockAll();
         UpdateEffectsWorkspaceButtons();
+        RefreshSequencePicker();
         Timeline.Refresh();
         UpdateTimelineViewport();
         UpdateTimecode();
@@ -257,7 +259,7 @@ public partial class MainWindow : Window
         var name = _project.ProjectName;
         var marker = _dirty ? " *" : "";
         Title = $"CrypticVideo — {name}{marker}";
-        ProjectTitleLabel.Text = $"{name}{marker}  /  EDIT";
+        ProjectTitleLabel.Text = $"{name}{marker}  /  {_project.ActiveSequence.Name}";
     }
 
     private static FilePickerFileType ProjectPickerType() =>
@@ -423,6 +425,8 @@ public partial class MainWindow : Window
         _effectHistoryTimer.Stop();
         _pendingEdit = null;
         _editHistory.Clear();
+        _sequenceHistories.Clear();
+        _editHistory = new TimelineEditHistory();
         _clipClipboard = Array.Empty<TimelineClipState>();
         _loadingProject = true;
         try
@@ -445,6 +449,7 @@ public partial class MainWindow : Window
             WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(Math.Clamp(leftWidth, 150, 1200));
             WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(Math.Clamp(rightWidth, 150, 1200));
             DockAll();
+            RefreshSequencePicker();
             RefreshMediaBin();
             Timeline.Refresh();
             UpdateInspector();
@@ -761,6 +766,13 @@ public partial class MainWindow : Window
             !_project.Media.Any(m => m.Id == clip.MediaId)))
         {
             SetStatus("Copied source media is not available in this project.");
+            return;
+        }
+        if (_clipClipboard.Any(clip =>
+            !string.IsNullOrEmpty(clip.SourceSequenceId) &&
+            !_project.CanNest(clip.SourceSequenceId, _project.ActiveSequenceId)))
+        {
+            SetStatus("Cannot paste a nested clip that would create a reference cycle.");
             return;
         }
 
@@ -1817,7 +1829,8 @@ public partial class MainWindow : Window
         if (_videoEffectsSection is not null)
             _videoEffectsSection.IsVisible = clip is { IsAudio: false };
         if (_audioEffectsSection is not null)
-            _audioEffectsSection.IsVisible = clip is not null && (asset?.HasAudio ?? false);
+            _audioEffectsSection.IsVisible = clip is not null &&
+            (clip.IsAudio || (asset?.HasAudio ?? false));
         var clipUnlocked = clip is not null && !_project.LockedTracks[clip.TrackIndex];
         if (_titleEffectsSection is not null) _titleEffectsSection.IsEnabled = clipUnlocked;
         if (_videoEffectsSection is not null) _videoEffectsSection.IsEnabled = clipUnlocked;
@@ -2181,7 +2194,7 @@ public partial class MainWindow : Window
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.20 — high-contrast dark controls, readable inspector and clear focus states.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.21 — named sequences and live nested timeline composition.");
 
     private void SetPlayButtons()
     {
@@ -2231,13 +2244,18 @@ public partial class MainWindow : Window
         }
         if (paths.Count == 0) return source;
 
-        return source with
+        // Proxy substitution must traverse nested sequences too; their
+        // leaf inputs remain ordinary media files in the shared project.
+        RenderSequence WithProxies(RenderSequence sequence) => sequence with
         {
-            Clips = source.Clips.Select(clip =>
-                !clip.IsAudio && paths.TryGetValue(clip.SourcePath, out var proxy)
-                    ? clip with { PreviewVideoPath = proxy }
-                    : clip).ToArray()
+            Clips = sequence.Clips.Select(clip =>
+                clip.NestedSequence is { } child
+                    ? clip with { NestedSequence = WithProxies(child) }
+                    : !clip.IsAudio && paths.TryGetValue(clip.SourcePath, out var proxy)
+                        ? clip with { PreviewVideoPath = proxy }
+                        : clip).ToArray()
         };
+        return WithProxies(source);
     }
 
     private void UpdateProxyButton()

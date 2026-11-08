@@ -52,10 +52,16 @@ internal static class TimelinePreviewGraph
                 (original.IsAudio || string.IsNullOrEmpty(original.LinkGroupId) ||
                  !sequence.Clips.Any(c => c.IsAudio &&
                     c.LinkGroupId == original.LinkGroupId));
+            // Seek each nested sequence to its visible source window rather
+            // than compositing the entire child timeline for one preview.
+            var nested = original.NestedSequence is null ? null :
+                Slice(original.NestedSequence, original.SourceIn + skipped, length);
             clips.Add(original with
             {
                 Start = begin - start,
-                SourceIn = original.IsStillImage ? 0 : original.SourceIn + skipped,
+                SourceIn = nested is not null || original.IsStillImage
+                    ? 0 : original.SourceIn + skipped,
+                NestedSequence = nested,
                 Duration = length,
                 HasAudio = audioFromVideo,
                 Keyframes = frames,

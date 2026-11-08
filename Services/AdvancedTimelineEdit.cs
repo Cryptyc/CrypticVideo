@@ -81,6 +81,13 @@ internal sealed class AdvancedTimelineEdit
 
         double ExtendRight(Baseline c)
         {
+            if (!string.IsNullOrEmpty(c.Clip.SourceSequenceId))
+            {
+                var source = project.Sequences.FirstOrDefault(s =>
+                    s.Id == c.Clip.SourceSequenceId);
+                return source is null ? 0 :
+                    Math.Max(0, source.DurationSeconds - c.SourceIn - c.Duration);
+            }
             var asset = project.Media.FirstOrDefault(m => m.Id == c.Clip.MediaId);
             return asset is null || asset.IsStillImage
                 ? 24 * 3600

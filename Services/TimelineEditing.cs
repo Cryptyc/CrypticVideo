@@ -247,7 +247,8 @@ internal static class TimelineEditing
 
 /// <summary>Value snapshot rather than references to mutable timeline clips.</summary>
 internal sealed record TimelineClipState(
-    string Id, string Name, string MediaId, string LinkGroupId, int TrackIndex,
+    string Id, string Name, string MediaId, string? SourceSequenceId,
+    string LinkGroupId, int TrackIndex,
     double Start, double Duration, double SourceIn, bool IsAudio,
     double RotationDegrees, double Zoom, double PositionX, double PositionY, double VolumeDb,
     ClipEffectPreset EffectPreset, double Opacity, ColorGrade Grade,
@@ -256,7 +257,8 @@ internal sealed record TimelineClipState(
     string KeyframesJson, TitleGraphic? Title)
 {
     public static TimelineClipState Capture(TimelineClip c) => new(
-        c.Id, c.Name, c.MediaId, c.LinkGroupId, c.TrackIndex, c.Start,
+        c.Id, c.Name, c.MediaId, c.SourceSequenceId, c.LinkGroupId,
+        c.TrackIndex, c.Start,
         c.Duration, c.SourceIn, c.IsAudio, c.RotationDegrees,
         c.Zoom, c.PositionX, c.PositionY, c.VolumeDb,
         c.EffectPreset, c.Opacity, c.Grade, c.VideoTransition, c.VideoFadeIn, c.VideoFadeOut,
@@ -268,7 +270,8 @@ internal sealed record TimelineClipState(
     {
         var clip = new TimelineClip
         {
-            Id = Id, Name = Name, MediaId = MediaId, LinkGroupId = LinkGroupId,
+            Id = Id, Name = Name, MediaId = MediaId,
+            SourceSequenceId = SourceSequenceId, LinkGroupId = LinkGroupId,
             TrackIndex = TrackIndex, Start = Start, Duration = Duration, SourceIn = SourceIn,
             IsAudio = IsAudio, RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,

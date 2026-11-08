@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 4;
+    public const int CurrentVersion = 5;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -55,39 +55,44 @@ internal static class ProjectFileService
                 Height = m.Height,
                 FramesPerSecond = m.FramesPerSecond
             }).ToList(),
-            Clips = project.Clips.Select(c => new ClipEntry
+            // The legacy top-level Clips field is retained for compatibility.
+            // Version 5 stores the complete collection in Sequences instead.
+            ActiveSequenceId = project.ActiveSequenceId,
+            Sequences = project.Sequences.Select(seq => new SequenceEntry
             {
-                Id = c.Id,
-                Name = c.Name,
-                MediaId = c.MediaId,
-                LinkGroupId = c.LinkGroupId,
-                TrackIndex = c.TrackIndex,
-                Start = c.Start,
-                Duration = c.Duration,
-                SourceIn = c.SourceIn,
-                IsAudio = c.IsAudio,
-                RotationDegrees = c.RotationDegrees,
-                Zoom = c.Zoom,
-                PositionX = c.PositionX,
-                PositionY = c.PositionY,
-                VolumeDb = c.VolumeDb,
-                EffectPreset = c.EffectPreset,
-                Opacity = c.Opacity,
-                Grade = c.Grade,
-                VideoTransition = c.VideoTransition,
-                VideoFadeIn = c.VideoFadeIn,
-                VideoFadeOut = c.VideoFadeOut,
-                AudioTransition = c.AudioTransition,
-                AudioFadeIn = c.AudioFadeIn,
-                AudioFadeOut = c.AudioFadeOut,
-                Title = c.Title,
-                Keyframes = c.Keyframes.Select(k => new KeyframeEntry
-                {
-                    Property = k.Property, Time = k.Time, Value = k.Value, Easing = k.Easing
-                }).ToList()
+                Id = seq.Id, Name = seq.Name,
+                PlayheadSeconds = seq.PlayheadSeconds,
+                ZoomPixelsPerSecond = seq.ZoomPixelsPerSecond,
+                LockedTracks = seq.LockedTracks.ToArray(),
+                Markers = seq.Markers.ToList(),
+                AudioTracks = seq.AudioTracks.ToList(),
+                MasterAudio = seq.MasterAudio,
+                Clips = seq.Clips.Select(CaptureClip).ToList()
             }).ToList()
         };
     }
+
+    private static ClipEntry CaptureClip(TimelineClip c) => new()
+    {
+        Id = c.Id, Name = c.Name, MediaId = c.MediaId,
+        SourceSequenceId = c.SourceSequenceId,
+        LinkGroupId = c.LinkGroupId,
+        TrackIndex = c.TrackIndex, Start = c.Start, Duration = c.Duration,
+        SourceIn = c.SourceIn, IsAudio = c.IsAudio,
+        RotationDegrees = c.RotationDegrees, Zoom = c.Zoom,
+        PositionX = c.PositionX, PositionY = c.PositionY,
+        VolumeDb = c.VolumeDb, EffectPreset = c.EffectPreset,
+        Opacity = c.Opacity, Grade = c.Grade,
+        VideoTransition = c.VideoTransition,
+        VideoFadeIn = c.VideoFadeIn, VideoFadeOut = c.VideoFadeOut,
+        AudioTransition = c.AudioTransition,
+        AudioFadeIn = c.AudioFadeIn, AudioFadeOut = c.AudioFadeOut,
+        Title = c.Title,
+        Keyframes = c.Keyframes.Select(k => new KeyframeEntry
+        {
+            Property = k.Property, Time = k.Time, Value = k.Value, Easing = k.Easing
+        }).ToList()
+    };
 
     public static async Task SaveAsync(ProjectFile project, string path,
         CancellationToken token = default)
@@ -165,41 +170,60 @@ internal static class ProjectFileService
                 FramesPerSecond = item.FramesPerSecond
             });
 
-        foreach (var item in data.Clips)
+        if (data.Version == CurrentVersion)
         {
-            var clip = new TimelineClip
+            // Restore all timelines before selecting one, including inactive
+            // sequences. Legacy projects retain their single timeline.
+            result.Sequences.Clear();
+            foreach (var entry in data.Sequences)
             {
-                Id = item.Id,
-                Name = item.Name,
-                MediaId = item.MediaId,
-                LinkGroupId = item.LinkGroupId ?? "",
-                TrackIndex = item.TrackIndex,
-                Start = item.Start,
-                Duration = item.Duration,
-                SourceIn = item.SourceIn,
-                IsAudio = item.IsAudio,
-                RotationDegrees = item.RotationDegrees,
-                Zoom = item.Zoom,
-                PositionX = item.PositionX,
-                PositionY = item.PositionY,
-                VolumeDb = item.VolumeDb,
-                EffectPreset = item.EffectPreset,
-                Opacity = item.Opacity,
-                Grade = item.Grade ?? new ColorGrade(),
-                VideoTransition = item.VideoTransition,
-                VideoFadeIn = item.VideoFadeIn,
-                VideoFadeOut = item.VideoFadeOut,
-                AudioTransition = item.AudioTransition,
-                AudioFadeIn = item.AudioFadeIn,
-                AudioFadeOut = item.AudioFadeOut,
-                Title = item.Title
-            };
-            clip.Keyframes.AddRange((item.Keyframes ?? new()).Select(k =>
-                new ClipKeyframe(k.Property, k.Time, k.Value, k.Easing)));
-            result.Clips.Add(clip);
+                var seq = new EditorSequence
+                {
+                    Id = entry.Id, Name = entry.Name,
+                    PlayheadSeconds = entry.PlayheadSeconds,
+                    ZoomPixelsPerSecond = entry.ZoomPixelsPerSecond,
+                    LockedTracks = entry.LockedTracks.ToArray(),
+                    AudioTracks = entry.AudioTracks.ToArray(),
+                    MasterAudio = entry.MasterAudio
+                };
+                seq.Markers.AddRange(entry.Markers);
+                foreach (var clip in entry.Clips)
+                    seq.Clips.Add(RestoreClip(clip));
+                result.Sequences.Add(seq);
+            }
+            result.SelectSequence(data.ActiveSequenceId);
+        }
+        else
+        {
+            foreach (var item in data.Clips)
+                result.Clips.Add(RestoreClip(item));
         }
 
         return result;
+    }
+
+    private static TimelineClip RestoreClip(ClipEntry item)
+    {
+        var clip = new TimelineClip
+        {
+            Id = item.Id, Name = item.Name, MediaId = item.MediaId,
+            SourceSequenceId = item.SourceSequenceId,
+            LinkGroupId = item.LinkGroupId ?? "",
+            TrackIndex = item.TrackIndex,
+            Start = item.Start, Duration = item.Duration, SourceIn = item.SourceIn,
+            IsAudio = item.IsAudio, RotationDegrees = item.RotationDegrees,
+            Zoom = item.Zoom, PositionX = item.PositionX, PositionY = item.PositionY,
+            VolumeDb = item.VolumeDb, EffectPreset = item.EffectPreset,
+            Opacity = item.Opacity, Grade = item.Grade ?? new ColorGrade(),
+            VideoTransition = item.VideoTransition,
+            VideoFadeIn = item.VideoFadeIn, VideoFadeOut = item.VideoFadeOut,
+            AudioTransition = item.AudioTransition,
+            AudioFadeIn = item.AudioFadeIn, AudioFadeOut = item.AudioFadeOut,
+            Title = item.Title
+        };
+        clip.Keyframes.AddRange((item.Keyframes ?? new()).Select(k =>
+            new ClipKeyframe(k.Property, k.Time, k.Value, k.Easing)));
+        return clip;
     }
 
     private static string MakePortablePath(string projectDirectory, string mediaPath)
@@ -212,11 +236,51 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or 3 or CurrentVersion))
-            throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1, 2, 3 or {CurrentVersion}.");
+        if (data.Version is not (1 or 2 or 3 or 4 or CurrentVersion))
+            throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1–{CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
-        if (data.Media.Count > 20000 || data.Clips.Count > 100000)
+        var sequenceFiles = data.Version == CurrentVersion ? data.Sequences : new List<SequenceEntry>();
+        if (sequenceFiles is null)
+            throw new InvalidDataException("Project sequences are missing.");
+        if (data.Version == CurrentVersion)
+        {
+            if (sequenceFiles.Count is < 1 or > 128 ||
+                string.IsNullOrEmpty(data.ActiveSequenceId) ||
+                sequenceFiles.Any(seq => seq is null ||
+                    string.IsNullOrWhiteSpace(seq.Id) || seq.Id.Length > 128 ||
+                    string.IsNullOrWhiteSpace(seq.Name) || seq.Name.Length > 128 ||
+                    seq.Clips is null || seq.Clips.Count > 100000 ||
+                    !ValidNonnegative(seq.PlayheadSeconds) ||
+                    !InRange(seq.ZoomPixelsPerSecond, 8, 100) ||
+                    seq.LockedTracks is null || seq.LockedTracks.Length != 5 ||
+                    seq.AudioTracks is null || seq.AudioTracks.Count != 5 ||
+                    seq.AudioTracks.Any(a => a is null ||
+                        !InRange(a.GainDb, -60, 12) || !InRange(a.Pan, -1, 1) ||
+                        !InRange(a.EqLowDb, -15, 15) ||
+                        !InRange(a.EqMidDb, -15, 15) ||
+                        !InRange(a.EqHighDb, -15, 15) ||
+                        !InRange(a.CompressorThresholdDb, -48, 0) ||
+                        !InRange(a.CompressorRatio, 1, 10) ||
+                        !InRange(a.NoiseReductionDb, 0, 30)) ||
+                    seq.MasterAudio is not { } bus ||
+                    !InRange(bus.GainDb, -24, 12) ||
+                    !InRange(bus.LimiterCeilingDb, -12, 0) ||
+                    seq.Markers is null || seq.Markers.Count > 10000 ||
+                    seq.Markers.Any(m => m is null ||
+                        string.IsNullOrWhiteSpace(m.Id) || m.Id.Length > 128 ||
+                        string.IsNullOrWhiteSpace(m.Name) || m.Name.Length > 128 ||
+                        !ValidNonnegative(m.Time) || m.Time > 24 * 3600) ||
+                    seq.Markers.Select(m => m.Id).Distinct(StringComparer.Ordinal)
+                        .Count() != seq.Markers.Count) ||
+                sequenceFiles.Select(seq => seq.Id).Distinct(StringComparer.Ordinal).Count() != sequenceFiles.Count ||
+                !sequenceFiles.Any(seq => seq.Id == data.ActiveSequenceId))
+                throw new InvalidDataException("Invalid project sequence definitions.");
+        }
+        var allClips = data.Version == CurrentVersion
+            ? sequenceFiles.SelectMany(seq => seq.Clips).ToArray()
+            : data.Clips.ToArray();
+        if (data.Media.Count > 20000 || allClips.Length > 100000)
             throw new InvalidDataException("The project exceeds supported media or clip limits.");
         if (string.IsNullOrWhiteSpace(data.ProjectName) || data.ProjectName.Length > 512)
             throw new InvalidDataException("Invalid project name.");
@@ -265,7 +329,9 @@ internal static class ProjectFileService
 
         var mediaById = data.Media.ToDictionary(item => item.Id, StringComparer.Ordinal);
         var clipIds = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var clip in data.Clips)
+        var sequenceIds = sequenceFiles.Select(seq => seq.Id)
+            .ToHashSet(StringComparer.Ordinal);
+        foreach (var clip in allClips)
         {
             if (string.IsNullOrWhiteSpace(clip.Id) || !clipIds.Add(clip.Id) ||
                 string.IsNullOrWhiteSpace(clip.Name) ||
@@ -289,7 +355,10 @@ internal static class ProjectFileService
                 clip.VideoFadeIn + clip.VideoFadeOut > clip.Duration + 1e-6 ||
                 clip.AudioFadeIn + clip.AudioFadeOut > clip.Duration + 1e-6 ||
                 clip.IsAudio != (clip.TrackIndex >= 3) ||
-                (!string.IsNullOrEmpty(clip.MediaId) && !ids.Contains(clip.MediaId)))
+                (!string.IsNullOrEmpty(clip.MediaId) && !ids.Contains(clip.MediaId)) ||
+                (!string.IsNullOrEmpty(clip.SourceSequenceId) &&
+                    (!sequenceIds.Contains(clip.SourceSequenceId) ||
+                     !string.IsNullOrEmpty(clip.MediaId) || clip.Title is not null)))
                 throw new InvalidDataException("Invalid clip entry or broken media reference.");
 
             if (clip.Title is { } title)
@@ -329,6 +398,26 @@ internal static class ProjectFileService
                     throw new InvalidDataException("Invalid or duplicate clip keyframe.");
             }
         }
+
+        if (data.Version == CurrentVersion)
+        {
+            var byId = sequenceFiles.ToDictionary(seq => seq.Id, StringComparer.Ordinal);
+            var visited = new HashSet<string>(StringComparer.Ordinal);
+            var visiting = new HashSet<string>(StringComparer.Ordinal);
+            void Walk(string id)
+            {
+                if (visited.Contains(id)) return;
+                if (!visiting.Add(id))
+                    throw new InvalidDataException("Nested sequences contain a reference cycle.");
+                foreach (var reference in byId[id].Clips
+                    .Select(c => c.SourceSequenceId)
+                    .Where(sourceId => !string.IsNullOrEmpty(sourceId)))
+                    Walk(reference!);
+                visiting.Remove(id);
+                visited.Add(id);
+            }
+            foreach (var id in byId.Keys) Walk(id);
+        }
     }
 
     private static bool InRange(double value, double min, double max) =>
@@ -353,6 +442,22 @@ internal sealed class ProjectFile
     public List<TimelineMarker> Markers { get; set; } = new();
     public List<MediaEntry> Media { get; set; } = new();
     public List<ClipEntry> Clips { get; set; } = new();
+    public string ActiveSequenceId { get; set; } = "";
+    public List<SequenceEntry> Sequences { get; set; } = new();
+}
+
+internal sealed class SequenceEntry
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public double PlayheadSeconds { get; set; }
+    public double ZoomPixelsPerSecond { get; set; } = 24;
+    public bool[] LockedTracks { get; set; } = new bool[5];
+    public List<TimelineMarker> Markers { get; set; } = new();
+    public List<AudioTrackSettings> AudioTracks { get; set; } =
+        Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToList();
+    public MasterAudioSettings MasterAudio { get; set; } = new();
+    public List<ClipEntry> Clips { get; set; } = new();
 }
 
 internal sealed class MediaEntry
@@ -372,6 +477,7 @@ internal sealed class ClipEntry
     public string Id { get; set; } = "";
     public string Name { get; set; } = "";
     public string MediaId { get; set; } = "";
+    public string? SourceSequenceId { get; set; }
     public string LinkGroupId { get; set; } = "";
     public int TrackIndex { get; set; }
     public double Start { get; set; }
