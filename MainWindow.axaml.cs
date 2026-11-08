@@ -51,6 +51,8 @@ public partial class MainWindow : Window
     private StackPanel? _videoEffectsSection;
     private StackPanel? _audioEffectsSection;
     private StackPanel? _titleEffectsSection;
+    private StackPanel? _animationEffectsSection;
+    private Button? _resetClipEffectsButton;
     private TextBox? _titleText, _titleColor, _titleOutlineColor,
         _titleShadowColor, _titlePanelColor;
     private TextBox? _titleFont;
@@ -1108,10 +1110,11 @@ public partial class MainWindow : Window
             Foreground = Brush.Parse("#DCE4F2")
         });
         var resetAll = new Button { Content = "Reset all", Margin = new Thickness(6, 4, 10, 4) };
+        _resetClipEffectsButton = resetAll;
         resetAll.Click += (_, _) =>
         {
             var clip = SelectedClip();
-            if (clip is null) return;
+            if (clip is null || _project.LockedTracks[clip.TrackIndex]) return;
             BeginEdit();
             clip.ResetEffects();
             CommitEdit();
@@ -1177,6 +1180,7 @@ public partial class MainWindow : Window
         body.Children.Add(BuildAudioMixerPanel());
 
         var animation = new StackPanel { Spacing = 7 };
+        _animationEffectsSection = animation;
         animation.Children.Add(SectionTitle("ANIMATION KEYFRAMES"));
         _keyframePropertyPicker = new ComboBox
         {
@@ -1784,6 +1788,12 @@ public partial class MainWindow : Window
             _videoEffectsSection.IsVisible = clip is { IsAudio: false };
         if (_audioEffectsSection is not null)
             _audioEffectsSection.IsVisible = clip is not null && (asset?.HasAudio ?? false);
+        var clipUnlocked = clip is not null && !_project.LockedTracks[clip.TrackIndex];
+        if (_titleEffectsSection is not null) _titleEffectsSection.IsEnabled = clipUnlocked;
+        if (_videoEffectsSection is not null) _videoEffectsSection.IsEnabled = clipUnlocked;
+        if (_audioEffectsSection is not null) _audioEffectsSection.IsEnabled = clipUnlocked;
+        if (_animationEffectsSection is not null) _animationEffectsSection.IsEnabled = clipUnlocked;
+        if (_resetClipEffectsButton is not null) _resetClipEffectsButton.IsEnabled = clipUnlocked;
 
         _updatingEffects = true;
         try
