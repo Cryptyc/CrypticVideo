@@ -6,6 +6,8 @@ internal enum TimelineEffectKind
 {
     VideoStyle,
     ColourLook,
+    VideoAdjustment,
+    AudioStack,
     VideoFadeIn,
     VideoFadeOut,
     AudioFadeIn,
@@ -13,24 +15,40 @@ internal enum TimelineEffectKind
 }
 
 /// <summary>
-/// Curated operations backed by existing persisted clip effects. Ids are
-/// stable drag payloads, never executable user data or FFmpeg expressions.
-/// A clip supports one style plus one independently adjustable colour grade.
+/// Curated operations backed by persisted per-clip effects. The new video
+/// and audio filters append ordered instances, including duplicates. Special
+/// reset and transition commands continue to modify existing clip properties.
+/// IDs are stable, whitelisted drag payloads, never FFmpeg expressions.
 /// </summary>
 internal sealed record TimelineEffectDefinition(
     string Id, string Name, string Category, string Description,
     TimelineEffectKind Kind, int Value = 0)
 {
-    public bool CanApply(TimelineClip clip) => Kind switch
+    public bool CreatesStackInstance =>
+        Kind == TimelineEffectKind.VideoAdjustment ||
+        Kind == TimelineEffectKind.AudioStack ||
+        (Kind == TimelineEffectKind.VideoStyle &&
+         Value != (int)ClipEffectPreset.None) ||
+        (Kind == TimelineEffectKind.ColourLook &&
+         Value != (int)ColorLook.Neutral);
+
+    public bool CanApply(TimelineClip clip)
     {
-        TimelineEffectKind.VideoStyle or TimelineEffectKind.ColourLook =>
-            !clip.IsAudio && clip.Title is null,
-        TimelineEffectKind.VideoFadeIn or TimelineEffectKind.VideoFadeOut =>
-            !clip.IsAudio,
-        TimelineEffectKind.AudioFadeIn or TimelineEffectKind.AudioFadeOut =>
-            clip.IsAudio,
-        _ => false
-    };
+        if (CreatesStackInstance &&
+            clip.EffectStack.Count >= StackEffectRules.MaxPerClip)
+            return false;
+        return Kind switch
+        {
+            TimelineEffectKind.VideoStyle or TimelineEffectKind.ColourLook or
+                TimelineEffectKind.VideoAdjustment =>
+                !clip.IsAudio && clip.Title is null,
+            TimelineEffectKind.AudioStack or TimelineEffectKind.AudioFadeIn or
+                TimelineEffectKind.AudioFadeOut => clip.IsAudio,
+            TimelineEffectKind.VideoFadeIn or TimelineEffectKind.VideoFadeOut =>
+                !clip.IsAudio,
+            _ => false
+        };
+    }
 
     /// <summary>Returns false on a no-op. Caller owns undo/history.</summary>
     public bool Apply(TimelineClip clip)
@@ -40,14 +58,44 @@ internal sealed record TimelineEffectDefinition(
         {
             case TimelineEffectKind.VideoStyle:
                 var style = (ClipEffectPreset)Value;
-                if (clip.EffectPreset == style) return false;
-                clip.EffectPreset = style;
+                if (style == ClipEffectPreset.None)
+                {
+                    var changed = clip.EffectPreset != ClipEffectPreset.None;
+                    clip.EffectPreset = ClipEffectPreset.None;
+                    changed |= clip.EffectStack.RemoveAll(effect => effect.Kind is
+                        StackEffectKind.Grayscale or StackEffectKind.Sepia or
+                        StackEffectKind.Blur or StackEffectKind.Sharpen) > 0;
+                    return changed;
+                }
+                var styleKind = style switch
+                {
+                    ClipEffectPreset.Grayscale => StackEffectKind.Grayscale,
+                    ClipEffectPreset.Sepia => StackEffectKind.Sepia,
+                    ClipEffectPreset.Blur => StackEffectKind.Blur,
+                    ClipEffectPreset.Sharpen => StackEffectKind.Sharpen,
+                    _ => throw new ArgumentOutOfRangeException(nameof(Value))
+                };
+                clip.EffectStack.Add(StackEffectRules.Create(styleKind));
                 return true;
 
             case TimelineEffectKind.ColourLook:
-                var grade = ColorGrade.FromLook((ColorLook)Value);
-                if (clip.Grade == grade) return false;
-                clip.Grade = grade;
+                var look = (ColorLook)Value;
+                if (look == ColorLook.Neutral)
+                {
+                    var changed = clip.Grade != new ColorGrade();
+                    clip.Grade = new ColorGrade();
+                    changed |= clip.EffectStack.RemoveAll(effect =>
+                        effect.Kind == StackEffectKind.ColourLook) > 0;
+                    return changed;
+                }
+                clip.EffectStack.Add(StackEffectRules.Create(
+                    StackEffectKind.ColourLook, ColorGrade.FromLook(look)));
+                return true;
+
+            case TimelineEffectKind.VideoAdjustment:
+            case TimelineEffectKind.AudioStack:
+                clip.EffectStack.Add(StackEffectRules.Create(
+                    (StackEffectKind)Value));
                 return true;
 
             case TimelineEffectKind.VideoFadeIn:
@@ -144,6 +192,22 @@ internal static class TimelineEffectsCatalog
                 "Clear colour adjustments", TimelineEffectKind.ColourLook,
                 (int)ColorLook.Neutral),
 
+            new("adjust.exposure", "Exposure", "VIDEO ADJUSTMENTS",
+                "Change exposure in stops", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.Exposure),
+            new("adjust.contrast", "Contrast", "VIDEO ADJUSTMENTS",
+                "Boost or soften contrast", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.Contrast),
+            new("adjust.saturation", "Saturation", "VIDEO ADJUSTMENTS",
+                "Control colour saturation", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.Saturation),
+            new("adjust.gamma", "Gamma", "VIDEO ADJUSTMENTS",
+                "Adjust midtones", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.Gamma),
+            new("adjust.vibrance", "Vibrance", "VIDEO ADJUSTMENTS",
+                "Adjust selective colour intensity", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.Vibrance),
+
             new("transition.dissolve.in", "Dissolve In", "VIDEO TRANSITIONS",
                 "0.75-second fade into a clip", TimelineEffectKind.VideoFadeIn),
             new("transition.dissolve.out", "Dissolve Out", "VIDEO TRANSITIONS",
@@ -152,6 +216,22 @@ internal static class TimelineEffectsCatalog
                 "0.75-second fade from black", TimelineEffectKind.VideoFadeIn, 1),
             new("transition.black.out", "Fade To Black", "VIDEO TRANSITIONS",
                 "0.75-second fade to black", TimelineEffectKind.VideoFadeOut, 1),
+
+            new("audio.gain", "Gain", "AUDIO FILTERS",
+                "Add or reduce audio level", TimelineEffectKind.AudioStack,
+                (int)StackEffectKind.AudioGain),
+            new("audio.bass", "Bass", "AUDIO FILTERS",
+                "Boost or cut low frequencies", TimelineEffectKind.AudioStack,
+                (int)StackEffectKind.AudioBass),
+            new("audio.treble", "Treble", "AUDIO FILTERS",
+                "Boost or cut high frequencies", TimelineEffectKind.AudioStack,
+                (int)StackEffectKind.AudioTreble),
+            new("audio.highpass", "High-pass", "AUDIO FILTERS",
+                "Remove low-frequency rumble", TimelineEffectKind.AudioStack,
+                (int)StackEffectKind.AudioHighPass),
+            new("audio.lowpass", "Low-pass", "AUDIO FILTERS",
+                "Remove high-frequency noise", TimelineEffectKind.AudioStack,
+                (int)StackEffectKind.AudioLowPass),
 
             new("audio.fade.in", "Audio Fade In", "AUDIO EFFECTS",
                 "Fade audio up over 0.75 seconds", TimelineEffectKind.AudioFadeIn),

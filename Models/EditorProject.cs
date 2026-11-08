@@ -92,7 +92,8 @@ public sealed record ClipEffects(
     double PositionY = 0,
     double VolumeDb = 0,
     ClipEffectPreset EffectPreset = ClipEffectPreset.None,
-    double Opacity = 1, ColorGrade? Grade = null)
+    double Opacity = 1, ColorGrade? Grade = null,
+    IReadOnlyList<StackEffect>? EffectStack = null)
 {
     public bool HasVideoTransform => Math.Abs(RotationDegrees) > 0.0001 ||
                                      Math.Abs(Zoom - 1) > 0.0001 ||
@@ -100,7 +101,8 @@ public sealed record ClipEffects(
                                      Math.Abs(PositionY) > 0.0001 ||
                                      EffectPreset != ClipEffectPreset.None ||
                                      Math.Abs(Opacity - 1) > 0.0001 ||
-                                     Grade is { IsNeutral: false };
+                                     Grade is { IsNeutral: false } ||
+                                     EffectStack?.Any(effect => effect.Enabled) == true;
 }
 
 public enum ClipEffectPreset
@@ -222,6 +224,8 @@ public sealed class TimelineClip
     public ClipEffectPreset EffectPreset { get; set; }
     public double Opacity { get; set; } = 1;
     public ColorGrade Grade { get; set; } = new();
+    /// <summary>Non-destructive ordered filters, including multiple instances of a kind.</summary>
+    public List<StackEffect> EffectStack { get; } = new();
     public VideoTransitionKind VideoTransition { get; set; }
     public double VideoFadeIn { get; set; }
     public double VideoFadeOut { get; set; }
@@ -250,7 +254,8 @@ public sealed class TimelineClip
             EffectValue(ClipKeyframeProperty.PositionX, clipTime),
             EffectValue(ClipKeyframeProperty.PositionY, clipTime),
             EffectValue(ClipKeyframeProperty.VolumeDb, clipTime),
-            EffectPreset, Math.Clamp(opacity, 0, 1), Grade);
+            EffectPreset, Math.Clamp(opacity, 0, 1), Grade,
+            EffectStack.ToArray());
     }
 
     public void SetKeyframe(ClipKeyframeProperty property, double time, double value,
@@ -297,7 +302,7 @@ public sealed class TimelineClip
         Keyframes.RemoveAll(k => k.Property == property && Math.Abs(k.Time - time) < 1.0 / 60) > 0;
 
     public ClipEffects GetEffects() => new(RotationDegrees, Zoom, PositionX, PositionY,
-        VolumeDb, EffectPreset, Opacity, Grade);
+        VolumeDb, EffectPreset, Opacity, Grade, EffectStack.ToArray());
 
     public void ResetEffects()
     {
@@ -309,6 +314,7 @@ public sealed class TimelineClip
         EffectPreset = ClipEffectPreset.None;
         Opacity = 1;
         Grade = new();
+        EffectStack.Clear();
         VideoTransition = VideoTransitionKind.None;
         VideoFadeIn = VideoFadeOut = 0;
         AudioTransition = AudioTransitionKind.None;
@@ -331,6 +337,7 @@ public sealed class TimelineClip
             AudioTransition = AudioTransition, AudioFadeIn = AudioFadeIn, AudioFadeOut = AudioFadeOut
         };
         copy.Keyframes.AddRange(Keyframes);
+        copy.EffectStack.AddRange(EffectStack);
         return copy;
     }
 

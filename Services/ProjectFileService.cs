@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 5;
+    public const int CurrentVersion = 6;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -83,6 +83,7 @@ internal static class ProjectFileService
         PositionX = c.PositionX, PositionY = c.PositionY,
         VolumeDb = c.VolumeDb, EffectPreset = c.EffectPreset,
         Opacity = c.Opacity, Grade = c.Grade,
+        EffectStack = c.EffectStack.ToList(),
         VideoTransition = c.VideoTransition,
         VideoFadeIn = c.VideoFadeIn, VideoFadeOut = c.VideoFadeOut,
         AudioTransition = c.AudioTransition,
@@ -170,7 +171,7 @@ internal static class ProjectFileService
                 FramesPerSecond = item.FramesPerSecond
             });
 
-        if (data.Version == CurrentVersion)
+        if (data.Version >= 5)
         {
             // Restore all timelines before selecting one, including inactive
             // sequences. Legacy projects retain their single timeline.
@@ -223,6 +224,7 @@ internal static class ProjectFileService
         };
         clip.Keyframes.AddRange((item.Keyframes ?? new()).Select(k =>
             new ClipKeyframe(k.Property, k.Time, k.Value, k.Easing)));
+        clip.EffectStack.AddRange(item.EffectStack ?? new List<StackEffect>());
         return clip;
     }
 
@@ -236,14 +238,14 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or 3 or 4 or CurrentVersion))
+        if (data.Version is not (1 or 2 or 3 or 4 or 5 or CurrentVersion))
             throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1–{CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
-        var sequenceFiles = data.Version == CurrentVersion ? data.Sequences : new List<SequenceEntry>();
+        var sequenceFiles = data.Version >= 5 ? data.Sequences : new List<SequenceEntry>();
         if (sequenceFiles is null)
             throw new InvalidDataException("Project sequences are missing.");
-        if (data.Version == CurrentVersion)
+        if (data.Version >= 5)
         {
             if (sequenceFiles.Count is < 1 or > 128 ||
                 string.IsNullOrEmpty(data.ActiveSequenceId) ||
@@ -277,7 +279,7 @@ internal static class ProjectFileService
                 !sequenceFiles.Any(seq => seq.Id == data.ActiveSequenceId))
                 throw new InvalidDataException("Invalid project sequence definitions.");
         }
-        var allClips = data.Version == CurrentVersion
+        var allClips = data.Version >= 5
             ? sequenceFiles.SelectMany(seq => seq.Clips).ToArray()
             : data.Clips.ToArray();
         if (data.Media.Count > 20000 || allClips.Length > 100000)
@@ -345,6 +347,12 @@ internal static class ProjectFileService
                 !double.IsFinite(clip.VolumeDb) || clip.VolumeDb < -60 || clip.VolumeDb > 12 ||
                 (clip.LinkGroupId?.Length ?? 0) > 128 ||
                 !Enum.IsDefined(clip.EffectPreset) ||
+                clip.EffectStack is null ||
+                clip.EffectStack.Count > StackEffectRules.MaxPerClip ||
+                clip.EffectStack.Any(effect =>
+                    !StackEffectRules.IsValid(effect, clip.IsAudio)) ||
+                clip.EffectStack.Select(effect => effect.Id)
+                    .Distinct(StringComparer.Ordinal).Count() != clip.EffectStack.Count ||
                 (clip.Grade is not null && !ColorGrade.IsValid(clip.Grade)) ||
                 (clip.IsAudio && clip.Grade is { IsNeutral: false }) ||
                 !Enum.IsDefined(clip.VideoTransition) ||
@@ -399,7 +407,7 @@ internal static class ProjectFileService
             }
         }
 
-        if (data.Version == CurrentVersion)
+        if (data.Version >= 5)
         {
             var byId = sequenceFiles.ToDictionary(seq => seq.Id, StringComparer.Ordinal);
             var visited = new HashSet<string>(StringComparer.Ordinal);
@@ -492,6 +500,7 @@ internal sealed class ClipEntry
     public ClipEffectPreset EffectPreset { get; set; }
     public double Opacity { get; set; } = 1;
     public ColorGrade? Grade { get; set; }
+    public List<StackEffect> EffectStack { get; set; } = new();
     public VideoTransitionKind VideoTransition { get; set; }
     public double VideoFadeIn { get; set; }
     public double VideoFadeOut { get; set; }

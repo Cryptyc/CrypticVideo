@@ -1,4 +1,4 @@
-# CrypticVideo — editable nested sequences milestone 0.21.0
+# CrypticVideo — stackable video and audio effects milestone 0.22.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
@@ -287,17 +287,18 @@ Built-in draggable effects (using the existing FFmpeg/project engine):
 
 - **Video effects:** Black & White, Sepia, Blur, Sharpen, Clear Style.
   These work on imported videos/still images, not audio or title graphics.
-  A clip has one style slot: another video style **replaces** it.
+  Each drop adds another independently adjustable instance to the ordered stack.
 - **Colour looks:** Cinematic, Warm, Cool, Vintage, Punchy, Reset Grade.
-  These set a clip's editable colour-grading controls; looks can be
-  combined with one video style. Applying a new look replaces the
-  previous grade, and Reset Grade restores neutral settings.
+  Each drop adds a new editable grade instance that can be reordered
+  with video filters. Reset Grade clears stacked looks and the base grade.
 - **Video transitions:** Dissolve In, Dissolve Out, Fade From Black,
   Fade To Black. Dropping one applies an initial **0.75-second** fade
   (or a shorter duration for short clips). The Clip Properties inspector
   lets you adjust the duration and kind afterwards.
-- **Audio effects:** Audio Fade In, Audio Fade Out. These apply to audio
-  clips on A1/A2 using the existing clip-level fade controls.
+- **Audio filters:** Gain, Bass, Treble, High-pass and Low-pass; these
+  stack independently on A1/A2 with editable parameters.
+- **Audio transitions:** Audio Fade In, Audio Fade Out. These apply to
+  existing clip-level fade controls rather than creating stack entries.
 
 Drops onto **empty timeline gaps, incompatible clip types, locked tracks,
 or the track header** are rejected; they cannot accidentally create new
@@ -307,19 +308,18 @@ non-destructive and undoable with **Ctrl+Z**, redoable with **Ctrl+Y**,
 saved with the project, and included in the live preview and final MP4
 export. The updated inspector reflects the drop immediately.
 
-This milestone is a browser for **existing effect properties**, not a
-node-based arbitrary filter stack. Multiple separate video styles do
-not stack; a style and a colour grade can coexist. The **Color** and
-**Audio** labels in the top toolbar remain placeholders for future
-dedicated workspaces; the new **Effects** button is interactive.
+From v0.22 onwards, video and audio filters are genuinely **stackable**
+(including repeatable instances of a single effect). Fade transitions
+remain their own timeline controls. The **Color** and **Audio** labels in
+the top toolbar remain placeholders for dedicated workspaces.
 
 ### Effects Browser regression checks (Windows)
 
 1. Click Effects in the toolbar: confirm the Media Bin is replaced by the
    searchable browser. Search for `sepia`, clear the query, then click
    Editing to restore the Media Bin.
-2. Drag Black & White onto a video clip, then Sepia; verify Sepia replaces
-   only its style. Undo and redo; inspect the source effects and export.
+2. Drag Black & White onto a video clip, then Sepia; verify both effects
+   are present in order, can be bypassed independently and survive undo/redo.
 3. Drag Cinematic onto the same clip; verify colour grading coexists with
    Sepia. Adjust the grade in Clip Properties, then Reset Grade.
 4. Drag a video fade onto a short clip and confirm fade length stays within
@@ -433,7 +433,8 @@ media inputs. For reliability, a preview containing nested sequences
 uses the software decoding path; final export's existing hardware
 **encoding** selection is unaffected.
 
-The **.crypticvideo project format is now version 5**. It stores the list
+The nested-sequence project format was introduced in version 5
+(and remains supported by the current version 6 reader). It stores the list
 of sequences, active sequence ID and stable sequence-reference IDs on
 clips. Opening v1–v4 projects automatically imports the old single
 timeline as Sequence 01; saving writes v5. Save/load, clipboard and
@@ -482,6 +483,86 @@ pre-rendered nested proxies or arbitrary frame-rate timelines.
    and test locked destination or linked-audio tracks (reject).
 10. Seek to a late timestamp in a long nested clip and scrub while
     proxies are enabled; verify only the relevant child window is decoded.
+
+## Ordered, stackable video and audio effects (0.22)
+
+CrypticVideo now supports a **non-destructive, ordered effect stack per clip**,
+rather than allowing just one visual style and a single colour look.
+
+Use **Effects** to open the searchable browser, then drag any visual or
+audio filter onto a compatible timeline clip. Drop the same filter again to
+create another *independent* instance. Alternatively, select the clip, open
+**Clip Properties → ORDERED EFFECT STACK**, choose an effect and click
+**+ Add**. Effects process from **top to bottom** in the list; moving
+them changes the FFmpeg filter order in preview **and** export.
+
+Each instance has a stable ID and its own editable controls:
+
+- **On** bypasses/re-enables the instance without losing its values.
+- **↑ / ↓** reorders the instance relative to the others.
+- **⧉** duplicates an effect with independent state.
+- **×** deletes that instance.
+- **Parameter slider** adjusts intensity/gain/frequency, including different
+  values for duplicates of the same filter.
+- **Colour Look → Adjust colour parameters** opens individual exposure,
+  contrast, saturation, gamma, temperature, tint, shadows, highlights and
+  vibrance sliders, plus the top-level look strength slider.
+
+**Available video filters:** Black & White (adjustable grayscale strength),
+Sepia (strength), Blur (sigma), Sharpen, Exposure, Contrast, Saturation,
+Gamma, Vibrance and colour-look instances (Cinematic, Warm, Cool, Vintage,
+Punchy). **Available audio filters:** Gain, Bass, Treble, High-pass and
+Low-pass. All use whitelisted FFmpeg filters; project data cannot inject
+arbitrary filter expressions.
+
+A clip supports up to **32 stacked effect instances**. Video effects apply
+to video and still-image clips; audio filters apply to audio clips. Title
+graphics and transition handles retain their existing controls. **Clear
+Style** removes stacked Black & White/Sepia/Blur/Sharpen instances and
+clears the old base-style setting; **Reset Grade** removes stacked colour
+looks and resets the base grade. **Reset all** clears the entire effect
+stack alongside existing clip effects.
+
+The old **Base style** and **Base colour grade** inspector controls remain
+for backward compatibility and run before the ordered stack; transforms,
+opacity and transitions are applied after the video stack. Existing v1–v5
+projects load unchanged, including multi-sequence/nested projects from v5.
+Saving writes **.crypticvideo version 6**, persisting ordered effect
+instances, enable states, parameters and independent colour grades.
+Undo/redo, cut/split, copy/paste, save/load, nested sequence references and
+render capture preserve the complete stack. Audio stack processing happens
+after the original clip volume, before fades and the track/master mixer.
+
+### Stackable effects manual regression checklist (Windows)
+
+1. Drag **Blur**, **Sepia**, **Blur** onto one V1 clip. Confirm three
+   independent rows and that reordering and two different blur amounts
+   visibly change preview/export.
+2. Toggle **On** for just one instance, undo/redo the bypass, then remove
+   and duplicate another. Confirm no effect parameters are lost and each
+   edit creates a usable history step.
+3. Add Warm and Cool colour looks to the same video clip, change individual
+   strengths and detailed colour parameters, then reorder the looks.
+   Ensure the old base grade remains independent.
+4. Drag Gain, Bass, Treble, High-pass and Low-pass onto an A1 clip.
+   Change values and reordering; confirm the audio is audible and changes
+   in both continuous playback and export.
+5. Use a video clip with embedded audio but **no separate linked A1/A2
+   audio clip**. Apply visual filters, export and confirm its source audio
+   remains audible and doesn't enter the visual filter graph.
+6. Apply Clear Style, Reset Grade, and Reset all; confirm the intended
+   groups are cleared, including duplicate instances. Undo each action.
+7. Split a filtered clip, copy/paste another instance, and check that each
+   clip has an independent ordered stack and that duplicated IDs are not
+   generated by explicit 'Duplicate' actions.
+8. Save and reopen as version 6. Verify order, enabled flags, parameters
+   and custom colour looks; open an older v5 nested-sequence project and
+   verify its original clips still load with empty stacks.
+9. Nest a filtered sequence within another and export. Confirm the
+   child-effect order remains intact; ensure parent effects can stack
+   separately from source effects.
+10. Test locked tracks, incompatible drag targets and the 32-effect limit.
+    Confirm no invalid clip modifications are accepted.
 
 ## Requirements and bundled FFmpeg
 

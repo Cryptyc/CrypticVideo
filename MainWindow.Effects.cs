@@ -92,7 +92,10 @@ public partial class MainWindow
         }
         if (!effect.CanApply(clip))
         {
-            SetStatus($"'{effect.Name}' is not compatible with this clip type.");
+            SetStatus(clip.EffectStack.Count >= StackEffectRules.MaxPerClip &&
+                effect.CreatesStackInstance
+                ? $"A clip supports at most {StackEffectRules.MaxPerClip} stacked effects."
+                : $"'{effect.Name}' is not compatible with this clip type.");
             return false;
         }
 

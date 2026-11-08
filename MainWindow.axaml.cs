@@ -1165,6 +1165,9 @@ public partial class MainWindow : Window
         };
         body.Children.Add(_inspectorBody);
         body.Children.Add(BuildTitleEditor());
+        // Visible for both video and audio clips; all effects are
+        // independently reorderable and maintain stable per-instance IDs.
+        body.Children.Add(BuildStackEffectsPanel());
 
         _videoEffectsSection = new StackPanel { Spacing = 10 };
         _videoEffectsSection.Children.Add(SectionTitle("VIDEO TRANSFORM"));
@@ -1176,8 +1179,8 @@ public partial class MainWindow : Window
             (c, v) => c.PositionX = v, out _positionXSlider, out _positionXValue));
         _videoEffectsSection.Children.Add(BuildEffectControl("Position Y", -540, 540, 0, "px",
             (c, v) => c.PositionY = v, out _positionYSlider, out _positionYValue));
-        _videoEffectsSection.Children.Add(SectionTitle("VIDEO EFFECTS"));
-        _effectPresetPicker = BuildEffectPicker("Style", Enum.GetNames<ClipEffectPreset>(),
+        _videoEffectsSection.Children.Add(SectionTitle("BASE VIDEO EFFECTS (LEGACY)"));
+        _effectPresetPicker = BuildEffectPicker("Base style", Enum.GetNames<ClipEffectPreset>(),
             (clip, index) => clip.EffectPreset = (ClipEffectPreset)index);
         _videoEffectsSection.Children.Add(_effectPresetPicker);
         _videoEffectsSection.Children.Add(BuildColorGradePanel());
@@ -1897,6 +1900,7 @@ public partial class MainWindow : Window
             if (_effectPresetPicker is not null)
                 _effectPresetPicker.SelectedIndex = (int)(clip?.EffectPreset ?? ClipEffectPreset.None);
             SyncColorGradeControls(clip);
+            SyncStackEffects(clip);
             if (_videoTransitionPicker is not null)
                 _videoTransitionPicker.SelectedIndex = (int)(clip?.VideoTransition ?? VideoTransitionKind.None);
             if (_audioTransitionPicker is not null)
@@ -2194,7 +2198,7 @@ public partial class MainWindow : Window
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.21 — named sequences and live nested timeline composition.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.22 — ordered, repeatable clip effect stacks with per-instance controls.");
 
     private void SetPlayButtons()
     {
