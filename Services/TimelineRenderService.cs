@@ -231,6 +231,8 @@ internal static class TimelineRenderService
             output.Append($"fps={sequence.FramesPerSecond},");
             output.Append($"scale={settings.Width}:{settings.Height}:force_original_aspect_ratio=decrease,setsar=1,format=rgba");
             output.Append(ClipEffectFilterBuilder.Preset(clip.Effects.EffectPreset));
+            // Per-clip correction before compositing; preview and export share this path.
+            output.Append(ClipEffectFilterBuilder.ColourGrade(clip.Effects.Grade));
 
             if (Math.Abs(clip.Effects.RotationDegrees) > .0001 ||
                 ClipEffectFilterBuilder.Animated(frames, ClipKeyframeProperty.Rotation))
