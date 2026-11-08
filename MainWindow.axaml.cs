@@ -97,6 +97,8 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        _editorSettings = EditorPreferences.Load();
+        Timeline.ThumbnailMode = _editorSettings.Thumbnails;
         _decodeMode = PlaybackPreferences.Load();
         _proxyMode = ProxyPreferences.Load();
         _proxies.SetEnabled(_proxyMode == ProxyMode.Auto);
@@ -2133,7 +2135,8 @@ public partial class MainWindow : Window
             // while FFmpeg runs cannot change this export halfway through.
             var snapshot = TimelineRenderService.Capture(_project);
             PausePlayback();
-            var dialog = new ExportWindow(snapshot, _project.ProjectName);
+            var dialog = new ExportWindow(snapshot, _project.ProjectName,
+                _editorSettings.ExportEncoding);
             await dialog.ShowDialog(this);
             if (dialog.ExportedPath is { } exported)
                 SetStatus($"Exported video: {exported}");
