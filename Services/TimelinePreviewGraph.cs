@@ -13,6 +13,95 @@ internal static class TimelinePreviewGraph
     public const int PreviewWidth = FfmpegMediaService.PreviewWidth;
     public const int PreviewHeight = FfmpegMediaService.PreviewHeight;
 
+    /// <summary>
+    /// Restrict each FFmpeg subprocess to the media inputs its output stream
+    /// actually consumes. Previously the video worker opened every A1/A2
+    /// input, and the audio worker opened muted, video-only and already
+    /// linked/suppressed inputs. Removing them before building the graph
+    /// preserves the graph's local 0-based input numbering.
+    /// </summary>
+    public static RenderSequence ForVideo(RenderSequence sequence) =>
+        sequence with
+        {
+            Clips = sequence.Clips
+                .Where(clip => !clip.IsAudio)
+                .Select(clip => clip.NestedSequence is null ? clip :
+                    clip with { NestedSequence = ForVideo(clip.NestedSequence) })
+                .ToArray()
+        };
+
+    public static RenderSequence ForAudio(RenderSequence sequence)
+    {
+        AudioTrackSettings Strip(int index) =>
+            sequence.AudioTracks is { } tracks && index >= 0 &&
+            index < tracks.Count ? tracks[index] : new AudioTrackSettings();
+
+        var solo = Enumerable.Range(0, 5).Any(track => Strip(track).Solo);
+        // The full slice is used for link suppression BEFORE inputs are
+        // removed. Otherwise an A1/A2 companion could inadvertently cause
+        // the embedded audio from the corresponding V1–V3 clip to play twice.
+        var audible = sequence.Clips.Where(clip =>
+            clip.HasAudio &&
+            !Strip(clip.TrackIndex).Mute &&
+            (!solo || Strip(clip.TrackIndex).Solo) &&
+            (clip.IsAudio || string.IsNullOrEmpty(clip.LinkGroupId) ||
+             !sequence.Clips.Any(other => other.IsAudio &&
+                 other.LinkGroupId == clip.LinkGroupId)));
+        return sequence with
+        {
+            Clips = audible.Select(clip => clip.NestedSequence is null ? clip :
+                clip with { NestedSequence = ForAudio(clip.NestedSequence) })
+                .ToArray()
+        };
+    }
+
+    /// <summary>
+    /// A sixty-second graph with many edits, overlays or nested effects
+    /// creates dozens of active FFmpeg inputs. Favor smaller, bounded
+    /// windows as graph complexity increases. A long simple clip retains
+    /// sixty-second windows to avoid unnecessary process startups.
+    ///
+    /// When possible end a window at an actual clip boundary, eliminating
+    /// sources that the next graph would never need to open. Avoid windows
+    /// shorter than three seconds for tiny cuts to prevent launch churn.
+    /// Audio retains its independent 60-second windows and continuous clock.
+    /// </summary>
+    public static double VideoWindowSeconds(RenderSequence sequence, double position)
+    {
+        const double minimum = 3.0;
+        var fps = Math.Max(1, sequence.FramesPerSecond);
+        var visible = sequence.Clips.Where(clip => !clip.IsAudio &&
+            clip.Start < position + WindowSeconds &&
+            clip.Start + clip.Duration > position).ToArray();
+
+        double Cost(RenderClip clip) =>
+            1 + Math.Min(3, (clip.Effects.EffectStack?.Count ?? 0) * .4) +
+            (clip.NestedSequence is { } child
+                ? Math.Min(8, child.Clips.Count * .75) : 0);
+
+        var complexity = visible.Sum(Cost);
+        var ceiling = complexity switch
+        {
+            >= 14 => 10.0,
+            >= 8 => 16.0,
+            >= 4 => 26.0,
+            _ => WindowSeconds
+        };
+
+        // A boundary is worth restarting only when a significant amount of
+        // work will disappear from the next window, not for each tiny cut.
+        var boundary = visible.SelectMany(clip =>
+            new[] { clip.Start, clip.Start + clip.Duration })
+            .Where(time => time > position + minimum &&
+                time < position + ceiling - 1.0 / fps)
+            .DefaultIfEmpty(double.PositiveInfinity).Min();
+        if (double.IsFinite(boundary) && complexity >= 4)
+            ceiling = Math.Min(ceiling, boundary - position);
+
+        var frames = Math.Max(1, (int)Math.Round(ceiling * fps));
+        return Math.Min(WindowSeconds, frames / (double)fps);
+    }
+
     public static RenderSequence Slice(RenderSequence sequence, double position,
         double windowSeconds = WindowSeconds)
     {
