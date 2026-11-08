@@ -136,8 +136,7 @@ public partial class MainWindow
             if (_updatingEffects) return;
             UpdateTrackMix(track, s => write(s, toggle.IsChecked == true));
         }
-        toggle.Checked += (_, _) => Changed();
-        toggle.Unchecked += (_, _) => Changed();
+        toggle.IsCheckedChanged += (_, _) => Changed();
         _audioMixerSync.Add(() => toggle.IsChecked = read(_project.AudioTracks[track]));
         return toggle;
     }
@@ -152,8 +151,7 @@ public partial class MainWindow
             if (_updatingEffects) return;
             UpdateMasterMix(s => write(s, toggle.IsChecked == true));
         }
-        toggle.Checked += (_, _) => Changed();
-        toggle.Unchecked += (_, _) => Changed();
+        toggle.IsCheckedChanged += (_, _) => Changed();
         _audioMixerSync.Add(() => toggle.IsChecked = read(_project.MasterAudio));
         return toggle;
     }
