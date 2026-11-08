@@ -8,7 +8,7 @@ using CrypticVideo.Services;
 
 namespace CrypticVideo.Controls;
 
-public class TimelineView : Control
+public partial class TimelineView : Control
 {
     private const double HeaderWidth = 136;
     private const double RulerHeight = 34;
@@ -37,7 +37,7 @@ public class TimelineView : Control
     private enum Gesture
     {
         None, Playhead, Move, TrimStart, TrimEnd,
-        Keyframe, TransitionIn, TransitionOut
+        Keyframe, TransitionIn, TransitionOut, Advanced, Marker
     }
     private Gesture _gesture;
     private Point _dragOrigin;
@@ -58,6 +58,7 @@ public class TimelineView : Control
     public string? SelectedClipId { get; private set; }
     public IReadOnlyCollection<string> SelectedClipIds => _selected;
     public bool SnappingEnabled { get; set; } = true;
+    public TimelineTool Tool { get; set; } = TimelineTool.Select;
     public ClipKeyframeProperty ActiveKeyframeProperty { get; set; } = ClipKeyframeProperty.Rotation;
     public event Action<ClipKeyframeProperty, double>? KeyframeActivated;
     public event Action? SelectionChanged;
@@ -71,6 +72,9 @@ public class TimelineView : Control
     public event Action<TimelineClip>? MediaDropped;
     public event Action<int, bool>? TrackMuteChanged;
     public event Action<int, bool>? TrackSoloChanged;
+    public event Action<int, bool>? TrackLockChanged;
+    public event Action<TimelineMarker>? MarkerEditRequested;
+    public event Action<string>? EditRejected;
 
     public TimelineView()
     {
@@ -81,6 +85,12 @@ public class TimelineView : Control
         DragDrop.AddDragOverHandler(this, TimelineDragOver);
         DragDrop.AddDragLeaveHandler(this, (_, _) => ResetDropPreview());
         DragDrop.AddDropHandler(this, TimelineDrop);
+        DoubleTapped += (_, e) =>
+        {
+            if (FindMarker(e.GetPosition(this)) is not { } marker) return;
+            MarkerEditRequested?.Invoke(marker);
+            e.Handled = true;
+        };
     }
 
     private double Pps => Project?.ZoomPixelsPerSecond ?? 24;
@@ -101,8 +111,9 @@ public class TimelineView : Control
     private void UpdateExtent()
     {
         if (Project is null) return;
-        var last = Project.Clips.Select(c => c.Start + c.Duration)
-            .DefaultIfEmpty(0).Max();
+        var last = Math.Max(
+            Project.Clips.Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max(),
+            Project.Markers.Select(m => m.Time).DefaultIfEmpty(0).Max());
         // Extend the scrollable timeline beyond 75 seconds and beyond the
         // last clip, without asking Render to decode offscreen content.
         Width = Math.Min(3_000_000, Math.Max(1800,
@@ -144,6 +155,7 @@ public class TimelineView : Control
                 new Rect(45, y + 34, 32, 22));
             Label(context, "M", 18, y + 36, 12, strip.Mute ? _header : _text);
             Label(context, "S", 55, y + 36, 12, strip.Solo ? _header : _text);
+            DrawTrackLock(context, i, y);
         }
 
         using (context.PushClip(new Rect(HeaderWidth, RulerHeight, Math.Max(0, Bounds.Width - HeaderWidth), TrackHeight * TrackCount)))
@@ -294,6 +306,7 @@ public class TimelineView : Control
             context.DrawLine(new Pen(_blueTop, 1), new Point(gx, 0), new Point(gx, Bounds.Height));
         }
 
+        DrawMarkers(context, viewLeft, viewRight);
         var px = XAt(Project.PlayheadSeconds);
         if (px >= HeaderWidth && px <= Bounds.Width)
         {
@@ -415,6 +428,9 @@ public class TimelineView : Control
 
         track = (int)((position.Y - RulerHeight) / TrackHeight);
         if (track < 3 ? !dragged.HasVideo : !dragged.HasAudio) return false;
+        if (Project.LockedTracks[track] ||
+            (track < 3 && dragged.HasAudio &&
+             Project.LockedTracks[track == 2 ? 4 : 3])) return false;
         asset = dragged;
         time = Math.Round(TimeAt(position.X) * Project.FrameRate,
             MidpointRounding.AwayFromZero) / Project.FrameRate;
@@ -554,6 +570,8 @@ public class TimelineView : Control
         if (Project is null || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
         Focus();
         var point = e.GetPosition(this);
+        if (TryHandleLockPress(e, point) || TryHandleMarkerPress(e, point))
+            return;
         if (point.X >= 8 && point.X <= 77 &&
             point.Y >= RulerHeight &&
             point.Y < RulerHeight + TrackCount * TrackHeight)
@@ -589,6 +607,12 @@ public class TimelineView : Control
         {
             SelectClick(clip, e.KeyModifiers);
             if ((e.KeyModifiers & (KeyModifiers.Control | KeyModifiers.Shift)) != 0) return;
+            if (Linked(clip).Any(c => Project.LockedTracks[c.TrackIndex]))
+            {
+                EditRejected?.Invoke("Unlock the clip and all linked tracks before editing.");
+                return;
+            }
+            if (TryStartAdvancedGesture(e, clip, point)) return;
             _draggingKeyframe = HitKeyframe(clip, point);
             if (_draggingKeyframe is { } selectedKeyframe)
             {
@@ -615,6 +639,11 @@ public class TimelineView : Control
                     group = Linked(clip);
                 else
                     group = new[] { clip };
+                if (group.Any(c => Project.LockedTracks[c.TrackIndex]))
+                {
+                    EditRejected?.Invoke("Unlock all affected tracks before editing linked clips.");
+                    return;
+                }
                 _original = group.ToDictionary(c => c.Id,
                     c => (c.Start, c.Duration, c.SourceIn, c.TrackIndex));
                 EditStarting?.Invoke();
@@ -661,6 +690,7 @@ public class TimelineView : Control
             UpdatePlayhead(point.X, e.KeyModifiers);
             return;
         }
+        if (TryHandleAdvancedMotion(e, point)) return;
         if (_activeClip is null) return;
         if (_gesture == Gesture.Keyframe && _draggingKeyframe is { } keyframe)
         {
@@ -735,12 +765,41 @@ public class TimelineView : Control
             var validTrack = targetTrack >= 0 && targetTrack < TrackCount &&
                 (active.Track < 3 ? targetTrack < 3 : targetTrack >= 3);
 
+            // A vertical move must not shift *any* linked component onto a
+            // locked destination. Reject the entire drag, not just that clip.
+            var blockedDestination = validTrack && Project.Clips
+                .Where(c => _original.ContainsKey(c.Id))
+                .Any(c =>
+                {
+                    var baseline = _original[c.Id];
+                    var destination = baseline.Track;
+                    if (active.Track < 3)
+                    {
+                        if (!c.IsAudio)
+                            destination = Math.Clamp(baseline.Track + verticalOffset, 0, 2);
+                        else if (verticalOffset != 0 &&
+                                 !string.IsNullOrEmpty(c.LinkGroupId) &&
+                                 c.LinkGroupId == _activeClip.LinkGroupId)
+                            destination = targetTrack == 2 ? 4 : 3;
+                    }
+                    else
+                    {
+                        if (c.IsAudio)
+                            destination = Math.Clamp(baseline.Track + verticalOffset, 3, 4);
+                        else if (verticalOffset != 0 &&
+                                 !string.IsNullOrEmpty(c.LinkGroupId) &&
+                                 c.LinkGroupId == _activeClip.LinkGroupId)
+                            destination = targetTrack == 4 ? 2 : 1;
+                    }
+                    return Project.LockedTracks[destination];
+                });
+            if (blockedDestination) offset = 0;
             foreach (var clip in Project.Clips.Where(c => _original.ContainsKey(c.Id)))
             {
                 var baseline = _original[clip.Id];
                 clip.Start = Math.Max(0, baseline.Start + offset);
                 clip.TrackIndex = baseline.Track;
-                if (!validTrack) continue;
+                if (!validTrack || blockedDestination) continue;
                 if (active.Track < 3)
                 {
                     if (!clip.IsAudio)
@@ -821,9 +880,11 @@ public class TimelineView : Control
 
     private void FinishGesture()
     {
+        if (_gesture == Gesture.Advanced && _editChanged)
+            _advancedEdit?.Complete();
         var changed = (_gesture is Gesture.Move or Gesture.TrimStart or Gesture.TrimEnd
-            or Gesture.Keyframe or Gesture.TransitionIn or Gesture.TransitionOut) &&
-            _editChanged;
+            or Gesture.Keyframe or Gesture.TransitionIn or Gesture.TransitionOut
+            or Gesture.Advanced or Gesture.Marker) && _editChanged;
         if (changed && (_gesture is Gesture.TrimStart or Gesture.TrimEnd) &&
             Project is not null)
         {
@@ -839,6 +900,8 @@ public class TimelineView : Control
         _activeClip = null;
         _draggingKeyframe = null;
         _original.Clear();
+        _advancedEdit = null;
+        _dragMarkerId = null;
         _snapGuideTime = null;
         _editChanged = false;
         if (changed) ClipMoved?.Invoke();

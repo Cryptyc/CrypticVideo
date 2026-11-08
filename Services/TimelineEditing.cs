@@ -8,6 +8,8 @@ namespace CrypticVideo.Services;
 /// sequence seconds; SourceIn is a media timestamp. All edits stay in memory,
 /// and the project's existing JSON writer persists the resulting clip model.
 /// </summary>
+internal enum EditNavigation { Previous, Next }
+
 internal static class TimelineEditing
 {
     public static IReadOnlyList<TimelineClip> WithLinkedClips(
@@ -24,7 +26,8 @@ internal static class TimelineEditing
     public static bool Delete(EditorProject project, IEnumerable<string> selectedIds)
     {
         var affected = WithLinkedClips(project, selectedIds);
-        if (affected.Count == 0) return false;
+        if (affected.Count == 0 ||
+            affected.Any(clip => project.LockedTracks[clip.TrackIndex])) return false;
         foreach (var clip in affected) project.Clips.Remove(clip);
         return true;
     }
@@ -35,7 +38,8 @@ internal static class TimelineEditing
             .Where(c => time > c.Start + Frame(project) * .5 &&
                         time < c.Start + c.Duration - Frame(project) * .5)
             .ToArray();
-        if (targets.Length == 0) return false;
+        if (targets.Length == 0 ||
+            targets.Any(c => project.LockedTracks[c.TrackIndex])) return false;
         // The old linked group belongs to the left side, and the right-hand
         // pieces become a new linked group. This prevents split pieces from
         // unintentionally moving as one long video/audio pair.
@@ -71,7 +75,17 @@ internal static class TimelineEditing
         var from = selected.Min(c => c.Start);
         var to = selected.Max(c => c.Start + c.Duration);
         if (to - from < Frame(project) * .5) return false;
+        if (project.Clips.Any(c => project.LockedTracks[c.TrackIndex] &&
+            c.Start + c.Duration > from + 1e-7)) return false;
         var amount = to - from;
+        foreach (var marker in project.Markers.ToArray())
+        {
+            var index = project.Markers.FindIndex(m => m.Id == marker.Id);
+            if (marker.Time >= to - 1e-7)
+                project.Markers[index] = marker with { Time = Math.Max(0, marker.Time - amount) };
+            else if (marker.Time > from + 1e-7)
+                project.Markers.RemoveAt(index);
+        }
         var additions = new List<TimelineClip>();
         var removed = new List<TimelineClip>();
         var newGroups = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -136,7 +150,8 @@ internal static class TimelineEditing
     public static bool Link(EditorProject project, IEnumerable<string> selectedIds)
     {
         var clips = WithLinkedClips(project, selectedIds);
-        if (clips.Count < 2) return false;
+        if (clips.Count < 2 || clips.Any(c => project.LockedTracks[c.TrackIndex]))
+            return false;
         var group = Guid.NewGuid().ToString("N");
         foreach (var clip in clips) clip.LinkGroupId = group;
         return true;
@@ -146,7 +161,8 @@ internal static class TimelineEditing
     {
         var clips = WithLinkedClips(project, selectedIds)
             .Where(c => !string.IsNullOrEmpty(c.LinkGroupId)).ToArray();
-        if (clips.Length == 0) return false;
+        if (clips.Length == 0 || clips.Any(c => project.LockedTracks[c.TrackIndex]))
+            return false;
         foreach (var clip in clips) clip.LinkGroupId = "";
         return true;
     }
@@ -164,6 +180,7 @@ internal static class TimelineEditing
         // The playhead cannot magnetically snap to its previous position
         // while it is itself being dragged.
         if (includePlayhead) anchors.Add(project.PlayheadSeconds);
+        anchors.AddRange(project.Markers.Select(m => m.Time));
         foreach (var clip in project.Clips)
         {
             if (excluded.Contains(clip.Id)) continue;
@@ -185,6 +202,42 @@ internal static class TimelineEditing
             }
         }
         return Math.Max(0, proposed + bestDelta);
+    }
+
+    public static bool ToggleMarker(EditorProject project, double position)
+    {
+        var time = Quantize(project, Math.Max(0, position));
+        var existing = project.Markers.FindIndex(m =>
+            Math.Abs(m.Time - time) < Frame(project) * .5);
+        if (existing >= 0)
+        {
+            project.Markers.RemoveAt(existing);
+            return false;
+        }
+        var nextNumber = 1;
+        while (project.Markers.Any(m => m.Name == $"Marker {nextNumber}"))
+            nextNumber++;
+        project.Markers.Add(new TimelineMarker(Guid.NewGuid().ToString("N"),
+            time, $"Marker {nextNumber}"));
+        project.Markers.Sort((a, b) => a.Time.CompareTo(b.Time));
+        return true;
+    }
+
+    public static double? Navigate(EditNavigation navigation, EditorProject project,
+        double position)
+    {
+        var frame = Frame(project);
+        var boundaries = project.Clips.SelectMany(c =>
+            new[] { c.Start, c.Start + c.Duration })
+            .Concat(project.Markers.Select(m => m.Time)).Append(0)
+            .Distinct().OrderBy(t => t).ToArray();
+        var choices = navigation == EditNavigation.Previous
+            ? boundaries.Where(t => t < position - frame * .5)
+            : boundaries.Where(t => t > position + frame * .5);
+        var candidate = choices.Select(t => (double?)t);
+        return navigation == EditNavigation.Previous
+            ? candidate.LastOrDefault()
+            : candidate.FirstOrDefault();
     }
 
     public static double Frame(EditorProject project) => 1.0 / project.FrameRate;
@@ -236,24 +289,32 @@ internal sealed class TimelineState
     public string[] Selection { get; }
     public AudioTrackSettings[] AudioTracks { get; }
     public MasterAudioSettings MasterAudio { get; }
+    public bool[] LockedTracks { get; }
+    public TimelineMarker[] Markers { get; }
 
     private TimelineState(TimelineClipState[] clips, string[] selection,
-        AudioTrackSettings[] audioTracks, MasterAudioSettings masterAudio)
+        AudioTrackSettings[] audioTracks, MasterAudioSettings masterAudio,
+        bool[] lockedTracks, TimelineMarker[] markers)
     {
         Clips = clips;
         Selection = selection;
         AudioTracks = audioTracks;
         MasterAudio = masterAudio;
+        LockedTracks = lockedTracks;
+        Markers = markers;
     }
 
     public static TimelineState Capture(EditorProject project, IEnumerable<string> selection) =>
         new(project.Clips.Select(TimelineClipState.Capture).ToArray(),
-            selection.ToArray(), project.AudioTracks.ToArray(), project.MasterAudio);
+            selection.ToArray(), project.AudioTracks.ToArray(), project.MasterAudio,
+            project.LockedTracks.ToArray(), project.Markers.ToArray());
 
     public bool SameClips(TimelineState other) =>
         Clips.SequenceEqual(other.Clips) &&
         AudioTracks.SequenceEqual(other.AudioTracks) &&
-        MasterAudio == other.MasterAudio;
+        MasterAudio == other.MasterAudio &&
+        LockedTracks.SequenceEqual(other.LockedTracks) &&
+        Markers.SequenceEqual(other.Markers);
 
     public void Restore(EditorProject project)
     {
@@ -261,6 +322,9 @@ internal sealed class TimelineState
         foreach (var clip in Clips) project.Clips.Add(clip.Restore());
         project.AudioTracks = AudioTracks.ToArray();
         project.MasterAudio = MasterAudio;
+        project.LockedTracks = LockedTracks.ToArray();
+        project.Markers.Clear();
+        project.Markers.AddRange(Markers);
     }
 }
 

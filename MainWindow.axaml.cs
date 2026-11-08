@@ -51,6 +51,8 @@ public partial class MainWindow : Window
     private StackPanel? _videoEffectsSection;
     private StackPanel? _audioEffectsSection;
     private StackPanel? _titleEffectsSection;
+    private StackPanel? _animationEffectsSection;
+    private Button? _resetClipEffectsButton;
     private TextBox? _titleText, _titleColor, _titleOutlineColor,
         _titleShadowColor, _titlePanelColor;
     private TextBox? _titleFont;
@@ -159,6 +161,10 @@ public partial class MainWindow : Window
             UpdateTrackMix(track, settings => settings with { Mute = value });
         Timeline.TrackSoloChanged += (track, value) =>
             UpdateTrackMix(track, settings => settings with { Solo = value });
+        Timeline.TrackLockChanged += ToggleTrackLock;
+        Timeline.MarkerEditRequested += marker => _ = RenameMarkerAsync(marker);
+        Timeline.EditRejected += SetStatus;
+        _reverseTimer.Tick += (_, _) => AdvanceReverseShuttle();
         _compositePlayer.BackendChanged += (generation, backend, fallbackReason) =>
             Dispatcher.UIThread.Post(() => OnVideoBackendChanged(generation, backend, fallbackReason));
         AttachProjectEvents(_project);
@@ -186,6 +192,7 @@ public partial class MainWindow : Window
             _closing = true;
             _autosaveTimer.Stop();
             _effectHistoryTimer.Stop();
+            StopReverseShuttle();
             SetExplorerDropHighlight(false);
             _seekCancellation?.Cancel();
             _effectRefreshCancellation?.Cancel();
@@ -737,6 +744,11 @@ public partial class MainWindow : Window
     private void PasteClips_Click(object? sender, RoutedEventArgs e)
     {
         if (_clipClipboard.Length == 0) { SetStatus("Copy timeline clips before pasting."); return; }
+        if (_clipClipboard.Any(c => _project.LockedTracks[c.TrackIndex]))
+        {
+            SetStatus("Unlock the destination tracks before pasting clips.");
+            return;
+        }
         if (_clipClipboard.Any(clip => !string.IsNullOrEmpty(clip.MediaId) &&
             !_project.Media.Any(m => m.Id == clip.MediaId)))
         {
@@ -977,9 +989,16 @@ public partial class MainWindow : Window
     {
         var asset = _mediaList?.SelectedItem as MediaAsset;
         if (asset is null) { SetStatus("Choose a media file in the bin first."); return; }
+        var track = asset.IsStillImage ? 0 : asset.HasVideo ? 2 : 3;
+        if (_project.LockedTracks[track] ||
+            (track < 3 && asset.HasAudio &&
+             _project.LockedTracks[track == 2 ? 4 : 3]))
+        {
+            SetStatus("Unlock the destination video/audio tracks before adding media.");
+            return;
+        }
         BeginEdit();
-        var clip = _project.AddLinkedToTimeline(asset,
-            asset.IsStillImage ? 0 : asset.HasVideo ? 2 : 3);
+        var clip = _project.AddLinkedToTimeline(asset, track);
         Timeline.SelectClips(new[] { clip.Id }, clip.Id);
         OnMediaDropped(clip);
     }
@@ -990,6 +1009,11 @@ public partial class MainWindow : Window
             ? new TitleGraphic(Text: "NAME HERE\nRole or description",
                 FontSize: 62, OutlineWidth: 2, Layout: TitleLayout.LowerThird)
             : new TitleGraphic();
+        if (_project.LockedTracks[0])
+        {
+            SetStatus("Unlock V3 before adding a title.");
+            return;
+        }
         BeginEdit();
         var clip = _project.AddTitle(title, track: 0,
             start: _project.PlayheadSeconds);
@@ -1086,10 +1110,11 @@ public partial class MainWindow : Window
             Foreground = Brush.Parse("#DCE4F2")
         });
         var resetAll = new Button { Content = "Reset all", Margin = new Thickness(6, 4, 10, 4) };
+        _resetClipEffectsButton = resetAll;
         resetAll.Click += (_, _) =>
         {
             var clip = SelectedClip();
-            if (clip is null) return;
+            if (clip is null || _project.LockedTracks[clip.TrackIndex]) return;
             BeginEdit();
             clip.ResetEffects();
             CommitEdit();
@@ -1155,6 +1180,7 @@ public partial class MainWindow : Window
         body.Children.Add(BuildAudioMixerPanel());
 
         var animation = new StackPanel { Spacing = 7 };
+        _animationEffectsSection = animation;
         animation.Children.Add(SectionTitle("ANIMATION KEYFRAMES"));
         _keyframePropertyPicker = new ComboBox
         {
@@ -1762,6 +1788,12 @@ public partial class MainWindow : Window
             _videoEffectsSection.IsVisible = clip is { IsAudio: false };
         if (_audioEffectsSection is not null)
             _audioEffectsSection.IsVisible = clip is not null && (asset?.HasAudio ?? false);
+        var clipUnlocked = clip is not null && !_project.LockedTracks[clip.TrackIndex];
+        if (_titleEffectsSection is not null) _titleEffectsSection.IsEnabled = clipUnlocked;
+        if (_videoEffectsSection is not null) _videoEffectsSection.IsEnabled = clipUnlocked;
+        if (_audioEffectsSection is not null) _audioEffectsSection.IsEnabled = clipUnlocked;
+        if (_animationEffectsSection is not null) _animationEffectsSection.IsEnabled = clipUnlocked;
+        if (_resetClipEffectsButton is not null) _resetClipEffectsButton.IsEnabled = clipUnlocked;
 
         _updatingEffects = true;
         try
@@ -2048,6 +2080,11 @@ public partial class MainWindow : Window
     private void Demo_Click(object? sender, RoutedEventArgs e)
     {
         if (_project.Clips.Count > 0) { SetStatus("Demo clips can only be loaded into an empty timeline."); return; }
+        if (_project.LockedTracks.Any(locked => locked))
+        {
+            SetStatus("Unlock all tracks before loading the demo sequence.");
+            return;
+        }
         _project.Clips.Add(new TimelineClip { Name = "DEMO • Opening Shot", TrackIndex = 2, Start = 0, Duration = 8 });
         _project.Clips.Add(new TimelineClip { Name = "DEMO • Street Scene", TrackIndex = 2, Start = 8, Duration = 12 });
         _project.Clips.Add(new TimelineClip { Name = "DEMO • Cutaway", TrackIndex = 1, Start = 5, Duration = 7 });
@@ -2073,6 +2110,7 @@ public partial class MainWindow : Window
     private void StepForward_Click(object? sender, RoutedEventArgs e) => SeekTo(_project.PlayheadSeconds + 1.0 / _project.FrameRate);
     private void Play_Click(object? sender, RoutedEventArgs e)
     {
+        StopReverseShuttle();
         if (_playingRequested) PausePlayback();
         else
         {
@@ -2102,7 +2140,7 @@ public partial class MainWindow : Window
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.12 — editable title/lower-third graphics, styled text and logo/image overlays.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.14 — markers, track locks, ripple/rolling/slip/slide trims, keyboard transport.");
 
     private void SetPlayButtons()
     {
@@ -2113,6 +2151,7 @@ public partial class MainWindow : Window
 
     private void PausePlayback()
     {
+        StopReverseShuttle();
         _playingRequested = false;
         _activePlaybackGeneration = -1;
         _compositePlayer.Stop();
@@ -2471,7 +2510,7 @@ public partial class MainWindow : Window
     {
         // Do not consume text-editing shortcuts while a numeric property,
         // media search, or other TextBox has keyboard focus.
-        var editingText = e.Source is TextBox;
+        var editingText = e.Source is TextBox or ComboBox or Slider;
         var ctrl = (e.KeyModifiers & KeyModifiers.Control) != 0;
         var shift = (e.KeyModifiers & KeyModifiers.Shift) != 0;
 
@@ -2505,6 +2544,22 @@ public partial class MainWindow : Window
             else Delete_Click(sender, new RoutedEventArgs());
         }
         else if (!ctrl && e.Key == Key.S) ToggleSnapping_Click(sender, new RoutedEventArgs());
+        else if (!ctrl && !shift && e.Key == Key.M)
+            ToggleMarker_Click(sender, new RoutedEventArgs());
+        else if (!ctrl && !shift && e.Key == Key.V) SetTimelineTool(TimelineTool.Select);
+        else if (!ctrl && !shift && e.Key == Key.R) SetTimelineTool(TimelineTool.Ripple);
+        else if (!ctrl && !shift && e.Key == Key.T) SetTimelineTool(TimelineTool.Roll);
+        else if (!ctrl && !shift && e.Key == Key.Y) SetTimelineTool(TimelineTool.Slip);
+        else if (!ctrl && !shift && e.Key == Key.U) SetTimelineTool(TimelineTool.Slide);
+        else if (!ctrl && !shift && e.Key == Key.J) StartReverseShuttle();
+        else if (!ctrl && !shift && e.Key == Key.K) PausePlayback();
+        else if (!ctrl && !shift && e.Key == Key.L) { PausePlayback(); Play_Click(sender, new RoutedEventArgs()); }
+        else if (!ctrl && e.Key == Key.Left) StepBack_Click(sender, new RoutedEventArgs());
+        else if (!ctrl && e.Key == Key.Right) StepForward_Click(sender, new RoutedEventArgs());
+        else if (!ctrl && e.Key == Key.Up) JumpEditPoint(EditNavigation.Previous);
+        else if (!ctrl && e.Key == Key.Down) JumpEditPoint(EditNavigation.Next);
+        else if (!ctrl && e.Key == Key.PageUp) JumpMarker(EditNavigation.Previous);
+        else if (!ctrl && e.Key == Key.PageDown) JumpMarker(EditNavigation.Next);
         else if (!ctrl && e.Key == Key.Space) Play_Click(sender, new RoutedEventArgs());
         else return;
         e.Handled = true;

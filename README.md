@@ -1,4 +1,4 @@
-# CrypticVideo — professional audio mixer milestone 0.13.0
+# CrypticVideo — advanced timeline editing milestone 0.14.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
@@ -6,6 +6,72 @@ D3D11VA on Windows, with automatic software fallback and clip-local animated eff
 The preview now composites V1–V3 video layers and mixes A1/A2 audio in realtime,
 with individual track processing and a master stereo bus; project saving, linked editing,
 filmstrips, waveforms, full MP4 export and lightweight proxies are supported.
+
+## Advanced timeline editing — PR A (0.14)
+
+The timeline has a tool chooser beside **TIMELINE**; the standard Select tool
+still uses the original drag-to-move and edge-to-trim gestures.
+
+- **Track locking:** click the **L** button on any track header. It becomes
+  a red **X** when locked. Locked tracks cannot receive imported or pasted
+  clips, lose clips through delete/split/ripple delete, or be affected by
+  linked or advanced edits. Locks are undoable and saved in the project.
+- **Timeline markers:** press **M**, choose the Marker toolbar button, or
+  use Edit → Add/remove marker. Add at the current frame; press again at
+  that frame to remove. Drag a gold ruler marker to reposition it, or
+  double-click it to change its name. Markers participate in snapping
+  and edit-point navigation, are saved in the project, and undo normally.
+- **Ripple tool (R):** drag a clip's *left or right edge*.
+  The edited clip keeps its start time for a left ripple; its source in
+  and duration change, and following clips across all tracks shift in time
+  to keep the cut closed. Markers after the edited clip follow the shift.
+  A locked downstream clip rejects the entire operation.
+- **Rolling tool (T):** drag the shared cut between two adjacent clips.
+  The left clip grows or shrinks while the right clip's start, duration and
+  source-in move in the opposite direction. Total duration is unchanged.
+- **Slip tool (Y):** drag a clip body to change which source frames/samples
+  it displays *without changing its start or length*.
+- **Slide tool (U):** drag a clip body between two touching neighbours.
+  Its start changes while the preceding clip's end and following clip's
+  in-point adjust to keep the covered timeline interval unchanged.
+- **Select tool (V):** restore ordinary move/trim. The advanced tools preserve
+  link-group geometry, respect source handles and minimum one-frame clips, and
+  reject partial edits of linked or locked groups. Shift bypasses snapping.
+
+**Keyboard:** Left/Right move one frame; Up/Down jump to previous/next clip
+edge or marker; PageUp/PageDown jump between named markers; **J** starts
+reverse still-frame shuttle, **K** stops, and **L** plays forward. Space still
+toggles playback; existing Ctrl+K split, Ctrl+Z/Y undo/redo, and other
+shortcuts are unchanged. Reverse shuttle is an image-seek mode (no reverse
+audio), not a realtime FFmpeg reverse-audio transport.
+
+Project files are **version 3**. Version 1 and 2 projects still open with
+all tracks unlocked and no markers. Audio settings and clip automation
+remain unchanged. The full model and marker/lock state participate in
+the existing undo history and autosave.
+
+### Advanced editing manual regression checklist
+
+1. Lock A1, then select its linked V1 video: split, delete, and move should
+   refuse to modify either partner. Unlock A1, repeat, and undo both edits.
+2. Lock A2 with a future clip and attempt to ripple trim or ripple delete
+   an earlier V1 clip. Neither the audio nor the video should shift.
+3. With adjacent compatible source clips on V1 and A1, roll their shared
+   cut in both directions; verify the two tracks remain aligned, source-in
+   is correct, and sequence end time is unchanged.
+4. Right ripple a clip by a second and then left ripple by a second:
+   subsequent clips and markers should move; source-in must never go
+   negative or past source length. Undo/redo should restore the markers.
+5. Slip a source with extra handles: only content in/out changes. Slide
+   a clip between two contiguous neighbours: the neighbours' trims change
+   while the occupied timeline span remains constant. Check keyframes and
+   audio fades still work after releasing a drag.
+6. Add, drag, rename and remove markers; save/reopen and verify labels,
+   positions, locks, audio controls, and keyboard navigation. Open a
+   version-2 project and check all tracks start unlocked.
+7. Try importing media, a title, and pasting onto locked tracks; none
+   should partially insert a video/audio link pair. Test J/K/L transport,
+   frame stepping, edit-point/marker navigation and seek cancellation.
 
 ## Requirements and bundled FFmpeg
 
