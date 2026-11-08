@@ -231,7 +231,10 @@ internal static class TimelineRenderService
         if (!Path.GetExtension(settings.Destination).Equals(".mp4", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException("The output must be an .mp4 file.");
         var output = Path.GetFullPath(settings.Destination);
-        if (sequence.Clips.Any(c => string.Equals(
+        // Nested sequences have no direct SourcePath. Inspect ALL real leaf
+        // inputs so exporting a parent cannot overwrite media used inside
+        // one of its descendants.
+        if (TimelineNestedGraph.LeafInputs(sequence).Any(c => string.Equals(
                 c.SourcePath, output, StringComparison.OrdinalIgnoreCase)))
             throw new ArgumentException("Cannot export over a source video or audio file.");
     }
