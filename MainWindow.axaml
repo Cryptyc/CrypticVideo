@@ -77,6 +77,16 @@
           <Button x:Name="EffectsWorkspaceButton" Content="Effects"
                   Classes="ghost" FontWeight="SemiBold" FontSize="12"
                   Click="EffectsWorkspace_Click"/>
+          <Border Background="#40506B" Width="1" Height="24" Margin="6,0"/>
+          <TextBlock Text="SEQUENCE" FontSize="10" FontWeight="Bold"
+                     Foreground="#ABC0E0" VerticalAlignment="Center"/>
+          <ComboBox x:Name="SequencePicker" Width="156" FontSize="11"
+                    ToolTip.Tip="Switch the active timeline"
+                    SelectionChanged="SequencePicker_SelectionChanged"/>
+          <Button Content="+ New" Classes="ghost" Click="NewSequence_Click"/>
+          <Button Content="Rename" Classes="ghost" Click="RenameSequence_Click"/>
+          <Button Content="Nest…" Classes="ghost" Click="NestSequence_Click"
+                  ToolTip.Tip="Insert another sequence as a clip at the playhead"/>
         </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
           <TextBlock Text="LAYOUT" Foreground="#A6B8D0" VerticalAlignment="Center" FontSize="10" Margin="0,0,7,0"/>
@@ -110,7 +120,8 @@
               <ComboBoxItem Content="Slip · Y"/>
               <ComboBoxItem Content="Slide · U"/>
             </ComboBox>
-            <Border Background="#2B3444" CornerRadius="3" Padding="7,4"><TextBlock Text="Sequence 01" FontSize="11" Foreground="#ACB8CD"/></Border>
+            <Border Background="#2B3444" CornerRadius="3" Padding="7,4"><TextBlock x:Name="ActiveSequenceTitle" Text="Sequence 01"
+                          FontSize="11" Foreground="#CFDAEC"/></Border>
             <TextBlock Text="1920 × 1080   ·   30 FPS" FontSize="10" Foreground="#A7B9D2" VerticalAlignment="Center"/>
           </StackPanel>
           <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="7" VerticalAlignment="Center" Margin="0,0,14,0">

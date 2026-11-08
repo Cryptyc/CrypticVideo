@@ -22,7 +22,7 @@ namespace CrypticVideo;
 public partial class MainWindow : Window
 {
     private EditorProject _project = new();
-    private readonly TimelineEditHistory _editHistory = new();
+    private TimelineEditHistory _editHistory = new();
     private TimelineState? _pendingEdit;
     private TimelineClipState[] _clipClipboard = Array.Empty<TimelineClipState>();
     private bool _replayingEdit;
@@ -168,6 +168,7 @@ public partial class MainWindow : Window
             UpdateTrackMix(track, settings => settings with { Solo = value });
         Timeline.TrackLockChanged += ToggleTrackLock;
         Timeline.MarkerEditRequested += marker => _ = RenameMarkerAsync(marker);
+        Timeline.SequenceClipOpened += SwitchToSequence;
         Timeline.EditRejected += SetStatus;
         _reverseTimer.Tick += (_, _) => AdvanceReverseShuttle();
         _compositePlayer.BackendChanged += (generation, backend, fallbackReason) =>
@@ -180,6 +181,7 @@ public partial class MainWindow : Window
         Timeline.EffectDropped += OnTimelineEffectDropped;
         DockAll();
         UpdateEffectsWorkspaceButtons();
+        RefreshSequencePicker();
         Timeline.Refresh();
         UpdateTimelineViewport();
         UpdateTimecode();
@@ -257,7 +259,7 @@ public partial class MainWindow : Window
         var name = _project.ProjectName;
         var marker = _dirty ? " *" : "";
         Title = $"CrypticVideo — {name}{marker}";
-        ProjectTitleLabel.Text = $"{name}{marker}  /  EDIT";
+        ProjectTitleLabel.Text = $"{name}{marker}  /  {_project.ActiveSequence.Name}";
     }
 
     private static FilePickerFileType ProjectPickerType() =>
@@ -423,6 +425,8 @@ public partial class MainWindow : Window
         _effectHistoryTimer.Stop();
         _pendingEdit = null;
         _editHistory.Clear();
+        _sequenceHistories.Clear();
+        _editHistory = new TimelineEditHistory();
         _clipClipboard = Array.Empty<TimelineClipState>();
         _loadingProject = true;
         try
@@ -445,6 +449,7 @@ public partial class MainWindow : Window
             WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(Math.Clamp(leftWidth, 150, 1200));
             WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(Math.Clamp(rightWidth, 150, 1200));
             DockAll();
+            RefreshSequencePicker();
             RefreshMediaBin();
             Timeline.Refresh();
             UpdateInspector();
