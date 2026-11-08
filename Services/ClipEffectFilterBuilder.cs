@@ -60,6 +60,7 @@ internal static class ClipEffectFilterBuilder
                 ":rh=" + Number(highlights) + ":gh=" + Number(highlights) +
                 ":bh=" + Number(highlights) + ":pl=0";
         }
+        result += AdvancedColourFilterBuilder.Build(grade);
         return result;
     }
 
