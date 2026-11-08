@@ -2579,7 +2579,11 @@ public partial class MainWindow : Window
                 return;
             }
 
-            const int framesToWarm = 10;
+            const int maxFramesToWarm = 10;
+            var remainingFrames = Math.Max(1, (int)Math.Ceiling(
+                (sequence.DurationSeconds - frame / (double)_project.FrameRate) *
+                _project.FrameRate - .0001));
+            var framesToWarm = Math.Min(maxFramesToWarm, remainingFrames);
             var cancellation = new CancellationTokenSource();
             _seekCancellation = cancellation;
             _seekBurstActive = true;
