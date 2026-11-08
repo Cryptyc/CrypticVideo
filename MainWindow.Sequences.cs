@@ -71,6 +71,8 @@ public partial class MainWindow
         _project.Clips.CollectionChanged += ProjectClipsChanged;
 
         _stillCache.Clear();
+        _videoScopes?.Reset();
+        _lastScopeFrame = -1;
         _timelineMediaCache.Clear();
         _pendingEdit = null;
         _effectHistoryTimer.Stop();

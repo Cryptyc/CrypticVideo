@@ -182,6 +182,8 @@ public partial class MainWindow : Window
         AttachProjectEvents(_project);
         _panels["media"] = BuildMediaPanel();
         _panels["effects"] = BuildEffectsPanel();
+        _panels["color"] = BuildColorWorkspacePanel();
+        _panels["scopes"] = BuildVideoScopesPanel();
         _panels["viewer"] = BuildViewerPanel();
         _panels["inspector"] = BuildInspectorPanel();
         Timeline.EffectDropped += OnTimelineEffectDropped;
@@ -443,6 +445,8 @@ public partial class MainWindow : Window
             DetachProjectEvents(_project);
             _project = loaded;
             _stillCache.Clear();
+            _videoScopes?.Reset();
+            _lastScopeFrame = -1;
             _timelineMediaCache.Clear();
             _proxies.Queue(loaded.Media);
             _projectPath = path;
@@ -846,10 +850,12 @@ public partial class MainWindow : Window
         // The Effects workspace swaps the media browser for the effects
         // browser while leaving the timeline, viewer, and inspector intact.
         // Respect the user's Media ↔ Inspector dock swap as well.
-        var browser = _effectsBrowserVisible ? "effects" : "media";
-        SetDock(LeftDock, _swapped ? "inspector" : browser);
+        var browser = _colourWorkspaceVisible ? "color" :
+            _effectsBrowserVisible ? "effects" : "media";
+        var auxiliary = _colourWorkspaceVisible ? "scopes" : "inspector";
+        SetDock(LeftDock, _swapped ? auxiliary : browser);
         SetDock(CenterDock, "viewer");
-        SetDock(RightDock, _swapped ? browser : "inspector");
+        SetDock(RightDock, _swapped ? browser : auxiliary);
     }
 
     private void SetDock(ContentControl host, string key)
@@ -881,6 +887,8 @@ public partial class MainWindow : Window
     {
         "media" => "Media Bin",
         "effects" => "Effects Browser",
+        "color" => "Colour Grading",
+        "scopes" => "Video Scopes",
         "viewer" => "Preview Monitor",
         _ => "Clip Effects"
     };
@@ -1906,6 +1914,7 @@ public partial class MainWindow : Window
             if (_effectPresetPicker is not null)
                 _effectPresetPicker.SelectedIndex = (int)(clip?.EffectPreset ?? ClipEffectPreset.None);
             SyncColorGradeControls(clip);
+            SyncColorWorkspaceControls(clip);
             SyncStackEffects(clip);
             if (_videoTransitionPicker is not null)
                 _videoTransitionPicker.SelectedIndex = (int)(clip?.VideoTransition ?? VideoTransitionKind.None);
@@ -2204,7 +2213,7 @@ public partial class MainWindow : Window
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.23 — faster composite preview, bounded decoding, and instant cached scrubbing.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.24 — dedicated colour grading, RGB curves, wheels, LUTs and live scopes.");
 
     private void SetPlayButtons()
     {
@@ -2491,6 +2500,9 @@ public partial class MainWindow : Window
         _viewerImage.IsVisible = true;
         if (_previewPlaceholder is not null) _previewPlaceholder.IsVisible = false;
         _viewerImage.InvalidateVisual();
+        // Sampling the already-composited display frame avoids spawning
+        // an additional FFmpeg decoder for histogram/waveform/vectorscope.
+        UpdateVideoScopes(frame);
 
         if (frame.Generation >= 0)
         {
@@ -2529,6 +2541,8 @@ public partial class MainWindow : Window
         if (_playingRequested || _closing) return;
         if (_project.Clips.Count == 0)
         {
+            _videoScopes?.Reset();
+            _lastScopeFrame = -1;
             _seekCancellation?.Cancel();
             _seekBurstActive = false;
             if (_viewerImage is not null) _viewerImage.IsVisible = false;
