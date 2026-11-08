@@ -1,0 +1,115 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Avalonia.Media;
+using CrypticVideo.Controls;
+using CrypticVideo.Models;
+using CrypticVideo.Services;
+
+namespace CrypticVideo;
+
+/// <summary>
+/// Effects workspace: a dockable browser with drag-to-clip and
+/// double-click-to-selected-clip. Properties use the existing render
+/// pipeline, project persistence and timeline edit history.
+/// </summary>
+public partial class MainWindow
+{
+    private bool _effectsBrowserVisible;
+
+    private Control BuildEffectsPanel()
+    {
+        var browser = new EffectsBrowser();
+        browser.EffectActivated += effect =>
+        {
+            var clip = SelectedClip();
+            if (clip is null)
+            {
+                SetStatus("Select a timeline clip first, or drag the effect onto one.");
+                return;
+            }
+            ApplyTimelineEffect(clip, effect);
+        };
+        return PanelFrame("effects", browser);
+    }
+
+    private void EditingWorkspace_Click(object? sender, RoutedEventArgs e) =>
+        SwitchEffectsBrowser(false);
+
+    private void EffectsWorkspace_Click(object? sender, RoutedEventArgs e) =>
+        SwitchEffectsBrowser(true);
+
+    private void SwitchEffectsBrowser(bool visible)
+    {
+        if (_effectsBrowserVisible != visible)
+        {
+            _effectsBrowserVisible = visible;
+            DockAll();
+        }
+        UpdateEffectsWorkspaceButtons();
+        SetStatus(visible
+            ? "Effects Browser: drag a style, colour look or fade onto an unlocked timeline clip."
+            : "Editing workspace: Media Bin restored. Effects can be edited in Clip Properties.");
+    }
+
+    private void UpdateEffectsWorkspaceButtons()
+    {
+        if (EditingWorkspaceButton is null || EffectsWorkspaceButton is null) return;
+        var selected = Brush.Parse("#29334A");
+        var activeText = Brush.Parse("#C1D6FF");
+        var inactiveText = Brush.Parse("#8B96AA");
+        EditingWorkspaceButton.Background = _effectsBrowserVisible ?
+            Brushes.Transparent : selected;
+        EditingWorkspaceButton.Foreground = _effectsBrowserVisible ?
+            inactiveText : activeText;
+        EffectsWorkspaceButton.Background = _effectsBrowserVisible ?
+            selected : Brushes.Transparent;
+        EffectsWorkspaceButton.Foreground = _effectsBrowserVisible ?
+            activeText : inactiveText;
+    }
+
+    private void OnTimelineEffectDropped(TimelineClip clip,
+        TimelineEffectDefinition effect, double timelineTime)
+    {
+        var applied = ApplyTimelineEffect(clip, effect);
+        // A drop should reveal its effect immediately, even if the
+        // playhead was elsewhere. Don't interrupt actively playing video.
+        if (applied && !_playingRequested && _project.Clips.Contains(clip) &&
+            (timelineTime < _project.PlayheadSeconds - .04 ||
+             timelineTime > _project.PlayheadSeconds + .04))
+            SeekTo(Math.Clamp(timelineTime, clip.Start,
+                clip.Start + Math.Max(0, clip.Duration - 0.001)));
+    }
+
+    private bool ApplyTimelineEffect(TimelineClip clip,
+        TimelineEffectDefinition effect)
+    {
+        if (!_project.Clips.Contains(clip)) return false;
+        if (_project.LockedTracks[clip.TrackIndex])
+        {
+            SetStatus("Unlock this timeline track before applying effects.");
+            return false;
+        }
+        if (!effect.CanApply(clip))
+        {
+            SetStatus($"'{effect.Name}' is not compatible with this clip type.");
+            return false;
+        }
+
+        // One drop corresponds to exactly one undoable edit. Existing
+        // pending slider edits must be completed before this transaction.
+        BeginEdit();
+        var changed = effect.Apply(clip);
+        CommitEdit();
+        if (!changed)
+        {
+            SetStatus($"{effect.Name} is already set on {clip.Name}.");
+            return false;
+        }
+
+        QueueEffectRefresh(clip);
+        SetStatus($"Applied {effect.Name} to {clip.Name}. " +
+            "Adjust the result in Clip Properties; Ctrl+Z to undo.");
+        return true;
+    }
+}

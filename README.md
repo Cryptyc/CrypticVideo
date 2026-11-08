@@ -1,4 +1,4 @@
-# CrypticVideo — timeline thumbnail and export options milestone 0.18.0
+# CrypticVideo — drag-and-drop Effects Browser milestone 0.19.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
@@ -268,6 +268,74 @@ that particular export and does not silently overwrite the saved option.
    Automatic is selected and hardware fallback remains available.
 8. With 4K sources and several clips, compare FFmpeg activity while
    navigating the timeline in First frame vs Filmstrip mode.
+
+## Effects Browser — drag and drop onto timeline clips (0.19)
+
+Click **Effects** in the top WORKSPACE toolbar. This opens a **searchable,
+dockable Effects Browser** in place of the Media Bin, while preserving the
+preview, the timeline and the Clip Properties inspector. Click **Editing**
+to restore the Media Bin. The ↗ button can float the Effects Browser just
+like other panels, and **Media ↔ Inspector** still swaps dock locations.
+
+**To apply an effect:** drag its tile onto a clip on V1/V2/V3 or A1/A2.
+The clip under the pointer receives a highlighted outline; release to
+apply the effect and select that clip. Alternatively, select a clip and
+**double-click** an effect tile. You can search the browser by effect
+name, category or description.
+
+Built-in draggable effects (using the existing FFmpeg/project engine):
+
+- **Video effects:** Black & White, Sepia, Blur, Sharpen, Clear Style.
+  These work on imported videos/still images, not audio or title graphics.
+  A clip has one style slot: another video style **replaces** it.
+- **Colour looks:** Cinematic, Warm, Cool, Vintage, Punchy, Reset Grade.
+  These set a clip's editable colour-grading controls; looks can be
+  combined with one video style. Applying a new look replaces the
+  previous grade, and Reset Grade restores neutral settings.
+- **Video transitions:** Dissolve In, Dissolve Out, Fade From Black,
+  Fade To Black. Dropping one applies an initial **0.75-second** fade
+  (or a shorter duration for short clips). The Clip Properties inspector
+  lets you adjust the duration and kind afterwards.
+- **Audio effects:** Audio Fade In, Audio Fade Out. These apply to audio
+  clips on A1/A2 using the existing clip-level fade controls.
+
+Drops onto **empty timeline gaps, incompatible clip types, locked tracks,
+or the track header** are rejected; they cannot accidentally create new
+media or change timeline clip geometry. The existing Explorer-file and
+Media Bin drag/drop paths are unchanged. Each successful application is
+non-destructive and undoable with **Ctrl+Z**, redoable with **Ctrl+Y**,
+saved with the project, and included in the live preview and final MP4
+export. The updated inspector reflects the drop immediately.
+
+This milestone is a browser for **existing effect properties**, not a
+node-based arbitrary filter stack. Multiple separate video styles do
+not stack; a style and a colour grade can coexist. The **Color** and
+**Audio** labels in the top toolbar remain placeholders for future
+dedicated workspaces; the new **Effects** button is interactive.
+
+### Effects Browser regression checks (Windows)
+
+1. Click Effects in the toolbar: confirm the Media Bin is replaced by the
+   searchable browser. Search for `sepia`, clear the query, then click
+   Editing to restore the Media Bin.
+2. Drag Black & White onto a video clip, then Sepia; verify Sepia replaces
+   only its style. Undo and redo; inspect the source effects and export.
+3. Drag Cinematic onto the same clip; verify colour grading coexists with
+   Sepia. Adjust the grade in Clip Properties, then Reset Grade.
+4. Drag a video fade onto a short clip and confirm fade length stays within
+   the clip. Try a fade on a title clip and inspect the result.
+5. Drag Audio Fade In and Out onto A1/A2; confirm audio fading in preview
+   and export, with unaffected video and independent linked clips.
+6. Try an incompatible effect (video style on A1, audio fade on V1),
+   a locked track, an empty timeline gap and the track header. Confirm
+   no change and a rejected cursor/status message.
+7. With a clip selected, double-click Sharpen in the browser and verify it
+   applies once. Switch Editing/Effects, float/re-dock the effects panel,
+   and test with swapped Media ↔ Inspector docking.
+8. Save and reopen, split and copy a graded/effected clip; verify effect
+   values persist independently and Undo/Redo work as expected.
+9. Confirm dragging media from Explorer and the Media Bin to the timeline
+   still works normally after adding effect drag support.
 
 ## Requirements and bundled FFmpeg
 
