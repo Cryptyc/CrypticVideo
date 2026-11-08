@@ -105,8 +105,9 @@ public partial class TimelineView : Control
     private void UpdateExtent()
     {
         if (Project is null) return;
-        var last = Project.Clips.Select(c => c.Start + c.Duration)
-            .DefaultIfEmpty(0).Max();
+        var last = Math.Max(
+            Project.Clips.Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max(),
+            Project.Markers.Select(m => m.Time).DefaultIfEmpty(0).Max());
         // Extend the scrollable timeline beyond 75 seconds and beyond the
         // last clip, without asking Render to decode offscreen content.
         Width = Math.Min(3_000_000, Math.Max(1800,

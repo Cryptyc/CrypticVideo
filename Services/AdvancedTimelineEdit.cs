@@ -2,7 +2,7 @@ using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
-internal enum TimelineTool { Select, Ripple, Roll, Slip, Slide }
+public enum TimelineTool { Select, Ripple, Roll, Slip, Slide }
 
 /// <summary>
 /// Transactional edit plan for advanced timeline gestures. Baselines are
