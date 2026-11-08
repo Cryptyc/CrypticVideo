@@ -2287,8 +2287,8 @@ public partial class MainWindow : Window
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
                 _project.PlayheadSeconds, _decodeMode);
             if (_viewerDetail is not null)
-                _viewerDetail.Text = "Opening composite preview • V1–V3 + A1/A2";
-            SetStatus($"Opening composited timeline at {_project.PlayheadSeconds:0.00}s…");
+                _viewerDetail.Text = "Buffering composite preview • continuous audio clock";
+            SetStatus($"Buffering continuous timeline preview at {_project.PlayheadSeconds:0.00}s…");
         }
         catch (Exception ex)
         {
@@ -2313,9 +2313,11 @@ public partial class MainWindow : Window
             SetStatus("Playback reached the end of the complete timeline.");
             return;
         }
-        // Keep the timeline advancing even through black gaps or audio-only
-        // sections; decoder windows are short enough to seek directly ahead.
-        PlayCurrentSegment();
+        // The player now owns the entire sequence, including every internal
+        // 60-second FFmpeg window. Audio is one uninterrupted output device,
+        // so this completion callback means we reached the actual end.
+        PausePlayback();
+        SetStatus("Playback reached the end of the complete timeline.");
     }
 
     private void UpdateGpuButton()
@@ -2364,13 +2366,13 @@ public partial class MainWindow : Window
         if (backend == VideoDecodeBackend.Direct3D11)
         {
             if (_viewerDetail is not null)
-                _viewerDetail.Text = "Composite • D3D11 decode • 30 FPS • mixed audio";
+                _viewerDetail.Text = "Composite • D3D11 decode • audio-synced 30 FPS";
             SetStatus("Live composite: D3D11VA video decode and FFmpeg software compositing with mixed audio.");
         }
         else
         {
             if (_viewerDetail is not null)
-                _viewerDetail.Text = "Composite • software decode • 30 FPS • mixed audio";
+                _viewerDetail.Text = "Composite • software decode • audio-synced 30 FPS";
             if (!string.IsNullOrEmpty(fallbackReason))
                 SetStatus($"GPU decode unavailable; continuing in software. {fallbackReason}");
             else

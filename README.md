@@ -113,6 +113,52 @@ import them into the Media Bin first.
    creating timeline clips. Save/reopen the project and verify source
    paths, clip positions, and linked groups persist.
 
+## Continuous preview and audio-device synchronisation
+
+A **single WaveOut output** now plays the entire captured sequence. FFmpeg
+composites 60-second windows for bounded memory/input-count usage, but the
+decoder workers start ahead of the playhead and feed **one persistent PCM
+buffer** and a bounded video-frame queue. The UI no longer restarts the
+player when the 60-second window ends.
+
+The preview uses the device's **played-byte position** (48 kHz, 16-bit
+stereo), not a separate wall-clock stopwatch, to schedule 30 fps video
+frames. If video decoding stalls, late frames are dropped to recover A/V
+alignment instead of allowing video to run behind the sound. When there
+is no usable audio device, preview continues using a monotonic timer.
+The sample-accurate PCM length of each window is calculated from the
+global sequence sample positions, preventing accumulated truncation
+drift over many windows. Normal user seeks or effects changes still
+start a new captured render.
+
+The output device remains open across clip cuts, overlaps, silence and
+decoder windows. FFmpeg's individual audio filters are still recreated
+at each *internal* 60-second window: very sensitive effects such as
+denoise/compression may expose a short state-reset artifact at those
+rare boundaries. This is distinct from the previous stop/reopen gap.
+
+### Continuous playback manual regression checks
+
+1. Create a 2+ minute sequence with a visible motion or running clock and
+   continuous music. Play from ~55 seconds through the old 60-second
+   boundary and the next cut. Confirm no new playback start or audio
+   device reopening, and no growing lip-sync drift.
+2. Repeat across more than two windows, then in black gaps, audio-only
+   sections and clips overlapping on V1/V2/V3.
+3. Seek into the middle of a long timeline, then try pause/resume,
+   J/K/L transport, frame stepping and changing the active proxy/GPU
+   setting. Verify obsolete FFmpeg tasks exit and newer generations
+   never display an old frame.
+4. Run with the GPU backend enabled, then force a GPU decode fallback:
+   verify the audio stream continues on the same device and the image
+   resumes at the correct timestamp.
+5. Temporarily select an unavailable audio output device and verify
+   that a video-only preview still advances. Test mute/solo, the master
+   limiter and volume changes.
+6. Compare a few frames near cuts and transitions with the exported MP4.
+   Ensure the last audio tail finishes before the player reports the
+   end of the entire timeline.
+
 ## Requirements and bundled FFmpeg
 
 - Windows 10/11 x64; .NET 8 SDK for development, .NET 8 runtime for published app
@@ -1052,11 +1098,16 @@ not sample-accurate synchronized editing playback.
 
 ## Known limitations
 
-- Live preview uses a bounded 60-second FFmpeg composition window. Restarting
-  the decoder when seeking, editing effects or crossing the window boundary
-  can cause a short interruption; it is not a zero-copy GPU compositor.
-- The PCM mix and wall-clock video timing are coordinated but not guaranteed
-  sample-accurate on every device or under high CPU/GPU load.
+- Live preview pre-decodes bounded 60-second FFmpeg windows using a bounded
+  video frame queue and buffered PCM output. It keeps the same soundcard
+  stream and output-device clock as those windows change, rather than
+  stopping and reopening playback at the 60-second boundary. Seeking and
+  editing effects still restart the render snapshot; this is not a zero-copy
+  GPU compositor.
+- Video presentation is scheduled against WaveOut's played-byte position
+  (48 kHz stereo PCM) when an audio device is available, with a stopwatch
+  fallback for video-only playback. Audio/video synchronisation is still
+  subject to device-driver latency and FFmpeg decode stalls.
 - D3D11VA hardware decoding is optional. Software filters, GPU-to-CPU frame
   transfers, fixed 30fps preview cadence and basic wall-clock/PCM playback
   do **not** guarantee frame-perfect A/V sync or low-latency 4K scrubbing.
@@ -1066,8 +1117,8 @@ not sample-accurate synchronized editing playback.
 - Timeline thumbnails and waveforms are generated asynchronously; previews may
   initially be empty during decoding and use a bounded in-memory cache.
 - Zero-copy GPU compositing, background full-composite pre-rendering,
-  uninterrupted window hand-off and a device-driven audio clock remain
-  future performance/synchronization milestones. Source proxies are available
+  and fully state-preserving audio filters across decoder window boundaries
+  remain future performance milestones. Source proxies are available
   for high-resolution footage.
 
 ## Verification
