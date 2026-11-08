@@ -94,7 +94,7 @@ internal static class TimelineNestedGraph
             // A nested video and its linked audio can be separate clip
             // instances. Emit exactly the output pads consumed by each.
             Emit(clip.Child, settings, needsVideo, needsAudio,
-                padAudio: needsAudio, hardwareVideo, parts);
+                needsAudio, hardwareVideo, parts);
         }
 
         var local = TimelineRenderService.BuildPlainFilterGraph(sequence,
