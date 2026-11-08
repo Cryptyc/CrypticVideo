@@ -39,6 +39,8 @@ public sealed record ColorGrade(
     double Shadows = 0, double Highlights = 0, double Vibrance = 0,
     bool Enabled = true, ColorLook Look = ColorLook.Neutral)
 {
+    // Runtime-only flag: avoid duplicating a derived value in project JSON.
+    [System.Text.Json.Serialization.JsonIgnore]
     public bool IsNeutral => !Enabled ||
         (Math.Abs(Exposure) < 1e-6 && Math.Abs(Contrast - 1) < 1e-6 &&
          Math.Abs(Saturation - 1) < 1e-6 && Math.Abs(Gamma - 1) < 1e-6 &&
