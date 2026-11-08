@@ -112,13 +112,13 @@ public partial class TimelineView : Control
             var track = (int)((point.Y - RulerHeight) / TrackHeight);
             var clip = Project.Clips.LastOrDefault(c => c.TrackIndex == track &&
                 point.X >= XAt(c.Start) && point.X <= XAt(c.Start + c.Duration));
-            if (!string.IsNullOrEmpty(clip?.SourceSequenceId))
+            if (clip is { SourceSequenceId: { Length: > 0 } sourceId })
             {
                 // Open the corresponding source frame, not merely the
                 // last position previously viewed inside that sequence.
                 var sourceTime = Math.Max(0, clip.SourceIn +
                     TimeAt(point.X) - clip.Start);
-                SequenceClipOpened?.Invoke(clip.SourceSequenceId, sourceTime);
+                SequenceClipOpened?.Invoke(sourceId, sourceTime);
                 e.Handled = true;
             }
         };

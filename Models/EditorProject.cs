@@ -439,7 +439,7 @@ public sealed class EditorProject
             var sequence = Sequences.FirstOrDefault(s => s.Id == id);
             return sequence is not null && sequence.Clips.Any(c =>
                 !string.IsNullOrEmpty(c.SourceSequenceId) &&
-                ReachesDestination(c.SourceSequenceId));
+                ReachesDestination(c.SourceSequenceId!));
         }
         return !ReachesDestination(sourceId);
     }
