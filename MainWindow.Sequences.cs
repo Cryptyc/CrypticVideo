@@ -81,9 +81,8 @@ public partial class MainWindow
         UpdateTimelineViewport();
         UpdateTimecode();
         UpdateInspector();
-        UpdateProjectTitle();
+        MarkDirty(); // Invalidate the previous sequence's cached still FIRST.
         QueueStillPreview();
-        MarkDirty();
         SetStatus($"Editing sequence: {_project.ActiveSequence.Name}. " +
             "Double-click a nested clip to open its source timeline.");
     }
