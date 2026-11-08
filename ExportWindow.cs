@@ -372,13 +372,16 @@ internal sealed class ExportWindow : Window
             _estimateText.Text = "Enter a video bitrate from 0.5 to 120 Mbps.";
             return;
         }
-        var estimatedMB = (bitrate.Value + AudioBitrateKbps()) *
+        var audioKbps = TimelineRenderService.HasAudio(_sequence) ?
+            AudioBitrateKbps() : 0;
+        var estimatedMB = (bitrate.Value + audioKbps) *
             _sequence.DurationSeconds / (8d * 1024);
         var resolution = Resolutions[Math.Clamp(_resolution.SelectedIndex, 0,
             Resolutions.Count - 1)];
         _estimateText.Text = $"Estimated file size: ~{estimatedMB:0} MB " +
             $"• {resolution.Width}×{resolution.Height} • {_sequence.FramesPerSecond} fps" +
-            $" • {AudioBitrateKbps()} kbps AAC. Actual size depends on content.";
+            (audioKbps > 0 ? $" • {audioKbps} kbps AAC" : " • no audio") +
+            ". Actual size depends on content.";
     }
 
     private int? ParseBitrate()

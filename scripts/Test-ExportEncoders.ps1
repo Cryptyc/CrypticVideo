@@ -47,13 +47,13 @@ function HasEncoder([string] $name) {
     }).Count -gt 0
 }
 function Probe([string] $name) {
-    $args = @(
+    $probeArgs = @(
         '-hide_banner', '-loglevel', 'error', '-nostdin',
         '-f', 'lavfi', '-i', "color=c=black:s=${Width}x${Height}:r=30:d=0.1",
         '-frames:v', '1', '-an', '-c:v', $name, '-b:v', '8000k',
         '-pix_fmt', 'yuv420p', '-f', 'null', '-'
     )
-    & $FfmpegPath @args 2>&1 | ForEach-Object { Write-Host "$_" }
+    & $FfmpegPath @probeArgs 2>&1 | ForEach-Object { Write-Host "$_" }
     return $LASTEXITCODE -eq 0
 }
 
