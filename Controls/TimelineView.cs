@@ -52,6 +52,7 @@ public partial class TimelineView : Control
     private int _dropTrack = -1;
     private double _dropTime;
     private double _dropDuration;
+    private string? _effectDropClipId;
 
     public EditorProject? Project { get; set; }
     internal TimelineMediaCache? MediaCache { get; set; }
@@ -73,6 +74,7 @@ public partial class TimelineView : Control
     public event Action? MediaDropStarting;
     public event Action<TimelineClip>? MediaDropped;
     public event Action<string[], int, double>? ExplorerFilesDropped;
+    public event Action<TimelineClip, TimelineEffectDefinition, double>? EffectDropped;
     public event Action<int, bool>? TrackMuteChanged;
     public event Action<int, bool>? TrackSoloChanged;
     public event Action<int, bool>? TrackLockChanged;
@@ -86,7 +88,11 @@ public partial class TimelineView : Control
         MinHeight = RulerHeight + TrackHeight * TrackCount;
         DragDrop.SetAllowDrop(this, true);
         DragDrop.AddDragOverHandler(this, TimelineDragOver);
-        DragDrop.AddDragLeaveHandler(this, (_, _) => ResetDropPreview());
+        DragDrop.AddDragLeaveHandler(this, (_, _) =>
+        {
+            ResetDropPreview();
+            SetEffectDropHighlight(null);
+        });
         DragDrop.AddDropHandler(this, TimelineDrop);
         DoubleTapped += (_, e) =>
         {
@@ -294,6 +300,14 @@ public partial class TimelineView : Control
                     context.FillRectangle(_selectionBrush, new Rect(x, y + 10, 3, TrackHeight - 34));
                     context.FillRectangle(_selectionBrush, new Rect(x + w - 3, y + 10, 3, TrackHeight - 34));
                 }
+
+                if (_effectDropClipId == clip.Id)
+                {
+                    // The target is the *clip*, not an empty track/timestamp.
+                    // Outline it without covering its image or title.
+                    context.DrawRectangle(null, new Pen(_fadeHandleBrush, 3),
+                        rect, 5, 5);
+                }
             }
         }
 
@@ -497,8 +511,56 @@ public partial class TimelineView : Control
         return paths.Any(path => MediaFileTypes.CanPlaceOnTrack(path, destinationTrack));
     }
 
+    /// <summary>
+    /// Effects are applied to the topmost clip actually under the cursor.
+    /// Unlike media drops, they cannot create clips in empty gaps and must
+    /// respect both video/audio compatibility and track locks.
+    /// </summary>
+    private (TimelineEffectDefinition Effect, TimelineClip Clip, double Time)?
+        TryGetEffectDrop(DragEventArgs e)
+    {
+        if (Project is null) return null;
+        var id = e.DataTransfer.TryGetValue(TimelineEffectDragData.EffectId);
+        var effect = TimelineEffectsCatalog.Find(id);
+        if (effect is null) return null;
+        var pointer = e.GetPosition(this);
+        if (pointer.X < HeaderWidth || pointer.X > Bounds.Width ||
+            pointer.Y < RulerHeight ||
+            pointer.Y >= RulerHeight + TrackHeight * TrackCount)
+            return null;
+
+        var track = (int)((pointer.Y - RulerHeight) / TrackHeight);
+        if (Project.LockedTracks[track]) return null;
+        var clip = Project.Clips.LastOrDefault(c =>
+            c.TrackIndex == track && pointer.X >= XAt(c.Start) &&
+            pointer.X <= XAt(c.Start + c.Duration));
+        if (clip is null || !effect.CanApply(clip)) return null;
+        return (effect, clip, TimeAt(pointer.X));
+    }
+
+    private void SetEffectDropHighlight(string? clipId)
+    {
+        if (_effectDropClipId == clipId) return;
+        _effectDropClipId = clipId;
+        InvalidateVisual();
+    }
+
     private void TimelineDragOver(object? sender, DragEventArgs e)
     {
+        if (e.DataTransfer.Contains(TimelineEffectDragData.EffectId))
+        {
+            // Do not reuse the existing insertion outline: effects replace
+            // or update properties on a target clip, not timeline geometry.
+            ResetDropPreview();
+            var effectTarget = TryGetEffectDrop(e);
+            SetEffectDropHighlight(effectTarget?.Clip.Id);
+            e.DragEffects = effectTarget is null ?
+                DragDropEffects.None : DragDropEffects.Copy;
+            e.Handled = true;
+            return;
+        }
+
+        SetEffectDropHighlight(null);
         if (e.DataTransfer.Contains(DataFormat.File))
         {
             if (TryGetExplorerFileDrop(e, out var explorerPaths,
@@ -554,6 +616,24 @@ public partial class TimelineView : Control
 
     private void TimelineDrop(object? sender, DragEventArgs e)
     {
+        if (e.DataTransfer.Contains(TimelineEffectDragData.EffectId))
+        {
+            var effectTarget = TryGetEffectDrop(e);
+            SetEffectDropHighlight(null);
+            ResetDropPreview();
+            e.Handled = true;
+            e.DragEffects = effectTarget is null ?
+                DragDropEffects.None : DragDropEffects.Copy;
+            if (effectTarget is { } target)
+            {
+                SelectClips(new[] { target.Clip.Id }, target.Clip.Id);
+                EffectDropped?.Invoke(target.Clip, target.Effect, target.Time);
+            }
+            else EditRejected?.Invoke(
+                "Drop the effect onto an unlocked compatible video/audio clip.");
+            return;
+        }
+
         if (e.DataTransfer.Contains(DataFormat.File))
         {
             // Resolve paths during the synchronous drop event; Avalonia's
