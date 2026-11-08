@@ -455,27 +455,32 @@ public partial class TimelineView : Control
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray() ?? Array.Empty<string>();
         if (!TryGetDropLocation(e, out track, out time)) return false;
-        return paths.Any(path => MediaFileTypes.CanPlaceOnTrack(path, track));
+        // C# disallows capturing an out parameter in a LINQ expression.
+        var destinationTrack = track;
+        return paths.Any(path => MediaFileTypes.CanPlaceOnTrack(path, destinationTrack));
     }
 
     private void TimelineDragOver(object? sender, DragEventArgs e)
     {
         if (e.DataTransfer.Contains(DataFormat.File))
         {
-            if (TryGetExplorerFileDrop(e, out var paths, out var track, out var time))
+            if (TryGetExplorerFileDrop(e, out var explorerPaths,
+                    out var explorerTrack, out var explorerTime))
             {
                 e.DragEffects = DragDropEffects.Copy;
                 // Duration is unknown until ffprobe completes. Show a
                 // five-second placeholder (the still-image default).
-                var first = paths.First(path => MediaFileTypes.CanPlaceOnTrack(path, track));
+                var first = explorerPaths.First(path =>
+                    MediaFileTypes.CanPlaceOnTrack(path, explorerTrack));
                 var imported = Project?.Media.FirstOrDefault(asset =>
                     string.Equals(asset.FilePath, first, StringComparison.OrdinalIgnoreCase));
                 var duration = imported is null ? 5 :
                     imported.IsStillImage ? 5 : imported.DurationSeconds;
-                if (_dropTrack != track || _dropTime != time || _dropDuration != duration)
+                if (_dropTrack != explorerTrack || _dropTime != explorerTime ||
+                    _dropDuration != duration)
                 {
-                    _dropTrack = track;
-                    _dropTime = time;
+                    _dropTrack = explorerTrack;
+                    _dropTime = explorerTime;
                     _dropDuration = duration;
                     InvalidateVisual();
                 }
@@ -516,11 +521,13 @@ public partial class TimelineView : Control
         {
             // Resolve paths during the synchronous drop event; Avalonia's
             // IDataTransfer is not valid once this callback returns.
-            var valid = TryGetExplorerFileDrop(e, out var paths, out var track, out var time);
+            var explorerValid = TryGetExplorerFileDrop(e, out var explorerPaths,
+                out var explorerTrack, out var explorerTime);
             ResetDropPreview();
-            e.DragEffects = valid ? DragDropEffects.Copy : DragDropEffects.None;
+            e.DragEffects = explorerValid ? DragDropEffects.Copy : DragDropEffects.None;
             e.Handled = true;
-            if (valid) ExplorerFilesDropped?.Invoke(paths, track, time);
+            if (explorerValid)
+                ExplorerFilesDropped?.Invoke(explorerPaths, explorerTrack, explorerTime);
             else EditRejected?.Invoke("Drop a supported media file onto an unlocked, compatible timeline track.");
             return;
         }
