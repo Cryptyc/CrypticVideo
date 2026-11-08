@@ -56,6 +56,7 @@ public partial class TimelineView : Control
     public EditorProject? Project { get; set; }
     internal TimelineMediaCache? MediaCache { get; set; }
     internal Func<MediaAsset, string?>? ProxyVideoLookup { get; set; }
+    public TimelineThumbnailMode ThumbnailMode { get; set; } = TimelineThumbnailMode.FirstFrame;
     public string? SelectedClipId { get; private set; }
     public IReadOnlyCollection<string> SelectedClipIds => _selected;
     public bool SnappingEnabled { get; set; } = true;
@@ -183,7 +184,18 @@ public partial class TimelineView : Control
                         Math.Max(0, w - 2), TrackHeight - 19)))
                     {
                         if (!clip.IsAudio && asset.HasVideo)
-                            DrawFilmstrip(context, clip, asset, y, viewLeft, viewRight);
+                        {
+                            switch (ThumbnailMode)
+                            {
+                                case TimelineThumbnailMode.FirstFrame:
+                                    DrawFirstThumbnail(context, clip, asset, y, viewLeft, viewRight);
+                                    break;
+                                case TimelineThumbnailMode.Filmstrip:
+                                    DrawFilmstrip(context, clip, asset, y, viewLeft, viewRight);
+                                    break;
+                                // None: do not schedule any thumbnail decoding.
+                            }
+                        }
                         if (asset.HasAudio)
                             DrawWaveform(context, clip, asset, y,
                                 viewLeft, viewRight, clip.IsAudio);
@@ -318,6 +330,31 @@ public partial class TimelineView : Control
         context.FillRectangle(_header, new Rect(0, 0, HeaderWidth - 1, RulerHeight));
         Label(context, "TRACKS", 14, 9, 11, _muted);
         context.DrawLine(new Pen(_border), new Point(HeaderWidth - 1, 0), new Point(HeaderWidth - 1, Bounds.Height));
+    }
+
+    private void DrawFirstThumbnail(DrawingContext context, TimelineClip clip,
+        MediaAsset asset, double clipY, double viewportLeft, double viewportRight)
+    {
+        if (MediaCache is null) return;
+        var clipX = XAt(clip.Start);
+        var clipWidth = clip.Duration * Pps;
+        // The thumbnail belongs to the clip START, not the left edge of
+        // the current viewport. Never launch a decode just because the
+        // middle of a long clip is visible.
+        if (clipX < viewportLeft || clipX >= viewportRight || clipWidth < 2)
+            return;
+        var thumbnail = MediaCache.GetVideoFrame(
+            asset, clip.SourceIn, ProxyVideoLookup?.Invoke(asset));
+        if (thumbnail is null) return;
+        var height = TrackHeight - 21;
+        var width = Math.Min(clipWidth - 2,
+            height * TimelineMediaDecoder.ThumbnailWidth /
+            (double)TimelineMediaDecoder.ThumbnailHeight);
+        if (width <= 0) return;
+        context.DrawImage(thumbnail,
+            new Rect(0, 0, TimelineMediaDecoder.ThumbnailWidth,
+                TimelineMediaDecoder.ThumbnailHeight),
+            new Rect(clipX + 1, clipY + 5, width, height));
     }
 
     private void DrawFilmstrip(DrawingContext context, TimelineClip clip,

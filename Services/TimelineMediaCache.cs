@@ -25,7 +25,8 @@ internal sealed class TimelineMediaCache : IDisposable
     private bool _disposed;
 
     private readonly record struct ChunkKey(
-        string MediaId, string Path, int Chunk, bool IsVideo);
+        string MediaId, string Path, int Chunk, bool IsVideo,
+        long SingleFrameMilliseconds = -1);
 
     private sealed class CacheEntry
     {
@@ -55,6 +56,26 @@ internal sealed class TimelineMediaCache : IDisposable
         var source = proxyVideoPath ?? media.FilePath;
         var entry = Request(new ChunkKey(media.Id, source, chunk, true));
         return entry?.Frames;
+    }
+
+    /// <summary>
+    /// Request exactly one source frame at the clip's trim-in position.
+    /// Unlike filmstrip chunks this runs one-frame FFmpeg and caches just
+    /// one bitmap; distinct trims can display their own first image.
+    /// </summary>
+    public WriteableBitmap? GetVideoFrame(MediaAsset media, double sourceSeconds,
+        string? proxyVideoPath = null)
+    {
+        if (_disposed || !media.HasVideo ||
+            !double.IsFinite(sourceSeconds) || sourceSeconds < 0 ||
+            string.IsNullOrWhiteSpace(media.FilePath))
+            return null;
+        var source = proxyVideoPath ?? media.FilePath;
+        var milliseconds = (long)Math.Round(sourceSeconds * 1000,
+            MidpointRounding.AwayFromZero);
+        var entry = Request(new ChunkKey(media.Id, source, 0,
+            IsVideo: true, SingleFrameMilliseconds: milliseconds));
+        return entry?.Frames is { Length: > 0 } frames ? frames[0] : null;
     }
 
     public float[]? GetAudio(MediaAsset media, int chunk)
@@ -94,8 +115,11 @@ internal sealed class TimelineMediaCache : IDisposable
             acquired = true;
             if (key.IsVideo)
             {
-                var pixels = await TimelineMediaDecoder.ReadVideoChunkAsync(
-                    key.Path, key.Chunk, token);
+                var pixels = key.SingleFrameMilliseconds >= 0
+                    ? new[] { await TimelineMediaDecoder.ReadVideoFrameAsync(
+                        key.Path, key.SingleFrameMilliseconds / 1000d, token) }
+                    : await TimelineMediaDecoder.ReadVideoChunkAsync(
+                        key.Path, key.Chunk, token);
                 Dispatcher.UIThread.Post(() => CompleteVideo(key, generation, pixels));
             }
             else
