@@ -572,13 +572,13 @@ or colour grading, and does not introduce a new GPU compositing engine.
 
 ### Stream-aware FFmpeg inputs
 
-The real-time player uses **two independent FFmpeg workers**: one builds the
-video composite (V1–V3 and any nested video sequence), and another mixes the
-audio bus (A1/A2 and linked/embedded sound). Previously **both workers
-opened every source file** in the timeline slice, even if that source
-could never contribute to their output. Extra open decoders increase CPU
-and disk pressure, particularly with 4K multi-track footage and lots of
-audio clips.
+The real-time player normally uses **two independent FFmpeg workers**:
+one builds the video composite (V1–V3 and any nested video sequence), and
+the other mixes the audio bus (A1/A2 and linked/embedded sound).
+Previously **both workers opened every source file** in the timeline
+slice, even if that source could never contribute to their output.
+Extra open decoders increase CPU and disk pressure, particularly with
+4K multi-track footage and lots of audio clips.
 
 The new `TimelinePreviewGraph.ForVideo` and `ForAudio` methods prune
 non-contributing source clips *before* numbering FFmpeg input streams
@@ -587,7 +587,10 @@ sources; audio preview omits silent-only video, muted/non-solo tracks and
 embedded audio suppressed by an explicitly linked audio clip. Nested
 sequences are recursively pruned at each level, preserving the child
 sequence's own mute/solo and audio mixer rules. Paused still previews
-also use video-only inputs.
+also use video-only inputs. When an entire sequence has **no audible
+sources** (video-only or muted tracks), the audio worker and WaveOut
+device are omitted entirely, and video follows the existing monotonic
+stopwatch clock instead of generating a silent PCM stream.
 
 ### Adaptively sized decoder windows
 
@@ -645,7 +648,8 @@ FFmpeg 9 command-line mode.
    audio drift and unintended restarts of the audio device.
 3. Add multiple audio-only sources to the same section as V1/V2 clips.
    Confirm video still composites identically and that the video worker
-   no longer needs audio-only input files.
+   no longer needs audio-only input files. Also play a fully video-only
+   project: its audio-mix subprocess and WaveOut output should not start.
 4. Mute A2 and solo A1, then toggle both states during playback. Confirm
    the correct audio mix and no duplicate embedded linked audio.
 5. Nest a sequence containing video, layered audio and a mute/solo
