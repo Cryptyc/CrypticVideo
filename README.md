@@ -1,4 +1,4 @@
-# CrypticVideo — high-contrast dark UI milestone 0.20.0
+# CrypticVideo — editable nested sequences milestone 0.21.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
@@ -387,6 +387,101 @@ Options and Export, and works on Windows set to either Light or Dark.
    visibly distinct and no light-on-light or black-on-black text is shown.
 7. Confirm playback, audio controls, colour grade, drag/drop editing, Undo,
    project save/load, and export continue to work as before.
+
+## Nested sequences and multi-sequence projects (0.21)
+
+CrypticVideo projects can contain multiple independent **named sequences**,
+all sharing the same imported Media Bin. Each sequence owns its clips,
+timeline position, zoom, markers, track locks, audio track mixer and master
+audio settings. You can assemble a sub-edit once, then use it inside another
+timeline without rendering an intermediate file.
+
+### Editing workflow
+
+- In the top **SEQUENCE** toolbar, select a sequence to edit.
+- Click **+ New** to create a fresh sequence; **Rename** changes its display
+  name without breaking references in other sequences.
+- Switch back to the parent timeline, position the playhead, and click
+  **Nest…**. Select an existing source sequence and V1/V2/V3, or A1/A2
+  if the source contains audio. The source is inserted at the playhead.
+  When a video sequence contains audio, CrypticVideo inserts a linked
+  companion audio clip on the corresponding A1/A2 track (both must be
+  unlocked).
+- Nested clips are drawn in a distinct blue-grey style with the **▣**
+  marker. **Double-click** a nested clip to open its original sequence.
+- Edit the source sequence and switch back. Every instance of that source
+  reflects its latest edits on the next preview, playback or export.
+  Parent-level clip effects, colour grades, fades, trim and audio gain
+  still work on the nested clip as a whole.
+
+### Rendering and project format
+
+The FFmpeg renderer composes each nested sequence as a separate video/audio
+**subgraph** first. Its V1/V2/V3 layers and A1/A2 mixer are completed
+inside the subgraph before the parent treats it as one clip. This preserves
+child overlays, internal timing, fades, track mute/solo, gain, master audio
+and nested audio, rather than improperly interleaving child layers with
+parent tracks. The same recursive graph is used by paused preview,
+continuous playback and final MP4 export. Input clips still use the
+existing bundled FFmpeg. No externally rendered intermediate sequence
+files are required.
+
+Preview windows recursively slice into the relevant child timeline range
+so seeking late into a nested sequence does not force rendering from its
+beginning. The existing editing proxy lookup also applies to nested
+media inputs. For reliability, a preview containing nested sequences
+uses the software decoding path; final export's existing hardware
+**encoding** selection is unaffected.
+
+The **.crypticvideo project format is now version 5**. It stores the list
+of sequences, active sequence ID and stable sequence-reference IDs on
+clips. Opening v1–v4 projects automatically imports the old single
+timeline as Sequence 01; saving writes v5. Save/load, clipboard and
+undo/redo preserve nested references. Each sequence retains its own
+in-memory undo history when you switch between them.
+
+Recursive reference cycles are prohibited (including indirect cycles
+A → B → C → A), so the graph remains finite. A source must contain video
+to be nested on V1–V3 and audio to be inserted onto A1/A2. Source sequence
+duration is calculated from its current clip end times. Parent reference
+durations are fixed when inserted: if you later shorten a source below
+the trimmed reference, shorten the reference too before rendering.
+
+**Current limits:** up to 128 sequences, 100,000 total clips, 256
+expanded FFmpeg media inputs per render, and 24 hours per sequence.
+Repeated use of a child sequence currently duplicates its FFmpeg media
+inputs in the graph; deeply nested or heavily reused sequences can
+therefore consume substantial CPU and memory. A source sequence's
+thumbnail is currently a labelled nested clip rather than a composited
+filmstrip. This milestone does not introduce a separate cache of
+pre-rendered nested proxies or arbitrary frame-rate timelines.
+
+### Nested sequence regression checklist (Windows)
+
+1. Open an existing v4 project and save as v5. Reopen: the original
+   timeline, markers, mixer, keyframes and selection history should remain.
+2. Create Sequence 02, import two video clips and an audio clip, and edit
+   them with a transition, colour grade and track mixer adjustment.
+3. Switch to Sequence 01, **Nest…** Sequence 02 on V1, then nest again
+   on V2 at a later playhead position. Ensure both references display the
+   same source with correct trimming, overlays and audio.
+4. Double-click a nested clip to open Sequence 02, change its contents
+   and return to Sequence 01. Confirm the nested video and audio update
+   in paused preview, playback and export.
+5. Insert a nested source that contains audio; confirm linked A1/A2
+   audio appears and is not played twice. Mute/solo child tracks and
+   parent tracks to verify each mix behaves independently.
+6. Trim, split, copy and paste a nested clip; verify SourceIn, duration,
+   parent transforms, fade handles and independent undo/redo histories.
+7. Try to nest Sequence 01 in itself, then create A → B and attempt B → A.
+   Both operations should be rejected without changing the timeline.
+8. Save/reopen, switch between sequences and export the parent with
+   hardware-first and software-only encoding. Check track layering,
+   audio, video length, and that no intermediate sequence file is needed.
+9. Test an audio-only sequence on A1/A2, attempt to put it on V1 (reject),
+   and test locked destination or linked-audio tracks (reject).
+10. Seek to a late timestamp in a long nested clip and scrub while
+    proxies are enabled; verify only the relevant child window is decoded.
 
 ## Requirements and bundled FFmpeg
 
