@@ -391,8 +391,8 @@ internal sealed class ExportWindow : Window
         {
             var available = await TimelineRenderService.DetectEncodersAsync();
             if (_finished) return;
+            _availableEncoders = available;
             _encoder.ItemsSource = available;
-            _encoder.IsEnabled = available.Count > 0;
             if (available.Count == 0)
             {
                 _progressText.Text = "FFmpeg has no compatible MP4 video encoder. " +
@@ -405,11 +405,7 @@ internal sealed class ExportWindow : Window
                     available.FirstOrDefault(e => e.Name == name))
                 .FirstOrDefault(e => e is not null) ?? available[0];
             _encoder.SelectedItem = selection;
-            _startButton.IsEnabled = true;
-            if (selection.Name == "mpeg4")
-                _progressText.Text = "The LGPL FFmpeg bundle offers MPEG-4 Part 2 " +
-                                     "as a compatible software encoder. Choose H.264 " +
-                                     "hardware encoding if your machine supports it.";
+            UpdateEncoderAvailability();
         }
         catch (Exception ex)
         {
@@ -419,8 +415,14 @@ internal sealed class ExportWindow : Window
 
     private async void Start_Click(object? sender, RoutedEventArgs e)
     {
-        if (_busy || _finished || _encoder.SelectedItem is not ExportEncoder encoder)
+        if (_busy || _finished) return;
+        var mode = EncodingMode();
+        var encoder = _encoder.SelectedItem as ExportEncoder;
+        if (mode == ExportEncoderMode.Manual && encoder is null)
+        {
+            _progressText.Text = "Choose a specific FFmpeg encoder.";
             return;
+        }
         var bitrate = ParseBitrate();
         if (bitrate is null)
         {
@@ -445,9 +447,11 @@ internal sealed class ExportWindow : Window
             destination += ".mp4";
 
         var resolution = Resolutions[Math.Clamp(_resolution.SelectedIndex, 0,
-            Resolutions.Length - 1)];
-        var settings = new ExportSettings(destination, encoder.Name,
-            resolution.Width, resolution.Height, bitrate.Value);
+            Resolutions.Count - 1)];
+        var settings = new ExportSettings(destination,
+            mode == ExportEncoderMode.Manual ? encoder!.Name : "auto",
+            resolution.Width, resolution.Height, bitrate.Value,
+            AudioBitrateKbps(), OutputCodec(), mode);
 
         try
         {
@@ -456,6 +460,10 @@ internal sealed class ExportWindow : Window
             _progressBar.IsVisible = true;
             _startButton.IsEnabled = false;
             _encoder.IsEnabled = false;
+            _profile.IsEnabled = false;
+            _codec.IsEnabled = false;
+            _mode.IsEnabled = false;
+            _audioBitrate.IsEnabled = false;
             _resolution.IsEnabled = false;
             _quality.IsEnabled = false;
             _bitrate.IsEnabled = false;
@@ -472,11 +480,16 @@ internal sealed class ExportWindow : Window
                     _progressText.Text = $"{status.Fraction:P0} — {status.Detail}";
                 });
             });
-            await TimelineRenderService.RenderAsync(
+            var result = await TimelineRenderService.RenderAsync(
                 _sequence, settings, progress, _renderCancellation.Token);
             ExportedPath = destination;
             _progressBar.Value = 100;
-            _progressText.Text = $"Export complete: {destination}";
+            var detail = result.UsedGpu ? "GPU encoding" :
+                result.CompatibilityCodec ? "MPEG-4 compatibility encoding" :
+                "software/system encoding";
+            _progressText.Text = $"Export complete: {destination} " +
+                $"({result.Encoder}, {detail}" +
+                (result.FellBack ? ", fallback used" : "") + ").";
             _finished = true;
         }
         catch (OperationCanceledException)
@@ -496,11 +509,14 @@ internal sealed class ExportWindow : Window
             _cancelButton.IsEnabled = true;
             if (!_finished)
             {
-                _startButton.IsEnabled = _encoder.SelectedItem is ExportEncoder;
-                _encoder.IsEnabled = true;
+                _profile.IsEnabled = true;
+                _codec.IsEnabled = true;
+                _mode.IsEnabled = true;
+                _audioBitrate.IsEnabled = true;
                 _resolution.IsEnabled = true;
                 _quality.IsEnabled = true;
                 _bitrate.IsEnabled = true;
+                UpdateEncoderAvailability();
             }
         }
     }
