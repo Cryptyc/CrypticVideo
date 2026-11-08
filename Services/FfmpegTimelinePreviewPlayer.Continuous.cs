@@ -46,8 +46,17 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
 
         var videoWorker = Task.Run(() => ProduceVideoAsync(sequence, origin,
             mode, generation, channel.Writer, workersCancel.Token));
-        var audioWorker = Task.Run(() => ProduceAudioAsync(sequence, origin,
-            pcm, audioPrimed, generation, audioCancel.Token));
+
+        // A truly video-only (or completely muted) timeline needs neither
+        // an FFmpeg audio mixer nor a WaveOut device. Driving its playhead
+        // from the fallback Stopwatch avoids generating/consuming millions
+        // of silent PCM samples just to maintain playback timing.
+        var hasAudibleAudio = TimelinePreviewGraph.ForAudio(sequence).Clips.Count > 0;
+        if (!hasAudibleAudio) audioPrimed.TrySetResult(false);
+        var audioWorker = hasAudibleAudio
+            ? Task.Run(() => ProduceAudioAsync(sequence, origin,
+                pcm, audioPrimed, generation, audioCancel.Token))
+            : Task.CompletedTask;
 
         WaveOutEvent? output = null;
         DeviceAudioClock? audioClock = null;
