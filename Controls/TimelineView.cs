@@ -85,6 +85,12 @@ public partial class TimelineView : Control
         DragDrop.AddDragOverHandler(this, TimelineDragOver);
         DragDrop.AddDragLeaveHandler(this, (_, _) => ResetDropPreview());
         DragDrop.AddDropHandler(this, TimelineDrop);
+        DoubleTapped += (_, e) =>
+        {
+            if (FindMarker(e.GetPosition(this)) is not { } marker) return;
+            MarkerEditRequested?.Invoke(marker);
+            e.Handled = true;
+        };
     }
 
     private double Pps => Project?.ZoomPixelsPerSecond ?? 24;

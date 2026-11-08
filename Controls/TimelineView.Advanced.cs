@@ -58,20 +58,19 @@ public partial class TimelineView
         return true;
     }
 
-    private bool TryHandleMarkerPress(PointerPressedEventArgs e, Point point)
+    private TimelineMarker? FindMarker(Point point)
     {
         if (Project is null || point.X < HeaderWidth ||
-            point.Y < 0 || point.Y >= RulerHeight) return false;
-        var marker = Project.Markers
+            point.Y < 0 || point.Y >= RulerHeight) return null;
+        return Project.Markers
             .OrderBy(m => Math.Abs(XAt(m.Time) - point.X))
             .FirstOrDefault(m => Math.Abs(XAt(m.Time) - point.X) <= 6);
+    }
+
+    private bool TryHandleMarkerPress(PointerPressedEventArgs e, Point point)
+    {
+        var marker = FindMarker(point);
         if (marker is null) return false;
-        if (e.ClickCount >= 2)
-        {
-            MarkerEditRequested?.Invoke(marker);
-            e.Handled = true;
-            return true;
-        }
         _gesture = Gesture.Marker;
         _dragMarkerId = marker.Id;
         _dragMarkerStart = marker.Time;
@@ -92,7 +91,7 @@ public partial class TimelineView
         var right = XAt(clip.Start + clip.Duration);
         var isLeft = Math.Abs(point.X - left) <= TrimHandlePixels;
         var isRight = Math.Abs(point.X - right) <= TrimHandlePixels;
-        if (Tool is TimelineTool.Ripple or TimelineTool.Roll &&
+        if ((Tool is TimelineTool.Ripple or TimelineTool.Roll) &&
             !isLeft && !isRight)
         {
             EditRejected?.Invoke("Grab a clip edge to ripple or roll trim.");
