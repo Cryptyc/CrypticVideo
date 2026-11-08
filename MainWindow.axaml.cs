@@ -2579,7 +2579,13 @@ public partial class MainWindow : Window
                 return;
             }
 
-            const int maxFramesToWarm = 10;
+            // A ten-frame burst is cheap for a simple clip, but wasteful
+            // when FFmpeg must composite several heavily effected layers.
+            // Limit those seeks to four frames while keeping the first
+            // frame progressive and instantly displayable.
+            var warmWindow = TimelinePreviewGraph.VideoWindowSeconds(
+                sequence, frame / (double)_project.FrameRate);
+            var maxFramesToWarm = warmWindow <= 20 ? 4 : 10;
             var remainingFrames = Math.Max(1, (int)Math.Ceiling(
                 (sequence.DurationSeconds - frame / (double)_project.FrameRate) *
                 _project.FrameRate - .0001));
