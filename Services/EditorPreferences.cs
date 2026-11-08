@@ -44,6 +44,7 @@ internal static class EditorPreferences
             if (!File.Exists(FilePath)) return defaults;
             using var document = JsonDocument.Parse(File.ReadAllText(FilePath));
             var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object) return defaults;
             var thumbnails = defaults.Thumbnails;
             var export = defaults.ExportEncoding;
             if (root.TryGetProperty("timelineThumbnails", out var thumb) &&
