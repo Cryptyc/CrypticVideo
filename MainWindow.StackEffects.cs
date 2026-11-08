@@ -137,9 +137,11 @@ public partial class MainWindow
             IsEnabled = editable && position > 0 };
         var down = new Button { Content = "↓", Padding = new Thickness(6, 2),
             IsEnabled = editable && position < count - 1 };
-        var duplicate = new Button { Content = "⧉", Padding = new Thickness(6, 2),
-            IsEnabled = editable && count < StackEffectRules.MaxPerClip,
-            // Tooltip is attached below. };
+        var duplicate = new Button
+        {
+            Content = "⧉", Padding = new Thickness(6, 2),
+            IsEnabled = editable && count < StackEffectRules.MaxPerClip
+        };
         var remove = new Button { Content = "×", Padding = new Thickness(6, 2),
             IsEnabled = editable };
 
