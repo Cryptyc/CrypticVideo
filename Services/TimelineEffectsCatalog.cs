@@ -53,6 +53,9 @@ internal sealed record TimelineEffectDefinition(
             case TimelineEffectKind.VideoFadeIn:
             case TimelineEffectKind.VideoFadeOut:
                 var videoDuration = Math.Min(0.75, clip.Duration / 2);
+                if (Kind == TimelineEffectKind.VideoFadeOut)
+                    videoDuration = Math.Min(videoDuration,
+                        Math.Max(0, clip.Duration - clip.VideoFadeIn));
                 if (videoDuration <= 0) return false;
                 var videoKind = Value == 1
                     ? VideoTransitionKind.FadeThroughBlack : VideoTransitionKind.Dissolve;
@@ -75,6 +78,9 @@ internal sealed record TimelineEffectDefinition(
             case TimelineEffectKind.AudioFadeIn:
             case TimelineEffectKind.AudioFadeOut:
                 var audioDuration = Math.Min(0.75, clip.Duration / 2);
+                if (Kind == TimelineEffectKind.AudioFadeOut)
+                    audioDuration = Math.Min(audioDuration,
+                        Math.Max(0, clip.Duration - clip.AudioFadeIn));
                 if (audioDuration <= 0) return false;
                 if (Kind == TimelineEffectKind.AudioFadeIn)
                 {

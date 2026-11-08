@@ -74,7 +74,9 @@ public partial class TimelineView : Control
     public event Action? MediaDropStarting;
     public event Action<TimelineClip>? MediaDropped;
     public event Action<string[], int, double>? ExplorerFilesDropped;
-    public event Action<TimelineClip, TimelineEffectDefinition, double>? EffectDropped;
+    // The drag-effect catalog is assembly-internal, so its event must not
+    // expose an internal type through this public Avalonia control.
+    internal event Action<TimelineClip, TimelineEffectDefinition, double>? EffectDropped;
     public event Action<int, bool>? TrackMuteChanged;
     public event Action<int, bool>? TrackSoloChanged;
     public event Action<int, bool>? TrackLockChanged;

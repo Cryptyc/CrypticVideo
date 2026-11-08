@@ -71,29 +71,29 @@ public partial class MainWindow
     private void OnTimelineEffectDropped(TimelineClip clip,
         TimelineEffectDefinition effect, double timelineTime)
     {
-        ApplyTimelineEffect(clip, effect);
+        var applied = ApplyTimelineEffect(clip, effect);
         // A drop should reveal its effect immediately, even if the
         // playhead was elsewhere. Don't interrupt actively playing video.
-        if (!_playingRequested && _project.Clips.Contains(clip) &&
+        if (applied && !_playingRequested && _project.Clips.Contains(clip) &&
             (timelineTime < _project.PlayheadSeconds - .04 ||
              timelineTime > _project.PlayheadSeconds + .04))
             SeekTo(Math.Clamp(timelineTime, clip.Start,
                 clip.Start + Math.Max(0, clip.Duration - 0.001)));
     }
 
-    private void ApplyTimelineEffect(TimelineClip clip,
+    private bool ApplyTimelineEffect(TimelineClip clip,
         TimelineEffectDefinition effect)
     {
-        if (!_project.Clips.Contains(clip)) return;
+        if (!_project.Clips.Contains(clip)) return false;
         if (_project.LockedTracks[clip.TrackIndex])
         {
             SetStatus("Unlock this timeline track before applying effects.");
-            return;
+            return false;
         }
         if (!effect.CanApply(clip))
         {
             SetStatus($"'{effect.Name}' is not compatible with this clip type.");
-            return;
+            return false;
         }
 
         // One drop corresponds to exactly one undoable edit. Existing
@@ -104,11 +104,12 @@ public partial class MainWindow
         if (!changed)
         {
             SetStatus($"{effect.Name} is already set on {clip.Name}.");
-            return;
+            return false;
         }
 
         QueueEffectRefresh(clip);
         SetStatus($"Applied {effect.Name} to {clip.Name}. " +
             "Adjust the result in Clip Properties; Ctrl+Z to undo.");
+        return true;
     }
 }
