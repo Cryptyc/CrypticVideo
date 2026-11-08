@@ -91,6 +91,12 @@ public partial class MainWindow : Window
     private Button? _viewerPlayButton;
     private Button? _gpuDecodeButton;
     private CancellationTokenSource? _seekCancellation;
+    private bool _seekBurstActive;
+    private int _seekBurstStartFrame = -1;
+    private int _seekBurstEndFrame = -1;
+    private long _seekBurstRevision = -1;
+    private int _seekBurstProxyRevision = -1;
+    private int _lastPlaybackUiFrame = -1;
     private int _activePlaybackGeneration = -1;
     private bool _playingRequested;
     private bool _closing;
@@ -2210,11 +2216,20 @@ public partial class MainWindow : Window
     private void PausePlayback()
     {
         StopReverseShuttle();
+        var wasPlaying = _playingRequested;
         _playingRequested = false;
         _activePlaybackGeneration = -1;
         _compositePlayer.Stop();
         ResetAudioMeters();
         SetPlayButtons();
+        if (wasPlaying)
+        {
+            // Continuous video redraws the ruler at a lower cadence.
+            // Always commit the exact final playhead when paused.
+            UpdateTimecode();
+            Timeline.Refresh();
+        }
+        _lastPlaybackUiFrame = -1;
     }
 
     private void SeekTo(double time)
@@ -2350,6 +2365,7 @@ public partial class MainWindow : Window
                 SetStatus("Playback reached the end of the timeline.");
                 return;
             }
+            _lastPlaybackUiFrame = -1;
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
                 _project.PlayheadSeconds, _decodeMode);
             if (_viewerDetail is not null)
@@ -2459,33 +2475,62 @@ public partial class MainWindow : Window
         using (var framebuffer = _previewBitmap.Lock())
         {
             var rowBytes = FfmpegMediaService.PreviewWidth * 4;
-            for (var y = 0; y < FfmpegMediaService.PreviewHeight; y++)
-                Marshal.Copy(frame.Pixels, y * rowBytes,
-                    IntPtr.Add(framebuffer.Address, y * framebuffer.RowBytes), rowBytes);
+            // Framebuffer.RowBytes is normally tightly packed BGRA. One
+            // contiguous memcpy via Marshal.Copy replaces 540 per-row
+            // interop calls for each displayed 960x540 frame. Keep a
+            // stride-aware fallback for DPI/backends with row padding.
+            if (framebuffer.RowBytes == rowBytes)
+                Marshal.Copy(frame.Pixels, 0, framebuffer.Address,
+                    FfmpegMediaService.FrameByteCount);
+            else
+                for (var y = 0; y < FfmpegMediaService.PreviewHeight; y++)
+                    Marshal.Copy(frame.Pixels, y * rowBytes,
+                        IntPtr.Add(framebuffer.Address, y * framebuffer.RowBytes),
+                        rowBytes);
         }
         _viewerImage.IsVisible = true;
         if (_previewPlaceholder is not null) _previewPlaceholder.IsVisible = false;
-
-        // WriteableBitmap pixels change without Image.Source changing.
-        // Avalonia caches the rendered image and won't necessarily redraw it
-        // until the Image visual is explicitly invalidated. Without this,
-        // video can remain visibly stuck on the first decoded frame.
         _viewerImage.InvalidateVisual();
 
         if (frame.Generation >= 0)
         {
             _project.PlayheadSeconds = frame.TimelineTime;
-            UpdateTimecode();
-            Timeline.Refresh();
+            var frameNumber = (int)Math.Round(
+                frame.TimelineTime * _project.FrameRate);
+
+            // Cache a few recent, fully composited playback frames so
+            // pausing, stepping back or scrubbing nearby is instant.
+            // Pooled decoder frames MUST be copied before FrameReady
+            // returns them to ArrayPool<byte>.
+            if (frameNumber % 6 == 0)
+            {
+                var copy = new byte[FfmpegMediaService.FrameByteCount];
+                Buffer.BlockCopy(frame.Pixels, 0, copy, 0, copy.Length);
+                _stillCache.Store(_revision, frameNumber,
+                    _proxies.Revision, copy);
+            }
+
+            // Timeline.Refresh invalidates a much larger visual tree
+            // than the preview bitmap. Update it around ten times per
+            // second instead of thirty; the image still displays at
+            // native preview cadence. Pause commits the final position.
+            if (_lastPlaybackUiFrame < 0 ||
+                Math.Abs(frameNumber - _lastPlaybackUiFrame) >= 3)
+            {
+                _lastPlaybackUiFrame = frameNumber;
+                UpdateTimecode();
+                Timeline.Refresh();
+            }
         }
     }
 
     private void QueueStillPreview()
     {
-        _seekCancellation?.Cancel();
         if (_playingRequested || _closing) return;
         if (_project.Clips.Count == 0)
         {
+            _seekCancellation?.Cancel();
+            _seekBurstActive = false;
             if (_viewerImage is not null) _viewerImage.IsVisible = false;
             if (_previewPlaceholder is not null)
             {
@@ -2497,13 +2542,31 @@ public partial class MainWindow : Window
         try
         {
             var revision = _revision;
-            var frame = (int)Math.Round(_project.PlayheadSeconds * _project.FrameRate);
+            var frame = (int)Math.Round(
+                _project.PlayheadSeconds * _project.FrameRate);
             var proxyRevision = _proxies.Revision;
+            var covered = _seekBurstActive &&
+                _seekCancellation is { IsCancellationRequested: false } &&
+                _seekBurstRevision == revision &&
+                _seekBurstProxyRevision == proxyRevision &&
+                frame >= _seekBurstStartFrame &&
+                frame <= _seekBurstEndFrame;
+
             if (_stillCache.TryGet(revision, frame, proxyRevision, out var cached))
             {
+                if (!covered)
+                    _seekCancellation?.Cancel();
                 DisplayFrame(new PreviewFrame(-1, cached, _project.PlayheadSeconds));
                 return;
             }
+
+            // One FFmpeg seek is already decoding this range. Keep it
+            // alive when the user advances a frame or two instead of
+            // killing it and launching another process on each step.
+            if (covered) return;
+
+            _seekCancellation?.Cancel();
+            _seekBurstActive = false;
             var sequence = CapturePreviewSequence();
             if (_project.PlayheadSeconds >= sequence.DurationSeconds)
             {
@@ -2515,10 +2578,17 @@ public partial class MainWindow : Window
                 }
                 return;
             }
+
+            const int framesToWarm = 10;
             var cancellation = new CancellationTokenSource();
             _seekCancellation = cancellation;
-            _ = ShowCompositeStillAsync(sequence, _project.PlayheadSeconds,
-                revision, frame, proxyRevision, cancellation.Token);
+            _seekBurstActive = true;
+            _seekBurstStartFrame = frame;
+            _seekBurstEndFrame = frame + framesToWarm - 1;
+            _seekBurstRevision = revision;
+            _seekBurstProxyRevision = proxyRevision;
+            _ = WarmCompositeStillsAsync(sequence, frame, framesToWarm,
+                revision, proxyRevision, cancellation);
         }
         catch (Exception ex)
         {
@@ -2532,25 +2602,36 @@ public partial class MainWindow : Window
         }
     }
 
-    private async Task ShowCompositeStillAsync(RenderSequence sequence,
-        double position, long revision, int frame, int proxyRevision,
-        CancellationToken token)
+    private async Task WarmCompositeStillsAsync(RenderSequence sequence,
+        int firstFrame, int frameCount, long revision, int proxyRevision,
+        CancellationTokenSource cancellation)
     {
+        var token = cancellation.Token;
         try
         {
+            // Wait for the seek gesture to settle, but do not postpone
+            // the first frame until all ten frames have decoded.
             await Task.Delay(90, token);
-            var pixels = await FfmpegTimelinePreviewPlayer.DecodeStillAsync(
-                sequence, position, _decodeMode, token);
-            if (pixels is null || token.IsCancellationRequested) return;
-            Dispatcher.UIThread.Post(() =>
-            {
-                if (!_closing && !token.IsCancellationRequested && !_playingRequested &&
-                    revision == _revision && proxyRevision == _proxies.Revision)
+            var start = firstFrame / (double)_project.FrameRate;
+            await FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(
+                sequence, start, frameCount, _decodeMode, async (offset, pixels) =>
                 {
-                    _stillCache.Store(revision, frame, proxyRevision, pixels);
-                    DisplayFrame(new PreviewFrame(-1, pixels, position));
-                }
-            });
+                    var frameNumber = firstFrame + offset;
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        if (_closing || token.IsCancellationRequested ||
+                            revision != _revision ||
+                            proxyRevision != _proxies.Revision)
+                            return;
+
+                        _stillCache.Store(revision, frameNumber, proxyRevision, pixels);
+                        var requested = (int)Math.Round(
+                            _project.PlayheadSeconds * _project.FrameRate);
+                        if (!_playingRequested && requested == frameNumber)
+                            DisplayFrame(new PreviewFrame(-1, pixels,
+                                frameNumber / (double)_project.FrameRate));
+                    }).GetTask();
+                }, token);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -2559,6 +2640,14 @@ public partial class MainWindow : Window
             {
                 if (!_closing && !token.IsCancellationRequested)
                     SetStatus($"Composite still preview failed: {ex.Message}");
+            });
+        }
+        finally
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (ReferenceEquals(_seekCancellation, cancellation))
+                    _seekBurstActive = false;
             });
         }
     }
