@@ -1,0 +1,103 @@
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>
+/// Compile a validated, ordered clip effect stack into standard FFmpeg filters.
+/// A filter chain is non-destructive and identical for preview and export.
+/// No raw FFmpeg expressions are accepted from project files or drag payloads.
+/// </summary>
+internal static class StackEffectFilterBuilder
+{
+    private static string N(double value) => ClipEffectFilterBuilder.Number(value);
+
+    public static string Video(IEnumerable<StackEffect>? effects)
+    {
+        var filters = "";
+        foreach (var effect in effects ?? Array.Empty<StackEffect>())
+        {
+            if (!StackEffectRules.IsValid(effect, isAudio: false))
+                throw new ArgumentException("Invalid video effect stack.");
+            if (!effect.Enabled) continue;
+            var a = effect.Amount;
+            filters += effect.Kind switch
+            {
+                StackEffectKind.Grayscale => ",hue=s=" + N(1 - a),
+                StackEffectKind.Sepia => Sepia(a),
+                StackEffectKind.Blur => a < .001 ? "" : ",gblur=sigma=" + N(a),
+                StackEffectKind.Sharpen => a < .001 ? "" : ",unsharp=5:5:" + N(a),
+                StackEffectKind.Exposure => Math.Abs(a) < 1e-6 ? "" :
+                    ",exposure=exposure=" + N(a),
+                StackEffectKind.Contrast => ",eq=contrast=" + N(a),
+                StackEffectKind.Saturation => ",eq=saturation=" + N(a),
+                StackEffectKind.Gamma => ",eq=gamma=" + N(a),
+                StackEffectKind.Vibrance => Math.Abs(a) < 1e-6 ? "" :
+                    ",vibrance=intensity=" + N(a),
+                StackEffectKind.ColourLook => Look(effect.Grade!, a),
+                _ => ""
+            };
+        }
+        return filters;
+    }
+
+    private static string Sepia(double strength)
+    {
+        if (strength < .00001) return "";
+        // Interpolate the identity matrix and sepia matrix instead of
+        // applying a fixed look; each duplicate Sepia instance can have
+        // a different strength, and ordering remains observable.
+        double V(double identity, double sepia) =>
+            identity * (1 - strength) + sepia * strength;
+        return ",colorchannelmixer=rr=" + N(V(1, .393)) +
+            ":rg=" + N(V(0, .769)) + ":rb=" + N(V(0, .189)) +
+            ":gr=" + N(V(0, .349)) + ":gg=" + N(V(1, .686)) +
+            ":gb=" + N(V(0, .168)) + ":br=" + N(V(0, .272)) +
+            ":bg=" + N(V(0, .534)) + ":bb=" + N(V(1, .131));
+    }
+
+    private static string Look(ColorGrade grade, double strength)
+    {
+        if (strength <= 0 || grade.IsNeutral) return "";
+        // Blend towards neutral across the colour parameters, not the
+        // flattened output pixels. Grade values remain independently
+        // editable in each stack instance's model.
+        var mixed = grade with
+        {
+            Exposure = grade.Exposure * strength,
+            Contrast = 1 + (grade.Contrast - 1) * strength,
+            Saturation = 1 + (grade.Saturation - 1) * strength,
+            Gamma = 1 + (grade.Gamma - 1) * strength,
+            Temperature = grade.Temperature * strength,
+            Tint = grade.Tint * strength,
+            Shadows = grade.Shadows * strength,
+            Highlights = grade.Highlights * strength,
+            Vibrance = grade.Vibrance * strength
+        };
+        return ClipEffectFilterBuilder.ColourGrade(mixed);
+    }
+
+    public static string Audio(IEnumerable<StackEffect>? effects)
+    {
+        var filters = "";
+        foreach (var effect in effects ?? Array.Empty<StackEffect>())
+        {
+            if (!StackEffectRules.IsValid(effect, isAudio: true))
+                throw new ArgumentException("Invalid audio effect stack.");
+            if (!effect.Enabled) continue;
+            var a = effect.Amount;
+            filters += effect.Kind switch
+            {
+                StackEffectKind.AudioGain =>
+                    Math.Abs(a) < 1e-6 ? "" : ",volume=" + N(a) + "dB",
+                StackEffectKind.AudioBass =>
+                    Math.Abs(a) < 1e-6 ? "" : ",bass=g=" + N(a),
+                StackEffectKind.AudioTreble =>
+                    Math.Abs(a) < 1e-6 ? "" : ",treble=g=" + N(a),
+                StackEffectKind.AudioHighPass => ",highpass=f=" + N(a),
+                StackEffectKind.AudioLowPass => ",lowpass=f=" + N(a),
+                _ => ""
+            };
+        }
+        return filters;
+    }
+}
