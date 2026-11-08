@@ -68,11 +68,25 @@ internal static class TimelinePreviewGraph
     /// </summary>
     public static double VideoWindowSeconds(RenderSequence sequence, double position)
     {
-        const double minimum = 3.0;
+        const double minimum = 5.0;
         var fps = Math.Max(1, sequence.FramesPerSecond);
         var visible = sequence.Clips.Where(clip => !clip.IsAudio &&
             clip.Start < position + WindowSeconds &&
             clip.Start + clip.Duration > position).ToArray();
+
+        // Large black gaps need no source decoders. End the cheap colour-
+        // generator window just before the next clip, rather than
+        // opening all future media or restarting every 10 seconds.
+        if (!visible.Any(clip => clip.Start <= position + 1.0 / fps &&
+            clip.Start + clip.Duration > position))
+        {
+            var next = visible.Where(clip => clip.Start > position + minimum)
+                .Select(clip => clip.Start).DefaultIfEmpty(double.PositiveInfinity).Min();
+            if (double.IsFinite(next))
+                return Math.Max(1.0 / fps,
+                    Math.Floor(Math.Min(WindowSeconds, next - position) * fps +
+                        1e-6) / fps);
+        }
 
         double Cost(RenderClip clip) =>
             1 + Math.Min(3, (clip.Effects.EffectStack?.Count ?? 0) * .4) +
@@ -82,9 +96,9 @@ internal static class TimelinePreviewGraph
         var complexity = visible.Sum(Cost);
         var ceiling = complexity switch
         {
-            >= 14 => 10.0,
-            >= 8 => 16.0,
-            >= 4 => 26.0,
+            >= 14 => 12.0,
+            >= 8 => 20.0,
+            >= 4 => 30.0,
             _ => WindowSeconds
         };
 

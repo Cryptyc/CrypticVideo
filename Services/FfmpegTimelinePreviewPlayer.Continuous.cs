@@ -13,10 +13,10 @@ namespace CrypticVideo.Services;
 /// </summary>
 internal sealed partial class FfmpegTimelinePreviewPlayer
 {
-    // 18 BGRA frames are ~36 MiB at 960x540, versus ~120 MiB
-    // previously queued by the 60-frame channel. This also limits
-    // stale video latency when the audio clock runs ahead.
-    private const int BufferedVideoFrames = 18;
+    // 24 BGRA frames are ~47 MiB at 960x540, versus ~119 MiB
+    // previously queued by the 60-frame channel. We retain 0.8s
+    // lookahead to absorb FFmpeg window handoff/startup variance.
+    private const int BufferedVideoFrames = 24;
     private const double AudioPrimeSeconds = .35;
     private const double AudioLookAheadSeconds = 2.5;
 
