@@ -16,7 +16,10 @@ internal sealed record RenderClip(
     double AudioFadeLead = 0, double? AudioFadeOutAt = null,
     string? PreviewVideoPath = null, bool IsStillImage = false,
     RenderSequence? NestedSequence = null,
-    double MaskLocalStart = 0);
+    double MaskLocalStart = 0, ClipTimeRemap? Remap = null)
+{
+    public ClipTimeRemap TimeRemap => Remap ?? new();
+}
 
 /// <summary>
 /// Immutable edit snapshot. Rendering must not chase live timeline objects
@@ -94,7 +97,8 @@ internal static class TimelineRenderService
             {
                 if (!double.IsFinite(clip.Start) || clip.Start < 0 ||
                     !double.IsFinite(clip.Duration) || clip.Duration <= 0 ||
-                    !double.IsFinite(clip.SourceIn) || clip.SourceIn < 0)
+                    !double.IsFinite(clip.SourceIn) || clip.SourceIn < 0 ||
+                    !ClipTimeRemap.IsValid(clip.TimeRemap))
                     throw new InvalidOperationException($"Clip '{clip.Name}' has invalid timing.");
 
                 MediaAsset? asset = null;
@@ -110,6 +114,9 @@ internal static class TimelineRenderService
                             $"Clip '{clip.Name}' references a deleted sequence.");
                     nested = CaptureSequence(project, child, visiting,
                         requirePreparedStabilization);
+                    if (clip.TimeRemap.Enabled)
+                        throw new InvalidOperationException(
+                            "Remap media inside the nested sequence rather than its reference.");
                     if (clip.SourceIn + clip.Duration > nested.DurationSeconds + .05)
                         throw new InvalidOperationException(
                             $"Nested clip '{clip.Name}' exceeds sequence '{child.Name}'. " +
@@ -126,6 +133,9 @@ internal static class TimelineRenderService
                     if (clip.IsAudio || clip.MediaId.Length != 0)
                         throw new InvalidOperationException(
                             "Titles must be on a video track without a media ID.");
+                    if (clip.TimeRemap.Enabled)
+                        throw new InvalidOperationException(
+                            "Time remapping requires moving footage, not a title.");
                     source = GraphicOverlayService.GetOrCreateTitle(title);
                     still = true;
                     hasAudio = false;
@@ -140,7 +150,13 @@ internal static class TimelineRenderService
                             $"Source media '{asset.Name}' is offline. Relink it before exporting.",
                             asset.FilePath);
                     still = asset.IsStillImage;
-                    if (!still && clip.SourceIn + clip.Duration > asset.DurationSeconds + .05)
+                    if (clip.TimeRemap.Enabled &&
+                        (still || clip.MulticamGroupId.Length > 0))
+                        throw new InvalidOperationException(
+                            "Time remap requires an ordinary video/audio source clip.");
+                    var (earliest, latest) = clip.SourceRange();
+                    if (!still && (earliest < -.02 ||
+                        latest > asset.DurationSeconds + .05))
                         throw new InvalidOperationException(
                             $"Clip '{clip.Name}' extends outside its source media. Trim or relink it.");
                     if (clip.IsAudio && !asset.HasAudio || !clip.IsAudio && !asset.HasVideo)
@@ -176,7 +192,8 @@ internal static class TimelineRenderService
                     clip.LinkGroupId, clip.Keyframes.ToArray(),
                     clip.VideoTransition, clip.VideoFadeIn, clip.VideoFadeOut,
                     clip.AudioTransition, clip.AudioFadeIn, clip.AudioFadeOut,
-                    IsStillImage: still, NestedSequence: nested));
+                    IsStillImage: still, NestedSequence: nested,
+                    Remap: clip.TimeRemap.DeepCopy()));
             }
 
             var duration = clips.Max(c => c.Start + c.Duration);
@@ -325,8 +342,8 @@ internal static class TimelineRenderService
 
             output.Append($"[{index}:v:0]");
             if (hardwareVideo) output.Append("hwdownload,format=nv12|p010le,");
-            output.Append($"trim=duration={Number(clip.Duration)},setpts=PTS-STARTPTS,");
-            output.Append($"fps={sequence.FramesPerSecond},");
+            output.Append(TimeRemapFilterBuilder.Video(clip,
+                sequence.FramesPerSecond));
             output.Append($"scale={settings.Width}:{settings.Height}:force_original_aspect_ratio=decrease,setsar=1,format=rgba");
             var effectsMasks = clip.Effects.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
@@ -427,7 +444,9 @@ internal static class TimelineRenderService
             {
                 var (clip, index) = audio[n];
                 var delayMs = Math.Max(0L, (long)Math.Round(clip.Start * 1000));
-                output.Append($"[{index}:a:0]atrim=duration={Number(clip.Duration)},asetpts=PTS-STARTPTS,");
+                output.Append($"[{index}:a:0]");
+                output.Append(TimeRemapFilterBuilder.Audio(clip,
+                    sequence.FramesPerSecond));
                 output.Append("aresample=48000,aformat=channel_layouts=stereo,");
                 var gain = ClipEffectFilterBuilder.VolumeExpression(clip.Effects, clip.Keyframes);
                 output.Append($"volume={gain}:eval=frame");
@@ -679,8 +698,10 @@ internal static class TimelineRenderService
                 }
                 else
                 {
-                    foreach (var arg in new[] { "-ss", Number(clip.SourceIn),
-                        "-t", Number(clip.Duration), "-i", clip.SourcePath })
+                    var (seek, span) = TimeRemapFilterBuilder.InputSpan(
+                        clip, sequence.FramesPerSecond);
+                    foreach (var arg in new[] { "-ss", Number(seek),
+                        "-t", Number(span), "-i", clip.SourcePath })
                         info.ArgumentList.Add(arg);
                 }
             }
