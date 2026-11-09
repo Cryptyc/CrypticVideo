@@ -98,8 +98,20 @@ internal static class TimelineNestedGraph
                 needsAudio, hardwareVideo, cudaCompositing, parts);
         }
 
+        // A nested sequence feeds its parent in the project's WORKING
+        // colour space. Only the root graph is allowed to tone-map or
+        // convert to the requested SDR/HDR delivery profile. Otherwise
+        // preview/export of a nested HDR sequence would tone-map twice.
+        var localSettings = node.Prefix.Length > 0
+            ? settings with
+            {
+                OutputColour = sequence.ColourSettings?.WorkingSpace ??
+                    VideoColourSpace.Rec709,
+                SdrPreview = false
+            }
+            : settings;
         var local = TimelineRenderService.BuildPlainFilterGraph(sequence,
-            settings, includeVideo, includeAudio, padAudio, hardwareVideo,
+            localSettings, includeVideo, includeAudio, padAudio, hardwareVideo,
             cudaCompositing);
         // All internally-generated graph labels are private to this
         // sequence, except the root [vout] / [aout] pads used by callers.

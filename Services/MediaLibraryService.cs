@@ -36,6 +36,24 @@ internal static class MediaLibraryService
     {
         bool Has(string text, string search) =>
             text.Contains(search, StringComparison.OrdinalIgnoreCase);
+        if (token.Equals("hdr", StringComparison.OrdinalIgnoreCase))
+            return asset.ColourInfo.Profile != VideoColourSpace.Rec709;
+        if (token.StartsWith("colour:", StringComparison.OrdinalIgnoreCase) ||
+            token.StartsWith("color:", StringComparison.OrdinalIgnoreCase))
+        {
+            var v = token[(token.IndexOf(':') + 1)..].ToLowerInvariant();
+            return v switch
+            {
+                "hdr" => asset.ColourInfo.Profile != VideoColourSpace.Rec709,
+                "pq" or "hdr10" => asset.ColourInfo.Profile == VideoColourSpace.Rec2020Pq,
+                "hlg" => asset.ColourInfo.Profile == VideoColourSpace.Rec2020Hlg,
+                "sdr" or "709" => asset.ColourInfo.Profile == VideoColourSpace.Rec709,
+                _ => false
+            };
+        }
+        if (token.StartsWith("bitdepth>=", StringComparison.OrdinalIgnoreCase) &&
+            int.TryParse(token[10..], out var bitDepth))
+            return asset.ColourInfo.BitDepth >= bitDepth;
         if (token.StartsWith("tag:", StringComparison.OrdinalIgnoreCase))
             return asset.Tags.Split(',').Any(tag =>
                 Has(tag.Trim(), token[4..]));
@@ -313,7 +331,11 @@ internal static class MediaLibraryService
             Width = replacement.Width, Height = replacement.Height,
             FramesPerSecond = replacement.FramesPerSecond,
             BinId = original.BinId, Tags = original.Tags, Rating = original.Rating,
-            Notes = original.Notes
+            Notes = original.Notes,
+            // Reprobe the source tags/bit depth; retain intentional user
+            // overrides, which are project annotations rather than file tags.
+            ColourInfo = replacement.ColourInfo with
+            { Override = original.ColourInfo.Override }
             // Do not carry fingerprints across a path change.
         };
 }

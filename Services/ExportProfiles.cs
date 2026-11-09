@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
@@ -79,10 +80,15 @@ internal static class ExportProfiles
         ExportSettings settings, IReadOnlyList<ExportEncoder> available)
     {
         if (settings.Mode == ExportEncoderMode.Manual)
-            return available.Where(e => e.Name == settings.Encoder).ToArray();
+            return available.Where(e => e.Name == settings.Encoder &&
+                (settings.OutputColour == VideoColourSpace.Rec709 ||
+                 e.Name == "libx265" ||
+                 e.Name.StartsWith("hevc_", StringComparison.Ordinal))).ToArray();
 
-        var gpu = settings.Codec == ExportVideoCodec.Hevc ? HevcGpu : H264Gpu;
-        var software = settings.Codec == ExportVideoCodec.Hevc ? HevcSoftware : H264Software;
+        var hdr = settings.OutputColour != VideoColourSpace.Rec709;
+        var gpu = hdr || settings.Codec == ExportVideoCodec.Hevc ? HevcGpu : H264Gpu;
+        var software = hdr || settings.Codec == ExportVideoCodec.Hevc ?
+            HevcSoftware : H264Software;
         IEnumerable<string> names = settings.Mode switch
         {
             ExportEncoderMode.HardwareOnly => gpu,
@@ -100,7 +106,7 @@ internal static class ExportProfiles
     /// </summary>
     public static async Task<(bool Success, string Reason)> ProbeAsync(
         string encoder, int width, int height, int bitrateKbps,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool tenBit = false)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
@@ -121,7 +127,8 @@ internal static class ExportProfiles
                 "-f", "lavfi", "-i", $"color=c=black:s={width}x{height}:r=30:d=0.1",
                 "-frames:v", "1", "-an",
                 "-c:v", encoder, "-b:v", bitrateKbps.ToString(CultureInfo.InvariantCulture) + "k",
-                "-pix_fmt", "yuv420p", "-f", "null", "-"
+                "-pix_fmt", tenBit ? "yuv420p10le" : "yuv420p",
+                "-f", "null", "-"
             })
                 info.ArgumentList.Add(arg);
             process = Process.Start(info) ??

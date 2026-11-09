@@ -17,6 +17,7 @@ public sealed class MediaAsset
     public int Width { get; init; }
     public int Height { get; init; }
     public double FramesPerSecond { get; init; }
+    public MediaColourInfo ColourInfo { get; set; } = new();
     // Organization is attached to a stable media ID, not a file path.
     // Relinking must preserve these per-asset annotations.
     public string BinId { get; set; } = "";
@@ -676,6 +677,7 @@ public sealed class EditorProject
     }
     public int FrameRate => 30;
     public string ProjectName { get; set; } = "Untitled Project";
+    public ColourManagementSettings ColourSettings { get; set; } = new();
     public bool[] LockedTracks
     {
         get => ActiveSequence.LockedTracks;

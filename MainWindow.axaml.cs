@@ -467,6 +467,7 @@ public partial class MainWindow : Window
             DetachProjectEvents(_project);
             _project = loaded;
             _stillCache.Clear();
+            SyncHdrControls();
             _stabilizationCancellation?.Cancel();
             CancelRenderCachePlanning();
             _renderCache.ResetProject();
@@ -2253,6 +2254,12 @@ public partial class MainWindow : Window
         var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var media in _project.Media)
         {
+            // Existing editing proxies are not guaranteed to preserve
+            // PQ/HLG transfer functions or 10-bit samples. Reading an
+            // 8-bit transcoded proxy as if it were the original HDR source
+            // would produce the wrong monitor and export colours.
+            if (media.ColourInfo.Profile != VideoColourSpace.Rec709)
+                continue;
             var proxy = _proxies.GetReadyProxy(media);
             if (proxy is not null)
                 paths[Path.GetFullPath(media.FilePath)] = proxy;

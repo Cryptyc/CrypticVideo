@@ -22,6 +22,8 @@ internal sealed class ExportWindow : Window
     private readonly string _projectName;
     private readonly ComboBox _encoder;
     private readonly ComboBox _profile, _codec, _mode, _audioBitrate;
+    private readonly ComboBox _outputColour;
+    private readonly TextBlock _outputColourHint;
     private readonly TextBlock _profileDescription;
     private readonly Control _manualEncoderField;
     private readonly ComboBox _resolution;
@@ -111,6 +113,25 @@ internal sealed class ExportWindow : Window
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
         body.Children.Add(Field("Video codec", _codec));
+        _outputColour = new ComboBox
+        {
+            ItemsSource = new[]
+            {
+                "Rec.709 SDR / 8-bit MP4",
+                "Rec.2020 HDR10 PQ / 10-bit HEVC",
+                "Rec.2020 HLG / 10-bit HEVC"
+            },
+            SelectedIndex = (int)(sequence.ColourSettings?.WorkingSpace ??
+                VideoColourSpace.Rec709),
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        body.Children.Add(Field("Output colour and bit depth", _outputColour));
+        _outputColourHint = new TextBlock
+        {
+            FontSize = 11, TextWrapping = TextWrapping.Wrap,
+            Foreground = Brush.Parse("#B7CEE9")
+        };
+        body.Children.Add(_outputColourHint);
 
         _mode = new ComboBox
         {
@@ -240,8 +261,23 @@ internal sealed class ExportWindow : Window
             UpdateRecommendedBitrate();
             MarkCustom();
         };
+        _outputColour.SelectionChanged += (_, _) =>
+        {
+            if (_outputColour.SelectedIndex > 0) _codec.SelectedIndex = 1;
+            _codec.IsEnabled = _outputColour.SelectedIndex == 0 &&
+                EncodingMode() != ExportEncoderMode.Manual;
+            UpdateColourOutputHint();
+            if (!_applyingProfile) MarkCustom();
+            UpdateEncoderAvailability();
+            UpdateEstimate();
+        };
         _codec.SelectionChanged += (_, _) =>
         {
+            if (_outputColour.SelectedIndex > 0 && _codec.SelectedIndex != 1)
+            {
+                _codec.SelectedIndex = 1;
+                return;
+            }
             if (!_applyingProfile) MarkCustom();
             UpdateEncoderAvailability();
         };
@@ -249,7 +285,8 @@ internal sealed class ExportWindow : Window
         {
             _manualEncoderField.IsVisible =
                 EncodingMode() == ExportEncoderMode.Manual;
-            _codec.IsEnabled = EncodingMode() != ExportEncoderMode.Manual;
+            _codec.IsEnabled = EncodingMode() != ExportEncoderMode.Manual &&
+                OutputColour() == VideoColourSpace.Rec709;
             UpdateEncoderAvailability();
         };
         _encoder.SelectionChanged += (_, _) => UpdateEncoderAvailability();
@@ -276,6 +313,7 @@ internal sealed class ExportWindow : Window
             _renderCancellation?.Cancel();
         };
         ApplyProfile(ExportProfiles.BuiltIn[1]);
+        UpdateColourOutputHint();
     }
 
     private static Control Field(string title, Control control)
@@ -297,7 +335,8 @@ internal sealed class ExportWindow : Window
         {
             _resolution.SelectedIndex = Resolutions.ToList().FindIndex(r =>
                 r.Width == profile.Width && r.Height == profile.Height);
-            _codec.SelectedIndex = (int)profile.Codec;
+            _codec.SelectedIndex = _outputColour.SelectedIndex > 0
+                ? (int)ExportVideoCodec.Hevc : (int)profile.Codec;
             _quality.SelectedIndex = 1;
             _audioBitrate.SelectedIndex = Array.IndexOf(AudioBitrates,
                 profile.AudioBitrateKbps);
@@ -350,6 +389,22 @@ internal sealed class ExportWindow : Window
     private ExportVideoCodec OutputCodec() =>
         _codec.SelectedIndex == 1 ? ExportVideoCodec.Hevc : ExportVideoCodec.H264;
 
+    private VideoColourSpace OutputColour() =>
+        (VideoColourSpace)Math.Clamp(_outputColour.SelectedIndex, 0, 2);
+
+    private void UpdateColourOutputHint()
+    {
+        var profile = OutputColour();
+        _outputColourHint.Text = profile == VideoColourSpace.Rec709
+            ? "Rec.709 SDR 8-bit. HDR projects are tone-mapped " +
+              "the same way as the SDR monitor."
+            : "10-bit HEVC, Rec.2020 primaries and " +
+              (profile == VideoColourSpace.Rec2020Pq ? "PQ / HDR10" : "HLG") +
+              " transfer. HDR-capable display required. HDR10 metadata " +
+              "values are declared in the Colour workspace; legacy grading " +
+              "filters may reduce precision internally.";
+    }
+
     private int AudioBitrateKbps() =>
         AudioBitrates[Math.Clamp(_audioBitrate.SelectedIndex, 0, AudioBitrates.Length - 1)];
 
@@ -360,7 +415,8 @@ internal sealed class ExportWindow : Window
         var selected = _encoder.SelectedItem as ExportEncoder;
         var test = new ExportSettings("check.mp4",
             selected?.Name ?? "auto", 1920, 1080, 8000,
-            Codec: OutputCodec(), Mode: mode);
+            Codec: OutputCodec(), Mode: mode,
+            OutputColour: OutputColour());
         var candidates = ExportProfiles.Candidates(test, _availableEncoders);
         _startButton.IsEnabled = candidates.Count > 0;
         _encoder.IsEnabled = mode == ExportEncoderMode.Manual &&
@@ -397,6 +453,8 @@ internal sealed class ExportWindow : Window
             Resolutions.Count - 1)];
         _estimateText.Text = $"Estimated file size: ~{estimatedMB:0} MB " +
             $"• {resolution.Width}×{resolution.Height} • {_sequence.FramesPerSecond} fps" +
+            (OutputColour() == VideoColourSpace.Rec709
+                ? " • SDR 8-bit" : " • HDR 10-bit") +
             (audioKbps > 0 ? $" • {audioKbps} kbps AAC" : " • no audio") +
             ". Actual size depends on content.";
     }
@@ -476,7 +534,8 @@ internal sealed class ExportWindow : Window
         var settings = new ExportSettings(destination,
             mode == ExportEncoderMode.Manual ? encoder!.Name : "auto",
             resolution.Width, resolution.Height, bitrate.Value,
-            AudioBitrateKbps(), OutputCodec(), mode);
+            AudioBitrateKbps(), OutputCodec(), mode,
+            OutputColour: OutputColour());
 
         try
         {
@@ -487,6 +546,7 @@ internal sealed class ExportWindow : Window
             _encoder.IsEnabled = false;
             _profile.IsEnabled = false;
             _codec.IsEnabled = false;
+            _outputColour.IsEnabled = false;
             _mode.IsEnabled = false;
             _audioBitrate.IsEnabled = false;
             _resolution.IsEnabled = false;
@@ -537,7 +597,9 @@ internal sealed class ExportWindow : Window
             if (!_finished)
             {
                 _profile.IsEnabled = true;
-                _codec.IsEnabled = EncodingMode() != ExportEncoderMode.Manual;
+                _codec.IsEnabled = EncodingMode() != ExportEncoderMode.Manual &&
+                    OutputColour() == VideoColourSpace.Rec709;
+                _outputColour.IsEnabled = true;
                 _mode.IsEnabled = true;
                 _audioBitrate.IsEnabled = true;
                 _resolution.IsEnabled = true;
