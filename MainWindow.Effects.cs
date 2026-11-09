@@ -41,9 +41,11 @@ public partial class MainWindow
 
     private void SwitchEffectsBrowser(bool visible)
     {
-        var changed = _effectsBrowserVisible != visible || _colourWorkspaceVisible;
+        var changed = _effectsBrowserVisible != visible ||
+            _colourWorkspaceVisible || _audioWorkspaceVisible;
         _effectsBrowserVisible = visible;
         _colourWorkspaceVisible = false;
+        _audioWorkspaceVisible = false;
         if (changed) DockAll();
         UpdateEffectsWorkspaceButtons();
         SetStatus(visible
@@ -53,8 +55,9 @@ public partial class MainWindow
 
     private void ColorWorkspace_Click(object? sender, RoutedEventArgs e)
     {
-        var changed = !_colourWorkspaceVisible;
+        var changed = !_colourWorkspaceVisible || _audioWorkspaceVisible;
         _effectsBrowserVisible = false;
+        _audioWorkspaceVisible = false;
         _colourWorkspaceVisible = true;
         if (changed) DockAll();
         _lastScopeFrame = -1;
@@ -65,10 +68,24 @@ public partial class MainWindow
             "scopes monitor the composited preview.");
     }
 
+    private void AudioWorkspace_Click(object? sender, RoutedEventArgs e)
+    {
+        var changed = !_audioWorkspaceVisible;
+        _effectsBrowserVisible = false;
+        _colourWorkspaceVisible = false;
+        _audioWorkspaceVisible = true;
+        if (changed) DockAll();
+        UpdateEffectsWorkspaceButtons();
+        UpdateInspector();
+        SetStatus("Audio workspace: mix channel strips, automate gain/pan, " +
+            "duck A2 under A1 dialogue, and inspect live loudness.");
+    }
+
     private void UpdateEffectsWorkspaceButtons()
     {
         if (EditingWorkspaceButton is null ||
-            EffectsWorkspaceButton is null || ColorWorkspaceButton is null)
+            EffectsWorkspaceButton is null || ColorWorkspaceButton is null ||
+            AudioWorkspaceButton is null)
             return;
         var selected = Brush.Parse("#29334A");
         var activeText = Brush.Parse("#C1D6FF");
@@ -79,9 +96,11 @@ public partial class MainWindow
             button.Foreground = active ? activeText : inactiveText;
         }
         Set(EditingWorkspaceButton,
-            !_effectsBrowserVisible && !_colourWorkspaceVisible);
+            !_effectsBrowserVisible && !_colourWorkspaceVisible &&
+            !_audioWorkspaceVisible);
         Set(EffectsWorkspaceButton, _effectsBrowserVisible);
         Set(ColorWorkspaceButton, _colourWorkspaceVisible);
+        Set(AudioWorkspaceButton, _audioWorkspaceVisible);
     }
 
     private void OnTimelineEffectDropped(TimelineClip clip,

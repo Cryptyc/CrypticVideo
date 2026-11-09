@@ -186,6 +186,8 @@ public partial class MainWindow : Window
         _panels["effects"] = BuildEffectsPanel();
         _panels["color"] = BuildColorWorkspacePanel();
         _panels["scopes"] = BuildVideoScopesPanel();
+        _panels["audio"] = BuildAudioWorkspacePanel();
+        _panels["audio-analysis"] = BuildAudioAnalysisPanel();
         _panels["viewer"] = BuildViewerPanel();
         _panels["inspector"] = BuildInspectorPanel();
         Timeline.EffectDropped += OnTimelineEffectDropped;
@@ -449,6 +451,7 @@ public partial class MainWindow : Window
             _stillCache.Clear();
             _videoScopes?.Reset();
             _lastScopeFrame = -1;
+            ResetAudioWorkspaceTelemetry();
             _timelineMediaCache.Clear();
             _proxies.Queue(loaded.Media);
             _projectPath = path;
@@ -852,9 +855,11 @@ public partial class MainWindow : Window
         // The Effects workspace swaps the media browser for the effects
         // browser while leaving the timeline, viewer, and inspector intact.
         // Respect the user's Media ↔ Inspector dock swap as well.
-        var browser = _colourWorkspaceVisible ? "color" :
+        var browser = _audioWorkspaceVisible ? "audio" :
+            _colourWorkspaceVisible ? "color" :
             _effectsBrowserVisible ? "effects" : "media";
-        var auxiliary = _colourWorkspaceVisible ? "scopes" : "inspector";
+        var auxiliary = _audioWorkspaceVisible ? "audio-analysis" :
+            _colourWorkspaceVisible ? "scopes" : "inspector";
         SetDock(LeftDock, _swapped ? auxiliary : browser);
         SetDock(CenterDock, "viewer");
         SetDock(RightDock, _swapped ? browser : auxiliary);
@@ -891,6 +896,8 @@ public partial class MainWindow : Window
         "effects" => "Effects Browser",
         "color" => "Colour Grading",
         "scopes" => "Video Scopes",
+        "audio" => "Audio Mixing Console",
+        "audio-analysis" => "Audio Analysis & Automation",
         "viewer" => "Preview Monitor",
         _ => "Clip Effects"
     };
@@ -1924,6 +1931,7 @@ public partial class MainWindow : Window
                 _audioTransitionPicker.SelectedIndex = (int)(clip?.AudioTransition ?? AudioTransitionKind.None);
             RefreshKeyframeList(clip);
             SyncAudioMixerControls();
+            SyncAudioWorkspaceControls();
             UpdateEasingSelection(clip);
             if (_curveEditor is not null)
             {
@@ -2215,7 +2223,7 @@ public partial class MainWindow : Window
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
-    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.24 — dedicated colour grading, RGB curves, wheels, LUTs and live scopes.");
+    private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.25 — dedicated audio mixing, track automation, ducking, spectrum and LUFS.");
 
     private void SetPlayButtons()
     {
@@ -2232,6 +2240,7 @@ public partial class MainWindow : Window
         _activePlaybackGeneration = -1;
         _compositePlayer.Stop();
         ResetAudioMeters();
+        ResetAudioWorkspaceTelemetry();
         SetPlayButtons();
         if (wasPlaying)
         {

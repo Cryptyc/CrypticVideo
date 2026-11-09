@@ -75,7 +75,9 @@
           <Button x:Name="ColorWorkspaceButton" Content="Color"
                   Classes="ghost" FontWeight="SemiBold" FontSize="12"
                   Click="ColorWorkspace_Click"/>
-          <TextBlock Text="Audio" Foreground="#9EAFCA" VerticalAlignment="Center" Margin="12,0"/>
+          <Button x:Name="AudioWorkspaceButton" Content="Audio"
+                  Classes="ghost" FontWeight="SemiBold" FontSize="12"
+                  Click="AudioWorkspace_Click"/>
           <Button x:Name="EffectsWorkspaceButton" Content="Effects"
                   Classes="ghost" FontWeight="SemiBold" FontSize="12"
                   Click="EffectsWorkspace_Click"/>

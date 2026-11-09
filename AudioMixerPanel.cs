@@ -231,6 +231,7 @@ public partial class MainWindow
         _project.AudioTracks[track] = after;
         MarkDirty();
         Timeline.InvalidateVisual();
+        SyncAudioWorkspaceControls();
         QueueMixerRefresh();
     }
 
