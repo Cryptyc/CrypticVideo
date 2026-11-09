@@ -1,0 +1,309 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text.RegularExpressions;
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+internal sealed record MediaFingerprint(
+    string Id, string FilePath, string Sha256, long Size, long LastWriteTicks);
+internal sealed record MediaLibraryProgress(int Completed, int Total, string Detail);
+internal sealed record MediaRelinkSuggestion(string AssetId, string Path,
+    MediaAsset Probe);
+
+/// <summary>Queries over project-owned media metadata. Saved smart collections
+/// reuse the exact same matcher as the free-text Media Bin search.</summary>
+internal static class MediaLibraryService
+{
+    public static IReadOnlyList<MediaAsset> Filter(EditorProject project,
+        IEnumerable<MediaAsset> candidates, string query,
+        IReadOnlySet<string>? duplicateIds = null)
+    {
+        var terms = Regex.Matches(query ?? "", "\"[^\"]*\"|\\S+")
+            .Select(hit => hit.Value.Trim().Trim('"'))
+            .Where(term => term.Length > 0).Take(32).ToArray();
+        var used = project.Sequences
+            .SelectMany(sequence => sequence.Clips)
+            .Where(clip => !string.IsNullOrEmpty(clip.MediaId))
+            .Select(clip => clip.MediaId)
+            .ToHashSet(StringComparer.Ordinal);
+        return candidates.Where(asset => terms.All(term =>
+            Matches(asset, term, used, duplicateIds))).ToArray();
+    }
+
+    private static bool Matches(MediaAsset asset, string token,
+        IReadOnlySet<string> used, IReadOnlySet<string>? duplicates)
+    {
+        bool Has(string text, string search) =>
+            text.Contains(search, StringComparison.OrdinalIgnoreCase);
+        if (token.StartsWith("tag:", StringComparison.OrdinalIgnoreCase))
+            return asset.Tags.Split(',').Any(tag =>
+                Has(tag.Trim(), token[4..]));
+        if (token.StartsWith("type:", StringComparison.OrdinalIgnoreCase))
+            return token[5..].ToLowerInvariant() switch
+            {
+                "video" => asset.HasVideo && !asset.IsStillImage,
+                "audio" => asset.HasAudio && !asset.HasVideo,
+                "image" or "still" => asset.IsStillImage,
+                "av" => asset.HasVideo && asset.HasAudio && !asset.IsStillImage,
+                _ => false
+            };
+        if (token.StartsWith("status:", StringComparison.OrdinalIgnoreCase))
+            return token[7..].ToLowerInvariant() switch
+            {
+                "missing" or "offline" => asset.IsMissing,
+                "online" => !asset.IsMissing,
+                _ => false
+            };
+        if (token.StartsWith("usage:", StringComparison.OrdinalIgnoreCase))
+            return token[6..].ToLowerInvariant() switch
+            {
+                "used" => used.Contains(asset.Id),
+                "unused" => !used.Contains(asset.Id),
+                _ => false
+            };
+        if (token.Equals("duplicate", StringComparison.OrdinalIgnoreCase) ||
+            token.Equals("duplicates", StringComparison.OrdinalIgnoreCase))
+            return duplicates?.Contains(asset.Id) == true;
+        if (token.Equals("favourite", StringComparison.OrdinalIgnoreCase) ||
+            token.Equals("favorite", StringComparison.OrdinalIgnoreCase))
+            return asset.Rating >= 4;
+        var grade = Regex.Match(token, @"^rating(?<op>>=|<=|=|:)(?<n>[0-5])$",
+            RegexOptions.IgnoreCase);
+        if (grade.Success)
+        {
+            var value = int.Parse(grade.Groups["n"].Value,
+                CultureInfo.InvariantCulture);
+            return grade.Groups["op"].Value switch
+            {
+                ">=" => asset.Rating >= value,
+                "<=" => asset.Rating <= value,
+                _ => asset.Rating == value
+            };
+        }
+        var numeric = Regex.Match(token,
+            @"^(?<key>width|height|fps|duration)(?<op>>=|<=|>|<|=|:)(?<n>\d+(?:\.\d+)?)$",
+            RegexOptions.IgnoreCase);
+        if (numeric.Success &&
+            double.TryParse(numeric.Groups["n"].Value, NumberStyles.Float,
+                CultureInfo.InvariantCulture, out var target))
+        {
+            var actual = numeric.Groups["key"].Value.ToLowerInvariant() switch
+            {
+                "width" => asset.Width, "height" => asset.Height,
+                "fps" => asset.FramesPerSecond, _ => asset.DurationSeconds
+            };
+            return numeric.Groups["op"].Value switch
+            {
+                ">=" => actual >= target,
+                "<=" => actual <= target,
+                ">" => actual > target,
+                "<" => actual < target,
+                _ => Math.Abs(actual - target) < .001
+            };
+        }
+        if (token.StartsWith("path:", StringComparison.OrdinalIgnoreCase))
+            return Has(asset.FilePath, token[5..]);
+        if (token.StartsWith("note:", StringComparison.OrdinalIgnoreCase))
+            return Has(asset.Notes, token[5..]);
+        return Has(asset.Name, token) || Has(asset.FilePath, token) ||
+               Has(asset.Tags, token) || Has(asset.Notes, token) ||
+               Has(asset.Kind, token) || Has($"{asset.Width}x{asset.Height}", token);
+    }
+
+    public static bool FingerprintCurrent(MediaAsset asset)
+    {
+        if (asset.ContentSha256.Length != 64) return false;
+        try
+        {
+            var file = new FileInfo(asset.FilePath);
+            return file.Exists && file.Length == asset.FingerprintSize &&
+                file.LastWriteTimeUtc.Ticks == asset.FingerprintWriteTicks;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            or ArgumentException or NotSupportedException) { return false; }
+    }
+
+    public static IReadOnlySet<string> DuplicateIds(IEnumerable<MediaAsset> media)
+    {
+        var valid = media.Where(FingerprintCurrent).ToArray();
+        return valid.GroupBy(m => (m.FingerprintSize, m.ContentSha256))
+            .Where(group => group.Count() > 1)
+            .SelectMany(group => group.Select(asset => asset.Id))
+            .ToHashSet(StringComparer.Ordinal);
+    }
+
+    /// <summary>Exact-content duplicates, not similarly named/encoded shots.
+    /// First group by file size, then hash candidate files incrementally.
+    /// Reuse a saved SHA only when size and mtime still match.</summary>
+    public static Task<IReadOnlyList<MediaFingerprint>> ScanDuplicatesAsync(
+        IReadOnlyList<MediaAsset> assets, IProgress<MediaLibraryProgress>? progress,
+        CancellationToken token) => Task.Run(async () =>
+    {
+        var candidates = new List<MediaAsset>();
+        foreach (var asset in assets)
+        {
+            token.ThrowIfCancellationRequested();
+            if (!asset.IsMissing && !asset.IsStillImage || !asset.IsMissing)
+                candidates.Add(asset);
+        }
+        var sizes = new List<(MediaAsset Asset, long Size)>();
+        foreach (var asset in candidates)
+        {
+            try
+            {
+                var info = new FileInfo(asset.FilePath);
+                if (info.Exists && info.Length > 0)
+                    sizes.Add((asset, info.Length));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                or ArgumentException or NotSupportedException) { }
+        }
+        var needHash = sizes.GroupBy(pair => pair.Size)
+            .Where(group => group.Count() > 1)
+            .SelectMany(group => group.Select(pair => pair.Asset)).ToArray();
+        var results = new List<MediaFingerprint>(needHash.Length);
+        var count = 0;
+        foreach (var asset in needHash)
+        {
+            token.ThrowIfCancellationRequested();
+            progress?.Report(new MediaLibraryProgress(count, needHash.Length,
+                "Checking " + asset.Name));
+            try
+            {
+                var file = new FileInfo(asset.FilePath);
+                var size = file.Length;
+                var modified = file.LastWriteTimeUtc.Ticks;
+                string sha;
+                if (FingerprintCurrent(asset))
+                    sha = asset.ContentSha256;
+                else
+                {
+                    await using var stream = new FileStream(asset.FilePath,
+                        FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
+                        1024 * 128, FileOptions.Asynchronous |
+                        FileOptions.SequentialScan);
+                    var hash = await SHA256.HashDataAsync(stream, token);
+                    sha = Convert.ToHexStringLower(hash);
+                }
+                file.Refresh();
+                if (file.Exists && file.Length == size &&
+                    file.LastWriteTimeUtc.Ticks == modified)
+                    results.Add(new MediaFingerprint(asset.Id, asset.FilePath,
+                        sha, size, modified));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                or ArgumentException or NotSupportedException) { }
+            count++;
+        }
+        progress?.Report(new MediaLibraryProgress(count, needHash.Length,
+            "Duplicate analysis complete"));
+        return (IReadOnlyList<MediaFingerprint>)results;
+    }, token);
+
+    /// <summary>Search a replacement folder recursively. Candidate paths
+    /// must have the same basename, matching media stream types and codec
+    /// geometry, and satisfy every timeline reference to that source.
+    /// Ambiguous matches are deliberately excluded.</summary>
+    public static async Task<IReadOnlyList<MediaRelinkSuggestion>> FindRelinksAsync(
+        IReadOnlyList<MediaAsset> missing, string folder,
+        IReadOnlyDictionary<string, double> maxSourceEnd,
+        IProgress<MediaLibraryProgress>? progress, CancellationToken token)
+    {
+        if (!Directory.Exists(folder))
+            throw new DirectoryNotFoundException("The selected relink folder does not exist.");
+        var wanted = missing.GroupBy(asset => asset.Name,
+            StringComparer.OrdinalIgnoreCase).ToDictionary(group => group.Key,
+                group => group.ToArray(), StringComparer.OrdinalIgnoreCase);
+        var paths = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        var pending = new Stack<string>();
+        pending.Push(folder);
+        var enumerated = 0;
+        while (pending.Count > 0)
+        {
+            token.ThrowIfCancellationRequested();
+            var dir = pending.Pop();
+            try
+            {
+                foreach (var path in Directory.EnumerateFiles(dir))
+                {
+                    if (++enumerated > 100000)
+                        throw new InvalidOperationException(
+                            "Folder contains over 100,000 files. Choose a narrower folder.");
+                    var name = Path.GetFileName(path);
+                    if (!wanted.ContainsKey(name)) continue;
+                    if (!paths.TryGetValue(name, out var matches))
+                        paths[name] = matches = new List<string>();
+                    if (matches.Count < 10) matches.Add(path);
+                }
+                foreach (var next in Directory.EnumerateDirectories(dir))
+                {
+                    if ((File.GetAttributes(next) & FileAttributes.ReparsePoint) == 0)
+                        pending.Push(next);
+                }
+            }
+            catch (UnauthorizedAccessException) { }
+            catch (IOException) { }
+        }
+        var suggestions = new List<MediaRelinkSuggestion>();
+        var completed = 0;
+        foreach (var source in missing)
+        {
+            token.ThrowIfCancellationRequested();
+            progress?.Report(new MediaLibraryProgress(completed, missing.Count,
+                "Matching " + source.Name));
+            var valid = new List<MediaRelinkSuggestion>();
+            foreach (var path in paths.GetValueOrDefault(source.Name) ??
+                new List<string>())
+            {
+                token.ThrowIfCancellationRequested();
+                try
+                {
+                    var probe = await FfmpegMediaService.ProbeAsync(path, token);
+                    if (!IsSuitableReplacement(source, probe,
+                            maxSourceEnd.GetValueOrDefault(source.Id)))
+                        continue;
+                    valid.Add(new MediaRelinkSuggestion(source.Id, path, probe));
+                }
+                catch (Exception ex) when (ex is IOException or InvalidDataException
+                    or InvalidOperationException or UnauthorizedAccessException) { }
+            }
+            if (valid.Count == 1) suggestions.Add(valid[0]);
+            completed++;
+        }
+        progress?.Report(new MediaLibraryProgress(completed, missing.Count,
+            "Relink search complete"));
+        return suggestions;
+    }
+
+    public static bool IsSuitableReplacement(MediaAsset original, MediaAsset probe,
+        double requiredEnd)
+    {
+        if (probe.HasVideo != original.HasVideo ||
+            probe.HasAudio != original.HasAudio ||
+            probe.DurationSeconds + .05 < requiredEnd)
+            return false;
+        if (original.Width > 0 && probe.Width != original.Width ||
+            original.Height > 0 && probe.Height != original.Height)
+            return false;
+        if (original.FramesPerSecond > 1 && probe.FramesPerSecond > 1 &&
+            Math.Abs(original.FramesPerSecond - probe.FramesPerSecond) > .1)
+            return false;
+        if (original.IsStillImage != probe.IsStillImage)
+            return false;
+        return true;
+    }
+
+    public static MediaAsset WithRelinkedFile(MediaAsset original, MediaAsset replacement) =>
+        new()
+        {
+            Id = original.Id, FilePath = replacement.FilePath,
+            DurationSeconds = replacement.DurationSeconds,
+            HasVideo = replacement.HasVideo, HasAudio = replacement.HasAudio,
+            Width = replacement.Width, Height = replacement.Height,
+            FramesPerSecond = replacement.FramesPerSecond,
+            BinId = original.BinId, Tags = original.Tags, Rating = original.Rating,
+            Notes = original.Notes
+            // Do not carry fingerprints across a path change.
+        };
+}
