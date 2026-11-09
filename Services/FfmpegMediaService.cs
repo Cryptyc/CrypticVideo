@@ -75,6 +75,7 @@ internal static class FfmpegMediaService
         bool video = false, audio = false;
         int width = 0, height = 0;
         double fps = 0;
+        var colour = new MediaColourInfo();
         if (root.TryGetProperty("streams", out var streams))
         {
             foreach (var stream in streams.EnumerateArray())
@@ -87,6 +88,56 @@ internal static class FfmpegMediaService
                 height = (int)GetNumber(stream, "height");
                 var fraction = GetString(stream, "avg_frame_rate");
                 fps = ParseRate(fraction);
+                var transfer = GetString(stream, "color_transfer");
+                var primaries = GetString(stream, "color_primaries");
+                var sourceProfile = transfer switch
+                {
+                    "smpte2084" or "smpte-st-2084" =>
+                        SourceColourOverride.Rec2020Pq,
+                    "arib-std-b67" => SourceColourOverride.Rec2020Hlg,
+                    "bt709" or "iec61966-2-1" =>
+                        SourceColourOverride.Rec709,
+                    _ => SourceColourOverride.Auto
+                };
+                // Do not silently mislabel P3/Rec.709-primaries HDR as
+                // Rec.2020 HDR. Show it as unclassified until overridden.
+                if (sourceProfile is SourceColourOverride.Rec2020Pq
+                    or SourceColourOverride.Rec2020Hlg &&
+                    primaries != "bt2020")
+                    sourceProfile = SourceColourOverride.Auto;
+                var pixel = GetString(stream, "pix_fmt");
+                var depth = (int)GetNumber(stream, "bits_per_raw_sample");
+                if (depth is <= 0 or > 32)
+                {
+                    // ffprobe often leaves bits_per_raw_sample empty for
+                    // HEVC Main10; pixel format is the reliable fallback.
+                    depth = pixel.Contains("p16", StringComparison.OrdinalIgnoreCase)
+                        || pixel.Contains("16le", StringComparison.OrdinalIgnoreCase)
+                        || pixel.Contains("16be", StringComparison.OrdinalIgnoreCase)
+                        ? 16 : pixel.Contains("p12", StringComparison.OrdinalIgnoreCase)
+                        ? 12 : pixel.Contains("p10", StringComparison.OrdinalIgnoreCase)
+                        || pixel.StartsWith("p010", StringComparison.OrdinalIgnoreCase)
+                        ? 10 : 8;
+                }
+                var maxCll = 0;
+                var maxFall = 0;
+                if (stream.TryGetProperty("side_data_list", out var data) &&
+                    data.ValueKind == JsonValueKind.Array)
+                    foreach (var side in data.EnumerateArray())
+                    {
+                        if (GetString(side, "side_data_type") !=
+                            "Content light level metadata") continue;
+                        maxCll = (int)GetNumber(side, "max_content");
+                        maxFall = (int)GetNumber(side, "max_average");
+                    }
+                colour = new MediaColourInfo(sourceProfile,
+                    BitDepth: depth,
+                    FullRange: GetString(stream, "color_range") == "pc",
+                    Rgb: pixel.StartsWith("rgb", StringComparison.OrdinalIgnoreCase) ||
+                         pixel.StartsWith("bgr", StringComparison.OrdinalIgnoreCase) ||
+                         pixel.StartsWith("gbr", StringComparison.OrdinalIgnoreCase),
+                    MaxCll: Math.Clamp(maxCll, 0, 10000),
+                    MaxFall: Math.Clamp(maxFall, 0, 10000));
                 duration = Math.Max(duration, GetNumber(stream, "duration"));
             }
         }
@@ -112,7 +163,8 @@ internal static class FfmpegMediaService
             HasAudio = audio,
             Width = width,
             Height = height,
-            FramesPerSecond = fps
+            FramesPerSecond = fps,
+            ColourInfo = colour
         };
     }
 

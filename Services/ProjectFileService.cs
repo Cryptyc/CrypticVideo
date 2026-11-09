@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 15;
+    public const int CurrentVersion = 16;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -35,6 +35,7 @@ internal static class ProjectFileService
         {
             Version = CurrentVersion,
             ProjectName = project.ProjectName,
+            ColourSettings = project.ColourSettings,
             PlayheadSeconds = project.PlayheadSeconds,
             ZoomPixelsPerSecond = project.ZoomPixelsPerSecond,
             AudioTracks = project.AudioTracks.ToList(),
@@ -57,6 +58,7 @@ internal static class ProjectFileService
                 Width = m.Width,
                 Height = m.Height,
                 FramesPerSecond = m.FramesPerSecond,
+                ColourInfo = m.ColourInfo,
                 BinId = m.BinId, Tags = m.Tags, Rating = m.Rating,
                 Notes = m.Notes, ContentSha256 = m.ContentSha256,
                 FingerprintSize = m.FingerprintSize,
@@ -176,6 +178,7 @@ internal static class ProjectFileService
         var result = new EditorProject
         {
             ProjectName = data.ProjectName,
+            ColourSettings = data.ColourSettings ?? new ColourManagementSettings(),
             PlayheadSeconds = data.PlayheadSeconds,
             ZoomPixelsPerSecond = data.ZoomPixelsPerSecond,
             AudioTracks = (data.AudioTracks ?? Enumerable.Range(0, 5)
@@ -200,6 +203,7 @@ internal static class ProjectFileService
                 Width = item.Width,
                 Height = item.Height,
                 FramesPerSecond = item.FramesPerSecond,
+                ColourInfo = item.ColourInfo ?? new MediaColourInfo(),
                 BinId = item.BinId ?? "", Tags = item.Tags ?? "",
                 Rating = item.Rating, Notes = item.Notes ?? "",
                 ContentSha256 = item.ContentSha256 ?? "",
@@ -290,7 +294,7 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or CurrentVersion))
+        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or CurrentVersion))
             throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1–{CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
@@ -338,6 +342,8 @@ internal static class ProjectFileService
             throw new InvalidDataException("The project exceeds supported media or clip limits.");
         if (string.IsNullOrWhiteSpace(data.ProjectName) || data.ProjectName.Length > 512)
             throw new InvalidDataException("Invalid project name.");
+        if (!ColourManagementSettings.IsValid(data.ColourSettings))
+            throw new InvalidDataException("Invalid HDR or colour management settings.");
         if (!ValidNonnegative(data.PlayheadSeconds) || !double.IsFinite(data.ZoomPixelsPerSecond) ||
             data.ZoomPixelsPerSecond < 8 || data.ZoomPixelsPerSecond > 100)
             throw new InvalidDataException("Invalid project playhead or timeline zoom.");
@@ -380,6 +386,7 @@ internal static class ProjectFileService
                 (!item.HasAudio && !item.HasVideo) ||
                 item.Width < 0 || item.Height < 0 ||
                 !ValidNonnegative(item.FramesPerSecond) ||
+                !MediaColourInfo.IsValid(item.ColourInfo) ||
                 !MediaOrganization.IsValidAsset(item.BinId, item.Tags, item.Rating,
                     item.Notes, item.ContentSha256, item.FingerprintSize,
                     item.FingerprintWriteTicks, folderIds))
@@ -633,6 +640,7 @@ internal sealed class ProjectFile
 {
     public int Version { get; set; }
     public string ProjectName { get; set; } = "Untitled Project";
+    public ColourManagementSettings? ColourSettings { get; set; } = new();
     public double PlayheadSeconds { get; set; }
     public double ZoomPixelsPerSecond { get; set; } = 24;
     public bool MediaInspectorSwapped { get; set; }
@@ -678,6 +686,7 @@ internal sealed class MediaEntry
     public int Width { get; set; }
     public int Height { get; set; }
     public double FramesPerSecond { get; set; }
+    public MediaColourInfo? ColourInfo { get; set; } = new();
     public string BinId { get; set; } = "";
     public string Tags { get; set; } = "";
     public int Rating { get; set; }

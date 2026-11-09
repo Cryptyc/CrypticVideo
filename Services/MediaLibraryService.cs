@@ -313,7 +313,11 @@ internal static class MediaLibraryService
             Width = replacement.Width, Height = replacement.Height,
             FramesPerSecond = replacement.FramesPerSecond,
             BinId = original.BinId, Tags = original.Tags, Rating = original.Rating,
-            Notes = original.Notes
+            Notes = original.Notes,
+            // Reprobe the source tags/bit depth; retain intentional user
+            // overrides, which are project annotations rather than file tags.
+            ColourInfo = replacement.ColourInfo with
+            { Override = original.ColourInfo.Override }
             // Do not carry fingerprints across a path change.
         };
 }
