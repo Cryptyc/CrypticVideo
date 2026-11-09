@@ -101,8 +101,8 @@ internal static class FfmpegMediaService
                 };
                 // Do not silently mislabel P3/Rec.709-primaries HDR as
                 // Rec.2020 HDR. Show it as unclassified until overridden.
-                if (sourceProfile is SourceColourOverride.Rec2020Pq
-                    or SourceColourOverride.Rec2020Hlg &&
+                if ((sourceProfile == SourceColourOverride.Rec2020Pq ||
+                     sourceProfile == SourceColourOverride.Rec2020Hlg) &&
                     primaries != "bt2020")
                     sourceProfile = SourceColourOverride.Auto;
                 var pixel = GetString(stream, "pix_fmt");

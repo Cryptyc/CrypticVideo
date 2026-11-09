@@ -66,7 +66,10 @@ internal static class VideoColourManagement
         if (Hdr(working))
         {
             return preamble + ",zscale=" + input + ":" +
-                OutputTags(working) + ":dither=error_diffusion," +
+                OutputTags(working) +
+                ":npl=" + (Hdr(profile) ? settings.HdrPeakNits :
+                    settings.SdrWhiteNits) +
+                ":dither=error_diffusion," +
                 "format=yuva444p10le";
         }
         // HDR-source -> SDR-working-space conversion, explicitly in
@@ -102,8 +105,9 @@ internal static class VideoColourManagement
         }
         // A 709 working project cannot recover clipped HDR highlights;
         // upconversion is signalled accurately but remains SDR-derived.
-        return "zscale=" + InputTags(working, false) + ":" +
-            OutputTags(output) + ":dither=error_diffusion," +
+        return "format=yuv420p,zscale=" + InputTags(working, false) + ":" +
+            OutputTags(output) + ":npl=" + settings.SdrWhiteNits +
+            ":dither=error_diffusion," +
             "format=yuv420p10le[vout];";
     }
 
