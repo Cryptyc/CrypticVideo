@@ -127,9 +127,20 @@ internal sealed class OptionsWindow : Window
                     TextWrapping = TextWrapping.Wrap, FontSize = 11,
                     Foreground = Brush.Parse("#9DA8BA")
                 },
-                buttons
             }
         };
-        Content = content;
+        // The cache settings add controls to an already dense options
+        // dialog. Keep Save/Cancel visible while descriptive text scrolls
+        // on smaller displays or increased Windows UI scaling.
+        var layout = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
+        layout.Children.Add(new ScrollViewer
+        {
+            Content = content,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        });
+        Grid.SetRow(buttons, 1);
+        buttons.Margin = new Thickness(22, 8, 22, 18);
+        layout.Children.Add(buttons);
+        Content = layout;
     }
 }
