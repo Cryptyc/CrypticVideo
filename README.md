@@ -2467,3 +2467,145 @@ Existing texture tracking translates a contour; users refine its
 silhouette by editing individual vertex keys. For reliable edges,
 complex hair and motion-blurred details may require more detailed
 rotoscoping work in subsequent iterations.
+
+## Advanced Media Management (project format v14)
+
+The **Media Bin** now supports hierarchical bins, saved smart collections,
+per-asset tags/ratings/notes, metadata search, exact-content duplicate
+identification, and recovery of multiple missing files at once. These are
+project-local annotations: **organising, tagging and relinking do not move,
+rename, remove or modify source footage on disk**.
+
+### Organise imported footage
+
+- **+ Bin** creates a project-owned media folder. If a folder is selected
+  in the view selector, the new bin is created beneath it. Selecting a bin
+  shows assets in that bin and its descendant folders.
+- **Organize → Move selected to bin** moves the currently selected
+  media entries to any bin or to **Unsorted / root**. Ctrl-click items to
+  select multiple assets. **Organize** also renames or deletes the selected
+  bin; deleting rehomes its contents and immediate subfolders to the parent
+  instead of deleting footage. Folder IDs remain stable across rename.
+- Imports through **+ Import**, Explorer file drop, and direct Explorer-to-
+  timeline drop go into the selected folder when a folder view is active,
+  otherwise into the root. Importing the same exact file path twice is
+  still skipped. Moving an item between bins never changes its timeline
+  clips, media ID or source path.
+- Select one or multiple assets, then **Edit tags / rating / notes**.
+  Tags are comma-separated and case-insensitive for searching, ratings
+  are 0–5 stars, and notes are plain text. Multi-edit deliberately applies
+  the same values to every selected asset.
+
+### Find footage with live filters and saved collections
+
+The search field accepts words, quoted phrases and space-separated
+metadata conditions; all conditions must match:
+
+| Search | Matches |
+|---|---|
+| `tag:interview` | Tag matching “interview” |
+| `rating>=4` / `rating:3` | 4–5 stars / exactly 3 stars |
+| `type:video` / `type:audio` / `type:image` | Video / audio-only / still images |
+| `type:av` | Video with embedded audio |
+| `status:missing` / `status:online` | Offline / present sources |
+| `usage:used` / `usage:unused` | Referenced by any sequence / not on any timeline |
+| `width>=1920` / `fps>=50` / `duration>60` | Dimension, frame-rate and duration thresholds |
+| `path:camera_a` / `note:review` | Source directory or annotation |
+| `duplicates` | Exact byte-identical files after the duplicate scan |
+| `favorite` | Media rated at least four stars |
+
+Plain search words match file name, path, tags, notes, type and resolution.
+Additional condition examples: `rating<=2`, `height>=1080`,
+`duration<=15` and `usage:unused type:video`.
+
+**+ Smart** saves a named search query into the project. Its membership is
+evaluated whenever the bin refreshes; rating, notes, tags, availability,
+timeline usage and duplicate scan results remain live rather than being
+snapshotted. **Organize** edits a smart query, renames the collection or
+deletes its definition without affecting media. The view picker also
+provides All Media, Unsorted, Missing, Unused, Favorites, Duplicates,
+Video, Audio and Still Images as built-in smart views.
+
+### Find exact duplicates
+
+Choose **Find duplicates** to scan imported files. First the scanner
+groups files by byte length; only potential matches are SHA-256 hashed
+asynchronously with cancellation/progress. The scan compares **file bytes**,
+not names or approximate image similarity, so copied clips with renamed
+filenames are recognized. Files with different transcodes or colour
+corrections are not considered duplicates.
+
+Completed SHA-256 fingerprints are stored in the project and reused only
+while **source byte length and last-write timestamp** still match. If a
+source changes or is relinked, it must be hashed again. The **Exact
+duplicates** view shows only confirmed duplicates. Scanning and viewing
+never removes or merges media IDs; that protects cuts, multicam groups and
+nested sequences from accidental source replacement.
+
+### Recover missing or moved media
+
+Select a single orange/offline entry and use **Relink** to choose its new
+location. Or click **Find missing**, select a parent folder and let the
+editor search its subfolders for the original filenames. Folder discovery
+runs off the UI thread and can be cancelled. The search is bounded to
+100,000 files and ignores folder symlinks/reparse points.
+
+Candidates must match media stream types, frame dimensions/rate, and
+approximately match recorded duration while satisfying the latest source
+time referenced by any timeline. Only **unambiguous one-to-one matches**
+are offered for automatic recovery. Multiple equally valid candidates,
+files already attached to another online media ID and renamed source
+files are left for the manual **Relink** workflow. The editor asks for
+confirmation before applying the recovered paths.
+
+Relinking updates the **existing media ID**, preserving every reference,
+bin, tag, rating and note. Prepared media fingerprint hashes are cleared,
+and preview/thumbnail/proxy caches refresh as necessary. Only source
+references are changed; no files are moved or overwritten.
+
+### Project format / limits
+
+Version **v14** stores media bins, parent IDs, saved searches, tags, notes,
+ratings and safe file fingerprints, with validation against invalid
+folder trees, dangling folder references, duplicate IDs and malformed
+hash metadata. Existing formats **v1–v13 remain readable**; their sources
+appear in the Unsorted/root view without any annotations. Maximums:
+256 bins, 128 smart collections, 32 comma-separated tags per entry,
+0–5 stars, 4,000-character notes and 20,000 project media entries.
+
+### Manual acceptance checks
+
+1. Create nested Camera A / Day 1 and Camera B bins. Import media into
+   each, multi-select and move items, rename/delete a parent and verify
+   that media never disappears and its timeline source IDs are unchanged.
+2. Assign tags, rating and notes to several assets. Test keyword queries,
+   quoted phrases and combined conditions across folders, then save a
+   smart search. Update a tag or rating and verify live membership.
+3. Import two identical source files with different names and one
+   visually similar but re-encoded copy. Run duplicate analysis:
+   only the byte-identical files should appear. Cancel halfway through
+   and ensure no unverified hashes appear. Edit a source file and
+   verify a stale saved hash is not trusted.
+4. Save/reopen a v14 project and verify bins, hierarchy, saved smart
+   queries, all annotations and fingerprints. Load a v13 project and
+   verify its media, timeline clips, multicam references and effects.
+5. Move several project source files into a new directory, reopen the
+   project and use **Find missing**. Confirm one-to-one compatible paths
+   are recovered, metadata stays intact and timeline/audio playback
+   continues after a cache refresh.
+6. Test multiple same-basename files, a wrong-resolution replacement,
+   different frame rates, insufficient duration, a source already
+   imported under another ID and inaccessible directories. The
+   automatic relink must skip ambiguous/incompatible candidates.
+7. Test direct Explorer-to-timeline drops into an active folder,
+   importing files while a smart view is selected, media list drag/drop
+   onto the timeline, and adding selected footage after filtering.
+8. Repeat duplicate and relink scans on a slow drive, cancel during
+   processing, switch projects, and verify the UI remains interactive
+   and no stale scan result mutates another project.
+
+**Scope:** Smart collections are read-only saved searches, not physical
+file-system folders. Duplicate detection is exact SHA-256 content
+matching rather than perceptual video similarity. Media annotations
+are saved and autosaved as project changes; they do not alter metadata
+embedded in the source footage.

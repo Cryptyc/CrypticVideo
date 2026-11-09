@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 13;
+    public const int CurrentVersion = 14;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -45,6 +45,8 @@ internal static class ProjectFileService
             MediaInspectorSwapped = swapped,
             LeftDockWidth = Math.Clamp(leftWidth, 150, 5000),
             RightDockWidth = Math.Clamp(rightWidth, 150, 5000),
+            MediaBins = project.MediaBins.ToList(),
+            SmartCollections = project.SmartCollections.ToList(),
             Media = project.Media.Select(m => new MediaEntry
             {
                 Id = m.Id,
@@ -54,7 +56,11 @@ internal static class ProjectFileService
                 HasAudio = m.HasAudio,
                 Width = m.Width,
                 Height = m.Height,
-                FramesPerSecond = m.FramesPerSecond
+                FramesPerSecond = m.FramesPerSecond,
+                BinId = m.BinId, Tags = m.Tags, Rating = m.Rating,
+                Notes = m.Notes, ContentSha256 = m.ContentSha256,
+                FingerprintSize = m.FingerprintSize,
+                FingerprintWriteTicks = m.FingerprintWriteTicks
             }).ToList(),
             // The legacy top-level Clips field is retained for compatibility.
             // Version 5 stores the complete collection in Sequences instead.
@@ -192,8 +198,18 @@ internal static class ProjectFileService
                 HasAudio = item.HasAudio,
                 Width = item.Width,
                 Height = item.Height,
-                FramesPerSecond = item.FramesPerSecond
+                FramesPerSecond = item.FramesPerSecond,
+                BinId = item.BinId ?? "", Tags = item.Tags ?? "",
+                Rating = item.Rating, Notes = item.Notes ?? "",
+                ContentSha256 = item.ContentSha256 ?? "",
+                FingerprintSize = item.FingerprintSize,
+                FingerprintWriteTicks = item.FingerprintWriteTicks
             });
+        if (data.Version >= 14)
+        {
+            result.MediaBins.AddRange(data.MediaBins);
+            result.SmartCollections.AddRange(data.SmartCollections);
+        }
 
         if (data.Version >= 5)
         {
@@ -272,7 +288,7 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or CurrentVersion))
+        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or CurrentVersion))
             throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1–{CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
@@ -347,6 +363,12 @@ internal static class ProjectFileService
                 data.Markers.Count)
             throw new InvalidDataException("Invalid timeline markers or track locks.");
 
+        if (data.Version >= 14 &&
+            !MediaOrganization.IsValid(data.MediaBins, data.SmartCollections))
+            throw new InvalidDataException("Invalid media bins or saved smart collections.");
+        var folderIds = new HashSet<string>(
+            (data.MediaBins ?? new List<MediaBin>()).Select(bin => bin.Id),
+            StringComparer.Ordinal);
         var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var item in data.Media)
         {
@@ -355,7 +377,10 @@ internal static class ProjectFileService
                 !ValidPositive(item.DurationSeconds) ||
                 (!item.HasAudio && !item.HasVideo) ||
                 item.Width < 0 || item.Height < 0 ||
-                !ValidNonnegative(item.FramesPerSecond))
+                !ValidNonnegative(item.FramesPerSecond) ||
+                !MediaOrganization.IsValidAsset(item.BinId, item.Tags, item.Rating,
+                    item.Notes, item.ContentSha256, item.FingerprintSize,
+                    item.FingerprintWriteTicks, folderIds))
                 throw new InvalidDataException("Invalid or duplicated imported media entry.");
         }
 
@@ -603,6 +628,8 @@ internal sealed class ProjectFile
     public bool[] LockedTracks { get; set; } = new bool[5];
     public List<TimelineMarker> Markers { get; set; } = new();
     public List<MediaEntry> Media { get; set; } = new();
+    public List<MediaBin> MediaBins { get; set; } = new();
+    public List<MediaSmartCollection> SmartCollections { get; set; } = new();
     public List<ClipEntry> Clips { get; set; } = new();
     public string ActiveSequenceId { get; set; } = "";
     public List<SequenceEntry> Sequences { get; set; } = new();
@@ -634,6 +661,13 @@ internal sealed class MediaEntry
     public int Width { get; set; }
     public int Height { get; set; }
     public double FramesPerSecond { get; set; }
+    public string BinId { get; set; } = "";
+    public string Tags { get; set; } = "";
+    public int Rating { get; set; }
+    public string Notes { get; set; } = "";
+    public string ContentSha256 { get; set; } = "";
+    public long FingerprintSize { get; set; }
+    public long FingerprintWriteTicks { get; set; }
 }
 
 internal sealed class ClipEntry

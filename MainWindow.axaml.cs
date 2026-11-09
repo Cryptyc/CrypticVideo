@@ -227,6 +227,7 @@ public partial class MainWindow : Window
             _effectRefreshCancellation?.Cancel();
             _maskTrackingCancellation?.Cancel();
             _stabilizationCancellation?.Cancel();
+            _mediaOperationCancellation?.Cancel();
             CancelKeyColorPicker();
             CloseMulticamMonitor();
             _mixerRefreshCancellation?.Cancel();
@@ -437,7 +438,7 @@ public partial class MainWindow : Window
             SetStatus(recovered
                 ? $"Recovered autosave for {loaded.ProjectName}. Save to keep the recovered changes."
                 : missing.Length > 0
-                    ? $"Opened {loaded.ProjectName}: {missing.Length} media source(s) missing. Select an orange item and click Relink."
+                    ? $"Opened {loaded.ProjectName}: {missing.Length} source(s) missing. Use Find missing for a folder, or Relink an individual file."
                     : $"Opened project: {path}");
         }
         catch (Exception ex)
@@ -479,6 +480,7 @@ public partial class MainWindow : Window
             Timeline.Project = loaded;
             AttachProjectEvents(loaded);
             Timeline.ClearSelection();
+            ResetMediaManagement();
             _mediaSearch = "";
             if (_mediaSearchBox is not null) _mediaSearchBox.Text = "";
             _swapped = swapped;
@@ -566,7 +568,7 @@ public partial class MainWindow : Window
         if (missing.Length > 8) names += $"\n… plus {missing.Length - 8} other source(s)";
         await ShowMessageAsync("Missing media",
             $"{missing.Length} source file(s) are missing. Timeline edits and effects are retained.\n\n" +
-            names + "\n\nSelect a missing file in the Media Bin and click Relink to locate it.");
+            names + "\n\nUse Find missing to scan a replacement folder, or select an offline item and click Relink.");
     }
 
     private async void RelinkMedia_Click(object? sender, RoutedEventArgs e)
@@ -586,29 +588,27 @@ public partial class MainWindow : Window
         try
         {
             var probed = await FfmpegMediaService.ProbeAsync(path);
-            if (probed.HasVideo != original.HasVideo || probed.HasAudio != original.HasAudio)
-                throw new InvalidDataException("The replacement has different audio/video streams.");
-
-            var longestUsed = _project.Clips.Where(c => c.MediaId == original.Id)
+            // Include every inactive sequence and multicam reference when
+            // validating replacements; keep the original stable media ID,
+            // bin, tags, rating and notes.
+            var longestUsed = _project.Sequences.SelectMany(s => s.Clips)
+                .Where(c => c.MediaId == original.Id)
                 .Select(c => c.SourceIn + c.Duration).DefaultIfEmpty(0).Max();
-            if (probed.DurationSeconds + 0.001 < longestUsed)
-                throw new InvalidDataException("Replacement media is shorter than the timeline clip(s) require.");
-
+            if (!MediaLibraryService.IsSuitableReplacement(original,
+                    probed, longestUsed))
+                throw new InvalidDataException(
+                    "The replacement has incompatible streams, dimensions, " +
+                    "frame rate or insufficient duration for an existing edit.");
+            if (_project.Media.Any(asset => asset.Id != original.Id &&
+                string.Equals(asset.FilePath, path, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException(
+                    "This replacement file is already imported under another media ID.");
             var index = _project.Media.IndexOf(original);
             if (index < 0) return;
-            var updated = new MediaAsset
-            {
-                Id = original.Id,
-                FilePath = path,
-                DurationSeconds = probed.DurationSeconds,
-                HasVideo = probed.HasVideo,
-                HasAudio = probed.HasAudio,
-                Width = probed.Width,
-                Height = probed.Height,
-                FramesPerSecond = probed.FramesPerSecond
-            };
+            var updated = MediaLibraryService.WithRelinkedFile(original, probed);
             _project.Media[index] = updated;
             _timelineMediaCache.Clear();
+            _stillCache.Clear();
             Timeline.Refresh();
             if (_mediaList is not null) _mediaList.SelectedItem = updated;
             QueueStillPreview();
@@ -988,86 +988,10 @@ public partial class MainWindow : Window
         };
     }
 
-    private Control BuildMediaPanel()
-    {
-        var root = new Grid { RowDefinitions = new RowDefinitions("52,38,*,75") };
-        var search = new TextBox { Watermark = "Search imported media…", Margin = new Thickness(11, 10, 11, 5), FontSize = 12 };
-        _mediaSearchBox = search;
-        search.TextChanged += (_, _) => RefreshMediaBin(search.Text);
-        var info = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(13, 8) };
-        info.Children.Add(new TextBlock { Text = "DROP EXPLORER FILES HERE", FontWeight = FontWeight.SemiBold, FontSize = 9, Foreground = Brush.Parse("#A8B8CF") });
-        _mediaCount = new TextBlock { FontSize = 10, Foreground = Brush.Parse("#A8B8CF") };
-        Grid.SetColumn(_mediaCount, 1); info.Children.Add(_mediaCount);
+    private Control BuildMediaPanel() => BuildAdvancedMediaPanel();
 
-        _mediaList = new ListBox { Margin = new Thickness(8, 1) };
-        _mediaList.ItemTemplate = new FuncDataTemplate<MediaAsset>((asset, _) =>
-        {
-            if (asset is null) return new TextBlock { Text = "(unknown media)" };
-            var label = new TextBlock
-            {
-                Text = asset.Name + (asset.IsMissing ? "  [MISSING]" : ""), FontSize = 12,
-                FontWeight = FontWeight.SemiBold,
-                Foreground = Brush.Parse(asset.IsMissing ? "#F6AC86" : "#DCE4F2"), TextTrimming = TextTrimming.CharacterEllipsis
-            };
-            var meta = new TextBlock
-            {
-                Text = asset.IsMissing ? "SOURCE OFFLINE — SELECT AND CLICK RELINK" :
-                       asset.IsStillImage ? "STILL GRAPHIC  •  DRAG TO VIDEO TRACK" :
-                       $"{(asset.HasVideo ? "VIDEO" : "AUDIO")}  •  {asset.DurationSeconds:0.00}s  •  DRAG TO TIMELINE",
-                FontSize = 9, Foreground = Brush.Parse("#ABBBD3")
-            };
-            var content = new Border
-            {
-                Background = Brush.Parse("#1D2431"), CornerRadius = new CornerRadius(5),
-                Padding = new Thickness(8, 7), Margin = new Thickness(0, 2),
-                Child = new StackPanel { Spacing = 3, Children = { label, meta } }
-            };
-            content.PointerPressed += (_, e) => MediaPointerPressed(asset, content, e);
-            content.PointerMoved += (_, e) => MediaPointerMoved(asset, content, e);
-            content.PointerReleased += (_, _) => ResetMediaDrag();
-            return content;
-        });
-        _mediaList.DoubleTapped += (_, _) => AddSelectedMediaToTimeline();
-        var foot = new StackPanel { Spacing = 3, Margin = new Thickness(10, 4) };
-        var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
-        var title = new Button { Content = "+ Title" };
-        title.Click += (_, _) => AddTitleToTimeline(false);
-        var lowerThird = new Button { Content = "+ Lower third" };
-        lowerThird.Click += (_, _) => AddTitleToTimeline(true);
-        titleRow.Children.Add(title);
-        titleRow.Children.Add(lowerThird);
-        foot.Children.Add(titleRow);
-
-        var mediaRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
-        var import = new Button { Content = "+ Import" }; import.Click += Import_Click;
-        var relink = new Button { Content = "Relink" }; relink.Click += RelinkMedia_Click;
-        var add = new Button { Content = "Add" }; add.Click += (_, _) => AddSelectedMediaToTimeline();
-        mediaRow.Children.Add(import);
-        mediaRow.Children.Add(relink);
-        mediaRow.Children.Add(add);
-        foot.Children.Add(mediaRow);
-        Grid.SetRow(info, 1); Grid.SetRow(_mediaList, 2); Grid.SetRow(foot, 3);
-        root.Children.Add(search); root.Children.Add(info); root.Children.Add(_mediaList); root.Children.Add(foot);
-        DragDrop.SetAllowDrop(root, true);
-        DragDrop.AddDragOverHandler(root, ExplorerDragOver);
-        DragDrop.AddDragLeaveHandler(root, (_, _) => SetExplorerDropHighlight(false));
-        DragDrop.AddDropHandler(root, ExplorerDrop);
-        _mediaDropFrame = PanelFrame("media", root);
-        RefreshMediaBin();
-        return _mediaDropFrame;
-    }
-
-    private void RefreshMediaBin(string? filter = null)
-    {
-        if (_mediaList is null) return;
-        _mediaSearch = filter ?? _mediaSearch;
-        var selected = _mediaList.SelectedItem;
-        _mediaList.ItemsSource = _project.Media
-            .Where(m => m.Name.Contains(_mediaSearch, StringComparison.OrdinalIgnoreCase)).ToList();
-        if (selected is MediaAsset item && _project.Media.Contains(item))
-            _mediaList.SelectedItem = item;
-        if (_mediaCount is not null) _mediaCount.Text = $"{_project.Media.Count} ASSETS";
-    }
+    private void RefreshMediaBin(string? filter = null) =>
+        RefreshAdvancedMediaBin(filter);
 
     private void AddSelectedMediaToTimeline()
     {
@@ -2128,6 +2052,7 @@ public partial class MainWindow : Window
                     SetStatus($"Importing {Path.GetFileName(path)}…");
                     var asset = await FfmpegMediaService.ProbeAsync(path);
                     if (_closing) break;
+                    asset.BinId = SelectedImportBinId();
                     _project.AddImportedMedia(asset);
                     imported++;
                 }
