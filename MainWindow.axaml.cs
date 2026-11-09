@@ -1100,6 +1100,9 @@ public partial class MainWindow : Window
         var previewSurface = new Grid { Background = Brush.Parse("#080A0E") };
         previewSurface.Children.Add(_viewerImage);
         previewSurface.Children.Add(_previewPlaceholder);
+        _maskOverlay = new MaskOverlay();
+        ConfigureMaskOverlay();
+        previewSurface.Children.Add(_maskOverlay);
         var preview = new Border
         {
             Background = Brush.Parse("#080A0E"), Margin = new Thickness(12, 12, 12, 0),
@@ -1191,6 +1194,7 @@ public partial class MainWindow : Window
         // Visible for both video and audio clips; all effects are
         // independently reorderable and maintain stable per-instance IDs.
         body.Children.Add(BuildStackEffectsPanel());
+        body.Children.Add(BuildMaskPanel());
 
         _videoEffectsSection = new StackPanel { Spacing = 10 };
         _videoEffectsSection.Children.Add(SectionTitle("VIDEO TRANSFORM"));
@@ -1925,6 +1929,7 @@ public partial class MainWindow : Window
             SyncColorGradeControls(clip);
             SyncColorWorkspaceControls(clip);
             SyncStackEffects(clip);
+            SyncMaskPanel(clip);
             if (_videoTransitionPicker is not null)
                 _videoTransitionPicker.SelectedIndex = (int)(clip?.VideoTransition ?? VideoTransitionKind.None);
             if (_audioTransitionPicker is not null)
