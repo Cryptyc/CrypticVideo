@@ -331,12 +331,15 @@ internal sealed class TimelineState
 
     public void Restore(EditorProject project)
     {
-        project.Clips.Clear();
-        foreach (var clip in Clips) project.Clips.Add(clip.Restore());
+        // Restore row metadata before raising collection-change callbacks.
+        // Undoing a deletion may reintroduce clips on indices that did not
+        // exist in the current (smaller) track layout.
         project.ActiveSequence.Tracks = Tracks.ToList();
         project.AudioTracks = AudioTracks.ToArray();
         project.MasterAudio = MasterAudio;
         project.LockedTracks = LockedTracks.ToArray();
+        project.Clips.Clear();
+        foreach (var clip in Clips) project.Clips.Add(clip.Restore());
         project.Markers.Clear();
         project.Markers.AddRange(Markers);
     }

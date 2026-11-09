@@ -24,6 +24,15 @@ public partial class MainWindow
         _panels["inspector"] = BuildInspectorPanel();
         _panels["audio"] = BuildAudioWorkspacePanel();
         _panels["audio-analysis"] = BuildAudioAnalysisPanel();
+        // Floating docks own their controls separately from the three
+        // regular presenters. Replace that content as well; otherwise a
+        // floated audio console keeps stale channel strips after a reorder.
+        foreach (var key in new[] { "inspector", "audio", "audio-analysis" })
+        {
+            if (!_floating.TryGetValue(key, out var window)) continue;
+            window.Content = null;
+            window.Content = _panels[key];
+        }
         DockAll();
     }
 

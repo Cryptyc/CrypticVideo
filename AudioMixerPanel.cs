@@ -64,7 +64,7 @@ public partial class MainWindow
                 (s, v) => s with { NoiseReductionEnabled = v }));
             content.Children.Add(TrackSlider(track, "Noise reduction", 0, 30, "dB",
                 s => s.NoiseReductionDb, (s, v) => s with { NoiseReductionDb = v }));
-            if (track == _project.FirstAudioTrack)
+            if (_project.Tracks[track].Kind == TimelineTrackKind.Audio)
             {
                 content.Children.Add(SectionTitle("DUCK FROM ANOTHER AUDIO TRACK"));
                 content.Children.Add(TrackSwitch(track, "Enable sidechain ducking",
@@ -281,6 +281,15 @@ public partial class MainWindow
         }
         if (after == before) return;
         BeginEffectEdit();
+        if (after.DuckingEnabled && !before.DuckingEnabled)
+        {
+            // One sidechain target at a time. Keep the old dialogue/music
+            // semantics, but allow any audio lane to become the target.
+            for (var i = _project.FirstAudioTrack; i < _project.Tracks.Count; i++)
+                if (i != track && _project.AudioTracks[i].DuckingEnabled)
+                    _project.AudioTracks[i] =
+                        _project.AudioTracks[i] with { DuckingEnabled = false };
+        }
         _project.AudioTracks[track] = after;
         MarkDirty();
         Timeline.InvalidateVisual();
