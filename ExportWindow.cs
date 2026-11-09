@@ -6,6 +6,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
+using CrypticVideo.Models;
 using CrypticVideo.Services;
 
 namespace CrypticVideo;
