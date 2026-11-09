@@ -214,36 +214,42 @@ internal static class MediaLibraryService
         var wanted = missing.GroupBy(asset => asset.Name,
             StringComparer.OrdinalIgnoreCase).ToDictionary(group => group.Key,
                 group => group.ToArray(), StringComparer.OrdinalIgnoreCase);
-        var paths = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
-        var pending = new Stack<string>();
-        pending.Push(folder);
-        var enumerated = 0;
-        while (pending.Count > 0)
+        // Do not recursively enumerate folders on the Avalonia UI thread.
+        // Slow network drives and large footage trees must remain cancellable.
+        var paths = await Task.Run(() =>
         {
-            token.ThrowIfCancellationRequested();
-            var dir = pending.Pop();
-            try
+            var found = new Dictionary<string, List<string>>(
+                StringComparer.OrdinalIgnoreCase);
+            var pending = new Stack<string>();
+            pending.Push(folder);
+            var enumerated = 0;
+            while (pending.Count > 0)
             {
-                foreach (var path in Directory.EnumerateFiles(dir))
+                token.ThrowIfCancellationRequested();
+                var dir = pending.Pop();
+                try
                 {
-                    if (++enumerated > 100000)
-                        throw new InvalidOperationException(
-                            "Folder contains over 100,000 files. Choose a narrower folder.");
-                    var name = Path.GetFileName(path);
-                    if (!wanted.ContainsKey(name)) continue;
-                    if (!paths.TryGetValue(name, out var matches))
-                        paths[name] = matches = new List<string>();
-                    if (matches.Count < 10) matches.Add(path);
+                    foreach (var path in Directory.EnumerateFiles(dir))
+                    {
+                        if (++enumerated > 100000)
+                            throw new InvalidOperationException(
+                                "Folder contains over 100,000 files. " +
+                                "Choose a narrower folder.");
+                        var name = Path.GetFileName(path);
+                        if (!wanted.ContainsKey(name)) continue;
+                        if (!found.TryGetValue(name, out var matches))
+                            found[name] = matches = new List<string>();
+                        if (matches.Count < 10) matches.Add(path);
+                    }
+                    foreach (var next in Directory.EnumerateDirectories(dir))
+                        if ((File.GetAttributes(next) & FileAttributes.ReparsePoint) == 0)
+                            pending.Push(next);
                 }
-                foreach (var next in Directory.EnumerateDirectories(dir))
-                {
-                    if ((File.GetAttributes(next) & FileAttributes.ReparsePoint) == 0)
-                        pending.Push(next);
-                }
+                catch (UnauthorizedAccessException) { }
+                catch (IOException) { }
             }
-            catch (UnauthorizedAccessException) { }
-            catch (IOException) { }
-        }
+            return found;
+        }, token);
         var suggestions = new List<MediaRelinkSuggestion>();
         var completed = 0;
         foreach (var source in missing)
@@ -260,7 +266,8 @@ internal static class MediaLibraryService
                 {
                     var probe = await FfmpegMediaService.ProbeAsync(path, token);
                     if (!IsSuitableReplacement(source, probe,
-                            maxSourceEnd.GetValueOrDefault(source.Id)))
+                            maxSourceEnd.GetValueOrDefault(source.Id),
+                            strictDuration: true))
                         continue;
                     valid.Add(new MediaRelinkSuggestion(source.Id, path, probe));
                 }
@@ -276,7 +283,7 @@ internal static class MediaLibraryService
     }
 
     public static bool IsSuitableReplacement(MediaAsset original, MediaAsset probe,
-        double requiredEnd)
+        double requiredEnd, bool strictDuration = false)
     {
         if (probe.HasVideo != original.HasVideo ||
             probe.HasAudio != original.HasAudio ||
@@ -289,6 +296,10 @@ internal static class MediaLibraryService
             Math.Abs(original.FramesPerSecond - probe.FramesPerSecond) > .1)
             return false;
         if (original.IsStillImage != probe.IsStillImage)
+            return false;
+        if (strictDuration && !original.IsStillImage &&
+            Math.Abs(original.DurationSeconds - probe.DurationSeconds) >
+                Math.Max(.5, original.DurationSeconds * .01))
             return false;
         return true;
     }

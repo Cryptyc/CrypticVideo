@@ -288,6 +288,7 @@ public partial class MainWindow
         var found = MediaLibraryService.Filter(_project, media, filter, duplicates)
             .OrderBy(asset => asset.Name, StringComparer.OrdinalIgnoreCase)
             .ToArray();
+        _mediaList.SelectedItems?.Clear();
         _mediaList.ItemsSource = found;
         // A multi-selection is not preserved across replacement ItemsSource
         // assignments by Avalonia; restore by stable asset IDs.
@@ -740,12 +741,23 @@ public partial class MainWindow
                 meter.Value = Math.Clamp(update.Completed, 0, meter.Maximum);
                 status.Text = update.Detail;
             });
-            var suggestions = await MediaLibraryService.FindRelinksAsync(
+            var candidates = await MediaLibraryService.FindRelinksAsync(
                 missing, root, required, progress, cts.Token);
             cts.Token.ThrowIfCancellationRequested();
             if (!ReferenceEquals(project, _project)) return;
+            // Never map two old media IDs to the same recovered file, or
+            // auto-select a path already attached to another online asset.
+            var suggestions = candidates.GroupBy(s => s.Path,
+                    StringComparer.OrdinalIgnoreCase)
+                .Where(group => group.Count() == 1)
+                .Select(group => group.Single())
+                .Where(s => !project.Media.Any(asset => asset.Id != s.AssetId &&
+                    !asset.IsMissing &&
+                    string.Equals(asset.FilePath, s.Path,
+                        StringComparison.OrdinalIgnoreCase)))
+                .ToArray();
             dialog.Close();
-            if (suggestions.Count == 0)
+            if (suggestions.Length == 0)
             {
                 SetStatus("No unambiguous, stream-compatible missing sources were found.");
                 return;
