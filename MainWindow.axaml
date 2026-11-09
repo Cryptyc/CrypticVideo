@@ -49,6 +49,8 @@
           <Menu Background="Transparent" VerticalAlignment="Center">
             <MenuItem Header="Options">
               <MenuItem Header="Preferences…" Click="Options_Click"/>
+              <Separator/>
+              <MenuItem Header="Clear preview render cache" Click="ClearRenderCache_Click"/>
             </MenuItem>
           </Menu>
           <Button Classes="ghost" Content="View" Click="ViewMenu_Click"/>

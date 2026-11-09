@@ -1940,10 +1940,9 @@ not sample-accurate synchronized editing playback.
   running native decoder and advanced caching should replace this later.
 - Timeline thumbnails and waveforms are generated asynchronously; previews may
   initially be empty during decoding and use a bounded in-memory cache.
-- Zero-copy GPU compositing (without per-layer GPU upload/download),
-  background full-composite pre-rendering, and fully state-preserving audio
-  filters across decoder window boundaries remain future performance milestones.
-  Source proxies are available
+- Zero-copy GPU compositing (without per-layer GPU upload/download)
+  and fully state-preserving audio filters across decoder window boundaries
+  remain future performance milestones. Source proxies are available
   for high-resolution footage.
 
 ## Verification
@@ -2064,3 +2063,76 @@ CPU-based unless a compatible CUDA GPU is also available. Image transfer
 costs can make a simple two-layer 720p preview slower, so the gain is
 workload-dependent. Full zero-copy GPU decoding, effects and presentation
 remain future work.
+
+
+## Background rendering & smart preview cache
+
+**Background rendering is enabled by default** and uses a bounded, disposable
+disk cache at `%LOCALAPPDATA%\\CrypticVideo\\render-cache`. The editor
+composites six-second (180-frame) sections with the **same video filter graph
+as live preview** and encodes them as lossless BGRA FFV1/Matroska files. A
+single low-priority FFmpeg worker renders the section under the playhead,
+then the next seven sections and two behind; it reranks work on seeks and
+edits. Work planning and content hashing run off the UI thread.
+
+While playing, the video worker decodes complete cached sections directly
+into the existing bounded BGRA frame queue and preserves the audio device's
+continuous PCM clock. Scrubbing uses cached frames when the entire requested
+burst is present. Otherwise the existing hardware-assisted or CPU FFmpeg
+compositor works normally. The monitor status explicitly reports when
+**lossless cached preview** is in use.
+
+A cache key includes the exact sliced visual filter graph (ordered layers,
+effects, fades, masks, positions and keyframes), input source offsets, proxy
+choice, file length and file modification timestamp. A change to one clip
+invalidates **only tiles whose rendered result changed**, not the whole
+project; previously rendered unchanged sections can be reused even after
+restarting CrypticVideo. Audio is never cached here: the normal audio mixer
+continues operating on originals.
+
+- **Timeline ruler:** green bars = fully cached; amber = rendering;
+  muted blue = scheduled; red = a failed cache tile. The UI shows the
+  recently visited, locally planned sections rather than scanning an
+  entire multihour project just to draw the ruler.
+- **Preview monitor:** click **Cache** to enable/disable reuse. The status
+  shows ready/planned tiles in the current working area.
+- **Options → Preferences:** choose background rendering and a 512 MB,
+  2 GB (default), or 8 GB disk budget. Old completed tiles are pruned by
+  least-recent use once the budget is exceeded.
+- **Options → Clear preview render cache:** cancels background work and
+  deletes disposable cache files. Original media, project and final export
+  remain untouched.
+- Partial renders use unique temporary files and are never marked ready.
+  Failed cache reads are evicted automatically, then playback falls back
+  to normal live compositing without aborting the edit session.
+
+### Manual acceptance checks
+
+1. Load a multi-layer sequence with stacked effects, masks, fades and
+   keyframes. Leave the playhead parked. The ruler should show amber,
+   then green bars near the playhead; reopening the project should
+   rediscover valid disk-cached tiles.
+2. Play through green and uncached regions, checking both continuous audio
+   and exact visual transitions. The monitor should identify cached
+   playback when applicable. Scrub and frame-step within a green tile.
+3. Change an effect in the middle of the timeline: only overlapping tiles
+   should need rendering again. Undo the edit and confirm the previous
+   completed tiles are immediately reusable. Repeat with relinked media
+   and switching proxy Auto/Off.
+4. Seek rapidly across several regions while background rendering is
+   active. Rendering should reprioritize the new playhead; no stale frame
+   or old project should replace the live viewer.
+5. Switch Cache Off and compare the visual result against Cache On, with
+   CUDA GPU Auto and GPU Off. Cached playback should never require a
+   working GPU or an available original media decoder at read time.
+6. Set the cache budget to 512 MB and render enough footage to exceed
+   it. Confirm oldest completed files are pruned and no project files
+   are removed. Clear the cache during rendering and after playback.
+7. Cancel background work by switching projects, disabling caching, or
+   closing CrypticVideo. Reopen, check partial files were never used,
+   and ensure exports still render at their requested original resolution.
+
+**Scope:** Cached preview is still 960×540 at 30 fps; it does not replace
+high-resolution export, build a full-resolution render cache, or accelerate
+audio processing. Lossless FFV1 takes disk space and some background CPU
+time; for simple single-clip edits, live decoding may already be faster.

@@ -32,6 +32,10 @@ public partial class TimelineView : Control
     private readonly IBrush _keyframeBrush = Brush.Parse("#FDD36C");
     private readonly IBrush _fadeBrush = Brush.Parse("#44577EAA");
     private readonly IBrush _fadeHandleBrush = Brush.Parse("#A3C9FF");
+    private readonly IBrush _cacheReady = Brush.Parse("#55D3A5");
+    private readonly IBrush _cacheRendering = Brush.Parse("#E0B95D");
+    private readonly IBrush _cacheQueued = Brush.Parse("#526680");
+    private readonly IBrush _cacheFailed = Brush.Parse("#BE6874");
     private double _viewportLeft;
     private double _viewportWidth = 1200;
     private const double TrimHandlePixels = 10;
@@ -58,6 +62,8 @@ public partial class TimelineView : Control
     internal TimelineMediaCache? MediaCache { get; set; }
     internal Func<MediaAsset, string?>? ProxyVideoLookup { get; set; }
     internal TimelineThumbnailMode ThumbnailMode { get; set; } = TimelineThumbnailMode.FirstFrame;
+    internal IReadOnlyList<PreviewCacheRange> PreviewCacheRanges { get; set; } =
+        Array.Empty<PreviewCacheRange>();
     public string? SelectedClipId { get; private set; }
     public IReadOnlyCollection<string> SelectedClipIds => _selected;
     public bool SnappingEnabled { get; set; } = true;
@@ -366,6 +372,23 @@ public partial class TimelineView : Control
         }
 
         DrawMarkers(context, viewLeft, viewRight);
+        // Thin coloured render-status bar below the time ruler: cached,
+        // rendering, queued or failed tiles. Only paint the visible viewport.
+        foreach (var tile in PreviewCacheRanges)
+        {
+            var x0 = Math.Max(HeaderWidth, XAt(tile.Start));
+            var x1 = Math.Min(Bounds.Width, XAt(tile.End));
+            if (x1 <= viewLeft || x0 >= viewRight || x1 <= x0) continue;
+            var brush = tile.State switch
+            {
+                PreviewCacheState.Ready => _cacheReady,
+                PreviewCacheState.Rendering => _cacheRendering,
+                PreviewCacheState.Failed => _cacheFailed,
+                _ => _cacheQueued
+            };
+            context.FillRectangle(brush,
+                new Rect(x0, RulerHeight - 5, Math.Max(1, x1 - x0), 4));
+        }
         var px = XAt(Project.PlayheadSeconds);
         if (px >= HeaderWidth && px <= Bounds.Width)
         {

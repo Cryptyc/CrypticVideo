@@ -23,8 +23,20 @@ public partial class MainWindow
         }
 
         var thumbnailsChanged = updated.Thumbnails != _editorSettings.Thumbnails;
+        var cacheModeChanged = updated.BackgroundRenderEnabled != _editorSettings.BackgroundRenderEnabled;
         _editorSettings = updated;
         Timeline.ThumbnailMode = updated.Thumbnails;
+        CancelRenderCachePlanning();
+        _renderCache.Configure(updated.BackgroundRenderEnabled,
+            updated.RenderCacheMegabytes);
+        UpdateRenderCacheButton();
+        RequestRenderCacheSchedule();
+        if (cacheModeChanged && _playingRequested)
+        {
+            _activePlaybackGeneration = -1;
+            _compositePlayer.Stop();
+            PlayCurrentSegment();
+        }
         if (thumbnailsChanged)
         {
             // Discard queued filmstrip decodes immediately. Otherwise they

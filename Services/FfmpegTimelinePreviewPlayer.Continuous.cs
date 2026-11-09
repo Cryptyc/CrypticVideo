@@ -228,8 +228,32 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             while (!token.IsCancellationRequested &&
                    position < sequence.DurationSeconds - .25 / Fps)
             {
+                // Cached tiles are frame-accurate, lossless FFV1. Prefer
+                // them to rebuilding FFmpeg's full multi-input effect graph.
+                // Failed cache reads invalidate the tile and resume live.
+                if (RenderCache is { } cache &&
+                    cache.TryGet(sequence, position, out var segment,
+                        out var frameOffset) && segment is not null)
+                {
+                    var frames = Math.Min(segment.FrameCount - frameOffset,
+                        Math.Max(1, (int)Math.Ceiling(
+                            (sequence.DurationSeconds - position) * Fps - .0001)));
+                    var played = await ProduceCachedFramesAsync(cache,
+                        segment, frameOffset, position, frames, generation,
+                        writer, token);
+                    if (played > 0)
+                        position = Math.Round((position + played / (double)Fps)
+                            * Fps) / Fps;
+                    if (played == frames) continue;
+                    // Any usable prefix was already sent to the audio-clock
+                    // queue; pick up at exactly the next uncached frame.
+                }
+
                 var windowSeconds = TimelinePreviewGraph.VideoWindowSeconds(
                     sequence, position);
+                if (RenderCache is { } ahead)
+                    windowSeconds = ahead.SecondsUntilNextReady(
+                        sequence, position, windowSeconds);
                 var window = TimelinePreviewGraph.Slice(sequence, position,
                     windowSeconds);
                 var expectedFrames = Math.Max(1,
