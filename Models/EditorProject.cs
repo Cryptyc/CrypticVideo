@@ -163,6 +163,12 @@ public enum VideoTransitionKind
     FadeThroughBlack
 }
 
+/// <summary>
+/// Automation points in SEQUENCE time (not clip-local time). A new immutable
+/// collection is used for each edit, so timeline undo snapshots remain safe.
+/// </summary>
+public sealed record AudioAutomationPoint(double Time, double Value);
+
 /// <summary>Immutable, non-destructive channel strip for a timeline track.</summary>
 public sealed record AudioTrackSettings(
     bool Mute = false,
@@ -176,13 +182,25 @@ public sealed record AudioTrackSettings(
     double CompressorThresholdDb = -18,
     double CompressorRatio = 3,
     bool NoiseReductionEnabled = false,
-    double NoiseReductionDb = 12);
+    double NoiseReductionDb = 12,
+    IReadOnlyList<AudioAutomationPoint>? GainAutomation = null,
+    IReadOnlyList<AudioAutomationPoint>? PanAutomation = null,
+    // Music on A2 (track 3) is reduced when A1 (track 4) has dialogue.
+    // The sidechain is routed after each track's EQ/compression.
+    bool DuckingEnabled = false,
+    double DuckThresholdDb = -32,
+    double DuckRatio = 6,
+    double DuckAttackMs = 80,
+    double DuckReleaseMs = 450);
 
-/// <summary>Master fader and optional true-audio-path peak limiter.</summary>
+/// <summary>Master bus: the same loudness target is used for preview/export.</summary>
 public sealed record MasterAudioSettings(
     double GainDb = 0,
     bool LimiterEnabled = true,
-    double LimiterCeilingDb = -1);
+    double LimiterCeilingDb = -1,
+    bool LoudnessNormalizeEnabled = false,
+    double TargetLufs = -16,
+    double TruePeakDb = -1.5);
 
 public enum AudioTransitionKind
 {
