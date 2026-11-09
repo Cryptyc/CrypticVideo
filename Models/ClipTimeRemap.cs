@@ -144,7 +144,7 @@ public sealed record ClipTimeRemap(
             .OrderBy(p => p.Time).ToArray();
         if (points.Length > MaximumPoints || points[0].Time != 0)
             return this;
-        return this with { Points = points, Enabled = true };
+        return this with { Points = points, Enabled = true, Freeze = false };
     }
 
     public ClipTimeRemap RemovePoint(double absoluteTime)

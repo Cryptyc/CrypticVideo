@@ -22,6 +22,7 @@ internal sealed class SpeedRampCurveEditor : Control
     public TimelineClip? EditedClip { get; set; }
     public int FrameRate { get; set; } = 30;
     public double PlayheadTime { get; set; }
+    public double SourceDurationSeconds { get; set; } = double.PositiveInfinity;
     public event Action? EditStarting;
     public event Action? Edited;
     public event Action? EditCompleted;
@@ -202,9 +203,10 @@ internal sealed class SpeedRampCurveEditor : Control
                 ? new SpeedRampPoint(absolute, speed) : point)
             .OrderBy(point => point.Time).ToArray();
         var updated = remap with { Enabled = true, Points = changed };
-        if (!ClipTimeRemap.IsValid(updated) ||
-            updated.SourceRange(clip.SourceIn, clip.Duration).Minimum < -.001)
-            return;
+        if (!ClipTimeRemap.IsValid(updated)) return;
+        var span = updated.SourceRange(clip.SourceIn, clip.Duration);
+        if (span.Minimum < -.001 ||
+            span.Maximum > SourceDurationSeconds + .03) return;
         clip.TimeRemap = updated;
         _drag = changed.First(p => Math.Abs(p.Time - absolute) < .0001);
         _changed = true;

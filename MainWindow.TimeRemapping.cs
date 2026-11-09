@@ -41,7 +41,7 @@ public partial class MainWindow
             ChangeClipTimeRemap(settings => settings with
             {
                 Enabled = _timeRemapEnabled.IsChecked == true
-            });
+            }, preserveSourceSpan: true);
         };
         panel.Children.Add(_timeRemapEnabled);
 
@@ -182,7 +182,12 @@ public partial class MainWindow
                 // The normal EditHistory captures valid graph transactions.
                 CancelInvalidSpeedGraphEdit();
             }
-            else CommitEdit();
+            else
+            {
+                if (!SynchronizeLinkedSpeedGraph(clip!))
+                    CancelInvalidSpeedGraphEdit();
+                else CommitEdit();
+            }
             UpdateInspector();
         };
         _timeRemapGraph.SeekRequested += SeekTo;
@@ -310,6 +315,8 @@ public partial class MainWindow
             _timeRemapGraph.EditedClip = clip;
             _timeRemapGraph.PlayheadTime = _project.PlayheadSeconds;
             _timeRemapGraph.FrameRate = _project.FrameRate;
+            _timeRemapGraph.SourceDurationSeconds =
+                _project.Media.First(m => m.Id == clip.MediaId).DurationSeconds;
             _timeRemapGraph.IsEnabled = !_project.LockedTracks[clip.TrackIndex];
             _timeRemapGraph.InvalidateVisual();
         }
@@ -370,7 +377,9 @@ public partial class MainWindow
             }
             else if (preserveSourceSpan)
             {
-                var consumed = oldRange.Maximum - oldRange.Minimum;
+                var consumed = target.TimeRemap.Enabled && target.TimeRemap.Freeze
+                    ? target.Duration
+                    : oldRange.Maximum - oldRange.Minimum;
                 anchor = next.Reverse ? oldRange.Maximum : oldRange.Minimum;
                 duration = next.Enabled && !next.Freeze
                     ? next.DurationForTravel(consumed) : consumed;
@@ -513,6 +522,32 @@ public partial class MainWindow
         UpdateInspector();
         SetStatus($"Fitted clip to source: {unchanged:0.##}s → " +
             $"{targetLength:0.##}s.");
+    }
+
+    private bool SynchronizeLinkedSpeedGraph(TimelineClip selected)
+    {
+        if (string.IsNullOrEmpty(selected.LinkGroupId)) return true;
+        var partners = TimeRemapTargets(selected)
+            .Where(c => c.Id != selected.Id).ToArray();
+        foreach (var partner in partners)
+        {
+            if (!TimeRemapEligible(partner) ||
+                _project.LockedTracks[partner.TrackIndex])
+                return false;
+            var asset = _project.Media.First(m => m.Id == partner.MediaId);
+            var bounds = selected.TimeRemap.SourceRange(
+                partner.SourceIn, partner.Duration);
+            if (bounds.Minimum < -.0001 ||
+                bounds.Maximum > asset.DurationSeconds + .03)
+            {
+                SetStatus("Linked audio/video does not contain enough source " +
+                    "material for this speed curve.");
+                return false;
+            }
+        }
+        foreach (var partner in partners)
+            partner.TimeRemap = selected.TimeRemap.DeepCopy();
+        return true;
     }
 
     private void CancelInvalidSpeedGraphEdit()
