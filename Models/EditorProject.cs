@@ -866,7 +866,7 @@ public sealed class EditorProject
         if (clip is null || time <= clip.Start + 0.05 || time >= clip.Start + clip.Duration - 0.05) return false;
         if (LockedTracks[clip.TrackIndex]) return false;
         var offset = time - clip.Start;
-        var right = clip.Copy(time, clip.Duration - offset, clip.SourceIn + offset);
+        var right = clip.CopyTrimmed(time, clip.Duration - offset, offset);
         right.KeepKeyframesInRange(offset, clip.Duration);
         clip.KeepKeyframesInRange(0, offset);
         clip.Duration = offset;

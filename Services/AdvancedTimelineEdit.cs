@@ -177,7 +177,8 @@ internal sealed class AdvancedTimelineEdit
 
         // Reject changes that would silently detach linked partners or touch
         // a locked track, including downstream ripple followers and neighbors.
-        if (all.Values.Any(b => project.LockedTracks[b.Clip.TrackIndex]))
+        if (all.Values.Any(b => project.LockedTracks[b.Clip.TrackIndex] ||
+            b.Clip.TimeRemap.Enabled))
             return null;
         foreach (var entry in all.Values)
         {
