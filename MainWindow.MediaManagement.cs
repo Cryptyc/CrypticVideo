@@ -409,7 +409,7 @@ public partial class MainWindow
     }
 
     private async Task<string?> AskMediaTextAsync(string title, string label,
-        string initial, int maxLength)
+        string initial, int maxLength, Window? owner = null)
     {
         var dialog = new Window
         {
@@ -450,7 +450,7 @@ public partial class MainWindow
                 }
             }
         };
-        return await dialog.ShowDialog<string?>(this);
+        return await dialog.ShowDialog<string?>(owner ?? this);
     }
 
     private async Task CreateMediaBinAsync()
@@ -555,7 +555,7 @@ public partial class MainWindow
             var original = bin?.Name ?? smart?.Name;
             if (original is null) return;
             var name = await AskMediaTextAsync("Rename collection", "New name",
-                original, 100);
+                original, 100, dialog);
             if (name is null || !ReferenceEquals(project, _project)) return;
             if (bin is not null)
                 project.MediaBins[project.MediaBins.IndexOf(bin)] =
@@ -577,7 +577,7 @@ public partial class MainWindow
             var smart = project.SmartCollections.FirstOrDefault(c => c.Id == _mediaViewId);
             if (smart is null) return;
             var query = await AskMediaTextAsync("Edit live search", "Smart query",
-                smart.Query, 512);
+                smart.Query, 512, dialog);
             if (query is null || !ReferenceEquals(project, _project)) return;
             project.SmartCollections[project.SmartCollections.IndexOf(smart)] =
                 smart with { Query = query };
@@ -592,13 +592,8 @@ public partial class MainWindow
         delete.Click += async (_, _) =>
         {
             if (!ReferenceEquals(project, _project)) return;
-            var answer = await AskAsync("Delete collection",
-                isFolder
-                    ? "Delete this bin? Contents and child bins will move into its parent. " +
-                      "No media files or timeline clips will be deleted."
-                    : "Delete this smart collection? This removes only the saved search.",
-                "Delete", "Cancel");
-            if (answer != "Delete" || !ReferenceEquals(project, _project)) return;
+            var confirmed = await ConfirmMediaCollectionDeleteAsync(dialog, isFolder);
+            if (!confirmed || !ReferenceEquals(project, _project)) return;
             if (isFolder)
             {
                 var bin = project.MediaBins.FirstOrDefault(b => b.Id == _mediaViewId);
@@ -640,6 +635,47 @@ public partial class MainWindow
             }
         };
         await dialog.ShowDialog(this);
+    }
+
+    private async Task<bool> ConfirmMediaCollectionDeleteAsync(
+        Window owner, bool isFolder)
+    {
+        var confirmation = new Window
+        {
+            Title = "Delete media collection",
+            Width = 470, Height = 215, MinWidth = 340,
+            CanResize = false,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = Brush.Parse("#192335")
+        };
+        var message = new TextBlock
+        {
+            Text = isFolder
+                ? "Delete this bin? Its media and child folders will move " +
+                  "into the parent. No footage or timeline clips will be deleted."
+                : "Remove this saved smart search? Source footage is unaffected.",
+            TextWrapping = TextWrapping.Wrap,
+            Foreground = Brush.Parse("#E0EAF8")
+        };
+        var delete = new Button { Content = "Delete collection" };
+        var cancel = new Button { Content = "Cancel" };
+        delete.Click += (_, _) => confirmation.Close(true);
+        cancel.Click += (_, _) => confirmation.Close(false);
+        confirmation.Content = new StackPanel
+        {
+            Margin = new Thickness(17), Spacing = 14,
+            Children =
+            {
+                message,
+                new StackPanel
+                {
+                    Orientation = Orientation.Horizontal, Spacing = 8,
+                    HorizontalAlignment = HorizontalAlignment.Right,
+                    Children = { cancel, delete }
+                }
+            }
+        };
+        return await confirmation.ShowDialog<bool>(owner);
     }
 
     private async Task ScanMediaDuplicatesAsync()
