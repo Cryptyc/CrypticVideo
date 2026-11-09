@@ -2696,7 +2696,7 @@ public partial class MainWindow : Window
             // the first frame until all ten frames have decoded.
             await Task.Delay(90, token);
             var start = firstFrame / (double)_project.FrameRate;
-            await FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(
+            await Task.Run(() => FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(
                 sequence, start, frameCount, _decodeMode, async (offset, pixels) =>
                 {
                     var frameNumber = firstFrame + offset;
@@ -2714,7 +2714,7 @@ public partial class MainWindow : Window
                             DisplayFrame(new PreviewFrame(-1, pixels,
                                 frameNumber / (double)_project.FrameRate));
                     }).GetTask();
-                }, token, _renderCache);
+                }, token, _renderCache), token);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)

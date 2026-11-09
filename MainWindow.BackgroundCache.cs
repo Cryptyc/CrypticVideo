@@ -112,6 +112,7 @@ public partial class MainWindow
     {
         _editorSettings = _editorSettings with
             { BackgroundRenderEnabled = !_renderCache.Enabled };
+        CancelRenderCachePlanning();
         _renderCache.Configure(_editorSettings.BackgroundRenderEnabled,
             _editorSettings.RenderCacheMegabytes);
         try { EditorPreferences.Save(_editorSettings); }

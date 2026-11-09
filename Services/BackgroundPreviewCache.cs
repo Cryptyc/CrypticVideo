@@ -65,6 +65,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
         catch (IOException) { _enabled = false; }
         catch (UnauthorizedAccessException) { _enabled = false; }
         _worker = Task.Run(WorkerAsync);
+        // Reopen a previous session within the configured budget without
+        // blocking the window; abandoned partial files expire after one day.
+        _ = Task.Run(Prune);
     }
 
     public bool Enabled { get { lock (_gate) return _enabled && !_disposed; } }
@@ -89,6 +92,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 Wake();
             }
         }
+        if (enabled) _ = Task.Run(Prune);
         NotifyChanged();
     }
 
@@ -475,6 +479,18 @@ internal sealed class BackgroundPreviewCache : IDisposable
     {
         try
         {
+            // Partial outputs from an interrupted previous session are
+            // never publishable. Don't touch another active process's job.
+            foreach (var leftover in Directory.EnumerateFiles(_folder, "*.partial.mkv"))
+            {
+                try
+                {
+                    if (File.GetLastWriteTimeUtc(leftover) < DateTime.UtcNow.AddDays(-1))
+                        TryDelete(leftover);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
             var files = new DirectoryInfo(_folder).EnumerateFiles("*.mkv")
                 .Where(x => !x.Name.EndsWith(".partial.mkv", StringComparison.Ordinal))
                 .OrderBy(x => x.LastAccessTimeUtc).ToArray();
