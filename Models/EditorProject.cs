@@ -95,6 +95,29 @@ public sealed record ColorGrade(
     }
 }
 
+/// <summary>
+/// Two-pass vid.stab recipe. Each source is analysed and losslessly prepared
+/// at its original dimensions so preview seeks and export use identical,
+/// temporally continuous camera motion instead of resetting at window cuts.
+/// </summary>
+public enum StabilizationCropMode { KeepBorders, AutoStatic, AutoDynamic }
+
+public sealed record VideoStabilizationSettings(
+    bool Enabled = false,
+    int SmoothingFrames = 30,
+    int Shakiness = 5,
+    StabilizationCropMode Crop = StabilizationCropMode.AutoDynamic,
+    double ExtraZoomPercent = 2)
+{
+    public static bool IsValid(VideoStabilizationSettings? value) =>
+        value is not null &&
+        value.SmoothingFrames is >= 0 and <= 120 &&
+        value.Shakiness is >= 1 and <= 10 &&
+        Enum.IsDefined(value.Crop) &&
+        double.IsFinite(value.ExtraZoomPercent) &&
+        value.ExtraZoomPercent is >= 0 and <= 20;
+}
+
 public sealed record ClipEffects(
     double RotationDegrees = 0,
     double Zoom = 1,
@@ -256,6 +279,7 @@ public sealed class TimelineClip
     public ColorGrade Grade { get; set; } = new();
     /// <summary>Non-destructive ordered filters, including multiple instances of a kind.</summary>
     public List<StackEffect> EffectStack { get; } = new();
+    public VideoStabilizationSettings Stabilization { get; set; } = new();
     public List<ClipMask> Masks { get; } = new();
     public VideoTransitionKind VideoTransition { get; set; }
     public double VideoFadeIn { get; set; }
@@ -347,6 +371,7 @@ public sealed class TimelineClip
         Opacity = 1;
         Grade = new();
         EffectStack.Clear();
+        Stabilization = new VideoStabilizationSettings();
         Masks.Clear();
         VideoTransition = VideoTransitionKind.None;
         VideoFadeIn = VideoFadeOut = 0;
@@ -370,6 +395,7 @@ public sealed class TimelineClip
             AudioTransition = AudioTransition, AudioFadeIn = AudioFadeIn, AudioFadeOut = AudioFadeOut
         };
         copy.Keyframes.AddRange(Keyframes);
+        copy.Stabilization = Stabilization;
         copy.EffectStack.AddRange(EffectStack);
         copy.Masks.AddRange(Masks.Select(m => m with { Track = m.Track?.ToArray() }));
         return copy;

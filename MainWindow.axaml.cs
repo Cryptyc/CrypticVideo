@@ -2235,7 +2235,8 @@ public partial class MainWindow : Window
         {
             // Capture a stable render plan. Changes made to the live timeline
             // while FFmpeg runs cannot change this export halfway through.
-            var snapshot = TimelineRenderService.Capture(_project);
+            var snapshot = TimelineRenderService.Capture(_project,
+                requirePreparedStabilization: true);
             PausePlayback();
             var dialog = new ExportWindow(snapshot, _project.ProjectName,
                 _editorSettings.ExportEncoding);
