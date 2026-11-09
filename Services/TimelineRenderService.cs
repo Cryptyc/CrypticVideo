@@ -267,7 +267,7 @@ internal static class TimelineRenderService
         if (includeVideo)
         {
         output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds}," +
-            (cudaCompositing ? "format=yuv420p,hwupload_cuda[base0];" : "format=rgba[base0];"));
+            (cudaCompositing ? "format=yuv420p,hwupload[base0];" : "format=rgba[base0];"));
 
         // V1 (track 2) behind V2 (1) behind V3 (0). Later clips on the same
         // track are drawn after earlier clips, matching the preview priority.
@@ -352,7 +352,7 @@ internal static class TimelineRenderService
             }
 
             if (cudaCompositing)
-                output.Append(",format=yuva420p,hwupload_cuda");
+                output.Append(",format=yuva420p,hwupload");
             output.Append($",setpts=PTS+{Number(clip.Start)}/TB[video{layer}];");
             output.Append($"[base{layer}][video{layer}]" +
                 (cudaCompositing ? "overlay_cuda=" : "overlay="));
@@ -520,8 +520,36 @@ internal static class TimelineRenderService
                 progress?.Report(new RenderProgress(0,
                     $"Encoding with {candidate.Label}" +
                     (index == 0 ? "…" : " (fallback)…")));
-                await RenderAttemptAsync(sequence,
-                    settings with { Encoder = candidate.Name }, progress, token);
+                // Keep the encoding choice independent of the compositor. A
+                // CUDA filter error must not force a different codec or
+                // erase an existing export: retry this encoder on the proven
+                // CPU graph before moving to the next encoder candidate.
+                var useCuda = ExportProfiles.IsGpu(candidate.Name) &&
+                    GpuCompositingSupport.CanTry(sequence);
+                if (useCuda)
+                {
+                    try
+                    {
+                        progress?.Report(new RenderProgress(0,
+                            "Compositing video layers on the CUDA GPU…"));
+                        await RenderAttemptAsync(sequence,
+                            settings with { Encoder = candidate.Name }, progress, token,
+                            cudaCompositing: true);
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex) when (!token.IsCancellationRequested)
+                    {
+                        GpuCompositingSupport.MarkUnavailable();
+                        progress?.Report(new RenderProgress(0,
+                            "CUDA compositing unavailable (" + ex.Message +
+                            "). Retrying CPU compositing with the same encoder…"));
+                        await RenderAttemptAsync(sequence,
+                            settings with { Encoder = candidate.Name }, progress, token);
+                    }
+                }
+                else
+                    await RenderAttemptAsync(sequence,
+                        settings with { Encoder = candidate.Name }, progress, token);
                 return new ExportResult(candidate.Name,
                     ExportProfiles.IsGpu(candidate.Name),
                     index != 0,
@@ -549,7 +577,7 @@ internal static class TimelineRenderService
     /// </summary>
     private static async Task RenderAttemptAsync(RenderSequence sequence,
         ExportSettings settings, IProgress<RenderProgress>? progress,
-        CancellationToken token)
+        CancellationToken token, bool cudaCompositing = false)
     {
         var destination = Path.GetFullPath(settings.Destination);
         var outputDirectory = Path.GetDirectoryName(destination)!;
@@ -561,7 +589,8 @@ internal static class TimelineRenderService
 
         try
         {
-            await File.WriteAllTextAsync(filterScript, BuildFilterGraph(sequence, settings), token);
+            await File.WriteAllTextAsync(filterScript,
+                BuildFilterGraph(sequence, settings, cudaCompositing: cudaCompositing), token);
 
             var info = new ProcessStartInfo
             {
@@ -574,6 +603,15 @@ internal static class TimelineRenderService
             foreach (var arg in new[] { "-hide_banner", "-loglevel", "error",
                 "-nostdin", "-stats_period", "0.3", "-progress", "pipe:1" })
                 info.ArgumentList.Add(arg);
+
+            if (cudaCompositing)
+            {
+                // One shared CUDA context is essential: every hwupload
+                // must feed overlay_cuda on the same GPU device.
+                foreach (var arg in new[] { "-init_hw_device",
+                    "cuda=cryptic_gpu:0", "-filter_hw_device", "cryptic_gpu" })
+                    info.ArgumentList.Add(arg);
+            }
 
             // Each clip is its own input. Pre-input seek/limit prevents reading
             // the full source for a trim late in a long recording.

@@ -121,7 +121,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     }
 
     private static Process StartProcess(RenderSequence slice, string filterScript,
-        bool video, bool hardware, int maxFrames)
+        bool video, bool hardware, int maxFrames,
+        bool cudaCompositing = false)
     {
         var info = new ProcessStartInfo
         {
@@ -136,6 +137,13 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             "-filter_complex_threads", "2"
         })
             info.ArgumentList.Add(arg);
+
+        if (video && cudaCompositing)
+        {
+            foreach (var arg in new[] { "-init_hw_device",
+                "cuda=cryptic_gpu:0", "-filter_hw_device", "cryptic_gpu" })
+                info.ArgumentList.Add(arg);
+        }
 
         foreach (var clip in TimelineNestedGraph.LeafInputs(slice))
         {
@@ -232,7 +240,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         var count = Math.Min(requestedFrames, Math.Max(1,
             (int)Math.Ceiling(frameWindow.DurationSeconds * Fps - .0001)));
 
-        var tryHardware = mode == PreviewDecodeMode.Auto &&
+        var cuda = mode == PreviewDecodeMode.Auto &&
+            GpuCompositingSupport.CanTry(frameWindow);
+        var hardware = mode == PreviewDecodeMode.Auto &&
             OperatingSystem.IsWindows() &&
             !frameWindow.Clips.Any(c => c.NestedSequence is not null) &&
             !frameWindow.Clips.Any(c => !c.IsAudio &&
@@ -241,18 +251,24 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             frameWindow.Clips.Where(c => !c.IsAudio)
                 .All(c => FfmpegMediaService.CanUseD3D11(c.SourcePath));
 
-        for (var attempt = 0; attempt < (tryHardware ? 2 : 1); attempt++)
+        var backends = new List<VideoDecodeBackend>();
+        if (cuda) backends.Add(VideoDecodeBackend.CudaCompositing);
+        if (hardware) backends.Add(VideoDecodeBackend.Direct3D11);
+        backends.Add(VideoDecodeBackend.Software);
+        foreach (var backend in backends)
         {
-            var hardware = tryHardware && attempt == 0;
+            var useCuda = backend == VideoDecodeBackend.CudaCompositing;
+            var useD3D11 = backend == VideoDecodeBackend.Direct3D11;
             Process? process = null;
             Task<string>? stderr = null;
             string? script = null;
             try
             {
                 script = await WriteScriptAsync(
-                    TimelinePreviewGraph.VideoFilter(frameWindow, hardware), token);
+                    TimelinePreviewGraph.VideoFilter(frameWindow, useD3D11, useCuda), token);
                 process = StartProcess(frameWindow, script,
-                    video: true, hardware: hardware, maxFrames: count);
+                    video: true, hardware: useD3D11, maxFrames: count,
+                    cudaCompositing: useCuda);
                 using var registration = token.Register(
                     () => FfmpegMediaService.Kill(process));
                 stderr = ReadLastErrorsAsync(process.StandardError);
@@ -279,12 +295,14 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 return;
             }
             catch (OperationCanceledException) { throw; }
-            catch (Exception) when (hardware && !token.IsCancellationRequested)
+            catch (Exception) when (backend != VideoDecodeBackend.Software &&
+                                     !token.IsCancellationRequested)
             {
-                foreach (var clip in frameWindow.Clips.Where(c => !c.IsAudio))
+                if (useCuda) GpuCompositingSupport.MarkUnavailable();
+                else foreach (var clip in frameWindow.Clips.Where(c => !c.IsAudio))
                     FfmpegMediaService.RememberGpuFailure(clip.SourcePath);
-                // Retain any frames already delivered; CPU retry can
-                // overwrite those exact frame keys safely if needed.
+                // Retain any frames already delivered; the next backend
+                // overwrites those frame keys without changing sequence time.
             }
             finally
             {

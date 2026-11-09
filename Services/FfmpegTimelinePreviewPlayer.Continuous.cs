@@ -235,6 +235,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 var expectedFrames = Math.Max(1,
                     (int)Math.Ceiling(window.DurationSeconds * Fps - .0001));
                 var frameIndex = 0;
+                var cuda = mode == PreviewDecodeMode.Auto &&
+                    GpuCompositingSupport.CanTry(window);
                 var hardware = mode == PreviewDecodeMode.Auto &&
                     OperatingSystem.IsWindows() &&
                     !window.Clips.Any(c => c.NestedSequence is not null) &&
@@ -247,8 +249,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
 
                 while (!token.IsCancellationRequested && frameIndex < expectedFrames)
                 {
-                    var backend = hardware
-                        ? VideoDecodeBackend.Direct3D11 : VideoDecodeBackend.Software;
+                    var backend = cuda ? VideoDecodeBackend.CudaCompositing :
+                        hardware ? VideoDecodeBackend.Direct3D11 :
+                            VideoDecodeBackend.Software;
                     var currentIndex = frameIndex;
                     Process? process = null;
                     Task<string>? stderr = null;
@@ -264,10 +267,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         // start decoders in the video worker.
                         var videoAttempt = TimelinePreviewGraph.ForVideo(attempt);
                         script = await WriteScriptAsync(
-                            TimelinePreviewGraph.VideoFilter(videoAttempt, hardware), token);
+                            TimelinePreviewGraph.VideoFilter(videoAttempt, hardware, cuda), token);
                         process = StartProcess(videoAttempt, script,
                             video: true, hardware: hardware,
-                            maxFrames: expectedFrames - currentIndex);
+                            maxFrames: expectedFrames - currentIndex,
+                            cudaCompositing: cuda);
                         if (!RememberVideo(process, generation)) return;
                         using var cancellation = token.Register(
                             () => FfmpegMediaService.Kill(process));
@@ -319,11 +323,19 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     catch (OperationCanceledException) { return; }
                     catch (Exception ex) when (!token.IsCancellationRequested)
                     {
-                        if (!hardware) throw;
-                        foreach (var clip in window.Clips.Where(c => !c.IsAudio))
-                            FfmpegMediaService.RememberGpuFailure(clip.SourcePath);
+                        if (!cuda && !hardware) throw;
+                        if (cuda)
+                        {
+                            GpuCompositingSupport.MarkUnavailable();
+                            cuda = false;
+                        }
+                        else
+                        {
+                            foreach (var clip in window.Clips.Where(c => !c.IsAudio))
+                                FfmpegMediaService.RememberGpuFailure(clip.SourcePath);
+                            hardware = false;
+                        }
                         previousFailure = ShortMessage(ex.Message);
-                        hardware = false;
                     }
                     finally
                     {
