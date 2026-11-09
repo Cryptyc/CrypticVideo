@@ -7,11 +7,13 @@ public sealed record SpeedRampPoint(double Time, double Speed);
 
 public enum SpeedRampInterpolation { Linear, Smooth }
 public enum RemapAudioMode { PreservePitch, ChangePitch, Mute }
+public enum TimeRemapInterpolation { Duplicate, Blend, OpticalFlow }
 
 public sealed record ClipTimeRemap(
     bool Enabled = false, bool Reverse = false, bool Freeze = false,
     SpeedRampInterpolation Interpolation = SpeedRampInterpolation.Smooth,
     RemapAudioMode AudioMode = RemapAudioMode.PreservePitch,
+    TimeRemapInterpolation FrameInterpolation = TimeRemapInterpolation.Duplicate,
     IReadOnlyList<SpeedRampPoint>? Points = null,
     double CurveOffsetSeconds = 0)
 {
@@ -32,6 +34,7 @@ public sealed record ClipTimeRemap(
     {
         if (value is null || !Enum.IsDefined(value.Interpolation) ||
             !Enum.IsDefined(value.AudioMode) ||
+            !Enum.IsDefined(value.FrameInterpolation) ||
             !double.IsFinite(value.CurveOffsetSeconds) ||
             value.CurveOffsetSeconds is < 0 or > 86400 ||
             value.Points is { Count: > MaximumPoints })
