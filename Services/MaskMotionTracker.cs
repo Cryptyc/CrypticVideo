@@ -110,6 +110,18 @@ internal static class MaskMotionTracker
         var index = backwards ? frames.Count - 1 : 0;
         var delta = backwards ? -1 : 1;
         var previous = frames[index];
+        var min = 255;
+        var max = 0;
+        for (var sy = -10; sy <= 10; sy += 2)
+        for (var sx = -14; sx <= 14; sx += 2)
+        {
+            var v = previous[(currentY + sy) * FrameWidth + currentX + sx];
+            min = Math.Min(min, v);
+            max = Math.Max(max, v);
+        }
+        if (max - min < 18)
+            throw new InvalidOperationException(
+                "The mask centre is too featureless to track. Place it on a textured edge.");
         while (index + delta >= 0 && index + delta < frames.Count)
         {
             token.ThrowIfCancellationRequested();

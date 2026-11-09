@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 8;
+    public const int CurrentVersion = 9;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {

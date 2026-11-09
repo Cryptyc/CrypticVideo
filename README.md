@@ -1971,3 +1971,36 @@ following manual Windows smoke test:
 The application assembly, namespaces, project and GitHub repository all use
 **CrypticVideo**. Source of truth:
 https://github.com/Cryptyc/CrypticVideo
+
+
+### Masks and motion tracking
+
+Select a video or title clip and expand **Masks & Motion Tracking** in Clip
+Properties. Add a rectangle or ellipse (up to four masks per clip), pick a
+mask, and drag its outline in the preview monitor to move it or the lower-right
+handle to resize it. The inspector also provides normalized centre/size sliders,
+feathering, an invert toggle and a per-mask enable switch.
+
+- **Mask clip visibility:** cut out the region, revealing video tracks below.
+  Enabled masks combine as a union, and invert reverses the selected shape.
+- **Mask colour / stacked effects:** blend the processed pixels over the original
+  within the mask, ideal for localized blur, exposure or a colour look without
+  hiding the rest of the source. Base style, grade and the ordered effect stack
+  are all included in that processed branch.
+- **Track ◀ / ▶:** follows a textured target backwards/forwards from the
+  playhead in cancellable 20-second passes, using 8-fps image matching. Follow
+  with another pass after seeking as needed. Clips must have imported video
+  media; titles, stills and nested-sequence clips cannot act as tracker sources.
+- **Follow movement / Pin to subject:** choose a title or video overlay clip on
+  a higher overlapping track, then transfer the tracked motion as ordinary
+  Position X/Y keyframes. Follow preserves its initial placement; Pin positions
+  its centre on the tracked subject. This replaces existing X/Y keys on the
+  destination and is undoable.
+- **Save/edit:** mask shapes, feathering, tracking keys and application mode are
+  saved in version 9 project files; copy/paste, split, ripple delete, undo/redo,
+  preview seeks and export all preserve the clip-local results.
+
+Masks are image-space, translation-only shapes; tracking does not estimate
+rotation, scale, occlusion or depth. Inspect the track around cuts and fast
+motion. Complex masks use FFmpeg's software alpha expression processing, so
+high-resolution preview/export can be slower than unmasked clips.

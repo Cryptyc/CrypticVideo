@@ -68,7 +68,8 @@ public sealed record ClipMask(
     public static bool IsValid(ClipMask? mask, double duration)
     {
         if (mask is null || string.IsNullOrWhiteSpace(mask.Id) ||
-            mask.Id.Length > 128 || mask.Name.Length is < 1 or > 80 ||
+            mask.Id.Length > 128 || string.IsNullOrWhiteSpace(mask.Name) ||
+            mask.Name.Length > 80 ||
             !Enum.IsDefined(mask.Shape) || !Enum.IsDefined(mask.Application) ||
             mask.Track?.Count > MaxTrackingPoints)
             return false;

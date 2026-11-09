@@ -218,6 +218,7 @@ public partial class MainWindow : Window
             SetExplorerDropHighlight(false);
             _seekCancellation?.Cancel();
             _effectRefreshCancellation?.Cancel();
+            _maskTrackingCancellation?.Cancel();
             _mixerRefreshCancellation?.Cancel();
             _compositePlayer.Dispose();
             _proxies.Dispose();
@@ -434,6 +435,7 @@ public partial class MainWindow : Window
     private void ApplyProject(EditorProject loaded, string? path, bool swapped,
         double leftWidth, double rightWidth, bool isRecovery)
     {
+        _maskTrackingCancellation?.Cancel();
         _effectHistoryTimer.Stop();
         _pendingEdit = null;
         _editHistory.Clear();
