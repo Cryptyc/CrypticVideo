@@ -231,7 +231,7 @@ public partial class MainWindow
         _project.AudioTracks[track] = after;
         MarkDirty();
         Timeline.InvalidateVisual();
-        SyncAudioWorkspaceControls();
+        SynchronizeMixerPanels();
         QueueMixerRefresh();
     }
 
@@ -244,7 +244,22 @@ public partial class MainWindow
         BeginEffectEdit();
         _project.MasterAudio = after;
         MarkDirty();
+        SynchronizeMixerPanels();
         QueueMixerRefresh();
+    }
+
+    private void SynchronizeMixerPanels()
+    {
+        // The original inspector and new console edit identical immutable
+        // records. Avoid value-changed feedback when synchronizing both.
+        var previous = _updatingEffects;
+        _updatingEffects = true;
+        try
+        {
+            SyncAudioMixerControls();
+            SyncAudioWorkspaceControls();
+        }
+        finally { _updatingEffects = previous; }
     }
 
     private void QueueMixerRefresh()
