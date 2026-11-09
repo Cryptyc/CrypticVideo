@@ -135,7 +135,8 @@ internal static class TimelineNestedGraph
         var used = new bool[sequence.Clips.Count];
         AudioTrackSettings Strip(int track) => sequence.AudioTracks is { } tracks &&
             track >= 0 && track < tracks.Count ? tracks[track] : new AudioTrackSettings();
-        var solo = Enumerable.Range(0, 5).Any(track => Strip(track).Solo);
+        var solo = Enumerable.Range(0, sequence.AudioTracks?.Count ?? 5)
+            .Any(track => Strip(track).Solo);
         for (var i = 0; i < sequence.Clips.Count; i++)
         {
             var clip = sequence.Clips[i];
