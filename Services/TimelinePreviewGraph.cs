@@ -173,6 +173,7 @@ internal static class TimelinePreviewGraph
                 Duration = length,
                 HasAudio = audioFromVideo,
                 Keyframes = frames,
+                MaskLocalStart = original.MaskLocalStart + skipped,
                 VideoFadeIn = videoFade.In,
                 VideoFadeOut = videoFade.Out,
                 VideoFadeLead = videoFade.Lead,

@@ -15,7 +15,8 @@ internal sealed record RenderClip(
     double VideoFadeLead = 0, double? VideoFadeOutAt = null,
     double AudioFadeLead = 0, double? AudioFadeOutAt = null,
     string? PreviewVideoPath = null, bool IsStillImage = false,
-    RenderSequence? NestedSequence = null);
+    RenderSequence? NestedSequence = null,
+    double MaskLocalStart = 0);
 
 /// <summary>
 /// Immutable edit snapshot. Rendering must not chase live timeline objects
@@ -300,6 +301,7 @@ internal static class TimelineRenderService
             // The new ordered stack runs after legacy style/base grade and
             // before transforms/compositing, preserving effect order.
             output.Append(StackEffectFilterBuilder.Video(clip.Effects.EffectStack));
+            output.Append(ClipMaskFilterBuilder.Video(clip.Effects.Masks, clip.MaskLocalStart));
 
             if (Math.Abs(clip.Effects.RotationDegrees) > .0001 ||
                 ClipEffectFilterBuilder.Animated(frames, ClipKeyframeProperty.Rotation))
