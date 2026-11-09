@@ -212,14 +212,16 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 info.ArgumentList.Add(slice.FramesPerSecond.ToString(
                     CultureInfo.InvariantCulture));
             }
-            else
+            var (seek, span) = TimeRemapFilterBuilder.InputSpan(
+                clip, slice.FramesPerSecond);
+            if (!clip.IsStillImage)
             {
                 info.ArgumentList.Add("-ss");
-                info.ArgumentList.Add(clip.SourceIn.ToString("0.######",
+                info.ArgumentList.Add(seek.ToString("0.######",
                     CultureInfo.InvariantCulture));
             }
             info.ArgumentList.Add("-t");
-            info.ArgumentList.Add(clip.Duration.ToString("0.######",
+            info.ArgumentList.Add(span.ToString("0.######",
                 CultureInfo.InvariantCulture));
             info.ArgumentList.Add("-i");
             info.ArgumentList.Add(input);
