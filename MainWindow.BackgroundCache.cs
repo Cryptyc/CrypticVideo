@@ -5,6 +5,18 @@ namespace CrypticVideo;
 
 public partial class MainWindow
 {
+    private readonly object _cachePlanningGate = new();
+    private CancellationTokenSource? _cachePlanningCancel;
+
+    private void CancelRenderCachePlanning()
+    {
+        lock (_cachePlanningGate)
+        {
+            _cachePlanningCancel?.Cancel();
+            _cachePlanningCancel = null;
+        }
+    }
+
     private void InitializeRenderCache()
     {
         _renderCache.Configure(_editorSettings.BackgroundRenderEnabled,
@@ -25,9 +37,32 @@ public partial class MainWindow
             try
             {
                 // Capture source paths, current effects and proxies on the UI
-                // thread. Background jobs never dereference mutable editor models.
-                _renderCache.Schedule(CapturePreviewSequence(),
-                    _project.PlayheadSeconds);
+                // thread. Compute graph fingerprints off-thread so a complex
+                // project never blocks pointer drags or the playhead.
+                var snapshot = CapturePreviewSequence();
+                var playhead = _project.PlayheadSeconds;
+                CancellationTokenSource cancellation;
+                lock (_cachePlanningGate)
+                {
+                    _cachePlanningCancel?.Cancel();
+                    cancellation = new CancellationTokenSource();
+                    _cachePlanningCancel = cancellation;
+                }
+                _ = Task.Run(() =>
+                {
+                    try { _renderCache.Schedule(snapshot, playhead, cancellation.Token); }
+                    catch (OperationCanceledException) { }
+                    catch (Exception) { }
+                    finally
+                    {
+                        lock (_cachePlanningGate)
+                        {
+                            if (ReferenceEquals(_cachePlanningCancel, cancellation))
+                                _cachePlanningCancel = null;
+                        }
+                        cancellation.Dispose();
+                    }
+                });
             }
             catch (Exception)
             {
@@ -95,6 +130,7 @@ public partial class MainWindow
         PausePlayback();
         _seekCancellation?.Cancel();
         _renderCacheDebounce.Stop();
+        CancelRenderCachePlanning();
         try
         {
             await _renderCache.ClearAsync();

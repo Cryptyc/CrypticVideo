@@ -65,6 +65,7 @@ internal static class EditorPreferences
                 cacheEnabled.ValueKind is JsonValueKind.True or JsonValueKind.False)
                 enabled = cacheEnabled.GetBoolean();
             if (root.TryGetProperty("renderCacheMegabytes", out var size) &&
+                size.ValueKind == JsonValueKind.Number &&
                 size.TryGetInt32(out var mb) && mb is 512 or 2048 or 8192)
                 megabytes = mb;
             return new EditorSettings(thumbnails, export, enabled, megabytes);

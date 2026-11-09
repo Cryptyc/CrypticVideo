@@ -97,7 +97,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
     /// Jobs are playhead-prioritized: current, next seven, then two behind.
     /// Existing content hashes are cheap disk hits and do not render again.
     /// </summary>
-    public void Schedule(RenderSequence sequence, double playhead)
+    public void Schedule(RenderSequence sequence, double playhead,
+        CancellationToken token = default)
     {
         if (!Enabled || sequence.DurationSeconds <= 0) return;
         var fps = sequence.FramesPerSecond;
@@ -118,6 +119,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         var planned = new Dictionary<int, Segment>();
         foreach (var index in requested)
         {
+            token.ThrowIfCancellationRequested();
             try { planned[index] = Describe(sequence, index); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
                 or ArgumentException or InvalidOperationException)
@@ -127,8 +129,10 @@ internal sealed class BackgroundPreviewCache : IDisposable
             }
         }
 
+        token.ThrowIfCancellationRequested();
         lock (_gate)
         {
+            token.ThrowIfCancellationRequested();
             if (_disposed || !_enabled) return;
             _known = planned;
             _pending = priority.Where(planned.ContainsKey)
@@ -137,7 +141,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     segment.Key != _activeKey)
                 .DistinctBy(segment => segment.Key).ToList();
             if (_activeKey is not null &&
-                !planned.Values.Any(s => s.Key == _activeKey))
+                !priority.Where(planned.ContainsKey)
+                    .Select(i => planned[i].Key).Contains(_activeKey))
                 _activeCancellation?.Cancel();
             Wake();
         }
@@ -481,8 +486,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 if (bytes <= maximum) break;
                 try
                 {
+                    var length = file.Length;
                     file.Delete();
-                    bytes -= file.Length;
+                    bytes -= length;
                 }
                 catch (IOException) { } // Active playback might hold the file.
                 catch (UnauthorizedAccessException) { }

@@ -229,6 +229,7 @@ public partial class MainWindow : Window
             _mixerRefreshCancellation?.Cancel();
             _compositePlayer.Dispose();
             _renderCacheDebounce.Stop();
+            CancelRenderCachePlanning();
             _renderCache.Dispose();
             _proxies.Dispose();
             _stillCache.Clear();
@@ -461,6 +462,7 @@ public partial class MainWindow : Window
             DetachProjectEvents(_project);
             _project = loaded;
             _stillCache.Clear();
+            CancelRenderCachePlanning();
             _renderCache.ResetProject();
             _videoScopes?.Reset();
             _lastScopeFrame = -1;
