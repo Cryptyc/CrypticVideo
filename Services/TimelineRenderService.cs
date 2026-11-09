@@ -71,11 +71,14 @@ internal static class TimelineRenderService
         ("hevc_mf", "H.265 / HEVC — Windows Media Foundation")
     };
 
-    public static RenderSequence Capture(EditorProject project) =>
-        CaptureSequence(project, project.ActiveSequence, new HashSet<string>(StringComparer.Ordinal));
+    public static RenderSequence Capture(EditorProject project,
+        bool requirePreparedStabilization = false) =>
+        CaptureSequence(project, project.ActiveSequence,
+            new HashSet<string>(StringComparer.Ordinal), requirePreparedStabilization);
 
     private static RenderSequence CaptureSequence(EditorProject project,
-        EditorSequence sequence, HashSet<string> visiting)
+        EditorSequence sequence, HashSet<string> visiting,
+        bool requirePreparedStabilization)
     {
         if (!visiting.Add(sequence.Id))
             throw new InvalidOperationException("A nested sequence reference cycle was found.");
@@ -105,7 +108,8 @@ internal static class TimelineRenderService
                         seq.Id == clip.SourceSequenceId) ??
                         throw new InvalidOperationException(
                             $"Clip '{clip.Name}' references a deleted sequence.");
-                    nested = CaptureSequence(project, child, visiting);
+                    nested = CaptureSequence(project, child, visiting,
+                        requirePreparedStabilization);
                     if (clip.SourceIn + clip.Duration > nested.DurationSeconds + .05)
                         throw new InvalidOperationException(
                             $"Nested clip '{clip.Name}' exceeds sequence '{child.Name}'. " +
@@ -144,6 +148,21 @@ internal static class TimelineRenderService
                             $"Clip '{clip.Name}' has an incompatible media stream.");
                     source = Path.GetFullPath(asset.FilePath);
                     hasAudio = asset.HasAudio;
+                    if (!clip.IsAudio && !still && clip.Stabilization.Enabled)
+                    {
+                        var prepared = VideoStabilizationService.ReadyPath(
+                            source, clip.Stabilization);
+                        if (prepared is null && requirePreparedStabilization)
+                            throw new InvalidOperationException(
+                                $"'{clip.Name}' needs stabilisation preparation. " +
+                                "Select it, open Video Stabilisation in Clip Properties " +
+                                "and press Analyse & prepare before exporting.");
+                        // Before analysis finishes, show the original source
+                        // rather than a broken FFmpeg filter. Full export
+                        // requires the processed source and never silently
+                        // exports unstabilised footage.
+                        if (prepared is not null) source = prepared;
+                    }
                 }
 
                 clips.Add(new RenderClip(clip.Name, source,

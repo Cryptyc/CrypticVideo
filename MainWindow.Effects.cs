@@ -125,6 +125,13 @@ public partial class MainWindow
             SetStatus("Unlock this timeline track before applying effects.");
             return false;
         }
+        if (effect.Kind == TimelineEffectKind.VideoStabilization &&
+            _project.Media.FirstOrDefault(asset => asset.Id == clip.MediaId)
+                is { IsStillImage: true })
+        {
+            SetStatus("Video stabilisation requires moving footage, not a still image.");
+            return false;
+        }
         if (!effect.CanApply(clip))
         {
             SetStatus(clip.EffectStack.Count >= StackEffectRules.MaxPerClip &&
@@ -146,8 +153,11 @@ public partial class MainWindow
         }
 
         QueueEffectRefresh(clip);
-        SetStatus($"Applied {effect.Name} to {clip.Name}. " +
-            "Adjust the result in Clip Properties; Ctrl+Z to undo.");
+        SetStatus(effect.Kind == TimelineEffectKind.VideoStabilization
+            ? $"Enabled stabilisation for {clip.Name}. " +
+              "Use Analyse & prepare in Clip Properties to process the source."
+            : $"Applied {effect.Name} to {clip.Name}. " +
+              "Adjust the result in Clip Properties; Ctrl+Z to undo.");
         return true;
     }
 }

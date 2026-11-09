@@ -7,6 +7,7 @@ internal enum TimelineEffectKind
     VideoStyle,
     ColourLook,
     VideoAdjustment,
+    VideoStabilization,
     AudioStack,
     VideoFadeIn,
     VideoFadeOut,
@@ -42,6 +43,10 @@ internal sealed record TimelineEffectDefinition(
             TimelineEffectKind.VideoStyle or TimelineEffectKind.ColourLook or
                 TimelineEffectKind.VideoAdjustment =>
                 !clip.IsAudio && clip.Title is null,
+            TimelineEffectKind.VideoStabilization =>
+                !clip.IsAudio && clip.Title is null &&
+                clip.SourceSequenceId is null &&
+                !string.IsNullOrEmpty(clip.MediaId),
             TimelineEffectKind.AudioStack or TimelineEffectKind.AudioFadeIn or
                 TimelineEffectKind.AudioFadeOut => clip.IsAudio,
             TimelineEffectKind.VideoFadeIn or TimelineEffectKind.VideoFadeOut =>
@@ -90,6 +95,11 @@ internal sealed record TimelineEffectDefinition(
                 }
                 clip.EffectStack.Add(StackEffectRules.Create(
                     StackEffectKind.ColourLook, ColorGrade.FromLook(look)));
+                return true;
+
+            case TimelineEffectKind.VideoStabilization:
+                if (clip.Stabilization.Enabled) return false;
+                clip.Stabilization = clip.Stabilization with { Enabled = true };
                 return true;
 
             case TimelineEffectKind.VideoAdjustment:
@@ -192,6 +202,10 @@ internal static class TimelineEffectsCatalog
                 "Clear colour adjustments", TimelineEffectKind.ColourLook,
                 (int)ColorLook.Neutral),
 
+            new("stabilize.video", "Video Stabilisation", "VIDEO ADJUSTMENTS",
+                "Smooth camera shake with adjustable path smoothing and cropping. " +
+                "Analyse in Clip Properties before export.",
+                TimelineEffectKind.VideoStabilization),
             new("adjust.exposure", "Exposure", "VIDEO ADJUSTMENTS",
                 "Change exposure in stops", TimelineEffectKind.VideoAdjustment,
                 (int)StackEffectKind.Exposure),

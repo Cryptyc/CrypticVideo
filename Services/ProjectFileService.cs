@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 10;
+    public const int CurrentVersion = 11;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -97,6 +97,7 @@ internal static class ProjectFileService
         RotationDegrees = c.RotationDegrees, Zoom = c.Zoom,
         PositionX = c.PositionX, PositionY = c.PositionY,
         VolumeDb = c.VolumeDb, EffectPreset = c.EffectPreset,
+        Stabilization = c.Stabilization,
         Opacity = c.Opacity, Grade = PortableGrade(c.Grade, directory),
         Masks = c.Masks.Select(mask => mask with { Track = mask.Track?.ToArray() }).ToList(),
         EffectStack = c.EffectStack.Select(effect => effect with
@@ -239,6 +240,7 @@ internal static class ProjectFileService
             Zoom = item.Zoom, PositionX = item.PositionX, PositionY = item.PositionY,
             VolumeDb = item.VolumeDb, EffectPreset = item.EffectPreset,
             Opacity = item.Opacity, Grade = AbsoluteGrade(item.Grade, directory) ?? new ColorGrade(),
+            Stabilization = item.Stabilization ?? new VideoStabilizationSettings(),
             VideoTransition = item.VideoTransition,
             VideoFadeIn = item.VideoFadeIn, VideoFadeOut = item.VideoFadeOut,
             AudioTransition = item.AudioTransition,
@@ -263,7 +265,7 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or CurrentVersion))
+        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or CurrentVersion))
             throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1–{CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
@@ -375,6 +377,10 @@ internal static class ProjectFileService
                 !double.IsFinite(clip.VolumeDb) || clip.VolumeDb < -60 || clip.VolumeDb > 12 ||
                 (clip.LinkGroupId?.Length ?? 0) > 128 ||
                 !Enum.IsDefined(clip.EffectPreset) ||
+                !VideoStabilizationSettings.IsValid(clip.Stabilization) ||
+                (clip.Stabilization!.Enabled &&
+                    (clip.IsAudio || clip.Title is not null ||
+                     !string.IsNullOrEmpty(clip.SourceSequenceId))) ||
                 clip.Masks is null ||
                 clip.Masks.Count > ClipMask.MaxPerClip ||
                 (clip.IsAudio && clip.Masks.Count > 0) ||
@@ -415,6 +421,10 @@ internal static class ProjectFileService
                 var asset = mediaById[clip.MediaId];
                 if (clip.IsAudio ? !asset.HasAudio : !asset.HasVideo)
                     throw new InvalidDataException("A clip refers to a media stream that does not exist.");
+                if (clip.Stabilization!.Enabled &&
+                    (!asset.HasVideo || GraphicOverlayService.IsImageFile(asset.Path)))
+                    throw new InvalidDataException(
+                        "Video stabilisation requires a moving video source.");
             }
 
             if ((clip.Keyframes?.Count ?? 0) > 2048)
@@ -569,6 +579,7 @@ internal sealed class ClipEntry
     public double PositionY { get; set; }
     public double VolumeDb { get; set; }
     public ClipEffectPreset EffectPreset { get; set; }
+    public VideoStabilizationSettings? Stabilization { get; set; } = new();
     public double Opacity { get; set; } = 1;
     public ColorGrade? Grade { get; set; }
     public List<StackEffect> EffectStack { get; set; } = new();
