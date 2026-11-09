@@ -1163,6 +1163,7 @@ public partial class MainWindow : Window
         body.Children.Add(BuildMaskPanel());
         body.Children.Add(BuildKeyingPanel());
         body.Children.Add(BuildStabilizationPanel());
+        body.Children.Add(BuildTimeRemapPanel());
 
         _videoEffectsSection = new StackPanel { Spacing = 10 };
         _videoEffectsSection.Children.Add(SectionTitle("VIDEO TRANSFORM"));
@@ -1900,6 +1901,7 @@ public partial class MainWindow : Window
             SyncMaskPanel(clip);
             SyncKeyingPanel(clip, asset);
             SyncStabilizationPanel(clip, asset);
+            SyncTimeRemapPanel(clip);
             if (_videoTransitionPicker is not null)
                 _videoTransitionPicker.SelectedIndex = (int)(clip?.VideoTransition ?? VideoTransitionKind.None);
             if (_audioTransitionPicker is not null)
