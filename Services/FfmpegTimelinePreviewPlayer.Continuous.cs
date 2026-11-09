@@ -423,6 +423,13 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         }
         catch (OperationCanceledException) { writer.TryComplete(); }
         catch (Exception ex) { writer.TryComplete(ex); }
+        finally
+        {
+            // Early returns on mid-window cancellation also need to close
+            // the queue: multicam video-only handoff waits for the old
+            // reader to complete without cancelling the audio clock.
+            writer.TryComplete();
+        }
     }
 
     private async Task ProduceAudioAsync(RenderSequence sequence, double start,
