@@ -35,6 +35,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     // Peak readings are taken from the actual post-master, post-limiter PCM
     // buffer consumed by the output device rather than the FFmpeg prebuffer.
     public event Action<int, double, double>? AudioLevels;
+    public event Action<int, AudioMonitorSnapshot>? AudioTelemetry;
     public event Action<int, VideoDecodeBackend, string?>? BackendChanged;
 
     public int Generation => Volatile.Read(ref _generation);

@@ -101,6 +101,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                     {
                                         if (generation == Generation)
                                             AudioLevels?.Invoke(generation, left, right);
+                                    },
+                                    snapshot =>
+                                    {
+                                        if (generation == Generation)
+                                            AudioTelemetry?.Invoke(generation, snapshot);
                                     }));
                                 if (!RememberOutput(output, generation)) return;
                                 audioClock = new DeviceAudioClock(output,
