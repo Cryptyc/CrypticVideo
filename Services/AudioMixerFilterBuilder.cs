@@ -12,7 +12,28 @@ internal static class AudioMixerFilterBuilder
     private static string N(double value) => ClipEffectFilterBuilder.Number(value);
     private static string Linear(double decibels) => N(Math.Pow(10, decibels / 20));
 
-    public static string TrackFilters(AudioTrackSettings strip)
+    // Commas in FFmpeg expressions must be escaped for the filtergraph
+    // parser even when the expression is nested inside a named option.
+    private static string Envelope(IReadOnlyList<AudioAutomationPoint> keys,
+        double sequenceOffset)
+    {
+        var time = sequenceOffset == 0 ? "t" :
+            "(t+" + N(sequenceOffset) + ")";
+        var tail = N(keys[^1].Value);
+        for (var i = keys.Count - 2; i >= 0; i--)
+        {
+            var a = keys[i];
+            var b = keys[i + 1];
+            var linear = N(a.Value) + "+(" + N(b.Value - a.Value) +
+                ")*(" + time + "-" + N(a.Time) + ")/" + N(b.Time - a.Time);
+            tail = "if(lt(" + time + "\\," + N(b.Time) + ")\\," + linear +
+                "\\," + tail + ")";
+        }
+        return "if(lt(" + time + "\\," + N(keys[0].Time) + ")\\," +
+            N(keys[0].Value) + "\\," + tail + ")";
+    }
+
+    public static string TrackFilters(AudioTrackSettings strip, double sequenceOffset = 0)
     {
         var filters = new List<string>();
         if (strip.NoiseReductionEnabled)
@@ -26,24 +47,61 @@ internal static class AudioMixerFilterBuilder
         if (strip.CompressorEnabled)
             filters.Add($"acompressor=threshold={Linear(strip.CompressorThresholdDb)}:" +
                 $"ratio={N(strip.CompressorRatio)}:attack=20:release=250:makeup=1");
-        if (strip.GainDb != 0)
+
+        if (strip.GainAutomation is { Count: > 0 } gain)
+            filters.Add("volume=pow(10\\,(" + Envelope(gain, sequenceOffset) + ")/20):eval=frame");
+        else if (strip.GainDb != 0)
             filters.Add($"volume={Linear(strip.GainDb)}");
-        if (strip.Pan != 0)
+
+        if (strip.PanAutomation is { Count: > 0 } pan)
         {
-            // Stereo balance: at centre both original channels are unchanged.
-            // The opposite channel attenuates smoothly toward either edge.
+            // FFmpeg's static pan filter has no timeline clock. aeval
+            // supports t (sample time in seconds) and allows true live
+            // left/right pan curves with no additional decoder.
+            var expression = Envelope(pan, sequenceOffset);
+            filters.Add("aeval=exprs='val(0)*cos(max(0\\,(" + expression +
+                "))*PI/2)|val(1)*cos(max(0\\,-(" + expression +
+                "))*PI/2)'");
+        }
+        else if (strip.Pan != 0)
+        {
+            // Stereo balance: centre preserves both source channels.
             var left = strip.Pan > 0 ? Math.Cos(strip.Pan * Math.PI / 2) : 1;
             var right = strip.Pan < 0 ? Math.Cos(-strip.Pan * Math.PI / 2) : 1;
             filters.Add($"pan=stereo|c0={N(left)}*c0|c1={N(right)}*c1");
         }
+
         filters.Add("anull");
         return string.Join(",", filters);
+    }
+
+    public static string DuckingFilter(AudioTrackSettings music)
+    {
+        // A2 is the programme/music target; A1 is the dialogue trigger.
+        // Ratio is a compressor ratio, not a promised fixed dB reduction.
+        return "sidechaincompress=threshold=" + Linear(music.DuckThresholdDb) +
+            ":ratio=" + N(music.DuckRatio) +
+            ":attack=" + N(music.DuckAttackMs) +
+            ":release=" + N(music.DuckReleaseMs) +
+            ":makeup=1:mix=1:detection=rms";
     }
 
     public static string MasterFilters(MasterAudioSettings master)
     {
         var filters = new List<string>();
         if (master.GainDb != 0) filters.Add($"volume={Linear(master.GainDb)}");
+        if (master.LoudnessNormalizeEnabled)
+        {
+            // Single-pass EBU R128 dynamic normalization works in both
+            // realtime preview windows and full-sequence export. Because
+            // realtime windows are measured independently, exact final
+            // integrated LUFS must be judged from the whole export.
+            filters.Add("loudnorm=I=" + N(master.TargetLufs) +
+                ":LRA=11:TP=" + N(master.TruePeakDb) +
+                ":linear=false");
+            // loudnorm can internally oversample to 192 kHz.
+            filters.Add("aresample=48000");
+        }
         if (master.LimiterEnabled)
             filters.Add($"alimiter=limit={Linear(master.LimiterCeilingDb)}:level=0:latency=1");
         filters.Add("anull");

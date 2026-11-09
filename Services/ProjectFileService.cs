@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 7;
+    public const int CurrentVersion = 8;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -255,7 +255,7 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or CurrentVersion))
+        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or CurrentVersion))
             throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1–{CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
@@ -274,17 +274,8 @@ internal static class ProjectFileService
                     !InRange(seq.ZoomPixelsPerSecond, 8, 100) ||
                     seq.LockedTracks is null || seq.LockedTracks.Length != 5 ||
                     seq.AudioTracks is null || seq.AudioTracks.Count != 5 ||
-                    seq.AudioTracks.Any(a => a is null ||
-                        !InRange(a.GainDb, -60, 12) || !InRange(a.Pan, -1, 1) ||
-                        !InRange(a.EqLowDb, -15, 15) ||
-                        !InRange(a.EqMidDb, -15, 15) ||
-                        !InRange(a.EqHighDb, -15, 15) ||
-                        !InRange(a.CompressorThresholdDb, -48, 0) ||
-                        !InRange(a.CompressorRatio, 1, 10) ||
-                        !InRange(a.NoiseReductionDb, 0, 30)) ||
-                    seq.MasterAudio is not { } bus ||
-                    !InRange(bus.GainDb, -24, 12) ||
-                    !InRange(bus.LimiterCeilingDb, -12, 0) ||
+                    seq.AudioTracks.Any(a => !ValidAudioStrip(a)) ||
+                    !ValidMasterBus(seq.MasterAudio) ||
                     seq.Markers is null || seq.Markers.Count > 10000 ||
                     seq.Markers.Any(m => m is null ||
                         string.IsNullOrWhiteSpace(m.Id) || m.Id.Length > 128 ||
@@ -312,16 +303,8 @@ internal static class ProjectFileService
             throw new InvalidDataException("Invalid saved workspace width.");
 
         if (data.AudioTracks is null || data.AudioTracks.Count != 5 ||
-            data.AudioTracks.Any(s => s is null ||
-                !InRange(s.GainDb, -60, 12) || !InRange(s.Pan, -1, 1) ||
-                !InRange(s.EqLowDb, -15, 15) || !InRange(s.EqMidDb, -15, 15) ||
-                !InRange(s.EqHighDb, -15, 15) ||
-                !InRange(s.CompressorThresholdDb, -48, 0) ||
-                !InRange(s.CompressorRatio, 1, 10) ||
-                !InRange(s.NoiseReductionDb, 0, 30)) ||
-            data.MasterAudio is not { } master ||
-            !InRange(master.GainDb, -24, 12) ||
-            !InRange(master.LimiterCeilingDb, -12, 0))
+            data.AudioTracks.Any(strip => !ValidAudioStrip(strip)) ||
+            !ValidMasterBus(data.MasterAudio))
             throw new InvalidDataException("Invalid audio mixer settings.");
 
         if (data.LockedTracks is null || data.LockedTracks.Length != 5 ||
@@ -444,6 +427,30 @@ internal static class ProjectFileService
             foreach (var id in byId.Keys) Walk(id);
         }
     }
+
+    private static bool ValidAudioStrip(AudioTrackSettings? strip) =>
+        strip is not null &&
+        InRange(strip.GainDb, -60, 12) &&
+        InRange(strip.Pan, -1, 1) &&
+        InRange(strip.EqLowDb, -15, 15) &&
+        InRange(strip.EqMidDb, -15, 15) &&
+        InRange(strip.EqHighDb, -15, 15) &&
+        InRange(strip.CompressorThresholdDb, -48, 0) &&
+        InRange(strip.CompressorRatio, 1, 10) &&
+        InRange(strip.NoiseReductionDb, 0, 30) &&
+        AudioAutomation.Valid(strip.GainAutomation, -60, 12) &&
+        AudioAutomation.Valid(strip.PanAutomation, -1, 1) &&
+        InRange(strip.DuckThresholdDb, -60, -6) &&
+        InRange(strip.DuckRatio, 1, 20) &&
+        InRange(strip.DuckAttackMs, 1, 1000) &&
+        InRange(strip.DuckReleaseMs, 20, 3000);
+
+    private static bool ValidMasterBus(MasterAudioSettings? master) =>
+        master is not null &&
+        InRange(master.GainDb, -24, 12) &&
+        InRange(master.LimiterCeilingDb, -12, 0) &&
+        InRange(master.TargetLufs, -30, -8) &&
+        InRange(master.TruePeakDb, -9, -.1);
 
     private static bool InRange(double value, double min, double max) =>
         double.IsFinite(value) && value >= min && value <= max;

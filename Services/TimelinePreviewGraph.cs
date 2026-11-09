@@ -185,7 +185,8 @@ internal static class TimelinePreviewGraph
         }
 
         return new RenderSequence(clips, duration, sequence.FramesPerSecond,
-            sequence.AudioTracks, sequence.MasterAudio);
+            sequence.AudioTracks, sequence.MasterAudio,
+            sequence.AudioAutomationStart + start);
     }
 
     private static (double In, double Out, double Lead, double? OutAt)

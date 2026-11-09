@@ -73,6 +73,7 @@ public partial class MainWindow
         _stillCache.Clear();
         _videoScopes?.Reset();
         _lastScopeFrame = -1;
+        ResetAudioWorkspaceTelemetry();
         _timelineMediaCache.Clear();
         _pendingEdit = null;
         _effectHistoryTimer.Stop();

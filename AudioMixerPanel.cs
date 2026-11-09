@@ -69,6 +69,19 @@ public partial class MainWindow
                 (s, v) => s with { NoiseReductionEnabled = v }));
             content.Children.Add(TrackSlider(track, "Noise reduction", 0, 30, "dB",
                 s => s.NoiseReductionDb, (s, v) => s with { NoiseReductionDb = v }));
+            if (track == 3)
+            {
+                content.Children.Add(SectionTitle("DUCK A2 MUSIC FROM A1 DIALOGUE"));
+                content.Children.Add(TrackSwitch(3, "Enable dialogue ducking",
+                    s => s.DuckingEnabled,
+                    (s, v) => s with { DuckingEnabled = v }));
+                content.Children.Add(TrackSlider(3, "Ducking threshold",
+                    -60, -6, "dB", s => s.DuckThresholdDb,
+                    (s, v) => s with { DuckThresholdDb = v }));
+                content.Children.Add(TrackSlider(3, "Ducking ratio",
+                    1, 20, ":1", s => s.DuckRatio,
+                    (s, v) => s with { DuckRatio = v }));
+            }
             body.Children.Add(new Expander
             {
                 Header = names[i], Content = content, IsExpanded = i == 4
@@ -82,6 +95,13 @@ public partial class MainWindow
             s => s.LimiterEnabled, (s, v) => s with { LimiterEnabled = v }));
         master.Children.Add(MasterSlider("Limiter ceiling", -12, 0, "dBFS",
             s => s.LimiterCeilingDb, (s, v) => s with { LimiterCeilingDb = v }));
+        master.Children.Add(MasterSwitch("Loudness normalize (EBU R128)",
+            s => s.LoudnessNormalizeEnabled,
+            (s, v) => s with { LoudnessNormalizeEnabled = v }));
+        master.Children.Add(MasterSlider("Loudness target", -30, -8, "LUFS",
+            s => s.TargetLufs, (s, v) => s with { TargetLufs = v }));
+        master.Children.Add(MasterSlider("Loudness true peak", -9, -.1, "dBTP",
+            s => s.TruePeakDb, (s, v) => s with { TruePeakDb = v }));
         master.Children.Add(new TextBlock
         {
             Text = "OUTPUT PEAKS • post-limiter stereo (dBFS)",
@@ -226,11 +246,45 @@ public partial class MainWindow
         if (_updatingEffects || track is < 0 or > 4) return;
         var before = _project.AudioTracks[track];
         var after = edit(before);
+
+        // Once a lane is automated, its knots replace the static gain/pan
+        // at render time. A normal console fader movement should still be
+        // audible: shift the existing envelope by the fader delta, while
+        // preserving its shape, instead of changing an inaudible value.
+        // Editing the automation itself supplies a NEW points collection,
+        // so the shift only applies to genuine static-fader changes.
+        if (after.GainDb != before.GainDb &&
+            ReferenceEquals(after.GainAutomation, before.GainAutomation) &&
+            before.GainAutomation is { Count: > 0 } gains)
+        {
+            var delta = after.GainDb - before.GainDb;
+            after = after with
+            {
+                GainAutomation = gains.Select(p => p with
+                {
+                    Value = Math.Clamp(p.Value + delta, -60, 12)
+                }).ToArray()
+            };
+        }
+        if (after.Pan != before.Pan &&
+            ReferenceEquals(after.PanAutomation, before.PanAutomation) &&
+            before.PanAutomation is { Count: > 0 } pans)
+        {
+            var delta = after.Pan - before.Pan;
+            after = after with
+            {
+                PanAutomation = pans.Select(p => p with
+                {
+                    Value = Math.Clamp(p.Value + delta, -1, 1)
+                }).ToArray()
+            };
+        }
         if (after == before) return;
         BeginEffectEdit();
         _project.AudioTracks[track] = after;
         MarkDirty();
         Timeline.InvalidateVisual();
+        SynchronizeMixerPanels();
         QueueMixerRefresh();
     }
 
@@ -243,7 +297,22 @@ public partial class MainWindow
         BeginEffectEdit();
         _project.MasterAudio = after;
         MarkDirty();
+        SynchronizeMixerPanels();
         QueueMixerRefresh();
+    }
+
+    private void SynchronizeMixerPanels()
+    {
+        // The original inspector and new console edit identical immutable
+        // records. Avoid value-changed feedback when synchronizing both.
+        var previous = _updatingEffects;
+        _updatingEffects = true;
+        try
+        {
+            SyncAudioMixerControls();
+            SyncAudioWorkspaceControls();
+        }
+        finally { _updatingEffects = previous; }
     }
 
     private void QueueMixerRefresh()

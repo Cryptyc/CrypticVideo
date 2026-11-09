@@ -24,7 +24,9 @@ internal sealed record RenderClip(
 internal sealed record RenderSequence(IReadOnlyList<RenderClip> Clips,
     double DurationSeconds, int FramesPerSecond,
     IReadOnlyList<AudioTrackSettings>? AudioTracks = null,
-    MasterAudioSettings? MasterAudio = null);
+    MasterAudioSettings? MasterAudio = null,
+    // Preview windows shift t=0; automation stays in absolute sequence time.
+    double AudioAutomationStart = 0);
 
 internal sealed record ExportEncoder(string Name, string Label)
 {
@@ -397,9 +399,30 @@ internal static class TimelineRenderService
                     output.Append($"[audio{member.n}]");
                 if (members.Length > 1)
                     output.Append($"amix=inputs={members.Length}:duration=longest:normalize=0,");
-                output.Append(AudioMixerFilterBuilder.TrackFilters(strip));
+                output.Append(AudioMixerFilterBuilder.TrackFilters(strip,
+                    sequence.AudioAutomationStart));
                 output.Append($"[track{group.Key}];");
                 buses.Add($"[track{group.Key}]");
+            }
+
+            // Sidechain duck A2 music from A1 dialogue after each track's
+            // own EQ, automation, compression and static controls. Split
+            // dialogue into a programme branch and a detector branch;
+            // never consume the detector and accidentally remove dialogue
+            // from the final mix. Pad the detector to sequence end so the
+            // music continues after the last spoken clip.
+            if (buses.Contains("[track3]") && buses.Contains("[track4]") &&
+                Strip(3).DuckingEnabled)
+            {
+                output.Append("[track4]asplit=2[track4programme][track4send];");
+                output.Append("[track4send]apad=pad_dur=" + seconds +
+                    ",atrim=duration=" + seconds +
+                    ",asetpts=PTS-STARTPTS[track4detector];");
+                output.Append("[track3][track4detector]" +
+                    AudioMixerFilterBuilder.DuckingFilter(Strip(3)) +
+                    "[track3ducked];");
+                buses[buses.IndexOf("[track3]")] = "[track3ducked]";
+                buses[buses.IndexOf("[track4]")] = "[track4programme]";
             }
 
             if (buses.Count == 0)
