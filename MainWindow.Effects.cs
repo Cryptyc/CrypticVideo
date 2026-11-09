@@ -146,8 +146,11 @@ public partial class MainWindow
         }
 
         QueueEffectRefresh(clip);
-        SetStatus($"Applied {effect.Name} to {clip.Name}. " +
-            "Adjust the result in Clip Properties; Ctrl+Z to undo.");
+        SetStatus(effect.Kind == TimelineEffectKind.VideoStabilization
+            ? $"Enabled stabilisation for {clip.Name}. " +
+              "Use Analyse & prepare in Clip Properties to process the source."
+            : $"Applied {effect.Name} to {clip.Name}. " +
+              "Adjust the result in Clip Properties; Ctrl+Z to undo.");
         return true;
     }
 }
