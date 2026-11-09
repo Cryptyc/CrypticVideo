@@ -24,7 +24,11 @@ internal static class TimelinePreviewGraph
         sequence with
         {
             Clips = sequence.Clips
-                .Where(clip => !clip.IsAudio)
+                .Where(clip => !clip.IsAudio &&
+                    (sequence.Tracks is null ||
+                     clip.TrackIndex < 0 ||
+                     clip.TrackIndex >= sequence.Tracks.Count ||
+                     sequence.Tracks[clip.TrackIndex].Visible))
                 .Select(clip => clip.NestedSequence is null ? clip :
                     clip with { NestedSequence = ForVideo(clip.NestedSequence) })
                 .ToArray()
@@ -36,7 +40,8 @@ internal static class TimelinePreviewGraph
             sequence.AudioTracks is { } tracks && index >= 0 &&
             index < tracks.Count ? tracks[index] : new AudioTrackSettings();
 
-        var solo = Enumerable.Range(0, 5).Any(track => Strip(track).Solo);
+        var solo = Enumerable.Range(0, sequence.AudioTracks?.Count ?? 5)
+            .Any(track => Strip(track).Solo);
         // The full slice is used for link suppression BEFORE inputs are
         // removed. Otherwise an A1/A2 companion could inadvertently cause
         // the embedded audio from the corresponding V1–V3 clip to play twice.
@@ -187,7 +192,7 @@ internal static class TimelinePreviewGraph
 
         return new RenderSequence(clips, duration, sequence.FramesPerSecond,
             sequence.AudioTracks, sequence.MasterAudio,
-            sequence.AudioAutomationStart + start);
+            sequence.AudioAutomationStart + start, sequence.Tracks);
     }
 
     private static (double In, double Out, double Lead, double? OutAt)

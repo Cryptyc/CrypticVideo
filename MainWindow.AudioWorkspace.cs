@@ -25,11 +25,7 @@ public partial class MainWindow
     private readonly Dictionary<int, (Slider Fader, Slider Pan, TextBlock GainValue,
         TextBlock PanValue, TextBlock MeterHint, Button Select)> _audioChannelStrips = new();
 
-    private static readonly string[] AudioChannelNames =
-    {
-        "V3 • embedded", "V2 • embedded", "V1 • embedded",
-        "A2 • music", "A1 • dialogue"
-    };
+    private string AudioChannelName(int track) => _project.Tracks[track].Name;
 
     private Control BuildAudioWorkspacePanel()
     {
@@ -48,7 +44,7 @@ public partial class MainWindow
         var stack = new StackPanel { Spacing = 12, Margin = new Thickness(10) };
         stack.Children.Add(new TextBlock
         {
-            Text = "Five timeline channel strips and a master output. " +
+            Text = "One independent strip per timeline track, plus master output. " +
                 "Select a channel to edit its automation at right.",
             Foreground = Brush.Parse("#B8CBE1"), FontSize = 11,
             TextWrapping = TextWrapping.Wrap
@@ -57,7 +53,7 @@ public partial class MainWindow
         {
             Orientation = Orientation.Horizontal, Spacing = 7
         };
-        for (var track = 0; track < 5; track++)
+        for (var track = 0; track < _project.Tracks.Count; track++)
             channels.Children.Add(BuildAudioChannelStrip(track));
 
         channels.Children.Add(BuildAudioMasterStrip());
@@ -102,7 +98,7 @@ public partial class MainWindow
         var body = new StackPanel { Width = 128, Spacing = 7 };
         var select = new Button
         {
-            Content = AudioChannelNames[track], FontSize = 10,
+            Content = AudioChannelName(track), FontSize = 10,
             FontWeight = FontWeight.SemiBold,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             Padding = new Thickness(3, 6)
@@ -311,22 +307,23 @@ public partial class MainWindow
         });
 
         body.Children.Add(SectionTitle("DIALOGUE → MUSIC DUCKING"));
-        body.Children.Add(TrackSwitch(3, "Duck A2 music under A1 dialogue",
+        var musicTrack = _project.FirstAudioTrack;
+        body.Children.Add(TrackSwitch(musicTrack, "Duck against another audio track",
             s => s.DuckingEnabled, (s, enabled) => s with
             {
                 DuckingEnabled = enabled
             }));
-        body.Children.Add(TrackSlider(3, "Threshold", -60, -6, "dB",
+        body.Children.Add(TrackSlider(musicTrack, "Threshold", -60, -6, "dB",
             s => s.DuckThresholdDb, (s, v) => s with { DuckThresholdDb = v }));
-        body.Children.Add(TrackSlider(3, "Ratio", 1, 20, ":1",
+        body.Children.Add(TrackSlider(musicTrack, "Ratio", 1, 20, ":1",
             s => s.DuckRatio, (s, v) => s with { DuckRatio = v }));
-        body.Children.Add(TrackSlider(3, "Attack", 1, 1000, "ms",
+        body.Children.Add(TrackSlider(musicTrack, "Attack", 1, 1000, "ms",
             s => s.DuckAttackMs, (s, v) => s with { DuckAttackMs = v }));
-        body.Children.Add(TrackSlider(3, "Release", 20, 3000, "ms",
+        body.Children.Add(TrackSlider(musicTrack, "Release", 20, 3000, "ms",
             s => s.DuckReleaseMs, (s, v) => s with { DuckReleaseMs = v }));
         body.Children.Add(new TextBlock
         {
-            Text = "Sidechain compressor on A2, keyed from A1. " +
+            Text = "Sidechain compressor on this audio lane, keyed from another audible audio lane. " +
                 "Reduction varies with dialogue level; the ratio is " +
                 "not a fixed attenuation in dB.",
             TextWrapping = TextWrapping.Wrap, FontSize = 10,
@@ -447,7 +444,9 @@ public partial class MainWindow
         _updatingEffects = true;
         try
         {
-            for (var i = 0; i < 5; i++)
+            _selectedAudioTrack = Math.Clamp(_selectedAudioTrack, 0,
+                _project.Tracks.Count - 1);
+            for (var i = 0; i < _project.Tracks.Count; i++)
             {
                 if (!_audioChannelStrips.TryGetValue(i, out var controls))
                     continue;
@@ -469,7 +468,7 @@ public partial class MainWindow
             var locked = _project.LockedTracks[_selectedAudioTrack];
             if (_audioAutomationTitle is not null)
                 _audioAutomationTitle.Text =
-                    AudioChannelNames[_selectedAudioTrack] +
+                    AudioChannelName(_selectedAudioTrack) +
                     (locked ? " · LOCKED" : "");
             _audioAutomationCurve.IsEnabled = !locked;
             _audioAutomationCurve.SetCurve(CurrentAutomation(),

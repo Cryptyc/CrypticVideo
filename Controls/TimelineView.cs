@@ -14,7 +14,7 @@ public partial class TimelineView : Control
     private const double HeaderWidth = 136;
     private const double RulerHeight = 34;
     private const double TrackHeight = 64;
-    private const int TrackCount = 5;
+    private int TrackCount => Project?.Tracks.Count ?? 5;
     private readonly IBrush _bg = Brush.Parse("#141820");
     private readonly IBrush _header = Brush.Parse("#1B202B");
     private readonly IBrush _border = Brush.Parse("#2A303E");
@@ -148,6 +148,7 @@ public partial class TimelineView : Control
     private void UpdateExtent()
     {
         if (Project is null) return;
+        MinHeight = RulerHeight + TrackHeight * TrackCount;
         var last = Math.Max(
             Project.Clips.Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max(),
             Project.Markers.Select(m => m.Time).DefaultIfEmpty(0).Max());
@@ -176,14 +177,23 @@ public partial class TimelineView : Control
             Label(context, TimeSpan.FromSeconds(t).ToString(@"mm\:ss"), x + 5, 6, 11, _muted);
         }
 
-        var names = new[] { "V3  •  Overlay", "V2  •  B-roll", "V1  •  Primary", "A2  •  Music", "A1  •  Dialogue" };
         for (var i = 0; i < TrackCount; i++)
         {
             var y = RulerHeight + i * TrackHeight;
             context.FillRectangle(i % 2 == 0 ? Brush.Parse("#191D27") : _bg, new Rect(0, y, Bounds.Width, TrackHeight));
             context.FillRectangle(_header, new Rect(0, y, HeaderWidth - 1, TrackHeight - 1));
             context.DrawLine(new Pen(_border), new Point(0, y + TrackHeight), new Point(Bounds.Width, y + TrackHeight));
-            Label(context, names[i], 14, y + 13, 12, _text);
+            var definition = Project.Tracks[i];
+            var name = definition.Name;
+            Label(context, name.Length > 18 ? name[..17] + "…" : name,
+                11, y + 13, 11,
+                definition.Visible ? _text : _muted);
+            if (!string.IsNullOrWhiteSpace(definition.GroupId))
+                Label(context, "◧ " + (definition.GroupId.Length > 11
+                    ? definition.GroupId[..11] : definition.GroupId),
+                    11, y + 25, 9, _muted);
+            if (definition.Kind == TimelineTrackKind.Video && !definition.Visible)
+                Label(context, "HIDDEN", 77, y + 14, 9, _playhead);
             // M/S are real hit-tested track controls, not decorative symbols.
             var strip = Project.AudioTracks[i];
             context.FillRectangle(strip.Mute ? _playhead : _border,
@@ -540,10 +550,11 @@ public partial class TimelineView : Control
             return false;
         var draggedId = e.DataTransfer.TryGetValue(MediaDragData.AssetId);
         var dragged = Project.Media.FirstOrDefault(m => m.Id == draggedId);
-        if (dragged is null || (track < 3 ? !dragged.HasVideo : !dragged.HasAudio))
+        if (dragged is null ||
+            (Project.IsVideoTrack(track) ? !dragged.HasVideo : !dragged.HasAudio))
             return false;
-        if (track < 3 && dragged.HasAudio &&
-            Project.LockedTracks[track == 2 ? 4 : 3]) return false;
+        if (Project.IsVideoTrack(track) && dragged.HasAudio &&
+            Project.LockedTracks[Project.LinkedAudioTrackForVideo(track)]) return false;
         asset = dragged;
         return true;
     }
@@ -562,7 +573,8 @@ public partial class TimelineView : Control
         if (!TryGetDropLocation(e, out track, out time)) return false;
         // C# disallows capturing an out parameter in a LINQ expression.
         var destinationTrack = track;
-        return paths.Any(path => MediaFileTypes.CanPlaceOnTrack(path, destinationTrack));
+        return paths.Any(path => MediaFileTypes.CanPlaceOnTrack(path,
+            Project!.IsVideoTrack(destinationTrack)));
     }
 
     /// <summary>
@@ -624,7 +636,8 @@ public partial class TimelineView : Control
                 // Duration is unknown until ffprobe completes. Show a
                 // five-second placeholder (the still-image default).
                 var first = explorerPaths.First(path =>
-                    MediaFileTypes.CanPlaceOnTrack(path, explorerTrack));
+                    MediaFileTypes.CanPlaceOnTrack(path,
+                        Project!.IsVideoTrack(explorerTrack)));
                 var imported = Project?.Media.FirstOrDefault(asset =>
                     string.Equals(asset.FilePath, first, StringComparison.OrdinalIgnoreCase));
                 var duration = imported is null ? 5 :
@@ -1002,8 +1015,27 @@ public partial class TimelineView : Control
                 Math.Max(active.Start - minStart, aligned)) - active.Start;
             var targetTrack = (int)((point.Y - RulerHeight) / TrackHeight);
             var verticalOffset = targetTrack - active.Track;
-            var validTrack = targetTrack >= 0 && targetTrack < TrackCount &&
-                (active.Track < 3 ? targetTrack < 3 : targetTrack >= 3);
+            var validTrack = Project.TrackExists(targetTrack) &&
+                Project.IsVideoTrack(active.Track) ==
+                    Project.IsVideoTrack(targetTrack);
+            int TargetLane(TimelineClip moved)
+            {
+                var origin = _original[moved.Id].Track;
+                if (!validTrack) return origin;
+                if (moved.IsAudio == _activeClip.IsAudio)
+                    return moved.IsAudio
+                        ? Math.Clamp(origin + verticalOffset,
+                            Project.FirstAudioTrack, Project.Tracks.Count - 1)
+                        : Math.Clamp(origin + verticalOffset,
+                            0, Project.VideoTrackCount - 1);
+                if (verticalOffset != 0 &&
+                    !string.IsNullOrEmpty(moved.LinkGroupId) &&
+                    moved.LinkGroupId == _activeClip.LinkGroupId)
+                    return _activeClip.IsAudio
+                        ? Project.LinkedVideoTrackForAudio(targetTrack)
+                        : Project.LinkedAudioTrackForVideo(targetTrack);
+                return origin;
+            }
 
             // A vertical move must not shift *any* linked component onto a
             // locked destination. Reject the entire drag, not just that clip.
@@ -1011,27 +1043,7 @@ public partial class TimelineView : Control
                 .Where(c => _original.ContainsKey(c.Id))
                 .Any(c =>
                 {
-                    var baseline = _original[c.Id];
-                    var destination = baseline.Track;
-                    if (active.Track < 3)
-                    {
-                        if (!c.IsAudio)
-                            destination = Math.Clamp(baseline.Track + verticalOffset, 0, 2);
-                        else if (verticalOffset != 0 &&
-                                 !string.IsNullOrEmpty(c.LinkGroupId) &&
-                                 c.LinkGroupId == _activeClip.LinkGroupId)
-                            destination = targetTrack == 2 ? 4 : 3;
-                    }
-                    else
-                    {
-                        if (c.IsAudio)
-                            destination = Math.Clamp(baseline.Track + verticalOffset, 3, 4);
-                        else if (verticalOffset != 0 &&
-                                 !string.IsNullOrEmpty(c.LinkGroupId) &&
-                                 c.LinkGroupId == _activeClip.LinkGroupId)
-                            destination = targetTrack == 4 ? 2 : 1;
-                    }
-                    return Project.LockedTracks[destination];
+                    return Project.LockedTracks[TargetLane(c)];
                 });
             if (blockedDestination) offset = 0;
             foreach (var clip in Project.Clips.Where(c => _original.ContainsKey(c.Id)))
@@ -1040,24 +1052,7 @@ public partial class TimelineView : Control
                 clip.Start = Math.Max(0, baseline.Start + offset);
                 clip.TrackIndex = baseline.Track;
                 if (!validTrack || blockedDestination) continue;
-                if (active.Track < 3)
-                {
-                    if (!clip.IsAudio)
-                        clip.TrackIndex = Math.Clamp(baseline.Track + verticalOffset, 0, 2);
-                    else if (verticalOffset != 0 &&
-                             !string.IsNullOrEmpty(clip.LinkGroupId) &&
-                             clip.LinkGroupId == _activeClip.LinkGroupId)
-                        clip.TrackIndex = targetTrack == 2 ? 4 : 3;
-                }
-                else
-                {
-                    if (clip.IsAudio)
-                        clip.TrackIndex = Math.Clamp(baseline.Track + verticalOffset, 3, 4);
-                    else if (verticalOffset != 0 &&
-                             !string.IsNullOrEmpty(clip.LinkGroupId) &&
-                             clip.LinkGroupId == _activeClip.LinkGroupId)
-                        clip.TrackIndex = targetTrack == 4 ? 2 : 1;
-                }
+                clip.TrackIndex = TargetLane(clip);
             }
         }
         else

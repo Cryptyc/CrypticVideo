@@ -21,7 +21,7 @@ public partial class MainWindow
         try
         {
             if (_closing || !ReferenceEquals(_project, targetProject)) return;
-            if (track is < 0 or > 4 || targetProject.LockedTracks[track])
+            if (!targetProject.TrackExists(track) || targetProject.LockedTracks[track])
             {
                 SetStatus("Unlock the destination track before dropping media.");
                 return;
@@ -50,7 +50,7 @@ public partial class MainWindow
                     continue;
                 }
 
-                if (!File.Exists(path) || !MediaFileTypes.CanPlaceOnTrack(path, track))
+                if (!File.Exists(path) || !MediaFileTypes.CanPlaceOnTrack(path, targetProject.IsVideoTrack(track)))
                 {
                     failures.Add($"{Path.GetFileName(path)}: unsupported file or destination track");
                     continue;
@@ -78,13 +78,13 @@ public partial class MainWindow
                 // remain unlocked. A video with embedded audio creates two
                 // linked clips, so never insert only the video half.
                 if (targetProject.LockedTracks[track] ||
-                    (track < 3 && asset.HasAudio &&
-                     targetProject.LockedTracks[track == 2 ? 4 : 3]))
+                    (targetProject.IsVideoTrack(track) && asset.HasAudio &&
+                     targetProject.LockedTracks[targetProject.LinkedAudioTrackForVideo(track)]))
                 {
                     failures.Add($"{asset.Name}: unlock the destination and linked audio tracks");
                     continue;
                 }
-                if (track < 3 ? !asset.HasVideo : !asset.HasAudio)
+                if (targetProject.IsVideoTrack(track) ? !asset.HasVideo : !asset.HasAudio)
                 {
                     failures.Add($"{asset.Name}: no compatible video/audio stream for this track");
                     continue;
@@ -125,10 +125,7 @@ public partial class MainWindow
                 CommitEdit();
 
             var summary = placed.Count > 0
-                ? $"Placed {placed.Count} file(s) on {(track switch
-                    {
-                        0 => "V3", 1 => "V2", 2 => "V1", 3 => "A2", _ => "A1"
-                    })} at {start:0.00}s"
+                ? $"Placed {placed.Count} file(s) on {targetProject.Tracks[track].Name} at {start:0.00}s"
                 : "No files placed on the timeline";
             if (imported > 0) summary += $"; imported {imported} new asset(s)";
             if (reused > 0) summary += $"; reused {reused} existing asset(s)";

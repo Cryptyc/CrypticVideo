@@ -320,7 +320,7 @@ public partial class MainWindow
                 if (!_motionTargetIds.Contains(_motionTargetId))
                     _motionTargetId = _motionTargetIds.FirstOrDefault();
                 _motionTargetPicker.ItemsSource = targets.Select(target =>
-                    $"{target.Name} · {new[] { "V3", "V2", "V1" }[target.TrackIndex]}").ToArray();
+                    $"{target.Name} · {_project.Tracks[target.TrackIndex].Name}").ToArray();
                 _motionTargetPicker.SelectedIndex = Array.IndexOf(_motionTargetIds, _motionTargetId);
                 _motionTargetPicker.IsEnabled = editable && targets.Length > 0;
             }

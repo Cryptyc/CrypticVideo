@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 9;
+    public const int CurrentVersion = 10;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -38,6 +38,7 @@ internal static class ProjectFileService
             PlayheadSeconds = project.PlayheadSeconds,
             ZoomPixelsPerSecond = project.ZoomPixelsPerSecond,
             AudioTracks = project.AudioTracks.ToList(),
+            Tracks = project.Tracks.ToList(),
             MasterAudio = project.MasterAudio,
             LockedTracks = project.LockedTracks.ToArray(),
             Markers = project.Markers.ToList(),
@@ -64,6 +65,7 @@ internal static class ProjectFileService
                 PlayheadSeconds = seq.PlayheadSeconds,
                 ZoomPixelsPerSecond = seq.ZoomPixelsPerSecond,
                 LockedTracks = seq.LockedTracks.ToArray(),
+                Tracks = seq.Tracks.ToList(),
                 Markers = seq.Markers.ToList(),
                 AudioTracks = seq.AudioTracks.ToList(),
                 MasterAudio = seq.MasterAudio,
@@ -172,6 +174,8 @@ internal static class ProjectFileService
             LockedTracks = (data.LockedTracks ?? new bool[5]).ToArray()
         };
 
+        if (data.Version >= 10)
+            result.ActiveSequence.Tracks = data.Tracks.ToList();
         result.Markers.AddRange(data.Markers ?? new List<TimelineMarker>());
 
         foreach (var item in data.Media)
@@ -202,6 +206,8 @@ internal static class ProjectFileService
                     ZoomPixelsPerSecond = entry.ZoomPixelsPerSecond,
                     LockedTracks = entry.LockedTracks.ToArray(),
                     AudioTracks = entry.AudioTracks.ToArray(),
+                    Tracks = data.Version >= 10
+                        ? entry.Tracks.ToList() : TimelineTrack.Defaults(),
                     MasterAudio = entry.MasterAudio
                 };
                 seq.Markers.AddRange(entry.Markers);
@@ -257,7 +263,7 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or CurrentVersion))
+        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or CurrentVersion))
             throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1–{CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
@@ -274,8 +280,12 @@ internal static class ProjectFileService
                     seq.Clips is null || seq.Clips.Count > 100000 ||
                     !ValidNonnegative(seq.PlayheadSeconds) ||
                     !InRange(seq.ZoomPixelsPerSecond, 8, 100) ||
-                    seq.LockedTracks is null || seq.LockedTracks.Length != 5 ||
-                    seq.AudioTracks is null || seq.AudioTracks.Count != 5 ||
+                    seq.LockedTracks is null || seq.AudioTracks is null ||
+                    (data.Version < 10
+                        ? seq.LockedTracks.Length != 5 || seq.AudioTracks.Count != 5
+                        : !ValidTracks(seq.Tracks) ||
+                          seq.LockedTracks.Length != seq.Tracks.Count ||
+                          seq.AudioTracks.Count != seq.Tracks.Count) ||
                     seq.AudioTracks.Any(a => !ValidAudioStrip(a)) ||
                     !ValidMasterBus(seq.MasterAudio) ||
                     seq.Markers is null || seq.Markers.Count > 10000 ||
@@ -304,12 +314,16 @@ internal static class ProjectFileService
             data.LeftDockWidth > 5000 || data.RightDockWidth > 5000)
             throw new InvalidDataException("Invalid saved workspace width.");
 
-        if (data.AudioTracks is null || data.AudioTracks.Count != 5 ||
+        if (data.AudioTracks is null ||
+            (data.Version < 10 ? data.AudioTracks.Count != 5 :
+                !ValidTracks(data.Tracks) || data.AudioTracks.Count != data.Tracks.Count) ||
             data.AudioTracks.Any(strip => !ValidAudioStrip(strip)) ||
             !ValidMasterBus(data.MasterAudio))
             throw new InvalidDataException("Invalid audio mixer settings.");
 
-        if (data.LockedTracks is null || data.LockedTracks.Length != 5 ||
+        if (data.LockedTracks is null ||
+            (data.Version < 10 ? data.LockedTracks.Length != 5 :
+                data.LockedTracks.Length != data.Tracks.Count) ||
             data.Markers is null || data.Markers.Count > 10000 ||
             data.Markers.Any(marker => marker is null ||
                 string.IsNullOrWhiteSpace(marker.Id) || marker.Id.Length > 128 ||
@@ -333,13 +347,25 @@ internal static class ProjectFileService
 
         var mediaById = data.Media.ToDictionary(item => item.Id, StringComparer.Ordinal);
         var clipIds = new HashSet<string>(StringComparer.Ordinal);
+        var trackOwners = new Dictionary<ClipEntry, List<TimelineTrack>>(
+            ReferenceEqualityComparer.Instance);
+        if (data.Version >= 10)
+            foreach (var seq in sequenceFiles)
+                foreach (var entry in seq.Clips)
+                    trackOwners[entry] = seq.Tracks;
         var sequenceIds = sequenceFiles.Select(seq => seq.Id)
             .ToHashSet(StringComparer.Ordinal);
         foreach (var clip in allClips)
         {
+            var definitions = data.Version >= 10
+                ? trackOwners.GetValueOrDefault(clip, data.Tracks) : null;
+            var validTrack = definitions is null ?
+                clip.TrackIndex is >= 0 and <= 4 :
+                clip.TrackIndex >= 0 && clip.TrackIndex < definitions.Count &&
+                (definitions[clip.TrackIndex].Kind == TimelineTrackKind.Audio) == clip.IsAudio;
             if (string.IsNullOrWhiteSpace(clip.Id) || !clipIds.Add(clip.Id) ||
                 string.IsNullOrWhiteSpace(clip.Name) ||
-                clip.TrackIndex is < 0 or > 4 ||
+                !validTrack ||
                 !ValidNonnegative(clip.Start) || !ValidPositive(clip.Duration) ||
                 !ValidNonnegative(clip.SourceIn) ||
                 !double.IsFinite(clip.RotationDegrees) || Math.Abs(clip.RotationDegrees) > 180 ||
@@ -369,7 +395,7 @@ internal static class ProjectFileService
                 !ValidNonnegative(clip.AudioFadeIn) || !ValidNonnegative(clip.AudioFadeOut) ||
                 clip.VideoFadeIn + clip.VideoFadeOut > clip.Duration + 1e-6 ||
                 clip.AudioFadeIn + clip.AudioFadeOut > clip.Duration + 1e-6 ||
-                clip.IsAudio != (clip.TrackIndex >= 3) ||
+                (definitions is null && clip.IsAudio != (clip.TrackIndex >= 3)) ||
                 (!string.IsNullOrEmpty(clip.MediaId) && !ids.Contains(clip.MediaId)) ||
                 (!string.IsNullOrEmpty(clip.SourceSequenceId) &&
                     (!sequenceIds.Contains(clip.SourceSequenceId) ||
@@ -378,7 +404,7 @@ internal static class ProjectFileService
 
             if (clip.Title is { } title)
             {
-                if (clip.IsAudio || clip.TrackIndex >= 3 ||
+                if (clip.IsAudio || (definitions is null && clip.TrackIndex >= 3) ||
                     !string.IsNullOrEmpty(clip.MediaId))
                     throw new InvalidDataException("Titles must be video clips without a media reference.");
                 GraphicOverlayService.Validate(title);
@@ -435,6 +461,18 @@ internal static class ProjectFileService
         }
     }
 
+    private static bool ValidTracks(List<TimelineTrack>? tracks)
+    {
+        if (tracks is null || tracks.Count is < 2 or > EditorProject.MaxTracks ||
+            tracks.Any(track => !TimelineTrack.IsValid(track)) ||
+            tracks.Select(track => track.Id).Distinct(StringComparer.Ordinal).Count()
+                != tracks.Count) return false;
+        var video = tracks.Count(track => track.Kind == TimelineTrackKind.Video);
+        return video > 0 && video < tracks.Count &&
+            tracks.Take(video).All(track => track.Kind == TimelineTrackKind.Video) &&
+            tracks.Skip(video).All(track => track.Kind == TimelineTrackKind.Audio);
+    }
+
     private static bool ValidAudioStrip(AudioTrackSettings? strip) =>
         strip is not null &&
         InRange(strip.GainDb, -60, 12) &&
@@ -476,6 +514,7 @@ internal sealed class ProjectFile
     public double RightDockWidth { get; set; } = 290;
     public List<AudioTrackSettings> AudioTracks { get; set; } =
         Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToList();
+    public List<TimelineTrack> Tracks { get; set; } = TimelineTrack.Defaults();
     public MasterAudioSettings MasterAudio { get; set; } = new();
     public bool[] LockedTracks { get; set; } = new bool[5];
     public List<TimelineMarker> Markers { get; set; } = new();
@@ -492,6 +531,7 @@ internal sealed class SequenceEntry
     public double PlayheadSeconds { get; set; }
     public double ZoomPixelsPerSecond { get; set; } = 24;
     public bool[] LockedTracks { get; set; } = new bool[5];
+    public List<TimelineTrack> Tracks { get; set; } = TimelineTrack.Defaults();
     public List<TimelineMarker> Markers { get; set; } = new();
     public List<AudioTrackSettings> AudioTracks { get; set; } =
         Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToList();

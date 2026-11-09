@@ -27,7 +27,8 @@ internal sealed record RenderSequence(IReadOnlyList<RenderClip> Clips,
     IReadOnlyList<AudioTrackSettings>? AudioTracks = null,
     MasterAudioSettings? MasterAudio = null,
     // Preview windows shift t=0; automation stays in absolute sequence time.
-    double AudioAutomationStart = 0);
+    double AudioAutomationStart = 0,
+    IReadOnlyList<TimelineTrack>? Tracks = null);
 
 internal sealed record ExportEncoder(string Name, string Label)
 {
@@ -118,7 +119,7 @@ internal static class TimelineRenderService
                 }
                 else if (clip.Title is { } title)
                 {
-                    if (clip.IsAudio || clip.TrackIndex >= 3 || clip.MediaId.Length != 0)
+                    if (clip.IsAudio || clip.MediaId.Length != 0)
                         throw new InvalidOperationException(
                             "Titles must be on a video track without a media ID.");
                     source = GraphicOverlayService.GetOrCreateTitle(title);
@@ -160,7 +161,8 @@ internal static class TimelineRenderService
                 throw new InvalidOperationException(
                     "Timeline duration must be between 0 and 24 hours.");
             var render = new RenderSequence(clips.ToArray(), duration, project.FrameRate,
-                sequence.AudioTracks.ToArray(), sequence.MasterAudio);
+                sequence.AudioTracks.ToArray(), sequence.MasterAudio,
+                Tracks: sequence.Tracks.ToArray());
             var sources = TimelineNestedGraph.LeafInputs(render);
             if (sources.Count > MaxInputs)
                 throw new InvalidOperationException(
@@ -269,10 +271,13 @@ internal static class TimelineRenderService
         output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds}," +
             (cudaCompositing ? "format=yuv420p,hwupload[base0];" : "format=rgba[base0];"));
 
-        // V1 (track 2) behind V2 (1) behind V3 (0). Later clips on the same
+        // Lower video tracks behind upper video tracks. Later clips on the same
         // track are drawn after earlier clips, matching the preview priority.
         var sorted = sequence.Clips.Select((clip, index) => (clip, index))
-            .Where(item => !item.clip.IsAudio)
+            .Where(item => !item.clip.IsAudio &&
+                (sequence.Tracks is null ||
+                 item.clip.TrackIndex >= sequence.Tracks.Count ||
+                 sequence.Tracks[item.clip.TrackIndex].Visible))
             .OrderByDescending(item => item.clip.TrackIndex)
             .ThenBy(item => item.clip.Start)
             .ThenBy(item => item.index)
@@ -331,8 +336,12 @@ internal static class TimelineRenderService
                 ClipEffectFilterBuilder.Animated(frames, ClipKeyframeProperty.Zoom))
                 output.Append($",scale=w=trunc(iw*({zoom})):h=trunc(ih*({zoom})):eval=frame");
 
-            if (clip.Effects.Opacity < 0.99999)
-                output.Append($",colorchannelmixer=aa={Number(clip.Effects.Opacity)}");
+            var trackOpacity = sequence.Tracks is { } tracks &&
+                clip.TrackIndex >= 0 && clip.TrackIndex < tracks.Count
+                    ? tracks[clip.TrackIndex].Opacity : 1;
+            var effectiveOpacity = clip.Effects.Opacity * trackOpacity;
+            if (effectiveOpacity < 0.99999)
+                output.Append($",colorchannelmixer=aa={Number(effectiveOpacity)}");
 
             var fadeIn = Math.Max(0, clip.VideoFadeIn);
             var fadeOut = Math.Max(0, clip.VideoFadeOut);
@@ -381,7 +390,8 @@ internal static class TimelineRenderService
             var settingsByTrack = sequence.AudioTracks;
             AudioTrackSettings Strip(int track) => settingsByTrack is not null &&
                 track < settingsByTrack.Count ? settingsByTrack[track] : new AudioTrackSettings();
-            var anySolo = Enumerable.Range(0, 5).Any(i => Strip(i).Solo);
+            var anySolo = Enumerable.Range(0, settingsByTrack?.Count ?? 5)
+                .Any(i => Strip(i).Solo);
             // Never construct disconnected filter outputs for muted/non-solo
             // tracks. This also avoids decoding audio that cannot be heard.
             audio = audio.Where(item =>
@@ -430,24 +440,36 @@ internal static class TimelineRenderService
                 buses.Add($"[track{group.Key}]");
             }
 
-            // Sidechain duck A2 music from A1 dialogue after each track's
-            // own EQ, automation, compression and static controls. Split
-            // dialogue into a programme branch and a detector branch;
-            // never consume the detector and accidentally remove dialogue
-            // from the final mix. Pad the detector to sequence end so the
-            // music continues after the last spoken clip.
-            if (buses.Contains("[track3]") && buses.Contains("[track4]") &&
-                Strip(3).DuckingEnabled)
+            // Duck the first enabled music strip against a different
+            // audible audio lane. Track IDs travel with mixer settings
+            // during reorders, preserving ducking even when indices change.
+            var audioStart = sequence.Tracks?.Count(t =>
+                t.Kind == TimelineTrackKind.Video) ?? 3;
+            var duckIndex = Enumerable.Range(audioStart,
+                    Math.Max(0, (settingsByTrack?.Count ?? 5) - audioStart))
+                .FirstOrDefault(i => Strip(i).DuckingEnabled &&
+                    buses.Contains($"[track{i}]"), -1);
+            if (duckIndex >= 0)
             {
-                output.Append("[track4]asplit=2[track4programme][track4send];");
-                output.Append("[track4send]apad=pad_dur=" + seconds +
-                    ",atrim=duration=" + seconds +
-                    ",asetpts=PTS-STARTPTS[track4detector];");
-                output.Append("[track3][track4detector]" +
-                    AudioMixerFilterBuilder.DuckingFilter(Strip(3)) +
-                    "[track3ducked];");
-                buses[buses.IndexOf("[track3]")] = "[track3ducked]";
-                buses[buses.IndexOf("[track4]")] = "[track4programme]";
+                var detector = Enumerable.Range(audioStart,
+                        Math.Max(0, (settingsByTrack?.Count ?? 5) - audioStart))
+                    .Where(i => i != duckIndex && buses.Contains($"[track{i}]"))
+                    .LastOrDefault(-1);
+                if (detector >= 0)
+                {
+                    output.Append($"[track{detector}]asplit=2" +
+                        $"[track{detector}programme][track{detector}send];");
+                    output.Append($"[track{detector}send]apad=pad_dur=" + seconds +
+                        ",atrim=duration=" + seconds +
+                        $",asetpts=PTS-STARTPTS[track{detector}detector];");
+                    output.Append($"[track{duckIndex}][track{detector}detector]" +
+                        AudioMixerFilterBuilder.DuckingFilter(Strip(duckIndex)) +
+                        $"[track{duckIndex}ducked];");
+                    buses[buses.IndexOf($"[track{duckIndex}]")] =
+                        $"[track{duckIndex}ducked]";
+                    buses[buses.IndexOf($"[track{detector}]")] =
+                        $"[track{detector}programme]";
+                }
             }
 
             if (buses.Count == 0)

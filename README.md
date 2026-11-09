@@ -2136,3 +2136,68 @@ continues operating on originals.
 high-resolution export, build a full-resolution render cache, or accelerate
 audio processing. Lossless FFV1 takes disk space and some background CPU
 time; for simple single-clip edits, live decoding may already be faster.
+
+## Dynamic video and audio tracks (project format v10)
+
+Every sequence now has an editable collection of video and audio lanes rather
+than a fixed V1–V3/A1–A2 layout. Existing projects open with their original
+five tracks in the same order and retain their mixer settings and clips.
+Newly saved projects use **format v10** to retain stable track IDs and layout.
+
+Choose **Tracks → Add video track**, **Add audio track**, or
+**Manage tracks…**. The manager supports:
+
+- Up to **24 total lanes** per sequence (at least one video and one audio).
+- Add, rename, delete (with confirmation when clips will be removed),
+  and move tracks up/down within their video or audio sections.
+- Per-video-track **Visible** and **Opacity** controls. Muting/soloing
+  continues to use each track's independent mixer strip and the timeline's
+  M/S buttons; locking prevents clip edits. Opacity multiplies each clip's
+  alpha before it is layered with the other tracks.
+- Optional **Group name** for visual organization. Groups are labelled
+  on the timeline; they do not change audio routing, create submix buses,
+  or collapse lanes.
+- Undo/redo for track additions/removals, reordering, labels, visibility,
+  opacity, grouping, locks and channel mix changes.
+
+Video rows always precede audio rows, with **top video on top** during
+compositing. New video tracks are inserted at the top; new audio tracks
+are inserted before the existing audio lanes. A dropped video with embedded
+sound creates its linked audio on the appropriate existing audio lane.
+Both halves remain linked through track moves. Titles, nested sequences,
+Explorer drops and Media Bin drops accept the new lanes.
+
+The inspector mixer, dedicated Audio workspace, sidechain ducking and
+automation controls are rebuilt for each sequence's track collection.
+Each track retains its own gain, pan, EQ, dynamics, automation and mute/solo
+settings when moved. Nested sequences use their own independent track
+layouts. The GPU/CPU compositor, background render-cache, live preview,
+and MP4 export share the same dynamic layer order.
+
+### Manual validation
+
+1. Open a v9 project; verify the familiar five tracks, positions and
+   A1/A2 mix. Add two video and three audio lanes, save, reopen, and
+   verify all track IDs, labels, ordering, locks and settings survived.
+2. Move a video clip onto a new layer, then move its linked audio. Trim,
+   split, drag to reorder, and drop media from both the Media Bin and
+   Explorer. Check video cannot be placed in audio lanes and vice versa.
+3. Hide a video track and fade another track's opacity from the manager.
+   Compare GPU Auto/Off preview and MP4 export, including black gaps,
+   masks, transitions, stills and titles.
+4. Reorder audio tracks with different EQ, pan, gain automation,
+   and ducking settings. Confirm each channel retains its settings,
+   sidechain ducking remains audible, and the master output is unaffected.
+5. Delete a track containing clips after confirming, then undo/redo.
+   Ensure no dangling index, stale selection or orphaned UI strip.
+6. Create a nested sequence with a different track count, insert it into
+   a host sequence and verify both video layering and audio mixing.
+7. Add tracks to the 24-lane cap, switch between differently configured
+   sequences, and scrub/play while background previews are populated.
+   Confirm UI can scroll vertically and project load rejects corrupted
+   track IDs, invalid track counts and clips assigned to the wrong kind.
+
+**Scope:** Track groups are organizational rather than collapsible or
+routable submix buses; those can be built on this persistent track-ID
+foundation later. Video output is still a fixed-resolution timeline with
+the existing alpha overlay behaviour.

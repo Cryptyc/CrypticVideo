@@ -22,12 +22,10 @@ internal static class MediaFileTypes
     internal static readonly HashSet<string> Extensions = new(
         Video.Concat(Audio).Concat(Images), StringComparer.OrdinalIgnoreCase);
 
-    internal static bool CanPlaceOnTrack(string path, int track)
+    internal static bool CanPlaceOnTrack(string path, bool videoTrack)
     {
         var extension = Path.GetExtension(path);
-        if (track is < 0 or > 4 || !Extensions.Contains(extension)) return false;
-        // A container such as MP4 may carry audio and is valid for either
-        // kind of track if ffprobe finds the corresponding stream.
-        return track < 3 ? !Audio.Contains(extension) : !Images.Contains(extension);
+        if (!Extensions.Contains(extension)) return false;
+        return videoTrack ? !Audio.Contains(extension) : !Images.Contains(extension);
     }
 }
