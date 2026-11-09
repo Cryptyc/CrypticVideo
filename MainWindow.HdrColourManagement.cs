@@ -2,6 +2,7 @@ using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
 using CrypticVideo.Models;
+using CrypticVideo.Services;
 
 namespace CrypticVideo;
 
@@ -154,7 +155,7 @@ public partial class MainWindow
         try
         {
             SetStatus("Probing source colour and HDR metadata…");
-            var probe = await Services.FfmpegMediaService.ProbeAsync(asset.FilePath);
+            var probe = await FfmpegMediaService.ProbeAsync(asset.FilePath);
             if (_closing || !ReferenceEquals(project, _project) ||
                 !project.Media.Contains(asset) ||
                 !string.Equals(asset.FilePath, probe.FilePath,

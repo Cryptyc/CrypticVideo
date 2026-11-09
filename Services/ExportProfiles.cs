@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
@@ -80,11 +81,11 @@ internal static class ExportProfiles
     {
         if (settings.Mode == ExportEncoderMode.Manual)
             return available.Where(e => e.Name == settings.Encoder &&
-                (settings.OutputColour == Models.VideoColourSpace.Rec709 ||
+                (settings.OutputColour == VideoColourSpace.Rec709 ||
                  e.Name == "libx265" ||
                  e.Name.StartsWith("hevc_", StringComparison.Ordinal))).ToArray();
 
-        var hdr = settings.OutputColour != Models.VideoColourSpace.Rec709;
+        var hdr = settings.OutputColour != VideoColourSpace.Rec709;
         var gpu = hdr || settings.Codec == ExportVideoCodec.Hevc ? HevcGpu : H264Gpu;
         var software = hdr || settings.Codec == ExportVideoCodec.Hevc ?
             HevcSoftware : H264Software;
