@@ -2717,3 +2717,148 @@ is approximated with bounded interpolation anchors to keep FFmpeg
 filter expressions reasonably sized; especially extreme ramps should
 be checked in exported output. Real-time optical flow depends on
 CPU/GPU resources and the bundled FFmpeg filter availability.
+
+## HDR and colour management (project format v16)
+
+CrypticVideo now supports tagged Rec.709 SDR, Rec.2020 HDR10/PQ and Rec.2020
+HLG footage with **explicit working, preview and export colour transforms**.
+Project colour preferences and source-file metadata survive save/load and
+autosave. Source footage is never modified.
+
+### 1. Set up the working colour space
+
+In **Colour → HDR & Colour Management**, choose:
+
+- **Rec.709 SDR (default):** Existing 8-bit SDR editing remains unchanged;
+  tagged PQ/HLG source video is converted to linear light and tone-mapped
+  into Rec.709 before grading and compositing.
+- **Rec.2020 PQ / HDR10:** Compose decoded footage in Rec.2020 with 10-bit
+  YUV frames, preserving HDR values through compatible filter stages.
+- **Rec.2020 HLG:** Work and compose in Rec.2020 HLG with 10-bit frames.
+  Colour space conversions also support PQ→HLG and HLG→PQ deliveries.
+
+Adjust **HDR peak nits** (400–10,000), **SDR paper-white nits** for
+SDR→HDR placement, and **Hable / Reinhard / Mobius** for HDR→SDR monitor
+tone mapping. The renderer explicitly converts source transfer, matrix,
+range and primaries using FFmpeg `zscale`, then uses linear-light
+`tonemap` for HDR→SDR.
+
+**Important:** Avalonia's viewer and the video scopes are SDR/BGRA.
+An HDR working sequence is tone-mapped **after all its layers are
+composited**, producing a monitor-ready Rec.709 image. This is **not an
+HDR hardware output**, and scopes measure SDR values, not HDR nits.
+HDR-to-SDR export applies that same final transform as the SDR monitor.
+Nested sequence contents remain in the working colour space until the
+root graph applies its one final display/delivery transform.
+
+### 2. Detect and override source colour information
+
+When importing video, ffprobe stores detected transfer function,
+primaries, pixel depth, full/limited range, and MaxCLL/MaxFALL (when
+available in the stream). The Media Bin identifies tagged HDR10/PQ and
+HLG files; use queries `hdr`, `colour:pq`, `colour:hlg`,
+`colour:sdr` or `bitdepth>=10`.
+
+In the Colour workspace select a timeline video clip to inspect its
+source. **Auto** uses the stored ffprobe tags, falling back to Rec.709
+for unrecognised metadata. Choose a manual **Rec.709**, **Rec.2020 PQ**
+or **Rec.2020 HLG** override when source tags are missing or incorrect.
+An override changes only the project's *interpretation* of source
+pixels; it never rewrites the original media.
+
+For projects created before format v16, click **Re-read selected source
+colour metadata** for footage that was already imported. New imports
+are probed automatically. Relinking also re-probes file metadata while
+preserving any deliberate manual override.
+
+Footage tagged with unsupported primaries (for example, DCI-P3 or
+Display-P3) does not silently become Rec.2020; such footage requires
+external conversion to a supported profile for reference-accurate colour.
+Untyped/unrecognised footage defaults to Rec.709.
+
+### 3. Export SDR or HDR
+
+In the **Export Video** dialog, set **Output colour and bit depth**:
+
+| Output | Bit depth / encoder | Signalling |
+|---|---|---|
+| Rec.709 SDR | 8-bit H.264 or HEVC MP4 | BT.709 primaries/transfer/matrix |
+| Rec.2020 HDR10 / PQ | 10-bit HEVC MP4 | BT.2020, SMPTE ST 2084, BT.2020 non-constant luminance |
+| Rec.2020 HLG | 10-bit HEVC MP4 | BT.2020, ARIB STD-B67, BT.2020 non-constant luminance |
+
+HDR output requires an FFmpeg encoder that accepts `yuv420p10le`;
+Automatic mode tests hardware encoders and falls back to `libx265`
+if available. Selecting HDR automatically switches to HEVC.
+`libx265` PQ output includes declared MaxCLL/MaxFALL via its HDR
+parameters. These are **user-declared values**, not measured source
+peaks or manufactured ST 2086 mastering-display data. Hardware
+encoders receive the output colour tags, but support for additional
+HDR metadata varies by driver. Verify the exported file's metadata
+on the intended playback device.
+
+If an SDR working sequence is exported as HDR, the final conversion
+**does not recreate lost highlight detail**. To retain HDR range,
+select an HDR working space before grading/compositing.
+
+### Important precision and performance limitations
+
+The 10-bit HDR path retains high precision for clean source images,
+Rec.2020 conversions and basic overlays. Some older grading presets,
+legacy `eq` filters, certain masks, keyers, imported LUTs and stacked
+effects use FFmpeg filter formats which may internally **downconvert
+to 8-bit even though the final HEVC frame is 10-bit**. Do not assume
+a full floating-point HDR processing pipeline for every effect.
+Inspect heavily graded output and scope values against a reference
+HDR monitor. Full high-bit-depth grading and true HDR scopes remain
+future work.
+
+When previewing tagged HDR footage, CrypticVideo bypasses ordinary
+editing proxies unless their colour fidelity is known; existing
+low-resolution proxies may not preserve PQ/HLG and would otherwise
+misrepresent colours. High-resolution HDR decoding/tonemapping can
+cost more CPU/GPU time. CUDA layer compositing is disabled for HDR
+working spaces to avoid silently falling back to its 8-bit pipeline.
+The HDR path requires an FFmpeg build with `zscale` and `tonemap`.
+
+### Manual verification checklist (no CI)
+
+1. Import tagged Rec.709, 10-bit Rec.2020 PQ and HLG clips. In Colour,
+   verify detected profiles, bit depth and colour range; save/reopen
+   a v16 project and re-read tags in an older v15 project.
+2. Change the working space from SDR to PQ and HLG. Put SDR footage
+   and HDR footage on overlapping tracks. Confirm layering, fades,
+   title opacity and nested sequences show up in the SDR monitor
+   without a second tone map or incorrectly reinterpreted black levels.
+3. Scrub, play, render-preview-cache and export the same frames from
+   an HDR sequence. Compare the Rec.709 SDR monitor/export and
+   verify proxy substitution does not reinterpret a PQ file as SDR.
+4. Export an ungraded short PQ and HLG sequence in 10-bit HEVC. Verify
+   with ffprobe that `pix_fmt=yuv420p10le`,
+   `color_primaries=bt2020`, `color_space=bt2020nc` and
+   `color_transfer=smpte2084` or `arib-std-b67` as selected.
+5. Export the same HDR working timeline to Rec.709 8-bit and compare
+   against the monitor with Hable, Reinhard and Mobius tone mapping.
+   Verify output metadata is BT.709 and preview exports are not washed
+   out or clipped after re-compositing.
+6. Test source-colour manual overrides on mislabeled footage and a
+   source with unknown/P3 tags. Check that relinking preserves the
+   override but re-probes file metadata.
+7. Try 10-bit HEVC in Automatic, Software-only, GPU-only and Manual
+   encoder modes. Ensure incompatible H.264 encoders are rejected,
+   a failed hardware probe can fall back and an existing export is
+   never overwritten by a failed attempt.
+8. Test chroma key, LUTs, stacked effects, opacity, HDR/SDR mixed
+   colour grades and motion effects. Note any internally reduced
+   bit depth; reference-grade test footage should be inspected using
+   proper HDR monitoring software.
+9. Test FFmpeg 9 with both the app-distributed FFmpeg package and
+   a system FFmpeg build. Check for `zscale`/`tonemap` availability
+   and validate colour-tag syntax on the exact encoder chosen.
+
+### Source-level verification performed
+
+FFmpeg filter smoke tests on synthetic footage validated Rec.709→PQ
+10-bit compositing, PQ/HLG→Rec.709 tone mapping and 10-bit
+`libx265` with BT.2020/PQ tags (verified by ffprobe). A local .NET
+8 / Avalonia Windows build was not available for end-to-end testing.
+This change does **not** add CI or build checks.
