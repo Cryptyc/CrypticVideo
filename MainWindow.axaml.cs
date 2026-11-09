@@ -999,7 +999,7 @@ public partial class MainWindow : Window
             var meta = new TextBlock
             {
                 Text = asset.IsMissing ? "SOURCE OFFLINE — SELECT AND CLICK RELINK" :
-                       asset.IsStillImage ? "STILL GRAPHIC  •  DRAG TO V1–V3" :
+                       asset.IsStillImage ? "STILL GRAPHIC  •  DRAG TO VIDEO TRACK" :
                        $"{(asset.HasVideo ? "VIDEO" : "AUDIO")}  •  {asset.DurationSeconds:0.00}s  •  DRAG TO TIMELINE",
                 FontSize = 9, Foreground = Brush.Parse("#ABBBD3")
             };
@@ -1083,7 +1083,7 @@ public partial class MainWindow : Window
             : new TitleGraphic();
         if (_project.LockedTracks[0])
         {
-            SetStatus("Unlock V3 before adding a title.");
+            SetStatus("Unlock the top video track before adding a title.");
             return;
         }
         BeginEdit();
@@ -1096,8 +1096,8 @@ public partial class MainWindow : Window
         CommitEdit();
         SeekTo(clip.Start);
         SetStatus(lowerThird
-            ? "Added a 5-second editable lower third on V3."
-            : "Added a 5-second editable title on V3.");
+            ? "Added a 5-second editable lower third on the top video track."
+            : "Added a 5-second editable title on the top video track.");
     }
 
     private Control BuildViewerPanel()
@@ -1168,7 +1168,7 @@ public partial class MainWindow : Window
         transport.Children.Add(back); transport.Children.Add(play); transport.Children.Add(next);
         var footer = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
         _viewerTimecode = new TextBlock { FontFamily = new FontFamily("Consolas"), FontSize = 13, Foreground = Brush.Parse("#DCE4F2"), Margin = new Thickness(20, 11) };
-        _viewerDetail = new TextBlock { Text = "Live composite • V1–V3 + A1/A2 • 30 FPS", FontSize = 11, Foreground = Brush.Parse("#A6B8D0"), Margin = new Thickness(20, 11) };
+        _viewerDetail = new TextBlock { Text = "Live composite • dynamic video + audio tracks • 30 FPS", FontSize = 11, Foreground = Brush.Parse("#A6B8D0"), Margin = new Thickness(20, 11) };
         Grid.SetColumn(_viewerDetail, 1); footer.Children.Add(_viewerTimecode); footer.Children.Add(_viewerDetail);
         Grid.SetRow(transport, 1); Grid.SetRow(footer, 2);
         root.Children.Add(preview); root.Children.Add(transport); root.Children.Add(footer);
@@ -2120,7 +2120,7 @@ public partial class MainWindow : Window
             var summary = $"Imported {imported} media file(s)";
             if (duplicates > 0) summary += $"; {duplicates} already imported";
             if (failures.Count > 0) summary += $"; {failures.Count} failed — {failures[0]}";
-            else summary += ". Drag an asset onto V1–V3 or A1–A2.";
+            else summary += ". Drag an asset onto a video or audio track.";
             SetStatus(summary);
         }
         finally
@@ -2406,7 +2406,7 @@ public partial class MainWindow : Window
         try
         {
             // The exact same graph feeds live preview and MP4 export. It
-            // composites V1/V2/V3, renders black gaps, and mixes all A1/A2
+            // composites every video layer, renders black gaps, and mixes all audio
             // audio (plus legacy embedded audio) without duplication.
             var sequence = CapturePreviewSequence();
             if (_project.PlayheadSeconds >= sequence.DurationSeconds - .001)

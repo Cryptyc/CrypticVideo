@@ -222,7 +222,8 @@ public partial class MainWindow
         var labels = tracks.Select(index => _project.Tracks[index].Name).ToArray();
         var track = new ComboBox
         {
-            ItemsSource = labels, SelectedIndex = 0,
+            ItemsSource = labels,
+            SelectedIndex = Math.Max(0, _project.VideoTrackCount - 1),
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
         var help = new TextBlock

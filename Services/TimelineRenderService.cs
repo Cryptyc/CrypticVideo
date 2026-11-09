@@ -271,7 +271,7 @@ internal static class TimelineRenderService
         output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds}," +
             (cudaCompositing ? "format=yuv420p,hwupload[base0];" : "format=rgba[base0];"));
 
-        // V1 (track 2) behind V2 (1) behind V3 (0). Later clips on the same
+        // Lower video tracks behind upper video tracks. Later clips on the same
         // track are drawn after earlier clips, matching the preview priority.
         var sorted = sequence.Clips.Select((clip, index) => (clip, index))
             .Where(item => !item.clip.IsAudio &&

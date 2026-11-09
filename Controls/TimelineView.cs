@@ -573,7 +573,8 @@ public partial class TimelineView : Control
         if (!TryGetDropLocation(e, out track, out time)) return false;
         // C# disallows capturing an out parameter in a LINQ expression.
         var destinationTrack = track;
-        return paths.Any(path => MediaFileTypes.CanPlaceOnTrack(path, destinationTrack));
+        return paths.Any(path => MediaFileTypes.CanPlaceOnTrack(path,
+            Project!.IsVideoTrack(destinationTrack)));
     }
 
     /// <summary>

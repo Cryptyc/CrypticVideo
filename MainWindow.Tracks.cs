@@ -175,6 +175,8 @@ public partial class MainWindow
                 var name = new TextBox { Text = definition.Name, Width = 170 };
                 name.LostFocus += (_, _) =>
                 {
+                    if (!_project.TrackExists(index) ||
+                        _project.Tracks[index].Id != definition.Id) return;
                     var value = name.Text?.Trim() ?? "";
                     if (value.Length is < 1 or > 80) return;
                     if (_project.Tracks[index].Name == value) return;
@@ -235,6 +237,8 @@ public partial class MainWindow
                 };
                 group.LostFocus += (_, _) =>
                 {
+                    if (!_project.TrackExists(index) ||
+                        _project.Tracks[index].Id != definition.Id) return;
                     var value = group.Text?.Trim() ?? "";
                     if (value.Length > 80 ||
                         _project.Tracks[index].GroupId == value) return;
@@ -254,6 +258,8 @@ public partial class MainWindow
                     };
                     visible.IsCheckedChanged += (_, _) =>
                     {
+                        if (!_project.TrackExists(index) ||
+                            _project.Tracks[index].Id != definition.Id) return;
                         EditTracks(() =>
                             _project.Tracks[index] = _project.Tracks[index] with
                             { Visible = visible.IsChecked == true },
@@ -279,7 +285,8 @@ public partial class MainWindow
                         percent.Text = (opacity.Value * 100).ToString("0") + "%";
                     void StoreOpacity()
                     {
-                        if (!_project.TrackExists(index)) return;
+                        if (!_project.TrackExists(index) ||
+                            _project.Tracks[index].Id != definition.Id) return;
                         var value = Math.Round(opacity.Value, 3);
                         if (Math.Abs(_project.Tracks[index].Opacity - value) < .0001)
                             return;
