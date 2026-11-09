@@ -1,0 +1,168 @@
+using System.Globalization;
+using System.Text;
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>
+/// Maps decoded frames into a shared timeline clock. A speed ramp is a
+/// monotone source-time curve, so invert its integral at bounded anchor
+/// samples and rewrite frame PTS in one filter. This avoids thousands of
+/// per-clip split/concat subgraphs, and the exact same curve is evaluated
+/// for preview windows and export. Reverse uses FFmpeg reverse (which
+/// buffers its input), freeze uses a held source frame.
+/// </summary>
+internal static class TimeRemapFilterBuilder
+{
+    private static string N(double v) => v.ToString("0.######", CultureInfo.InvariantCulture);
+
+    public static (double Seek, double Length) InputSpan(RenderClip clip, int fps)
+    {
+        if (clip.IsStillImage || !clip.TimeRemap.Enabled)
+            return (clip.SourceIn, clip.Duration);
+        var (min, max) = clip.TimeRemap.SourceRange(clip.SourceIn, clip.Duration);
+        // Pre-roll around the requested source window: the decoder can
+        // retrieve a neighbouring frame for exact non-integer seek targets.
+        var pad = 2.0 / Math.Max(1, fps);
+        var seek = Math.Max(0, min - pad);
+        return (seek, Math.Max(.1, max - seek + pad));
+    }
+
+    public static string Video(RenderClip clip, int fps)
+    {
+        var duration = N(clip.Duration);
+        var rate = Math.Max(1, fps);
+        if (!clip.TimeRemap.Enabled)
+            return $"trim=duration={duration},setpts=PTS-STARTPTS,fps={rate},";
+        var timeMap = clip.TimeRemap;
+        var (minimum, maximum) = timeMap.SourceRange(
+            clip.SourceIn, clip.Duration);
+        var (seek, _) = InputSpan(clip, rate);
+        var start = Math.Max(0, minimum - seek);
+        if (timeMap.Freeze)
+        {
+            // Keep only one frame, extend it to the requested timeline length
+            // and end with precisely the ordinary sequence frame rate.
+            // Keep exactly one source frame. A duration-based trim can
+            // include multiple frames when the original was recorded at a
+            // higher frame rate than the sequence, producing a visible
+            // two-frame jump before the held image.
+            return $"trim=start={N(start)},select=eq(n\\,0),setpts=PTS-STARTPTS," +
+                $"tpad=stop_mode=clone:" +
+                $"stop_duration={N(clip.Duration + 2.0 / rate)}," +
+                $"fps={rate},trim=duration={duration},setpts=PTS-STARTPTS,";
+        }
+
+        var travel = maximum - minimum;
+        var sourcePad = 2.0 / rate;
+        var filter = new StringBuilder();
+        // Reverse must start on the LAST frame within the selected range,
+        // not a decoder padding frame just beyond its upper boundary.
+        var selectedSpan = timeMap.Reverse
+            ? Math.Max(1.0 / rate, travel) : travel + sourcePad;
+        filter.Append($"trim=start={N(start)}:duration={N(selectedSpan)},");
+        if (timeMap.Reverse)
+            filter.Append("setpts=PTS-STARTPTS,reverse,setpts=PTS-STARTPTS,");
+        else
+        {
+            // Preserve the fractional frame phase of this crop. Using
+            // PTS-STARTPTS would reset the phase at every preview seek.
+            filter.Append($"setpts=PTS-{N(start)}/TB,");
+        }
+
+        if (!timeMap.IsVariable)
+        {
+            var speed = timeMap.SpeedAt(0);
+            filter.Append($"setpts=PTS/{N(speed)},");
+        }
+        else
+            filter.Append("setpts='").Append(InverseCurve(timeMap, clip.Duration))
+                .Append("/TB',");
+
+        if (timeMap.FrameInterpolation != TimeRemapInterpolation.Duplicate)
+        {
+            // FFmpeg's minterpolate can synthesize frames for slow motion;
+            // it is intentionally opt-in because motion estimation costs
+            // significantly more than normal duplicate/drop resampling.
+            var mode = timeMap.FrameInterpolation ==
+                TimeRemapInterpolation.OpticalFlow ? "mci" : "blend";
+            filter.Append($"minterpolate=fps={rate}:mi_mode={mode},");
+        }
+        else filter.Append($"fps={rate},");
+        filter.Append($"trim=duration={duration},setpts=PTS-STARTPTS,");
+        return filter.ToString();
+    }
+
+    private static string InverseCurve(ClipTimeRemap remap, double duration)
+    {
+        var n = Math.Clamp((int)Math.Ceiling(duration * 4), 16, 120);
+        var times = Enumerable.Range(0, n + 1)
+            .Select(i => duration * i / n)
+            .Concat(remap.SpeedPoints
+                .Select(key => key.Time - remap.CurveOffsetSeconds)
+                .Where(t => t > 0 && t < duration))
+            .Distinct().OrderBy(time => time).ToArray();
+        var source = times.Select(t => remap.Travel(0, t)).ToArray();
+        // FFmpeg's expression parser has a finite recursion depth.
+        // A linear 120-deep if/else chain fails to initialise. A balanced
+        // search tree has O(log N) nesting while evaluating the same
+        // piecewise inverse map and is stable with 120+ ramp samples.
+        string Branch(int first, int last)
+        {
+            if (last == first + 1)
+            {
+                var ds = Math.Max(1e-8, source[last] - source[first]);
+                var slope = (times[last] - times[first]) / ds;
+                return N(times[first]) + "+(PTS*TB-" +
+                    N(source[first]) + ")*" + N(slope);
+            }
+            var middle = (first + last) / 2;
+            return "if(lt(PTS*TB," + N(source[middle]) +
+                ")," + Branch(first, middle) + "," +
+                Branch(middle, last) + ")";
+        }
+        return Branch(0, times.Length - 1);
+    }
+
+    public static string Audio(RenderClip clip, int fps)
+    {
+        if (!clip.TimeRemap.Enabled)
+            return $"atrim=duration={N(clip.Duration)},asetpts=PTS-STARTPTS,";
+        var map = clip.TimeRemap;
+        if (map.MutesAudio)
+            return $"atrim=duration={N(.1)},asetpts=PTS-STARTPTS," +
+                $"apad=pad_dur={N(clip.Duration + .1)}," +
+                $"atrim=duration={N(clip.Duration)},volume=0,";
+
+        var (minimum, maximum) = map.SourceRange(clip.SourceIn, clip.Duration);
+        var (seek, _) = InputSpan(clip, fps);
+        var speed = map.SpeedAt(0);
+        var result = new StringBuilder();
+        result.Append($"atrim=start={N(minimum - seek)}:" +
+            $"duration={N(maximum - minimum)},asetpts=PTS-STARTPTS,");
+        // Audio is resampled to a common 48 kHz before tempo adjustment.
+        result.Append("aresample=48000,");
+        if (map.AudioMode == RemapAudioMode.ChangePitch)
+        {
+            result.Append($"asetrate={N(48000 * speed)},aresample=48000,");
+        }
+        else
+        {
+            // Keep each atempo factor in its high-quality 0.5–2.0 range.
+            while (speed > 2.0 + 1e-7)
+            {
+                result.Append("atempo=2,");
+                speed /= 2;
+            }
+            while (speed < .5 - 1e-7)
+            {
+                result.Append("atempo=0.5,");
+                speed /= .5;
+            }
+            result.Append($"atempo={N(speed)},");
+        }
+        result.Append($"apad=pad_dur={N(1.0 / Math.Max(1, fps))}," +
+            $"atrim=duration={N(clip.Duration)},asetpts=PTS-STARTPTS,");
+        return result.ToString();
+    }
+}

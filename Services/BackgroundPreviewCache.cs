@@ -290,9 +290,11 @@ internal sealed class BackgroundPreviewCache : IDisposable
         {
             var input = !clip.IsAudio && clip.PreviewVideoPath is { Length: > 0 }
                 ? clip.PreviewVideoPath : clip.SourcePath;
+            var (seek, span) = TimeRemapFilterBuilder.InputSpan(
+                clip, fps);
             fingerprint.Append('\n').Append(Path.GetFullPath(input))
-                .Append('|').Append(clip.SourceIn.ToString("R", CultureInfo.InvariantCulture))
-                .Append('|').Append(clip.Duration.ToString("R", CultureInfo.InvariantCulture))
+                .Append('|').Append(seek.ToString("R", CultureInfo.InvariantCulture))
+                .Append('|').Append(span.ToString("R", CultureInfo.InvariantCulture))
                 .Append('|').Append(clip.IsStillImage);
             var file = new FileInfo(input);
             fingerprint.Append('|').Append(file.Exists ? file.Length : -1)
@@ -424,14 +426,16 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     info.ArgumentList.Add("-framerate");
                     info.ArgumentList.Add(segment.Fps.ToString(CultureInfo.InvariantCulture));
                 }
-                else
+                var (seek, span) = TimeRemapFilterBuilder.InputSpan(
+                    clip, segment.Fps);
+                if (!clip.IsStillImage)
                 {
                     info.ArgumentList.Add("-ss");
-                    info.ArgumentList.Add(clip.SourceIn.ToString("0.######",
+                    info.ArgumentList.Add(seek.ToString("0.######",
                         CultureInfo.InvariantCulture));
                 }
                 info.ArgumentList.Add("-t");
-                info.ArgumentList.Add(clip.Duration.ToString("0.######",
+                info.ArgumentList.Add(span.ToString("0.######",
                     CultureInfo.InvariantCulture));
                 info.ArgumentList.Add("-i");
                 info.ArgumentList.Add(input);

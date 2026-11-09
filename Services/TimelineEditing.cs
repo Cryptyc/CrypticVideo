@@ -50,7 +50,7 @@ internal static class TimelineEditing
         {
             var offset = time - clip.Start;
             var length = clip.Duration;
-            var right = clip.Copy(time, length - offset, clip.SourceIn + offset);
+            var right = clip.CopyTrimmed(time, length - offset, offset);
             right.KeepKeyframesInRange(offset, length);
             clip.KeepKeyframesInRange(0, offset);
             clip.ClampTransitionsToDuration(offset);
@@ -109,7 +109,7 @@ internal static class TimelineEditing
             {
                 // Clip spans the deleted interval. Keep the left and right
                 // parts, with the right reading from its original source time.
-                var tail = clip.Copy(from, end - to, clip.SourceIn + to - start);
+                var tail = clip.CopyTrimmed(from, end - to, to - start);
                 tail.KeepKeyframesInRange(to - start, end - start);
                 clip.KeepKeyframesInRange(0, from - start);
                 clip.ClampTransitionsToDuration(from - start);
@@ -137,7 +137,8 @@ internal static class TimelineEditing
                 clip.KeepKeyframesInRange(skipped, clip.Duration);
                 clip.Start = from;
                 clip.Duration = end - to;
-                clip.SourceIn += skipped;
+                clip.SourceIn = clip.SourceAt(skipped);
+                clip.TimeRemap = clip.TimeRemap.Slice(skipped);
                 clip.ClampTransitionsToDuration(clip.Duration);
             }
         }
@@ -257,7 +258,8 @@ internal sealed record TimelineClipState(
     string KeyframesJson, TitleGraphic? Title,
     string EffectStackJson, string MasksJson,
     VideoStabilizationSettings Stabilization, VideoKeySettings VideoKey,
-    string MulticamGroupId, string MulticamAngleId)
+    string MulticamGroupId, string MulticamAngleId,
+    string TimeRemapJson)
 {
     public static TimelineClipState Capture(TimelineClip c) => new(
         c.Id, c.Name, c.MediaId, c.SourceSequenceId, c.LinkGroupId,
@@ -269,7 +271,8 @@ internal sealed record TimelineClipState(
         JsonSerializer.Serialize(c.Keyframes.OrderBy(k => k.Property).ThenBy(k => k.Time)),
         c.Title, JsonSerializer.Serialize(c.EffectStack),
         JsonSerializer.Serialize(c.Masks), c.Stabilization, c.VideoKey,
-        c.MulticamGroupId, c.MulticamAngleId);
+        c.MulticamGroupId, c.MulticamAngleId,
+        JsonSerializer.Serialize(c.TimeRemap));
 
     public TimelineClip Restore()
     {
@@ -282,6 +285,8 @@ internal sealed record TimelineClipState(
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             Title = Title,
             Stabilization = Stabilization, VideoKey = VideoKey,
+            TimeRemap = JsonSerializer.Deserialize<ClipTimeRemap>(TimeRemapJson)
+                ?? new ClipTimeRemap(),
             MulticamGroupId = MulticamGroupId, MulticamAngleId = MulticamAngleId,
             EffectPreset = EffectPreset, Opacity = Opacity, Grade = Grade,
             VideoTransition = VideoTransition, VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,

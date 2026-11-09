@@ -173,7 +173,8 @@ internal static class TimelinePreviewGraph
             {
                 Start = begin - start,
                 SourceIn = nested is not null || original.IsStillImage
-                    ? 0 : original.SourceIn + skipped,
+                    ? 0 : original.TimeRemap.SourceAt(original.SourceIn, skipped),
+                Remap = original.TimeRemap.Slice(skipped).DeepCopy(),
                 NestedSequence = nested,
                 Duration = length,
                 HasAudio = audioFromVideo,

@@ -50,6 +50,7 @@ public partial class TimelineView : Control
     private ClipKeyframe? _draggingKeyframe;
     private readonly HashSet<string> _selected = new(StringComparer.Ordinal);
     private Dictionary<string, (double Start, double Duration, double SourceIn, int Track)> _original = new();
+    private Dictionary<string, ClipTimeRemap> _originalRemaps = new();
     private bool _editChanged;
     private bool _gestureWasEditing;
     private double? _snapGuideTime;
@@ -315,8 +316,16 @@ public partial class TimelineView : Control
                         clip.Title is { } graphic
                             ? "T  " + graphic.Text.Split('\n')[0]
                             : clip.Name;
-                    var title = label.Length > 25 ? label[..22] + "…" : label;
-                    Label(context, title, x + 8, y + 6, 11, Brushes.White);
+                    var speedTag = clip.TimeRemap.Enabled
+                        ? clip.TimeRemap.Freeze ? "  ▌▌" :
+                          clip.TimeRemap.Reverse ? "  ◀ " +
+                            (clip.TimeRemap.IsVariable ? "Ramp" :
+                                clip.TimeRemap.SpeedAt(0).ToString("0.#") + "×") :
+                          "  ▶ " + (clip.TimeRemap.IsVariable ? "Ramp" :
+                                clip.TimeRemap.SpeedAt(0).ToString("0.#") + "×")
+                        : "";
+                    var title = label.Length > 24 ? label[..21] + "…" : label;
+                    Label(context, title + speedTag, x + 8, y + 6, 11, Brushes.White);
                     if (asset is { IsMissing: true })
                         Label(context, "SOURCE OFFLINE", x + 8, y + 31, 10, _waveBright);
                     else if (asset is null && !string.IsNullOrEmpty(clip.MediaId))
@@ -444,6 +453,33 @@ public partial class TimelineView : Control
         var visibleTo = Math.Min(XAt(clip.Start + clip.Duration), viewportRight);
         if (visibleTo <= visibleFrom) return;
 
+        if (clip.TimeRemap.Enabled)
+        {
+            // Sample retimed footage in TIMELINE order. Source chunks can run
+            // backwards or stand still, so source-tile iteration is not valid.
+            var seconds = (visibleTo - visibleFrom) / Pps;
+            var step = Math.Max(.75, seconds / 64);
+            var sourceRect = new Rect(0, 0,
+                TimelineMediaDecoder.ThumbnailWidth,
+                TimelineMediaDecoder.ThumbnailHeight);
+            var proxy = ProxyVideoLookup?.Invoke(asset);
+            for (var t = (visibleFrom - clipX) / Pps;
+                 t < (visibleTo - clipX) / Pps; t += step)
+            {
+                var sourceTime = clip.SourceAt(t);
+                var tile = MediaCache.GetVideoFrame(asset,
+                    Math.Clamp(sourceTime, 0,
+                        Math.Max(0, asset.DurationSeconds - .001)), proxy);
+                if (tile is null) continue;
+                var width = Math.Min(step * Pps, visibleTo -
+                    (clipX + t * Pps));
+                if (width > 0)
+                    context.DrawImage(tile, sourceRect,
+                        new Rect(clipX + t * Pps, clipY + 5,
+                            width, TrackHeight - 21));
+            }
+            return;
+        }
         // A thumbnail corresponds to each one-second window of original media
         // time, not timeline time. Trims and splits therefore never reset the
         // source image to the first frame.
@@ -499,7 +535,7 @@ public partial class TimelineView : Control
         // hidden waveform samples at high timeline zoom.
         for (var x = Math.Ceiling(fromX / 2) * 2; x < toX; x += 2)
         {
-            var sourceTime = clip.SourceIn + (x - clipX) / Pps;
+            var sourceTime = clip.SourceAt((x - clipX) / Pps);
             if (sourceTime < 0 || sourceTime >= asset.DurationSeconds) continue;
             var chunk = (int)Math.Floor(sourceTime /
                 TimelineMediaDecoder.WaveformChunkSeconds);
@@ -899,6 +935,8 @@ public partial class TimelineView : Control
                 }
                 _original = group.ToDictionary(c => c.Id,
                     c => (c.Start, c.Duration, c.SourceIn, c.TrackIndex));
+                _originalRemaps = group.ToDictionary(c => c.Id,
+                    c => c.TimeRemap.DeepCopy());
                 EditStarting?.Invoke();
             }
             _editChanged = false;
@@ -1062,7 +1100,16 @@ public partial class TimelineView : Control
             {
                 // Never read before source time zero or create a clip shorter
                 // than one sequence frame, across *all* linked pieces.
-                var lower = _original.Values.Max(c => Math.Max(-c.Start, -c.SourceIn));
+                var lower = Project.Clips
+                    .Where(c => _original.ContainsKey(c.Id))
+                    .Max(c =>
+                    {
+                        var baseline = _original[c.Id];
+                        var map = _originalRemaps[c.Id];
+                        return Math.Max(Math.Max(-baseline.Start, -baseline.SourceIn),
+                            map.Enabled ? -map.CurveOffsetSeconds :
+                            -baseline.SourceIn);
+                    });
                 var upper = _original.Values.Min(c => c.Duration - frame);
                 var proposed = active.Start + Math.Clamp(delta, lower, upper);
                 var aligned = TimelineEditing.Snap(Project, proposed, excluded, Pps,
@@ -1075,7 +1122,9 @@ public partial class TimelineView : Control
                     var c = _original[clip.Id];
                     clip.Start = c.Start + adjusted;
                     clip.Duration = c.Duration - adjusted;
-                    clip.SourceIn = c.SourceIn + adjusted;
+                    var map = _originalRemaps[clip.Id];
+                    clip.SourceIn = map.SourceAt(c.SourceIn, adjusted);
+                    clip.TimeRemap = map.Slice(adjusted);
                 }
             }
             else
@@ -1087,7 +1136,16 @@ public partial class TimelineView : Control
                     var c = _original[clip.Id];
                     var asset = Project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
                     if (asset is not null)
-                        upper = Math.Min(upper, asset.DurationSeconds - c.SourceIn - c.Duration);
+                    {
+                        var map = _originalRemaps[clip.Id];
+                        var remaining = map.Enabled && map.Reverse ?
+                            c.SourceIn : asset.DurationSeconds - c.SourceIn;
+                        upper = Math.Min(upper, map.Enabled
+                            ? (map.Freeze ? 3600 :
+                                map.DurationForTravel(Math.Max(0, remaining))) -
+                                c.Duration
+                            : asset.DurationSeconds - c.SourceIn - c.Duration);
+                    }
                     else if (!string.IsNullOrEmpty(clip.SourceSequenceId))
                     {
                         var child = Project.Sequences.FirstOrDefault(seq =>
@@ -1134,7 +1192,10 @@ public partial class TimelineView : Control
             foreach (var clip in Project.Clips.Where(c => _original.ContainsKey(c.Id)))
             {
                 var initial = _original[clip.Id];
-                var from = clip.SourceIn - initial.SourceIn;
+                // Clip-keyframe and mask times are timeline-local even when
+                // video source seconds run at a different or negative rate.
+                var from = _gesture == Gesture.TrimStart ?
+                    clip.Start - initial.Start : 0;
                 clip.KeepKeyframesInRange(from, from + clip.Duration);
                 clip.ClampTransitionsToDuration(clip.Duration);
             }
@@ -1143,6 +1204,7 @@ public partial class TimelineView : Control
         _activeClip = null;
         _draggingKeyframe = null;
         _original.Clear();
+        _originalRemaps.Clear();
         _advancedEdit = null;
         _dragMarkerId = null;
         _snapGuideTime = null;
