@@ -519,9 +519,10 @@ public partial class MainWindow
         var destination = new ComboBox
         {
             ItemsSource = folders,
-            SelectedIndex = Array.FindIndex(folders, option =>
-                option.Kind == MediaViewKind.Folder &&
-                option.Id == (selected.FirstOrDefault()?.BinId ?? "")) is var i && i >= 0 ? i : 0,
+            SelectedIndex = Math.Max(0, Array.FindIndex(folders, option =>
+                option.Id == (selected.FirstOrDefault()?.BinId ?? "") &&
+                (option.Kind == MediaViewKind.Folder ||
+                 option.Kind == MediaViewKind.Unsorted))),
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
         var move = new Button

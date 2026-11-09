@@ -588,29 +588,27 @@ public partial class MainWindow : Window
         try
         {
             var probed = await FfmpegMediaService.ProbeAsync(path);
-            if (probed.HasVideo != original.HasVideo || probed.HasAudio != original.HasAudio)
-                throw new InvalidDataException("The replacement has different audio/video streams.");
-
-            var longestUsed = _project.Clips.Where(c => c.MediaId == original.Id)
+            // Include every inactive sequence and multicam reference when
+            // validating replacements; keep the original stable media ID,
+            // bin, tags, rating and notes.
+            var longestUsed = _project.Sequences.SelectMany(s => s.Clips)
+                .Where(c => c.MediaId == original.Id)
                 .Select(c => c.SourceIn + c.Duration).DefaultIfEmpty(0).Max();
-            if (probed.DurationSeconds + 0.001 < longestUsed)
-                throw new InvalidDataException("Replacement media is shorter than the timeline clip(s) require.");
-
+            if (!MediaLibraryService.IsSuitableReplacement(original,
+                    probed, longestUsed))
+                throw new InvalidDataException(
+                    "The replacement has incompatible streams, dimensions, " +
+                    "frame rate or insufficient duration for an existing edit.");
+            if (_project.Media.Any(asset => asset.Id != original.Id &&
+                string.Equals(asset.FilePath, path, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidDataException(
+                    "This replacement file is already imported under another media ID.");
             var index = _project.Media.IndexOf(original);
             if (index < 0) return;
-            var updated = new MediaAsset
-            {
-                Id = original.Id,
-                FilePath = path,
-                DurationSeconds = probed.DurationSeconds,
-                HasVideo = probed.HasVideo,
-                HasAudio = probed.HasAudio,
-                Width = probed.Width,
-                Height = probed.Height,
-                FramesPerSecond = probed.FramesPerSecond
-            };
+            var updated = MediaLibraryService.WithRelinkedFile(original, probed);
             _project.Media[index] = updated;
             _timelineMediaCache.Clear();
+            _stillCache.Clear();
             Timeline.Refresh();
             if (_mediaList is not null) _mediaList.SelectedItem = updated;
             QueueStillPreview();

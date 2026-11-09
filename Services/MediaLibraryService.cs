@@ -144,8 +144,7 @@ internal static class MediaLibraryService
         foreach (var asset in assets)
         {
             token.ThrowIfCancellationRequested();
-            if (!asset.IsMissing && !asset.IsStillImage || !asset.IsMissing)
-                candidates.Add(asset);
+            if (!asset.IsMissing) candidates.Add(asset);
         }
         var sizes = new List<(MediaAsset Asset, long Size)>();
         foreach (var asset in candidates)
@@ -184,7 +183,7 @@ internal static class MediaLibraryService
                         1024 * 128, FileOptions.Asynchronous |
                         FileOptions.SequentialScan);
                     var hash = await SHA256.HashDataAsync(stream, token);
-                    sha = Convert.ToHexStringLower(hash);
+                    sha = Convert.ToHexString(hash).ToLowerInvariant();
                 }
                 file.Refresh();
                 if (file.Exists && file.Length == size &&

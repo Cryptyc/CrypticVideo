@@ -65,6 +65,7 @@ public partial class MainWindow
                     {
                         SetStatus($"Reading media: {Path.GetFileName(path)}…");
                         asset = await FfmpegMediaService.ProbeAsync(path);
+                        asset.BinId = SelectedImportBinId();
                     }
                     catch (Exception ex)
                     {

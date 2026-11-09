@@ -79,9 +79,10 @@ public static class MediaOrganization
         var tags = (text ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries)
             .Select(tag => tag.Trim()).Where(tag => tag.Length > 0)
             .Distinct(StringComparer.OrdinalIgnoreCase).Take(32);
-        return string.Join(", ", tags).Length is var length && length > 1024
-            ? string.Join(", ", tags)[..1024].TrimEnd(' ', ',')
-            : string.Join(", ", tags);
+        var joined = string.Join(", ", tags);
+        return joined.Length > 1024
+            ? joined[..1024].TrimEnd(' ', ',')
+            : joined;
     }
 
     public static IReadOnlySet<string> Descendants(IReadOnlyList<MediaBin> bins,
