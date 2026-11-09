@@ -1,0 +1,503 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace CrypticVideo.Services;
+
+internal enum PreviewCacheState { Queued, Rendering, Ready, Failed }
+internal sealed record PreviewCacheRange(double Start, double End, PreviewCacheState State);
+
+/// <summary>
+/// Content-addressed, disk-backed lossless composite preview. Every segment's
+/// identity is derived from its exact visual filter graph, FFmpeg input seeks,
+/// chosen proxies and source file timestamps/sizes, not the global edit
+/// revision. An edit to another portion of the timeline therefore preserves
+/// unrelated rendered segments, including across application restarts.
+///
+/// One low-priority FFmpeg process at a time pre-renders segments around the
+/// playhead. Finished files are atomically published; incomplete files are
+/// never playable. The foreground player may read a segment at any time.
+/// </summary>
+internal sealed class BackgroundPreviewCache : IDisposable
+{
+    public const int SegmentFrames = 180; // Six seconds at 30 FPS.
+    private const int MaxKnownSegments = 80;
+    private const int MaxAheadSegments = 7;
+    private const string FingerprintVersion = "cv-composite-bgra-ffv1-v1";
+
+    internal sealed record Segment(int StartFrame, int FrameCount, int Fps,
+        string Key, string FilePath, RenderSequence Slice, string Graph)
+    {
+        public double Start => StartFrame / (double)Fps;
+        public double End => (StartFrame + FrameCount) / (double)Fps;
+    }
+
+    private readonly object _gate = new();
+    private readonly string _folder;
+    private readonly CancellationTokenSource _shutdown = new();
+    private readonly SemaphoreSlim _wake = new(0, 1);
+    private readonly Task _worker;
+    private List<Segment> _pending = new();
+    private Dictionary<int, Segment> _known = new();
+    private readonly HashSet<string> _failed = new(StringComparer.Ordinal);
+    private CancellationTokenSource? _activeCancellation;
+    private Task? _activeTask;
+    private string? _activeKey;
+    private long _clearVersion;
+    private bool _enabled;
+    private int _limitMb;
+    private bool _disposed;
+
+    public event Action? Changed;
+
+    public BackgroundPreviewCache(bool enabled = true, int limitMb = 2048)
+    {
+        _folder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "CrypticVideo", "render-cache");
+        _limitMb = Math.Clamp(limitMb, 256, 16384);
+        try
+        {
+            Directory.CreateDirectory(_folder);
+            _enabled = enabled;
+        }
+        catch (IOException) { _enabled = false; }
+        catch (UnauthorizedAccessException) { _enabled = false; }
+        _worker = Task.Run(WorkerAsync);
+    }
+
+    public bool Enabled { get { lock (_gate) return _enabled && !_disposed; } }
+    public int LimitMb { get { lock (_gate) return _limitMb; } }
+
+    public void Configure(bool enabled, int limitMb)
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _limitMb = Math.Clamp(limitMb, 256, 16384);
+            _enabled = enabled && Directory.Exists(_folder);
+            if (!_enabled)
+            {
+                _pending.Clear();
+                _known.Clear();
+                _activeCancellation?.Cancel();
+            }
+            else
+            {
+                _failed.Clear();
+                Wake();
+            }
+        }
+        NotifyChanged();
+    }
+
+    /// <summary>
+    /// Replan based on the UI thread's immutable RenderSequence snapshot.
+    /// Jobs are playhead-prioritized: current, next seven, then two behind.
+    /// Existing content hashes are cheap disk hits and do not render again.
+    /// </summary>
+    public void Schedule(RenderSequence sequence, double playhead)
+    {
+        if (!Enabled || sequence.DurationSeconds <= 0) return;
+        var fps = sequence.FramesPerSecond;
+        var total = TotalFrames(sequence);
+        var center = Math.Clamp((int)Math.Floor(playhead * fps / SegmentFrames),
+            0, Math.Max(0, (total - 1) / SegmentFrames));
+        var priority = new List<int> { center };
+        for (var step = 1; step <= MaxAheadSegments; step++)
+        {
+            priority.Add(center + step);
+            if (step <= 2) priority.Add(center - step);
+        }
+
+        int[] older;
+        lock (_gate) older = _known.Keys.ToArray();
+        var requested = priority.Concat(older).Where(i => i >= 0 &&
+                i * SegmentFrames < total).Distinct().Take(MaxKnownSegments).ToArray();
+        var planned = new Dictionary<int, Segment>();
+        foreach (var index in requested)
+        {
+            try { planned[index] = Describe(sequence, index); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                or ArgumentException or InvalidOperationException)
+            {
+                // A broken source/effect is still reported by the live player.
+                // Do not block normal editing or the rest of the cache.
+            }
+        }
+
+        lock (_gate)
+        {
+            if (_disposed || !_enabled) return;
+            _known = planned;
+            _pending = priority.Where(planned.ContainsKey)
+                .Select(i => planned[i])
+                .Where(segment => !Ready(segment) && !_failed.Contains(segment.Key) &&
+                    segment.Key != _activeKey)
+                .DistinctBy(segment => segment.Key).ToList();
+            if (_activeKey is not null &&
+                !planned.Values.Any(s => s.Key == _activeKey))
+                _activeCancellation?.Cancel();
+            Wake();
+        }
+        NotifyChanged();
+    }
+
+    public IReadOnlyList<PreviewCacheRange> Ranges
+    {
+        get
+        {
+            lock (_gate)
+            {
+                if (!_enabled) return Array.Empty<PreviewCacheRange>();
+                return _known.Values.OrderBy(x => x.StartFrame)
+                    .Select(segment => new PreviewCacheRange(segment.Start,
+                        segment.End,
+                        Ready(segment) ? PreviewCacheState.Ready :
+                        _failed.Contains(segment.Key) ? PreviewCacheState.Failed :
+                        _activeKey == segment.Key ? PreviewCacheState.Rendering :
+                        PreviewCacheState.Queued)).ToArray();
+            }
+        }
+    }
+
+    /// <summary>Find an exact, completed segment containing a timeline frame.</summary>
+    public bool TryGet(RenderSequence sequence, double time,
+        out Segment? segment, out int frameOffset)
+    {
+        segment = null;
+        frameOffset = 0;
+        if (!Enabled || time < 0 || time >= sequence.DurationSeconds) return false;
+        var fps = sequence.FramesPerSecond;
+        var frame = Math.Max(0, (int)Math.Round(time * fps));
+        var index = frame / SegmentFrames;
+        if (index * SegmentFrames >= TotalFrames(sequence)) return false;
+        try
+        {
+            var candidate = Describe(sequence, index);
+            if (!Ready(candidate)) return false;
+            segment = candidate;
+            frameOffset = frame - candidate.StartFrame;
+            Touch(candidate.FilePath);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+            or ArgumentException or InvalidOperationException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>End the live FFmpeg window before the next ready cache tile.</summary>
+    public double SecondsUntilNextReady(RenderSequence sequence,
+        double position, double maximumSeconds)
+    {
+        if (!Enabled) return maximumSeconds;
+        var fps = sequence.FramesPerSecond;
+        var now = Math.Max(0, (int)Math.Round(position * fps));
+        var next = (now / SegmentFrames + 1) * SegmentFrames;
+        var end = Math.Min(TotalFrames(sequence),
+            now + (int)Math.Ceiling(maximumSeconds * fps));
+        for (var frame = next; frame < end; frame += SegmentFrames)
+        {
+            if (TryGet(sequence, frame / (double)fps, out _, out _))
+                return Math.Max(1.0 / fps, (frame - now) / (double)fps);
+        }
+        return maximumSeconds;
+    }
+
+    public void InvalidateFile(Segment segment)
+    {
+        try { File.Delete(segment.FilePath); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        NotifyChanged();
+    }
+
+    public async Task ClearAsync()
+    {
+        Task? active;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _clearVersion++;
+            _pending.Clear();
+            _known.Clear();
+            _failed.Clear();
+            _activeCancellation?.Cancel();
+            active = _activeTask;
+        }
+        if (active is not null)
+        {
+            try { await active.WaitAsync(TimeSpan.FromSeconds(5)); }
+            catch (Exception ex) when (ex is OperationCanceledException or TimeoutException
+                or IOException or InvalidOperationException) { }
+        }
+        try
+        {
+            foreach (var file in Directory.EnumerateFiles(_folder))
+                TryDelete(file);
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+        NotifyChanged();
+    }
+
+    private static int TotalFrames(RenderSequence sequence) =>
+        Math.Max(1, (int)Math.Ceiling(
+            sequence.DurationSeconds * sequence.FramesPerSecond - .0001));
+
+    private Segment Describe(RenderSequence sequence, int index)
+    {
+        var start = index * SegmentFrames;
+        var total = TotalFrames(sequence);
+        if (start < 0 || start >= total)
+            throw new ArgumentOutOfRangeException(nameof(index));
+        var count = Math.Min(SegmentFrames, total - start);
+        var fps = sequence.FramesPerSecond;
+        var slice = TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(
+            sequence, start / (double)fps, count / (double)fps));
+        var graph = TimelinePreviewGraph.VideoFilter(slice);
+
+        var fingerprint = new StringBuilder(graph.Length + 512);
+        fingerprint.Append(FingerprintVersion).Append('\n').Append(fps)
+            .Append('\n').Append(graph);
+        foreach (var clip in TimelineNestedGraph.LeafInputs(slice))
+        {
+            var input = !clip.IsAudio && clip.PreviewVideoPath is { Length: > 0 }
+                ? clip.PreviewVideoPath : clip.SourcePath;
+            fingerprint.Append('\n').Append(Path.GetFullPath(input))
+                .Append('|').Append(clip.SourceIn.ToString("R", CultureInfo.InvariantCulture))
+                .Append('|').Append(clip.Duration.ToString("R", CultureInfo.InvariantCulture))
+                .Append('|').Append(clip.IsStillImage);
+            var file = new FileInfo(input);
+            fingerprint.Append('|').Append(file.Exists ? file.Length : -1)
+                .Append('|').Append(file.Exists ? file.LastWriteTimeUtc.Ticks : 0);
+        }
+        var hash = Convert.ToHexString(SHA256.HashData(
+            Encoding.UTF8.GetBytes(fingerprint.ToString()))).ToLowerInvariant();
+        return new Segment(start, count, fps, hash,
+            Path.Combine(_folder, hash + ".mkv"), slice, graph);
+    }
+
+    private static bool Ready(Segment segment)
+    {
+        try { return new FileInfo(segment.FilePath) is { Exists: true, Length: > 1024 }; }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    private static void Touch(string path)
+    {
+        try { File.SetLastAccessTimeUtc(path, DateTime.UtcNow); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private void Wake()
+    {
+        if (_wake.CurrentCount == 0)
+            try { _wake.Release(); } catch (SemaphoreFullException) { }
+    }
+
+    private async Task WorkerAsync()
+    {
+        try
+        {
+            while (!_shutdown.IsCancellationRequested)
+            {
+                Segment? job;
+                CancellationTokenSource? cancellation = null;
+                long version = 0;
+                lock (_gate)
+                {
+                    job = _pending.FirstOrDefault();
+                    if (job is not null)
+                    {
+                        _pending.RemoveAt(0);
+                        if (Ready(job) || _failed.Contains(job.Key)) job = null;
+                        else
+                        {
+                            cancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                                _shutdown.Token);
+                            _activeCancellation = cancellation;
+                            _activeKey = job.Key;
+                            version = _clearVersion;
+                        }
+                    }
+                }
+                if (job is null || cancellation is null)
+                {
+                    await _wake.WaitAsync(_shutdown.Token);
+                    continue;
+                }
+
+                NotifyChanged();
+                Task task = RenderSegmentAsync(job, version, cancellation.Token);
+                lock (_gate) _activeTask = task;
+                try { await task; }
+                catch (OperationCanceledException) { }
+                catch (Exception)
+                {
+                    lock (_gate)
+                    {
+                        if (!cancellation.IsCancellationRequested)
+                            _failed.Add(job.Key);
+                    }
+                }
+                finally
+                {
+                    lock (_gate)
+                    {
+                        _activeKey = null;
+                        _activeCancellation = null;
+                        _activeTask = null;
+                    }
+                    cancellation.Dispose();
+                    NotifyChanged();
+                    // Immediately pick the next priority job, if any.
+                    lock (_gate) if (_pending.Count > 0) Wake();
+                }
+            }
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private async Task RenderSegmentAsync(Segment segment, long version,
+        CancellationToken token)
+    {
+        Directory.CreateDirectory(_folder);
+        var temp = Path.Combine(_folder,
+            segment.Key + "." + Guid.NewGuid().ToString("N") + ".partial.mkv");
+        string? script = null;
+        Process? process = null;
+        try
+        {
+            script = Path.Combine(Path.GetTempPath(),
+                "crypticvideo-cache-" + Guid.NewGuid().ToString("N") + ".txt");
+            await File.WriteAllTextAsync(script, segment.Graph, token);
+            var info = new ProcessStartInfo
+            {
+                FileName = FfmpegMediaService.FindTool("ffmpeg"),
+                UseShellExecute = false, CreateNoWindow = true,
+                RedirectStandardError = true
+            };
+            foreach (var arg in new[] { "-hide_banner", "-loglevel", "error",
+                "-nostdin", "-filter_complex_threads", "2" })
+                info.ArgumentList.Add(arg);
+            foreach (var clip in TimelineNestedGraph.LeafInputs(segment.Slice))
+            {
+                var input = !clip.IsAudio && clip.PreviewVideoPath is { Length: > 0 }
+                    ? clip.PreviewVideoPath : clip.SourcePath;
+                info.ArgumentList.Add("-threads");
+                info.ArgumentList.Add("2");
+                if (clip.IsStillImage)
+                {
+                    info.ArgumentList.Add("-loop");
+                    info.ArgumentList.Add("1");
+                    info.ArgumentList.Add("-framerate");
+                    info.ArgumentList.Add(segment.Fps.ToString(CultureInfo.InvariantCulture));
+                }
+                else
+                {
+                    info.ArgumentList.Add("-ss");
+                    info.ArgumentList.Add(clip.SourceIn.ToString("0.######",
+                        CultureInfo.InvariantCulture));
+                }
+                info.ArgumentList.Add("-t");
+                info.ArgumentList.Add(clip.Duration.ToString("0.######",
+                    CultureInfo.InvariantCulture));
+                info.ArgumentList.Add("-i");
+                info.ArgumentList.Add(input);
+            }
+            foreach (var arg in new[] {
+                "-/filter_complex", script, "-map", "[vout]", "-an",
+                "-c:v", "ffv1", "-level", "3", "-pix_fmt", "bgra",
+                "-frames:v", segment.FrameCount.ToString(CultureInfo.InvariantCulture),
+                "-f", "matroska", "-y", temp })
+                info.ArgumentList.Add(arg);
+
+            token.ThrowIfCancellationRequested();
+            process = Process.Start(info) ??
+                throw new InvalidOperationException("Could not start preview cache FFmpeg.");
+            try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
+            catch (Exception ex) when (ex is InvalidOperationException or
+                System.ComponentModel.Win32Exception) { }
+            using var canceled = token.Register(() => FfmpegMediaService.Kill(process));
+            var errors = process.StandardError.ReadToEndAsync(token);
+            await process.WaitForExitAsync(token);
+            var message = await errors;
+            token.ThrowIfCancellationRequested();
+            if (process.ExitCode != 0 || !File.Exists(temp) ||
+                new FileInfo(temp).Length <= 1024)
+                throw new InvalidOperationException(
+                    "Background preview render failed: " + message);
+
+            lock (_gate)
+            {
+                if (_clearVersion != version || !_enabled || _disposed)
+                    return; // Clear/disable must not resurrect old cache files.
+                File.Move(temp, segment.FilePath, overwrite: true);
+            }
+            Touch(segment.FilePath);
+            Prune();
+        }
+        finally
+        {
+            FfmpegMediaService.Kill(process);
+            process?.Dispose();
+            TryDelete(temp);
+            if (script is not null) TryDelete(script);
+        }
+    }
+
+    private void Prune()
+    {
+        try
+        {
+            var files = new DirectoryInfo(_folder).EnumerateFiles("*.mkv")
+                .Where(x => !x.Name.EndsWith(".partial.mkv", StringComparison.Ordinal))
+                .OrderBy(x => x.LastAccessTimeUtc).ToArray();
+            var bytes = files.Sum(x => x.Length);
+            long maximum;
+            lock (_gate) maximum = _limitMb * 1024L * 1024L;
+            foreach (var file in files)
+            {
+                if (bytes <= maximum) break;
+                try
+                {
+                    file.Delete();
+                    bytes -= file.Length;
+                }
+                catch (IOException) { } // Active playback might hold the file.
+                catch (UnauthorizedAccessException) { }
+            }
+        }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try { File.Delete(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private void NotifyChanged() => Changed?.Invoke();
+
+    public void Dispose()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _enabled = false;
+            _pending.Clear();
+            _activeCancellation?.Cancel();
+            _shutdown.Cancel();
+            Wake();
+        }
+    }
+}
