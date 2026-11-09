@@ -18,7 +18,8 @@ internal enum VideoDecodeBackend
 {
     Software,
     Direct3D11,
-    CudaCompositing
+    CudaCompositing,
+    CachedPreview
 }
 
 internal static class PlaybackPreferences

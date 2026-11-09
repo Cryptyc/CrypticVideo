@@ -38,6 +38,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     public event Action<int, AudioMonitorSnapshot>? AudioTelemetry;
     public event Action<int, VideoDecodeBackend, string?>? BackendChanged;
 
+    internal BackgroundPreviewCache? RenderCache { get; set; }
+
     public int Generation => Volatile.Read(ref _generation);
     public bool IsPlaying { get { lock (_gate) return _playing; } }
 
@@ -207,6 +209,142 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             throw new InvalidOperationException("Could not launch FFmpeg timeline compositor.");
     }
 
+    /// <summary>
+    /// FFV1 cache tiles contain lossless BGRA frames at the timeline's preview
+    /// cadence. Decode only the requested frames, with frame-accurate seeking.
+    /// This bypasses the original clips, transforms and filter graph entirely.
+    /// </summary>
+    private static Process StartCachedProcess(string path,
+        int seekFrame, int fps, int maxFrames)
+    {
+        var info = new ProcessStartInfo
+        {
+            FileName = FfmpegMediaService.FindTool("ffmpeg"),
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error",
+            "-nostdin", "-threads", "2", "-ss",
+            (seekFrame / (double)fps).ToString("0.######", CultureInfo.InvariantCulture),
+            "-i", path, "-an", "-frames:v",
+            maxFrames.ToString(CultureInfo.InvariantCulture),
+            "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1" })
+            info.ArgumentList.Add(arg);
+        return Process.Start(info) ??
+            throw new InvalidOperationException("Could not decode cached preview frames.");
+    }
+
+    private async Task<int> ProduceCachedFramesAsync(
+        BackgroundPreviewCache cache, BackgroundPreviewCache.Segment segment,
+        int offset, double position, int count, int generation,
+        System.Threading.Channels.ChannelWriter<PreviewFrame> writer,
+        CancellationToken token)
+    {
+        Process? process = null;
+        Task<string>? stderr = null;
+        var decoded = 0;
+        try
+        {
+            process = StartCachedProcess(segment.FilePath, offset, segment.Fps, count);
+            if (!RememberVideo(process, generation)) return 0;
+            using var canceled = token.Register(() => FfmpegMediaService.Kill(process));
+            stderr = ReadLastErrorsAsync(process.StandardError);
+            while (decoded < count)
+            {
+                var pixels = System.Buffers.ArrayPool<byte>.Shared.Rent(FrameBytes);
+                var queued = false;
+                try
+                {
+                    await process.StandardOutput.BaseStream.ReadExactlyAsync(
+                        pixels.AsMemory(0, FrameBytes), token);
+                    if (decoded == 0)
+                        BackendChanged?.Invoke(generation,
+                            VideoDecodeBackend.CachedPreview, null);
+                    await writer.WriteAsync(new PreviewFrame(
+                        generation, pixels, position + decoded / (double)Fps), token);
+                    queued = true;
+                    decoded++;
+                }
+                catch (EndOfStreamException) { break; }
+                finally
+                {
+                    if (!queued) System.Buffers.ArrayPool<byte>.Shared.Return(pixels);
+                }
+            }
+            await process.WaitForExitAsync(token);
+            if (process.ExitCode != 0 || decoded != count)
+                throw new InvalidOperationException("Incomplete lossless preview cache decode.");
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception) when (!token.IsCancellationRequested)
+        {
+            // A truncated/removed cache entry must never break playback;
+            // the next foreground window recomposites the remaining frames.
+            cache.InvalidateFile(segment);
+        }
+        finally
+        {
+            FfmpegMediaService.Kill(process);
+            if (stderr is not null)
+            {
+                try { await stderr; }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            }
+            lock (_gate)
+            {
+                if (ReferenceEquals(_video, process)) _video = null;
+            }
+            process?.Dispose();
+        }
+        return decoded;
+    }
+
+    private static async Task<bool> DecodeCachedStillBurstAsync(
+        BackgroundPreviewCache cache, BackgroundPreviewCache.Segment segment,
+        int offset, int count, Func<int, byte[], Task> acceptFrame,
+        CancellationToken token)
+    {
+        Process? process = null;
+        Task<string>? stderr = null;
+        try
+        {
+            process = StartCachedProcess(segment.FilePath, offset, segment.Fps, count);
+            using var canceled = token.Register(() => FfmpegMediaService.Kill(process));
+            stderr = ReadLastErrorsAsync(process.StandardError);
+            var frames = new byte[count][];
+            // Only publish after the whole burst succeeds. If FFV1 was
+            // corrupted, fall back to a real composite without stale pixels.
+            for (var i = 0; i < count; i++)
+            {
+                frames[i] = new byte[FrameBytes];
+                await process.StandardOutput.BaseStream.ReadExactlyAsync(frames[i], token);
+            }
+            await process.WaitForExitAsync(token);
+            if (process.ExitCode != 0) throw new InvalidOperationException(
+                "Cached preview decoder exited with an error.");
+            for (var i = 0; i < count; i++) await acceptFrame(i, frames[i]);
+            return true;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception) when (!token.IsCancellationRequested)
+        {
+            cache.InvalidateFile(segment);
+            return false;
+        }
+        finally
+        {
+            FfmpegMediaService.Kill(process);
+            if (stderr is not null)
+            {
+                try { await stderr; }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            }
+            process?.Dispose();
+        }
+    }
+
     /// <summary>Decode an exact composite frame (single-frame compatibility API).</summary>
     public static async Task<byte[]?> DecodeStillAsync(RenderSequence sequence,
         double position, PreviewDecodeMode mode, CancellationToken token)
@@ -229,7 +367,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     /// </summary>
     public static async Task DecodeStillBurstAsync(RenderSequence sequence,
         double position, int requestedFrames, PreviewDecodeMode mode,
-        Func<int, byte[], Task> acceptFrame, CancellationToken token)
+        Func<int, byte[], Task> acceptFrame, CancellationToken token,
+        BackgroundPreviewCache? cache = null)
     {
         if (requestedFrames is < 1 or > 12)
             throw new ArgumentOutOfRangeException(nameof(requestedFrames));
@@ -239,6 +378,13 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 requestedFrames / (double)Fps));
         var count = Math.Min(requestedFrames, Math.Max(1,
             (int)Math.Ceiling(frameWindow.DurationSeconds * Fps - .0001)));
+
+        if (cache is not null && cache.TryGet(sequence, position,
+                out var segment, out var offset) &&
+            segment is not null && segment.FrameCount - offset >= count &&
+            await DecodeCachedStillBurstAsync(cache, segment, offset,
+                count, acceptFrame, token))
+            return;
 
         var cuda = mode == PreviewDecodeMode.Auto &&
             GpuCompositingSupport.CanTry(frameWindow);

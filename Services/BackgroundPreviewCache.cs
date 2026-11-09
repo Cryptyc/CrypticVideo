@@ -329,7 +329,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 }
                 if (job is null || cancellation is null)
                 {
-                    await _wake.WaitAsync(_shutdown.Token);
+                    bool hasMore;
+                    lock (_gate) hasMore = _pending.Count > 0;
+                    if (!hasMore) await _wake.WaitAsync(_shutdown.Token);
                     continue;
                 }
 
