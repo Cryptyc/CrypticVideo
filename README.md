@@ -2609,3 +2609,111 @@ file-system folders. Duplicate detection is exact SHA-256 content
 matching rather than perceptual video similarity. Media annotations
 are saved and autosaved as project changes; they do not alter metadata
 embedded in the source footage.
+
+## Time Remapping & Speed Ramping (project format v15)
+
+Time remapping changes which original media frame is played at every timeline
+position. Unlike speeding up the preview player, it is a persistent,
+**per-clip source-time map** used by the ordinary FFmpeg preview, background
+cache, nested-sequence playback and full-resolution export.
+
+Select a non-still video or audio clip and expand **TIME REMAPPING & SPEED
+RAMPING** in Clip Properties:
+
+1. Enable the time-remap effect or select **0.25×**, **0.5×**, **1×**,
+   **2×**, **4×**, **Reverse**, or **Freeze**. Constant-speed presets update
+   the clip's output duration so the same source interval is consumed.
+2. For a speed ramp, double-click the speed curve to add up to 16 anchor
+   points. Drag anchors horizontally to move their timeline times and
+   vertically to set playback rate from **0.1× to 8×**. The first anchor
+   stays at zero; intermediate points are frame-aligned. Choose
+   **Linear speed** or **Smooth acceleration / deceleration**.
+3. Click the speed graph to seek the viewer. Use **+ point**,
+   **Remove point** and **Fit to remaining source** to refine the ramp.
+   Ramps keep the source interval constrained to available footage,
+   with an error when a proposed retime would exceed the media file.
+4. Choose video frame resampling: **Duplicate/drop**, **Blend**, or
+   **Optical flow** (FFmpeg `minterpolate`, substantially more expensive).
+   Optical flow generates intermediate frames when playing slowly; it may
+   create warping artifacts around fast motion or occlusions.
+5. Choose audio handling: **Preserve pitch** (the FFmpeg `atempo` filter
+   for supported constant-speed clips), **Change pitch** (`asetrate`),
+   or **Mute**. Reverse, freeze and **variable-speed ramps currently
+   silence the retimed audio** instead of generating unreliable,
+   desynchronised sound. Add a separate music/voice track for these
+   transitions when continuous audio is required.
+
+Retiming a linked source-audio/video pair applies compatible changes to
+both clips. Locked clips cannot be modified. Constant-speed operations
+change clip output duration but intentionally do **not** ripple-shift
+unrelated timeline clips automatically. Where clips overlap afterward,
+normal track layering rules apply.
+
+### How timing stays consistent
+
+Every clip stores its original source-in timestamp, output timeline
+duration, and an immutable list of speed points. The source position is
+derived by integrating playback speed over clip-local time, with smoothstep
+or linear interpolation. This mapping is shared by full rendering,
+preview-window slices, source thumbnail sampling, trimming, splitting,
+slipping, and undo/redo. Splits preserve the curve origin through
+`CurveOffsetSeconds`, so the curve **does not restart at every cut or
+short preview seek**.
+
+The FFmpeg video filter rewrites frame presentation timestamps to match
+the inverse source-time curve, then applies the selected frame
+interpolation. Reversal buffers the selected source interval and plays
+it backwards; a frozen clip selects exactly one source frame and extends
+it as a still. Because reverse buffers video frames, prefer short cuts
+over extremely long reverse sections on memory-constrained systems.
+
+The normal compositing pipeline then applies clip effects, keying,
+rotoscoping, transitions, titles, grading and audio mixing. Intermediate
+video need not be permanently transcoded, and the original source
+files remain untouched. Preview and export use the same retime
+descriptions (the preview renderer merely slices the time window).
+
+Retiming is saved in **project format v15**, with backwards compatibility
+for projects v1–v14 (which default to normal 1× playback). Per-clip
+speed curves and interpolation options are included in undo/redo and
+copy/split. Nested sequence *contents* can be retimed; retiming a
+nested sequence reference or a multicam angle segment directly is
+disabled to prevent incompatible source-clock semantics.
+
+### Time-remap manual validation
+
+1. Import a 60/120 fps action clip and a 30 fps clip with an embedded
+   audio track. Apply 0.25×, 0.5×, 2×, 4× and 1× presets. Confirm the
+   clip duration changes correctly, linked video/audio remain aligned,
+   and the same timeline time resolves to the same source frame in
+   scrub preview and final MP4 output.
+2. On a 10-second clip, add speed anchors at time 0 (1×), 3s (0.25×),
+   6s (2×), 9s (1×). Compare linear and smooth curves, and inspect
+   a frame near every anchor and after a split across the same curve.
+3. Test reverse and freeze while paused and during playback; verify
+   freeze holds a **single** frame even when the source is 120 fps.
+   Test reverse next to ordinary clips and near source boundaries.
+4. Compare duplicate/drop, blend and optical flow with low frame-rate
+   and high-motion footage. Optical flow should noticeably increase
+   processing cost without altering the clip's source-time map.
+5. For constant-speed audio, compare pitch-preserving and
+   pitch-changing modes. Verify muting for reverse, freeze and
+   variable ramps, especially after splitting a linked A/V pair.
+6. Try source exhaustion, locked tracks, cuts near the start/end,
+   ripple delete, ripple/roll/slip/slide edits, copy/paste, and
+   timeline dragging. Verify out-of-range time maps are rejected and
+   clip lengths/other timeline references remain valid.
+7. Combine a speed-ramped clip with stacked filters, stabilisation,
+   masks/rotoscoping, colour keys, overlays, nested sequences,
+   background cached preview and GPU/software rendering. Compare
+   still frames and export at the same timeline timestamps.
+8. Save/reopen a v15 project, undo/redo a speed-ramp edit, and open
+   v14 media-managed projects. Check for intact media annotations,
+   effects, audio automation and multicam groups.
+
+**Scope:** Variable ramps currently apply to video with interpolated
+frames, but not continuous time-stretched audio. The inverse PTS curve
+is approximated with bounded interpolation anchors to keep FFmpeg
+filter expressions reasonably sized; especially extreme ramps should
+be checked in exported output. Real-time optical flow depends on
+CPU/GPU resources and the bundled FFmpeg filter availability.
