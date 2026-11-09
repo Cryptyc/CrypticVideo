@@ -26,10 +26,10 @@ internal static class AudioMixerFilterBuilder
             var b = keys[i + 1];
             var linear = N(a.Value) + "+(" + N(b.Value - a.Value) +
                 ")*(" + time + "-" + N(a.Time) + ")/" + N(b.Time - a.Time);
-            tail = "if(lt(t\\," + N(b.Time) + ")\\," + linear +
+            tail = "if(lt(" + time + "\\," + N(b.Time) + ")\\," + linear +
                 "\\," + tail + ")";
         }
-        return "if(lt(t\\," + N(keys[0].Time) + ")\\," +
+        return "if(lt(" + time + "\\," + N(keys[0].Time) + ")\\," +
             N(keys[0].Value) + "\\," + tail + ")";
     }
 
