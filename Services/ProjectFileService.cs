@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 11;
+    public const int CurrentVersion = 12;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -69,6 +69,7 @@ internal static class ProjectFileService
                 Markers = seq.Markers.ToList(),
                 AudioTracks = seq.AudioTracks.ToList(),
                 MasterAudio = seq.MasterAudio,
+                MulticamGroups = seq.MulticamGroups.ToList(),
                 Clips = seq.Clips.Select(clip => CaptureClip(clip, directory)).ToList()
             }).ToList()
         };
@@ -92,6 +93,7 @@ internal static class ProjectFileService
         Id = c.Id, Name = c.Name, MediaId = c.MediaId,
         SourceSequenceId = c.SourceSequenceId,
         LinkGroupId = c.LinkGroupId,
+        MulticamGroupId = c.MulticamGroupId, MulticamAngleId = c.MulticamAngleId,
         TrackIndex = c.TrackIndex, Start = c.Start, Duration = c.Duration,
         SourceIn = c.SourceIn, IsAudio = c.IsAudio,
         RotationDegrees = c.RotationDegrees, Zoom = c.Zoom,
@@ -212,6 +214,8 @@ internal static class ProjectFileService
                     MasterAudio = entry.MasterAudio
                 };
                 seq.Markers.AddRange(entry.Markers);
+                if (data.Version >= 12)
+                    seq.MulticamGroups.AddRange(entry.MulticamGroups);
                 foreach (var clip in entry.Clips)
                     seq.Clips.Add(RestoreClip(clip, directory));
                 result.Sequences.Add(seq);
@@ -234,6 +238,8 @@ internal static class ProjectFileService
             Id = item.Id, Name = item.Name, MediaId = item.MediaId,
             SourceSequenceId = item.SourceSequenceId,
             LinkGroupId = item.LinkGroupId ?? "",
+            MulticamGroupId = item.MulticamGroupId ?? "",
+            MulticamAngleId = item.MulticamAngleId ?? "",
             TrackIndex = item.TrackIndex,
             Start = item.Start, Duration = item.Duration, SourceIn = item.SourceIn,
             IsAudio = item.IsAudio, RotationDegrees = item.RotationDegrees,
@@ -265,7 +271,7 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or CurrentVersion))
+        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or CurrentVersion))
             throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1–{CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
@@ -547,6 +553,7 @@ internal sealed class SequenceEntry
         Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToList();
     public MasterAudioSettings MasterAudio { get; set; } = new();
     public List<ClipEntry> Clips { get; set; } = new();
+    public List<MulticamGroup> MulticamGroups { get; set; } = new();
 }
 
 internal sealed class MediaEntry
@@ -568,6 +575,8 @@ internal sealed class ClipEntry
     public string MediaId { get; set; } = "";
     public string? SourceSequenceId { get; set; }
     public string LinkGroupId { get; set; } = "";
+    public string MulticamGroupId { get; set; } = "";
+    public string MulticamAngleId { get; set; } = "";
     public int TrackIndex { get; set; }
     public double Start { get; set; }
     public double Duration { get; set; }

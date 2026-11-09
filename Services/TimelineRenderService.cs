@@ -147,7 +147,11 @@ internal static class TimelineRenderService
                         throw new InvalidOperationException(
                             $"Clip '{clip.Name}' has an incompatible media stream.");
                     source = Path.GetFullPath(asset.FilePath);
-                    hasAudio = asset.HasAudio;
+                    // A continuous audio-master clip carries sound for a
+                    // multicam take; switching video angles must not layer
+                    // their embedded audio on top.
+                    hasAudio = clip.IsAudio || string.IsNullOrEmpty(clip.MulticamGroupId)
+                        ? asset.HasAudio : false;
                     if (!clip.IsAudio && !still && clip.Stabilization.Enabled)
                     {
                         var prepared = VideoStabilizationService.ReadyPath(
