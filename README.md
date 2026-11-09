@@ -832,7 +832,10 @@ All points are stored in absolute sequence time (not source clip time).
 Between points, gain and pan interpolate linearly; before/after the
 first/last key they hold the end value. If an automation lane is empty,
 its ordinary track gain/pan control applies. With automation points,
-they **replace** the static fader/pan value for that parameter.
+the curve **replaces** the static fader/pan value for that parameter.
+Moving a console or inspector fader while automation exists shifts
+the curve by the same delta (clamped to permitted limits), so the
+fader continues to affect the mix instead of appearing unresponsive.
 
 Automation is applied to the already-mixed channel bus, after per-track
 EQ, denoising and compression, and before the master. FFmpeg's

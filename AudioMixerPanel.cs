@@ -246,6 +246,39 @@ public partial class MainWindow
         if (_updatingEffects || track is < 0 or > 4) return;
         var before = _project.AudioTracks[track];
         var after = edit(before);
+
+        // Once a lane is automated, its knots replace the static gain/pan
+        // at render time. A normal console fader movement should still be
+        // audible: shift the existing envelope by the fader delta, while
+        // preserving its shape, instead of changing an inaudible value.
+        // Editing the automation itself supplies a NEW points collection,
+        // so the shift only applies to genuine static-fader changes.
+        if (after.GainDb != before.GainDb &&
+            ReferenceEquals(after.GainAutomation, before.GainAutomation) &&
+            before.GainAutomation is { Count: > 0 } gains)
+        {
+            var delta = after.GainDb - before.GainDb;
+            after = after with
+            {
+                GainAutomation = gains.Select(p => p with
+                {
+                    Value = Math.Clamp(p.Value + delta, -60, 12)
+                }).ToArray()
+            };
+        }
+        if (after.Pan != before.Pan &&
+            ReferenceEquals(after.PanAutomation, before.PanAutomation) &&
+            before.PanAutomation is { Count: > 0 } pans)
+        {
+            var delta = after.Pan - before.Pan;
+            after = after with
+            {
+                PanAutomation = pans.Select(p => p with
+                {
+                    Value = Math.Clamp(p.Value + delta, -1, 1)
+                }).ToArray()
+            };
+        }
         if (after == before) return;
         BeginEffectEdit();
         _project.AudioTracks[track] = after;
