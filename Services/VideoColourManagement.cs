@@ -107,9 +107,11 @@ internal static class VideoColourManagement
                 ",zscale=" + OutputTags(VideoColourSpace.Rec709) +
                 ":dither=error_diffusion,format=yuv420p[vout];";
         }
-        // A 709 working project cannot recover clipped HDR highlights;
-        // upconversion is signalled accurately but remains SDR-derived.
-        return "format=yuv420p,zscale=" + InputTags(working, false) + ":" +
+        // HDR PQ ↔ HLG must preserve its existing 10-bit pixels.
+        // Only SDR→HDR needs an 8-bit Rec.709 input boundary; SDR
+        // upconversion cannot restore clipped highlight detail.
+        return (Hdr(working) ? "format=yuv420p10le," : "format=yuv420p,") +
+            "zscale=" + InputTags(working, false) + ":" +
             OutputTags(output) + ":npl=" + settings.SdrWhiteNits +
             ":dither=error_diffusion," +
             "format=yuv420p10le[vout];";
