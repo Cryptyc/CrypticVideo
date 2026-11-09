@@ -1,0 +1,205 @@
+using System.Diagnostics;
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>
+/// Local, deterministic, translation-only template tracking. FFmpeg decodes
+/// grayscale frames; a bounded SAD search follows textured detail inside the
+/// selected mask. No external cloud services or native CV libraries required.
+/// This is intentionally a short, cancellable pass; long shots can be tracked
+/// in successive passes from the playhead.
+/// </summary>
+internal static class MaskMotionTracker
+{
+    private const int FrameWidth = 256;
+    private const int FrameHeight = 144;
+    private const int SamplesPerSecond = 8;
+    private const double MaxPassSeconds = 20;
+
+    public static async Task<MaskTrackPoint[]> TrackAsync(
+        string path, double sourceIn, double duration, double playhead,
+        ClipMask mask, bool backwards, CancellationToken cancellationToken)
+    {
+        if (!File.Exists(path)) throw new FileNotFoundException("Tracking source is missing.", path);
+        if (duration <= 0 || !double.IsFinite(duration) ||
+            !double.IsFinite(sourceIn) || sourceIn < 0)
+            throw new ArgumentException("Invalid clip timing.");
+        playhead = Math.Clamp(playhead, 0, duration);
+        var from = backwards ? Math.Max(0, playhead - MaxPassSeconds) : playhead;
+        var to = backwards ? Math.Min(duration, playhead + 1.0 / SamplesPerSecond) :
+            Math.Min(duration, playhead + MaxPassSeconds);
+        if (to - from < 1.0 / SamplesPerSecond)
+            throw new InvalidOperationException("Move the playhead further inside the clip.");
+
+        var info = new ProcessStartInfo
+        {
+            FileName = FfmpegMediaService.FindTool("ffmpeg"),
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error",
+            "-nostdin", "-ss", F(sourceIn + from), "-i", path, "-t", F(to - from),
+            "-an", "-sn", "-dn", "-vf",
+            $"fps={SamplesPerSecond},scale={FrameWidth}:{FrameHeight},format=gray",
+            "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1" })
+            info.ArgumentList.Add(arg);
+
+        using var process = Process.Start(info) ??
+            throw new InvalidOperationException("Could not start FFmpeg for motion tracking.");
+        using var registration = cancellationToken.Register(() =>
+        {
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { }
+        });
+        var errors = process.StandardError.ReadToEndAsync(cancellationToken);
+        var frames = new List<byte[]>();
+        try
+        {
+            while (frames.Count < (int)Math.Ceiling((to - from) * SamplesPerSecond) + 1)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var frame = new byte[FrameWidth * FrameHeight];
+                var read = 0;
+                while (read < frame.Length)
+                {
+                    var count = await process.StandardOutput.BaseStream.ReadAsync(
+                        frame.AsMemory(read), cancellationToken);
+                    if (count == 0) break;
+                    read += count;
+                }
+                if (read < frame.Length) break;
+                frames.Add(frame);
+            }
+            // A short read can precede a normal end of process.
+            await process.WaitForExitAsync(cancellationToken);
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException("FFmpeg tracking decode failed: " +
+                    (await errors).Trim());
+            cancellationToken.ThrowIfCancellationRequested();
+            if (frames.Count < 2)
+                throw new InvalidOperationException("There are not enough video frames to track.");
+
+            var anchor = mask.CenterAt(playhead);
+            return await Task.Run(() => Analyze(frames, from, playhead, anchor,
+                backwards, cancellationToken), cancellationToken);
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                try { process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) { }
+            }
+        }
+    }
+
+    private static MaskTrackPoint[] Analyze(IReadOnlyList<byte[]> frames,
+        double from, double playhead, (double X, double Y) anchor,
+        bool backwards, CancellationToken token)
+    {
+        // Anchor the exact playhead; seeked/fps-converted frames may be
+        // displaced by up to one sample, but coordinates must not jump.
+        var currentX = Math.Clamp((int)Math.Round(anchor.X * FrameWidth), 15, FrameWidth - 16);
+        var currentY = Math.Clamp((int)Math.Round(anchor.Y * FrameHeight), 12, FrameHeight - 13);
+        var points = new List<MaskTrackPoint> {
+            new(playhead, anchor.X, anchor.Y)
+        };
+        var index = backwards ? frames.Count - 1 : 0;
+        var delta = backwards ? -1 : 1;
+        var previous = frames[index];
+        while (index + delta >= 0 && index + delta < frames.Count)
+        {
+            token.ThrowIfCancellationRequested();
+            var nextIndex = index + delta;
+            var next = frames[nextIndex];
+            var best = double.PositiveInfinity;
+            var bx = currentX;
+            var by = currentY;
+            // Sample 17x13 texture points, two pixels apart. A moving
+            // template adapts from frame to frame to follow gradual changes.
+            for (var dy = -11; dy <= 11; dy++)
+            for (var dx = -11; dx <= 11; dx++)
+            {
+                var nx = currentX + dx;
+                var ny = currentY + dy;
+                if (nx < 15 || nx >= FrameWidth - 15 ||
+                    ny < 12 || ny >= FrameHeight - 12) continue;
+                var difference = 0;
+                for (var sy = -10; sy <= 10; sy += 2)
+                for (var sx = -14; sx <= 14; sx += 2)
+                    difference += Math.Abs(previous[(currentY + sy) * FrameWidth + currentX + sx] -
+                        next[(ny + sy) * FrameWidth + nx + sx]);
+                if (difference >= best) continue;
+                best = difference;
+                bx = nx; by = ny;
+            }
+            // Strong cuts and occlusion should terminate the pass instead of
+            // generating wildly incorrect tracking coordinates.
+            if (best / 165.0 > 43)
+                break;
+            currentX = bx;
+            currentY = by;
+            index = nextIndex;
+            var t = Math.Min(from + index / (double)SamplesPerSecond, playhead);
+            if (!backwards) t = Math.Max(from + index / (double)SamplesPerSecond, playhead);
+            points.Add(new MaskTrackPoint(t,
+                Math.Clamp(anchor.X + (currentX - Math.Clamp((int)Math.Round(anchor.X * FrameWidth),
+                    15, FrameWidth - 16)) / (double)FrameWidth, 0, 1),
+                Math.Clamp(anchor.Y + (currentY - Math.Clamp((int)Math.Round(anchor.Y * FrameHeight),
+                    12, FrameHeight - 13)) / (double)FrameHeight, 0, 1)));
+            previous = next;
+        }
+        if (points.Count < 2)
+            throw new InvalidOperationException(
+                "Tracking lost the selected detail immediately. Move the mask over a textured subject.");
+        return Simplify(points, 120);
+    }
+
+    /// <summary>Bound the complexity of serialized tracks and FFmpeg expressions.</summary>
+    public static MaskTrackPoint[] Simplify(IEnumerable<MaskTrackPoint> input, int limit)
+    {
+        var points = input.OrderBy(p => p.Time)
+            .GroupBy(p => Math.Round(p.Time, 5))
+            .Select(g => g.Last()).ToArray();
+        if (points.Length <= 2) return points;
+        var keep = new bool[points.Length];
+        keep[0] = keep[^1] = true;
+        void Reduce(int first, int last, double tolerance)
+        {
+            var a = points[first];
+            var b = points[last];
+            var maxError = tolerance;
+            var best = -1;
+            for (var i = first + 1; i < last; i++)
+            {
+                var fraction = (points[i].Time - a.Time) /
+                    Math.Max(1e-9, b.Time - a.Time);
+                var dx = points[i].X - (a.X + (b.X - a.X) * fraction);
+                var dy = points[i].Y - (a.Y + (b.Y - a.Y) * fraction);
+                var error = Math.Sqrt(dx * dx + dy * dy);
+                if (error <= maxError) continue;
+                maxError = error;
+                best = i;
+            }
+            if (best < 0) return;
+            keep[best] = true;
+            Reduce(first, best, tolerance);
+            Reduce(best, last, tolerance);
+        }
+        var errorLimit = .002;
+        do
+        {
+            Array.Fill(keep, false);
+            keep[0] = keep[^1] = true;
+            Reduce(0, points.Length - 1, errorLimit);
+            errorLimit *= 1.5;
+        } while (keep.Count(value => value) > limit);
+        return points.Where((p, i) => keep[i]).ToArray();
+    }
+
+    private static string F(double seconds) =>
+        seconds.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture);
+}
