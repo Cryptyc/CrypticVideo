@@ -17,6 +17,17 @@ public sealed class MediaAsset
     public int Width { get; init; }
     public int Height { get; init; }
     public double FramesPerSecond { get; init; }
+    // Organization is attached to a stable media ID, not a file path.
+    // Relinking must preserve these per-asset annotations.
+    public string BinId { get; set; } = "";
+    public string Tags { get; set; } = "";
+    public int Rating { get; set; }
+    public string Notes { get; set; } = "";
+    // SHA-256 is cached only while size and last-write ticks match.
+    // Missing/stale results are never presented as confirmed duplicates.
+    public string ContentSha256 { get; set; } = "";
+    public long FingerprintSize { get; set; }
+    public long FingerprintWriteTicks { get; set; }
     public override string ToString() => $"{Name}  •  {DurationSeconds:0.00}s{(IsMissing ? "  •  MISSING" : "")}";
 }
 
@@ -510,6 +521,8 @@ public sealed class EditorSequence
 public sealed class EditorProject
 {
     public ObservableCollection<MediaAsset> Media { get; } = new();
+    public List<MediaBin> MediaBins { get; } = new();
+    public List<MediaSmartCollection> SmartCollections { get; } = new();
     public ObservableCollection<EditorSequence> Sequences { get; } = new();
 
     private string _activeSequenceId = "";
