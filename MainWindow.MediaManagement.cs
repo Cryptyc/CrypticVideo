@@ -49,10 +49,10 @@ public partial class MainWindow
             new(MediaViewKind.Unsorted, "", "Unsorted / root")
         };
         foreach (var bin in MediaOrganization.Flatten(_project.MediaBins))
+            var depth = MediaOrganization.Depth(_project.MediaBins, bin.Id);
             views.Add(new MediaViewOption(MediaViewKind.Folder, bin.Id,
-                new string(' ', Math.Min(12,
-                    MediaOrganization.Depth(_project.MediaBins, bin.Id) * 2)) +
-                "📁 " + bin.Name));
+                new string(' ', Math.Min(12, Math.Max(0, depth - 1) * 2)) +
+                (depth > 1 ? "↳ " : "") + "📁 " + bin.Name));
         foreach (var smart in _project.SmartCollections
                      .OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase))
             views.Add(new MediaViewOption(MediaViewKind.Smart, smart.Id,
@@ -167,12 +167,17 @@ public partial class MainWindow
             };
             var kind = asset.IsStillImage ? "STILL" :
                 asset.HasVideo ? "VIDEO" : "AUDIO";
+            var hashLabel = _mediaViewKind == MediaViewKind.Preset &&
+                _mediaViewId == "duplicates" &&
+                MediaLibraryService.FingerprintCurrent(asset)
+                    ? " • SHA " + asset.ContentSha256[..10] : "";
             var metadata = new TextBlock
             {
                 Text = $"{kind} • {asset.DurationSeconds:0.##}s" +
                     (asset.Width > 0 ? $" • {asset.Width}×{asset.Height}" : "") +
                     (asset.Rating > 0 ? $" • {new string('★', asset.Rating)}" : "") +
-                    (asset.Tags.Length > 0 ? $" • {asset.Tags}" : ""),
+                    (asset.Tags.Length > 0 ? $" • {asset.Tags}" : "") +
+                    hashLabel,
                 FontSize = 10, Foreground = Brush.Parse("#B9CCEA"),
                 TextTrimming = TextTrimming.CharacterEllipsis
             };

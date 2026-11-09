@@ -438,7 +438,7 @@ public partial class MainWindow : Window
             SetStatus(recovered
                 ? $"Recovered autosave for {loaded.ProjectName}. Save to keep the recovered changes."
                 : missing.Length > 0
-                    ? $"Opened {loaded.ProjectName}: {missing.Length} media source(s) missing. Select an orange item and click Relink."
+                    ? $"Opened {loaded.ProjectName}: {missing.Length} source(s) missing. Use Find missing for a folder, or Relink an individual file."
                     : $"Opened project: {path}");
         }
         catch (Exception ex)
@@ -568,7 +568,7 @@ public partial class MainWindow : Window
         if (missing.Length > 8) names += $"\n… plus {missing.Length - 8} other source(s)";
         await ShowMessageAsync("Missing media",
             $"{missing.Length} source file(s) are missing. Timeline edits and effects are retained.\n\n" +
-            names + "\n\nSelect a missing file in the Media Bin and click Relink to locate it.");
+            names + "\n\nUse Find missing to scan a replacement folder, or select an offline item and click Relink.");
     }
 
     private async void RelinkMedia_Click(object? sender, RoutedEventArgs e)
