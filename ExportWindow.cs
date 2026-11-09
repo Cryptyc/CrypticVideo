@@ -160,6 +160,19 @@ internal sealed class ExportWindow : Window
         };
         body.Children.Add(Field("Audio quality", _audioBitrate));
 
+        // Export uses the same master-bus snapshot as preview. Make the
+        // selected loudness setting visible before a long encode begins.
+        var masterAudio = sequence.MasterAudio ?? new MasterAudioSettings();
+        body.Children.Add(new TextBlock
+        {
+            Text = masterAudio.LoudnessNormalizeEnabled
+                ? $"Master loudness normalization: ON · {masterAudio.TargetLufs:0.#} LUFS · " +
+                  $"true peak {masterAudio.TruePeakDb:0.#} dBTP (Audio workspace)"
+                : "Master loudness normalization: OFF · configure it in the Audio workspace",
+            FontSize = 11, TextWrapping = TextWrapping.Wrap,
+            Foreground = Brush.Parse("#B9D5F0")
+        });
+
         _estimateText = new TextBlock
         {
             Foreground = Brush.Parse("#AFC0D8"), FontSize = 11,

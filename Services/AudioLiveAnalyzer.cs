@@ -46,7 +46,10 @@ internal sealed class AudioLiveAnalyzer
     private readonly int[] _countBins = new int[900];
     private readonly double[] _sampleHistory = new double[1024];
     private double _shortSum, _blockEnergy;
-    private int _blockSamples, _sampleHead;
+    private int _blockSamples;
+    // At 48 kHz an int sample counter wraps after about 12.4 hours.
+    // 24-hour timelines must not access a negative ring-buffer index.
+    private long _sampleHead;
     private double _peakLeft, _peakRight;
 
     public AudioMonitorSnapshot? AddPcm(byte[] buffer, int offset, int count)
@@ -61,7 +64,7 @@ internal sealed class AudioLiveAnalyzer
             var l = _leftHighPass.Process(_leftShelf.Process(left));
             var r = _rightHighPass.Process(_rightShelf.Process(right));
             _blockEnergy += l * l + r * r;
-            _sampleHistory[_sampleHead++ % 1024] = (left + right) * .5;
+            _sampleHistory[(int)(_sampleHead++ & 1023)] = (left + right) * .5;
             _blockSamples++;
             if (_blockSamples < 4800) continue; // 100 ms of 48 kHz PCM
             var energy = _blockEnergy / _blockSamples;
@@ -128,7 +131,7 @@ internal sealed class AudioLiveAnalyzer
         const int bands = 24;
         var real = new double[size];
         var imag = new double[size];
-        var cursor = _sampleHead % size;
+        var cursor = (int)(_sampleHead & (size - 1));
         for (var i = 0; i < size; i++)
         {
             var sample = _sampleHistory[(cursor + i) % size];
