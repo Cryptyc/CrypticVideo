@@ -43,8 +43,12 @@ internal static class TimeRemapFilterBuilder
         {
             // Keep only one frame, extend it to the requested timeline length
             // and end with precisely the ordinary sequence frame rate.
-            return $"trim=start={N(start)},setpts=PTS-STARTPTS," +
-                $"trim=duration={N(1.0 / rate)},tpad=stop_mode=clone:" +
+            // Keep exactly one source frame. A duration-based trim can
+            // include multiple frames when the original was recorded at a
+            // higher frame rate than the sequence, producing a visible
+            // two-frame jump before the held image.
+            return $"trim=start={N(start)},select=eq(n\\,0),setpts=PTS-STARTPTS," +
+                $"tpad=stop_mode=clone:" +
                 $"stop_duration={N(clip.Duration + 2.0 / rate)}," +
                 $"fps={rate},trim=duration={duration},setpts=PTS-STARTPTS,";
         }
