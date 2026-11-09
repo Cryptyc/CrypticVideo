@@ -19,6 +19,12 @@ internal static class VideoKeyFilterBuilder
             var r = Convert.ToInt32(hex[..2], 16);
             var g = Convert.ToInt32(hex.Substring(2, 2), 16);
             var b = Convert.ToInt32(hex.Substring(4, 2), 16);
+            // Extract alpha BEFORE despill. Despill changes the source RGB
+            // and would otherwise make the sampled backdrop colour fail to
+            // match the key, leaving the entire screen opaque.
+            result += ",colorkey=color=0x" + hex +
+                ":similarity=" + N(settings.Similarity) +
+                ":blend=" + N(settings.Blend);
             if (settings.Despill > 0)
             {
                 if (g > r && g >= b)
@@ -26,9 +32,6 @@ internal static class VideoKeyFilterBuilder
                 else if (b > r && b > g)
                     result += ",despill=type=blue:mix=" + N(settings.Despill);
             }
-            result += ",colorkey=color=0x" + hex +
-                ":similarity=" + N(settings.Similarity) +
-                ":blend=" + N(settings.Blend);
         }
         else
             result += ",lumakey=threshold=" + N(settings.LumaThreshold) +

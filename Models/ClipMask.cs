@@ -213,6 +213,17 @@ public sealed record ClipMask(
                     .Select(k => new MaskPolygonKey(k.Time - from, Shift(k.Vertices))))
                 .Append(new MaskPolygonKey(to - from,
                     Shift(UntrackedVerticesAt(to)))).ToArray();
+            if (frames.Length > MaxPolygonKeys)
+            {
+                // Splitting a contour with the maximum number of shape
+                // anchors can add two boundary keys. Keep both boundaries
+                // and uniformly sample the interior to remain loadable.
+                var original = frames;
+                frames = Enumerable.Range(0, MaxPolygonKeys)
+                    .Select(i => original[(int)Math.Round(i *
+                        (original.Length - 1.0) / (MaxPolygonKeys - 1))])
+                    .ToArray();
+            }
             result = result with
             {
                 PolygonVertices = frames[0].Vertices.ToArray(),
