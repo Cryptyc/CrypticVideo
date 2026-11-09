@@ -15,6 +15,7 @@ public sealed class MaskOverlay : Control
 {
     private bool _dragging;
     private bool _resizing;
+    private int _vertexIndex = -1;
     private Point _origin;
     private double _initialX, _initialY, _initialWidth, _initialHeight;
 
@@ -23,6 +24,8 @@ public sealed class MaskOverlay : Control
     public bool Editable { get; private set; }
     public event Action? EditStarted;
     public event Action<double, double, double, double>? Edited;
+    public event Action<int, double, double>? VertexEdited;
+    public event Action<int>? VertexSelected;
     public event Action? EditFinished;
 
     public void Show(ClipMask? mask, double clipTime, bool editable)
@@ -53,6 +56,22 @@ public sealed class MaskOverlay : Control
         if (Mask is not { } mask) return;
         var frame = ImageArea();
         if (frame.Width <= 0 || frame.Height <= 0) return;
+        if (mask.Shape == ClipMaskShape.Polygon)
+        {
+            var points = mask.VerticesAt(ClipTime)
+                .Select(v => new Point(frame.X + v.X * frame.Width,
+                    frame.Y + v.Y * frame.Height)).ToArray();
+            if (points.Length < 3) return;
+            var pen = new Pen(Brush.Parse("#FFE6B35B"), 2);
+            for (var i = 0; i < points.Length; i++)
+            {
+                context.DrawLine(pen, points[i], points[(i + 1) % points.Length]);
+                if (Editable)
+                    context.DrawEllipse(Brush.Parse("#FFE9D59D"), pen,
+                        points[i], 4.5, 4.5);
+            }
+            return;
+        }
         var centre = mask.CenterAt(ClipTime);
         var rect = MaskArea(frame, centre.X, centre.Y, mask.Width, mask.Height);
         var outline = new Pen(Brush.Parse("#FFE6B35B"), 2);
@@ -88,6 +107,30 @@ public sealed class MaskOverlay : Control
             !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
         var pos = e.GetPosition(this);
         var frame = ImageArea();
+        if (mask.Shape == ClipMaskShape.Polygon)
+        {
+            var vertices = mask.VerticesAt(ClipTime);
+            var nearest = -1;
+            var best = 15.0 * 15.0;
+            for (var i = 0; i < vertices.Count; i++)
+            {
+                var vx = frame.X + vertices[i].X * frame.Width;
+                var vy = frame.Y + vertices[i].Y * frame.Height;
+                var sq = Math.Pow(pos.X - vx, 2) + Math.Pow(pos.Y - vy, 2);
+                if (sq >= best) continue;
+                best = sq;
+                nearest = i;
+            }
+            if (nearest < 0) return;
+            _vertexIndex = nearest;
+            _dragging = true;
+            VertexSelected?.Invoke(nearest);
+            e.Pointer.Capture(this);
+            EditStarted?.Invoke();
+            e.Handled = true;
+            return;
+        }
+        _vertexIndex = -1;
         var centre = mask.CenterAt(ClipTime);
         var rect = MaskArea(frame, centre.X, centre.Y, mask.Width, mask.Height);
         var handle = new Point(rect.Right, rect.Bottom);
@@ -112,6 +155,14 @@ public sealed class MaskOverlay : Control
         var frame = ImageArea();
         if (frame.Width <= 0 || frame.Height <= 0) return;
         var pos = e.GetPosition(this);
+        if (_vertexIndex >= 0)
+        {
+            VertexEdited?.Invoke(_vertexIndex,
+                Math.Clamp((pos.X - frame.X) / frame.Width, 0, 1),
+                Math.Clamp((pos.Y - frame.Y) / frame.Height, 0, 1));
+            e.Handled = true;
+            return;
+        }
         var dx = (pos.X - _origin.X) / frame.Width;
         var dy = (pos.Y - _origin.Y) / frame.Height;
         var x = _initialX;
@@ -144,6 +195,7 @@ public sealed class MaskOverlay : Control
         if (_dragging)
         {
             _dragging = false;
+            _vertexIndex = -1;
             EditFinished?.Invoke();
         }
     }
@@ -152,6 +204,7 @@ public sealed class MaskOverlay : Control
     {
         if (!_dragging) return;
         _dragging = false;
+        _vertexIndex = -1;
         pointer.Capture(null);
         EditFinished?.Invoke();
     }
