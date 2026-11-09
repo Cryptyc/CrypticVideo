@@ -98,7 +98,13 @@ public sealed record ClipMask(
         var vertices = UntrackedVerticesAt(time).ToArray();
         vertices[index] = new MaskVertex(
             Math.Clamp(x - dx, 0, 1), Math.Clamp(y - dy, 0, 1));
-        var frames = (PolygonKeys ?? Array.Empty<MaskPolygonKey>())
+        var existing = PolygonKeys ?? Array.Empty<MaskPolygonKey>();
+        // First edit after t=0 must not retroactively change the earlier
+        // contour. Seed a stable time-zero key before the edited frame.
+        var baseline = existing.Count == 0 && time > .0005
+            ? new[] { new MaskPolygonKey(0, PolygonVertices.ToArray()) }
+            : Array.Empty<MaskPolygonKey>();
+        var frames = existing.Concat(baseline)
             .Where(key => Math.Abs(key.Time - time) > .0005)
             .Append(new MaskPolygonKey(time, vertices))
             .OrderBy(key => key.Time).ToArray();

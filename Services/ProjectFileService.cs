@@ -462,6 +462,10 @@ internal static class ProjectFileService
                 var asset = mediaById[clip.MediaId];
                 if (clip.IsAudio ? !asset.HasAudio : !asset.HasVideo)
                     throw new InvalidDataException("A clip refers to a media stream that does not exist.");
+                if (clip.VideoKey!.Mode != VideoKeyMode.Off &&
+                    (!asset.HasVideo || GraphicOverlayService.IsImageFile(asset.Path)))
+                    throw new InvalidDataException(
+                        "Video keying requires moving video footage.");
                 if (clip.Stabilization!.Enabled &&
                     (!asset.HasVideo || GraphicOverlayService.IsImageFile(asset.Path)))
                     throw new InvalidDataException(

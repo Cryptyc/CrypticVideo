@@ -338,13 +338,15 @@ internal static class TimelineRenderService
             // The new ordered stack runs after legacy style/base grade and
             // before transforms/compositing, preserving effect order.
             output.Append(StackEffectFilterBuilder.Video(clip.Effects.EffectStack));
-            output.Append(VideoKeyFilterBuilder.Video(clip.Effects.Key));
             if (effectsMasks.Length > 0)
             {
                 output.Append(ClipMaskFilterBuilder.Video(effectsMasks, clip.MaskLocalStart));
                 output.Append($"[maskfiltered{layer}];[maskoriginal{layer}][maskfiltered{layer}]" +
                     $"overlay=x=0:y=0:shortest=1:format=auto[maskresult{layer}];[maskresult{layer}]null");
             }
+            // Keying is independent of any mask limiting colour/effect
+            // processing, but precedes the visibility/rotoscope masks.
+            output.Append(VideoKeyFilterBuilder.Video(clip.Effects.Key));
             output.Append(ClipMaskFilterBuilder.Video(clip.Effects.Masks?.Where(mask =>
                 mask.Application == MaskApplication.Clip), clip.MaskLocalStart));
 

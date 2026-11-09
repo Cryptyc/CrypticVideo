@@ -34,9 +34,9 @@ public partial class MainWindow
             Foreground = Brush.Parse("#B9CDE4"), FontSize = 10,
             TextWrapping = TextWrapping.Wrap
         });
-        var addRow = new StackPanel
+        var addRow = new WrapPanel
         {
-            Orientation = Orientation.Horizontal, Spacing = 6
+            Orientation = Orientation.Horizontal
         };
         var rectangle = new Button { Content = "+ Rectangle" };
         rectangle.Click += (_, _) => AddMask(ClipMaskShape.Rectangle);
@@ -46,10 +46,11 @@ public partial class MainWindow
         polygon.Click += (_, _) => AddMask(ClipMaskShape.Polygon);
         var remove = new Button { Content = "Remove" };
         remove.Click += (_, _) => MutateMask(mask => null);
-        addRow.Children.Add(rectangle);
-        addRow.Children.Add(ellipse);
-        addRow.Children.Add(polygon);
-        addRow.Children.Add(remove);
+        foreach (var control in new[] { rectangle, ellipse, polygon, remove })
+        {
+            control.Margin = new Thickness(0, 0, 5, 5);
+            addRow.Children.Add(control);
+        }
         root.Children.Add(addRow);
         _maskPicker = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
         _maskPicker.SelectionChanged += (_, _) =>
@@ -371,9 +372,14 @@ public partial class MainWindow
                     {
                         var key = new MaskPolygonKey(time,
                             m.UntrackedVerticesAt(time).ToArray());
+                        var existingKeys = m.PolygonKeys ?? Array.Empty<MaskPolygonKey>();
+                        var baseline = existingKeys.Count == 0 && time > .0005
+                            ? new[] { new MaskPolygonKey(0,
+                                m.PolygonVertices!.ToArray()) }
+                            : Array.Empty<MaskPolygonKey>();
                         return m with
                         {
-                            PolygonKeys = (m.PolygonKeys ?? Array.Empty<MaskPolygonKey>())
+                            PolygonKeys = existingKeys.Concat(baseline)
                                 .Where(k => Math.Abs(k.Time - time) > .0005)
                                 .Append(key).OrderBy(k => k.Time).ToArray()
                         };
