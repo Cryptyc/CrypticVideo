@@ -316,8 +316,16 @@ public partial class TimelineView : Control
                         clip.Title is { } graphic
                             ? "T  " + graphic.Text.Split('\n')[0]
                             : clip.Name;
-                    var title = label.Length > 25 ? label[..22] + "…" : label;
-                    Label(context, title, x + 8, y + 6, 11, Brushes.White);
+                    var speedTag = clip.TimeRemap.Enabled
+                        ? clip.TimeRemap.Freeze ? "  ▌▌" :
+                          clip.TimeRemap.Reverse ? "  ◀ " +
+                            (clip.TimeRemap.IsVariable ? "Ramp" :
+                                clip.TimeRemap.SpeedAt(0).ToString("0.#") + "×") :
+                          "  ▶ " + (clip.TimeRemap.IsVariable ? "Ramp" :
+                                clip.TimeRemap.SpeedAt(0).ToString("0.#") + "×")
+                        : "";
+                    var title = label.Length > 24 ? label[..21] + "…" : label;
+                    Label(context, title + speedTag, x + 8, y + 6, 11, Brushes.White);
                     if (asset is { IsMissing: true })
                         Label(context, "SOURCE OFFLINE", x + 8, y + 31, 10, _waveBright);
                     else if (asset is null && !string.IsNullOrEmpty(clip.MediaId))
