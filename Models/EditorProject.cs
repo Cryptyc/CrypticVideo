@@ -103,7 +103,8 @@ public sealed record ClipEffects(
     double VolumeDb = 0,
     ClipEffectPreset EffectPreset = ClipEffectPreset.None,
     double Opacity = 1, ColorGrade? Grade = null,
-    IReadOnlyList<StackEffect>? EffectStack = null)
+    IReadOnlyList<StackEffect>? EffectStack = null,
+    IReadOnlyList<ClipMask>? Masks = null)
 {
     public bool HasVideoTransform => Math.Abs(RotationDegrees) > 0.0001 ||
                                      Math.Abs(Zoom - 1) > 0.0001 ||
@@ -112,7 +113,8 @@ public sealed record ClipEffects(
                                      EffectPreset != ClipEffectPreset.None ||
                                      Math.Abs(Opacity - 1) > 0.0001 ||
                                      Grade is { IsNeutral: false } ||
-                                     EffectStack?.Any(effect => effect.Enabled) == true;
+                                     EffectStack?.Any(effect => effect.Enabled) == true ||
+                                     Masks?.Any(mask => mask.Enabled) == true;
 }
 
 public enum ClipEffectPreset
@@ -254,6 +256,7 @@ public sealed class TimelineClip
     public ColorGrade Grade { get; set; } = new();
     /// <summary>Non-destructive ordered filters, including multiple instances of a kind.</summary>
     public List<StackEffect> EffectStack { get; } = new();
+    public List<ClipMask> Masks { get; } = new();
     public VideoTransitionKind VideoTransition { get; set; }
     public double VideoFadeIn { get; set; }
     public double VideoFadeOut { get; set; }
@@ -283,7 +286,7 @@ public sealed class TimelineClip
             EffectValue(ClipKeyframeProperty.PositionY, clipTime),
             EffectValue(ClipKeyframeProperty.VolumeDb, clipTime),
             EffectPreset, Math.Clamp(opacity, 0, 1), Grade,
-            EffectStack.ToArray());
+            EffectStack.ToArray(), Masks.Select(m => m with { Track = m.Track?.ToArray() }).ToArray());
     }
 
     public void SetKeyframe(ClipKeyframeProperty property, double time, double value,
@@ -330,7 +333,8 @@ public sealed class TimelineClip
         Keyframes.RemoveAll(k => k.Property == property && Math.Abs(k.Time - time) < 1.0 / 60) > 0;
 
     public ClipEffects GetEffects() => new(RotationDegrees, Zoom, PositionX, PositionY,
-        VolumeDb, EffectPreset, Opacity, Grade, EffectStack.ToArray());
+        VolumeDb, EffectPreset, Opacity, Grade, EffectStack.ToArray(),
+        Masks.Select(m => m with { Track = m.Track?.ToArray() }).ToArray());
 
     public void ResetEffects()
     {
@@ -343,6 +347,7 @@ public sealed class TimelineClip
         Opacity = 1;
         Grade = new();
         EffectStack.Clear();
+        Masks.Clear();
         VideoTransition = VideoTransitionKind.None;
         VideoFadeIn = VideoFadeOut = 0;
         AudioTransition = AudioTransitionKind.None;
@@ -366,6 +371,7 @@ public sealed class TimelineClip
         };
         copy.Keyframes.AddRange(Keyframes);
         copy.EffectStack.AddRange(EffectStack);
+        copy.Masks.AddRange(Masks.Select(m => m with { Track = m.Track?.ToArray() }));
         return copy;
     }
 
@@ -391,6 +397,8 @@ public sealed class TimelineClip
             .OrderBy(k => k.Time).ToArray();
         Keyframes.Clear();
         Keyframes.AddRange(rebased);
+        for (var i = 0; i < Masks.Count; i++)
+            Masks[i] = Masks[i].Crop(from, to);
     }
 }
 
@@ -666,6 +674,8 @@ public sealed class EditorProject
         if (LockedTracks[clip.TrackIndex]) return false;
         var offset = time - clip.Start;
         var right = clip.Copy(time, clip.Duration - offset, clip.SourceIn + offset);
+        right.KeepKeyframesInRange(offset, clip.Duration);
+        clip.KeepKeyframesInRange(0, offset);
         clip.Duration = offset;
         Clips.Add(right);
         return true;

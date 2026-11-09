@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 8;
+    public const int CurrentVersion = 9;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -96,6 +96,7 @@ internal static class ProjectFileService
         PositionX = c.PositionX, PositionY = c.PositionY,
         VolumeDb = c.VolumeDb, EffectPreset = c.EffectPreset,
         Opacity = c.Opacity, Grade = PortableGrade(c.Grade, directory),
+        Masks = c.Masks.Select(mask => mask with { Track = mask.Track?.ToArray() }).ToList(),
         EffectStack = c.EffectStack.Select(effect => effect with
         {
             Grade = PortableGrade(effect.Grade, directory)
@@ -240,6 +241,7 @@ internal static class ProjectFileService
         };
         clip.Keyframes.AddRange((item.Keyframes ?? new()).Select(k =>
             new ClipKeyframe(k.Property, k.Time, k.Value, k.Easing)));
+        clip.Masks.AddRange(item.Masks ?? new List<ClipMask>());
         clip.EffectStack.AddRange((item.EffectStack ?? new List<StackEffect>()).Select(
             effect => effect with { Grade = AbsoluteGrade(effect.Grade, directory) }));
         return clip;
@@ -347,6 +349,11 @@ internal static class ProjectFileService
                 !double.IsFinite(clip.VolumeDb) || clip.VolumeDb < -60 || clip.VolumeDb > 12 ||
                 (clip.LinkGroupId?.Length ?? 0) > 128 ||
                 !Enum.IsDefined(clip.EffectPreset) ||
+                clip.Masks is null ||
+                clip.Masks.Count > ClipMask.MaxPerClip ||
+                (clip.IsAudio && clip.Masks.Count > 0) ||
+                clip.Masks.Any(mask => !ClipMask.IsValid(mask, clip.Duration)) ||
+                clip.Masks.Select(mask => mask.Id).Distinct(StringComparer.Ordinal).Count() != clip.Masks.Count ||
                 clip.EffectStack is null ||
                 clip.EffectStack.Count > StackEffectRules.MaxPerClip ||
                 clip.EffectStack.Any(effect =>
@@ -525,6 +532,7 @@ internal sealed class ClipEntry
     public double Opacity { get; set; } = 1;
     public ColorGrade? Grade { get; set; }
     public List<StackEffect> EffectStack { get; set; } = new();
+    public List<ClipMask> Masks { get; set; } = new();
     public VideoTransitionKind VideoTransition { get; set; }
     public double VideoFadeIn { get; set; }
     public double VideoFadeOut { get; set; }

@@ -1,0 +1,158 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Media;
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Controls;
+
+/// <summary>
+/// Interactive monitor outline (not baked into render). Drag the centre to
+/// reposition the selected mask or the lower-right handle to resize it.
+/// Preview image is 16:9 and uses Uniform stretching inside this control.
+/// </summary>
+public sealed class MaskOverlay : Control
+{
+    private bool _dragging;
+    private bool _resizing;
+    private Point _origin;
+    private double _initialX, _initialY, _initialWidth, _initialHeight;
+
+    public ClipMask? Mask { get; private set; }
+    public double ClipTime { get; private set; }
+    public bool Editable { get; private set; }
+    public event Action? EditStarted;
+    public event Action<double, double, double, double>? Edited;
+    public event Action? EditFinished;
+
+    public void Show(ClipMask? mask, double clipTime, bool editable)
+    {
+        Mask = mask;
+        ClipTime = clipTime;
+        Editable = editable;
+        IsHitTestVisible = editable && mask is not null;
+        InvalidateVisual();
+    }
+
+    private Rect ImageArea()
+    {
+        var width = Math.Min(Bounds.Width, Bounds.Height * 16.0 / 9);
+        var height = width * 9 / 16;
+        return new Rect((Bounds.Width - width) / 2,
+            (Bounds.Height - height) / 2, width, height);
+    }
+
+    private Rect MaskArea(Rect frame, double x, double y, double width, double height) =>
+        new(frame.X + (x - width / 2) * frame.Width,
+            frame.Y + (y - height / 2) * frame.Height,
+            width * frame.Width, height * frame.Height);
+
+    public override void Render(DrawingContext context)
+    {
+        base.Render(context);
+        if (Mask is not { } mask) return;
+        var frame = ImageArea();
+        if (frame.Width <= 0 || frame.Height <= 0) return;
+        var centre = mask.CenterAt(ClipTime);
+        var rect = MaskArea(frame, centre.X, centre.Y, mask.Width, mask.Height);
+        var outline = new Pen(Brush.Parse("#FFE6B35B"), 2);
+        var feather = new Pen(Brush.Parse("#B7E8C47E"), 1);
+        var bounds = new Rect(rect.X - mask.Feather * frame.Width,
+            rect.Y - mask.Feather * frame.Height,
+            rect.Width + 2 * mask.Feather * frame.Width,
+            rect.Height + 2 * mask.Feather * frame.Height);
+        if (mask.Shape == ClipMaskShape.Rectangle)
+        {
+            context.DrawRectangle(null, outline, rect);
+            if (mask.Feather > 0) context.DrawRectangle(null, feather, bounds);
+        }
+        else
+        {
+            context.DrawEllipse(null, outline, rect.Center, rect.Width / 2, rect.Height / 2);
+            if (mask.Feather > 0)
+                context.DrawEllipse(null, feather, bounds.Center, bounds.Width / 2, bounds.Height / 2);
+        }
+        context.DrawLine(outline, new Point(rect.Center.X - 7, rect.Center.Y),
+            new Point(rect.Center.X + 7, rect.Center.Y));
+        context.DrawLine(outline, new Point(rect.Center.X, rect.Center.Y - 7),
+            new Point(rect.Center.X, rect.Center.Y + 7));
+        if (!Editable) return;
+        context.DrawRectangle(Brush.Parse("#FFF4D591"), outline,
+            new Rect(rect.Right - 5, rect.Bottom - 5, 10, 10));
+    }
+
+    protected override void OnPointerPressed(PointerPressedEventArgs e)
+    {
+        base.OnPointerPressed(e);
+        if (!Editable || Mask is not { } mask ||
+            !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
+        var pos = e.GetPosition(this);
+        var frame = ImageArea();
+        var centre = mask.CenterAt(ClipTime);
+        var rect = MaskArea(frame, centre.X, centre.Y, mask.Width, mask.Height);
+        var handle = new Point(rect.Right, rect.Bottom);
+        _resizing = Math.Abs(pos.X - handle.X) < 13 &&
+                    Math.Abs(pos.Y - handle.Y) < 13;
+        if (!_resizing && !rect.Inflate(9).Contains(pos)) return;
+        _dragging = true;
+        _origin = pos;
+        _initialX = centre.X;
+        _initialY = centre.Y;
+        _initialWidth = mask.Width;
+        _initialHeight = mask.Height;
+        e.Pointer.Capture(this);
+        EditStarted?.Invoke();
+        e.Handled = true;
+    }
+
+    protected override void OnPointerMoved(PointerEventArgs e)
+    {
+        base.OnPointerMoved(e);
+        if (!_dragging || Mask is null) return;
+        var frame = ImageArea();
+        if (frame.Width <= 0 || frame.Height <= 0) return;
+        var pos = e.GetPosition(this);
+        var dx = (pos.X - _origin.X) / frame.Width;
+        var dy = (pos.Y - _origin.Y) / frame.Height;
+        var x = _initialX;
+        var y = _initialY;
+        var w = _initialWidth;
+        var h = _initialHeight;
+        if (_resizing)
+        {
+            w = Math.Clamp(w + 2 * dx, .02, 1.5);
+            h = Math.Clamp(h + 2 * dy, .02, 1.5);
+        }
+        else
+        {
+            x = Math.Clamp(x + dx, 0, 1);
+            y = Math.Clamp(y + dy, 0, 1);
+        }
+        Edited?.Invoke(x, y, w, h);
+        e.Handled = true;
+    }
+
+    protected override void OnPointerReleased(PointerReleasedEventArgs e)
+    {
+        base.OnPointerReleased(e);
+        FinishDrag(e.Pointer);
+    }
+
+    protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
+    {
+        base.OnPointerCaptureLost(e);
+        if (_dragging)
+        {
+            _dragging = false;
+            EditFinished?.Invoke();
+        }
+    }
+
+    private void FinishDrag(IPointer pointer)
+    {
+        if (!_dragging) return;
+        _dragging = false;
+        pointer.Capture(null);
+        EditFinished?.Invoke();
+    }
+}

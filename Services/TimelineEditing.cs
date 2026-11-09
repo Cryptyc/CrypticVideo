@@ -255,7 +255,7 @@ internal sealed record TimelineClipState(
     VideoTransitionKind VideoTransition, double VideoFadeIn, double VideoFadeOut,
     AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut,
     string KeyframesJson, TitleGraphic? Title,
-    string EffectStackJson)
+    string EffectStackJson, string MasksJson)
 {
     public static TimelineClipState Capture(TimelineClip c) => new(
         c.Id, c.Name, c.MediaId, c.SourceSequenceId, c.LinkGroupId,
@@ -265,7 +265,8 @@ internal sealed record TimelineClipState(
         c.EffectPreset, c.Opacity, c.Grade, c.VideoTransition, c.VideoFadeIn, c.VideoFadeOut,
         c.AudioTransition, c.AudioFadeIn, c.AudioFadeOut,
         JsonSerializer.Serialize(c.Keyframes.OrderBy(k => k.Property).ThenBy(k => k.Time)),
-        c.Title, JsonSerializer.Serialize(c.EffectStack));
+        c.Title, JsonSerializer.Serialize(c.EffectStack),
+        JsonSerializer.Serialize(c.Masks));
 
     public TimelineClip Restore()
     {
@@ -283,6 +284,8 @@ internal sealed record TimelineClipState(
         };
         clip.Keyframes.AddRange(JsonSerializer.Deserialize<ClipKeyframe[]>(KeyframesJson) ??
             Array.Empty<ClipKeyframe>());
+        clip.Masks.AddRange(JsonSerializer.Deserialize<ClipMask[]>(MasksJson) ??
+            Array.Empty<ClipMask>());
         clip.EffectStack.AddRange(JsonSerializer.Deserialize<StackEffect[]>(EffectStackJson) ??
             Array.Empty<StackEffect>());
         return clip;
