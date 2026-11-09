@@ -24,7 +24,7 @@ public sealed class KeyColorPickerOverlay : Control
         base.Render(context);
         if (Active)
             context.DrawRectangle(Brushes.Transparent, null,
-                new Rect(Bounds.Size));
+                new Rect(0, 0, Bounds.Width, Bounds.Height));
     }
 
     protected override void OnPointerPressed(PointerPressedEventArgs e)

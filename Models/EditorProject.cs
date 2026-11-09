@@ -326,7 +326,7 @@ public sealed class TimelineClip
             EffectValue(ClipKeyframeProperty.PositionY, clipTime),
             EffectValue(ClipKeyframeProperty.VolumeDb, clipTime),
             EffectPreset, Math.Clamp(opacity, 0, 1), Grade,
-            EffectStack.ToArray(), Masks.Select(m => m.Clone()).ToArray(), VideoKey);
+            EffectStack.ToArray(), Masks.Select(m => m.DeepCopy()).ToArray(), VideoKey);
     }
 
     public void SetKeyframe(ClipKeyframeProperty property, double time, double value,
@@ -374,7 +374,7 @@ public sealed class TimelineClip
 
     public ClipEffects GetEffects() => new(RotationDegrees, Zoom, PositionX, PositionY,
         VolumeDb, EffectPreset, Opacity, Grade, EffectStack.ToArray(),
-        Masks.Select(m => m.Clone()).ToArray(), VideoKey);
+        Masks.Select(m => m.DeepCopy()).ToArray(), VideoKey);
 
     public void ResetEffects()
     {
@@ -419,7 +419,7 @@ public sealed class TimelineClip
         copy.Stabilization = Stabilization;
         copy.VideoKey = VideoKey;
         copy.EffectStack.AddRange(EffectStack);
-        copy.Masks.AddRange(Masks.Select(m => m.Clone()));
+        copy.Masks.AddRange(Masks.Select(m => m.DeepCopy()));
         return copy;
     }
 

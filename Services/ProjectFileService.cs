@@ -101,7 +101,7 @@ internal static class ProjectFileService
         VolumeDb = c.VolumeDb, EffectPreset = c.EffectPreset,
         Stabilization = c.Stabilization, VideoKey = c.VideoKey,
         Opacity = c.Opacity, Grade = PortableGrade(c.Grade, directory),
-        Masks = c.Masks.Select(mask => mask.Clone()).ToList(),
+        Masks = c.Masks.Select(mask => mask.DeepCopy()).ToList(),
         EffectStack = c.EffectStack.Select(effect => effect with
         {
             Grade = PortableGrade(effect.Grade, directory)

@@ -44,7 +44,7 @@ public sealed record ClipMask(
             new MaskVertex(.35, .76), new MaskVertex(.22, .52)
         });
 
-    public ClipMask Clone() => this with
+    public ClipMask DeepCopy() => this with
     {
         Track = Track?.ToArray(),
         PolygonVertices = PolygonVertices?.ToArray(),
@@ -186,7 +186,7 @@ public sealed record ClipMask(
 
     public ClipMask Crop(double from, double to)
     {
-        var result = Clone();
+        var result = DeepCopy();
         if (Track is { Count: > 0 })
         {
             var start = CenterAt(from);
