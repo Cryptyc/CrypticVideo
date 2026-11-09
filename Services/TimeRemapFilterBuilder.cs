@@ -95,17 +95,25 @@ internal static class TimeRemapFilterBuilder
                 .Where(t => t > 0 && t < duration))
             .Distinct().OrderBy(time => time).ToArray();
         var source = times.Select(t => remap.Travel(0, t)).ToArray();
-        var expression = N(duration);
-        for (var i = times.Length - 1; i >= 1; i--)
+        // FFmpeg's expression parser has a finite recursion depth.
+        // A linear 120-deep if/else chain fails to initialise. A balanced
+        // search tree has O(log N) nesting while evaluating the same
+        // piecewise inverse map and is stable with 120+ ramp samples.
+        string Branch(int first, int last)
         {
-            var ds = Math.Max(1e-8, source[i] - source[i - 1]);
-            var slope = (times[i] - times[i - 1]) / ds;
-            var mapped = N(times[i - 1]) + "+(PTS*TB-" +
-                N(source[i - 1]) + ")*" + N(slope);
-            expression = "if(lt(PTS*TB," + N(source[i]) +
-                ")," + mapped + "," + expression + ")";
+            if (last == first + 1)
+            {
+                var ds = Math.Max(1e-8, source[last] - source[first]);
+                var slope = (times[last] - times[first]) / ds;
+                return N(times[first]) + "+(PTS*TB-" +
+                    N(source[first]) + ")*" + N(slope);
+            }
+            var middle = (first + last) / 2;
+            return "if(lt(PTS*TB," + N(source[middle]) +
+                ")," + Branch(first, middle) + "," +
+                Branch(middle, last) + ")";
         }
-        return expression;
+        return Branch(0, times.Length - 1);
     }
 
     public static string Audio(RenderClip clip, int fps)
