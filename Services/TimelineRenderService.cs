@@ -292,6 +292,11 @@ internal static class TimelineRenderService
         if (!Enum.IsDefined(settings.Mode) || !Enum.IsDefined(settings.Codec))
             throw new ArgumentException("Unsupported export codec or encoder selection mode.");
         if (settings.Mode == ExportEncoderMode.Manual &&
+            settings.OutputColour != VideoColourSpace.Rec709 &&
+            settings.Encoder != "libx265" &&
+            !settings.Encoder.StartsWith("hevc_", StringComparison.Ordinal))
+            throw new ArgumentException("HDR requires a 10-bit HEVC encoder.");
+        if (settings.Mode == ExportEncoderMode.Manual &&
             !SupportedVideoEncoders.Any(e => e.Name == settings.Encoder))
             throw new ArgumentException("Unsupported manual video encoder.");
         if (!Path.GetExtension(settings.Destination).Equals(".mp4", StringComparison.OrdinalIgnoreCase))

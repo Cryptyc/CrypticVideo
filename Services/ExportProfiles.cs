@@ -79,7 +79,10 @@ internal static class ExportProfiles
         ExportSettings settings, IReadOnlyList<ExportEncoder> available)
     {
         if (settings.Mode == ExportEncoderMode.Manual)
-            return available.Where(e => e.Name == settings.Encoder).ToArray();
+            return available.Where(e => e.Name == settings.Encoder &&
+                (settings.OutputColour == Models.VideoColourSpace.Rec709 ||
+                 e.Name == "libx265" ||
+                 e.Name.StartsWith("hevc_", StringComparison.Ordinal))).ToArray();
 
         var hdr = settings.OutputColour != Models.VideoColourSpace.Rec709;
         var gpu = hdr || settings.Codec == ExportVideoCodec.Hevc ? HevcGpu : H264Gpu;
