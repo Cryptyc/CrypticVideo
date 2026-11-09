@@ -640,8 +640,32 @@ public partial class MainWindow
             $"{start:0.00}s (up to 20 seconds)…");
         try
         {
-            var points = await MaskMotionTracker.TrackAsync(asset.FilePath,
-                sourceIn, duration, start, mask, backwards, cancellation.Token);
+            // Track a textured feature near the currently drawn polygon,
+            // not its original rectangular-mask centre (which may be far
+            // outside a hand-edited contour). Translate the tracked result
+            // back to the existing centre-motion coordinate system so
+            // older passes and shape keys never jump.
+            var trackingMask = mask;
+            var deltaX = 0.0;
+            var deltaY = 0.0;
+            if (mask.Shape == ClipMaskShape.Polygon)
+            {
+                var verts = mask.VerticesAt(start);
+                var centre = mask.CenterAt(start);
+                var cx = verts.Average(v => v.X);
+                var cy = verts.Average(v => v.Y);
+                deltaX = centre.X - cx;
+                deltaY = centre.Y - cy;
+                trackingMask = mask with
+                {
+                    CenterX = cx, CenterY = cy, Track = null
+                };
+            }
+            var rawPoints = await MaskMotionTracker.TrackAsync(asset.FilePath,
+                sourceIn, duration, start, trackingMask, backwards, cancellation.Token);
+            var points = rawPoints.Select(p => new MaskTrackPoint(p.Time,
+                Math.Clamp(p.X + deltaX, 0, 1),
+                Math.Clamp(p.Y + deltaY, 0, 1))).ToArray();
             if (!_project.Clips.Contains(clip) || clip.Id != clipId ||
                 clip.SourceIn != sourceIn || clip.Duration != duration ||
                 _project.LockedTracks[clip.TrackIndex])

@@ -195,6 +195,13 @@ public sealed record ClipMask(
                 .Concat(Track.Where(p => p.Time > from && p.Time < to)
                     .Select(p => p with { Time = p.Time - from }))
                 .Append(new MaskTrackPoint(to - from, end.X, end.Y)).ToArray();
+            if (points.Length > MaxTrackingPoints)
+            {
+                var all = points;
+                points = Enumerable.Range(0, MaxTrackingPoints)
+                    .Select(i => all[(int)Math.Round(i *
+                        (all.Length - 1.0) / (MaxTrackingPoints - 1))]).ToArray();
+            }
             result = result with
             {
                 CenterX = start.X, CenterY = start.Y, Track = points
