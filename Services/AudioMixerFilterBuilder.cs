@@ -14,15 +14,18 @@ internal static class AudioMixerFilterBuilder
 
     // Commas in FFmpeg expressions must be escaped for the filtergraph
     // parser even when the expression is nested inside a named option.
-    private static string Envelope(IReadOnlyList<AudioAutomationPoint> keys)
+    private static string Envelope(IReadOnlyList<AudioAutomationPoint> keys,
+        double sequenceOffset)
     {
+        var time = sequenceOffset == 0 ? "t" :
+            "(t+" + N(sequenceOffset) + ")";
         var tail = N(keys[^1].Value);
         for (var i = keys.Count - 2; i >= 0; i--)
         {
             var a = keys[i];
             var b = keys[i + 1];
             var linear = N(a.Value) + "+(" + N(b.Value - a.Value) +
-                ")*(t-" + N(a.Time) + ")/" + N(b.Time - a.Time);
+                ")*(" + time + "-" + N(a.Time) + ")/" + N(b.Time - a.Time);
             tail = "if(lt(t\\," + N(b.Time) + ")\\," + linear +
                 "\\," + tail + ")";
         }
@@ -30,7 +33,7 @@ internal static class AudioMixerFilterBuilder
             N(keys[0].Value) + "\\," + tail + ")";
     }
 
-    public static string TrackFilters(AudioTrackSettings strip)
+    public static string TrackFilters(AudioTrackSettings strip, double sequenceOffset = 0)
     {
         var filters = new List<string>();
         if (strip.NoiseReductionEnabled)
@@ -46,7 +49,7 @@ internal static class AudioMixerFilterBuilder
                 $"ratio={N(strip.CompressorRatio)}:attack=20:release=250:makeup=1");
 
         if (strip.GainAutomation is { Count: > 0 } gain)
-            filters.Add("volume=pow(10\\,(" + Envelope(gain) + ")/20):eval=frame");
+            filters.Add("volume=pow(10\\,(" + Envelope(gain, sequenceOffset) + ")/20):eval=frame");
         else if (strip.GainDb != 0)
             filters.Add($"volume={Linear(strip.GainDb)}");
 
@@ -55,7 +58,7 @@ internal static class AudioMixerFilterBuilder
             // FFmpeg's static pan filter has no timeline clock. aeval
             // supports t (sample time in seconds) and allows true live
             // left/right pan curves with no additional decoder.
-            var expression = Envelope(pan);
+            var expression = Envelope(pan, sequenceOffset);
             filters.Add("aeval=exprs='val(0)*cos(max(0\\,(" + expression +
                 "))*PI/2)|val(1)*cos(max(0\\,-(" + expression +
                 "))*PI/2)'");

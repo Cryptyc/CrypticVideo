@@ -24,7 +24,9 @@ internal sealed record RenderClip(
 internal sealed record RenderSequence(IReadOnlyList<RenderClip> Clips,
     double DurationSeconds, int FramesPerSecond,
     IReadOnlyList<AudioTrackSettings>? AudioTracks = null,
-    MasterAudioSettings? MasterAudio = null);
+    MasterAudioSettings? MasterAudio = null,
+    // Preview windows shift t=0; automation stays in absolute sequence time.
+    double AudioAutomationStart = 0);
 
 internal sealed record ExportEncoder(string Name, string Label)
 {
@@ -397,7 +399,8 @@ internal static class TimelineRenderService
                     output.Append($"[audio{member.n}]");
                 if (members.Length > 1)
                     output.Append($"amix=inputs={members.Length}:duration=longest:normalize=0,");
-                output.Append(AudioMixerFilterBuilder.TrackFilters(strip));
+                output.Append(AudioMixerFilterBuilder.TrackFilters(strip,
+                    sequence.AudioAutomationStart));
                 output.Append($"[track{group.Key}];");
                 buses.Add($"[track{group.Key}]");
             }
