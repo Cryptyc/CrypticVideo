@@ -17,6 +17,9 @@ public partial class MainWindow
     private bool _syncingMaskUi;
     private string? _activeMaskId;
     private CancellationTokenSource? _maskTrackingCancellation;
+    private ComboBox? _motionTargetPicker;
+    private string? _motionTargetId;
+    private string[] _motionTargetIds = Array.Empty<string>();
 
     private Control BuildMaskPanel()
     {
@@ -72,6 +75,43 @@ public partial class MainWindow
         trackRow.Children.Add(_trackForward);
         trackRow.Children.Add(_cancelTrack);
         root.Children.Add(trackRow);
+        root.Children.Add(new TextBlock
+        {
+            Text = "ATTACH TRACKING TO A TITLE OR OVERLAY",
+            Foreground = Brush.Parse("#E0EAFE"), FontSize = 10,
+            FontWeight = FontWeight.SemiBold
+        });
+        _motionTargetPicker = new ComboBox
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        _motionTargetPicker.SelectionChanged += (_, _) =>
+        {
+            if (_syncingMaskUi) return;
+            var index = _motionTargetPicker.SelectedIndex;
+            _motionTargetId = index >= 0 && index < _motionTargetIds.Length
+                ? _motionTargetIds[index] : null;
+        };
+        root.Children.Add(_motionTargetPicker);
+        var attach = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 6
+        };
+        var follow = new Button { Content = "Follow movement" };
+        var pin = new Button { Content = "Pin to subject" };
+        follow.Click += (_, _) => ApplyMaskMotionToOverlay(false);
+        pin.Click += (_, _) => ApplyMaskMotionToOverlay(true);
+        attach.Children.Add(follow);
+        attach.Children.Add(pin);
+        root.Children.Add(attach);
+        root.Children.Add(new TextBlock
+        {
+            Text = "Choose an overlapping clip on a higher video track. Follow movement " +
+                   "keeps its initial placement; Pin to subject centres it on the tracked object. " +
+                   "Both replace that clip's Position X/Y animation and support undo.",
+            FontSize = 10, Foreground = Brush.Parse("#ADC5E2"),
+            TextWrapping = TextWrapping.Wrap
+        });
         root.Children.Add(new TextBlock
         {
             Text = "Tracking follows image texture for up to 20 seconds per pass, " +
@@ -267,6 +307,23 @@ public partial class MainWindow
             var canTrack = chosen is not null && editable &&
                 clip.Title is null && string.IsNullOrEmpty(clip.SourceSequenceId) &&
                 _project.Media.Any(a => a.Id == clip.MediaId && !a.IsStillImage && a.HasVideo);
+            if (_motionTargetPicker is not null)
+            {
+                var targets = clip.Masks.Count > 0 && chosen?.Track is { Count: > 0 }
+                    ? _project.Clips.Where(target => !target.IsAudio && target.Id != clip.Id &&
+                        target.TrackIndex < clip.TrackIndex &&
+                        target.Start < clip.Start + clip.Duration &&
+                        target.Start + target.Duration > clip.Start &&
+                        !_project.LockedTracks[target.TrackIndex]).ToArray()
+                    : Array.Empty<TimelineClip>();
+                _motionTargetIds = targets.Select(target => target.Id).ToArray();
+                if (!_motionTargetIds.Contains(_motionTargetId))
+                    _motionTargetId = _motionTargetIds.FirstOrDefault();
+                _motionTargetPicker.ItemsSource = targets.Select(target =>
+                    $"{target.Name} · {new[] { "V3", "V2", "V1" }[target.TrackIndex]}").ToArray();
+                _motionTargetPicker.SelectedIndex = Array.IndexOf(_motionTargetIds, _motionTargetId);
+                _motionTargetPicker.IsEnabled = editable && targets.Length > 0;
+            }
             if (_trackForward is not null) _trackForward.IsEnabled = canTrack;
             if (_trackBackward is not null) _trackBackward.IsEnabled = canTrack;
             if (_cancelTrack is not null)
@@ -318,6 +375,72 @@ public partial class MainWindow
             CommitEdit();
             UpdateInspector();
         };
+    }
+
+
+    /// <summary>
+    /// Copy mask translation to a higher-layer title/graphic/effects clip using
+    /// standard position keyframes. This reuses the existing preview/export
+    /// animation and survives project save, trim, copy and undo.
+    /// </summary>
+    private void ApplyMaskMotionToOverlay(bool pinToSubject)
+    {
+        var source = SelectedClip();
+        var mask = SelectedMask(source);
+        var target = _project.Clips.FirstOrDefault(c => c.Id == _motionTargetId);
+        if (source is null || mask?.Track is not { Count: > 0 } ||
+            target is null || source.IsAudio || target.IsAudio ||
+            target.TrackIndex >= source.TrackIndex ||
+            _project.LockedTracks[target.TrackIndex]) return;
+
+        var first = Math.Max(source.Start, target.Start);
+        var last = Math.Min(source.Start + source.Duration,
+            target.Start + target.Duration);
+        var frame = 1.0 / _project.FrameRate;
+        if (last - first < frame)
+        {
+            SetStatus("The source and overlay do not overlap for a full video frame.");
+            return;
+        }
+
+        // Timeline positions are quantized in sequence space, then converted
+        // to target-relative time. This guarantees one key per frame.
+        double Time(double time) => Math.Clamp(
+            Math.Round(time * _project.FrameRate) / _project.FrameRate,
+            first, last - frame * .1);
+        var times = new[] { Time(first), Time(last - frame) }
+            .Concat(mask.Track.Select(point => Time(source.Start + point.Time))
+                .Where(t => t >= first && t < last))
+            .DistinctBy(t => (long)Math.Round(t * _project.FrameRate))
+            .OrderBy(t => t).ToArray();
+
+        var initial = mask.CenterAt(first - source.Start);
+        var baseX = pinToSubject ? 0 :
+            target.EffectValue(ClipKeyframeProperty.PositionX, first - target.Start);
+        var baseY = pinToSubject ? 0 :
+            target.EffectValue(ClipKeyframeProperty.PositionY, first - target.Start);
+
+        BeginEdit();
+        target.Keyframes.RemoveAll(k => k.Property is
+            ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY);
+        target.PositionX = baseX;
+        target.PositionY = baseY;
+        foreach (var time in times)
+        {
+            var motion = mask.CenterAt(time - source.Start);
+            var x = pinToSubject ? (motion.X - .5) * FfmpegMediaService.PreviewWidth :
+                baseX + (motion.X - initial.X) * FfmpegMediaService.PreviewWidth;
+            var y = pinToSubject ? (motion.Y - .5) * FfmpegMediaService.PreviewHeight :
+                baseY + (motion.Y - initial.Y) * FfmpegMediaService.PreviewHeight;
+            target.SetKeyframe(ClipKeyframeProperty.PositionX,
+                time - target.Start, x);
+            target.SetKeyframe(ClipKeyframeProperty.PositionY,
+                time - target.Start, y);
+        }
+        CommitEdit();
+        QueueEffectRefresh(target);
+        SetStatus($"{(pinToSubject ? "Pinned" : "Attached")} {target.Name} to " +
+            $"{mask.Name} with {times.Length} position keys. Ctrl+Z to undo.");
     }
 
     private async Task TrackMaskAsync(bool backwards)
