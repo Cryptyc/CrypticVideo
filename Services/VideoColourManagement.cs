@@ -80,7 +80,7 @@ internal static class VideoColourManagement
         // linear light before tonemapping. Avoid clipping PQ into 8-bit
         // Rec.709 by a regular swscale conversion.
         return preamble + "zscale=" + input +
-            ":t=linear:npl=" + settings.HdrPeakNits +
+            ":p=bt2020:t=linear:npl=" + settings.HdrPeakNits +
             ",format=gbrpf32le,tonemap=tonemap=" +
             Tonemap(settings.PreviewToneMap) + ":peak=" +
             settings.HdrPeakNits +
@@ -100,7 +100,7 @@ internal static class VideoColourManagement
             // transitions, titles and nested layers, not each clip
             // independently. This is the exact monitor/export conversion.
             return "zscale=" + InputTags(working, false) +
-                ":t=linear:npl=" + settings.HdrPeakNits +
+                ":p=bt2020:t=linear:npl=" + settings.HdrPeakNits +
                 ",format=gbrpf32le,tonemap=tonemap=" +
                 Tonemap(settings.PreviewToneMap) +
                 ":peak=" + settings.HdrPeakNits +
