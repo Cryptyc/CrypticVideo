@@ -34,7 +34,7 @@ internal static class ClipMaskFilterBuilder
             .DefaultIfEmpty(0).Max();
         if (polygonFeather > 0)
             result += ",format=yuva444p,boxblur=lr=0:lp=0:cr=0:cp=0:ar=" +
-                "min(20\\,ceil(iw*" + N(polygonFeather) + ")):ap=1,format=rgba";
+                "min(20\\,ceil(w*" + N(polygonFeather) + ")):ap=1,format=rgba";
         return result;
     }
 
