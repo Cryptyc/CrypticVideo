@@ -1,4 +1,4 @@
-# CrypticVideo — dedicated colour workspace and live scopes milestone 0.24.0
+# CrypticVideo — dedicated audio workspace milestone 0.25.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
 The preview monitor supports optional GPU-assisted video decoding through FFmpeg
@@ -793,6 +793,135 @@ existing project export presets and encoder choices remain unchanged.
 
 The **Windows/.NET build and interactive GUI validation** remain manual,
 as requested. No CI or automated build workflow has been added.
+
+## Dedicated Audio workspace: console, LUFS, automation and ducking (0.25)
+
+The top **Audio** workspace button is now interactive. Selecting it shows
+a **five-track mixing console** (left), the existing preview monitor
+(centre), and **Live Audio Analysis & Automation** (right). The timeline
+remains visible. Use Editing, Color or Effects to return to the other
+workspaces. Both new panels can be floated and re-docked, and the
+Media ↔ Inspector dock swap works normally.
+
+### Mixing console
+
+The mixing console includes V3, V2, V1, A2 (music), A1 (dialogue)
+and the stereo master. Each track has an independent gain fader,
+pan/balance slider, mute and solo controls. The master has gain, limiter,
+and live **left/right post-master peak meters**. Selecting a channel
+opens its automation curve on the right.
+
+The existing Clip Properties mixer retains its EQ, compressor, noise
+reduction, mute/solo and master limiter. The same immutable track and
+master settings back **both** user interfaces, so changing a value in
+either panel updates the other. Track processing and master output
+continue to use the shared FFmpeg graph for preview and export.
+**Per-track isolated signal meters are not yet available**; live
+peak/LUFS/spectrum measurements are of the actual combined master PCM.
+
+### Sequence-time volume and pan automation
+
+In Audio Analysis, select a channel strip and choose **Gain (dB)**
+or **Pan (L/R)**. Place the timeline playhead at a frame and click
+**+ Key**, or choose an existing point and drag it on the visible
+automation graph to change its time and value. **− Key** removes a
+point near the playhead; **◀/▶** jumps to the previous/next key.
+Gain is bounded between **−60 and +12 dB**; pan between **−1 (left)
+and +1 (right)**, with up to **256 points** in either lane per track.
+All points are stored in absolute sequence time (not source clip time).
+Between points, gain and pan interpolate linearly; before/after the
+first/last key they hold the end value. If an automation lane is empty,
+its ordinary track gain/pan control applies. With automation points,
+they **replace** the static fader/pan value for that parameter.
+
+Automation is applied to the already-mixed channel bus, after per-track
+EQ, denoising and compression, and before the master. FFmpeg's
+time-dependent `volume` and `aeval` filters use the same per-sequence
+keyframes during preview and export, without creating an intermediate
+audio file. Locked tracks cannot have their automation moved or edited.
+The data is saved in the project and participates in per-sequence
+undo/redo (including switching nested sequences).
+
+### Dialogue-driven music ducking
+
+Enable **Duck A2 music under A1 dialogue** and adjust threshold,
+compressor ratio, attack and release. The existing A1 dialogue bus
+becomes the detector signal for the A2 music bus using FFmpeg's
+`sidechaincompress`; its output is split so **dialogue still plays
+in the final mix**. The detector is padded with silence to the sequence
+end, ensuring music keeps playing when dialogue ends early. This is
+a real-time, level-dependent compressor, not a fixed dB reduction.
+If A1 or A2 is empty, muted or excluded by solo, ducking is a no-op.
+The same routing works in nested sequences.
+
+### Live audio analysis and loudness normalization
+
+While playing, the Audio workspace shows a **24-band frequency
+spectrum**, stereo output peaks, momentary (~400 ms), short-term
+(~3 seconds), and integrated gated LUFS for the current playback run.
+The data comes from the 48 kHz stereo PCM stream actually read by the
+Windows output device, with K-weighting, approximate BS.1770 gating,
+and a bounded FFT. It refreshes about ten times per second. Stopping,
+restarting or switching sequences resets this analysis; there is **no
+additional FFmpeg decoder**. These live monitors are informative and
+do not replace an offline broadcast compliance check or oversampled
+true-peak meter.
+
+The master bus includes **Enable EBU R128 normalization**, with a
+default target of **−16 LUFS** and a **−1.5 dBTP** true-peak ceiling,
+both adjustable. It uses FFmpeg `loudnorm` (single-pass dynamic mode)
+plus 48 kHz resampling in the **same shared preview/export graph**;
+the optional master limiter remains available. Normalization is off
+by default. Playback uses independent bounded audio windows, so its
+instantaneous normalization result may differ from the complete
+export; measure the entire exported file for authoritative
+integrated loudness. There is no new two-pass album/whole-project
+loudness-analysis step in this milestone.
+
+### Compatibility
+
+Project schema **v8** stores the new track gain/pan automation,
+A2 ducking settings, and master loudness settings for each sequence.
+Existing **v1–v7** projects load with automation empty, ducking and
+normalization off, and all previous mixer settings retained. Undo/redo,
+nested sequences and render snapshots continue to copy these immutable
+record settings. This PR adds **no CI or build checks**.
+
+### Windows manual regression scenarios
+
+1. Open Audio workspace, confirm five channel strips and the master,
+   audio analysis and automation appear. Switch Editing/Effects/Color
+   then Audio; float/re-dock both new panels.
+2. Adjust faders/pan, mute and solo in the audio workspace, then inspect
+   the old mixer; values must agree in both directions. Confirm the
+   main, sidechain and nested track buses still play as before.
+3. Add at least two gain keyframes on A2 with −12 dB and 0 dB values,
+   play across the segment, and confirm the gradual volume change.
+   Drag a point, undo/redo, copy/project save/reopen and export.
+4. Animate pan from left to right with the curve on a stereo source.
+   Confirm correct left/right output, including after starting playback
+   midway into a sequence and across the 60-second audio window.
+5. Add an A1 dialogue clip and a longer A2 music clip, enable ducking
+   with ratio 6:1 and 80/450 ms attack/release. Confirm music ducks
+   beneath speech and returns afterwards **without truncating music
+   or muting the dialogue**. Try mute/solo and empty dialogue.
+6. Play with loudness normalization OFF, inspect short-term and
+   integrated LUFS, then enable it and export at −16 LUFS with
+   −1.5 dBTP. Inspect the whole rendered file independently with
+   FFmpeg `ebur128`/`loudnorm` to verify target behaviour.
+7. Change the target from −16 to −23 LUFS and re-export. Confirm
+   normalized export and preview continue using the shared graph.
+8. Play/pause/seek and restart a music track: the 24-band spectrum
+   and live master stereo meters should respond, while LUFS resets
+   on each new playback run. With an audio-only or fully muted
+   sequence, the analyser must show no stale numbers.
+9. Test audio automation and ducking inside a nested sequence, plus
+   parent mixer gain and limiter, then export the parent. Check
+   nested filter labels and clock alignment.
+10. Reopen a v7 project, save it as v8, and verify existing clips,
+    colour scopes, stackable effects and prior audio mixer controls
+    remain unchanged. Test locked tracks and the maximum 256-point
+    automation limit.
 
 ## Requirements and bundled FFmpeg
 

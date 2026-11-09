@@ -69,6 +69,19 @@ public partial class MainWindow
                 (s, v) => s with { NoiseReductionEnabled = v }));
             content.Children.Add(TrackSlider(track, "Noise reduction", 0, 30, "dB",
                 s => s.NoiseReductionDb, (s, v) => s with { NoiseReductionDb = v }));
+            if (track == 3)
+            {
+                content.Children.Add(SectionTitle("DUCK A2 MUSIC FROM A1 DIALOGUE"));
+                content.Children.Add(TrackSwitch(3, "Enable dialogue ducking",
+                    s => s.DuckingEnabled,
+                    (s, v) => s with { DuckingEnabled = v }));
+                content.Children.Add(TrackSlider(3, "Ducking threshold",
+                    -60, -6, "dB", s => s.DuckThresholdDb,
+                    (s, v) => s with { DuckThresholdDb = v }));
+                content.Children.Add(TrackSlider(3, "Ducking ratio",
+                    1, 20, ":1", s => s.DuckRatio,
+                    (s, v) => s with { DuckRatio = v }));
+            }
             body.Children.Add(new Expander
             {
                 Header = names[i], Content = content, IsExpanded = i == 4
@@ -82,6 +95,13 @@ public partial class MainWindow
             s => s.LimiterEnabled, (s, v) => s with { LimiterEnabled = v }));
         master.Children.Add(MasterSlider("Limiter ceiling", -12, 0, "dBFS",
             s => s.LimiterCeilingDb, (s, v) => s with { LimiterCeilingDb = v }));
+        master.Children.Add(MasterSwitch("Loudness normalize (EBU R128)",
+            s => s.LoudnessNormalizeEnabled,
+            (s, v) => s with { LoudnessNormalizeEnabled = v }));
+        master.Children.Add(MasterSlider("Loudness target", -30, -8, "LUFS",
+            s => s.TargetLufs, (s, v) => s with { TargetLufs = v }));
+        master.Children.Add(MasterSlider("Loudness true peak", -9, -.1, "dBTP",
+            s => s.TruePeakDb, (s, v) => s with { TruePeakDb = v }));
         master.Children.Add(new TextBlock
         {
             Text = "OUTPUT PEAKS • post-limiter stereo (dBFS)",
