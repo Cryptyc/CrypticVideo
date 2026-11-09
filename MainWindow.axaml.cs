@@ -226,6 +226,7 @@ public partial class MainWindow : Window
             _seekCancellation?.Cancel();
             _effectRefreshCancellation?.Cancel();
             _maskTrackingCancellation?.Cancel();
+            _stabilizationCancellation?.Cancel();
             _mixerRefreshCancellation?.Cancel();
             _compositePlayer.Dispose();
             _renderCacheDebounce.Stop();
@@ -462,6 +463,7 @@ public partial class MainWindow : Window
             DetachProjectEvents(_project);
             _project = loaded;
             _stillCache.Clear();
+            _stabilizationCancellation?.Cancel();
             CancelRenderCachePlanning();
             _renderCache.ResetProject();
             _lastCachePlaybackTile = -1;
@@ -1221,6 +1223,7 @@ public partial class MainWindow : Window
         // independently reorderable and maintain stable per-instance IDs.
         body.Children.Add(BuildStackEffectsPanel());
         body.Children.Add(BuildMaskPanel());
+        body.Children.Add(BuildStabilizationPanel());
 
         _videoEffectsSection = new StackPanel { Spacing = 10 };
         _videoEffectsSection.Children.Add(SectionTitle("VIDEO TRANSFORM"));
@@ -1956,6 +1959,7 @@ public partial class MainWindow : Window
             SyncColorWorkspaceControls(clip);
             SyncStackEffects(clip);
             SyncMaskPanel(clip);
+            SyncStabilizationPanel(clip, asset);
             if (_videoTransitionPicker is not null)
                 _videoTransitionPicker.SelectedIndex = (int)(clip?.VideoTransition ?? VideoTransitionKind.None);
             if (_audioTransitionPicker is not null)
