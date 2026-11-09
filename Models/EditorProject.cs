@@ -287,6 +287,22 @@ public sealed class TimelineClip
     public double Start { get; set; }
     public double Duration { get; set; }
     public double SourceIn { get; set; }
+    public ClipTimeRemap TimeRemap { get; set; } = new();
+    public double SourceAt(double clipSeconds) =>
+        TimeRemap.SourceAt(SourceIn, clipSeconds);
+    public (double Minimum, double Maximum) SourceRange() =>
+        TimeRemap.SourceRange(SourceIn, Duration);
+
+    /// <summary>Crop at a timeline-local offset while preserving the exact
+    /// original speed curve and correctly rebasing the source anchor.</summary>
+    public TimelineClip CopyTrimmed(double newStart, double newDuration,
+        double skippedSeconds)
+    {
+        var copy = Copy(newStart, newDuration, SourceAt(skippedSeconds));
+        copy.TimeRemap = TimeRemap.Slice(skippedSeconds).DeepCopy();
+        return copy;
+    }
+
     public bool IsAudio { get; init; }
     public string LinkGroupId { get; set; } = "";
     public string MulticamGroupId { get; set; } = "";
@@ -416,7 +432,8 @@ public sealed class TimelineClip
             Name = name ?? Name, MediaId = mediaId ?? MediaId,
             SourceSequenceId = SourceSequenceId,
             TrackIndex = TrackIndex,
-            Start = start, Duration = duration, SourceIn = sourceIn, IsAudio = IsAudio,
+            Start = start, Duration = duration, SourceIn = sourceIn,
+            TimeRemap = TimeRemap.DeepCopy(), IsAudio = IsAudio,
             LinkGroupId = LinkGroupId,
             MulticamGroupId = MulticamGroupId, MulticamAngleId = MulticamAngleId,
             Title = Title,
