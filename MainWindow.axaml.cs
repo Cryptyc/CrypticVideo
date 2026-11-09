@@ -804,6 +804,14 @@ public partial class MainWindow : Window
             return;
         }
         if (_clipClipboard.Any(clip =>
+            !string.IsNullOrEmpty(clip.MulticamGroupId) &&
+            !_project.MulticamGroups.Any(g => g.Id == clip.MulticamGroupId)))
+        {
+            SetStatus("Multicam cut clips can only be pasted into the sequence " +
+                "containing their angle group.");
+            return;
+        }
+        if (_clipClipboard.Any(clip =>
             !string.IsNullOrEmpty(clip.SourceSequenceId) &&
             !_project.CanNest(clip.SourceSequenceId, _project.ActiveSequenceId)))
         {

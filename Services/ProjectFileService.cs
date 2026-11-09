@@ -286,6 +286,11 @@ internal static class ProjectFileService
                     string.IsNullOrWhiteSpace(seq.Id) || seq.Id.Length > 128 ||
                     string.IsNullOrWhiteSpace(seq.Name) || seq.Name.Length > 128 ||
                     seq.Clips is null || seq.Clips.Count > 100000 ||
+                    (data.Version >= 12 &&
+                        (seq.MulticamGroups is null || seq.MulticamGroups.Count > 32 ||
+                         seq.MulticamGroups.Any(g => g is null) ||
+                         seq.MulticamGroups.Select(g => g.Id).Distinct(
+                             StringComparer.Ordinal).Count() != seq.MulticamGroups.Count)) ||
                     !ValidNonnegative(seq.PlayheadSeconds) ||
                     !InRange(seq.ZoomPixelsPerSecond, 8, 100) ||
                     seq.LockedTracks is null || seq.AudioTracks is null ||
@@ -354,26 +359,51 @@ internal static class ProjectFileService
         }
 
         var mediaById = data.Media.ToDictionary(item => item.Id, StringComparer.Ordinal);
+        if (data.Version >= 12)
+            foreach (var sequence in sequenceFiles)
+                foreach (var group in sequence.MulticamGroups)
+                    if (!ValidMulticamGroup(group, mediaById))
+                        throw new InvalidDataException(
+                            "Invalid multicam group or missing camera/audio source.");
         var clipIds = new HashSet<string>(StringComparer.Ordinal);
         var trackOwners = new Dictionary<ClipEntry, List<TimelineTrack>>(
+            ReferenceEqualityComparer.Instance);
+        var multicamOwners = new Dictionary<ClipEntry, IReadOnlyList<MulticamGroup>>(
             ReferenceEqualityComparer.Instance);
         if (data.Version >= 10)
             foreach (var seq in sequenceFiles)
                 foreach (var entry in seq.Clips)
                     trackOwners[entry] = seq.Tracks;
+        if (data.Version >= 12)
+            foreach (var seq in sequenceFiles)
+                foreach (var entry in seq.Clips)
+                    multicamOwners[entry] = seq.MulticamGroups;
         var sequenceIds = sequenceFiles.Select(seq => seq.Id)
             .ToHashSet(StringComparer.Ordinal);
         foreach (var clip in allClips)
         {
             var definitions = data.Version >= 10
                 ? trackOwners.GetValueOrDefault(clip, data.Tracks) : null;
+            var groups = multicamOwners.GetValueOrDefault(clip);
+            var group = groups?.FirstOrDefault(g => g.Id == clip.MulticamGroupId);
+            var angle = group?.FindAngle(clip.MulticamAngleId);
+            var validMulticam = string.IsNullOrEmpty(clip.MulticamGroupId)
+                ? string.IsNullOrEmpty(clip.MulticamAngleId)
+                : group is not null && angle is not null &&
+                  !clip.IsAudio && string.IsNullOrEmpty(clip.SourceSequenceId) &&
+                  clip.Title is null && clip.MediaId == angle.MediaId &&
+                  clip.SourceIn + .025 >= angle.OffsetSeconds &&
+                  mediaById.TryGetValue(clip.MediaId, out var angleMedia) &&
+                  clip.SourceIn + clip.Duration <= angleMedia.DurationSeconds + .05;
             var validTrack = definitions is null ?
                 clip.TrackIndex is >= 0 and <= 4 :
                 clip.TrackIndex >= 0 && clip.TrackIndex < definitions.Count &&
                 (definitions[clip.TrackIndex].Kind == TimelineTrackKind.Audio) == clip.IsAudio;
             if (string.IsNullOrWhiteSpace(clip.Id) || !clipIds.Add(clip.Id) ||
                 string.IsNullOrWhiteSpace(clip.Name) ||
-                !validTrack ||
+                !validTrack || !validMulticam ||
+                (clip.MulticamGroupId?.Length ?? 0) > 128 ||
+                (clip.MulticamAngleId?.Length ?? 0) > 128 ||
                 !ValidNonnegative(clip.Start) || !ValidPositive(clip.Duration) ||
                 !ValidNonnegative(clip.SourceIn) ||
                 !double.IsFinite(clip.RotationDegrees) || Math.Abs(clip.RotationDegrees) > 180 ||
@@ -475,6 +505,34 @@ internal static class ProjectFileService
             }
             foreach (var id in byId.Keys) Walk(id);
         }
+    }
+
+    private static bool ValidMulticamGroup(MulticamGroup? group,
+        IReadOnlyDictionary<string, MediaEntry> media)
+    {
+        if (group is null ||
+            string.IsNullOrWhiteSpace(group.Id) || group.Id.Length > 128 ||
+            string.IsNullOrWhiteSpace(group.Name) || group.Name.Length > 80 ||
+            !Enum.IsDefined(group.SyncMethod) ||
+            group.Angles is null || group.Angles.Count is < 2 or > 8 ||
+            (group.AudioMediaId?.Length ?? 0) > 128)
+            return false;
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        var sources = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var angle in group.Angles)
+        {
+            if (angle is null ||
+                string.IsNullOrWhiteSpace(angle.Id) || angle.Id.Length > 128 ||
+                !ids.Add(angle.Id) || !sources.Add(angle.MediaId) ||
+                !media.TryGetValue(angle.MediaId, out var source) ||
+                !source.HasVideo || GraphicOverlayService.IsImageFile(source.Path) ||
+                !ValidNonnegative(angle.OffsetSeconds) ||
+                angle.OffsetSeconds >= source.DurationSeconds)
+                return false;
+        }
+        return string.IsNullOrEmpty(group.AudioMediaId) ||
+            (sources.Contains(group.AudioMediaId) &&
+             media[group.AudioMediaId].HasAudio);
     }
 
     private static bool ValidTracks(List<TimelineTrack>? tracks)
