@@ -2201,3 +2201,72 @@ and MP4 export share the same dynamic layer order.
 routable submix buses; those can be built on this persistent track-ID
 foundation later. Video output is still a fixed-resolution timeline with
 the existing alpha overlay behaviour.
+
+
+## Video stabilisation (two-pass vid.stab)
+
+Video clips can be stabilised without changing the original media, edits,
+trim points or project files:
+
+1. Select a video clip and expand **Video Stabilisation** in Clip Properties,
+   or drag **Video Stabilisation** from the Effects browser onto a clip.
+2. Enable stabilisation and adjust **Camera smoothing** (0–120 frames),
+   **Motion sensitivity** (1–10), **Edge handling** (keep borders,
+   automatic fixed crop, or automatic dynamic crop), and **Extra edge
+   zoom** (0–20%). Larger smoothing values remove more jitter but can
+   dampen intentional handheld pans. Fixed/dynamic automatic cropping
+   trades a little image area for fewer black borders.
+3. Press **Analyse & prepare**. CrypticVideo runs FFmpeg's
+   `vidstabdetect` pass and then `vidstabtransform` on the **entire
+   original video**, showing progress and allowing cancellation.
+   The resulting original-resolution source is stored in
+   `%LOCALAPPDATA%\\CrypticVideo\\stabilization-cache` using lossless
+   FFV1 in a Matroska file; the source audio stream is copied.
+4. When preparation finishes, playback, scrubbing, nested sequences,
+   GPU/CPU compositing, background-rendered preview and export use that
+   stabilised source. The source retains its full frame timeline, so
+   splitting and trimming do **not** reset smoothing at each seek.
+   Existing colour grading, transitions, masks, overlays and clip
+   transforms still operate after stabilisation.
+
+All settings are saved with each clip in **project format v11** and
+participate in undo/redo, copy/paste and split operations. Older project
+versions (1–10) still open with stabilisation disabled. The cache key
+includes the source's path, size, modification timestamp and recipe;
+settings or source changes require another analysis. Other clips using
+the same media and recipe reuse the finished file. Old prepared media
+is pruned when the cache exceeds roughly 24 GB; **lossless files can be
+large**, especially for long or high-resolution footage.
+
+**Important:** Until preparation succeeds, the editor shows the original
+video and indicates that the stabilised source is pending. Export
+**refuses to silently omit stabilisation**, asking you to prepare the
+enabled clip first. Preparing is a user-initiated operation rather than
+a background task that unexpectedly transcodes hours of media.
+
+The selected FFmpeg executable must include the `vidstabdetect` and
+`vidstabtransform` filters (libvidstab). A missing filter or failed
+analysis is shown as an actionable FFmpeg error; no partial intermediate
+is treated as complete. **Cancel** stops FFmpeg and removes temporary
+files; switching/closing the project cancels active processing.
+
+### Stabilisation manual validation
+
+1. Use a short, visibly shaky 1080p H.264 clip with recorded audio;
+   enable stabilisation, prepare it, confirm original-resolution output
+   and audio alignment, and compare before/after with the effect toggle.
+2. Try smoothing at 5 and 60 frames, sensitivity 2 and 9, border
+   preservation, fixed crop, dynamic crop and additional zoom.
+   Verify that adjustments invalidate readiness until re-analysis.
+3. Scrub to the middle of the clip, play across a split/trim boundary,
+   and compare full export with GPU on/off preview. Motion should not
+   restart at seek or preview-window boundaries. Test titles, LUTs,
+   stacked effects, masks and transitions over the prepared video.
+4. Save/reopen a v11 project, undo/redo the stabilisation setting,
+   duplicate/split the clip and verify identical recipes reuse the file.
+5. Attempt export before preparing and verify an explanatory error.
+   Cancel during pass one and pass two and verify no incomplete file is
+   used. Test a missing source and a FFmpeg build without libvidstab.
+6. Check prepared footage with embedded/linked audio, as well as a
+   video-only source. After source relink or timestamp/size change,
+   confirm that old cached footage is not reused.

@@ -277,6 +277,11 @@ public partial class MainWindow
             // The output is useful for other clips with the same source and
             // recipe, even if this clip was subsequently removed/trimmed.
             if (_closing || !ReferenceEquals(project, _project)) return;
+            // The project revision does not change when a disposable
+            // intermediate becomes ready. Stop the current seek burst or
+            // QueueStillPreview would keep returning old source frames.
+            _seekCancellation?.Cancel();
+            _seekBurstActive = false;
             _stillCache.Clear();
             RequestRenderCacheSchedule();
             if (_playingRequested) PlayCurrentSegment();
