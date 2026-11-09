@@ -8,6 +8,7 @@ internal enum TimelineEffectKind
     ColourLook,
     VideoAdjustment,
     VideoStabilization,
+    VideoKey,
     AudioStack,
     VideoFadeIn,
     VideoFadeOut,
@@ -43,6 +44,9 @@ internal sealed record TimelineEffectDefinition(
             TimelineEffectKind.VideoStyle or TimelineEffectKind.ColourLook or
                 TimelineEffectKind.VideoAdjustment =>
                 !clip.IsAudio && clip.Title is null,
+            TimelineEffectKind.VideoKey =>
+                !clip.IsAudio && clip.Title is null &&
+                clip.SourceSequenceId is null && !string.IsNullOrEmpty(clip.MediaId),
             TimelineEffectKind.VideoStabilization =>
                 !clip.IsAudio && clip.Title is null &&
                 clip.SourceSequenceId is null &&
@@ -95,6 +99,12 @@ internal sealed record TimelineEffectDefinition(
                 }
                 clip.EffectStack.Add(StackEffectRules.Create(
                     StackEffectKind.ColourLook, ColorGrade.FromLook(look)));
+                return true;
+
+            case TimelineEffectKind.VideoKey:
+                var keyMode = (VideoKeyMode)Value;
+                if (clip.VideoKey.Mode == keyMode) return false;
+                clip.VideoKey = clip.VideoKey with { Mode = keyMode };
                 return true;
 
             case TimelineEffectKind.VideoStabilization:
@@ -202,6 +212,12 @@ internal static class TimelineEffectsCatalog
                 "Clear colour adjustments", TimelineEffectKind.ColourLook,
                 (int)ColorLook.Neutral),
 
+            new("key.chroma", "Chroma Key / Green Screen", "KEYING & ROTOSCOPING",
+                "Remove a sampled green/blue screen, with despill and matte refinement.",
+                TimelineEffectKind.VideoKey, (int)VideoKeyMode.Chroma),
+            new("key.luma", "Luma Key", "KEYING & ROTOSCOPING",
+                "Key transparency by luminance, threshold, tolerance and softness.",
+                TimelineEffectKind.VideoKey, (int)VideoKeyMode.Luma),
             new("stabilize.video", "Video Stabilisation", "VIDEO ADJUSTMENTS",
                 "Smooth camera shake with adjustable path smoothing and cropping. " +
                 "Analyse in Clip Properties before export.",

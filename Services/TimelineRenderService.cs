@@ -338,6 +338,7 @@ internal static class TimelineRenderService
             // The new ordered stack runs after legacy style/base grade and
             // before transforms/compositing, preserving effect order.
             output.Append(StackEffectFilterBuilder.Video(clip.Effects.EffectStack));
+            output.Append(VideoKeyFilterBuilder.Video(clip.Effects.Key));
             if (effectsMasks.Length > 0)
             {
                 output.Append(ClipMaskFilterBuilder.Video(effectsMasks, clip.MaskLocalStart));

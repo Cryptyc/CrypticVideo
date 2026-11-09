@@ -256,7 +256,7 @@ internal sealed record TimelineClipState(
     AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut,
     string KeyframesJson, TitleGraphic? Title,
     string EffectStackJson, string MasksJson,
-    VideoStabilizationSettings Stabilization,
+    VideoStabilizationSettings Stabilization, VideoKeySettings VideoKey,
     string MulticamGroupId, string MulticamAngleId)
 {
     public static TimelineClipState Capture(TimelineClip c) => new(
@@ -268,7 +268,7 @@ internal sealed record TimelineClipState(
         c.AudioTransition, c.AudioFadeIn, c.AudioFadeOut,
         JsonSerializer.Serialize(c.Keyframes.OrderBy(k => k.Property).ThenBy(k => k.Time)),
         c.Title, JsonSerializer.Serialize(c.EffectStack),
-        JsonSerializer.Serialize(c.Masks), c.Stabilization,
+        JsonSerializer.Serialize(c.Masks), c.Stabilization, c.VideoKey,
         c.MulticamGroupId, c.MulticamAngleId);
 
     public TimelineClip Restore()
@@ -281,7 +281,7 @@ internal sealed record TimelineClipState(
             IsAudio = IsAudio, RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             Title = Title,
-            Stabilization = Stabilization,
+            Stabilization = Stabilization, VideoKey = VideoKey,
             MulticamGroupId = MulticamGroupId, MulticamAngleId = MulticamAngleId,
             EffectPreset = EffectPreset, Opacity = Opacity, Grade = Grade,
             VideoTransition = VideoTransition, VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,

@@ -125,6 +125,13 @@ public partial class MainWindow
             SetStatus("Unlock this timeline track before applying effects.");
             return false;
         }
+        if (effect.Kind == TimelineEffectKind.VideoKey &&
+            _project.Media.FirstOrDefault(asset => asset.Id == clip.MediaId)
+                is not { HasVideo: true, IsStillImage: false })
+        {
+            SetStatus("Chroma/luma keying requires moving video footage.");
+            return false;
+        }
         if (effect.Kind == TimelineEffectKind.VideoStabilization &&
             _project.Media.FirstOrDefault(asset => asset.Id == clip.MediaId)
                 is { IsStillImage: true })

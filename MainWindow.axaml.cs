@@ -1233,6 +1233,7 @@ public partial class MainWindow : Window
         // independently reorderable and maintain stable per-instance IDs.
         body.Children.Add(BuildStackEffectsPanel());
         body.Children.Add(BuildMaskPanel());
+        body.Children.Add(BuildKeyingPanel());
         body.Children.Add(BuildStabilizationPanel());
 
         _videoEffectsSection = new StackPanel { Spacing = 10 };
@@ -1969,6 +1970,7 @@ public partial class MainWindow : Window
             SyncColorWorkspaceControls(clip);
             SyncStackEffects(clip);
             SyncMaskPanel(clip);
+            SyncKeyingPanel(clip, asset);
             SyncStabilizationPanel(clip, asset);
             if (_videoTransitionPicker is not null)
                 _videoTransitionPicker.SelectedIndex = (int)(clip?.VideoTransition ?? VideoTransitionKind.None);
