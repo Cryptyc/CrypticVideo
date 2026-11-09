@@ -52,7 +52,11 @@ internal static class TimeRemapFilterBuilder
         var travel = maximum - minimum;
         var sourcePad = 2.0 / rate;
         var filter = new StringBuilder();
-        filter.Append($"trim=start={N(start)}:duration={N(travel + sourcePad)},");
+        // Reverse must start on the LAST frame within the selected range,
+        // not a decoder padding frame just beyond its upper boundary.
+        var selectedSpan = timeMap.Reverse
+            ? Math.Max(1.0 / rate, travel) : travel + sourcePad;
+        filter.Append($"trim=start={N(start)}:duration={N(selectedSpan)},");
         if (timeMap.Reverse)
             filter.Append("setpts=PTS-STARTPTS,reverse,setpts=PTS-STARTPTS,");
         else
