@@ -90,7 +90,9 @@ internal sealed class AudioAutomationCurveView : Control
         for (var i = 0; i < _points.Count; i++)
         {
             var at = PointAt(_points[i].Time, _points[i].Value);
-            var d = (at - p).Length;
+            var dx = at.X - p.X;
+            var dy = at.Y - p.Y;
+            var d = Math.Sqrt(dx * dx + dy * dy);
             if (d >= distance) continue;
             nearest = i;
             distance = d;
