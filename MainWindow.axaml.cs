@@ -479,7 +479,7 @@ public partial class MainWindow : Window
             _swapped = swapped;
             WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(Math.Clamp(leftWidth, 150, 1200));
             WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(Math.Clamp(rightWidth, 150, 1200));
-            DockAll();
+            RebuildTrackDependentPanels();
             RefreshSequencePicker();
             RefreshMediaBin();
             Timeline.Refresh();
@@ -729,6 +729,7 @@ public partial class MainWindow : Window
         }
         finally { _replayingEdit = false; }
         MarkDirty();
+        RebuildTrackDependentPanels();
         Timeline.Refresh();
         UpdateInspector();
         QueueStillPreview();

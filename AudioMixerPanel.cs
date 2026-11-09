@@ -26,12 +26,7 @@ public partial class MainWindow
             TextWrapping = TextWrapping.Wrap,
             FontSize = 10, Foreground = Brush.Parse("#92A0B5")
         });
-        var names = new[]
-        {
-            "V3 • Embedded / legacy audio", "V2 • Embedded / legacy audio",
-            "V1 • Embedded / legacy audio", "A2 • Music", "A1 • Dialogue"
-        };
-        for (var i = 0; i < names.Length; i++)
+        for (var i = 0; i < _project.Tracks.Count; i++)
         {
             var track = i;
             var content = new StackPanel { Spacing = 7, Margin = new Thickness(6, 8) };
@@ -69,22 +64,23 @@ public partial class MainWindow
                 (s, v) => s with { NoiseReductionEnabled = v }));
             content.Children.Add(TrackSlider(track, "Noise reduction", 0, 30, "dB",
                 s => s.NoiseReductionDb, (s, v) => s with { NoiseReductionDb = v }));
-            if (track == 3)
+            if (track == _project.FirstAudioTrack)
             {
-                content.Children.Add(SectionTitle("DUCK A2 MUSIC FROM A1 DIALOGUE"));
-                content.Children.Add(TrackSwitch(3, "Enable dialogue ducking",
+                content.Children.Add(SectionTitle("DUCK FROM ANOTHER AUDIO TRACK"));
+                content.Children.Add(TrackSwitch(track, "Enable sidechain ducking",
                     s => s.DuckingEnabled,
                     (s, v) => s with { DuckingEnabled = v }));
-                content.Children.Add(TrackSlider(3, "Ducking threshold",
+                content.Children.Add(TrackSlider(track, "Ducking threshold",
                     -60, -6, "dB", s => s.DuckThresholdDb,
                     (s, v) => s with { DuckThresholdDb = v }));
-                content.Children.Add(TrackSlider(3, "Ducking ratio",
+                content.Children.Add(TrackSlider(track, "Ducking ratio",
                     1, 20, ":1", s => s.DuckRatio,
                     (s, v) => s with { DuckRatio = v }));
             }
             body.Children.Add(new Expander
             {
-                Header = names[i], Content = content, IsExpanded = i == 4
+                Header = _project.Tracks[i].Name, Content = content,
+                IsExpanded = i == _project.Tracks.Count - 1
             });
         }
 
@@ -157,7 +153,11 @@ public partial class MainWindow
             UpdateTrackMix(track, s => write(s, toggle.IsChecked == true));
         }
         toggle.IsCheckedChanged += (_, _) => Changed();
-        _audioMixerSync.Add(() => toggle.IsChecked = read(_project.AudioTracks[track]));
+        _audioMixerSync.Add(() =>
+        {
+            if (track < _project.AudioTracks.Length)
+                toggle.IsChecked = read(_project.AudioTracks[track]);
+        });
         return toggle;
     }
 
@@ -243,7 +243,7 @@ public partial class MainWindow
 
     private void UpdateTrackMix(int track, Func<AudioTrackSettings, AudioTrackSettings> edit)
     {
-        if (_updatingEffects || track is < 0 or > 4) return;
+        if (_updatingEffects || !_project.TrackExists(track)) return;
         var before = _project.AudioTracks[track];
         var after = edit(before);
 
