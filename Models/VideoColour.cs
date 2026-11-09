@@ -42,7 +42,7 @@ public sealed record MediaColourInfo(
 
 /// <summary>Project-wide working colour profile. The on-screen monitor
 /// is always SDR/BGRA: HDR projects are displayed through a tone map.
-</summary>
+/// </summary>
 public sealed record ColourManagementSettings(
     VideoColourSpace WorkingSpace = VideoColourSpace.Rec709,
     SdrToneMap PreviewToneMap = SdrToneMap.Hable,
