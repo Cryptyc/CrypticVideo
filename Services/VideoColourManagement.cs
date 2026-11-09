@@ -62,26 +62,30 @@ internal static class VideoColourManagement
         var convertRgb = still || colour.Rgb;
         var input = InputTags(profile, convertRgb || colour.FullRange,
             convertRgb);
-        var preamble = convertRgb ? ",format=gbrap16le" : "";
+        // This is spliced immediately AFTER TimeRemapFilterBuilder.Video(),
+        // which already ends in a comma, and immediately BEFORE scale=...
+        // Each conversion must therefore have NO leading comma and one
+        // trailing comma. Both directions were tested with FFmpeg.
+        var preamble = convertRgb ? "format=gbrap16le," : "";
         if (Hdr(working))
         {
-            return preamble + ",zscale=" + input + ":" +
+            return preamble + "zscale=" + input + ":" +
                 OutputTags(working) +
                 ":npl=" + (Hdr(profile) ? settings.HdrPeakNits :
                     settings.SdrWhiteNits) +
                 ":dither=error_diffusion," +
-                "format=yuva444p10le";
+                "format=yuva444p10le,";
         }
         // HDR-source -> SDR-working-space conversion, explicitly in
         // linear light before tonemapping. Avoid clipping PQ into 8-bit
         // Rec.709 by a regular swscale conversion.
-        return preamble + ",zscale=" + input +
+        return preamble + "zscale=" + input +
             ":t=linear:npl=" + settings.HdrPeakNits +
             ",format=gbrpf32le,tonemap=tonemap=" +
             Tonemap(settings.PreviewToneMap) + ":peak=" +
             settings.HdrPeakNits +
             ",zscale=" + OutputTags(VideoColourSpace.Rec709) +
-            ":dither=error_diffusion,format=rgba";
+            ":dither=error_diffusion,format=rgba,";
     }
 
     public static string Final(VideoColourSpace working,
