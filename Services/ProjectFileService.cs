@@ -414,7 +414,7 @@ internal static class ProjectFileService
                 ? trackOwners.GetValueOrDefault(clip, data.Tracks) : null;
             var groups = multicamOwners.GetValueOrDefault(clip);
             var group = groups?.FirstOrDefault(g => g.Id == clip.MulticamGroupId);
-            var angle = group?.FindAngle(clip.MulticamAngleId);
+            var angle = group?.FindAngle(clip.MulticamAngleId ?? string.Empty);
             var validMulticam = string.IsNullOrEmpty(clip.MulticamGroupId)
                 ? string.IsNullOrEmpty(clip.MulticamAngleId)
                 : group is not null && angle is not null &&

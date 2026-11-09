@@ -140,7 +140,7 @@ internal sealed class AudioLiveAnalyzer
 
         // Iterative radix-2 FFT. 10 transforms/s, off the UI thread,
         // with at most 1024 samples and 24 bars per update.
-        for (var i = 1, j = 0; i < size; i++)
+        for (int i = 1, j = 0; i < size; i++)
         {
             var bit = size >> 1;
             for (; (j & bit) != 0; bit >>= 1) j ^= bit;

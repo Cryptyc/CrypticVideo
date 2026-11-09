@@ -260,14 +260,14 @@ public partial class MainWindow
                 {
                     Content = "Enabled", IsChecked = chosen.Enabled, IsEnabled = editable
                 };
-                enabled.Checked += (_, _) => MutateMask(m => m with { Enabled = true });
-                enabled.Unchecked += (_, _) => MutateMask(m => m with { Enabled = false });
+                enabled.IsCheckedChanged += (_, _) =>
+                    MutateMask(m => m with { Enabled = enabled.IsChecked == true });
                 var inverted = new CheckBox
                 {
                     Content = "Invert", IsChecked = chosen.Inverted, IsEnabled = editable
                 };
-                inverted.Checked += (_, _) => MutateMask(m => m with { Inverted = true });
-                inverted.Unchecked += (_, _) => MutateMask(m => m with { Inverted = false });
+                inverted.IsCheckedChanged += (_, _) =>
+                    MutateMask(m => m with { Inverted = inverted.IsChecked == true });
                 flags.Children.Add(enabled);
                 flags.Children.Add(inverted);
                 _maskSettings.Children.Add(flags);

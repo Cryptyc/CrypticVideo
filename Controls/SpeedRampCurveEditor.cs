@@ -17,7 +17,6 @@ internal sealed class SpeedRampCurveEditor : Control
     private readonly IBrush _point = Brush.Parse("#F3CF83");
     private readonly IBrush _time = Brush.Parse("#FA8B7D");
     private SpeedRampPoint? _drag;
-    private bool _changed;
 
     public TimelineClip? EditedClip { get; set; }
     public int FrameRate { get; set; } = 30;
@@ -151,7 +150,6 @@ internal sealed class SpeedRampCurveEditor : Control
         if (hit is not null)
         {
             _drag = hit;
-            _changed = false;
             EditStarting?.Invoke();
             e.Pointer.Capture(this);
             e.Handled = true;
@@ -209,7 +207,6 @@ internal sealed class SpeedRampCurveEditor : Control
             span.Maximum > SourceDurationSeconds + .03) return;
         clip.TimeRemap = updated;
         _drag = changed.First(p => Math.Abs(p.Time - absolute) < .0001);
-        _changed = true;
         Edited?.Invoke();
         InvalidateVisual();
         e.Handled = true;

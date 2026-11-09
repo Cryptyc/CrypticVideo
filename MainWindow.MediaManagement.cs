@@ -4,6 +4,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Templates;
 using Avalonia.Interactivity;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
@@ -49,10 +50,12 @@ public partial class MainWindow
             new(MediaViewKind.Unsorted, "", "Unsorted / root")
         };
         foreach (var bin in MediaOrganization.Flatten(_project.MediaBins))
+        {
             var depth = MediaOrganization.Depth(_project.MediaBins, bin.Id);
             views.Add(new MediaViewOption(MediaViewKind.Folder, bin.Id,
                 new string(' ', Math.Min(12, Math.Max(0, depth - 1) * 2)) +
                 (depth > 1 ? "↳ " : "") + "📁 " + bin.Name));
+        }
         foreach (var smart in _project.SmartCollections
                      .OrderBy(item => item.Name, StringComparer.OrdinalIgnoreCase))
             views.Add(new MediaViewOption(MediaViewKind.Smart, smart.Id,
@@ -804,7 +807,7 @@ public partial class MainWindow
                 return;
             }
             var answer = await AskAsync("Relink found media",
-                $"Found {suggestions.Count} of {missing.Length} missing files " +
+                $"Found {suggestions.Length} of {missing.Length} missing files " +
                 "with matching filenames and compatible streams. " +
                 "Relink them now? No source files will be moved or modified.",
                 "Relink", "Cancel");

@@ -740,7 +740,7 @@ public sealed class EditorProject
         var oldAudio = AudioTracks.ToArray();
         var map = new int[oldTracks.Length];
         for (var i = 0; i < order.Count; i++) map[order[i]] = i;
-        Tracks = order.Select(i => oldTracks[i]).ToList();
+        ActiveSequence.Tracks = order.Select(i => oldTracks[i]).ToList();
         LockedTracks = order.Select(i => oldLocks[i]).ToArray();
         AudioTracks = order.Select(i => oldAudio[i]).ToArray();
         foreach (var clip in Clips) clip.TrackIndex = map[clip.TrackIndex];

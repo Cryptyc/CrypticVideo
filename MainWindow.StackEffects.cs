@@ -135,8 +135,8 @@ public partial class MainWindow
             IsEnabled = editable, VerticalAlignment = VerticalAlignment.Center,
             // Tooltip is attached below.
         };
-        enabled.Checked += (_, _) => ChangeStack(id, e => e with { Enabled = true });
-        enabled.Unchecked += (_, _) => ChangeStack(id, e => e with { Enabled = false });
+        enabled.IsCheckedChanged += (_, _) =>
+            ChangeStack(id, e => e with { Enabled = enabled.IsChecked == true });
 
         var up = new Button { Content = "↑", Padding = new Thickness(6, 2),
             IsEnabled = editable && position > 0 };
