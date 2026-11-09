@@ -46,7 +46,12 @@ public partial class MainWindow
             BeginEdit();
             clip.Grade = look == ColorLook.Custom
                 ? clip.Grade with { Look = ColorLook.Custom }
-                : ColorGrade.FromLook(look, clip.Grade.Enabled);
+                : ColorGrade.FromLook(look, clip.Grade.Enabled) with
+                {
+                    Curves = clip.Grade.Curves,
+                    Wheels = clip.Grade.Wheels,
+                    CubeLutPath = clip.Grade.CubeLutPath
+                };
             CommitEdit();
             QueueEffectRefresh(clip);
         };

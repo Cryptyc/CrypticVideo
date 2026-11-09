@@ -41,31 +41,47 @@ public partial class MainWindow
 
     private void SwitchEffectsBrowser(bool visible)
     {
-        if (_effectsBrowserVisible != visible)
-        {
-            _effectsBrowserVisible = visible;
-            DockAll();
-        }
+        var changed = _effectsBrowserVisible != visible || _colourWorkspaceVisible;
+        _effectsBrowserVisible = visible;
+        _colourWorkspaceVisible = false;
+        if (changed) DockAll();
         UpdateEffectsWorkspaceButtons();
         SetStatus(visible
             ? "Effects Browser: drag a style, colour look or fade onto an unlocked timeline clip."
             : "Editing workspace: Media Bin restored. Effects can be edited in Clip Properties.");
     }
 
+    private void ColorWorkspace_Click(object? sender, RoutedEventArgs e)
+    {
+        var changed = !_colourWorkspaceVisible;
+        _effectsBrowserVisible = false;
+        _colourWorkspaceVisible = true;
+        if (changed) DockAll();
+        _lastScopeFrame = -1;
+        UpdateEffectsWorkspaceButtons();
+        UpdateInspector();
+        if (!_playingRequested) QueueStillPreview();
+        SetStatus("Colour workspace: grade the selected video clip; " +
+            "scopes monitor the composited preview.");
+    }
+
     private void UpdateEffectsWorkspaceButtons()
     {
-        if (EditingWorkspaceButton is null || EffectsWorkspaceButton is null) return;
+        if (EditingWorkspaceButton is null ||
+            EffectsWorkspaceButton is null || ColorWorkspaceButton is null)
+            return;
         var selected = Brush.Parse("#29334A");
         var activeText = Brush.Parse("#C1D6FF");
-        var inactiveText = Brush.Parse("#8B96AA");
-        EditingWorkspaceButton.Background = _effectsBrowserVisible ?
-            Brushes.Transparent : selected;
-        EditingWorkspaceButton.Foreground = _effectsBrowserVisible ?
-            inactiveText : activeText;
-        EffectsWorkspaceButton.Background = _effectsBrowserVisible ?
-            selected : Brushes.Transparent;
-        EffectsWorkspaceButton.Foreground = _effectsBrowserVisible ?
-            activeText : inactiveText;
+        var inactiveText = Brush.Parse("#A7B7CE");
+        void Set(Button button, bool active)
+        {
+            button.Background = active ? selected : Brushes.Transparent;
+            button.Foreground = active ? activeText : inactiveText;
+        }
+        Set(EditingWorkspaceButton,
+            !_effectsBrowserVisible && !_colourWorkspaceVisible);
+        Set(EffectsWorkspaceButton, _effectsBrowserVisible);
+        Set(ColorWorkspaceButton, _colourWorkspaceVisible);
     }
 
     private void OnTimelineEffectDropped(TimelineClip clip,
