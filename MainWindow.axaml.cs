@@ -227,6 +227,7 @@ public partial class MainWindow : Window
             _effectRefreshCancellation?.Cancel();
             _maskTrackingCancellation?.Cancel();
             _stabilizationCancellation?.Cancel();
+            CancelKeyColorPicker();
             CloseMulticamMonitor();
             _mixerRefreshCancellation?.Cancel();
             _compositePlayer.Dispose();
@@ -1134,6 +1135,9 @@ public partial class MainWindow : Window
         _maskOverlay = new MaskOverlay();
         ConfigureMaskOverlay();
         previewSurface.Children.Add(_maskOverlay);
+        _keyColorPicker = new KeyColorPickerOverlay();
+        _keyColorPicker.Picked += (x, y) => _ = SampleKeyColorAsync(x, y);
+        previewSurface.Children.Add(_keyColorPicker);
         var preview = new Border
         {
             Background = Brush.Parse("#080A0E"), Margin = new Thickness(12, 12, 12, 0),
@@ -1233,6 +1237,7 @@ public partial class MainWindow : Window
         // independently reorderable and maintain stable per-instance IDs.
         body.Children.Add(BuildStackEffectsPanel());
         body.Children.Add(BuildMaskPanel());
+        body.Children.Add(BuildKeyingPanel());
         body.Children.Add(BuildStabilizationPanel());
 
         _videoEffectsSection = new StackPanel { Spacing = 10 };
@@ -1969,6 +1974,7 @@ public partial class MainWindow : Window
             SyncColorWorkspaceControls(clip);
             SyncStackEffects(clip);
             SyncMaskPanel(clip);
+            SyncKeyingPanel(clip, asset);
             SyncStabilizationPanel(clip, asset);
             if (_videoTransitionPicker is not null)
                 _videoTransitionPicker.SelectedIndex = (int)(clip?.VideoTransition ?? VideoTransitionKind.None);

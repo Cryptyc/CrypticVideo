@@ -127,7 +127,8 @@ public sealed record ClipEffects(
     ClipEffectPreset EffectPreset = ClipEffectPreset.None,
     double Opacity = 1, ColorGrade? Grade = null,
     IReadOnlyList<StackEffect>? EffectStack = null,
-    IReadOnlyList<ClipMask>? Masks = null)
+    IReadOnlyList<ClipMask>? Masks = null,
+    VideoKeySettings? Key = null)
 {
     public bool HasVideoTransform => Math.Abs(RotationDegrees) > 0.0001 ||
                                      Math.Abs(Zoom - 1) > 0.0001 ||
@@ -137,7 +138,8 @@ public sealed record ClipEffects(
                                      Math.Abs(Opacity - 1) > 0.0001 ||
                                      Grade is { IsNeutral: false } ||
                                      EffectStack?.Any(effect => effect.Enabled) == true ||
-                                     Masks?.Any(mask => mask.Enabled) == true;
+                                     Masks?.Any(mask => mask.Enabled) == true ||
+                                      Key is { Mode: not VideoKeyMode.Off };
 }
 
 public enum ClipEffectPreset
@@ -293,6 +295,7 @@ public sealed class TimelineClip
     /// <summary>Non-destructive ordered filters, including multiple instances of a kind.</summary>
     public List<StackEffect> EffectStack { get; } = new();
     public VideoStabilizationSettings Stabilization { get; set; } = new();
+    public VideoKeySettings VideoKey { get; set; } = new();
     public List<ClipMask> Masks { get; } = new();
     public VideoTransitionKind VideoTransition { get; set; }
     public double VideoFadeIn { get; set; }
@@ -323,7 +326,7 @@ public sealed class TimelineClip
             EffectValue(ClipKeyframeProperty.PositionY, clipTime),
             EffectValue(ClipKeyframeProperty.VolumeDb, clipTime),
             EffectPreset, Math.Clamp(opacity, 0, 1), Grade,
-            EffectStack.ToArray(), Masks.Select(m => m with { Track = m.Track?.ToArray() }).ToArray());
+            EffectStack.ToArray(), Masks.Select(m => m.DeepCopy()).ToArray(), VideoKey);
     }
 
     public void SetKeyframe(ClipKeyframeProperty property, double time, double value,
@@ -371,7 +374,7 @@ public sealed class TimelineClip
 
     public ClipEffects GetEffects() => new(RotationDegrees, Zoom, PositionX, PositionY,
         VolumeDb, EffectPreset, Opacity, Grade, EffectStack.ToArray(),
-        Masks.Select(m => m with { Track = m.Track?.ToArray() }).ToArray());
+        Masks.Select(m => m.DeepCopy()).ToArray(), VideoKey);
 
     public void ResetEffects()
     {
@@ -385,6 +388,7 @@ public sealed class TimelineClip
         Grade = new();
         EffectStack.Clear();
         Stabilization = new VideoStabilizationSettings();
+        VideoKey = new VideoKeySettings();
         Masks.Clear();
         VideoTransition = VideoTransitionKind.None;
         VideoFadeIn = VideoFadeOut = 0;
@@ -413,8 +417,9 @@ public sealed class TimelineClip
         };
         copy.Keyframes.AddRange(Keyframes);
         copy.Stabilization = Stabilization;
+        copy.VideoKey = VideoKey;
         copy.EffectStack.AddRange(EffectStack);
-        copy.Masks.AddRange(Masks.Select(m => m with { Track = m.Track?.ToArray() }));
+        copy.Masks.AddRange(Masks.Select(m => m.DeepCopy()));
         return copy;
     }
 

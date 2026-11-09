@@ -344,6 +344,9 @@ internal static class TimelineRenderService
                 output.Append($"[maskfiltered{layer}];[maskoriginal{layer}][maskfiltered{layer}]" +
                     $"overlay=x=0:y=0:shortest=1:format=auto[maskresult{layer}];[maskresult{layer}]null");
             }
+            // Keying is independent of any mask limiting colour/effect
+            // processing, but precedes the visibility/rotoscope masks.
+            output.Append(VideoKeyFilterBuilder.Video(clip.Effects.Key));
             output.Append(ClipMaskFilterBuilder.Video(clip.Effects.Masks?.Where(mask =>
                 mask.Application == MaskApplication.Clip), clip.MaskLocalStart));
 

@@ -16,6 +16,7 @@ public partial class MainWindow
     private Button? _trackForward, _trackBackward, _cancelTrack;
     private bool _syncingMaskUi;
     private string? _activeMaskId;
+    private int _selectedPolygonVertex;
     private CancellationTokenSource? _maskTrackingCancellation;
     private ComboBox? _motionTargetPicker;
     private string? _motionTargetId;
@@ -33,19 +34,23 @@ public partial class MainWindow
             Foreground = Brush.Parse("#B9CDE4"), FontSize = 10,
             TextWrapping = TextWrapping.Wrap
         });
-        var addRow = new StackPanel
+        var addRow = new WrapPanel
         {
-            Orientation = Orientation.Horizontal, Spacing = 6
+            Orientation = Orientation.Horizontal
         };
         var rectangle = new Button { Content = "+ Rectangle" };
         rectangle.Click += (_, _) => AddMask(ClipMaskShape.Rectangle);
         var ellipse = new Button { Content = "+ Ellipse" };
         ellipse.Click += (_, _) => AddMask(ClipMaskShape.Ellipse);
+        var polygon = new Button { Content = "+ Roto Polygon" };
+        polygon.Click += (_, _) => AddMask(ClipMaskShape.Polygon);
         var remove = new Button { Content = "Remove" };
         remove.Click += (_, _) => MutateMask(mask => null);
-        addRow.Children.Add(rectangle);
-        addRow.Children.Add(ellipse);
-        addRow.Children.Add(remove);
+        foreach (var control in new[] { rectangle, ellipse, polygon, remove })
+        {
+            control.Margin = new Thickness(0, 0, 5, 5);
+            addRow.Children.Add(control);
+        }
         root.Children.Add(addRow);
         _maskPicker = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
         _maskPicker.SelectionChanged += (_, _) =>
@@ -136,8 +141,11 @@ public partial class MainWindow
         var clip = SelectedClip();
         if (clip is null || clip.IsAudio || _project.LockedTracks[clip.TrackIndex] ||
             clip.Masks.Count >= ClipMask.MaxPerClip) return;
-        var mask = new ClipMask(Guid.NewGuid().ToString("N"), shape,
-            $"{shape} {clip.Masks.Count + 1}");
+        var mask = shape == ClipMaskShape.Polygon ?
+            ClipMask.CreatePolygon($"Roto {clip.Masks.Count + 1}") :
+            new ClipMask(Guid.NewGuid().ToString("N"), shape,
+                $"{shape} {clip.Masks.Count + 1}");
+        _selectedPolygonVertex = 0;
         BeginEdit();
         clip.Masks.Add(mask);
         _activeMaskId = mask.Id;
@@ -279,14 +287,156 @@ public partial class MainWindow
                     });
                 };
                 _maskSettings.Children.Add(application);
-                AddMaskSlider(_maskSettings, id, "Centre X", 0, 1, centre.X,
-                    (m, v) => m.PlaceAt(time, v, m.CenterAt(time).Y), editable);
-                AddMaskSlider(_maskSettings, id, "Centre Y", 0, 1, centre.Y,
-                    (m, v) => m.PlaceAt(time, m.CenterAt(time).X, v), editable);
-                AddMaskSlider(_maskSettings, id, "Width", .02, 1.5, chosen.Width,
-                    (m, v) => m with { Width = v }, editable);
-                AddMaskSlider(_maskSettings, id, "Height", .02, 1.5, chosen.Height,
-                    (m, v) => m with { Height = v }, editable);
+                if (chosen.Shape == ClipMaskShape.Polygon)
+                {
+                    var vertices = chosen.VerticesAt(time);
+                    _selectedPolygonVertex = Math.Clamp(_selectedPolygonVertex,
+                        0, Math.Max(0, vertices.Count - 1));
+                    _maskSettings.Children.Add(new TextBlock
+                    {
+                        Text = "Drag the polygon's circular handles in the monitor " +
+                            "to edit the contour at the playhead. Vertex positions " +
+                            "interpolate between shape keys; motion tracking can " +
+                            "translate the entire contour.",
+                        FontSize = 10, TextWrapping = TextWrapping.Wrap,
+                        Foreground = Brush.Parse("#B7C9E3")
+                    });
+                    var row = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal, Spacing = 5
+                    };
+                    var vertex = new TextBlock
+                    {
+                        Text = $"Vertex {_selectedPolygonVertex + 1} / {vertices.Count}",
+                        VerticalAlignment = VerticalAlignment.Center,
+                        FontSize = 11
+                    };
+                    var prev = new Button { Content = "◀", IsEnabled = vertices.Count > 0 };
+                    var next = new Button { Content = "▶", IsEnabled = vertices.Count > 0 };
+                    prev.Click += (_, _) =>
+                    {
+                        _selectedPolygonVertex = (_selectedPolygonVertex + vertices.Count - 1) %
+                            vertices.Count;
+                        SyncMaskPanel(SelectedClip());
+                    };
+                    next.Click += (_, _) =>
+                    {
+                        _selectedPolygonVertex = (_selectedPolygonVertex + 1) % vertices.Count;
+                        SyncMaskPanel(SelectedClip());
+                    };
+                    row.Children.Add(vertex);
+                    row.Children.Add(prev);
+                    row.Children.Add(next);
+                    _maskSettings.Children.Add(row);
+                    var edit = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal, Spacing = 6
+                    };
+                    var insert = new Button
+                    {
+                        Content = "+ Vertex",
+                        IsEnabled = editable && vertices.Count < ClipMask.MaxPolygonVertices
+                    };
+                    insert.Click += (_, _) => MutateMask(m =>
+                        m.InsertPolygonVertex(_selectedPolygonVertex));
+                    var delete = new Button
+                    {
+                        Content = "− Vertex",
+                        IsEnabled = editable && vertices.Count > 3
+                    };
+                    delete.Click += (_, _) => MutateMask(m =>
+                        m.RemovePolygonVertex(_selectedPolygonVertex));
+                    edit.Children.Add(insert);
+                    edit.Children.Add(delete);
+                    _maskSettings.Children.Add(edit);
+
+                    var shapeKeys = chosen.PolygonKeys ?? Array.Empty<MaskPolygonKey>();
+                    _maskSettings.Children.Add(new TextBlock
+                    {
+                        Text = $"Shape keyframes: {shapeKeys.Count} / " +
+                            ClipMask.MaxPolygonKeys,
+                        FontSize = 11, Foreground = Brush.Parse("#D9E6F7")
+                    });
+                    var keyButtons = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal, Spacing = 6
+                    };
+                    var setKey = new Button
+                    {
+                        Content = "+ Key at playhead",
+                        IsEnabled = editable &&
+                            (shapeKeys.Count < ClipMask.MaxPolygonKeys ||
+                             shapeKeys.Any(k => Math.Abs(k.Time - time) < .0005))
+                    };
+                    setKey.Click += (_, _) => MutateMask(m =>
+                    {
+                        var key = new MaskPolygonKey(time,
+                            m.UntrackedVerticesAt(time).ToArray());
+                        var existingKeys = m.PolygonKeys ?? Array.Empty<MaskPolygonKey>();
+                        var baseline = existingKeys.Count == 0 && time > .0005
+                            ? new[] { new MaskPolygonKey(0,
+                                m.PolygonVertices!.ToArray()) }
+                            : Array.Empty<MaskPolygonKey>();
+                        return m with
+                        {
+                            PolygonKeys = existingKeys.Concat(baseline)
+                                .Where(k => Math.Abs(k.Time - time) > .0005)
+                                .Append(key).OrderBy(k => k.Time).ToArray()
+                        };
+                    });
+                    var removeKey = new Button
+                    {
+                        Content = "Remove key",
+                        IsEnabled = editable &&
+                            shapeKeys.Any(k => Math.Abs(k.Time - time) < .0005)
+                    };
+                    removeKey.Click += (_, _) =>
+                        MutateMask(m => m.RemovePolygonKey(time));
+                    keyButtons.Children.Add(setKey);
+                    keyButtons.Children.Add(removeKey);
+                    _maskSettings.Children.Add(keyButtons);
+                    var navigation = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal, Spacing = 6
+                    };
+                    var beforeKey = shapeKeys.Where(k => k.Time < time - .0005)
+                        .LastOrDefault();
+                    var afterKey = shapeKeys.FirstOrDefault(k => k.Time > time + .0005);
+                    var back = new Button
+                    {
+                        Content = "◀ Previous shape key",
+                        IsEnabled = beforeKey is not null
+                    };
+                    back.Click += (_, _) =>
+                    {
+                        if (beforeKey is not null)
+                            SeekTo(clip.Start + beforeKey.Time);
+                    };
+                    var forward = new Button
+                    {
+                        Content = "Next shape key ▶",
+                        IsEnabled = afterKey is not null
+                    };
+                    forward.Click += (_, _) =>
+                    {
+                        if (afterKey is not null)
+                            SeekTo(clip.Start + afterKey.Time);
+                    };
+                    navigation.Children.Add(back);
+                    navigation.Children.Add(forward);
+                    _maskSettings.Children.Add(navigation);
+                }
+                else
+                {
+                    AddMaskSlider(_maskSettings, id, "Centre X", 0, 1, centre.X,
+                        (m, v) => m.PlaceAt(time, v, m.CenterAt(time).Y), editable);
+                    AddMaskSlider(_maskSettings, id, "Centre Y", 0, 1, centre.Y,
+                        (m, v) => m.PlaceAt(time, m.CenterAt(time).X, v), editable);
+                    AddMaskSlider(_maskSettings, id, "Width", .02, 1.5, chosen.Width,
+                        (m, v) => m with { Width = v }, editable);
+                    AddMaskSlider(_maskSettings, id, "Height", .02, 1.5, chosen.Height,
+                        (m, v) => m with { Height = v }, editable);
+                }
                 AddMaskSlider(_maskSettings, id, "Feather", 0, .25, chosen.Feather,
                     (m, v) => m with { Feather = v }, editable);
                 if (chosen.Track is { Count: > 0 } track)
@@ -369,6 +519,32 @@ public partial class MainWindow
             _stillCache.Clear();
             UpdateMaskOverlay(clip);
             QueueEffectRefresh(clip);
+        };
+        _maskOverlay.VertexSelected += vertex =>
+        {
+            _selectedPolygonVertex = vertex;
+            // Do not rebuild the overlay during a captured pointer drag.
+        };
+        _maskOverlay.VertexEdited += (vertex, x, y) =>
+        {
+            var clip = SelectedClip();
+            if (clip is null || _project.LockedTracks[clip.TrackIndex]) return;
+            var index = clip.Masks.FindIndex(m => m.Id == _activeMaskId);
+            if (index < 0 || clip.Masks[index].Shape != ClipMaskShape.Polygon) return;
+            try
+            {
+                clip.Masks[index] = clip.Masks[index].PlaceVertexAt(
+                    ClipRelativeTime(clip), vertex, x, y);
+                _selectedPolygonVertex = vertex;
+                MarkDirty();
+                _stillCache.Clear();
+                UpdateMaskOverlay(clip);
+                QueueEffectRefresh(clip);
+            }
+            catch (InvalidOperationException ex)
+            {
+                SetStatus(ex.Message);
+            }
         };
         _maskOverlay.EditFinished += () =>
         {
@@ -464,8 +640,32 @@ public partial class MainWindow
             $"{start:0.00}s (up to 20 seconds)…");
         try
         {
-            var points = await MaskMotionTracker.TrackAsync(asset.FilePath,
-                sourceIn, duration, start, mask, backwards, cancellation.Token);
+            // Track a textured feature near the currently drawn polygon,
+            // not its original rectangular-mask centre (which may be far
+            // outside a hand-edited contour). Translate the tracked result
+            // back to the existing centre-motion coordinate system so
+            // older passes and shape keys never jump.
+            var trackingMask = mask;
+            var deltaX = 0.0;
+            var deltaY = 0.0;
+            if (mask.Shape == ClipMaskShape.Polygon)
+            {
+                var verts = mask.VerticesAt(start);
+                var centre = mask.CenterAt(start);
+                var cx = verts.Average(v => v.X);
+                var cy = verts.Average(v => v.Y);
+                deltaX = centre.X - cx;
+                deltaY = centre.Y - cy;
+                trackingMask = mask with
+                {
+                    CenterX = cx, CenterY = cy, Track = null
+                };
+            }
+            var rawPoints = await MaskMotionTracker.TrackAsync(asset.FilePath,
+                sourceIn, duration, start, trackingMask, backwards, cancellation.Token);
+            var points = rawPoints.Select(p => new MaskTrackPoint(p.Time,
+                Math.Clamp(p.X + deltaX, 0, 1),
+                Math.Clamp(p.Y + deltaY, 0, 1))).ToArray();
             if (!_project.Clips.Contains(clip) || clip.Id != clipId ||
                 clip.SourceIn != sourceIn || clip.Duration != duration ||
                 _project.LockedTracks[clip.TrackIndex])
