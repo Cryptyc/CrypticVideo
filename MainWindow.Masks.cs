@@ -25,7 +25,7 @@ public partial class MainWindow
         root.Children.Add(SectionTitle("MASKS & MOTION TRACKING"));
         root.Children.Add(new TextBlock
         {
-            Text = "Reveal selected regions of a clip. Masks union together; invert to cut a hole. " +
+            Text = "Reveal selected regions, or limit colour/stacked effects to a subject. " +
                    "Drag the outline in the monitor, or its square handle to resize.",
             Foreground = Brush.Parse("#B9CDE4"), FontSize = 10,
             TextWrapping = TextWrapping.Wrap
@@ -223,6 +223,22 @@ public partial class MainWindow
                 flags.Children.Add(enabled);
                 flags.Children.Add(inverted);
                 _maskSettings.Children.Add(flags);
+                var application = new ComboBox
+                {
+                    ItemsSource = new[] { "Mask clip visibility", "Mask colour / stacked effects" },
+                    SelectedIndex = (int)chosen.Application,
+                    IsEnabled = editable,
+                    HorizontalAlignment = HorizontalAlignment.Stretch
+                };
+                application.SelectionChanged += (_, _) =>
+                {
+                    if (_syncingMaskUi || application.SelectedIndex < 0) return;
+                    MutateMask(mask => mask with
+                    {
+                        Application = (MaskApplication)application.SelectedIndex
+                    });
+                };
+                _maskSettings.Children.Add(application);
                 AddMaskSlider(_maskSettings, id, "Centre X", 0, 1, centre.X,
                     (m, v) => m.PlaceAt(time, v, m.CenterAt(time).Y), editable);
                 AddMaskSlider(_maskSettings, id, "Centre Y", 0, 1, centre.Y,

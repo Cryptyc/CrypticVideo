@@ -295,13 +295,24 @@ internal static class TimelineRenderService
             output.Append($"trim=duration={Number(clip.Duration)},setpts=PTS-STARTPTS,");
             output.Append($"fps={sequence.FramesPerSecond},");
             output.Append($"scale={settings.Width}:{settings.Height}:force_original_aspect_ratio=decrease,setsar=1,format=rgba");
+            var effectsMasks = clip.Effects.Masks?.Where(mask => mask.Enabled &&
+                mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
+            if (effectsMasks.Length > 0)
+                output.Append($",split=2[maskoriginal{layer}][maskinput{layer}];[maskinput{layer}]null");
             output.Append(ClipEffectFilterBuilder.Preset(clip.Effects.EffectPreset));
             // Per-clip correction before compositing; preview and export share this path.
             output.Append(ClipEffectFilterBuilder.ColourGrade(clip.Effects.Grade));
             // The new ordered stack runs after legacy style/base grade and
             // before transforms/compositing, preserving effect order.
             output.Append(StackEffectFilterBuilder.Video(clip.Effects.EffectStack));
-            output.Append(ClipMaskFilterBuilder.Video(clip.Effects.Masks, clip.MaskLocalStart));
+            if (effectsMasks.Length > 0)
+            {
+                output.Append(ClipMaskFilterBuilder.Video(effectsMasks, clip.MaskLocalStart));
+                output.Append($"[maskfiltered{layer}];[maskoriginal{layer}][maskfiltered{layer}]" +
+                    $"overlay=x=0:y=0:shortest=1:format=auto[maskresult{layer}];[maskresult{layer}]null");
+            }
+            output.Append(ClipMaskFilterBuilder.Video(clip.Effects.Masks?.Where(mask =>
+                mask.Application == MaskApplication.Clip), clip.MaskLocalStart));
 
             if (Math.Abs(clip.Effects.RotationDegrees) > .0001 ||
                 ClipEffectFilterBuilder.Animated(frames, ClipKeyframeProperty.Rotation))

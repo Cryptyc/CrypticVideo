@@ -202,6 +202,14 @@ internal static class FfmpegMediaService
             var y = ClipEffectFilterBuilder.Curve(source, frames,
                 ClipKeyframeProperty.PositionY, clock);
             var preset = ClipEffectFilterBuilder.Preset(current.EffectPreset);
+            var maskFilter = ClipMaskFilterBuilder.Video(current.Masks?.Where(mask =>
+                mask.Application == MaskApplication.Clip), animation?.LocalStart ?? 0);
+            var effectsMasks = current.Masks?.Where(mask => mask.Enabled &&
+                mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
+            var effectMaskFilter = ClipMaskFilterBuilder.Video(effectsMasks,
+                animation?.LocalStart ?? 0);
+            var stackFilters = StackEffectFilterBuilder.Video(current.EffectStack);
+            var colourFilters = ClipEffectFilterBuilder.ColourGrade(current.Grade);
             var rotationAnimated = ClipEffectFilterBuilder.Animated(frames, ClipKeyframeProperty.Rotation);
             var zoomAnimated = ClipEffectFilterBuilder.Animated(frames, ClipKeyframeProperty.Zoom);
             var rotation = Math.Abs(current.RotationDegrees) > .0001 || rotationAnimated
@@ -234,8 +242,14 @@ internal static class FfmpegMediaService
                 if (outgoing > 0)
                     fades += $",fade=t=out:st={Signed(animation.Duration - outgoing)}:d={Signed(outgoing)}{alpha}";
             }
+            var maskInput = effectsMasks.Length > 0
+                ? ",split=2[directoriginal][directfiltered];[directfiltered]null" : "";
+            var maskMerge = effectsMasks.Length > 0
+                ? effectMaskFilter + "[directmasked];[directoriginal][directmasked]" +
+                    "overlay=x=0:y=0:shortest=1:format=auto[directmerged];[directmerged]null"
+                : "";
             var graph =
-                $"[0:v]{normalise},setsar=1,format=rgba{preset}{rotation}{scaling}{opacity}{fades}[fg];" +
+                $"[0:v]{normalise},setsar=1,format=rgba{maskInput}{preset}{colourFilters}{stackFilters}{maskMerge}{maskFilter}{rotation}{scaling}{opacity}{fades}[fg];" +
                 $"color=c=black:s={PreviewWidth}x{PreviewHeight}:r={PreviewFps}[bg];" +
                 $"[bg][fg]overlay=x=(W-w)/2+({x}):y=(H-h)/2+({y}):eval=frame:shortest=1,format=bgra[v]";
             info.ArgumentList.Add("-filter_complex");
