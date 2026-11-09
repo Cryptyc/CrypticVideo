@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 14;
+    public const int CurrentVersion = 15;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -106,6 +106,7 @@ internal static class ProjectFileService
         PositionX = c.PositionX, PositionY = c.PositionY,
         VolumeDb = c.VolumeDb, EffectPreset = c.EffectPreset,
         Stabilization = c.Stabilization, VideoKey = c.VideoKey,
+        TimeRemap = c.TimeRemap.DeepCopy(),
         Opacity = c.Opacity, Grade = PortableGrade(c.Grade, directory),
         Masks = c.Masks.Select(mask => mask.DeepCopy()).ToList(),
         EffectStack = c.EffectStack.Select(effect => effect with
@@ -264,6 +265,7 @@ internal static class ProjectFileService
             Opacity = item.Opacity, Grade = AbsoluteGrade(item.Grade, directory) ?? new ColorGrade(),
             Stabilization = item.Stabilization ?? new VideoStabilizationSettings(),
             VideoKey = item.VideoKey ?? new VideoKeySettings(),
+            TimeRemap = (item.TimeRemap ?? new ClipTimeRemap()).DeepCopy(),
             VideoTransition = item.VideoTransition,
             VideoFadeIn = item.VideoFadeIn, VideoFadeOut = item.VideoFadeOut,
             AudioTransition = item.AudioTransition,
@@ -288,7 +290,7 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or CurrentVersion))
+        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or CurrentVersion))
             throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1–{CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
@@ -441,6 +443,11 @@ internal static class ProjectFileService
                 !Enum.IsDefined(clip.EffectPreset) ||
                 !VideoStabilizationSettings.IsValid(clip.Stabilization) ||
                 !VideoKeySettings.IsValid(clip.VideoKey) ||
+                !ClipTimeRemap.IsValid(clip.TimeRemap) ||
+                (clip.TimeRemap!.Enabled &&
+                    (clip.Title is not null ||
+                     !string.IsNullOrEmpty(clip.SourceSequenceId) ||
+                     !string.IsNullOrEmpty(clip.MulticamGroupId))) ||
                 (clip.VideoKey!.Mode != VideoKeyMode.Off &&
                     (clip.IsAudio || clip.Title is not null ||
                      !string.IsNullOrEmpty(clip.SourceSequenceId))) ||
@@ -491,6 +498,16 @@ internal static class ProjectFileService
                     (!asset.HasVideo || GraphicOverlayService.IsImageFile(asset.Path)))
                     throw new InvalidDataException(
                         "Video keying requires moving video footage.");
+                if (clip.TimeRemap!.Enabled)
+                {
+                    var range = clip.TimeRemap.SourceRange(
+                        clip.SourceIn, clip.Duration);
+                    if (GraphicOverlayService.IsImageFile(asset.Path) ||
+                        range.Minimum < -.02 ||
+                        range.Maximum > asset.DurationSeconds + .05)
+                        throw new InvalidDataException(
+                            "Time-remapped clip exceeds its source media.");
+                }
                 if (clip.Stabilization!.Enabled &&
                     (!asset.HasVideo || GraphicOverlayService.IsImageFile(asset.Path)))
                     throw new InvalidDataException(
@@ -692,6 +709,7 @@ internal sealed class ClipEntry
     public ClipEffectPreset EffectPreset { get; set; }
     public VideoStabilizationSettings? Stabilization { get; set; } = new();
     public VideoKeySettings? VideoKey { get; set; } = new();
+    public ClipTimeRemap? TimeRemap { get; set; } = new();
     public double Opacity { get; set; } = 1;
     public ColorGrade? Grade { get; set; }
     public List<StackEffect> EffectStack { get; set; } = new();
