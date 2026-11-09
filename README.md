@@ -2356,3 +2356,114 @@ sync analyses the opening three minutes and supports ±60 seconds of
 relative shift; complex recordings may need manual alignment. Multicam
 audio follows the selected dedicated master track; switching angles does
 not automatically switch the audio microphone.
+
+## Advanced keying and rotoscoping (project format v13)
+
+CrypticVideo supports a non-destructive **Chroma Key**, **Luma Key** and
+**Rotoscope Polygon** using the same FFmpeg 9-compatible render graph for
+still preview, continuous playback, background preview caching, nested
+sequences and final export. Every setting belongs to its timeline clip.
+
+### Chroma and luma keying
+
+Select an imported video clip, open **Clip Properties → Advanced Keying**
+or drag **Chroma Key / Green Screen** or **Luma Key** from the Effects
+browser onto the clip.
+
+- **Chroma key:** Sample the screen colour using **Pick in viewer**,
+  or type a six-digit `#RRGGBB` value. Increase **Similarity** to cover
+  uneven screen lighting and tune **Edge blend** for smoother transparency.
+  **Green/blue despill** reduces reflected backdrop colour in foreground
+  edges. The screen is keyed **before** despill so removing spill cannot
+  change which original pixels match the sampled key colour.
+- **Luma key:** Adjust **Luma threshold**, **Luma tolerance** and **Luma
+  softness** for transparency based on brightness rather than RGB colour.
+- **Matte edge feather:** Blur only the resulting **alpha channel**, 0–12
+  pixels, leaving the subject's RGB details unaffected.
+- **Off:** Disables the key without discarding settings. Use the existing
+  **Reset all** command to reset keying and other clip effects.
+
+Keying runs after colour/stacked-effect processing but before clip
+visibility masks, roto polygons, transforms and overlay. You can combine
+a colour key with an **inverted polygon mask** to eliminate garbage outside
+the backdrop, or use a foreground polygon to isolate an object from a
+difficult scene. Effect-specific masks still limit only the colour/stack
+work; keying remains independent of that effect-only region.
+
+The eyedropper decodes an actual unkeyed **source** frame at the current
+clip time. It never samples the composited background beneath your
+transparent clip, which would give the wrong key colour. When using
+the eyedropper, pick a representative background region and refine
+similarity/despill for the final matte.
+
+### Rotoscope polygon
+
+Choose **Clip Properties → Masks & Motion Tracking → + Roto Polygon**,
+or drag **Rotoscope Polygon** from the Effects browser onto a video
+clip. The default six-point contour appears in the viewer:
+
+1. Drag a round vertex handle to reshape the contour at the current
+   playhead position. That automatically writes a shape keyframe.
+   The first edit after time zero preserves an original time-zero key.
+2. Use **+ Vertex** or **− Vertex** to adjust topology; added or deleted
+   points propagate consistently to every existing shape key.
+3. **+ Key at playhead** adds an anchor without changing the current
+   interpolated contour. Use **Remove key**, **Previous shape key** and
+   **Next shape key** to edit animation. Vertex positions interpolate
+   linearly between their keyframes.
+4. Adjust **Feather**, **Invert**, and whether the mask limits clip
+   visibility or only colour/stack effects.
+5. Use existing **Track forward/backward** controls when useful to follow
+   subject movement. The tracker supplies **whole-contour translation**,
+   while per-vertex shape keys handle deformation manually. This is
+   not automatic semantic subject segmentation.
+
+The matte uses an even-odd polygon fill rule, supporting **concave
+silhouettes**. Roto transparency is combined with any chroma/luma key
+and the alpha channel is feathered without blurring the foreground.
+Limits: up to **four masks per clip**, **16 vertices** and **48 shape
+keyframes per polygon**. These bounds protect project and FFmpeg filter
+complexity; detailed subjects may need multiple simpler passes.
+Heavy roto masks can increase playback/render cost, so render-cache and
+editing proxies are useful for complex sequences.
+
+Polygon shape data, per-vertex keyframes, time offsets, motion tracking,
+feather/inversion and video key settings are preserved through save/load,
+copy/paste, split, trim, undo/redo and nested-sequence rendering.
+Saving uses **project format v13**, while formats v1–v12 still load with
+keying disabled and their original rectangle/ellipse masks unchanged.
+
+### Manual keying / roto acceptance checks
+
+1. Put a green-screen video on the upper video track and different
+   footage underneath. Apply chroma key, sample the screen, refine
+   similarity, blend, despill and feather. Compare before/after and
+   preview GPU Auto/Off with a full-resolution MP4 export.
+2. Repeat with an uneven blue backdrop and a bright/dark scene keyed
+   by luminance. Check colour-key alpha after despill, low and high
+   feather settings and transparent edges.
+3. Apply a six-point roto polygon to an upper clip, reshape a concave
+   region, insert/delete a vertex, invert and feather the mask, and
+   verify underlying video shows through only where expected.
+4. Add contour keys at several distinct times. Scrub across them and
+   inspect interpolation, then run forward/backward tracking to move
+   the full polygon and adjust individual vertices at key moments.
+5. Split and trim the clip *inside* a polygon animation. Verify the
+   cut boundary preserves the exact shape and tracker position on
+   both sides, including short preview windows far from frame zero.
+6. Combine effect-specific masks, colour grade, ordered effects,
+   alpha opacity, title overlays, nested sequences and a video key.
+   Confirm preview and export render the same layer order and alpha.
+7. Save/reopen, copy/paste and undo/redo key and shape changes.
+   Open an older v12 project. Reject malformed RGB colours, invalid
+   polygon vertex/key counts and audio clips carrying video keys.
+8. Check UI contrast/readability, picker cancellation, source footage
+   that is missing/offline, locked tracks, and projects containing
+   many timeline cuts and cached preview tiles.
+
+**Scope:** This release provides a manually animated **polygon roto**
+(not Bézier curves, AI segmentation or optical-flow deformation).
+Existing texture tracking translates a contour; users refine its
+silhouette by editing individual vertex keys. For reliable edges,
+complex hair and motion-blurred details may require more detailed
+rotoscoping work in subsequent iterations.

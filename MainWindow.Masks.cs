@@ -395,6 +395,36 @@ public partial class MainWindow
                     keyButtons.Children.Add(setKey);
                     keyButtons.Children.Add(removeKey);
                     _maskSettings.Children.Add(keyButtons);
+                    var navigation = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal, Spacing = 6
+                    };
+                    var beforeKey = shapeKeys.Where(k => k.Time < time - .0005)
+                        .LastOrDefault();
+                    var afterKey = shapeKeys.FirstOrDefault(k => k.Time > time + .0005);
+                    var back = new Button
+                    {
+                        Content = "◀ Previous shape key",
+                        IsEnabled = beforeKey is not null
+                    };
+                    back.Click += (_, _) =>
+                    {
+                        if (beforeKey is not null)
+                            SeekTo(clip.Start + beforeKey.Time);
+                    };
+                    var forward = new Button
+                    {
+                        Content = "Next shape key ▶",
+                        IsEnabled = afterKey is not null
+                    };
+                    forward.Click += (_, _) =>
+                    {
+                        if (afterKey is not null)
+                            SeekTo(clip.Start + afterKey.Time);
+                    };
+                    navigation.Children.Add(back);
+                    navigation.Children.Add(forward);
+                    _maskSettings.Children.Add(navigation);
                 }
                 else
                 {

@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Media;
 
 namespace CrypticVideo.Controls;
 
@@ -17,6 +18,14 @@ public sealed class KeyColorPickerOverlay : Control
     }
 
     public KeyColorPickerOverlay() { IsHitTestVisible = false; }
+
+    public override void Render(DrawingContext context)
+    {
+        base.Render(context);
+        if (Active)
+            context.DrawRectangle(Brushes.Transparent, null,
+                new Rect(Bounds.Size));
+    }
 
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
