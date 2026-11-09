@@ -32,8 +32,13 @@ public partial class MainWindow
         _renderCacheDebounce.Tick += (_, _) =>
         {
             _renderCacheDebounce.Stop();
-            if (_closing || !_renderCache.Enabled || _project.Clips.Count == 0)
+            if (_closing || !_renderCache.Enabled) return;
+            if (_project.Clips.Count == 0)
+            {
+                CancelRenderCachePlanning();
+                _renderCache.ResetProject();
                 return;
+            }
             try
             {
                 // Capture source paths, current effects and proxies on the UI

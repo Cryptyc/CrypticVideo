@@ -464,6 +464,7 @@ public partial class MainWindow : Window
             _stillCache.Clear();
             CancelRenderCachePlanning();
             _renderCache.ResetProject();
+            _lastCachePlaybackTile = -1;
             _videoScopes?.Reset();
             _lastScopeFrame = -1;
             ResetAudioWorkspaceTelemetry();
@@ -2490,7 +2491,13 @@ public partial class MainWindow : Window
         string? fallbackReason)
     {
         if (_closing || generation != _activePlaybackGeneration) return;
-        if (backend == VideoDecodeBackend.CudaCompositing)
+        if (backend == VideoDecodeBackend.CachedPreview)
+        {
+            if (_viewerDetail is not null)
+                _viewerDetail.Text = "Composite • lossless render cache • audio-synced 30 FPS";
+            SetStatus("Live composite: playing a cached preview segment, with original mixed audio.");
+        }
+        else if (backend == VideoDecodeBackend.CudaCompositing)
         {
             if (_viewerDetail is not null)
                 _viewerDetail.Text = "Composite • CUDA GPU layers • audio-synced 30 FPS";
