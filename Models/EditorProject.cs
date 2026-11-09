@@ -406,6 +406,34 @@ public sealed class TimelineClip
 public sealed record TimelineMarker(string Id, double Time, string Name);
 
 /// <summary>
+/// Stable track identity and presentation. Video rows always precede audio
+/// rows; index is the current drawing order, never the persistent identity.
+/// GroupId is an optional user-defined organizational group (not a submix).
+/// </summary>
+public enum TimelineTrackKind { Video, Audio }
+
+public sealed record TimelineTrack(
+    string Id, string Name, TimelineTrackKind Kind,
+    bool Visible = true, double Opacity = 1, string GroupId = "")
+{
+    public static List<TimelineTrack> Defaults() => new()
+    {
+        new(Guid.NewGuid().ToString("N"), "V3 • Overlay", TimelineTrackKind.Video),
+        new(Guid.NewGuid().ToString("N"), "V2 • B-roll", TimelineTrackKind.Video),
+        new(Guid.NewGuid().ToString("N"), "V1 • Primary", TimelineTrackKind.Video),
+        new(Guid.NewGuid().ToString("N"), "A2 • Music", TimelineTrackKind.Audio),
+        new(Guid.NewGuid().ToString("N"), "A1 • Dialogue", TimelineTrackKind.Audio)
+    };
+
+    public static bool IsValid(TimelineTrack? track) =>
+        track is not null && !string.IsNullOrWhiteSpace(track.Id) &&
+        track.Id.Length <= 128 && !string.IsNullOrWhiteSpace(track.Name) &&
+        track.Name.Length <= 80 && Enum.IsDefined(track.Kind) &&
+        double.IsFinite(track.Opacity) && track.Opacity is >= 0 and <= 1 &&
+        track.GroupId is { Length: <= 80 };
+}
+
+/// <summary>
 /// A named timeline with its own edits, mixer, markers, playhead and zoom.
 /// Media stays shared at project scope. Sequence IDs remain stable on rename.
 /// </summary>
@@ -416,6 +444,8 @@ public sealed class EditorSequence
     public ObservableCollection<TimelineClip> Clips { get; } = new();
     public double PlayheadSeconds { get; set; }
     public double ZoomPixelsPerSecond { get; set; } = 24;
+    public List<TimelineTrack> Tracks { get; set; } = TimelineTrack.Defaults();
+    public int VideoTrackCount => Tracks.Count(t => t.Kind == TimelineTrackKind.Video);
     public bool[] LockedTracks { get; set; } = new bool[5];
     public List<TimelineMarker> Markers { get; } = new();
     public AudioTrackSettings[] AudioTracks { get; set; } =
@@ -507,7 +537,7 @@ public sealed class EditorProject
     public TimelineClip AddSequenceToTimeline(EditorSequence source,
         int track = 2, double? start = null)
     {
-        if (track is < 0 or > 4 || LockedTracks[track])
+        if (!TrackExists(track) || LockedTracks[track])
             throw new InvalidOperationException("Choose an unlocked video or audio track.");
         if (!CanNest(source.Id, ActiveSequenceId))
             throw new InvalidOperationException("Nesting this sequence would create a cycle.");
@@ -516,11 +546,12 @@ public sealed class EditorProject
             throw new InvalidOperationException("Add clips to the source sequence before nesting it.");
 
         var hasAudio = SequenceHasAudio(source);
-        if (track < 3 && !source.Clips.Any(clip => !clip.IsAudio))
+        if (IsVideoTrack(track) && !source.Clips.Any(clip => !clip.IsAudio))
             throw new InvalidOperationException("The source sequence has no video.");
-        if (track >= 3 && !hasAudio)
+        if (!IsVideoTrack(track) && !hasAudio)
             throw new InvalidOperationException("The source sequence contains no audio track clips.");
-        if (track < 3 && hasAudio && LockedTracks[track == 2 ? 4 : 3])
+        if (IsVideoTrack(track) && hasAudio &&
+            LockedTracks[LinkedAudioTrackForVideo(track)])
             throw new InvalidOperationException("Unlock the paired audio track before nesting.");
 
         var at = start ?? Clips.Where(c => c.TrackIndex == track)
@@ -529,21 +560,21 @@ public sealed class EditorProject
         at = Math.Round(Math.Max(0, at) * FrameRate,
             MidpointRounding.AwayFromZero) / FrameRate;
 
-        var group = track < 3 && hasAudio ? Guid.NewGuid().ToString("N") : "";
+        var group = IsVideoTrack(track) && hasAudio ? Guid.NewGuid().ToString("N") : "";
         var clip = new TimelineClip
         {
             Name = source.Name,
             SourceSequenceId = source.Id,
             TrackIndex = track, Start = at, Duration = duration,
-            IsAudio = track >= 3, LinkGroupId = group
+            IsAudio = !IsVideoTrack(track), LinkGroupId = group
         };
         Clips.Add(clip);
-        if (track < 3 && hasAudio)
+        if (IsVideoTrack(track) && hasAudio)
         {
             Clips.Add(new TimelineClip
             {
                 Name = source.Name + " (audio)", SourceSequenceId = source.Id,
-                TrackIndex = track == 2 ? 4 : 3, Start = at, Duration = duration,
+                TrackIndex = LinkedAudioTrackForVideo(track), Start = at, Duration = duration,
                 IsAudio = true, LinkGroupId = group
             });
         }
@@ -570,6 +601,87 @@ public sealed class EditorProject
         get => ActiveSequence.LockedTracks;
         set => ActiveSequence.LockedTracks = value;
     }
+    public List<TimelineTrack> Tracks => ActiveSequence.Tracks;
+    public int VideoTrackCount => ActiveSequence.VideoTrackCount;
+    public int FirstAudioTrack => VideoTrackCount;
+    public bool TrackExists(int track) => track >= 0 && track < Tracks.Count;
+    public bool IsVideoTrack(int track) => TrackExists(track) &&
+        Tracks[track].Kind == TimelineTrackKind.Video;
+    public int LinkedAudioTrackForVideo(int track)
+    {
+        if (!IsVideoTrack(track) || Tracks.Count == VideoTrackCount)
+            throw new InvalidOperationException("No compatible audio track.");
+        // Retain the historic V1→A1 and V2/V3→A2 pairing. New overlay
+        // tracks default to the upper audio lane until explicitly moved.
+        return track == VideoTrackCount - 1 ? Tracks.Count - 1 : VideoTrackCount;
+    }
+    public int LinkedVideoTrackForAudio(int track) =>
+        track == Tracks.Count - 1 ? VideoTrackCount - 1 :
+            Math.Max(0, VideoTrackCount - 2);
+
+    public static int MaxTracks => 24;
+
+    public int InsertTrack(TimelineTrackKind kind, string? name = null)
+    {
+        if (Tracks.Count >= MaxTracks)
+            throw new InvalidOperationException($"Maximum of {MaxTracks} tracks reached.");
+        var index = kind == TimelineTrackKind.Video ? 0 : VideoTrackCount;
+        var ordinal = kind == TimelineTrackKind.Video ? VideoTrackCount + 1 :
+            Tracks.Count - VideoTrackCount + 1;
+        var track = new TimelineTrack(Guid.NewGuid().ToString("N"),
+            string.IsNullOrWhiteSpace(name) ? (kind == TimelineTrackKind.Video
+                ? $"Video {ordinal}" : $"Audio {ordinal}") : name.Trim(), kind);
+        Tracks.Insert(index, track);
+        LockedTracks = LockedTracks.Take(index).Append(false)
+            .Concat(LockedTracks.Skip(index)).ToArray();
+        AudioTracks = AudioTracks.Take(index).Append(new AudioTrackSettings())
+            .Concat(AudioTracks.Skip(index)).ToArray();
+        foreach (var clip in Clips)
+            if (clip.TrackIndex >= index) clip.TrackIndex++;
+        return index;
+    }
+
+    public void MoveTrack(int source, int destination)
+    {
+        if (!TrackExists(source) || !TrackExists(destination) ||
+            Tracks[source].Kind != Tracks[destination].Kind)
+            throw new ArgumentException("Tracks can only move within their video or audio section.");
+        if (source == destination) return;
+        var order = Enumerable.Range(0, Tracks.Count).ToList();
+        order.Remove(source);
+        order.Insert(destination, source);
+        ReorderTracks(order);
+    }
+
+    private void ReorderTracks(IReadOnlyList<int> order)
+    {
+        var oldTracks = Tracks.ToArray();
+        var oldLocks = LockedTracks.ToArray();
+        var oldAudio = AudioTracks.ToArray();
+        var map = new int[oldTracks.Length];
+        for (var i = 0; i < order.Count; i++) map[order[i]] = i;
+        Tracks = order.Select(i => oldTracks[i]).ToList();
+        LockedTracks = order.Select(i => oldLocks[i]).ToArray();
+        AudioTracks = order.Select(i => oldAudio[i]).ToArray();
+        foreach (var clip in Clips) clip.TrackIndex = map[clip.TrackIndex];
+    }
+
+    public void DeleteTrack(int index)
+    {
+        if (!TrackExists(index)) throw new ArgumentOutOfRangeException(nameof(index));
+        if (Tracks.Count(t => t.Kind == Tracks[index].Kind) <= 1)
+            throw new InvalidOperationException("Keep at least one video and one audio track.");
+        if (LockedTracks[index])
+            throw new InvalidOperationException("Unlock the track before deleting it.");
+        foreach (var clip in Clips.Where(c => c.TrackIndex == index).ToArray())
+            Clips.Remove(clip);
+        Tracks.RemoveAt(index);
+        LockedTracks = LockedTracks.Where((_, i) => i != index).ToArray();
+        AudioTracks = AudioTracks.Where((_, i) => i != index).ToArray();
+        foreach (var clip in Clips)
+            if (clip.TrackIndex > index) clip.TrackIndex--;
+    }
+
     public List<TimelineMarker> Markers => ActiveSequence.Markers;
     public AudioTrackSettings[] AudioTracks
     {
@@ -589,17 +701,17 @@ public sealed class EditorProject
     }
 
     /// <summary>
-    /// Insert a media asset into a specific video (0-2) or audio (3-4) track.
+    /// Insert a media asset into a specific video or audio track.
     /// A null start appends to that track; explicit starts preserve gaps and
     /// intentionally permit overlaps, which are edited in a later milestone.
     /// </summary>
     public TimelineClip AddToTimeline(MediaAsset asset, int track = 2, double? start = null)
     {
-        if (track is < 0 or > 4)
+        if (!TrackExists(track))
             throw new ArgumentOutOfRangeException(nameof(track));
         if (LockedTracks[track])
             throw new InvalidOperationException("Unlock the destination track before inserting media.");
-        var audioTrack = track >= 3;
+        var audioTrack = !IsVideoTrack(track);
         if (audioTrack ? !asset.HasAudio : !asset.HasVideo)
             throw new ArgumentException("The selected media has no compatible stream for this track.", nameof(asset));
         if (!double.IsFinite(asset.DurationSeconds) || asset.DurationSeconds <= 0)
@@ -633,14 +745,15 @@ public sealed class EditorProject
     /// </summary>
     public TimelineClip AddLinkedToTimeline(MediaAsset asset, int track = 2, double? start = null)
     {
-        if (track < 3 && asset.HasAudio && LockedTracks[track == 2 ? 4 : 3])
+        if (IsVideoTrack(track) && asset.HasAudio &&
+            LockedTracks[LinkedAudioTrackForVideo(track)])
             throw new InvalidOperationException("Unlock the linked audio track before inserting media.");
         var primary = AddToTimeline(asset, track, start);
-        if (track < 3 && asset.HasAudio)
+        if (IsVideoTrack(track) && asset.HasAudio)
         {
             var group = Guid.NewGuid().ToString("N");
             primary.LinkGroupId = group;
-            var audioTrack = track == 2 ? 4 : 3;
+            var audioTrack = LinkedAudioTrackForVideo(track);
             var audio = AddToTimeline(asset, audioTrack, primary.Start);
             audio.Duration = primary.Duration;
             audio.LinkGroupId = group;
@@ -651,7 +764,7 @@ public sealed class EditorProject
     public TimelineClip AddTitle(TitleGraphic graphic, int track = 0,
         double? start = null)
     {
-        if (track is < 0 or > 2)
+        if (!IsVideoTrack(track))
             throw new ArgumentOutOfRangeException(nameof(track));
         if (LockedTracks[track])
             throw new InvalidOperationException("Unlock the destination track before inserting a title.");

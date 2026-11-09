@@ -297,17 +297,19 @@ internal sealed class TimelineState
     public TimelineClipState[] Clips { get; }
     public string[] Selection { get; }
     public AudioTrackSettings[] AudioTracks { get; }
+    public TimelineTrack[] Tracks { get; }
     public MasterAudioSettings MasterAudio { get; }
     public bool[] LockedTracks { get; }
     public TimelineMarker[] Markers { get; }
 
     private TimelineState(TimelineClipState[] clips, string[] selection,
-        AudioTrackSettings[] audioTracks, MasterAudioSettings masterAudio,
-        bool[] lockedTracks, TimelineMarker[] markers)
+        AudioTrackSettings[] audioTracks, TimelineTrack[] tracks,
+        MasterAudioSettings masterAudio, bool[] lockedTracks, TimelineMarker[] markers)
     {
         Clips = clips;
         Selection = selection;
         AudioTracks = audioTracks;
+        Tracks = tracks;
         MasterAudio = masterAudio;
         LockedTracks = lockedTracks;
         Markers = markers;
@@ -315,12 +317,14 @@ internal sealed class TimelineState
 
     public static TimelineState Capture(EditorProject project, IEnumerable<string> selection) =>
         new(project.Clips.Select(TimelineClipState.Capture).ToArray(),
-            selection.ToArray(), project.AudioTracks.ToArray(), project.MasterAudio,
+            selection.ToArray(), project.AudioTracks.ToArray(),
+            project.Tracks.ToArray(), project.MasterAudio,
             project.LockedTracks.ToArray(), project.Markers.ToArray());
 
     public bool SameClips(TimelineState other) =>
         Clips.SequenceEqual(other.Clips) &&
         AudioTracks.SequenceEqual(other.AudioTracks) &&
+        Tracks.SequenceEqual(other.Tracks) &&
         MasterAudio == other.MasterAudio &&
         LockedTracks.SequenceEqual(other.LockedTracks) &&
         Markers.SequenceEqual(other.Markers);
@@ -329,6 +333,7 @@ internal sealed class TimelineState
     {
         project.Clips.Clear();
         foreach (var clip in Clips) project.Clips.Add(clip.Restore());
+        project.ActiveSequence.Tracks = Tracks.ToList();
         project.AudioTracks = AudioTracks.ToArray();
         project.MasterAudio = MasterAudio;
         project.LockedTracks = LockedTracks.ToArray();
