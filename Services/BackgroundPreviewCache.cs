@@ -126,7 +126,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
             token.ThrowIfCancellationRequested();
             try { planned[index] = Describe(sequence, index); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
-                or ArgumentException or InvalidOperationException)
+                or ArgumentException or InvalidOperationException or InvalidDataException
+                or NotSupportedException)
             {
                 // A broken source/effect is still reported by the live player.
                 // Do not block normal editing or the rest of the cache.
@@ -192,7 +193,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
-            or ArgumentException or InvalidOperationException)
+            or ArgumentException or InvalidOperationException or InvalidDataException
+            or NotSupportedException)
         {
             return false;
         }

@@ -124,7 +124,13 @@ public partial class MainWindow
         Timeline.InvalidateVisual();
         UpdateRenderCacheButton();
         RequestRenderCacheSchedule();
-        if (!_playingRequested) QueueStillPreview();
+        if (_playingRequested)
+        {
+            _activePlaybackGeneration = -1;
+            _compositePlayer.Stop();
+            PlayCurrentSegment();
+        }
+        else QueueStillPreview();
         SetStatus(_renderCache.Enabled
             ? "Background rendering enabled; completed previews are reused during play and scrub."
             : "Background rendering off; playback uses live FFmpeg composition.");
