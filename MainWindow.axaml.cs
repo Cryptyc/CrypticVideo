@@ -227,6 +227,7 @@ public partial class MainWindow : Window
             _effectRefreshCancellation?.Cancel();
             _maskTrackingCancellation?.Cancel();
             _stabilizationCancellation?.Cancel();
+            CloseMulticamMonitor();
             _mixerRefreshCancellation?.Cancel();
             _compositePlayer.Dispose();
             _renderCacheDebounce.Stop();
@@ -251,6 +252,7 @@ public partial class MainWindow : Window
 
     private void DetachProjectEvents(EditorProject project)
     {
+        CloseMulticamMonitor();
         project.Clips.CollectionChanged -= ProjectClipsChanged;
         project.Media.CollectionChanged -= ProjectMediaChanged;
     }

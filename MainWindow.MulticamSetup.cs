@@ -156,7 +156,8 @@ public partial class MainWindow
                 "Embedded SMPTE timecode",
                 "Audio waveform synchronisation"
             },
-            SelectedIndex = 2, HorizontalAlignment = HorizontalAlignment.Stretch
+            SelectedIndex = available.Take(2).All(source => source.HasAudio) ? 2 : 0,
+            HorizontalAlignment = HorizontalAlignment.Stretch
         };
         contents.Children.Add(new TextBlock
         {

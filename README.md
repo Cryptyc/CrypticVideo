@@ -2270,3 +2270,89 @@ files; switching/closing the project cancels active processing.
 6. Check prepared footage with embedded/linked audio, as well as a
    video-only source. After source relink or timestamp/size change,
    confirm that old cached footage is not reused.
+
+## Multicam editing (project format v12)
+
+A **multicam group** combines two to eight separately imported camera
+recordings into one editable angle stream. Open **Multicam → Create multicam
+edit…**, select the cameras, choose a synchronisation method, pick an audio
+master and destination video track, then create the group at the playhead.
+The original recordings are never rewritten or resampled by the multicam
+editor.
+
+**Sync options:**
+- **Audio waveform:** Decode the opening three minutes of each camera's audio
+  as a low-rate envelope and correlate it with the first camera to estimate
+  a shared synchronisation offset (within ±60 seconds). If camera sound is
+  missing or the correlation is ambiguous, the editor **rejects** the
+  match instead of silently choosing a random alignment.
+- **Embedded timecode:** Read the camera's SMPTE timecode tags using ffprobe,
+  with drop-frame accounting for 29.97/59.94 fps. Align recordings by the
+  latest start time, including near-midnight rollovers. Timecode must be
+  available on **every** chosen camera.
+- **Manual:** Enter, for each camera, the source position in seconds at
+  multicam time zero. Useful for independently recorded footage or for
+  footage with a visible clap but no compatible timecode/audio track.
+
+The resulting multicam video segment begins on the chosen video track;
+if a master audio source is selected, a separate **continuous audio clip**
+is inserted on the corresponding audio track. The group's usable duration
+is bounded by the available overlap across all angles. Video clips
+suppress their own embedded audio, avoiding duplicates and changes to the
+audio mix during an angle switch.
+
+Open **Multicam → Open multicam monitor…** to see up to eight camera
+thumbnails (using editing proxies when available). With the playhead over
+a multicam segment, click an angle or press **1–8** while the monitor is
+focused. This creates a **frame-aligned video cut** at the playhead; the
+clip following the cut changes to the chosen source with its correct
+synchronised source offset. Cuts work while paused or playing. During
+playback, the video decoder is replaced independently while the existing
+WaveOut audio device, audio mixer and master playback clock continue.
+If an angle lacks footage at the cut, that switch is disabled.
+
+Multicam cuts are **ordinary timeline clips**: trim, ripple, split, drag,
+copy/paste within the same sequence, attach masks/graphics, apply colour
+grades, use keyframes, and undo/redo angle changes. Every cut uses the
+normal FFmpeg preview/export graph; the project retains original media
+references. No proxies or prepared media are required for final export.
+Video and audio track management continues to work independently.
+
+Groups and cut membership persist in **project v12** on a per-sequence
+basis. Projects saved in earlier versions (1–11) remain loadable.
+Invalid camera IDs, missing source references, duplicate angle entries or
+clip-to-angle mismatches are rejected on load. The sync method and offsets
+remain saved even when the monitor is closed.
+
+### Manual multicam validation
+
+1. Import three cameras with a common clap and audio. Create a waveform-
+   synced multicam group; verify clip overlap, matching action frames,
+   and continuous single-source audio. Repeat with different timecodes
+   and manually supplied offsets, including a silent camera.
+2. Play the multicam clip and click cameras or press 1–3 at several times.
+   Verify continuous audio, visible angle changes, frame-accurate cut
+   positions, and no duplicate audio from camera switches.
+3. Pause on a cut, scrub across it, split, ripple-delete, trim and undo/redo.
+   Verify angle source offsets stay aligned after every edit. Switch to
+   another angle near the tail of the shortest camera recording.
+4. Combine the edited multicam segment with stacked effects, subtitles
+   (if present), graphics, dynamic tracks, masks and a nested sequence.
+   Compare preview with MP4 export at the same cut frames.
+5. Save/reopen a v12 project, then verify group names, offsets, selected
+   angle IDs and camera cuts. Open an older v11 project and ensure its
+   regular clips are unchanged.
+6. Switch sequences or close the project while sync analysis or angle
+   thumbnails are processing. Verify workers cancel safely and do not
+   mutate the new project.
+7. Try waveform sync without shared audio, missing timecodes, locked video/
+   audio destination tracks, more than eight cameras and camera media
+   that does not overlap. All should show clear errors.
+
+**Scope:** The multicam monitor previews source/proxy camera frames rather
+than simultaneous full-resolution, full-effects composites. This keeps
+up to eight angles responsive on normal editing hardware. Audio waveform
+sync analyses the opening three minutes and supports ±60 seconds of
+relative shift; complex recordings may need manual alignment. Multicam
+audio follows the selected dedicated master track; switching angles does
+not automatically switch the audio microphone.

@@ -251,6 +251,13 @@ public partial class MainWindow
             _project.PlayheadSeconds - current.Start;
         var bucket = (int)Math.Floor(Math.Max(0, commonTime) / 2);
         if (bucket == _multicamThumbnailBucket) return;
+        // Let slower multi-camera batches complete rather than repeatedly
+        // killing the last camera's decoder every two seconds. A large seek
+        // still takes priority over an obsolete batch.
+        if (_multicamThumbnailTask is { IsCompleted: false } &&
+            _multicamThumbnailBucket >= 0 &&
+            Math.Abs(bucket - _multicamThumbnailBucket) < 4)
+            return;
         _multicamThumbnailBucket = bucket;
         _multicamThumbnailCancel?.Cancel();
         var cancellation = new CancellationTokenSource();
