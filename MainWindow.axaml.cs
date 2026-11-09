@@ -1059,10 +1059,11 @@ public partial class MainWindow : Window
     {
         var asset = _mediaList?.SelectedItem as MediaAsset;
         if (asset is null) { SetStatus("Choose a media file in the bin first."); return; }
-        var track = asset.IsStillImage ? 0 : asset.HasVideo ? 2 : 3;
+        var track = asset.IsStillImage ? 0 :
+            asset.HasVideo ? _project.VideoTrackCount - 1 : _project.FirstAudioTrack;
         if (_project.LockedTracks[track] ||
-            (track < 3 && asset.HasAudio &&
-             _project.LockedTracks[track == 2 ? 4 : 3]))
+            (_project.IsVideoTrack(track) && asset.HasAudio &&
+             _project.LockedTracks[_project.LinkedAudioTrackForVideo(track)]))
         {
             SetStatus("Unlock the destination video/audio tracks before adding media.");
             return;
@@ -1874,8 +1875,8 @@ public partial class MainWindow : Window
         _inspectorBody.Text = clip is null
             ? "No selection\n\nChoose a clip in the timeline to adjust its video and audio properties."
             : clip.Title is not null
-            ? $"EDITABLE TITLE  {clip.Name}\nTRACK  {(clip.TrackIndex switch { 0 => "V3", 1 => "V2", _ => "V1" })}\nSTART {clip.Start:0.000}s  LENGTH {clip.Duration:0.000}s"
-            : $"SOURCE  {clip.Name}\nTRACK  {(clip.TrackIndex switch { 0 => "V3", 1 => "V2", 2 => "V1", 3 => "A2", _ => "A1" })}\n" +
+            ? $"EDITABLE TITLE  {clip.Name}\nTRACK  {_project.Tracks[clip.TrackIndex].Name}\nSTART {clip.Start:0.000}s  LENGTH {clip.Duration:0.000}s"
+            : $"SOURCE  {clip.Name}\nTRACK  {_project.Tracks[clip.TrackIndex].Name}\n" +
               $"START  {clip.Start:0.000}s   LENGTH  {clip.Duration:0.000}s";
 
         if (_titleEffectsSection is not null)
@@ -2172,10 +2173,7 @@ public partial class MainWindow : Window
     {
         CommitEdit();
         SeekTo(clip.Start);
-        var track = clip.TrackIndex switch
-        {
-            0 => "V3", 1 => "V2", 2 => "V1", 3 => "A2", _ => "A1"
-        };
+        var track = _project.Tracks[clip.TrackIndex].Name;
         SetStatus($"Added {clip.Name} to {track} at {clip.Start:0.000}s.");
     }
 

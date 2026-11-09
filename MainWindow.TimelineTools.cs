@@ -43,16 +43,13 @@ public partial class MainWindow
 
     private void ToggleTrackLock(int track, bool locked)
     {
-        if (track is < 0 or > 4) return;
+        if (!_project.TrackExists(track)) return;
         if (_project.LockedTracks[track] == locked) return;
         BeginEdit();
         _project.LockedTracks[track] = locked;
         CommitEdit();
         Timeline.Refresh();
-        var trackName = track switch
-        {
-            0 => "V3", 1 => "V2", 2 => "V1", 3 => "A2", _ => "A1"
-        };
+        var trackName = _project.Tracks[track].Name;
         SetStatus($"{trackName} {(locked ? "locked" : "unlocked")}. Linked edit operations cannot cross locked tracks.");
     }
 

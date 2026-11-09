@@ -217,9 +217,8 @@ public partial class MainWindow
             ItemsSource = available, SelectedIndex = 0,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
-        var labels = new[] { "V1 · Primary", "V2 · B-roll",
-            "V3 · Overlay", "A1 · Dialogue", "A2 · Music" };
-        var tracks = new[] { 2, 1, 0, 4, 3 };
+        var tracks = Enumerable.Range(0, _project.Tracks.Count).ToArray();
+        var labels = tracks.Select(index => _project.Tracks[index].Name).ToArray();
         var track = new ComboBox
         {
             ItemsSource = labels, SelectedIndex = 0,
