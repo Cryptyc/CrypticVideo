@@ -249,7 +249,10 @@ internal static class TimelinePreviewGraph
         bool hardwareDecoding = false, bool cudaCompositing = false)
     {
         var settings = new ExportSettings("preview.mp4", "mpeg4",
-            PreviewWidth, PreviewHeight, 1000);
+            PreviewWidth, PreviewHeight, 1000,
+            OutputColour: slice.ColourSettings?.WorkingSpace ??
+                VideoColourSpace.Rec709,
+            SdrPreview: true);
         // The final conversion belongs to the video graph, rather than the
         // output flags, so the rawvideo pipe receives tightly packed BGRA.
         var graph = TimelineRenderService.BuildFilterGraph(slice, settings,

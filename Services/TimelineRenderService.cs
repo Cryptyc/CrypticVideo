@@ -16,7 +16,8 @@ internal sealed record RenderClip(
     double AudioFadeLead = 0, double? AudioFadeOutAt = null,
     string? PreviewVideoPath = null, bool IsStillImage = false,
     RenderSequence? NestedSequence = null,
-    double MaskLocalStart = 0, ClipTimeRemap? Remap = null)
+    double MaskLocalStart = 0, ClipTimeRemap? Remap = null,
+    MediaColourInfo? ColourInfo = null)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
 }
@@ -31,7 +32,8 @@ internal sealed record RenderSequence(IReadOnlyList<RenderClip> Clips,
     MasterAudioSettings? MasterAudio = null,
     // Preview windows shift t=0; automation stays in absolute sequence time.
     double AudioAutomationStart = 0,
-    IReadOnlyList<TimelineTrack>? Tracks = null);
+    IReadOnlyList<TimelineTrack>? Tracks = null,
+    ColourManagementSettings? ColourSettings = null);
 
 internal sealed record ExportEncoder(string Name, string Label)
 {
@@ -42,7 +44,9 @@ internal sealed record ExportSettings(
     string Destination, string Encoder, int Width, int Height, int VideoBitrateKbps,
     int AudioBitrateKbps = 192,
     ExportVideoCodec Codec = ExportVideoCodec.H264,
-    ExportEncoderMode Mode = ExportEncoderMode.Manual);
+    ExportEncoderMode Mode = ExportEncoderMode.Manual,
+    VideoColourSpace OutputColour = VideoColourSpace.Rec709,
+    bool SdrPreview = false);
 
 internal sealed record ExportResult(string Encoder, bool UsedGpu, bool FellBack,
     bool CompatibilityCodec, bool UsedGpuCompositing = false);
@@ -193,7 +197,17 @@ internal static class TimelineRenderService
                     clip.VideoTransition, clip.VideoFadeIn, clip.VideoFadeOut,
                     clip.AudioTransition, clip.AudioFadeIn, clip.AudioFadeOut,
                     IsStillImage: still, NestedSequence: nested,
-                    Remap: clip.TimeRemap.DeepCopy()));
+                    Remap: clip.TimeRemap.DeepCopy(),
+                    ColourInfo: asset?.ColourInfo ??
+                        (nested is not null ? new MediaColourInfo(
+                            Detected: project.ColourSettings.WorkingSpace switch
+                            {
+                                VideoColourSpace.Rec2020Pq =>
+                                    SourceColourOverride.Rec2020Pq,
+                                VideoColourSpace.Rec2020Hlg =>
+                                    SourceColourOverride.Rec2020Hlg,
+                                _ => SourceColourOverride.Rec709
+                            }) : new MediaColourInfo())));
             }
 
             var duration = clips.Max(c => c.Start + c.Duration);
@@ -202,7 +216,8 @@ internal static class TimelineRenderService
                     "Timeline duration must be between 0 and 24 hours.");
             var render = new RenderSequence(clips.ToArray(), duration, project.FrameRate,
                 sequence.AudioTracks.ToArray(), sequence.MasterAudio,
-                Tracks: sequence.Tracks.ToArray());
+                Tracks: sequence.Tracks.ToArray(),
+                ColourSettings: project.ColourSettings);
             var sources = TimelineNestedGraph.LeafInputs(render);
             if (sources.Count > MaxInputs)
                 throw new InvalidOperationException(
@@ -268,6 +283,12 @@ internal static class TimelineRenderService
         if (settings.VideoBitrateKbps is < 500 or > 120000 ||
             settings.AudioBitrateKbps is < 64 or > 320)
             throw new ArgumentException("Video bitrate must be 0.5–120 Mbps and audio 64–320 kbps.");
+        if (!Enum.IsDefined(settings.OutputColour) ||
+            !ColourManagementSettings.IsValid(sequence.ColourSettings))
+            throw new ArgumentException("Invalid HDR output or working colour settings.");
+        if (settings.OutputColour != VideoColourSpace.Rec709 &&
+            settings.Codec != ExportVideoCodec.Hevc)
+            throw new ArgumentException("10-bit HDR output requires H.265/HEVC.");
         if (!Enum.IsDefined(settings.Mode) || !Enum.IsDefined(settings.Codec))
             throw new ArgumentException("Unsupported export codec or encoder selection mode.");
         if (settings.Mode == ExportEncoderMode.Manual &&
@@ -306,10 +327,16 @@ internal static class TimelineRenderService
             throw new ArgumentException("D3D11 hardware frames cannot be passed to CUDA compositing.");
         var output = new StringBuilder();
         var seconds = Number(sequence.DurationSeconds);
+        var colour = sequence.ColourSettings ?? new ColourManagementSettings();
+        var working = colour.WorkingSpace;
+        if (cudaCompositing && VideoColourManagement.Hdr(working))
+            throw new InvalidOperationException(
+                "10-bit HDR compositing uses the high precision software pipeline.");
         if (includeVideo)
         {
         output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds}," +
-            (cudaCompositing ? "format=yuv420p,hwupload[base0];" : "format=rgba[base0];"));
+            (cudaCompositing ? "format=yuv420p,hwupload[base0];" :
+                VideoColourManagement.CompositorBase(working)));
 
         // Lower video tracks behind upper video tracks. Later clips on the same
         // track are drawn after earlier clips, matching the preview priority.
@@ -344,7 +371,9 @@ internal static class TimelineRenderService
             if (hardwareVideo) output.Append("hwdownload,format=nv12|p010le,");
             output.Append(TimeRemapFilterBuilder.Video(clip,
                 sequence.FramesPerSecond));
-            output.Append($"scale={settings.Width}:{settings.Height}:force_original_aspect_ratio=decrease,setsar=1,format=rgba");
+            output.Append(VideoColourManagement.Input(clip, colour));
+            output.Append($"scale={settings.Width}:{settings.Height}:force_original_aspect_ratio=decrease,setsar=1,format=" +
+                VideoColourManagement.ClipFormat(working));
             var effectsMasks = clip.Effects.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
             if (effectsMasks.Length > 0)
@@ -410,13 +439,14 @@ internal static class TimelineRenderService
                 (cudaCompositing ? "overlay_cuda=" : "overlay="));
             output.Append($"x=(W-w)/2+(({x})*{Number(scale)}):");
             output.Append($"y=(H-h)/2+(({y})*{Number(scale)}):");
-            output.Append(cudaCompositing
-                ? $"eval=frame:repeatlast=0:eof_action=pass[base{layer + 1}];"
-                : $"eval=frame:format=auto:repeatlast=0:eof_action=pass[base{layer + 1}];");
+            output.Append(VideoColourManagement.OverlayOptions(working, cudaCompositing) +
+                $"[base{layer + 1}];");
         }
-        output.Append(cudaCompositing
-            ? $"[base{sorted.Length}]hwdownload,format=yuv420p[vout];"
-            : $"[base{sorted.Length}]format=yuv420p[vout];");
+        var outputProfile = settings.SdrPreview ?
+            VideoColourSpace.Rec709 : settings.OutputColour;
+        output.Append($"[base{sorted.Length}]");
+        if (cudaCompositing) output.Append("hwdownload,format=yuv420p,");
+        output.Append(VideoColourManagement.Final(working, outputProfile, colour));
         }
 
         if (includeAudio)
@@ -572,7 +602,8 @@ internal static class TimelineRenderService
                 progress?.Report(new RenderProgress(0,
                     $"Checking {candidate.Label} on this machine…"));
                 var probe = await ExportProfiles.ProbeAsync(candidate.Name,
-                    settings.Width, settings.Height, settings.VideoBitrateKbps, token);
+                    settings.Width, settings.Height, settings.VideoBitrateKbps, token,
+                    tenBit: settings.OutputColour != VideoColourSpace.Rec709);
                 if (!probe.Success)
                 {
                     lastFailure = $"{candidate.Name}: {probe.Reason}";
@@ -591,7 +622,8 @@ internal static class TimelineRenderService
                 // CUDA filter error must not force a different codec or
                 // erase an existing export: retry this encoder on the proven
                 // CPU graph before moving to the next encoder candidate.
-                var useCuda = ExportProfiles.IsGpu(candidate.Name) &&
+                var useCuda = settings.OutputColour == VideoColourSpace.Rec709 &&
+                    ExportProfiles.IsGpu(candidate.Name) &&
                     GpuCompositingSupport.CanTry(sequence);
                 var compositedOnCuda = false;
                 var compositorFellBack = false;
@@ -719,11 +751,33 @@ internal static class TimelineRenderService
 
             foreach (var arg in new[] { "-c:v", settings.Encoder,
                 "-b:v", settings.VideoBitrateKbps.ToString(CultureInfo.InvariantCulture) + "k",
-                "-pix_fmt", "yuv420p", "-r", sequence.FramesPerSecond.ToString(),
+                "-pix_fmt", settings.OutputColour == VideoColourSpace.Rec709
+                    ? "yuv420p" : "yuv420p10le",
+                "-r", sequence.FramesPerSecond.ToString(),
                 // A two-second GOP permits reasonable seeking and upload playback.
                 "-g", (sequence.FramesPerSecond * 2).ToString(CultureInfo.InvariantCulture),
                 "-t", Number(sequence.DurationSeconds) })
                 info.ArgumentList.Add(arg);
+            // Explicit encoded signalling. These tags describe the output
+            // created by the graph, not the input clips. Hardware encoders
+            // also receive colour tags and 10-bit pixel format.
+            var profile = settings.OutputColour;
+            foreach (var arg in new[] { "-color_primaries",
+                VideoColourManagement.PrimariesTag(profile),
+                "-color_trc", VideoColourManagement.TransferTag(profile),
+                "-colorspace", VideoColourManagement.MatrixTag(profile),
+                "-color_range", "tv" })
+                info.ArgumentList.Add(arg);
+            if (profile == VideoColourSpace.Rec2020Pq &&
+                settings.Encoder == "libx265")
+            {
+                var hdr = sequence.ColourSettings ?? new ColourManagementSettings();
+                // These are user-declared MaxCLL/MaxFALL values, not an
+                // automatically measured peak or a fabricated master display.
+                info.ArgumentList.Add("-x265-params");
+                info.ArgumentList.Add("hdr10=1:max-cll=" +
+                    hdr.ExportMaxCll + "," + hdr.ExportMaxFall);
+            }
             if (settings.Encoder == "libx265" ||
                 settings.Encoder.StartsWith("hevc_", StringComparison.Ordinal))
             {

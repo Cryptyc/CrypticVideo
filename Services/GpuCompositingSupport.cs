@@ -16,6 +16,8 @@ internal static class GpuCompositingSupport
 
     public static bool CanTry(RenderSequence sequence) =>
         OperatingSystem.IsWindows() &&
+        (sequence.ColourSettings?.WorkingSpace ?? Models.VideoColourSpace.Rec709) ==
+            Models.VideoColourSpace.Rec709 &&
         Volatile.Read(ref _unavailable) == 0 &&
         // A single video layer does not need a compositor at all.
         sequence.Clips.Count(c => !c.IsAudio) >= 2 &&
