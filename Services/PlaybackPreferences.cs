@@ -3,10 +3,10 @@ using System.Text.Json;
 namespace CrypticVideo.Services;
 
 /// <summary>
-/// Auto uses Windows Direct3D 11 video decoding when the source and GPU support
-/// it; Software bypasses hardware decoding. The FFmpeg filter/output remains
-/// CPU-readable BGRA for Avalonia's current preview control. In Auto mode,
-/// multi-layer sequences first attempt CUDA GPU compositing on supported GPUs.
+/// Auto tries NVIDIA CUDA blending for eligible multi-layer composites, and
+/// otherwise Windows D3D11VA decoding when the source and GPU support it.
+/// Software bypasses both GPU paths. FFmpeg's preview output remains
+/// CPU-readable BGRA for Avalonia's current preview control.
 /// </summary>
 internal enum PreviewDecodeMode
 {

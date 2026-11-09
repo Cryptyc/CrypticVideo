@@ -41,7 +41,7 @@ internal sealed record ExportSettings(
     ExportEncoderMode Mode = ExportEncoderMode.Manual);
 
 internal sealed record ExportResult(string Encoder, bool UsedGpu, bool FellBack,
-    bool CompatibilityCodec);
+    bool CompatibilityCodec, bool UsedGpuCompositing = false);
 
 internal sealed record RenderProgress(double Fraction, string Detail);
 
@@ -526,6 +526,8 @@ internal static class TimelineRenderService
                 // CPU graph before moving to the next encoder candidate.
                 var useCuda = ExportProfiles.IsGpu(candidate.Name) &&
                     GpuCompositingSupport.CanTry(sequence);
+                var compositedOnCuda = false;
+                var compositorFellBack = false;
                 if (useCuda)
                 {
                     try
@@ -535,11 +537,13 @@ internal static class TimelineRenderService
                         await RenderAttemptAsync(sequence,
                             settings with { Encoder = candidate.Name }, progress, token,
                             cudaCompositing: true);
+                        compositedOnCuda = true;
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (Exception ex) when (!token.IsCancellationRequested)
                     {
                         GpuCompositingSupport.MarkUnavailable();
+                        compositorFellBack = true;
                         progress?.Report(new RenderProgress(0,
                             "CUDA compositing unavailable (" + ex.Message +
                             "). Retrying CPU compositing with the same encoder…"));
@@ -552,8 +556,9 @@ internal static class TimelineRenderService
                         settings with { Encoder = candidate.Name }, progress, token);
                 return new ExportResult(candidate.Name,
                     ExportProfiles.IsGpu(candidate.Name),
-                    index != 0,
-                    ExportProfiles.IsCompatibilityFallback(candidate.Name));
+                    index != 0 || compositorFellBack,
+                    ExportProfiles.IsCompatibilityFallback(candidate.Name),
+                    compositedOnCuda);
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex) when (settings.Mode != ExportEncoderMode.Manual &&

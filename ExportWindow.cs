@@ -512,6 +512,8 @@ internal sealed class ExportWindow : Window
             var detail = result.UsedGpu ? "GPU encoding" :
                 result.CompatibilityCodec ? "MPEG-4 compatibility encoding" :
                 "software/system encoding";
+            detail += result.UsedGpuCompositing
+                ? ", CUDA GPU layer compositing" : ", CPU layer compositing";
             _progressText.Text = $"Export complete: {destination} " +
                 $"({result.Encoder}, {detail}" +
                 (result.FellBack ? ", fallback used" : "") + ").";

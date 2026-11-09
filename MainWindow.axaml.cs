@@ -2476,7 +2476,7 @@ public partial class MainWindow : Window
         else if (backend == VideoDecodeBackend.Direct3D11)
         {
             if (_viewerDetail is not null)
-                _viewerDetail.Text = "Composite • D3D11 decode • audio-synced 30 FPS";
+                _viewerDetail.Text = "Composite • D3D11 decode • CPU layers • 30 FPS";
             SetStatus("Live composite: D3D11VA video decode and FFmpeg software compositing with mixed audio.");
         }
         else

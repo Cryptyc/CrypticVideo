@@ -1,8 +1,9 @@
 # CrypticVideo — dedicated audio workspace milestone 0.25.0
 
 Windows-focused video-editor shell built in C# / Avalonia 11.3.22 (.NET 8).
-The preview monitor supports optional GPU-assisted video decoding through FFmpeg
-D3D11VA on Windows, with automatic software fallback and clip-local animated effects.
+The preview monitor supports GPU compositing of overlapping video layers
+through FFmpeg CUDA on supported NVIDIA hardware, plus optional D3D11VA
+video decoding, with automatic CPU fallbacks and clip-local animated effects.
 The preview now composites V1–V3 video layers and mixes A1/A2 audio in realtime,
 with individual track processing and a master stereo bus; project saving, linked editing,
 filmstrips, waveforms, full MP4 export and lightweight proxies are supported.
@@ -570,7 +571,7 @@ after the original clip volume, before fades and the track/master mixer.
 
 This release optimizes the **existing FFmpeg composite preview pipeline**;
 it does not change the final export renderer, project format, visual effects
-or colour grading, and does not introduce a new GPU compositing engine.
+or colour grading; the separate CUDA compositing milestone adds GPU blending.
 
 ### Stream-aware FFmpeg inputs
 
@@ -1375,10 +1376,10 @@ use the same FFmpeg filter-graph construction as MP4 export:
 - **Transitions on seek:** When entering the middle of a fade, bounded
   source-frame/PCM pre-roll preserves its fade phase. Keyframe interpolation
   resumes at the value for the original clip time.
-- **GPU setting:** GPU Auto attempts D3D11VA **video decoding** for video
-  inputs, retrying the complete video composition in software if a codec or
-  driver does not support GPU frames. Compositing, colour/effect filters and
-  PCM audio mixing are still CPU-based; this is **not a zero-copy GPU mixer**.
+- **GPU setting:** GPU Auto first tries CUDA GPU **layer compositing** for
+  non-nested timelines with multiple video layers, then D3D11VA **video
+  decoding** if eligible, with CPU fallback. Colour/effect filters and audio
+  mixing remain CPU-based; GPU blending is not an end-to-end zero-copy renderer.
 
 The audio PCM and video frame clocks are coordinated on each preview-window
 start, but this implementation is not sample-accurate professional A/V sync.
@@ -1639,20 +1640,21 @@ graphics cards. It uses the same bundled FFmpeg binaries as before.
   preview transport bar and the preference is saved globally in
   `%LOCALAPPDATA%\CrypticVideo\playback-settings.json`, independent of
   .crypticvideo project files.
-- The monitor footer and status bar identify **D3D11VA GPU** or **Software**
-  after the first successfully decoded frame. The setting says "Auto" until
-  a decoder actually supplies frames.
+- The monitor footer and status bar distinguish **CUDA GPU compositing**,
+  **D3D11VA GPU decode**, and **Software**, only after a frame is produced.
+  The setting says "Auto" until the active backend is known.
 - Frame buffers are reused via `ArrayPool`; late frames may be skipped to
   keep the preview responsive instead of queueing stale UI pictures.
 
-**Important scope:** GPU acceleration currently applies to **video decoding**.
-FFmpeg downloads frames to system memory so Avalonia can draw them through its
-existing `WriteableBitmap`. Scaling, effects and compositing are not a
-zero-copy GPU pipeline, and this milestone does not provide multi-track
-compositing, GPU-rendered effects, or hardware video export. Depending on GPU,
-codec and source resolution, this can be faster or slower than software decode;
-use **GPU: Off** to compare on your machine. Audio remains CPU decoded and
-played via NAudio.
+**Current scope:** GPU Auto tries CUDA GPU multi-track blending on NVIDIA
+hardware or D3D11VA-assisted decoding for supported single-layer sources.
+Most filters/transformations are still evaluated on the CPU; completed layers
+are uploaded to the GPU for alpha-aware compositing. FFmpeg downloads the
+finished video to system memory for Avalonia's `WriteableBitmap`.
+GPU-accelerated encoding is separately controlled in the export dialog.
+This is not a zero-copy compositor. Depending on the GPU, codec and media,
+upload/readback can outweigh blending gains; compare with **GPU: Off**.
+Audio remains CPU decoded and played via NAudio.
 
 ### Manual Windows GPU validation
 
@@ -1924,8 +1926,8 @@ not sample-accurate synchronized editing playback.
   video frame queue and buffered PCM output. It keeps the same soundcard
   stream and output-device clock as those windows change, rather than
   stopping and reopening playback at the 60-second boundary. Seeking and
-  editing effects still restart the render snapshot; this is not a zero-copy
-  GPU compositor.
+  editing effects still restart the render snapshot; CUDA blending may be
+  accelerated but decoding/effects/presentation are not zero-copy.
 - Video presentation is scheduled against WaveOut's played-byte position
   (48 kHz stereo PCM) when an audio device is available, with a stopwatch
   fallback for video-only playback. Audio/video synchronisation is still
@@ -1938,9 +1940,10 @@ not sample-accurate synchronized editing playback.
   running native decoder and advanced caching should replace this later.
 - Timeline thumbnails and waveforms are generated asynchronously; previews may
   initially be empty during decoding and use a bounded in-memory cache.
-- Zero-copy GPU compositing, background full-composite pre-rendering,
-  and fully state-preserving audio filters across decoder window boundaries
-  remain future performance milestones. Source proxies are available
+- Zero-copy GPU compositing (without per-layer GPU upload/download),
+  background full-composite pre-rendering, and fully state-preserving audio
+  filters across decoder window boundaries remain future performance milestones.
+  Source proxies are available
   for high-resolution footage.
 
 ## Verification
@@ -2004,3 +2007,60 @@ Masks are image-space, translation-only shapes; tracking does not estimate
 rotation, scale, occlusion or depth. Inspect the track around cuts and fast
 motion. Complex masks use FFmpeg's software alpha expression processing, so
 high-resolution preview/export can be slower than unmasked clips.
+
+
+## CUDA GPU-accelerated compositing (GPU Auto)
+
+**Available on Windows with a supported NVIDIA GPU and FFmpeg containing
+the CUDA overlay filter.** Unlike D3D11VA decoding, this path uploads the
+processed video layers to one shared CUDA device and blends them with
+`overlay_cuda`. Both realtime preview and GPU-encoder MP4 export use the
+same FFmpeg graph, preserving timeline layer order, per-clip positioning,
+animated transforms, opacity, fade transitions, masks, and effects.
+
+The per-clip transforms, colour correction, effect stack and masks run before
+GPU upload. The rendered composition is downloaded as YUV420 for export (or
+converted to BGRA for the Avalonia preview). CPU audio mixing is unchanged.
+This is **GPU blending, not a GPU effects engine**.
+
+**Selection/fallback:** The preview monitor's **GPU: Auto** tries CUDA blending
+for sequences with two or more video clips in the preview window. For single
+video layers, ineligible sequences, or failed CUDA starts, it attempts D3D11VA
+decoding when appropriate, then falls back to CPU decoding/compositing. Once a
+CUDA failure is observed, subsequent windows skip that backend until GPU Auto
+is explicitly re-enabled. Nested sequences continue to use CPU compositing.
+**GPU: Off** always uses the software preview renderer.
+
+For export, the **Automatic/GPU Only** encoder workflows try CUDA compositing
+when an eligible multi-layer sequence uses a hardware encoder. If the CUDA
+filter/device is unavailable, the app retries CPU compositing with the **same
+encoder** before trying another encoder. **Software Only** exports never
+activate CUDA. The export status explicitly distinguishes GPU **encoding**
+from GPU **layer compositing** and reports a fallback when used.
+
+### Manual GPU compositing verification
+
+1. On a supported NVIDIA/Windows machine, put overlapping V1, V2 and V3
+   clips on the timeline. Enable **GPU: Auto**, play and scrub. Check the
+   monitor footer reports **CUDA GPU layers**, not just D3D11 decoding.
+2. Add an animated Position X/Y track, a dissolve, opacity adjustment, mask,
+   colour look and blurred stacked effect. Compare the resulting frames with
+   **GPU: Off**, including during overlapping and non-overlapping intervals.
+3. Repeat with a proxy source, a still image overlay, and a title. These
+   should remain alpha-composited and visibly positioned the same way.
+4. Disconnect the NVIDIA GPU or test a device/FFmpeg build lacking CUDA.
+   Playback and seeks must recover with D3D11VA or software; retry by toggling
+   GPU Off/Auto.
+5. Export with a supported GPU encoder and compare with **Software Only**.
+   Confirm GPU compositing is reported only when it actually succeeded.
+6. Repeat with a nested sequence. It should use the existing CPU composite,
+   not an unsupported nested CUDA graph.
+7. Cancel a GPU export and verify that no incomplete destination replaces
+   the previous MP4. Check audio sync and the output duration.
+
+**Known limitation:** CUDA compositing requires a CUDA-capable NVIDIA device.
+Intel/AMD hardware encoders still work, but their layer compositing remains
+CPU-based unless a compatible CUDA GPU is also available. Image transfer
+costs can make a simple two-layer 720p preview slower, so the gain is
+workload-dependent. Full zero-copy GPU decoding, effects and presentation
+remain future work.
