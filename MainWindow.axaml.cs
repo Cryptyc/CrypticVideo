@@ -227,6 +227,7 @@ public partial class MainWindow : Window
             _effectRefreshCancellation?.Cancel();
             _maskTrackingCancellation?.Cancel();
             _stabilizationCancellation?.Cancel();
+            CancelKeyColorPicker();
             CloseMulticamMonitor();
             _mixerRefreshCancellation?.Cancel();
             _compositePlayer.Dispose();
@@ -1134,6 +1135,9 @@ public partial class MainWindow : Window
         _maskOverlay = new MaskOverlay();
         ConfigureMaskOverlay();
         previewSurface.Children.Add(_maskOverlay);
+        _keyColorPicker = new KeyColorPickerOverlay();
+        _keyColorPicker.Picked += (x, y) => _ = SampleKeyColorAsync(x, y);
+        previewSurface.Children.Add(_keyColorPicker);
         var preview = new Border
         {
             Background = Brush.Parse("#080A0E"), Margin = new Thickness(12, 12, 12, 0),
