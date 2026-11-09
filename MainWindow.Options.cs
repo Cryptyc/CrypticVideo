@@ -25,6 +25,10 @@ public partial class MainWindow
         var thumbnailsChanged = updated.Thumbnails != _editorSettings.Thumbnails;
         _editorSettings = updated;
         Timeline.ThumbnailMode = updated.Thumbnails;
+        _renderCache.Configure(updated.BackgroundRenderEnabled,
+            updated.RenderCacheMegabytes);
+        UpdateRenderCacheButton();
+        RequestRenderCacheSchedule();
         if (thumbnailsChanged)
         {
             // Discard queued filmstrip decodes immediately. Otherwise they

@@ -79,6 +79,11 @@ public partial class MainWindow : Window
     private readonly FfmpegTimelinePreviewPlayer _compositePlayer = new();
     private readonly ProxyMediaService _proxies = new();
     private readonly CompositeStillCache _stillCache = new();
+    private readonly BackgroundPreviewCache _renderCache = new();
+    private readonly DispatcherTimer _renderCacheDebounce = new()
+        { Interval = TimeSpan.FromMilliseconds(320) };
+    private Button? _renderCacheButton;
+    private int _lastCachePlaybackTile = -1;
     private ProxyMode _proxyMode = ProxyMode.Auto;
     private Button? _proxyButton;
     private Button? _rebuildProxyButton;
@@ -106,6 +111,7 @@ public partial class MainWindow : Window
         InitializeComponent();
         _editorSettings = EditorPreferences.Load();
         Timeline.ThumbnailMode = _editorSettings.Thumbnails;
+        InitializeRenderCache();
         _decodeMode = PlaybackPreferences.Load();
         _proxyMode = ProxyPreferences.Load();
         _proxies.SetEnabled(_proxyMode == ProxyMode.Auto);
@@ -117,6 +123,7 @@ public partial class MainWindow : Window
             if (progress.State == ProxyState.Ready)
             {
                 _stillCache.Clear();
+                RequestRenderCacheSchedule();
                 Timeline.InvalidateVisual(); // Filmstrips switch source path too.
                 if (!_playingRequested) QueueStillPreview();
                 SetStatus($"Editing proxy ready: {progress.Name}. Future preview seeks use it.");
@@ -221,6 +228,8 @@ public partial class MainWindow : Window
             _maskTrackingCancellation?.Cancel();
             _mixerRefreshCancellation?.Cancel();
             _compositePlayer.Dispose();
+            _renderCacheDebounce.Stop();
+            _renderCache.Dispose();
             _proxies.Dispose();
             _stillCache.Clear();
             _timelineMediaCache.Dispose();
@@ -265,6 +274,7 @@ public partial class MainWindow : Window
         _revision++;
         _dirty = true;
         UpdateProjectTitle();
+        RequestRenderCacheSchedule();
     }
 
     private void UpdateProjectTitle()
@@ -451,6 +461,7 @@ public partial class MainWindow : Window
             DetachProjectEvents(_project);
             _project = loaded;
             _stillCache.Clear();
+            _renderCache.ResetProject();
             _videoScopes?.Reset();
             _lastScopeFrame = -1;
             ResetAudioWorkspaceTelemetry();
@@ -478,6 +489,7 @@ public partial class MainWindow : Window
             QueueStillPreview();
         }
         finally { _loadingProject = false; }
+        RequestRenderCacheSchedule();
     }
 
     private async Task TryRecoverUntitledAsync()
@@ -1131,6 +1143,12 @@ public partial class MainWindow : Window
         ToolTip.SetTip(_rebuildProxyButton,
             "Cancel background jobs, clear cached proxy videos, and regenerate eligible project media.");
         UpdateProxyButton();
+        _renderCacheButton = new Button { Classes = { "ghost" },
+            FontSize = 11, MinWidth = 92 };
+        _renderCacheButton.Click += ToggleRenderCache_Click;
+        ToolTip.SetTip(_renderCacheButton,
+            "Automatically render nearby six-second previews. Green ruler bars are ready; amber is rendering.");
+        UpdateRenderCacheButton();
         var previewSettings = new StackPanel
         {
             Orientation = Orientation.Horizontal, Spacing = 4,
@@ -1139,6 +1157,7 @@ public partial class MainWindow : Window
         previewSettings.Children.Add(_gpuDecodeButton);
         previewSettings.Children.Add(_proxyButton);
         previewSettings.Children.Add(_rebuildProxyButton);
+        previewSettings.Children.Add(_renderCacheButton);
         Grid.SetColumn(back, 1); Grid.SetColumn(play, 2); Grid.SetColumn(next, 3);
         transport.Children.Add(previewSettings);
         transport.Children.Add(back); transport.Children.Add(play); transport.Children.Add(next);
@@ -2329,6 +2348,7 @@ public partial class MainWindow : Window
         if (_proxyMode == ProxyMode.Auto) _proxies.Queue(_project.Media);
         UpdateProxyButton();
         _stillCache.Clear();
+        RequestRenderCacheSchedule();
         Timeline.InvalidateVisual();
         try { ProxyPreferences.Save(_proxyMode); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -2380,6 +2400,7 @@ public partial class MainWindow : Window
     {
         if (!_playingRequested || _closing) return;
         _seekCancellation?.Cancel();
+        RequestRenderCacheSchedule();
         try
         {
             // The exact same graph feeds live preview and MP4 export. It
@@ -2559,6 +2580,7 @@ public partial class MainWindow : Window
                 _lastPlaybackUiFrame = frameNumber;
                 UpdateTimecode();
                 Timeline.Refresh();
+                OnRenderCachePlaybackFrame(frame.TimelineTime);
             }
         }
     }
@@ -2566,6 +2588,7 @@ public partial class MainWindow : Window
     private void QueueStillPreview()
     {
         if (_playingRequested || _closing) return;
+        RequestRenderCacheSchedule();
         if (_project.Clips.Count == 0)
         {
             _videoScopes?.Reset();
@@ -2682,7 +2705,7 @@ public partial class MainWindow : Window
                             DisplayFrame(new PreviewFrame(-1, pixels,
                                 frameNumber / (double)_project.FrameRate));
                     }).GetTask();
-                }, token);
+                }, token, _renderCache);
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)

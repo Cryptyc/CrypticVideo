@@ -215,6 +215,18 @@ internal sealed class BackgroundPreviewCache : IDisposable
         NotifyChanged();
     }
 
+    public void ResetProject()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _pending.Clear();
+            _known.Clear();
+            _activeCancellation?.Cancel();
+        }
+        NotifyChanged();
+    }
+
     public async Task ClearAsync()
     {
         Task? active;

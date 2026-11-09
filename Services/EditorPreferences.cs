@@ -23,7 +23,9 @@ internal enum ExportEncodingPreference
 
 internal sealed record EditorSettings(
     TimelineThumbnailMode Thumbnails = TimelineThumbnailMode.FirstFrame,
-    ExportEncodingPreference ExportEncoding = ExportEncodingPreference.HardwarePreferred);
+    ExportEncodingPreference ExportEncoding = ExportEncodingPreference.HardwarePreferred,
+    bool BackgroundRenderEnabled = true,
+    int RenderCacheMegabytes = 2048);
 
 /// <summary>
 /// User-wide settings (not properties of the open video project). Invalid
@@ -57,7 +59,15 @@ internal static class EditorPreferences
                 Enum.TryParse<ExportEncodingPreference>(encoding.GetString(), true, out var parsedEncoding) &&
                 Enum.IsDefined(parsedEncoding))
                 export = parsedEncoding;
-            return new EditorSettings(thumbnails, export);
+            var enabled = defaults.BackgroundRenderEnabled;
+            var megabytes = defaults.RenderCacheMegabytes;
+            if (root.TryGetProperty("backgroundRenderEnabled", out var cacheEnabled) &&
+                cacheEnabled.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                enabled = cacheEnabled.GetBoolean();
+            if (root.TryGetProperty("renderCacheMegabytes", out var size) &&
+                size.TryGetInt32(out var mb) && mb is 512 or 2048 or 8192)
+                megabytes = mb;
+            return new EditorSettings(thumbnails, export, enabled, megabytes);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
@@ -72,7 +82,9 @@ internal static class EditorPreferences
         File.WriteAllText(path, JsonSerializer.Serialize(new
         {
             timelineThumbnails = settings.Thumbnails.ToString(),
-            exportEncoding = settings.ExportEncoding.ToString()
+            exportEncoding = settings.ExportEncoding.ToString(),
+            backgroundRenderEnabled = settings.BackgroundRenderEnabled,
+            renderCacheMegabytes = settings.RenderCacheMegabytes
         }, new JsonSerializerOptions { WriteIndented = true }));
     }
 }

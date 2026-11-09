@@ -13,7 +13,7 @@ internal sealed class OptionsWindow : Window
     {
         Title = "Options — CrypticVideo";
         Width = 520;
-        Height = 380;
+        Height = 535;
         MinWidth = 430;
         CanResize = false;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -40,11 +40,27 @@ internal sealed class OptionsWindow : Window
             SelectedIndex = (int)initial.ExportEncoding,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
+        var renderCache = new CheckBox
+        {
+            Content = "Enable automatic background preview rendering",
+            IsChecked = initial.BackgroundRenderEnabled
+        };
+        var cacheLimit = new ComboBox
+        {
+            ItemsSource = new[] { "512 MB", "2 GB (recommended)", "8 GB" },
+            SelectedIndex = initial.RenderCacheMegabytes switch
+            {
+                512 => 0, 8192 => 2, _ => 1
+            },
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
         var save = new Button { Content = "Save options", MinWidth = 110 };
         var cancel = new Button { Content = "Cancel", MinWidth = 90 };
         save.Click += (_, _) => Close(new EditorSettings(
             (TimelineThumbnailMode)thumbnails.SelectedIndex,
-            (ExportEncodingPreference)encoding.SelectedIndex));
+            (ExportEncodingPreference)encoding.SelectedIndex,
+            renderCache.IsChecked == true,
+            cacheLimit.SelectedIndex switch { 0 => 512, 2 => 8192, _ => 2048 }));
         cancel.Click += (_, _) => Close(null);
 
         var buttons = new StackPanel
@@ -87,6 +103,27 @@ internal sealed class OptionsWindow : Window
                     Text = "Hardware mode checks your GPU and falls back to software if " +
                            "needed. Software mode never requests GPU encoding. " +
                            "You can override either choice for an individual export.",
+                    TextWrapping = TextWrapping.Wrap, FontSize = 11,
+                    Foreground = Brush.Parse("#9DA8BA")
+                },
+                new TextBlock
+                {
+                    Text = "BACKGROUND RENDERING & PREVIEW CACHE", FontSize = 11,
+                    FontWeight = FontWeight.Bold, Margin = new Thickness(0, 7, 0, 0),
+                    Foreground = Brush.Parse("#A5BFF2")
+                },
+                renderCache,
+                new TextBlock
+                {
+                    Text = "Cache disk space limit", FontSize = 11,
+                    Foreground = Brush.Parse("#AABDD8")
+                },
+                cacheLimit,
+                new TextBlock
+                {
+                    Text = "Lossless rendered sections are cached near the playhead. " +
+                           "Only sections whose sources or visual effects change are rerendered. " +
+                           "Use Options → Clear preview render cache to free disk space.",
                     TextWrapping = TextWrapping.Wrap, FontSize = 11,
                     Foreground = Brush.Parse("#9DA8BA")
                 },
