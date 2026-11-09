@@ -55,6 +55,7 @@ public partial class MainWindow
             Foreground = Brush.Parse("#B5C7DF"), FontSize = 11
         };
         body.Children.Add(_workspaceGradeHint);
+        body.Children.Add(BuildHdrColourPanel());
 
         var look = new ComboBox { ItemsSource = Enum.GetNames<ColorLook>(), MinWidth = 128 };
         _workspaceLookPicker = look;
@@ -420,6 +421,7 @@ public partial class MainWindow
 
     private void SyncColorWorkspaceControls(TimelineClip? selected)
     {
+        SyncHdrControls();
         if (_workspaceLookPicker is null) return;
         var clip = selected is { IsAudio: false, Title: null } ? selected : null;
         var grade = clip?.Grade ?? new ColorGrade();

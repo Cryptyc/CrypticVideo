@@ -467,6 +467,7 @@ public partial class MainWindow : Window
             DetachProjectEvents(_project);
             _project = loaded;
             _stillCache.Clear();
+            SyncHdrControls();
             _stabilizationCancellation?.Cancel();
             CancelRenderCachePlanning();
             _renderCache.ResetProject();
