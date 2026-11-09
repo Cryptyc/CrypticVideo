@@ -239,15 +239,23 @@ internal static class TimelinePreviewGraph
         return result.ToArray();
     }
 
-    public static string VideoFilter(RenderSequence slice, bool hardwareDecoding = false)
+    public static string VideoFilter(RenderSequence slice,
+        bool hardwareDecoding = false, bool cudaCompositing = false)
     {
         var settings = new ExportSettings("preview.mp4", "mpeg4",
             PreviewWidth, PreviewHeight, 1000);
         // The final conversion belongs to the video graph, rather than the
         // output flags, so the rawvideo pipe receives tightly packed BGRA.
-        return TimelineRenderService.BuildFilterGraph(slice, settings,
-            includeAudio: false, hardwareVideo: hardwareDecoding)
-            .Replace("format=yuv420p[vout]", "format=bgra[vout]",
+        var graph = TimelineRenderService.BuildFilterGraph(slice, settings,
+            includeAudio: false, hardwareVideo: hardwareDecoding,
+            cudaCompositing: cudaCompositing);
+        // CUDA hwdownload must first negotiate a supported software pixel
+        // format; the subsequent CPU conversion yields Avalonia's packed BGRA.
+        return cudaCompositing
+            ? graph.Replace("hwdownload,format=yuv420p[vout]",
+                "hwdownload,format=yuv420p,format=bgra[vout]",
+                StringComparison.Ordinal)
+            : graph.Replace("format=yuv420p[vout]", "format=bgra[vout]",
                 StringComparison.Ordinal);
     }
 

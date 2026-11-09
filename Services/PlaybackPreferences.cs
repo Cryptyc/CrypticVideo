@@ -5,7 +5,8 @@ namespace CrypticVideo.Services;
 /// <summary>
 /// Auto uses Windows Direct3D 11 video decoding when the source and GPU support
 /// it; Software bypasses hardware decoding. The FFmpeg filter/output remains
-/// CPU-readable BGRA for Avalonia's current preview control.
+/// CPU-readable BGRA for Avalonia's current preview control. In Auto mode,
+/// multi-layer sequences first attempt CUDA GPU compositing on supported GPUs.
 /// </summary>
 internal enum PreviewDecodeMode
 {
@@ -16,7 +17,8 @@ internal enum PreviewDecodeMode
 internal enum VideoDecodeBackend
 {
     Software,
-    Direct3D11
+    Direct3D11,
+    CudaCompositing
 }
 
 internal static class PlaybackPreferences

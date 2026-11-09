@@ -245,24 +245,29 @@ internal static class TimelineRenderService
     /// <summary>Uses a filter-script file to avoid Windows' command-line limit.</summary>
     public static string BuildFilterGraph(RenderSequence sequence, ExportSettings settings,
         bool includeVideo = true, bool includeAudio = true,
-        bool padAudio = false, bool hardwareVideo = false)
+        bool padAudio = false, bool hardwareVideo = false,
+        bool cudaCompositing = false)
     {
         if (sequence.Clips.Any(c => c.NestedSequence is not null))
             return TimelineNestedGraph.Build(sequence, settings, includeVideo,
-                includeAudio, padAudio, hardwareVideo);
+                includeAudio, padAudio, hardwareVideo, cudaCompositing);
         return BuildPlainFilterGraph(sequence, settings, includeVideo,
-            includeAudio, padAudio, hardwareVideo);
+            includeAudio, padAudio, hardwareVideo, cudaCompositing);
     }
 
     internal static string BuildPlainFilterGraph(RenderSequence sequence, ExportSettings settings,
         bool includeVideo = true, bool includeAudio = true,
-        bool padAudio = false, bool hardwareVideo = false)
+        bool padAudio = false, bool hardwareVideo = false,
+        bool cudaCompositing = false)
     {
+        if (hardwareVideo && cudaCompositing)
+            throw new ArgumentException("D3D11 hardware frames cannot be passed to CUDA compositing.");
         var output = new StringBuilder();
         var seconds = Number(sequence.DurationSeconds);
         if (includeVideo)
         {
-        output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds},format=rgba[base0];");
+        output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds}," +
+            (cudaCompositing ? "format=yuv420p,hwupload_cuda[base0];" : "format=rgba[base0];"));
 
         // V1 (track 2) behind V2 (1) behind V3 (0). Later clips on the same
         // track are drawn after earlier clips, matching the preview priority.
@@ -346,13 +351,20 @@ internal static class TimelineRenderService
                     output.Append($",trim=start={Number(clip.VideoFadeLead)}:duration={Number(clip.Duration)},setpts=PTS-STARTPTS");
             }
 
+            if (cudaCompositing)
+                output.Append(",format=yuva420p,hwupload_cuda");
             output.Append($",setpts=PTS+{Number(clip.Start)}/TB[video{layer}];");
-            output.Append($"[base{layer}][video{layer}]overlay=");
+            output.Append($"[base{layer}][video{layer}]" +
+                (cudaCompositing ? "overlay_cuda=" : "overlay="));
             output.Append($"x=(W-w)/2+(({x})*{Number(scale)}):");
             output.Append($"y=(H-h)/2+(({y})*{Number(scale)}):");
-            output.Append($"eval=frame:format=auto:repeatlast=0:eof_action=pass[base{layer + 1}];");
+            output.Append(cudaCompositing
+                ? $"eval=frame:repeatlast=0:eof_action=pass[base{layer + 1}];"
+                : $"eval=frame:format=auto:repeatlast=0:eof_action=pass[base{layer + 1}];");
         }
-        output.Append($"[base{sorted.Length}]format=yuv420p[vout];");
+        output.Append(cudaCompositing
+            ? $"[base{sorted.Length}]hwdownload,format=yuv420p[vout];"
+            : $"[base{sorted.Length}]format=yuv420p[vout];");
         }
 
         if (includeAudio)

@@ -66,19 +66,20 @@ internal static class TimelineNestedGraph
     }
 
     public static string Build(RenderSequence sequence, ExportSettings settings,
-        bool includeVideo, bool includeAudio, bool padAudio, bool hardwareVideo)
+        bool includeVideo, bool includeAudio, bool padAudio, bool hardwareVideo,
+        bool cudaCompositing = false)
     {
         var nextInput = 0;
         var root = Plan(sequence, "", ref nextInput);
         var parts = new List<string>();
         Emit(root, settings, includeVideo, includeAudio, padAudio,
-            hardwareVideo, parts);
+            hardwareVideo, cudaCompositing, parts);
         return string.Join(";", parts.Where(part => part.Length > 0));
     }
 
     private static void Emit(PlannedSequence node, ExportSettings settings,
         bool includeVideo, bool includeAudio, bool padAudio, bool hardwareVideo,
-        List<string> parts)
+        bool cudaCompositing, List<string> parts)
     {
         var sequence = node.Sequence;
         var usesAudio = AudioUses(sequence);
@@ -94,11 +95,12 @@ internal static class TimelineNestedGraph
             // A nested video and its linked audio can be separate clip
             // instances. Emit exactly the output pads consumed by each.
             Emit(clip.Child, settings, needsVideo, needsAudio,
-                needsAudio, hardwareVideo, parts);
+                needsAudio, hardwareVideo, cudaCompositing, parts);
         }
 
         var local = TimelineRenderService.BuildPlainFilterGraph(sequence,
-            settings, includeVideo, includeAudio, padAudio, hardwareVideo);
+            settings, includeVideo, includeAudio, padAudio, hardwareVideo,
+            cudaCompositing);
         // All internally-generated graph labels are private to this
         // sequence, except the root [vout] / [aout] pads used by callers.
         if (node.Prefix.Length > 0)
