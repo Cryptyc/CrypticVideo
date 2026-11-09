@@ -24,13 +24,14 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         PreviewDecodeMode mode, int generation, CancellationToken token)
     {
         var origin = Math.Round(start * Fps) / Fps;
-        var channel = Channel.CreateBounded<PreviewFrame>(
-            new BoundedChannelOptions(BufferedVideoFrames)
-            {
-                SingleReader = true,
-                SingleWriter = true,
-                FullMode = BoundedChannelFullMode.Wait
-            });
+        static Channel<PreviewFrame> NewVideoQueue() =>
+            Channel.CreateBounded<PreviewFrame>(
+                new BoundedChannelOptions(BufferedVideoFrames)
+                {
+                    SingleReader = true, SingleWriter = true,
+                    FullMode = BoundedChannelFullMode.Wait
+                });
+        var channel = NewVideoQueue();
         var audioFormat = new WaveFormat(SampleRate, BytesPerSample * 8, Channels);
         var pcm = new BufferedWaveProvider(audioFormat)
         {
@@ -44,8 +45,13 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         var audioPrimed = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously);
 
+        var videoCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+            workersCancel.Token);
+        lock (_gate)
+            if (generation == _generation)
+                _videoCancellation = videoCancellation;
         var videoWorker = Task.Run(() => ProduceVideoAsync(sequence, origin,
-            mode, generation, channel.Writer, workersCancel.Token));
+            mode, generation, channel.Writer, videoCancellation.Token));
 
         // A truly video-only (or completely muted) timeline needs neither
         // an FFmpeg audio mixer nor a WaveOut device. Driving its playhead
@@ -65,10 +71,16 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         var shownFrames = 0;
         try
         {
-            await foreach (var frame in channel.Reader.ReadAllAsync(token))
+            while (!token.IsCancellationRequested)
             {
+              await foreach (var frame in channel.Reader.ReadAllAsync(token))
+              {
                 try
                 {
+                    // Old lookahead frames are stale after an angle switch.
+                    // Drain them to the pool; audio continues on its own
+                    // undisturbed PCM clock.
+                    if (HasVideoSwitchAt(frame.TimelineTime)) continue;
                     if (!clockStarted)
                     {
                         // The first decoded video frame establishes the
@@ -137,7 +149,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     // WaveOut's output position (bytes played at 48 kHz) is
                     // the master clock. Backpressure on the video producer
                     // holds memory use down without stretching the audio.
-                    while (!token.IsCancellationRequested)
+                    while (!token.IsCancellationRequested &&
+                           !HasVideoSwitchAt(frame.TimelineTime))
                     {
                         var remaining = due - Elapsed();
                         if (remaining <= .002) break;
@@ -147,6 +160,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
 
                     if (token.IsCancellationRequested || generation != Generation)
                         return;
+                    if (HasVideoSwitchAt(frame.TimelineTime)) continue;
                     var late = Elapsed() - due;
                     // When the video decoder stalls, drop stale frames and
                     // catch up to the audible clock instead of letting the
@@ -162,6 +176,28 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 {
                     ArrayPool<byte>.Shared.Return(frame.Pixels);
                 }
+              }
+
+              var request = ConsumeVideoSwitch(generation);
+              if (request is null) break;
+              try { await videoWorker; }
+              catch (OperationCanceledException) { }
+              catch (Exception) { }
+              videoCancellation.Dispose();
+              channel = NewVideoQueue();
+              videoCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                  workersCancel.Token);
+              lock (_gate)
+                  if (generation == _generation)
+                      _videoCancellation = videoCancellation;
+              videoWorker = Task.Run(() => ProduceVideoAsync(
+                  request.Sequence, request.Time, mode, generation,
+                  channel.Writer, videoCancellation.Token));
+              // A second angle click may have arrived while awaiting the
+              // previous producer. Do not strand that newer request behind
+              // a full decoder window.
+              if (Volatile.Read(ref _videoSwitch) is not null)
+                  videoCancellation.Cancel();
             }
 
             // The last video frame is before the final PCM sample. Keep
@@ -196,6 +232,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             try { await videoWorker; }
             catch (OperationCanceledException) { }
             catch (Exception) { }
+            videoCancellation.Dispose();
             try { await audioWorker; }
             catch (OperationCanceledException) { }
             catch (Exception) { }
@@ -213,6 +250,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     _video = null;
                     _audio = null;
                     _output = null;
+                    _videoCancellation = null;
+                    _videoSwitch = null;
                 }
             }
         }
@@ -384,6 +423,13 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         }
         catch (OperationCanceledException) { writer.TryComplete(); }
         catch (Exception ex) { writer.TryComplete(ex); }
+        finally
+        {
+            // Early returns on mid-window cancellation also need to close
+            // the queue: multicam video-only handoff waits for the old
+            // reader to complete without cancelling the audio clock.
+            writer.TryComplete();
+        }
     }
 
     private async Task ProduceAudioAsync(RenderSequence sequence, double start,

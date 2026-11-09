@@ -256,7 +256,8 @@ internal sealed record TimelineClipState(
     AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut,
     string KeyframesJson, TitleGraphic? Title,
     string EffectStackJson, string MasksJson,
-    VideoStabilizationSettings Stabilization)
+    VideoStabilizationSettings Stabilization,
+    string MulticamGroupId, string MulticamAngleId)
 {
     public static TimelineClipState Capture(TimelineClip c) => new(
         c.Id, c.Name, c.MediaId, c.SourceSequenceId, c.LinkGroupId,
@@ -267,7 +268,8 @@ internal sealed record TimelineClipState(
         c.AudioTransition, c.AudioFadeIn, c.AudioFadeOut,
         JsonSerializer.Serialize(c.Keyframes.OrderBy(k => k.Property).ThenBy(k => k.Time)),
         c.Title, JsonSerializer.Serialize(c.EffectStack),
-        JsonSerializer.Serialize(c.Masks), c.Stabilization);
+        JsonSerializer.Serialize(c.Masks), c.Stabilization,
+        c.MulticamGroupId, c.MulticamAngleId);
 
     public TimelineClip Restore()
     {
@@ -280,6 +282,7 @@ internal sealed record TimelineClipState(
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             Title = Title,
             Stabilization = Stabilization,
+            MulticamGroupId = MulticamGroupId, MulticamAngleId = MulticamAngleId,
             EffectPreset = EffectPreset, Opacity = Opacity, Grade = Grade,
             VideoTransition = VideoTransition, VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,
             AudioTransition = AudioTransition, AudioFadeIn = AudioFadeIn, AudioFadeOut = AudioFadeOut
@@ -303,10 +306,12 @@ internal sealed class TimelineState
     public MasterAudioSettings MasterAudio { get; }
     public bool[] LockedTracks { get; }
     public TimelineMarker[] Markers { get; }
+    public MulticamGroup[] MulticamGroups { get; }
 
     private TimelineState(TimelineClipState[] clips, string[] selection,
         AudioTrackSettings[] audioTracks, TimelineTrack[] tracks,
-        MasterAudioSettings masterAudio, bool[] lockedTracks, TimelineMarker[] markers)
+        MasterAudioSettings masterAudio, bool[] lockedTracks,
+        TimelineMarker[] markers, MulticamGroup[] multicamGroups)
     {
         Clips = clips;
         Selection = selection;
@@ -315,13 +320,15 @@ internal sealed class TimelineState
         MasterAudio = masterAudio;
         LockedTracks = lockedTracks;
         Markers = markers;
+        MulticamGroups = multicamGroups;
     }
 
     public static TimelineState Capture(EditorProject project, IEnumerable<string> selection) =>
         new(project.Clips.Select(TimelineClipState.Capture).ToArray(),
             selection.ToArray(), project.AudioTracks.ToArray(),
             project.Tracks.ToArray(), project.MasterAudio,
-            project.LockedTracks.ToArray(), project.Markers.ToArray());
+            project.LockedTracks.ToArray(), project.Markers.ToArray(),
+            project.MulticamGroups.ToArray());
 
     public bool SameClips(TimelineState other) =>
         Clips.SequenceEqual(other.Clips) &&
@@ -329,7 +336,8 @@ internal sealed class TimelineState
         Tracks.SequenceEqual(other.Tracks) &&
         MasterAudio == other.MasterAudio &&
         LockedTracks.SequenceEqual(other.LockedTracks) &&
-        Markers.SequenceEqual(other.Markers);
+        Markers.SequenceEqual(other.Markers) &&
+        MulticamGroups.SequenceEqual(other.MulticamGroups);
 
     public void Restore(EditorProject project)
     {
@@ -344,6 +352,8 @@ internal sealed class TimelineState
         foreach (var clip in Clips) project.Clips.Add(clip.Restore());
         project.Markers.Clear();
         project.Markers.AddRange(Markers);
+        project.MulticamGroups.Clear();
+        project.MulticamGroups.AddRange(MulticamGroups);
     }
 }
 

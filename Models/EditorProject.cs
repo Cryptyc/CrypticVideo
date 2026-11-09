@@ -252,6 +252,17 @@ public sealed record ClipKeyframe(
     ClipKeyframeProperty Property, double Time, double Value,
     KeyframeEasing Easing = KeyframeEasing.Linear);
 
+/// <summary>A media angle aligned to a shared multicam time base.</summary>
+public enum MulticamSyncMethod { Manual, EmbeddedTimecode, AudioWaveform }
+public sealed record MulticamAngle(string Id, string MediaId, double OffsetSeconds);
+public sealed record MulticamGroup(string Id, string Name,
+    MulticamSyncMethod SyncMethod, IReadOnlyList<MulticamAngle> Angles,
+    string AudioMediaId)
+{
+    public MulticamAngle? FindAngle(string id) =>
+        Angles.FirstOrDefault(angle => angle.Id == id);
+}
+
 public sealed class TimelineClip
 {
     public string Id { get; init; } = Guid.NewGuid().ToString("N");
@@ -265,6 +276,8 @@ public sealed class TimelineClip
     public double SourceIn { get; set; }
     public bool IsAudio { get; init; }
     public string LinkGroupId { get; set; } = "";
+    public string MulticamGroupId { get; set; } = "";
+    public string MulticamAngleId { get; set; } = "";
     public TitleGraphic? Title { get; set; }
 
     // Properties are non-destructive and belong to each timeline instance.
@@ -380,14 +393,18 @@ public sealed class TimelineClip
         Keyframes.Clear();
     }
 
-    public TimelineClip Copy(double start, double duration, double sourceIn)
+    public TimelineClip Copy(double start, double duration, double sourceIn,
+        string? mediaId = null, string? name = null)
     {
         var copy = new TimelineClip
         {
-            Name = Name, MediaId = MediaId, SourceSequenceId = SourceSequenceId,
+            Name = name ?? Name, MediaId = mediaId ?? MediaId,
+            SourceSequenceId = SourceSequenceId,
             TrackIndex = TrackIndex,
             Start = start, Duration = duration, SourceIn = sourceIn, IsAudio = IsAudio,
-            LinkGroupId = LinkGroupId, Title = Title,
+            LinkGroupId = LinkGroupId,
+            MulticamGroupId = MulticamGroupId, MulticamAngleId = MulticamAngleId,
+            Title = Title,
             RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             EffectPreset = EffectPreset, Opacity = Opacity, Grade = Grade,
@@ -468,6 +485,7 @@ public sealed class EditorSequence
     public string Id { get; init; } = Guid.NewGuid().ToString("N");
     public string Name { get; set; } = "Sequence";
     public ObservableCollection<TimelineClip> Clips { get; } = new();
+    public List<MulticamGroup> MulticamGroups { get; } = new();
     public double PlayheadSeconds { get; set; }
     public double ZoomPixelsPerSecond { get; set; } = 24;
     public List<TimelineTrack> Tracks { get; set; } = TimelineTrack.Defaults();
@@ -610,6 +628,7 @@ public sealed class EditorProject
     // Compatibility facade: all existing timeline, editing and playback
     // services work against whichever sequence is currently active.
     public ObservableCollection<TimelineClip> Clips => ActiveSequence.Clips;
+    public List<MulticamGroup> MulticamGroups => ActiveSequence.MulticamGroups;
     public double PlayheadSeconds
     {
         get => ActiveSequence.PlayheadSeconds;

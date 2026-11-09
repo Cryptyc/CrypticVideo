@@ -227,6 +227,7 @@ public partial class MainWindow : Window
             _effectRefreshCancellation?.Cancel();
             _maskTrackingCancellation?.Cancel();
             _stabilizationCancellation?.Cancel();
+            CloseMulticamMonitor();
             _mixerRefreshCancellation?.Cancel();
             _compositePlayer.Dispose();
             _renderCacheDebounce.Stop();
@@ -251,6 +252,7 @@ public partial class MainWindow : Window
 
     private void DetachProjectEvents(EditorProject project)
     {
+        CloseMulticamMonitor();
         project.Clips.CollectionChanged -= ProjectClipsChanged;
         project.Media.CollectionChanged -= ProjectMediaChanged;
     }
@@ -801,6 +803,14 @@ public partial class MainWindow : Window
             !_project.Media.Any(m => m.Id == clip.MediaId)))
         {
             SetStatus("Copied source media is not available in this project.");
+            return;
+        }
+        if (_clipClipboard.Any(clip =>
+            !string.IsNullOrEmpty(clip.MulticamGroupId) &&
+            !_project.MulticamGroups.Any(g => g.Id == clip.MulticamGroupId)))
+        {
+            SetStatus("Multicam cut clips can only be pasted into the sequence " +
+                "containing their angle group.");
             return;
         }
         if (_clipClipboard.Any(clip =>
