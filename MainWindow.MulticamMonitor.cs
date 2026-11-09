@@ -353,18 +353,31 @@ public partial class MainWindow
                 Timeline.SelectClips(new[] { result.Id }, result.Id);
             }
             finally { CommitEdit(); }
-            // A new video graph is needed immediately. The existing
-            // continuous audio-master timeline clip remains untouched.
-            // The current preview player restarts its output at the cut;
-            // exports are continuous and frame-aligned.
+            // Replace only the picture compositor; preserve the WaveOut
+            // audio clock and continuous master-audio stream.
             _seekCancellation?.Cancel();
             _seekBurstActive = false;
             _stillCache.Clear();
             if (_playingRequested)
             {
-                _activePlaybackGeneration = -1;
-                _compositePlayer.Stop();
-                PlayCurrentSegment();
+                try
+                {
+                    var fresh = CapturePreviewSequence();
+                    if (!_compositePlayer.ReplaceVideoGraph(
+                        fresh, _project.PlayheadSeconds))
+                    {
+                        _activePlaybackGeneration = -1;
+                        _compositePlayer.Stop();
+                        PlayCurrentSegment();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    SetStatus("Multicam preview update failed: " + ex.Message);
+                    _activePlaybackGeneration = -1;
+                    _compositePlayer.Stop();
+                    PlayCurrentSegment();
+                }
             }
             else QueueStillPreview();
             SetStatus($"Multicam cut at {_project.PlayheadSeconds:0.00}s " +

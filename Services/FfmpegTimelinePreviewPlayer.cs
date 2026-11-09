@@ -26,6 +26,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     private Process? _video;
     private Process? _audio;
     private WaveOutEvent? _output;
+    private CancellationTokenSource? _videoCancellation;
+    private VideoSwitchRequest? _videoSwitch;
+    private sealed record VideoSwitchRequest(RenderSequence Sequence, double Time);
     private int _generation;
     private bool _playing;
 
@@ -70,6 +73,43 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         return generation;
     }
 
+    /// <summary>Swap only the video compositor while preserving the current
+    /// PCM producer, WaveOut device and audio presentation clock. Multicam
+    /// angle cuts therefore do not interrupt the continuous master sound.</summary>
+    public bool ReplaceVideoGraph(RenderSequence sequence, double at)
+    {
+        CancellationTokenSource? video;
+        Process? process;
+        lock (_gate)
+        {
+            if (!_playing || _cancel is null ||
+                at >= sequence.DurationSeconds - 1.0 / Fps) return false;
+            _videoSwitch = new VideoSwitchRequest(sequence,
+                Math.Round(at * Fps) / Fps);
+            video = _videoCancellation;
+            process = _video;
+        }
+        try { video?.Cancel(); }
+        catch (ObjectDisposedException) { }
+        FfmpegMediaService.Kill(process);
+        return true;
+    }
+
+    private VideoSwitchRequest? ConsumeVideoSwitch(int generation)
+    {
+        lock (_gate)
+        {
+            if (generation != _generation) return null;
+            var request = _videoSwitch;
+            _videoSwitch = null;
+            return request;
+        }
+    }
+
+    private bool HasVideoSwitchAt(double time) =>
+        Volatile.Read(ref _videoSwitch) is { } request &&
+        request.Time <= time + .0001;
+
     public void Stop()
     {
         CancellationTokenSource? cancellation;
@@ -79,6 +119,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         {
             ++_generation;
             _playing = false;
+            _videoSwitch = null;
             cancellation = _cancel;
             _cancel = null;
             video = _video;
