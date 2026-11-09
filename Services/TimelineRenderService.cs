@@ -41,7 +41,7 @@ internal sealed record ExportSettings(
     ExportEncoderMode Mode = ExportEncoderMode.Manual);
 
 internal sealed record ExportResult(string Encoder, bool UsedGpu, bool FellBack,
-    bool CompatibilityCodec);
+    bool CompatibilityCodec, bool UsedGpuCompositing = false);
 
 internal sealed record RenderProgress(double Fraction, string Detail);
 
@@ -245,24 +245,29 @@ internal static class TimelineRenderService
     /// <summary>Uses a filter-script file to avoid Windows' command-line limit.</summary>
     public static string BuildFilterGraph(RenderSequence sequence, ExportSettings settings,
         bool includeVideo = true, bool includeAudio = true,
-        bool padAudio = false, bool hardwareVideo = false)
+        bool padAudio = false, bool hardwareVideo = false,
+        bool cudaCompositing = false)
     {
         if (sequence.Clips.Any(c => c.NestedSequence is not null))
             return TimelineNestedGraph.Build(sequence, settings, includeVideo,
-                includeAudio, padAudio, hardwareVideo);
+                includeAudio, padAudio, hardwareVideo, cudaCompositing);
         return BuildPlainFilterGraph(sequence, settings, includeVideo,
-            includeAudio, padAudio, hardwareVideo);
+            includeAudio, padAudio, hardwareVideo, cudaCompositing);
     }
 
     internal static string BuildPlainFilterGraph(RenderSequence sequence, ExportSettings settings,
         bool includeVideo = true, bool includeAudio = true,
-        bool padAudio = false, bool hardwareVideo = false)
+        bool padAudio = false, bool hardwareVideo = false,
+        bool cudaCompositing = false)
     {
+        if (hardwareVideo && cudaCompositing)
+            throw new ArgumentException("D3D11 hardware frames cannot be passed to CUDA compositing.");
         var output = new StringBuilder();
         var seconds = Number(sequence.DurationSeconds);
         if (includeVideo)
         {
-        output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds},format=rgba[base0];");
+        output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds}," +
+            (cudaCompositing ? "format=yuv420p,hwupload[base0];" : "format=rgba[base0];"));
 
         // V1 (track 2) behind V2 (1) behind V3 (0). Later clips on the same
         // track are drawn after earlier clips, matching the preview priority.
@@ -346,13 +351,20 @@ internal static class TimelineRenderService
                     output.Append($",trim=start={Number(clip.VideoFadeLead)}:duration={Number(clip.Duration)},setpts=PTS-STARTPTS");
             }
 
+            if (cudaCompositing)
+                output.Append(",format=yuva420p,hwupload");
             output.Append($",setpts=PTS+{Number(clip.Start)}/TB[video{layer}];");
-            output.Append($"[base{layer}][video{layer}]overlay=");
+            output.Append($"[base{layer}][video{layer}]" +
+                (cudaCompositing ? "overlay_cuda=" : "overlay="));
             output.Append($"x=(W-w)/2+(({x})*{Number(scale)}):");
             output.Append($"y=(H-h)/2+(({y})*{Number(scale)}):");
-            output.Append($"eval=frame:format=auto:repeatlast=0:eof_action=pass[base{layer + 1}];");
+            output.Append(cudaCompositing
+                ? $"eval=frame:repeatlast=0:eof_action=pass[base{layer + 1}];"
+                : $"eval=frame:format=auto:repeatlast=0:eof_action=pass[base{layer + 1}];");
         }
-        output.Append($"[base{sorted.Length}]format=yuv420p[vout];");
+        output.Append(cudaCompositing
+            ? $"[base{sorted.Length}]hwdownload,format=yuv420p[vout];"
+            : $"[base{sorted.Length}]format=yuv420p[vout];");
         }
 
         if (includeAudio)
@@ -508,12 +520,45 @@ internal static class TimelineRenderService
                 progress?.Report(new RenderProgress(0,
                     $"Encoding with {candidate.Label}" +
                     (index == 0 ? "…" : " (fallback)…")));
-                await RenderAttemptAsync(sequence,
-                    settings with { Encoder = candidate.Name }, progress, token);
+                // Keep the encoding choice independent of the compositor. A
+                // CUDA filter error must not force a different codec or
+                // erase an existing export: retry this encoder on the proven
+                // CPU graph before moving to the next encoder candidate.
+                var useCuda = ExportProfiles.IsGpu(candidate.Name) &&
+                    GpuCompositingSupport.CanTry(sequence);
+                var compositedOnCuda = false;
+                var compositorFellBack = false;
+                if (useCuda)
+                {
+                    try
+                    {
+                        progress?.Report(new RenderProgress(0,
+                            "Compositing video layers on the CUDA GPU…"));
+                        await RenderAttemptAsync(sequence,
+                            settings with { Encoder = candidate.Name }, progress, token,
+                            cudaCompositing: true);
+                        compositedOnCuda = true;
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex) when (!token.IsCancellationRequested)
+                    {
+                        GpuCompositingSupport.MarkUnavailable();
+                        compositorFellBack = true;
+                        progress?.Report(new RenderProgress(0,
+                            "CUDA compositing unavailable (" + ex.Message +
+                            "). Retrying CPU compositing with the same encoder…"));
+                        await RenderAttemptAsync(sequence,
+                            settings with { Encoder = candidate.Name }, progress, token);
+                    }
+                }
+                else
+                    await RenderAttemptAsync(sequence,
+                        settings with { Encoder = candidate.Name }, progress, token);
                 return new ExportResult(candidate.Name,
                     ExportProfiles.IsGpu(candidate.Name),
-                    index != 0,
-                    ExportProfiles.IsCompatibilityFallback(candidate.Name));
+                    index != 0 || compositorFellBack,
+                    ExportProfiles.IsCompatibilityFallback(candidate.Name),
+                    compositedOnCuda);
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex) when (settings.Mode != ExportEncoderMode.Manual &&
@@ -537,7 +582,7 @@ internal static class TimelineRenderService
     /// </summary>
     private static async Task RenderAttemptAsync(RenderSequence sequence,
         ExportSettings settings, IProgress<RenderProgress>? progress,
-        CancellationToken token)
+        CancellationToken token, bool cudaCompositing = false)
     {
         var destination = Path.GetFullPath(settings.Destination);
         var outputDirectory = Path.GetDirectoryName(destination)!;
@@ -549,7 +594,8 @@ internal static class TimelineRenderService
 
         try
         {
-            await File.WriteAllTextAsync(filterScript, BuildFilterGraph(sequence, settings), token);
+            await File.WriteAllTextAsync(filterScript,
+                BuildFilterGraph(sequence, settings, cudaCompositing: cudaCompositing), token);
 
             var info = new ProcessStartInfo
             {
@@ -562,6 +608,15 @@ internal static class TimelineRenderService
             foreach (var arg in new[] { "-hide_banner", "-loglevel", "error",
                 "-nostdin", "-stats_period", "0.3", "-progress", "pipe:1" })
                 info.ArgumentList.Add(arg);
+
+            if (cudaCompositing)
+            {
+                // One shared CUDA context is essential: every hwupload
+                // must feed overlay_cuda on the same GPU device.
+                foreach (var arg in new[] { "-init_hw_device",
+                    "cuda=cryptic_gpu:0", "-filter_hw_device", "cryptic_gpu" })
+                    info.ArgumentList.Add(arg);
+            }
 
             // Each clip is its own input. Pre-input seek/limit prevents reading
             // the full source for a trim late in a long recording.

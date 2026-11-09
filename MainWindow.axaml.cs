@@ -1119,7 +1119,7 @@ public partial class MainWindow : Window
             FontSize = 11, MinWidth = 96 };
         _gpuDecodeButton.Click += ToggleGpuDecode_Click;
         ToolTip.SetTip(_gpuDecodeButton,
-            "Auto attempts D3D11 video decoding for timeline clips and retries in software on failure. Multi-track composition and audio mixing use FFmpeg CPU filters.");
+            "Auto uses CUDA GPU compositing for multi-layer timelines on NVIDIA GPUs, or D3D11 video decoding. Unsupported hardware and effects fall back to the software renderer; audio stays on CPU.");
         UpdateGpuButton();
         _proxyButton = new Button { Classes = { "ghost" }, FontSize = 11, MinWidth = 105 };
         _proxyButton.Click += ToggleProxy_Click;
@@ -2434,7 +2434,10 @@ public partial class MainWindow : Window
             ? PreviewDecodeMode.Software : PreviewDecodeMode.Auto;
         _decodeMode = next;
         if (next == PreviewDecodeMode.Auto)
-            FfmpegMediaService.RetryGpuDevices(); // User explicitly asked to try again.
+            {
+                FfmpegMediaService.RetryGpuDevices(); // User explicitly asked to try again.
+                GpuCompositingSupport.Retry();
+            }
         UpdateGpuButton();
 
         try { PlaybackPreferences.Save(next); }
@@ -2455,7 +2458,7 @@ public partial class MainWindow : Window
         {
             QueueStillPreview();
             SetStatus(next == PreviewDecodeMode.Auto
-                ? "GPU Auto: trying D3D11VA hardware decoding where supported."
+                ? "GPU Auto: trying CUDA layer compositing or D3D11VA decoding where supported."
                 : "GPU Off: using FFmpeg software decoding.");
         }
     }
@@ -2464,10 +2467,16 @@ public partial class MainWindow : Window
         string? fallbackReason)
     {
         if (_closing || generation != _activePlaybackGeneration) return;
-        if (backend == VideoDecodeBackend.Direct3D11)
+        if (backend == VideoDecodeBackend.CudaCompositing)
         {
             if (_viewerDetail is not null)
-                _viewerDetail.Text = "Composite • D3D11 decode • audio-synced 30 FPS";
+                _viewerDetail.Text = "Composite • CUDA GPU layers • audio-synced 30 FPS";
+            SetStatus("Live composite: CUDA GPU layer blending with FFmpeg effects and mixed audio.");
+        }
+        else if (backend == VideoDecodeBackend.Direct3D11)
+        {
+            if (_viewerDetail is not null)
+                _viewerDetail.Text = "Composite • D3D11 decode • CPU layers • 30 FPS";
             SetStatus("Live composite: D3D11VA video decode and FFmpeg software compositing with mixed audio.");
         }
         else
@@ -2475,7 +2484,7 @@ public partial class MainWindow : Window
             if (_viewerDetail is not null)
                 _viewerDetail.Text = "Composite • software decode • audio-synced 30 FPS";
             if (!string.IsNullOrEmpty(fallbackReason))
-                SetStatus($"GPU decode unavailable; continuing in software. {fallbackReason}");
+                SetStatus($"GPU acceleration unavailable; continuing in software. {fallbackReason}");
             else
                 SetStatus("Live composite: CPU video decoding and mixed audio.");
         }
