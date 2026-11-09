@@ -248,7 +248,7 @@ internal static class MulticamSyncService
                 sumX += x; sumY += y;
                 sumXX += x * x; sumYY += y * y; sumXY += x * y;
             }
-            var n = (end - begin + 1) / 2.0;
+            var n = (end - begin + 1) / 2;
             var denominator = Math.Sqrt(
                 Math.Max(0, n * sumXX - sumX * sumX) *
                 Math.Max(0, n * sumYY - sumY * sumY));

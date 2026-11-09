@@ -193,6 +193,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
               videoWorker = Task.Run(() => ProduceVideoAsync(
                   request.Sequence, request.Time, mode, generation,
                   channel.Writer, videoCancellation.Token));
+              // A second angle click may have arrived while awaiting the
+              // previous producer. Do not strand that newer request behind
+              // a full decoder window.
+              if (Volatile.Read(ref _videoSwitch) is not null)
+                  videoCancellation.Cancel();
             }
 
             // The last video frame is before the final PCM sample. Keep

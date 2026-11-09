@@ -523,6 +523,7 @@ internal static class ProjectFileService
         {
             if (angle is null ||
                 string.IsNullOrWhiteSpace(angle.Id) || angle.Id.Length > 128 ||
+                string.IsNullOrWhiteSpace(angle.MediaId) ||
                 !ids.Add(angle.Id) || !sources.Add(angle.MediaId) ||
                 !media.TryGetValue(angle.MediaId, out var source) ||
                 !source.HasVideo || GraphicOverlayService.IsImageFile(source.Path) ||

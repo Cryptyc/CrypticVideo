@@ -196,6 +196,7 @@ public partial class MainWindow
             _multicamMonitorSequenceId = null;
         };
         _multicamMonitorTimer.Stop();
+        _multicamMonitorTimer.Tick -= MulticamMonitorTimerTick;
         _multicamMonitorTimer.Tick += MulticamMonitorTimerTick;
         _multicamMonitorTimer.Start();
         window.Show(this);
