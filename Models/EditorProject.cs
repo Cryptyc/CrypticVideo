@@ -619,7 +619,7 @@ public sealed class EditorProject
         track == Tracks.Count - 1 ? VideoTrackCount - 1 :
             Math.Max(0, VideoTrackCount - 2);
 
-    public static int MaxTracks => 24;
+    public const int MaxTracks = 24;
 
     public int InsertTrack(TimelineTrackKind kind, string? name = null)
     {
