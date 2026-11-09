@@ -174,9 +174,17 @@ public partial class MainWindow
                 _mediaViewId == "duplicates" &&
                 MediaLibraryService.FingerprintCurrent(asset)
                     ? " • SHA " + asset.ContentSha256[..10] : "";
+            var colourBadge = asset.ColourInfo.Detected switch
+            {
+                SourceColourOverride.Rec2020Pq => " • HDR10 / PQ",
+                SourceColourOverride.Rec2020Hlg => " • HLG",
+                _ => asset.ColourInfo.BitDepth > 8
+                    ? $" • {asset.ColourInfo.BitDepth}-bit" : ""
+            };
             var metadata = new TextBlock
             {
                 Text = $"{kind} • {asset.DurationSeconds:0.##}s" +
+                    colourBadge +
                     (asset.Width > 0 ? $" • {asset.Width}×{asset.Height}" : "") +
                     (asset.Rating > 0 ? $" • {new string('★', asset.Rating)}" : "") +
                     (asset.Tags.Length > 0 ? $" • {asset.Tags}" : "") +

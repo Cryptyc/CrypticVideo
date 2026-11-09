@@ -86,6 +86,13 @@ public partial class MainWindow
             Foreground = Brush.Parse("#D5E6F9")
         };
         panel.Children.Add(_hdrSourceDescription);
+        var refreshTags = new Button
+        {
+            Content = "Re-read selected source colour metadata",
+            FontSize = 11
+        };
+        refreshTags.Click += async (_, _) => await RefreshSourceColourAsync();
+        panel.Children.Add(refreshTags);
         _hdrSourcePicker = AddHdrChoice(panel, "Selected video source override",
             new[]
             {
@@ -133,6 +140,39 @@ public partial class MainWindow
         source.ColourInfo = updated;
         InvalidateColourPipeline();
         SetStatus("Colour interpretation changed; original footage is untouched.");
+    }
+
+    private async Task RefreshSourceColourAsync()
+    {
+        var clip = SelectedClip();
+        if (clip is null || clip.IsAudio || clip.Title is not null ||
+            !string.IsNullOrEmpty(clip.SourceSequenceId)) return;
+        var project = _project;
+        var asset = project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
+        if (asset is null || asset.IsStillImage || !asset.HasVideo ||
+            asset.IsMissing) return;
+        try
+        {
+            SetStatus("Probing source colour and HDR metadata…");
+            var probe = await Services.FfmpegMediaService.ProbeAsync(asset.FilePath);
+            if (_closing || !ReferenceEquals(project, _project) ||
+                !project.Media.Contains(asset) ||
+                !string.Equals(asset.FilePath, probe.FilePath,
+                    StringComparison.OrdinalIgnoreCase)) return;
+            PausePlayback();
+            // Keep the user's intentional interpretation when refreshing
+            // file tags, including old projects that predate HDR support.
+            asset.ColourInfo = probe.ColourInfo with
+                { Override = asset.ColourInfo.Override };
+            InvalidateColourPipeline();
+            SetStatus($"Probed {asset.Name}: {asset.ColourInfo.Detected}, " +
+                $"{asset.ColourInfo.BitDepth}-bit, " +
+                (asset.ColourInfo.FullRange ? "full range." : "limited range."));
+        }
+        catch (Exception ex)
+        {
+            if (!_closing) SetStatus("Unable to read HDR metadata: " + ex.Message);
+        }
     }
 
     private void InvalidateColourPipeline()
