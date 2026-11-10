@@ -40,6 +40,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     public event Action<int, double, double>? AudioLevels;
     public event Action<int, AudioMonitorSnapshot>? AudioTelemetry;
     public event Action<int, VideoDecodeBackend, string?>? BackendChanged;
+    public event Action<int, PreviewPlaybackTelemetry>? PlaybackTelemetry;
 
     internal BackgroundPreviewCache? RenderCache { get; set; }
 

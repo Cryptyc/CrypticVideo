@@ -2862,3 +2862,30 @@ FFmpeg filter smoke tests on synthetic footage validated Rec.709→PQ
 `libx265` with BT.2020/PQ tags (verified by ffprobe). A local .NET
 8 / Avalonia Windows build was not available for end-to-end testing.
 This change does **not** add CI or build checks.
+
+## Playback reliability and seek responsiveness
+
+- Still-frame scrubbing is debounced for 55 ms and only one FFmpeg still-render
+  process is permitted at a time. Superseded requests are cancelled before
+  they acquire the decoder slot, preventing rapid dragging from spawning
+  multiple competing compositor processes. The first frame of an active burst
+  still appears progressively; neighbouring frames populate the existing LRU.
+- During continuous playback the viewer footer reports the active render
+  backend, cumulative frames dropped relative to the audio-device clock, the
+  drop percentage and maximum observed lateness in the last reporting interval.
+  Samples update approximately once per second and reset for each playback
+  generation. This distinguishes a slow compositor from a frozen UI without
+  changing timeline or export frame cadence.
+- Realtime FFmpeg frame reads have a 12-second inactivity watchdog. A stalled
+  GPU compositor is torn down and retried via the existing CPU fallback;
+  an unrecoverable software stall is reported rather than silently hanging.
+- As before, a late video frame is discarded rather than delaying WaveOut;
+  audio remains the presentation clock. GPU and cached-preview fallbacks are
+  unchanged, and exports still use full-resolution original media.
+
+Manual Windows checks: rapidly drag the playhead across a dense multi-layer
+sequence and confirm stale frames never replace the current position; step
+through nearby frames and verify cached replay; compare playback with GPU Auto
+and Off, force an unsupported GPU path, and observe drop diagnostics on a
+heavy sequence. Pause/play should reset the counters. Verify mixed audio
+stays synchronized through 60-second decoder windows and multicam cuts.
