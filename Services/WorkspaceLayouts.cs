@@ -33,7 +33,7 @@ internal static class WorkspaceLayouts
         value.LeftWidth is >= 150 and <= 1200 &&
         value.RightWidth is >= 150 and <= 1200 &&
         value.TimelineHeight is >= 200 and <= 850 &&
-        value.TrackHeight is >= 48 and <= 120 &&
+        value.TrackHeight is >= 60 and <= 120 &&
         value.Workspace is "Editing" or "Effects" or "Color" or "Audio";
 
     internal static void Save(List<WorkspaceLayoutPreset> presets)
