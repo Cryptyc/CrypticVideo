@@ -57,7 +57,7 @@ public partial class MainWindow
     private void TrackHeightPicker_SelectionChanged(object? sender,
         SelectionChangedEventArgs e)
     {
-        if (TrackHeightPicker is null || TrackHeightPicker.SelectedIndex < 0) return;
+        if (Timeline is null || TrackHeightPicker is null || TrackHeightPicker.SelectedIndex < 0) return;
         SetTrackHeight(TrackHeightPicker.SelectedIndex switch
         {
             0 => 60, 1 => 64, 2 => 88, _ => 112
