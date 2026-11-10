@@ -138,6 +138,11 @@ internal sealed class DeliveryWindow : Window
         var legacy = new Button { Content = "Advanced single export…" };
         legacy.Click += async (_, _) =>
         {
+            if (_workerRunning)
+            {
+                _status.Text = "The queue is rendering. Wait until it finishes before using advanced single export.";
+                return;
+            }
             try
             {
                 var (sequence, name) = _snapshot();
