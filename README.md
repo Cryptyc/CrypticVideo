@@ -2899,7 +2899,9 @@ workspace does not cancel its active queue; reopening it restores the queue.
 Closing CrypticVideo cancels outstanding exports.
 
 - Select an existing 720p, 1080p, 4K, vertical, or square delivery preset,
-  acceleration policy (automatic GPU-to-software fallback, GPU only, or CPU
+  or adjust resolution, codec and video/audio bitrate and save a reusable
+  custom preset. User presets live under LocalAppData and are validated when
+  loaded. Select acceleration policy (automatic GPU-to-software fallback, GPU only, or CPU
   only) and SDR/HDR output colour. Each click of **Add current sequence…**
   captures an immutable snapshot of the *currently active* timeline, including
   nested edits, effects, track audio, colour management and all export settings.
@@ -2920,9 +2922,9 @@ Closing CrypticVideo cancels outstanding exports.
   encoder selection, custom bitrate and quality controls. It is not a queued
   job; for background batch delivery use the preset queue.
 - The queue runs only while the application is open; pending jobs are not
-  automatically resumed after a restart. Recent completion history is
-  persisted, not source snapshots. Pause/resume of an individual running FFmpeg
-  process, custom saved presets, multi-pass encoding, MOV/ProRes/DNxHR outputs,
+  automatically resumed after a restart. Recent completion history and custom
+  presets are persisted, not source snapshots. Pause/resume of an individual
+  running FFmpeg process, multi-pass encoding, MOV/ProRes/DNxHR outputs,
   and output-frame-rate conversion are not yet offered by this workspace.
   FFmpeg capabilities and the currently supported MP4 codecs still apply.
 
