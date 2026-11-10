@@ -20,30 +20,30 @@
               <MenuItem Header="Save Project" Click="SaveProject_Click"/>
               <MenuItem Header="Save Project As…" Click="SaveAsProject_Click"/>
               <Separator/>
-              <MenuItem Header="Export Video…  Ctrl+E" Click="Export_Click"/>
+              <MenuItem Header="Export Video…" Click="Export_Click"/>
             </MenuItem>
           </Menu>
           <Menu Background="Transparent" VerticalAlignment="Center">
             <MenuItem Header="Edit">
-              <MenuItem Header="Undo  Ctrl+Z" Click="Undo_Click"/>
-              <MenuItem Header="Redo  Ctrl+Y" Click="Redo_Click"/>
+              <MenuItem Header="Undo" Click="Undo_Click"/>
+              <MenuItem Header="Redo" Click="Redo_Click"/>
               <Separator/>
-              <MenuItem Header="Select all clips  Ctrl+A" Click="SelectAllClips_Click"/>
-              <MenuItem Header="Copy clips  Ctrl+C" Click="CopyClips_Click"/>
-              <MenuItem Header="Paste clips  Ctrl+V" Click="PasteClips_Click"/>
-              <MenuItem Header="Split at playhead  Ctrl+K" Click="Split_Click"/>
-              <MenuItem Header="Delete selected  Del" Click="Delete_Click"/>
-              <MenuItem Header="Ripple delete  Shift+Del" Click="RippleDelete_Click"/>
+              <MenuItem Header="Select all clips" Click="SelectAllClips_Click"/>
+              <MenuItem Header="Copy clips" Click="CopyClips_Click"/>
+              <MenuItem Header="Paste clips" Click="PasteClips_Click"/>
+              <MenuItem Header="Split at playhead" Click="Split_Click"/>
+              <MenuItem Header="Delete selected" Click="Delete_Click"/>
+              <MenuItem Header="Ripple delete" Click="RippleDelete_Click"/>
               <Separator/>
-              <MenuItem Header="Add/remove marker at playhead  M" Click="ToggleMarker_Click"/>
-              <MenuItem Header="Previous edit point  ↑" Click="PreviousEditPoint_Click"/>
-              <MenuItem Header="Next edit point  ↓" Click="NextEditPoint_Click"/>
-              <MenuItem Header="Previous marker  PgUp" Click="PreviousMarker_Click"/>
-              <MenuItem Header="Next marker  PgDn" Click="NextMarker_Click"/>
+              <MenuItem Header="Add/remove marker at playhead" Click="ToggleMarker_Click"/>
+              <MenuItem Header="Previous edit point" Click="PreviousEditPoint_Click"/>
+              <MenuItem Header="Next edit point" Click="NextEditPoint_Click"/>
+              <MenuItem Header="Previous marker" Click="PreviousMarker_Click"/>
+              <MenuItem Header="Next marker" Click="NextMarker_Click"/>
               <Separator/>
-              <MenuItem Header="Link selected  Ctrl+L" Click="LinkClips_Click"/>
-              <MenuItem Header="Unlink  Ctrl+Shift+L" Click="UnlinkClips_Click"/>
-              <MenuItem Header="Toggle magnetic snapping  S" Click="ToggleSnapping_Click"/>
+              <MenuItem Header="Link selected" Click="LinkClips_Click"/>
+              <MenuItem Header="Unlink" Click="UnlinkClips_Click"/>
+              <MenuItem Header="Toggle magnetic snapping" Click="ToggleSnapping_Click"/>
             </MenuItem>
           </Menu>
           <Menu Background="Transparent" VerticalAlignment="Center">
@@ -77,7 +77,7 @@
           <Border Background="#253A33" CornerRadius="5" Padding="9,4"><TextBlock Text="●  FFMPEG PREVIEW" Foreground="#73CCA6" FontSize="10" FontWeight="Bold"/></Border>
           <Button Content="Save" Click="SaveProject_Click"/>
           <Button Content="Import Media" Classes="accent" Click="Import_Click"/>
-          <Button Content="Export MP4  ↗" Click="Export_Click"/>
+          <Button Content="Deliver  ↗" Click="Export_Click"/>
         </StackPanel>
       </Grid>
     </Border>
@@ -140,12 +140,12 @@
           <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center" Margin="14,0">
             <TextBlock Text="TIMELINE" FontSize="11" FontWeight="Bold" Foreground="#DCE4F2"/>
             <ComboBox x:Name="TimelineToolPicker" Width="118" SelectedIndex="0"
-                      ToolTip.Tip="Editing tool (V/R/T/Y/U)" SelectionChanged="TimelineToolChanged">
-              <ComboBoxItem Content="Select · V"/>
-              <ComboBoxItem Content="Ripple · R"/>
-              <ComboBoxItem Content="Roll · T"/>
-              <ComboBoxItem Content="Slip · Y"/>
-              <ComboBoxItem Content="Slide · U"/>
+                      ToolTip.Tip="Editing tool; shortcuts can be customised in Options" SelectionChanged="TimelineToolChanged">
+              <ComboBoxItem Content="Select"/>
+              <ComboBoxItem Content="Ripple"/>
+              <ComboBoxItem Content="Roll"/>
+              <ComboBoxItem Content="Slip"/>
+              <ComboBoxItem Content="Slide"/>
             </ComboBox>
             <Border Background="#2B3444" CornerRadius="3" Padding="7,4"><TextBlock x:Name="ActiveSequenceTitle" Text="Sequence 01"
                           FontSize="11" Foreground="#CFDAEC"/></Border>
@@ -168,9 +168,9 @@
             <Button Content="Undo" Click="Undo_Click"/>
             <Button Content="Redo" Click="Redo_Click"/>
             <Button x:Name="SnapToggleButton" Content="Snap: On" Click="ToggleSnapping_Click"/>
-            <Button Content="Split   Ctrl+K" Click="Split_Click"/>
+            <Button Content="Split" Click="Split_Click"/>
             <Button Content="Ripple" Click="RippleDelete_Click"/>
-            <Button Content="Marker · M" Click="ToggleMarker_Click"/>
+            <Button Content="Marker" Click="ToggleMarker_Click"/>
             <Button Content="Delete" Click="Delete_Click"/>
           </StackPanel>
         </Grid>
@@ -180,7 +180,7 @@
             <Button x:Name="TimelinePlayButton" Grid.Column="1" Classes="ghost" Content="▶" Click="Play_Click"/>
             <Button Grid.Column="2" Classes="ghost" Content="▶|" Click="StepForward_Click"/>
             <TextBlock Grid.Column="3" x:Name="TimelineTimecode" Text="00:00:06:00" FontFamily="Consolas" FontSize="13" Foreground="#E0E8F7" VerticalAlignment="Center" Margin="16,0,0,0"/>
-            <TextBlock Grid.Column="5" Text="V SELECT  ·  R RIPPLE  ·  T ROLL  ·  Y SLIP  ·  U SLIDE   ·  M MARKER" VerticalAlignment="Center" FontSize="10" Foreground="#A3B5CF"/>
+            <TextBlock Grid.Column="5" Text="KEYBOARD SHORTCUTS: OPTIONS → KEYBOARD SHORTCUTS" VerticalAlignment="Center" FontSize="10" Foreground="#A3B5CF"/>
           </Grid>
         </Border>
         <ScrollViewer x:Name="TimelineScroll" Grid.Row="2" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
