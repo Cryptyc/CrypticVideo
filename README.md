@@ -2876,6 +2876,9 @@ This change does **not** add CI or build checks.
   Samples update approximately once per second and reset for each playback
   generation. This distinguishes a slow compositor from a frozen UI without
   changing timeline or export frame cadence.
+- Realtime FFmpeg frame reads have a 12-second inactivity watchdog. A stalled
+  GPU compositor is torn down and retried via the existing CPU fallback;
+  an unrecoverable software stall is reported rather than silently hanging.
 - As before, a late video frame is discarded rather than delaying WaveOut;
   audio remains the presentation clock. GPU and cached-preview fallbacks are
   unchanged, and exports still use full-resolution original media.
