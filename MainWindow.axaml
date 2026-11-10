@@ -97,6 +97,9 @@
           <Button x:Name="EffectsWorkspaceButton" Content="Effects"
                   Classes="ghost" FontWeight="SemiBold" FontSize="12"
                   Click="EffectsWorkspace_Click"/>
+          <Button Content="Deliver ↗" Classes="ghost" FontWeight="SemiBold"
+                  FontSize="12" Click="Export_Click"
+                  ToolTip.Tip="Open the background export queue (Ctrl+E)"/>
           <Border Background="#40506B" Width="1" Height="24" Margin="6,0"/>
           <TextBlock Text="SEQUENCE" FontSize="10" FontWeight="Bold"
                      Foreground="#ABC0E0" VerticalAlignment="Center"/>
