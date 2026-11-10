@@ -63,6 +63,8 @@
           <Menu Background="Transparent" VerticalAlignment="Center">
             <MenuItem Header="Options">
               <MenuItem Header="Preferences…" Click="Options_Click"/>
+              <MenuItem Header="Keyboard shortcuts…" Click="Shortcuts_Click"/>
+              <MenuItem Header="Workspace layouts…" Click="WorkspaceLayouts_Click"/>
               <Separator/>
               <MenuItem Header="Clear preview render cache" Click="ClearRenderCache_Click"/>
             </MenuItem>
@@ -113,6 +115,8 @@
         </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
           <TextBlock Text="LAYOUT" Foreground="#A6B8D0" VerticalAlignment="Center" FontSize="10" Margin="0,0,7,0"/>
+          <Button Content="Layouts…" Click="WorkspaceLayouts_Click"
+                  ToolTip.Tip="Save and restore your preferred panel and timeline arrangement"/>
           <Button Content="Media ↔ Inspector" Click="Swap_Click"/>
           <Button Content="Reset" Click="ResetLayout_Click"/>
         </StackPanel>
@@ -146,6 +150,15 @@
             <Border Background="#2B3444" CornerRadius="3" Padding="7,4"><TextBlock x:Name="ActiveSequenceTitle" Text="Sequence 01"
                           FontSize="11" Foreground="#CFDAEC"/></Border>
             <TextBlock Text="1920 × 1080   ·   30 FPS" FontSize="10" Foreground="#A7B9D2" VerticalAlignment="Center"/>
+            <TextBlock Text="TRACK SIZE" FontSize="10" Foreground="#A7B9D2" VerticalAlignment="Center"/>
+            <ComboBox x:Name="TrackHeightPicker" Width="96" SelectedIndex="1"
+                      ToolTip.Tip="Change timeline track height without changing clip content"
+                      SelectionChanged="TrackHeightPicker_SelectionChanged">
+              <ComboBoxItem Content="Compact"/>
+              <ComboBoxItem Content="Normal"/>
+              <ComboBoxItem Content="Large"/>
+              <ComboBoxItem Content="Extra large"/>
+            </ComboBox>
           </StackPanel>
           <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="7" VerticalAlignment="Center" Margin="0,0,14,0">
             <Button Content="−" Click="ZoomOut_Click"/>
