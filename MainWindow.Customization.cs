@@ -4,6 +4,7 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using CrypticVideo.Services;
+using CrypticVideo.Models;
 
 namespace CrypticVideo;
 
