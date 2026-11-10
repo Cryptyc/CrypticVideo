@@ -329,7 +329,8 @@ internal sealed class DeliveryWindow : Window
                     // RenderAsync already handles encoder probes, GPU fallback,
                     // temporary-file cleanup and atomic replacement on success.
                     var result = await TimelineRenderService.RenderAsync(job.Sequence,
-                        job.Settings, progress, job.Cancellation.Token);
+                        job.Settings, progress, job.Cancellation.Token,
+                        background: true);
                     job.Fraction = 1;
                     job.State = "Completed";
                     job.Detail = $"Encoder: {result.Encoder}" +
