@@ -2946,3 +2946,71 @@ Closing CrypticVideo cancels outstanding exports.
    dialog still functions, and reopen Delivery to inspect recent history.
 
 No CI/build checks are required or added.
+
+## Customisable Editing Workspace
+
+The editor now offers user-wide, non-destructive workspace customisation. These
+settings are local to the Windows account and do **not** alter source media,
+sequence contents, exports or the `.crypticvideo` project format.
+
+### Keyboard shortcuts
+
+Open **Options → Keyboard shortcuts…** to edit the main editing commands:
+save/open, undo/redo, split, ripple delete, clip copy/paste, link/unlink,
+snapping, marker, selection/ripple/roll/slip/slide tools, J/K/L playback,
+frame stepping, edit-point/marker navigation, and delivery. Enter combinations
+such as `Ctrl+K`, `Shift+Delete` or `PageUp`, save, or restore defaults.
+Conflicting and invalid bindings are rejected before saving. Inputs keep
+normal typing behaviour: editing commands do not hijack keys in TextBoxes,
+ComboBoxes or Sliders (save, open, new, and delivery remain global).
+Settings live under `%LOCALAPPDATA%\\CrypticVideo\\keyboard-shortcuts.json`.
+Existing defaults are retained on a first run or when the saved map is invalid.
+
+Menu labels no longer promise fixed shortcut combinations that may have been
+remapped; use the keyboard editor to inspect your current assignments.
+
+### Saved layouts and timeline sizes
+
+- Use **Layouts…** in the top bar (or **Options → Workspace layouts…**) to
+  save named snapshots of active workspace (Editing, Effects, Color or Audio),
+  dock swap, left/right dock widths, timeline height and lane height. Restore,
+  replace or delete up to 20 layouts. The **Standard layout** action returns
+  to the default Editing arrangement. Saved layouts live under
+  `%LOCALAPPDATA%\\CrypticVideo\\workspace-layouts.json`.
+- The **Track size** selector offers compact (60px), normal (64px),
+  large (88px) and extra-large (112px) lanes. Right-click a timeline track
+  or clip to increase, decrease, or reset the height. Track size is a view
+  preference, not an edit to clip durations or track ordering.
+- Right-click a clip for copy, delete, split, ripple delete and link/unlink;
+  right-click a track header for track management, or empty timeline for paste,
+  marker and select all. The existing commands enforce locked-track and linked
+  editing rules, and remain undoable using the standard timeline history.
+  This menu does not introduce a separate editing implementation.
+- Layout presets restore docked arrangements. Floating panels are docked
+  when applying a preset; individual floating-window positions are not stored.
+  Existing per-project dock dimensions continue to load normally until a user
+  explicitly applies a named layout.
+
+### Manual Windows review
+
+1. Rebind Split to `Ctrl+Shift+K`, check that split follows the new shortcut
+   and Ctrl+K no longer splits, then restore defaults. Attempt duplicate and
+   modifier-only shortcuts; neither should save.
+2. Focus a numeric field and press an unmodified editing-tool shortcut; it
+   should not switch tools while editing text. Save/open and Ctrl+E remain
+   available. Check J/K/L, undo/redo and marker navigation.
+3. Resize docks, open Audio, choose large tracks and resize the timeline.
+   Save a named layout, rearrange the editor and apply it: all saved dimensions
+   and workspace state should restore. Reopen the application to verify named
+   presets persisted.
+4. Switch projects after applying a layout; ordinary project opening must
+   continue to restore its own dock dimensions. Apply the named layout again.
+5. Right-click locked, linked and ordinary clips and verify editing actions
+   use the same protections and undo history as toolbar actions. Check
+   right-click track headers and empty timeline areas.
+6. With many video/audio tracks, change all four track heights. Verify clip
+   mouse hit testing, trim handles, drag/drop, waveform alignment, locking,
+   snapping, and vertical scrolling work at every size.
+
+No CI or build workflows have been added; Windows/Avalonia compilation and
+manual UI regression checks should be performed locally.
