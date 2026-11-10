@@ -3014,3 +3014,17 @@ remapped; use the keyboard editor to inspect your current assignments.
 
 No CI or build workflows have been added; Windows/Avalonia compilation and
 manual UI regression checks should be performed locally.
+
+## CrypticVideo application icon
+
+The neon C/V logo is installed as `Assets/CrypticVideo.ico` with embedded
+16, 24, 32 and 48 px icon images. `CrypticVideo.csproj` declares it as the
+Windows `ApplicationIcon`, which embeds it in the compiled executable, and
+as an Avalonia resource. `MainWindow.axaml` sets `Window.Icon` using the
+corresponding `avares://` URI, so the taskbar and main-window title bar use
+the same artwork.
+
+Windows Explorer/taskbar can cache application icons. After rebuilding, close
+any running CrypticVideo process, unpin/re-pin any old shortcut if necessary,
+and launch the newly built EXE to see the icon. No FFmpeg functionality or
+project files are affected.

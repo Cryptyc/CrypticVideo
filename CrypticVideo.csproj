@@ -10,8 +10,12 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <!-- Embed the neon artwork into the Windows .exe and its taskbar identity. -->
+    <ApplicationIcon>Assets/CrypticVideo.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
+    <!-- Avalonia also needs the icon as a runtime resource for Window.Icon. -->
+    <AvaloniaResource Include="Assets/CrypticVideo.ico" />
     <PackageReference Include="Avalonia" Version="11.3.22" />
     <PackageReference Include="Avalonia.Desktop" Version="11.3.22" />
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.22" />
