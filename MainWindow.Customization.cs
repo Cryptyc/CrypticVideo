@@ -1,0 +1,243 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Avalonia.Layout;
+using Avalonia.Media;
+using CrypticVideo.Services;
+using CrypticVideo.Models;
+
+namespace CrypticVideo;
+
+public partial class MainWindow
+{
+    private Dictionary<string, string> _editingShortcuts = EditingShortcuts.Load();
+
+    private async void Shortcuts_Click(object? sender, RoutedEventArgs e)
+    {
+        var window = new KeyboardShortcutsWindow(_editingShortcuts);
+        await window.ShowDialog<bool>(this);
+        if (window.UpdatedBindings is { } saved)
+        {
+            _editingShortcuts = saved;
+            SetStatus("Keyboard shortcuts saved. New bindings are active.");
+        }
+    }
+
+    private void TimelineContextCommand(string command)
+    {
+        switch (command)
+        {
+            case "Split": Split_Click(null, new RoutedEventArgs()); break;
+            case "Copy": CopyClips_Click(null, new RoutedEventArgs()); break;
+            case "Paste": PasteClips_Click(null, new RoutedEventArgs()); break;
+            case "Delete": Delete_Click(null, new RoutedEventArgs()); break;
+            case "RippleDelete": RippleDelete_Click(null, new RoutedEventArgs()); break;
+            case "Link": LinkClips_Click(null, new RoutedEventArgs()); break;
+            case "Unlink": UnlinkClips_Click(null, new RoutedEventArgs()); break;
+            case "Marker": ToggleMarker_Click(null, new RoutedEventArgs()); break;
+            case "SelectAll": SelectAllClips_Click(null, new RoutedEventArgs()); break;
+            case "ManageTracks": ManageTracks_Click(null, new RoutedEventArgs()); break;
+            case "AddVideoTrack": AddVideoTrack_Click(null, new RoutedEventArgs()); break;
+            case "AddAudioTrack": AddAudioTrack_Click(null, new RoutedEventArgs()); break;
+            case "LargerTracks": SetTrackHeight(Timeline.TrackHeightPixels + 12); break;
+            case "SmallerTracks": SetTrackHeight(Timeline.TrackHeightPixels - 12); break;
+            case "ResetTracks": SetTrackHeight(64); break;
+        }
+    }
+
+    private void SetTrackHeight(double value)
+    {
+        Timeline.TrackHeightPixels = value;
+        Timeline.Refresh();
+        UpdateTimelineViewport();
+        SetStatus($"Timeline tracks: {Timeline.TrackHeightPixels:0} px. " +
+            "Save a workspace layout to reuse this size.");
+    }
+
+    private void TrackHeightPicker_SelectionChanged(object? sender,
+        SelectionChangedEventArgs e)
+    {
+        if (Timeline is null || TrackHeightPicker is null || TrackHeightPicker.SelectedIndex < 0) return;
+        SetTrackHeight(TrackHeightPicker.SelectedIndex switch
+        {
+            0 => 60, 1 => 64, 2 => 88, _ => 112
+        });
+    }
+
+    private WorkspaceLayoutPreset CaptureWorkspaceLayout(string name)
+    {
+        var root = (Grid)Content!;
+        return new WorkspaceLayoutPreset(name,
+            Math.Clamp(WorkspaceGrid.ColumnDefinitions[0].ActualWidth, 150, 1200),
+            Math.Clamp(WorkspaceGrid.ColumnDefinitions[4].ActualWidth, 150, 1200),
+            Math.Clamp(root.RowDefinitions[4].ActualHeight, 200, 850),
+            Timeline.TrackHeightPixels, _swapped,
+            _audioWorkspaceVisible ? "Audio" :
+            _colourWorkspaceVisible ? "Color" :
+            _effectsBrowserVisible ? "Effects" : "Editing");
+    }
+
+    private void ApplyWorkspaceLayout(WorkspaceLayoutPreset preset)
+    {
+        if (!WorkspaceLayouts.Valid(preset)) return;
+        // A preset restores the docked arrangement; existing floating
+        // windows must be closed first to avoid one control having two hosts.
+        foreach (var floating in _floating.Values.ToArray()) floating.Close();
+        WorkspaceGrid.ColumnDefinitions[0].Width =
+            new GridLength(preset.LeftWidth);
+        WorkspaceGrid.ColumnDefinitions[4].Width =
+            new GridLength(preset.RightWidth);
+        ((Grid)Content!).RowDefinitions[4].Height =
+            new GridLength(preset.TimelineHeight);
+        _swapped = preset.Swapped;
+        if (TrackHeightPicker is not null)
+        {
+            var heights = new[] { 60d, 64d, 88d, 112d };
+            var nearest = Array.IndexOf(heights,
+                heights.OrderBy(h => Math.Abs(h - preset.TrackHeight)).First());
+            TrackHeightPicker.SelectedIndex = nearest;
+        }
+        Timeline.TrackHeightPixels = preset.TrackHeight;
+        _effectsBrowserVisible = preset.Workspace == "Effects";
+        _colourWorkspaceVisible = preset.Workspace == "Color";
+        _audioWorkspaceVisible = preset.Workspace == "Audio";
+        DockAll();
+        UpdateEffectsWorkspaceButtons();
+        Timeline.Refresh();
+        UpdateTimelineViewport();
+        if (_colourWorkspaceVisible && !_playingRequested) QueueStillPreview();
+        SetStatus($"Applied workspace layout: {preset.Name}.");
+    }
+
+    private async void WorkspaceLayouts_Click(object? sender, RoutedEventArgs e)
+    {
+        var presets = WorkspaceLayouts.Load();
+        var dialog = new Window
+        {
+            Title = "Workspace Layouts — CrypticVideo",
+            Width = 530, Height = 470, MinWidth = 430, MinHeight = 370,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = Brush.Parse("#171B24")
+        };
+        var root = new StackPanel { Spacing = 12, Margin = new Thickness(20) };
+        root.Children.Add(new TextBlock
+        {
+            Text = "SAVED WORKSPACE LAYOUTS", FontSize = 17,
+            FontWeight = FontWeight.Bold, Foreground = Brush.Parse("#E6EDF8")
+        });
+        root.Children.Add(new TextBlock
+        {
+            Text = "Save and restore panel widths, Media/Inspector placement, " +
+                "active workspace, timeline size and track height. " +
+                "Layouts are stored on this computer, not inside projects.",
+            Foreground = Brush.Parse("#AFBDD3"), TextWrapping = TextWrapping.Wrap
+        });
+        var items = new ListBox { Height = 175 };
+        void Refresh()
+        {
+            items.ItemsSource = presets.Select(p =>
+                $"{p.Name}  •  {p.Workspace}  •  {p.TrackHeight:0}px tracks").ToArray();
+        }
+        Refresh();
+        root.Children.Add(items);
+        var name = new TextBox { Watermark = "New layout name" };
+        root.Children.Add(name);
+        var feedback = new TextBlock
+        {
+            Foreground = Brush.Parse("#D9AD86"), TextWrapping = TextWrapping.Wrap
+        };
+        root.Children.Add(feedback);
+        var buttons = new StackPanel { Spacing = 8,
+            Orientation = Orientation.Horizontal };
+        var save = new Button { Content = "Save current" };
+        save.Click += (_, _) =>
+        {
+            try
+            {
+                var label = name.Text?.Trim() ?? "";
+                if (label.Length is < 1 or > 48)
+                {
+                    feedback.Text = "Enter a layout name of 1–48 characters.";
+                    return;
+                }
+                var preset = CaptureWorkspaceLayout(label);
+                var existing = presets.FindIndex(p =>
+                    string.Equals(p.Name, label, StringComparison.OrdinalIgnoreCase));
+                if (existing >= 0) presets[existing] = preset;
+                else presets.Add(preset);
+                WorkspaceLayouts.Save(presets);
+                Refresh();
+                items.SelectedIndex = existing >= 0 ? existing : presets.Count - 1;
+                feedback.Text = $"Saved layout: {label}.";
+            }
+            catch (Exception ex) { feedback.Text = ex.Message; }
+        };
+        var apply = new Button { Content = "Apply selected" };
+        apply.Click += (_, _) =>
+        {
+            if (items.SelectedIndex < 0 || items.SelectedIndex >= presets.Count) return;
+            ApplyWorkspaceLayout(presets[items.SelectedIndex]);
+            dialog.Close();
+        };
+        var delete = new Button { Content = "Delete selected" };
+        delete.Click += (_, _) =>
+        {
+            var index = items.SelectedIndex;
+            if (index < 0 || index >= presets.Count) return;
+            presets.RemoveAt(index);
+            try { WorkspaceLayouts.Save(presets); Refresh(); }
+            catch (Exception ex) { feedback.Text = ex.Message; }
+        };
+        var reset = new Button { Content = "Standard layout" };
+        reset.Click += (_, _) =>
+        {
+            ApplyWorkspaceLayout(new WorkspaceLayoutPreset(
+                "Standard", 310, 290, 390, 64, false, "Editing"));
+            dialog.Close();
+        };
+        foreach (var button in new[] { save, apply, delete, reset })
+            buttons.Children.Add(button);
+        root.Children.Add(buttons);
+        dialog.Content = new ScrollViewer { Content = root };
+        await dialog.ShowDialog(this);
+    }
+
+    private void DispatchShortcut(string command, RoutedEventArgs e)
+    {
+        switch (command)
+        {
+            case "Save": SaveProject_Click(null, e); break;
+            case "SaveAs": SaveAsProject_Click(null, e); break;
+            case "Open": OpenProject_Click(null, e); break;
+            case "New": NewProject_Click(null, e); break;
+            case "Export": Export_Click(null, e); break;
+            case "Undo": Undo_Click(null, e); break;
+            case "Redo": Redo_Click(null, e); break;
+            case "Copy": CopyClips_Click(null, e); break;
+            case "Paste": PasteClips_Click(null, e); break;
+            case "SelectAll": SelectAllClips_Click(null, e); break;
+            case "Split": Split_Click(null, e); break;
+            case "Delete": Delete_Click(null, e); break;
+            case "RippleDelete": RippleDelete_Click(null, e); break;
+            case "Link": LinkClips_Click(null, e); break;
+            case "Unlink": UnlinkClips_Click(null, e); break;
+            case "Snap": ToggleSnapping_Click(null, e); break;
+            case "Marker": ToggleMarker_Click(null, e); break;
+            case "SelectTool": SetTimelineTool(TimelineTool.Select); break;
+            case "RippleTool": SetTimelineTool(TimelineTool.Ripple); break;
+            case "RollTool": SetTimelineTool(TimelineTool.Roll); break;
+            case "SlipTool": SetTimelineTool(TimelineTool.Slip); break;
+            case "SlideTool": SetTimelineTool(TimelineTool.Slide); break;
+            case "ShuttleBack": StartReverseShuttle(); break;
+            case "ShuttleStop": PausePlayback(); break;
+            case "ShuttleForward": PausePlayback(); Play_Click(null, e); break;
+            case "StepBack": StepBack_Click(null, e); break;
+            case "StepForward": StepForward_Click(null, e); break;
+            case "PrevEdit": JumpEditPoint(EditNavigation.Previous); break;
+            case "NextEdit": JumpEditPoint(EditNavigation.Next); break;
+            case "PrevMarker": JumpMarker(EditNavigation.Previous); break;
+            case "NextMarker": JumpMarker(EditNavigation.Next); break;
+            case "Play": Play_Click(null, e); break;
+        }
+    }
+}

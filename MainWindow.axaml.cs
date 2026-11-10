@@ -154,6 +154,7 @@ public partial class MainWindow : Window
             SeekTo(time);
         };
         Timeline.PlayheadChanged += OnTimelineSeek;
+        Timeline.ContextCommand += TimelineContextCommand;
         Timeline.MediaDropped += OnMediaDropped;
         Timeline.ExplorerFilesDropped += (paths, track, time) =>
             _ = AddExplorerFilesToTimelineAsync(paths, track, time);
@@ -2721,60 +2722,14 @@ public partial class MainWindow : Window
 
     private void MainWindow_KeyDown(object? sender, KeyEventArgs e)
     {
-        // Do not consume text-editing shortcuts while a numeric property,
-        // media search, or other TextBox has keyboard focus.
+        // Text editors keep their character/navigation keys. Application-level
+        // save/open/delivery shortcuts remain accessible while editing text.
         var editingText = e.Source is TextBox or ComboBox or Slider;
-        var ctrl = (e.KeyModifiers & KeyModifiers.Control) != 0;
-        var shift = (e.KeyModifiers & KeyModifiers.Shift) != 0;
-
-        if (ctrl && e.Key == Key.S)
-        {
-            if (shift) SaveAsProject_Click(sender, new RoutedEventArgs());
-            else SaveProject_Click(sender, new RoutedEventArgs());
-        }
-        else if (ctrl && e.Key == Key.O) OpenProject_Click(sender, new RoutedEventArgs());
-        else if (ctrl && e.Key == Key.N) NewProject_Click(sender, new RoutedEventArgs());
-        else if (editingText) return;
-        else if (ctrl && e.Key == Key.Z)
-        {
-            if (shift) Redo_Click(sender, new RoutedEventArgs());
-            else Undo_Click(sender, new RoutedEventArgs());
-        }
-        else if (ctrl && e.Key == Key.Y) Redo_Click(sender, new RoutedEventArgs());
-        else if (ctrl && e.Key == Key.C) CopyClips_Click(sender, new RoutedEventArgs());
-        else if (ctrl && e.Key == Key.V) PasteClips_Click(sender, new RoutedEventArgs());
-        else if (ctrl && e.Key == Key.E) Export_Click(sender, new RoutedEventArgs());
-        else if (ctrl && e.Key == Key.A) SelectAllClips_Click(sender, new RoutedEventArgs());
-        else if (ctrl && e.Key == Key.L)
-        {
-            if (shift) UnlinkClips_Click(sender, new RoutedEventArgs());
-            else LinkClips_Click(sender, new RoutedEventArgs());
-        }
-        else if (ctrl && e.Key == Key.K) Split_Click(sender, new RoutedEventArgs());
-        else if (e.Key == Key.Delete)
-        {
-            if (shift) RippleDelete_Click(sender, new RoutedEventArgs());
-            else Delete_Click(sender, new RoutedEventArgs());
-        }
-        else if (!ctrl && e.Key == Key.S) ToggleSnapping_Click(sender, new RoutedEventArgs());
-        else if (!ctrl && !shift && e.Key == Key.M)
-            ToggleMarker_Click(sender, new RoutedEventArgs());
-        else if (!ctrl && !shift && e.Key == Key.V) SetTimelineTool(TimelineTool.Select);
-        else if (!ctrl && !shift && e.Key == Key.R) SetTimelineTool(TimelineTool.Ripple);
-        else if (!ctrl && !shift && e.Key == Key.T) SetTimelineTool(TimelineTool.Roll);
-        else if (!ctrl && !shift && e.Key == Key.Y) SetTimelineTool(TimelineTool.Slip);
-        else if (!ctrl && !shift && e.Key == Key.U) SetTimelineTool(TimelineTool.Slide);
-        else if (!ctrl && !shift && e.Key == Key.J) StartReverseShuttle();
-        else if (!ctrl && !shift && e.Key == Key.K) PausePlayback();
-        else if (!ctrl && !shift && e.Key == Key.L) { PausePlayback(); Play_Click(sender, new RoutedEventArgs()); }
-        else if (!ctrl && e.Key == Key.Left) StepBack_Click(sender, new RoutedEventArgs());
-        else if (!ctrl && e.Key == Key.Right) StepForward_Click(sender, new RoutedEventArgs());
-        else if (!ctrl && e.Key == Key.Up) JumpEditPoint(EditNavigation.Previous);
-        else if (!ctrl && e.Key == Key.Down) JumpEditPoint(EditNavigation.Next);
-        else if (!ctrl && e.Key == Key.PageUp) JumpMarker(EditNavigation.Previous);
-        else if (!ctrl && e.Key == Key.PageDown) JumpMarker(EditNavigation.Next);
-        else if (!ctrl && e.Key == Key.Space) Play_Click(sender, new RoutedEventArgs());
-        else return;
+        var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
+        if (command is null) return;
+        if (editingText && command is not ("Save" or "SaveAs" or "Open" or "New" or "Export"))
+            return;
+        DispatchShortcut(command, new RoutedEventArgs());
         e.Handled = true;
     }
 }
