@@ -57,10 +57,10 @@ public partial class MainWindow
     private void TrackHeightPicker_SelectionChanged(object? sender,
         SelectionChangedEventArgs e)
     {
-        if (TrackHeightPicker?.SelectedIndex is not (>= 0)) return;
+        if (TrackHeightPicker is null || TrackHeightPicker.SelectedIndex < 0) return;
         SetTrackHeight(TrackHeightPicker.SelectedIndex switch
         {
-            0 => 48, 1 => 64, 2 => 88, _ => 112
+            0 => 60, 1 => 64, 2 => 88, _ => 112
         });
     }
 
@@ -90,14 +90,14 @@ public partial class MainWindow
         ((Grid)Content!).RowDefinitions[4].Height =
             new GridLength(preset.TimelineHeight);
         _swapped = preset.Swapped;
-        Timeline.TrackHeightPixels = preset.TrackHeight;
         if (TrackHeightPicker is not null)
         {
-            var heights = new[] { 48d, 64d, 88d, 112d };
+            var heights = new[] { 60d, 64d, 88d, 112d };
             var nearest = Array.IndexOf(heights,
                 heights.OrderBy(h => Math.Abs(h - preset.TrackHeight)).First());
             TrackHeightPicker.SelectedIndex = nearest;
         }
+        Timeline.TrackHeightPixels = preset.TrackHeight;
         _effectsBrowserVisible = preset.Workspace == "Effects";
         _colourWorkspaceVisible = preset.Workspace == "Color";
         _audioWorkspaceVisible = preset.Workspace == "Audio";
