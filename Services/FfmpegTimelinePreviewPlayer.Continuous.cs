@@ -5,6 +5,11 @@ using NAudio.Wave;
 
 namespace CrypticVideo.Services;
 
+/// <summary>Presentation-clock observations, not decoded input FPS. Values
+/// reset for each Play generation and never count invalidated angle frames.</summary>
+internal sealed record PreviewPlaybackTelemetry(
+    int Presented, int Dropped, double MaximumLatenessMs, double ElapsedSeconds);
+
 /// <summary>
 /// Continuous sequence playback with bounded lookahead. FFmpeg subprocesses
 /// can be replaced at window boundaries without restarting the soundcard or
@@ -69,6 +74,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         var fallbackClock = new Stopwatch();
         var clockStarted = false;
         var shownFrames = 0;
+        var droppedFrames = 0;
+        var maxLatenessMs = 0.0;
+        var telemetryWatch = Stopwatch.StartNew();
         try
         {
             while (!token.IsCancellationRequested)
@@ -170,6 +178,16 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         var callback = FrameReady;
                         if (callback is not null) await callback(frame);
                         shownFrames++;
+                    }
+                    else droppedFrames++;
+                    maxLatenessMs = Math.Max(maxLatenessMs, Math.Max(0, late * 1000));
+                    if (telemetryWatch.Elapsed >= TimeSpan.FromSeconds(1))
+                    {
+                        PlaybackTelemetry?.Invoke(generation, new PreviewPlaybackTelemetry(
+                            shownFrames, droppedFrames, maxLatenessMs,
+                            Math.Max(0, Elapsed())));
+                        telemetryWatch.Restart();
+                        maxLatenessMs = 0;
                     }
                 }
                 finally
@@ -350,8 +368,23 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                             {
                                 try
                                 {
-                                    await process.StandardOutput.BaseStream.ReadExactlyAsync(
-                                        pixels.AsMemory(0, FrameBytes), token);
+                                    // An FFmpeg child can remain alive but stop producing
+                                    // frames after a device/driver failure. A bounded read
+                                    // detects that stall, triggering the existing GPU ->
+                                    // software fallback instead of freezing playback.
+                                    using var readDeadline =
+                                        CancellationTokenSource.CreateLinkedTokenSource(token);
+                                    readDeadline.CancelAfter(TimeSpan.FromSeconds(12));
+                                    try
+                                    {
+                                        await process.StandardOutput.BaseStream.ReadExactlyAsync(
+                                            pixels.AsMemory(0, FrameBytes), readDeadline.Token);
+                                    }
+                                    catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                                    {
+                                        throw new TimeoutException(
+                                            "Video decoder produced no frame for 12 seconds.");
+                                    }
                                 }
                                 catch (EndOfStreamException) { break; }
 

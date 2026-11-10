@@ -77,6 +77,7 @@ public partial class MainWindow : Window
     private TextBlock? _viewerDetail;
     private bool _swapped;
     private readonly FfmpegTimelinePreviewPlayer _compositePlayer = new();
+    private DeliveryWindow? _deliveryWindow;
     private readonly ProxyMediaService _proxies = new();
     private readonly CompositeStillCache _stillCache = new();
     private readonly BackgroundPreviewCache _renderCache = new();
@@ -96,6 +97,10 @@ public partial class MainWindow : Window
     private Button? _viewerPlayButton;
     private Button? _gpuDecodeButton;
     private CancellationTokenSource? _seekCancellation;
+    // At most one native still-render process per editor. Cancelled scrubs
+    // release this slot before the newest request starts FFmpeg.
+    private readonly SemaphoreSlim _stillDecodeGate = new(1, 1);
+    private string _previewBackendLabel = "Composite preview";
     private bool _seekBurstActive;
     private int _seekBurstStartFrame = -1;
     private int _seekBurstEndFrame = -1;
@@ -149,6 +154,7 @@ public partial class MainWindow : Window
             SeekTo(time);
         };
         Timeline.PlayheadChanged += OnTimelineSeek;
+        Timeline.ContextCommand += TimelineContextCommand;
         Timeline.MediaDropped += OnMediaDropped;
         Timeline.ExplorerFilesDropped += (paths, track, time) =>
             _ = AddExplorerFilesToTimelineAsync(paths, track, time);
@@ -188,6 +194,8 @@ public partial class MainWindow : Window
         _reverseTimer.Tick += (_, _) => AdvanceReverseShuttle();
         _compositePlayer.BackendChanged += (generation, backend, fallbackReason) =>
             Dispatcher.UIThread.Post(() => OnVideoBackendChanged(generation, backend, fallbackReason));
+        _compositePlayer.PlaybackTelemetry += (generation, sample) =>
+            Dispatcher.UIThread.Post(() => OnPlaybackTelemetry(generation, sample));
         AttachProjectEvents(_project);
         _panels["media"] = BuildMediaPanel();
         _panels["effects"] = BuildEffectsPanel();
@@ -231,6 +239,8 @@ public partial class MainWindow : Window
             CancelKeyColorPicker();
             CloseMulticamMonitor();
             _mixerRefreshCancellation?.Cancel();
+            _deliveryWindow?.CloseForOwner();
+            _deliveryWindow = null;
             _compositePlayer.Dispose();
             _renderCacheDebounce.Stop();
             CancelRenderCachePlanning();
@@ -2177,26 +2187,18 @@ public partial class MainWindow : Window
             PlayCurrentSegment();
         }
     }
-    private async void Export_Click(object? sender, RoutedEventArgs e)
+    private void Export_Click(object? sender, RoutedEventArgs e)
     {
-        try
-        {
-            // Capture a stable render plan. Changes made to the live timeline
-            // while FFmpeg runs cannot change this export halfway through.
-            var snapshot = TimelineRenderService.Capture(_project,
-                requirePreparedStabilization: true);
-            PausePlayback();
-            var dialog = new ExportWindow(snapshot, _project.ProjectName,
-                _editorSettings.ExportEncoding);
-            await dialog.ShowDialog(this);
-            if (dialog.ExportedPath is { } exported)
-                SetStatus($"Exported video: {exported}");
-        }
-        catch (Exception ex)
-        {
-            await ShowMessageAsync("Cannot export project", ex.Message);
-            SetStatus($"Export unavailable: {ex.Message}");
-        }
+        // Keep the editor active while delivery jobs work from immutable
+        // sequence captures. The dialog is modeless and retains the queue
+        // when hidden and reopened through File > Export or Ctrl+E.
+        _deliveryWindow ??= new DeliveryWindow(
+            () => (TimelineRenderService.Capture(_project,
+                requirePreparedStabilization: true), _project.ProjectName),
+            _editorSettings.ExportEncoding);
+        if (!_deliveryWindow.IsVisible) _deliveryWindow.Show(this);
+        _deliveryWindow.Activate();
+        SetStatus("Delivery workspace opened. Queue exports and keep editing.");
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
@@ -2227,6 +2229,7 @@ public partial class MainWindow : Window
             Timeline.Refresh();
         }
         _lastPlaybackUiFrame = -1;
+        _previewBackendLabel = "Composite preview";
     }
 
     private void SeekTo(double time)
@@ -2373,8 +2376,9 @@ public partial class MainWindow : Window
             _lastPlaybackUiFrame = -1;
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
                 _project.PlayheadSeconds, _decodeMode);
+            _previewBackendLabel = "Buffering composite preview • continuous audio clock";
             if (_viewerDetail is not null)
-                _viewerDetail.Text = "Buffering composite preview • continuous audio clock";
+                _viewerDetail.Text = _previewBackendLabel;
             SetStatus($"Buffering continuous timeline preview at {_project.PlayheadSeconds:0.00}s…");
         }
         catch (Exception ex)
@@ -2447,31 +2451,45 @@ public partial class MainWindow : Window
         if (_closing || generation != _activePlaybackGeneration) return;
         if (backend == VideoDecodeBackend.CachedPreview)
         {
+            _previewBackendLabel = "Composite • lossless render cache • audio-synced 30 FPS";
             if (_viewerDetail is not null)
-                _viewerDetail.Text = "Composite • lossless render cache • audio-synced 30 FPS";
+                _viewerDetail.Text = _previewBackendLabel;
             SetStatus("Live composite: playing a cached preview segment, with original mixed audio.");
         }
         else if (backend == VideoDecodeBackend.CudaCompositing)
         {
+            _previewBackendLabel = "Composite • CUDA GPU layers • audio-synced 30 FPS";
             if (_viewerDetail is not null)
-                _viewerDetail.Text = "Composite • CUDA GPU layers • audio-synced 30 FPS";
+                _viewerDetail.Text = _previewBackendLabel;
             SetStatus("Live composite: CUDA GPU layer blending with FFmpeg effects and mixed audio.");
         }
         else if (backend == VideoDecodeBackend.Direct3D11)
         {
+            _previewBackendLabel = "Composite • D3D11 decode • CPU layers • 30 FPS";
             if (_viewerDetail is not null)
-                _viewerDetail.Text = "Composite • D3D11 decode • CPU layers • 30 FPS";
+                _viewerDetail.Text = _previewBackendLabel;
             SetStatus("Live composite: D3D11VA video decode and FFmpeg software compositing with mixed audio.");
         }
         else
         {
+            _previewBackendLabel = "Composite • software decode • audio-synced 30 FPS";
             if (_viewerDetail is not null)
-                _viewerDetail.Text = "Composite • software decode • audio-synced 30 FPS";
+                _viewerDetail.Text = _previewBackendLabel;
             if (!string.IsNullOrEmpty(fallbackReason))
                 SetStatus($"GPU acceleration unavailable; continuing in software. {fallbackReason}");
             else
                 SetStatus("Live composite: CPU video decoding and mixed audio.");
         }
+    }
+
+    private void OnPlaybackTelemetry(int generation, PreviewPlaybackTelemetry sample)
+    {
+        if (_closing || !_playingRequested || generation != _activePlaybackGeneration ||
+            _viewerDetail is null) return;
+        var observed = sample.Presented + sample.Dropped;
+        var percentage = observed == 0 ? 0 : sample.Dropped * 100.0 / observed;
+        _viewerDetail.Text = $"{_previewBackendLabel} • dropped {sample.Dropped}/{observed} " +
+            $"({percentage:0.0}%) • peak late {sample.MaximumLatenessMs:0} ms";
     }
 
     private void OnPlaybackFailure(int generation, string error)
@@ -2648,8 +2666,12 @@ public partial class MainWindow : Window
         {
             // Wait for the seek gesture to settle, but do not postpone
             // the first frame until all ten frames have decoded.
-            await Task.Delay(90, token);
-            var start = firstFrame / (double)_project.FrameRate;
+            await Task.Delay(55, token);
+            var start = firstFrame / (double)sequence.FramesPerSecond;
+            await _stillDecodeGate.WaitAsync(token);
+            try
+            {
+            token.ThrowIfCancellationRequested();
             await Task.Run(() => FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(
                 sequence, start, frameCount, _decodeMode, async (offset, pixels) =>
                 {
@@ -2669,6 +2691,8 @@ public partial class MainWindow : Window
                                 frameNumber / (double)_project.FrameRate));
                     }).GetTask();
                 }, token, _renderCache), token);
+            }
+            finally { _stillDecodeGate.Release(); }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
@@ -2698,60 +2722,14 @@ public partial class MainWindow : Window
 
     private void MainWindow_KeyDown(object? sender, KeyEventArgs e)
     {
-        // Do not consume text-editing shortcuts while a numeric property,
-        // media search, or other TextBox has keyboard focus.
+        // Text editors keep their character/navigation keys. Application-level
+        // save/open/delivery shortcuts remain accessible while editing text.
         var editingText = e.Source is TextBox or ComboBox or Slider;
-        var ctrl = (e.KeyModifiers & KeyModifiers.Control) != 0;
-        var shift = (e.KeyModifiers & KeyModifiers.Shift) != 0;
-
-        if (ctrl && e.Key == Key.S)
-        {
-            if (shift) SaveAsProject_Click(sender, new RoutedEventArgs());
-            else SaveProject_Click(sender, new RoutedEventArgs());
-        }
-        else if (ctrl && e.Key == Key.O) OpenProject_Click(sender, new RoutedEventArgs());
-        else if (ctrl && e.Key == Key.N) NewProject_Click(sender, new RoutedEventArgs());
-        else if (editingText) return;
-        else if (ctrl && e.Key == Key.Z)
-        {
-            if (shift) Redo_Click(sender, new RoutedEventArgs());
-            else Undo_Click(sender, new RoutedEventArgs());
-        }
-        else if (ctrl && e.Key == Key.Y) Redo_Click(sender, new RoutedEventArgs());
-        else if (ctrl && e.Key == Key.C) CopyClips_Click(sender, new RoutedEventArgs());
-        else if (ctrl && e.Key == Key.V) PasteClips_Click(sender, new RoutedEventArgs());
-        else if (ctrl && e.Key == Key.E) Export_Click(sender, new RoutedEventArgs());
-        else if (ctrl && e.Key == Key.A) SelectAllClips_Click(sender, new RoutedEventArgs());
-        else if (ctrl && e.Key == Key.L)
-        {
-            if (shift) UnlinkClips_Click(sender, new RoutedEventArgs());
-            else LinkClips_Click(sender, new RoutedEventArgs());
-        }
-        else if (ctrl && e.Key == Key.K) Split_Click(sender, new RoutedEventArgs());
-        else if (e.Key == Key.Delete)
-        {
-            if (shift) RippleDelete_Click(sender, new RoutedEventArgs());
-            else Delete_Click(sender, new RoutedEventArgs());
-        }
-        else if (!ctrl && e.Key == Key.S) ToggleSnapping_Click(sender, new RoutedEventArgs());
-        else if (!ctrl && !shift && e.Key == Key.M)
-            ToggleMarker_Click(sender, new RoutedEventArgs());
-        else if (!ctrl && !shift && e.Key == Key.V) SetTimelineTool(TimelineTool.Select);
-        else if (!ctrl && !shift && e.Key == Key.R) SetTimelineTool(TimelineTool.Ripple);
-        else if (!ctrl && !shift && e.Key == Key.T) SetTimelineTool(TimelineTool.Roll);
-        else if (!ctrl && !shift && e.Key == Key.Y) SetTimelineTool(TimelineTool.Slip);
-        else if (!ctrl && !shift && e.Key == Key.U) SetTimelineTool(TimelineTool.Slide);
-        else if (!ctrl && !shift && e.Key == Key.J) StartReverseShuttle();
-        else if (!ctrl && !shift && e.Key == Key.K) PausePlayback();
-        else if (!ctrl && !shift && e.Key == Key.L) { PausePlayback(); Play_Click(sender, new RoutedEventArgs()); }
-        else if (!ctrl && e.Key == Key.Left) StepBack_Click(sender, new RoutedEventArgs());
-        else if (!ctrl && e.Key == Key.Right) StepForward_Click(sender, new RoutedEventArgs());
-        else if (!ctrl && e.Key == Key.Up) JumpEditPoint(EditNavigation.Previous);
-        else if (!ctrl && e.Key == Key.Down) JumpEditPoint(EditNavigation.Next);
-        else if (!ctrl && e.Key == Key.PageUp) JumpMarker(EditNavigation.Previous);
-        else if (!ctrl && e.Key == Key.PageDown) JumpMarker(EditNavigation.Next);
-        else if (!ctrl && e.Key == Key.Space) Play_Click(sender, new RoutedEventArgs());
-        else return;
+        var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
+        if (command is null) return;
+        if (editingText && command is not ("Save" or "SaveAs" or "Open" or "New" or "Export"))
+            return;
+        DispatchShortcut(command, new RoutedEventArgs());
         e.Handled = true;
     }
 }

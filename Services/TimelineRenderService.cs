@@ -580,7 +580,7 @@ internal static class TimelineRenderService
 
     public static async Task<ExportResult> RenderAsync(RenderSequence sequence,
         ExportSettings settings, IProgress<RenderProgress>? progress,
-        CancellationToken token)
+        CancellationToken token, bool background = false)
     {
         ValidateSettings(sequence, settings);
         var available = await DetectEncodersAsync(token);
@@ -640,7 +640,7 @@ internal static class TimelineRenderService
                             "Compositing video layers on the CUDA GPU…"));
                         await RenderAttemptAsync(sequence,
                             settings with { Encoder = candidate.Name }, progress, token,
-                            cudaCompositing: true);
+                            cudaCompositing: true, background: background);
                         compositedOnCuda = true;
                     }
                     catch (OperationCanceledException) { throw; }
@@ -652,12 +652,14 @@ internal static class TimelineRenderService
                             "CUDA compositing unavailable (" + ex.Message +
                             "). Retrying CPU compositing with the same encoder…"));
                         await RenderAttemptAsync(sequence,
-                            settings with { Encoder = candidate.Name }, progress, token);
+                            settings with { Encoder = candidate.Name }, progress, token,
+                            background: background);
                     }
                 }
                 else
                     await RenderAttemptAsync(sequence,
-                        settings with { Encoder = candidate.Name }, progress, token);
+                        settings with { Encoder = candidate.Name }, progress, token,
+                        background: background);
                 return new ExportResult(candidate.Name,
                     ExportProfiles.IsGpu(candidate.Name),
                     index != 0 || compositorFellBack,
@@ -686,7 +688,8 @@ internal static class TimelineRenderService
     /// </summary>
     private static async Task RenderAttemptAsync(RenderSequence sequence,
         ExportSettings settings, IProgress<RenderProgress>? progress,
-        CancellationToken token, bool cudaCompositing = false)
+        CancellationToken token, bool cudaCompositing = false,
+        bool background = false)
     {
         var destination = Path.GetFullPath(settings.Destination);
         var outputDirectory = Path.GetDirectoryName(destination)!;
@@ -805,6 +808,15 @@ internal static class TimelineRenderService
             progress?.Report(new RenderProgress(0, "Starting FFmpeg renderer…"));
             using var process = Process.Start(info) ??
                 throw new InvalidOperationException("Unable to launch FFmpeg renderer.");
+            // Reduce resource contention with the interactive editor. This
+            // affects only jobs explicitly queued as background deliveries.
+            if (background)
+            {
+                try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
+                catch (Exception ex) when (ex is InvalidOperationException
+                    or System.ComponentModel.Win32Exception
+                    or System.PlatformNotSupportedException) { }
+            }
             using var cancellation = token.Register(() => FfmpegMediaService.Kill(process));
             var errors = ReadErrorsAsync(process.StandardError);
             var reporting = ReadProgressAsync(process.StandardOutput,

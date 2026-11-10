@@ -2862,3 +2862,155 @@ FFmpeg filter smoke tests on synthetic footage validated Rec.709→PQ
 `libx265` with BT.2020/PQ tags (verified by ffprobe). A local .NET
 8 / Avalonia Windows build was not available for end-to-end testing.
 This change does **not** add CI or build checks.
+
+## Playback reliability and seek responsiveness
+
+- Still-frame scrubbing is debounced for 55 ms and only one FFmpeg still-render
+  process is permitted at a time. Superseded requests are cancelled before
+  they acquire the decoder slot, preventing rapid dragging from spawning
+  multiple competing compositor processes. The first frame of an active burst
+  still appears progressively; neighbouring frames populate the existing LRU.
+- During continuous playback the viewer footer reports the active render
+  backend, cumulative frames dropped relative to the audio-device clock, the
+  drop percentage and maximum observed lateness in the last reporting interval.
+  Samples update approximately once per second and reset for each playback
+  generation. This distinguishes a slow compositor from a frozen UI without
+  changing timeline or export frame cadence.
+- Realtime FFmpeg frame reads have a 12-second inactivity watchdog. A stalled
+  GPU compositor is torn down and retried via the existing CPU fallback;
+  an unrecoverable software stall is reported rather than silently hanging.
+- As before, a late video frame is discarded rather than delaying WaveOut;
+  audio remains the presentation clock. GPU and cached-preview fallbacks are
+  unchanged, and exports still use full-resolution original media.
+
+Manual Windows checks: rapidly drag the playhead across a dense multi-layer
+sequence and confirm stale frames never replace the current position; step
+through nearby frames and verify cached replay; compare playback with GPU Auto
+and Off, force an unsupported GPU path, and observe drop diagnostics on a
+heavy sequence. Pause/play should reset the counters. Verify mixed audio
+stays synchronized through 60-second decoder windows and multicam cuts.
+
+## Export & Delivery workspace (background render queue)
+
+Open **Deliver** in the top toolbar, choose **File → Export Video**, or
+press **Ctrl+E**. Delivery opens as a separate modeless workspace, so editing
+and sequence switching remain available while renders run. Closing/hiding the
+workspace does not cancel its active queue; reopening it restores the queue.
+Closing CrypticVideo cancels outstanding exports.
+
+- Select an existing 720p, 1080p, 4K, vertical, or square delivery preset,
+  or adjust resolution, codec and video/audio bitrate and save a reusable
+  custom preset. User presets live under LocalAppData and are validated when
+  loaded. Select acceleration policy (automatic GPU-to-software fallback, GPU only, or CPU
+  only) and SDR/HDR output colour. Each click of **Add current sequence…**
+  captures an immutable snapshot of the *currently active* timeline, including
+  nested edits, effects, track audio, colour management and all export settings.
+  Capture occurs before the destination picker so edits during file selection
+  cannot change the queued job.
+- Multiple queued deliveries are processed **serially**, not simultaneously,
+  to avoid competing FFmpeg exports. Jobs can be reordered before they run,
+  cancelled, removed, or retried on failure. Each job displays its encoder,
+  status, destination, progress and errors. Completed export metadata is kept
+  in a local recent-history file under LocalAppData.
+- Existing delivery safeguards are inherited from the same transactional
+  MP4 render engine used by the former Export dialog. Queue admission validates
+  settings, blocks overwrite of source media (including nested sources), checks
+  reachable source files, and rejects concurrent jobs writing to the same
+  destination. FFmpeg renders to a temporary file and publishes successful
+  output atomically, leaving a pre-existing output intact on failure/cancel.
+- **Advanced single export…** retains the prior modal export dialog's manual
+  encoder selection, custom bitrate and quality controls. It is not a queued
+  job; for background batch delivery use the preset queue.
+- The queue runs only while the application is open; pending jobs are not
+  automatically resumed after a restart. Recent completion history and custom
+  presets are persisted, not source snapshots. Pause/resume of an individual
+  running FFmpeg process, multi-pass encoding, MOV/ProRes/DNxHR outputs,
+  and output-frame-rate conversion are not yet offered by this workspace.
+  FFmpeg capabilities and the currently supported MP4 codecs still apply.
+
+### Manual Windows validation
+
+1. Queue two presets for the same sequence with different filenames. Let the
+   first run while trimming/editing or switching sequences; both outputs must
+   match their capture-time snapshots, with no active-project interruption.
+2. Queue an HDR PQ job; verify HEVC/10-bit output and source media protection.
+3. Reorder two waiting jobs, cancel a pending job, then cancel an active render.
+   Verify neither cancellation replaces an existing destination. Retry a
+   deliberately failed job after correcting its source or output environment.
+4. Hide Delivery while an export is active, reopen with Ctrl+E and verify its
+   progress has continued. Close the editor while exporting and verify safe
+   cancellation/cleanup.
+5. Queue with a missing source, duplicate destination or unsupported GPU-only
+   codec and confirm a helpful error; in automatic mode test encoder fallback.
+6. Export from Advanced single export to verify the original custom encoding
+   dialog still functions, and reopen Delivery to inspect recent history.
+
+No CI/build checks are required or added.
+
+## Customisable Editing Workspace
+
+The editor now offers user-wide, non-destructive workspace customisation. These
+settings are local to the Windows account and do **not** alter source media,
+sequence contents, exports or the `.crypticvideo` project format.
+
+### Keyboard shortcuts
+
+Open **Options → Keyboard shortcuts…** to edit the main editing commands:
+save/open, undo/redo, split, ripple delete, clip copy/paste, link/unlink,
+snapping, marker, selection/ripple/roll/slip/slide tools, J/K/L playback,
+frame stepping, edit-point/marker navigation, and delivery. Enter combinations
+such as `Ctrl+K`, `Shift+Delete` or `PageUp`, save, or restore defaults.
+Conflicting and invalid bindings are rejected before saving. Inputs keep
+normal typing behaviour: editing commands do not hijack keys in TextBoxes,
+ComboBoxes or Sliders (save, open, new, and delivery remain global).
+Settings live under `%LOCALAPPDATA%\\CrypticVideo\\keyboard-shortcuts.json`.
+Existing defaults are retained on a first run or when the saved map is invalid.
+
+Menu labels no longer promise fixed shortcut combinations that may have been
+remapped; use the keyboard editor to inspect your current assignments.
+
+### Saved layouts and timeline sizes
+
+- Use **Layouts…** in the top bar (or **Options → Workspace layouts…**) to
+  save named snapshots of active workspace (Editing, Effects, Color or Audio),
+  dock swap, left/right dock widths, timeline height and lane height. Restore,
+  replace or delete up to 20 layouts. The **Standard layout** action returns
+  to the default Editing arrangement. Saved layouts live under
+  `%LOCALAPPDATA%\\CrypticVideo\\workspace-layouts.json`.
+- The **Track size** selector offers compact (60px), normal (64px),
+  large (88px) and extra-large (112px) lanes. Right-click a timeline track
+  or clip to increase, decrease, or reset the height. Track size is a view
+  preference, not an edit to clip durations or track ordering.
+- Right-click a clip for copy, delete, split, ripple delete and link/unlink;
+  right-click a track header for track management, or empty timeline for paste,
+  marker and select all. The existing commands enforce locked-track and linked
+  editing rules, and remain undoable using the standard timeline history.
+  This menu does not introduce a separate editing implementation.
+- Layout presets restore docked arrangements. Floating panels are docked
+  when applying a preset; individual floating-window positions are not stored.
+  Existing per-project dock dimensions continue to load normally until a user
+  explicitly applies a named layout.
+
+### Manual Windows review
+
+1. Rebind Split to `Ctrl+Shift+K`, check that split follows the new shortcut
+   and Ctrl+K no longer splits, then restore defaults. Attempt duplicate and
+   modifier-only shortcuts; neither should save.
+2. Focus a numeric field and press an unmodified editing-tool shortcut; it
+   should not switch tools while editing text. Save/open and Ctrl+E remain
+   available. Check J/K/L, undo/redo and marker navigation.
+3. Resize docks, open Audio, choose large tracks and resize the timeline.
+   Save a named layout, rearrange the editor and apply it: all saved dimensions
+   and workspace state should restore. Reopen the application to verify named
+   presets persisted.
+4. Switch projects after applying a layout; ordinary project opening must
+   continue to restore its own dock dimensions. Apply the named layout again.
+5. Right-click locked, linked and ordinary clips and verify editing actions
+   use the same protections and undo history as toolbar actions. Check
+   right-click track headers and empty timeline areas.
+6. With many video/audio tracks, change all four track heights. Verify clip
+   mouse hit testing, trim handles, drag/drop, waveform alignment, locking,
+   snapping, and vertical scrolling work at every size.
+
+No CI or build workflows have been added; Windows/Avalonia compilation and
+manual UI regression checks should be performed locally.
