@@ -2889,3 +2889,60 @@ through nearby frames and verify cached replay; compare playback with GPU Auto
 and Off, force an unsupported GPU path, and observe drop diagnostics on a
 heavy sequence. Pause/play should reset the counters. Verify mixed audio
 stays synchronized through 60-second decoder windows and multicam cuts.
+
+## Export & Delivery workspace (background render queue)
+
+Open **Deliver** in the top toolbar, choose **File → Export Video**, or
+press **Ctrl+E**. Delivery opens as a separate modeless workspace, so editing
+and sequence switching remain available while renders run. Closing/hiding the
+workspace does not cancel its active queue; reopening it restores the queue.
+Closing CrypticVideo cancels outstanding exports.
+
+- Select an existing 720p, 1080p, 4K, vertical, or square delivery preset,
+  or adjust resolution, codec and video/audio bitrate and save a reusable
+  custom preset. User presets live under LocalAppData and are validated when
+  loaded. Select acceleration policy (automatic GPU-to-software fallback, GPU only, or CPU
+  only) and SDR/HDR output colour. Each click of **Add current sequence…**
+  captures an immutable snapshot of the *currently active* timeline, including
+  nested edits, effects, track audio, colour management and all export settings.
+  Capture occurs before the destination picker so edits during file selection
+  cannot change the queued job.
+- Multiple queued deliveries are processed **serially**, not simultaneously,
+  to avoid competing FFmpeg exports. Jobs can be reordered before they run,
+  cancelled, removed, or retried on failure. Each job displays its encoder,
+  status, destination, progress and errors. Completed export metadata is kept
+  in a local recent-history file under LocalAppData.
+- Existing delivery safeguards are inherited from the same transactional
+  MP4 render engine used by the former Export dialog. Queue admission validates
+  settings, blocks overwrite of source media (including nested sources), checks
+  reachable source files, and rejects concurrent jobs writing to the same
+  destination. FFmpeg renders to a temporary file and publishes successful
+  output atomically, leaving a pre-existing output intact on failure/cancel.
+- **Advanced single export…** retains the prior modal export dialog's manual
+  encoder selection, custom bitrate and quality controls. It is not a queued
+  job; for background batch delivery use the preset queue.
+- The queue runs only while the application is open; pending jobs are not
+  automatically resumed after a restart. Recent completion history and custom
+  presets are persisted, not source snapshots. Pause/resume of an individual
+  running FFmpeg process, multi-pass encoding, MOV/ProRes/DNxHR outputs,
+  and output-frame-rate conversion are not yet offered by this workspace.
+  FFmpeg capabilities and the currently supported MP4 codecs still apply.
+
+### Manual Windows validation
+
+1. Queue two presets for the same sequence with different filenames. Let the
+   first run while trimming/editing or switching sequences; both outputs must
+   match their capture-time snapshots, with no active-project interruption.
+2. Queue an HDR PQ job; verify HEVC/10-bit output and source media protection.
+3. Reorder two waiting jobs, cancel a pending job, then cancel an active render.
+   Verify neither cancellation replaces an existing destination. Retry a
+   deliberately failed job after correcting its source or output environment.
+4. Hide Delivery while an export is active, reopen with Ctrl+E and verify its
+   progress has continued. Close the editor while exporting and verify safe
+   cancellation/cleanup.
+5. Queue with a missing source, duplicate destination or unsupported GPU-only
+   codec and confirm a helpful error; in automatic mode test encoder fallback.
+6. Export from Advanced single export to verify the original custom encoding
+   dialog still functions, and reopen Delivery to inspect recent history.
+
+No CI/build checks are required or added.

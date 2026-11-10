@@ -77,6 +77,7 @@ public partial class MainWindow : Window
     private TextBlock? _viewerDetail;
     private bool _swapped;
     private readonly FfmpegTimelinePreviewPlayer _compositePlayer = new();
+    private DeliveryWindow? _deliveryWindow;
     private readonly ProxyMediaService _proxies = new();
     private readonly CompositeStillCache _stillCache = new();
     private readonly BackgroundPreviewCache _renderCache = new();
@@ -237,6 +238,8 @@ public partial class MainWindow : Window
             CancelKeyColorPicker();
             CloseMulticamMonitor();
             _mixerRefreshCancellation?.Cancel();
+            _deliveryWindow?.CloseForOwner();
+            _deliveryWindow = null;
             _compositePlayer.Dispose();
             _renderCacheDebounce.Stop();
             CancelRenderCachePlanning();
@@ -2183,26 +2186,18 @@ public partial class MainWindow : Window
             PlayCurrentSegment();
         }
     }
-    private async void Export_Click(object? sender, RoutedEventArgs e)
+    private void Export_Click(object? sender, RoutedEventArgs e)
     {
-        try
-        {
-            // Capture a stable render plan. Changes made to the live timeline
-            // while FFmpeg runs cannot change this export halfway through.
-            var snapshot = TimelineRenderService.Capture(_project,
-                requirePreparedStabilization: true);
-            PausePlayback();
-            var dialog = new ExportWindow(snapshot, _project.ProjectName,
-                _editorSettings.ExportEncoding);
-            await dialog.ShowDialog(this);
-            if (dialog.ExportedPath is { } exported)
-                SetStatus($"Exported video: {exported}");
-        }
-        catch (Exception ex)
-        {
-            await ShowMessageAsync("Cannot export project", ex.Message);
-            SetStatus($"Export unavailable: {ex.Message}");
-        }
+        // Keep the editor active while delivery jobs work from immutable
+        // sequence captures. The dialog is modeless and retains the queue
+        // when hidden and reopened through File > Export or Ctrl+E.
+        _deliveryWindow ??= new DeliveryWindow(
+            () => (TimelineRenderService.Capture(_project,
+                requirePreparedStabilization: true), _project.ProjectName),
+            _editorSettings.ExportEncoding);
+        if (!_deliveryWindow.IsVisible) _deliveryWindow.Show(this);
+        _deliveryWindow.Activate();
+        SetStatus("Delivery workspace opened. Queue exports and keep editing.");
     }
 
     private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
