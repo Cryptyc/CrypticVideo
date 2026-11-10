@@ -17,6 +17,7 @@ public partial class MainWindow
 
     private Control BuildColorGradePanel()
     {
+        _gradeControls.Clear();
         var panel = new StackPanel { Spacing = 8 };
         panel.Children.Add(SectionTitle("COLOUR CORRECTION & GRADING"));
 
