@@ -2,6 +2,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:controls="using:CrypticVideo.Controls"
         x:Class="CrypticVideo.MainWindow"
+        Icon="avares://CrypticVideo/Assets/CrypticVideo.ico"
         Title="CrypticVideo — Video Editor" Width="1510" Height="920" MinWidth="1030" MinHeight="640"
         WindowStartupLocation="CenterScreen">
   <Grid RowDefinitions="48,48,*,5,390,27">
