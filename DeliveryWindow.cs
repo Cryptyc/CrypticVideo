@@ -39,6 +39,13 @@ internal sealed class DeliveryWindow : Window
     private readonly List<DeliveryJob> _jobs = new();
     private readonly List<string> _log = new();
     private readonly ComboBox _preset = new();
+    private readonly List<ExportProfile> _profiles = ExportProfiles.BuiltIn.ToList();
+    private readonly List<ExportProfile> _userProfiles = new();
+    private readonly ComboBox _resolution = new();
+    private readonly ComboBox _codec = new();
+    private readonly ComboBox _audioBitrate = new();
+    private readonly TextBox _videoBitrate = new();
+    private readonly TextBox _presetName = new() { Watermark = "New preset name", Width = 185 };
     private readonly ComboBox _mode = new();
     private readonly ComboBox _colour = new();
     private readonly ListBox _queue = new() { MinHeight = 210 };
@@ -55,6 +62,10 @@ internal sealed class DeliveryWindow : Window
     private readonly TextBlock _history = new() { TextWrapping = TextWrapping.Wrap };
     private bool _workerRunning;
     private bool _reallyClosing;
+
+    private static string PresetsPath => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        "CrypticVideo", "delivery-presets.json");
 
     private static string HistoryPath => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -73,8 +84,18 @@ internal sealed class DeliveryWindow : Window
         Background = Brush.Parse("#171B24");
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
 
-        _preset.ItemsSource = ExportProfiles.BuiltIn;
+        LoadUserPresets();
+        _preset.ItemsSource = _profiles;
         _preset.SelectedIndex = 1;
+        _resolution.ItemsSource = ExportProfiles.Resolutions;
+        _codec.ItemsSource = new[] { "H.264 / AVC", "H.265 / HEVC" };
+        _audioBitrate.ItemsSource = new[] { "128 kbps AAC", "192 kbps AAC",
+            "256 kbps AAC", "320 kbps AAC" };
+        _preset.SelectionChanged += (_, _) =>
+        {
+            if (_preset.SelectedItem is ExportProfile profile) ApplyPreset(profile);
+        };
+        ApplyPreset(_profiles[1]);
         _mode.ItemsSource = new[] { "Automatic (GPU then software)", "GPU only",
             "Software only" };
         _mode.SelectedIndex = defaultEncoding == ExportEncodingPreference.SoftwareOnly
@@ -98,6 +119,19 @@ internal sealed class DeliveryWindow : Window
         AddField(options, "Encoder", _mode, 1);
         AddField(options, "Output colour", _colour, 2);
         body.Children.Add(options);
+        var quality = new Grid { ColumnDefinitions = new ColumnDefinitions("2*,1*,1*,1*"),
+            ColumnSpacing = 12 };
+        AddField(quality, "Output resolution", _resolution, 0);
+        AddField(quality, "Codec (SDR)", _codec, 1);
+        AddField(quality, "Video Mbps", _videoBitrate, 2);
+        AddField(quality, "Audio", _audioBitrate, 3);
+        body.Children.Add(quality);
+        var presetsRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        presetsRow.Children.Add(_presetName);
+        var savePreset = new Button { Content = "Save custom preset" };
+        savePreset.Click += SavePreset_Click;
+        presetsRow.Children.Add(savePreset);
+        body.Children.Add(presetsRow);
         _add.Click += Add_Click;
         var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         actions.Children.Add(_add);
@@ -245,8 +279,10 @@ internal sealed class DeliveryWindow : Window
             var (sequence, name) = _snapshot();
             if (sequence.DurationSeconds <= 0)
                 throw new InvalidOperationException("The active sequence is empty.");
-            var profile = ExportProfiles.BuiltIn[Math.Clamp(_preset.SelectedIndex,
-                0, ExportProfiles.BuiltIn.Count - 1)];
+            var profile = _preset.SelectedItem as ExportProfile ?? _profiles[1];
+            var resolution = ExportProfiles.Resolutions[Math.Clamp(
+                _resolution.SelectedIndex, 0, ExportProfiles.Resolutions.Count - 1)];
+            var bitrate = ParseVideoBitrate();
             var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
             {
                 Title = "Queue MP4 delivery",
@@ -268,9 +304,10 @@ internal sealed class DeliveryWindow : Window
                 throw new InvalidOperationException("An active queued export already targets that file.");
             var colour = (VideoColourSpace)Math.Clamp(_colour.SelectedIndex, 0, 2);
             var codec = colour == VideoColourSpace.Rec709
-                ? profile.Codec : ExportVideoCodec.Hevc;
-            var settings = new ExportSettings(output, "auto", profile.Width,
-                profile.Height, profile.VideoBitrateKbps, profile.AudioBitrateKbps,
+                ? (ExportVideoCodec)Math.Clamp(_codec.SelectedIndex, 0, 1)
+                : ExportVideoCodec.Hevc;
+            var settings = new ExportSettings(output, "auto", resolution.Width,
+                resolution.Height, bitrate, SelectedAudioBitrate(),
                 codec, (ExportEncoderMode)Math.Clamp(_mode.SelectedIndex, 0, 2),
                 OutputColour: colour);
             TimelineRenderService.ValidateSettings(sequence, settings);
@@ -293,6 +330,82 @@ internal sealed class DeliveryWindow : Window
         {
             _status.Text = "Cannot queue delivery: " + ex.Message;
         }
+    }
+
+    private void ApplyPreset(ExportProfile profile)
+    {
+        _resolution.SelectedIndex = ExportProfiles.Resolutions.ToList().FindIndex(
+            r => r.Width == profile.Width && r.Height == profile.Height);
+        _codec.SelectedIndex = (int)profile.Codec;
+        _videoBitrate.Text = (profile.VideoBitrateKbps / 1000.0)
+            .ToString("0.###", CultureInfo.CurrentCulture);
+        _audioBitrate.SelectedIndex = profile.AudioBitrateKbps switch
+        {
+            128 => 0, 256 => 2, 320 => 3, _ => 1
+        };
+    }
+
+    private int SelectedAudioBitrate() => _audioBitrate.SelectedIndex switch
+    {
+        0 => 128, 2 => 256, 3 => 320, _ => 192
+    };
+
+    private int ParseVideoBitrate()
+    {
+        if (!double.TryParse(_videoBitrate.Text, NumberStyles.Float,
+                CultureInfo.CurrentCulture, out var mbps) ||
+            !double.IsFinite(mbps) || mbps is < 0.5 or > 120)
+            throw new ArgumentException("Video bitrate must be 0.5 to 120 Mbps.");
+        return (int)Math.Round(mbps * 1000);
+    }
+
+    private void SavePreset_Click(object? sender, RoutedEventArgs e)
+    {
+        try
+        {
+            var label = _presetName.Text?.Trim() ?? "";
+            if (label.Length is < 1 or > 50)
+                throw new ArgumentException("Enter a preset name (1–50 characters).");
+            var resolution = ExportProfiles.Resolutions[Math.Clamp(
+                _resolution.SelectedIndex, 0, ExportProfiles.Resolutions.Count - 1)];
+            var profile = new ExportProfile(Guid.NewGuid().ToString("N"), label,
+                "User-defined delivery settings.", resolution.Width,
+                resolution.Height, ParseVideoBitrate(), SelectedAudioBitrate(),
+                (ExportVideoCodec)Math.Clamp(_codec.SelectedIndex, 0, 1));
+            if (_userProfiles.Count >= 30)
+                throw new InvalidOperationException("Maximum 30 custom presets.");
+            _userProfiles.Add(profile);
+            _profiles.Add(profile);
+            Directory.CreateDirectory(Path.GetDirectoryName(PresetsPath)!);
+            File.WriteAllText(PresetsPath, JsonSerializer.Serialize(_userProfiles));
+            _preset.ItemsSource = _profiles.ToArray();
+            _preset.SelectedIndex = _profiles.Count - 1;
+            _status.Text = $"Saved reusable preset: {label}.";
+        }
+        catch (Exception ex) { _status.Text = "Could not save preset: " + ex.Message; }
+    }
+
+    private void LoadUserPresets()
+    {
+        try
+        {
+            if (!File.Exists(PresetsPath)) return;
+            var items = JsonSerializer.Deserialize<List<ExportProfile>>(
+                File.ReadAllText(PresetsPath)) ?? new();
+            foreach (var p in items.Take(30))
+            {
+                if (p is null || string.IsNullOrWhiteSpace(p.Label) ||
+                    !ExportProfiles.Resolutions.Any(r =>
+                        r.Width == p.Width && r.Height == p.Height) ||
+                    p.VideoBitrateKbps is < 500 or > 120000 ||
+                    p.AudioBitrateKbps is < 64 or > 320 ||
+                    !Enum.IsDefined(p.Codec)) continue;
+                _userProfiles.Add(p);
+                _profiles.Add(p);
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                    or JsonException) { }
     }
 
     private void StartQueue()
