@@ -21,7 +21,7 @@ public partial class TimelineView : Control
         get => _trackHeight;
         set
         {
-            var height = Math.Clamp(Math.Round(value), 48, 120);
+            var height = Math.Clamp(Math.Round(value), 60, 120);
             if (Math.Abs(_trackHeight - height) < .5) return;
             _trackHeight = height;
             UpdateExtent();
