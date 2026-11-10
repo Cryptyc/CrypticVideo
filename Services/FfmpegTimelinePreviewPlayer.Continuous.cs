@@ -368,8 +368,23 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                             {
                                 try
                                 {
-                                    await process.StandardOutput.BaseStream.ReadExactlyAsync(
-                                        pixels.AsMemory(0, FrameBytes), token);
+                                    // An FFmpeg child can remain alive but stop producing
+                                    // frames after a device/driver failure. A bounded read
+                                    // detects that stall, triggering the existing GPU ->
+                                    // software fallback instead of freezing playback.
+                                    using var readDeadline =
+                                        CancellationTokenSource.CreateLinkedTokenSource(token);
+                                    readDeadline.CancelAfter(TimeSpan.FromSeconds(12));
+                                    try
+                                    {
+                                        await process.StandardOutput.BaseStream.ReadExactlyAsync(
+                                            pixels.AsMemory(0, FrameBytes), readDeadline.Token);
+                                    }
+                                    catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                                    {
+                                        throw new TimeoutException(
+                                            "Video decoder produced no frame for 12 seconds.");
+                                    }
                                 }
                                 catch (EndOfStreamException) { break; }
 
