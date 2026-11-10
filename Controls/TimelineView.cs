@@ -13,7 +13,21 @@ public partial class TimelineView : Control
 {
     private const double HeaderWidth = 136;
     private const double RulerHeight = 34;
-    private const double TrackHeight = 64;
+    private double TrackHeight => _trackHeight;
+    private double _trackHeight = 64;
+    /// <summary>Visual-only timeline lane height; never changes the media or edit model.</summary>
+    public double TrackHeightPixels
+    {
+        get => _trackHeight;
+        set
+        {
+            var height = Math.Clamp(Math.Round(value), 48, 120);
+            if (Math.Abs(_trackHeight - height) < .5) return;
+            _trackHeight = height;
+            UpdateExtent();
+            InvalidateVisual();
+        }
+    }
     private int TrackCount => Project?.Tracks.Count ?? 5;
     private readonly IBrush _bg = Brush.Parse("#141820");
     private readonly IBrush _header = Brush.Parse("#1B202B");
@@ -90,6 +104,7 @@ public partial class TimelineView : Control
     public event Action<TimelineMarker>? MarkerEditRequested;
     public event Action<string, double>? SequenceClipOpened;
     public event Action<string>? EditRejected;
+    public event Action<string>? ContextCommand;
 
     public TimelineView()
     {
@@ -856,7 +871,13 @@ public partial class TimelineView : Control
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
         base.OnPointerPressed(e);
-        if (Project is null || !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
+        if (Project is null) return;
+        if (e.GetCurrentPoint(this).Properties.IsRightButtonPressed)
+        {
+            ShowTimelineContextMenu(e);
+            return;
+        }
+        if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
         Focus();
         var point = e.GetPosition(this);
         if (TryHandleLockPress(e, point) || TryHandleMarkerPress(e, point))
@@ -956,6 +977,57 @@ public partial class TimelineView : Control
         }
         e.Pointer.Capture(this);
         InvalidateVisual();
+    }
+
+    private void ShowTimelineContextMenu(PointerPressedEventArgs e)
+    {
+        if (Project is null) return;
+        var position = e.GetPosition(this);
+        var row = position.Y >= RulerHeight &&
+            position.Y < RulerHeight + TrackCount * TrackHeight
+            ? (int)((position.Y - RulerHeight) / TrackHeight) : -1;
+        TimelineClip? clip = null;
+        if (row >= 0 && position.X >= HeaderWidth)
+            clip = Project.Clips.LastOrDefault(c => c.TrackIndex == row &&
+                position.X >= XAt(c.Start) && position.X <= XAt(c.Start + c.Duration));
+        var menu = new ContextMenu();
+        var actions = new List<MenuItem>();
+        void Add(string label, string command, bool enabled = true)
+        {
+            var item = new MenuItem { Header = label, IsEnabled = enabled };
+            item.Click += (_, _) => ContextCommand?.Invoke(command);
+            actions.Add(item);
+        }
+        if (clip is not null)
+        {
+            SelectClips(Linked(clip).Select(c => c.Id), clip.Id);
+            var writable = !Linked(clip).Any(c => Project.LockedTracks[c.TrackIndex]);
+            Add("Split at playhead", "Split", writable);
+            Add("Copy selected clips", "Copy");
+            Add("Delete selected clips", "Delete", writable);
+            Add("Ripple delete", "RippleDelete", writable);
+            Add("Link selected clips", "Link", writable);
+            Add("Unlink selected clips", "Unlink", writable);
+        }
+        else if (row >= 0 && position.X < HeaderWidth)
+        {
+            Add("Manage tracks…", "ManageTracks");
+            Add("Add video track", "AddVideoTrack");
+            Add("Add audio track", "AddAudioTrack");
+        }
+        else
+        {
+            Add("Paste at playhead", "Paste");
+            Add("Add marker at playhead", "Marker");
+            Add("Select all clips", "SelectAll");
+        }
+        Add("Increase track height", "LargerTracks");
+        Add("Decrease track height", "SmallerTracks");
+        Add("Reset track height", "ResetTracks");
+        menu.ItemsSource = actions;
+        ContextMenu = menu;
+        menu.Open(this);
+        e.Handled = true;
     }
 
     private void UpdatePlayhead(double x, KeyModifiers modifiers)
