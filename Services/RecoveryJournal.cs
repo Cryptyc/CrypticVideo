@@ -169,10 +169,15 @@ internal static class RecoveryJournal
             try
             {
                 var document = await ProjectFileService.ReadAsync(path, token);
+                // Structural JSON validity is necessary but not sufficient:
+                // restoration must also be able to construct every sequence,
+                // clip and media record before offering the snapshot.
+                ProjectFileService.ToModel(document, path);
                 return (path, document);
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException
-                or UnauthorizedAccessException or JsonException)
+                or UnauthorizedAccessException or JsonException or
+                ArgumentException or InvalidOperationException)
             {
                 DiagnosticsLog.Write("Recovery candidate rejected", ex);
             }
