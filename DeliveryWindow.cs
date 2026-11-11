@@ -463,6 +463,13 @@ internal sealed class DeliveryWindow : Window
         {
             128 => 0, 256 => 2, 320 => 3, _ => 1
         };
+        if (_professionalFormat.ItemsSource is not null)
+        {
+            _professionalFormat.SelectedIndex = (int)profile.Format;
+            _masterProfile.SelectedIndex = (int)profile.MasterProfile;
+            _twoPass.IsChecked = profile.TwoPass;
+            UpdateProfessionalOptions();
+        }
     }
 
     private int SelectedAudioBitrate() => _audioBitrate.SelectedIndex switch
@@ -491,7 +498,10 @@ internal sealed class DeliveryWindow : Window
             var profile = new ExportProfile(Guid.NewGuid().ToString("N"), label,
                 "User-defined delivery settings.", resolution.Width,
                 resolution.Height, ParseVideoBitrate(), SelectedAudioBitrate(),
-                (ExportVideoCodec)Math.Clamp(_codec.SelectedIndex, 0, 1));
+                (ExportVideoCodec)Math.Clamp(_codec.SelectedIndex, 0, 1),
+                SelectedProfessionalFormat(),
+                (ProfessionalMasterProfile)Math.Clamp(_masterProfile.SelectedIndex, 0, 2),
+                _twoPass.IsChecked == true);
             if (_userProfiles.Count >= 30)
                 throw new InvalidOperationException("Maximum 30 custom presets.");
             _userProfiles.Add(profile);
@@ -519,7 +529,11 @@ internal sealed class DeliveryWindow : Window
                         r.Width == p.Width && r.Height == p.Height) ||
                     p.VideoBitrateKbps is < 500 or > 120000 ||
                     p.AudioBitrateKbps is < 64 or > 320 ||
-                    !Enum.IsDefined(p.Codec)) continue;
+                    !Enum.IsDefined(p.Codec) ||
+                    !Enum.IsDefined(p.Format) ||
+                    !Enum.IsDefined(p.MasterProfile) ||
+                    (p.TwoPass && (p.Format != ProfessionalExportFormat.Mp4 ||
+                                   p.Codec != ExportVideoCodec.H264))) continue;
                 _userProfiles.Add(p);
                 _profiles.Add(p);
             }
