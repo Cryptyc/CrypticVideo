@@ -137,7 +137,8 @@ public partial class MainWindow
                 Math.Abs(c.Duration-analysisClip.Duration)<.00001 &&
                 Math.Abs(c.SourceIn-analysisClip.SourceIn)<.00001 &&
                 c.TimeRemap.Enabled==analysisClip.TimeRemap.Enabled) ||
-            media.FilePath!=originalMediaPath;
+            media.FilePath!=originalMediaPath ||
+            !originProject.Media.Any(m=>ReferenceEquals(m,media));
         double Read(TextBox box,double min,double max,string label)
         {
             if(!double.TryParse(box.Text,NumberStyles.Float,
@@ -330,9 +331,14 @@ public partial class MainWindow
                     .Select(x=>x.Range).ToArray();
                 if(selectedRanges.Length==0)
                     throw new InvalidOperationException("Select at least one range.");
+                // Silence detection already pads voiced windows; avoid
+                // accidentally adding the requested handles twice.
+                var alreadyPadded=current.Count>0 &&
+                    current.All(x=>x.Range.Label=="Speech / sound");
+                var editHandles=alreadyPadded ? 0 :
+                    Read(handles,0,1,"Edit handles");
                 var merged=SmartEditingService.Merge(selectedRanges,
-                    selected.Duration,_project.FrameRate,
-                    Read(handles,0,1,"Edit handles"));
+                    selected.Duration,_project.FrameRate,editHandles);
                 if(merged.Count>500)
                     throw new InvalidOperationException("Reduce selection to at most 500 cuts.");
                 var created=SmartEditingService.Assemble(_project,
