@@ -38,6 +38,9 @@ public partial class MainWindow
         var originProject=_project;
         var originSequence=_project.ActiveSequenceId;
         var sourceId=selected.Id;
+        // Freeze source timing before any asynchronous analysis starts.
+        var analysisClip=selected.Copy(selected.Start,selected.Duration,selected.SourceIn);
+        var originalMediaPath=media.FilePath;
         var window=new Window
         {
             Title="AI-Assisted Editing — CrypticVideo",
@@ -129,7 +132,12 @@ public partial class MainWindow
         var busyFlag=false;
         bool Stale() => !ReferenceEquals(originProject,_project) ||
             _project.ActiveSequenceId!=originSequence ||
-            !originProject.Clips.Any(c=>c.Id==sourceId);
+            !originProject.Clips.Any(c=>c.Id==sourceId &&
+                Math.Abs(c.Start-analysisClip.Start)<.00001 &&
+                Math.Abs(c.Duration-analysisClip.Duration)<.00001 &&
+                Math.Abs(c.SourceIn-analysisClip.SourceIn)<.00001 &&
+                c.TimeRemap.Enabled==analysisClip.TimeRemap.Enabled) ||
+            media.FilePath!=originalMediaPath;
         double Read(TextBox box,double min,double max,string label)
         {
             if(!double.TryParse(box.Text,NumberStyles.Float,
@@ -226,7 +234,7 @@ public partial class MainWindow
         silence.Click+=async(_,_)=>await AnalyzeAsync(token=>
         {
             status.Text="FFmpeg is scanning selected clip audio for silence…";
-            return SmartEditingService.DetectSilenceAsync(selected,media,
+            return SmartEditingService.DetectSilenceAsync(analysisClip,media,
                 Read(threshold,-75,-15,"Noise threshold"),
                 Read(duration,.1,5,"Minimum silence"),
                 Read(handles,0,1,"Silence padding"),
@@ -235,7 +243,7 @@ public partial class MainWindow
         scenes.Click+=async(_,_)=>await AnalyzeAsync(token=>
         {
             status.Text="FFmpeg is scanning for visual scene changes…";
-            return SmartEditingService.DetectScenesAsync(selected,media,
+            return SmartEditingService.DetectScenesAsync(analysisClip,media,
                 Read(sceneThreshold,.1,.9,"Scene threshold"),
                 _project.FrameRate,token);
         });
@@ -306,7 +314,7 @@ public partial class MainWindow
             {
                 var p=new Progress<string>(message=>status.Text=message);
                 var cues=await LocalTranscriptionService.TranscribeAsync(
-                    selected,media,tool,model,p,token);
+                    analysisClip,media,tool,model,p,token);
                 return SmartEditingService.Transcript(cues,selected.Duration);
             });
         };
@@ -353,7 +361,7 @@ public partial class MainWindow
             var success=await AnalyzeAsync(token=>
             {
                 status.Text="Detecting speech regions for an automatic rough cut…";
-                return SmartEditingService.DetectSilenceAsync(selected,media,
+                return SmartEditingService.DetectSilenceAsync(analysisClip,media,
                     Read(threshold,-75,-15,"Noise threshold"),
                     Read(duration,.1,5,"Minimum silence"),
                     Read(handles,0,1,"Silence padding"),
