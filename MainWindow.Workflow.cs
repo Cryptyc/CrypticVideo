@@ -216,8 +216,9 @@ public partial class MainWindow
     {
         time = 0;
         if (string.IsNullOrWhiteSpace(input)) return false;
-        if (TimeSpan.TryParse(input.Trim().Replace(',', '.'),
-            CultureInfo.InvariantCulture, out var span))
+        if (input.Contains(':') &&
+            TimeSpan.TryParse(input.Trim().Replace(',', '.'),
+                CultureInfo.InvariantCulture, out var span))
         {
             time = span.TotalSeconds;
             return double.IsFinite(time) && time >= 0;
