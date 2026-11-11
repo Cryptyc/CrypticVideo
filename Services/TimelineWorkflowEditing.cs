@@ -1,0 +1,288 @@
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>
+/// Three-point/source-record editing and gap operations. These operations
+/// mutate only the active sequence, are frame-aligned, and are committed by
+/// the caller through the existing TimelineState undo history.
+/// </summary>
+internal static class TimelineWorkflowEditing
+{
+    internal enum PlacementMode { Insert, Overwrite }
+
+    internal sealed record Placement(double SourceIn, double SourceOut,
+        double RecordIn, double RecordOut)
+    {
+        public double Duration => SourceOut - SourceIn;
+    }
+
+    internal readonly record struct Gap(double Start, double End)
+    {
+        public double Duration => End - Start;
+    }
+
+    /// <summary>Exactly three marked endpoints determine the fourth.
+    /// Provided source bounds must be inside the selected media duration.</summary>
+    internal static Placement ResolveThreePoint(
+        double? sourceIn, double? sourceOut, double? recordIn, double? recordOut,
+        double sourceDuration, double fps)
+    {
+        if (!double.IsFinite(fps) || fps <= 0 ||
+            !double.IsFinite(sourceDuration) || sourceDuration <= 0)
+            throw new ArgumentException("Invalid source duration or frame rate.");
+        var provided = new[] { sourceIn, sourceOut, recordIn, recordOut };
+        if (provided.Count(t => t.HasValue) != 3)
+            throw new ArgumentException("Mark exactly three endpoints; clear the fourth.");
+        if (provided.Any(t => t.HasValue && (!double.IsFinite(t.Value) || t < 0)))
+            throw new ArgumentException("Edit marks must be nonnegative finite times.");
+        double Q(double t) => Math.Round(t * fps, MidpointRounding.AwayFromZero) / fps;
+        var si = sourceIn.HasValue ? Q(sourceIn.Value) : (double?)null;
+        var so = sourceOut.HasValue ? Q(sourceOut.Value) : (double?)null;
+        var ri = recordIn.HasValue ? Q(recordIn.Value) : (double?)null;
+        var ro = recordOut.HasValue ? Q(recordOut.Value) : (double?)null;
+        var duration = si.HasValue && so.HasValue ? so.Value - si.Value :
+            ri.HasValue && ro.HasValue ? ro.Value - ri.Value :
+            si.HasValue && ri.HasValue && ro.HasValue ? ro.Value - ri.Value :
+            so.HasValue && ri.HasValue && ro.HasValue ? ro.Value - ri.Value :
+            throw new ArgumentException("Source and record marks are incomplete.");
+        if (duration < 1 / fps - 1e-7)
+            throw new ArgumentException("The edit must be at least one frame long.");
+        si ??= so!.Value - duration;
+        so ??= si.Value + duration;
+        ri ??= ro!.Value - duration;
+        ro ??= ri.Value + duration;
+        if (si.Value < -1e-6 || ri.Value < -1e-6 ||
+            so.Value > sourceDuration + .00001 || ro.Value > 24 * 3600)
+            throw new ArgumentException("The edit extends outside the source or sequence.");
+        return new Placement(si.Value, so.Value, ri.Value, ro.Value);
+    }
+
+    /// <summary>Remove a time interval from affected tracks by clipping or
+    /// slicing intersected clips, preserving source mappings and effects.</summary>
+    private static void ClearRange(EditorProject project, double from, double to,
+        IReadOnlySet<int> tracks)
+    {
+        foreach (var clip in project.Clips.Where(c => tracks.Contains(c.TrackIndex)).ToArray())
+        {
+            var start = clip.Start;
+            var end = clip.Start + clip.Duration;
+            if (end <= from + 1e-7 || start >= to - 1e-7) continue;
+            project.Clips.Remove(clip);
+            if (start < from - 1e-7)
+            {
+                var before = clip.CopyTrimmed(start, from - start, 0);
+                before.KeepKeyframesInRange(0, from - start);
+                before.ClampTransitionsToDuration(before.Duration);
+                project.Clips.Add(before);
+            }
+            if (end > to + 1e-7)
+            {
+                var after = clip.CopyTrimmed(to, end - to, to - start);
+                after.KeepKeyframesInRange(to - start, clip.Duration);
+                after.ClampTransitionsToDuration(after.Duration);
+                project.Clips.Add(after);
+            }
+        }
+    }
+
+    /// <summary>Insert moves all downstream clips (including clips crossing
+    /// the insertion boundary). Overwrite replaces only the affected lanes.
+    /// No implicit ripple occurs on unrelated lanes in overwrite mode.</summary>
+    internal static IReadOnlyList<TimelineClip> PlaceMedia(
+        EditorProject project, MediaAsset media, int track,
+        Placement placement, PlacementMode mode)
+    {
+        if (media is null || !project.TrackExists(track) ||
+            !double.IsFinite(placement.Duration) || placement.Duration < 1 / project.FrameRate - 1e-7 ||
+            placement.SourceIn < 0 ||
+            placement.SourceOut > media.DurationSeconds + .0001 ||
+            placement.RecordOut > 24 * 3600 ||
+            (!media.HasVideo && !media.HasAudio))
+            throw new ArgumentException("Invalid media placement.");
+        var video = project.IsVideoTrack(track);
+        if (video && !media.HasVideo || !video && !media.HasAudio)
+            throw new ArgumentException("The source has no stream compatible with this track.");
+        var affected = new HashSet<int> { track };
+        int? audio = null;
+        if (video && media.HasAudio && project.Tracks.Count > project.VideoTrackCount)
+        {
+            audio = project.LinkedAudioTrackForVideo(track);
+            affected.Add(audio.Value);
+        }
+        // Ripple insert affects the entire sequence; all lanes must be editable.
+        var impacted = mode == PlacementMode.Insert
+            ? Enumerable.Range(0, project.Tracks.Count).ToHashSet()
+            : affected;
+        if (impacted.Any(i => project.LockedTracks[i]))
+            throw new InvalidOperationException("Unlock affected tracks before the edit.");
+        var at = placement.RecordIn;
+        var length = placement.Duration;
+        if (mode == PlacementMode.Insert)
+        {
+            // Split every crossing clip first, then move every segment at/after
+            // the cut. Preserve per-clip source-time mappings and keyframes.
+            foreach (var clip in project.Clips.ToArray())
+            {
+                if (clip.Start + .000001 >= at ||
+                    clip.Start + clip.Duration <= at + .000001) continue;
+                var leftDuration = at - clip.Start;
+                var right = clip.CopyTrimmed(at, clip.Duration - leftDuration, leftDuration);
+                right.KeepKeyframesInRange(leftDuration, clip.Duration);
+                right.ClampTransitionsToDuration(right.Duration);
+                clip.KeepKeyframesInRange(0, leftDuration);
+                clip.Duration = leftDuration;
+                clip.ClampTransitionsToDuration(leftDuration);
+                project.Clips.Add(right);
+            }
+            foreach (var clip in project.Clips)
+                if (clip.Start >= at - .000001)
+                    clip.Start += length;
+            for (var i = 0; i < project.Markers.Count; i++)
+                if (project.Markers[i].Time >= at - .000001)
+                    project.Markers[i] = project.Markers[i] with
+                    { Time = project.Markers[i].Time + length };
+        }
+        else ClearRange(project, at, at + length, affected);
+
+        var linkedId = audio.HasValue ? Guid.NewGuid().ToString("N") : "";
+        var clips = new List<TimelineClip>();
+        TimelineClip Make(int lane, bool isAudio)
+        {
+            var clip = new TimelineClip
+            {
+                Name = media.Name, MediaId = media.Id, TrackIndex = lane,
+                Start = at, SourceIn = placement.SourceIn, Duration = length,
+                IsAudio = isAudio, LinkGroupId = linkedId
+            };
+            project.Clips.Add(clip);
+            return clip;
+        }
+        clips.Add(Make(track, !video));
+        if (audio.HasValue) clips.Add(Make(audio.Value, true));
+        return clips;
+    }
+
+    /// <summary>Inserts a group of copied clips, preserving their relative
+    /// position. Overwrite clears only the occupied intervals of destination
+    /// lanes before placing the copies. All input is validated first.</summary>
+    internal static IReadOnlyList<TimelineClip> Paste(
+        EditorProject project, IReadOnlyList<TimelineClipState> clipboard,
+        double at, PlacementMode mode)
+    {
+        if (clipboard.Count == 0) return Array.Empty<TimelineClip>();
+        var first = clipboard.Min(c => c.Start);
+        var end = clipboard.Max(c => c.Start + c.Duration);
+        var duration = end - first;
+        if (!double.IsFinite(at) || at < 0 || duration <= 0 ||
+            at + duration > 24 * 3600)
+            throw new ArgumentException("Invalid paste destination.");
+        var laneSet = clipboard.Select(c => c.TrackIndex).ToHashSet();
+        if (laneSet.Any(i => !project.TrackExists(i)))
+            throw new InvalidOperationException("A copied track no longer exists.");
+        var impacted = mode == PlacementMode.Insert
+            ? Enumerable.Range(0, project.Tracks.Count).ToHashSet() : laneSet;
+        if (impacted.Any(i => project.LockedTracks[i]))
+            throw new InvalidOperationException("Unlock all affected tracks.");
+        foreach (var c in clipboard)
+        {
+            if (!string.IsNullOrEmpty(c.MediaId) &&
+                !project.Media.Any(m => m.Id == c.MediaId))
+                throw new InvalidOperationException("Copied media is missing.");
+            if (!string.IsNullOrEmpty(c.SourceSequenceId) &&
+                !project.CanNest(c.SourceSequenceId, project.ActiveSequenceId))
+                throw new InvalidOperationException("Paste would create a nested sequence cycle.");
+            if (!string.IsNullOrEmpty(c.MulticamGroupId) &&
+                !project.MulticamGroups.Any(g => g.Id == c.MulticamGroupId))
+                throw new InvalidOperationException("Copied multicam angles belong to another sequence.");
+        }
+        var offset = at - first;
+        if (mode == PlacementMode.Insert)
+        {
+            // A placeholder-free ripple operation: no fake clip or marker.
+            foreach (var clip in project.Clips.ToArray())
+            {
+                if (clip.Start + 1e-7 >= at ||
+                    clip.Start + clip.Duration <= at + 1e-7) continue;
+                var left = at - clip.Start;
+                var right = clip.CopyTrimmed(at, clip.Duration - left, left);
+                right.KeepKeyframesInRange(left, clip.Duration);
+                right.ClampTransitionsToDuration(right.Duration);
+                clip.KeepKeyframesInRange(0, left);
+                clip.Duration = left;
+                clip.ClampTransitionsToDuration(left);
+                project.Clips.Add(right);
+            }
+            foreach (var clip in project.Clips)
+                if (clip.Start >= at - 1e-7) clip.Start += duration;
+            for (var i = 0; i < project.Markers.Count; i++)
+                if (project.Markers[i].Time >= at - 1e-7)
+                    project.Markers[i] = project.Markers[i] with
+                    { Time = project.Markers[i].Time + duration };
+        }
+        else
+        {
+            // Only erase actual clip footprints, not empty space between
+            // staggered clipboard clips on a given lane.
+            foreach (var clip in clipboard)
+                ClearRange(project, clip.Start + offset,
+                    clip.Start + offset + clip.Duration,
+                    new HashSet<int> { clip.TrackIndex });
+        }
+        var groups = clipboard.Where(c => !string.IsNullOrEmpty(c.LinkGroupId))
+            .Select(c => c.LinkGroupId).Distinct(StringComparer.Ordinal)
+            .ToDictionary(x => x, _ => Guid.NewGuid().ToString("N"));
+        var result = new List<TimelineClip>();
+        foreach (var state in clipboard)
+        {
+            var copy = state with
+            {
+                Id = Guid.NewGuid().ToString("N"),
+                Start = state.Start + offset,
+                LinkGroupId = string.IsNullOrEmpty(state.LinkGroupId) ? "" :
+                    groups[state.LinkGroupId]
+            };
+            var item = copy.Restore();
+            project.Clips.Add(item);
+            result.Add(item);
+        }
+        return result;
+    }
+
+    /// <summary>Locate empty intervals across all unlocked/visible timeline
+    /// media lanes, not gaps confined to one track.</summary>
+    internal static IReadOnlyList<Gap> Gaps(EditorProject project)
+    {
+        var intervals = project.Clips.Where(c =>
+                project.Tracks[c.TrackIndex].Visible && c.Duration > 0)
+            .OrderBy(c => c.Start).ToArray();
+        var gaps = new List<Gap>();
+        var coveredUntil = 0d;
+        var frame = 1d / project.FrameRate;
+        foreach (var c in intervals)
+        {
+            if (c.Start - coveredUntil > frame * .5)
+                gaps.Add(new Gap(coveredUntil, c.Start));
+            coveredUntil = Math.Max(coveredUntil, c.Start + c.Duration);
+        }
+        return gaps;
+    }
+
+    internal static bool RemoveGap(EditorProject project, Gap gap)
+    {
+        if (gap.Duration < 1 / project.FrameRate * .5 ||
+            project.LockedTracks.Any(locked => locked)) return false;
+        foreach (var clip in project.Clips)
+            if (clip.Start >= gap.End - .0000001)
+                clip.Start = Math.Max(0, clip.Start - gap.Duration);
+        for (var i = 0; i < project.Markers.Count; i++)
+        {
+            var m = project.Markers[i];
+            if (m.Time >= gap.End - .0000001)
+                project.Markers[i] = m with { Time = m.Time - gap.Duration };
+            else if (m.Time > gap.Start)
+                project.Markers[i] = m with { Time = gap.Start };
+        }
+        return true;
+    }
+}
