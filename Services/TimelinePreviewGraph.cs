@@ -70,13 +70,18 @@ internal static class TimelinePreviewGraph
     /// sources that the next graph would never need to open. Avoid windows
     /// shorter than three seconds for tiny cuts to prevent launch churn.
     /// Audio retains its independent 60-second windows and continuous clock.
+    /// Simple video sources can keep one FFmpeg decoder open for 120 seconds.
     /// </summary>
     public static double VideoWindowSeconds(RenderSequence sequence, double position)
     {
         const double minimum = 5.0;
+        // Keep a simple source decoder alive for as much as two minutes,
+        // avoiding a costly FFmpeg process/filter launch every 60 seconds.
+        // Crowded timelines still use short windows to prune unused inputs.
+        const double persistentWindow = 120.0;
         var fps = Math.Max(1, sequence.FramesPerSecond);
         var visible = sequence.Clips.Where(clip => !clip.IsAudio &&
-            clip.Start < position + WindowSeconds &&
+            clip.Start < position + persistentWindow &&
             clip.Start + clip.Duration > position).ToArray();
 
         // Large black gaps need no source decoders. End the cheap colour-
@@ -104,7 +109,8 @@ internal static class TimelinePreviewGraph
             >= 14 => 12.0,
             >= 8 => 20.0,
             >= 4 => 30.0,
-            _ => WindowSeconds
+            >= 2.5 => WindowSeconds,
+            _ => persistentWindow
         };
 
         // A boundary is worth restarting only when a significant amount of
@@ -123,7 +129,7 @@ internal static class TimelinePreviewGraph
         var frames = Math.Max(1, (int)(atBoundary
             ? Math.Floor(ceiling * fps + 1e-6)
             : Math.Round(ceiling * fps)));
-        return Math.Min(WindowSeconds, frames / (double)fps);
+        return Math.Min(persistentWindow, frames / (double)fps);
     }
 
     public static RenderSequence Slice(RenderSequence sequence, double position,
