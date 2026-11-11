@@ -95,7 +95,7 @@ internal static class SmartEditingService
             throw new ArgumentException("Invalid silence detection parameters.");
         var stderr = await RunAnalysisAsync(media.FilePath, clip,
             new[] { "-vn", "-af",
-                $"silencedetect=noise={N(noiseDb)}dB:d={N(minimumSilence)}",
+                $"asetpts=PTS-STARTPTS,silencedetect=noise={N(noiseDb)}dB:d={N(minimumSilence)}",
                 "-f", "null", "-" }, token);
         var silence = new List<(double Start,double End)>();
         double? from = null;
@@ -138,7 +138,7 @@ internal static class SmartEditingService
             throw new ArgumentException("Scene threshold must be 0.10–0.90.");
         var output = await RunAnalysisAsync(media.FilePath, clip,
             new[] { "-an", "-vf",
-                $"select='gt(scene,{N(threshold)})',showinfo",
+                $"setpts=PTS-STARTPTS,select='gt(scene,{N(threshold)})',showinfo",
                 "-vsync", "0", "-f", "null", "-" }, token);
         var cuts = new SortedSet<double> { 0,clip.Duration };
         foreach (var line in output.Split('\n'))
@@ -228,6 +228,35 @@ internal static class SmartEditingService
             throw new ArgumentException("Select between 1 and 500 ranges.");
         var merged=Merge(ranges,selected.Duration,project.FrameRate);
         if (merged.Count==0)throw new ArgumentException("No valid edit ranges.");
+        // Construct each clip before modifying project state, so a failed
+        // source trim cannot leave a half-created sequence behind.
+        var prepared=new List<TimelineClip>();
+        var position=0d;
+        foreach(var range in merged)
+        {
+            var link=!string.IsNullOrEmpty(selected.LinkGroupId)
+                ? Guid.NewGuid().ToString("N"):"";
+            foreach(var peer in peers)
+            {
+                var clone=peer.CopyTrimmed(position,range.Duration,range.Start);
+                clone.KeepKeyframesInRange(range.Start,range.End);
+                clone.ClampTransitionsToDuration(range.Duration);
+                // Preserve a fade only when the source boundary is retained.
+                if(range.Start>1d/project.FrameRate)
+                {
+                    clone.VideoFadeIn=0;
+                    clone.AudioFadeIn=0;
+                }
+                if(range.End<peer.Duration-1d/project.FrameRate)
+                {
+                    clone.VideoFadeOut=0;
+                    clone.AudioFadeOut=0;
+                }
+                clone.LinkGroupId=link;
+                prepared.Add(clone);
+            }
+            position+=range.Duration;
+        }
         var result=project.CreateSequence(name);
         // New sequences have default lanes; copy source lane names/settings
         // so overlay/audio track indices remain valid.
@@ -236,22 +265,7 @@ internal static class SmartEditingService
         result.AudioTracks=source.AudioTracks.ToArray();
         result.MasterAudio=source.MasterAudio;
         result.ZoomPixelsPerSecond=source.ZoomPixelsPerSecond;
-        var clock=0d;
-        foreach(var range in merged)
-        {
-            var duration=range.Duration;
-            var link=!string.IsNullOrEmpty(selected.LinkGroupId)
-                ? Guid.NewGuid().ToString("N"):"";
-            foreach(var peer in peers)
-            {
-                var clone=peer.CopyTrimmed(clock,duration,range.Start);
-                clone.ClampTransitionsToDuration(duration);
-                clone.KeepKeyframesInRange(range.Start,range.End);
-                clone.LinkGroupId=link;
-                result.Clips.Add(clone);
-            }
-            clock+=duration;
-        }
+        foreach(var clip in prepared)result.Clips.Add(clip);
         result.Markers.Add(new TimelineMarker(Guid.NewGuid().ToString("N"),0,
             "AI-assisted rough cut • review cuts before export"));
         return result;
