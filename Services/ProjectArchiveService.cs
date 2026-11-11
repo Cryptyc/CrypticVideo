@@ -46,11 +46,12 @@ internal static class ProjectArchiveService
             throw new ArgumentException("Invalid consolidation settings.");
         var destination = Path.GetFullPath(options.Destination);
         var parent = Path.GetDirectoryName(destination)!;
-        var bundleName = Path.GetFileNameWithoutExtension(destination);
+        var bundleName = options.CreateZip
+            ? Path.GetFileNameWithoutExtension(destination)
+            : Path.GetFileName(destination);
         if (string.IsNullOrWhiteSpace(bundleName))
             throw new ArgumentException("Choose an archive name.");
-        var published = options.CreateZip ? destination :
-            Path.Combine(parent, bundleName);
+        var published = destination;
         if (File.Exists(published) || Directory.Exists(published))
             throw new IOException("The archive destination already exists. Choose a new name.");
         if (options.CreateZip &&
@@ -143,7 +144,7 @@ internal static class ProjectArchiveService
                     !assetClips.Any(c => c.TimeRemap?.Enabled == true ||
                         c.Stabilization?.Enabled == true) &&
                     entry.ColourInfo is { BitDepth: <= 8, Rgb: false } &&
-                    entry.ColourInfo.Profile == VideoColourSpace.Rec709 &&
+                    entry.ColourInfo?.Profile == VideoColourSpace.Rec709 &&
                     entry.DurationSeconds > 0;
                 // Keep frame boundaries and handles. Use one continuous
                 // source span per media ID so every timeline reference
