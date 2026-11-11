@@ -1372,7 +1372,7 @@ public partial class MainWindow : Window
         });
         _titleLayout = new ComboBox
         {
-            ItemsSource = new[] { "Centred title", "Lower third", "Top title" },
+            ItemsSource = new[] { "Centred title", "Lower third", "Top title", "Captions" },
             SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch
         };
         _titleLayout.SelectionChanged += (_, _) =>
