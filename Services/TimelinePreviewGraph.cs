@@ -247,10 +247,19 @@ internal static class TimelinePreviewGraph
     }
 
     public static string VideoFilter(RenderSequence slice,
-        bool hardwareDecoding = false, bool cudaCompositing = false)
+        bool hardwareDecoding = false, bool cudaCompositing = false,
+        int renderWidth = PreviewWidth, int renderHeight = PreviewHeight)
     {
+        // Composite at the selected internal resolution; retain the fixed
+        // BGRA viewer dimensions after a single final upsample. The cache
+        // and export paths still call this method at full resolution.
+        if (renderWidth is < 320 or > PreviewWidth ||
+            renderHeight is < 180 or > PreviewHeight ||
+            renderWidth * 9 != renderHeight * 16)
+            throw new ArgumentOutOfRangeException(nameof(renderWidth),
+                "Preview render size must be 16:9 and at least 320x180.");
         var settings = new ExportSettings("preview.mp4", "mpeg4",
-            PreviewWidth, PreviewHeight, 1000,
+            renderWidth, renderHeight, 1000,
             OutputColour: slice.ColourSettings?.WorkingSpace ??
                 VideoColourSpace.Rec709,
             SdrPreview: true);
@@ -261,12 +270,23 @@ internal static class TimelinePreviewGraph
             cudaCompositing: cudaCompositing);
         // CUDA hwdownload must first negotiate a supported software pixel
         // format; the subsequent CPU conversion yields Avalonia's packed BGRA.
-        return cudaCompositing
+        var result = cudaCompositing
             ? graph.Replace("hwdownload,format=yuv420p[vout]",
                 "hwdownload,format=yuv420p,format=bgra[vout]",
                 StringComparison.Ordinal)
             : graph.Replace("format=yuv420p[vout]", "format=bgra[vout]",
                 StringComparison.Ordinal);
+        if (renderWidth == PreviewWidth && renderHeight == PreviewHeight)
+            return result;
+        // The full graph must end in packed BGRA. Keep exactly one named
+        // output pad [vout] so existing FFmpeg -map and player strides work.
+        const string output = "format=bgra[vout]";
+        if (!result.Contains(output, StringComparison.Ordinal))
+            throw new InvalidOperationException(
+                "Unexpected FFmpeg preview output format during scaling.");
+        return result.Replace(output,
+            $"format=bgra,scale={PreviewWidth}:{PreviewHeight}:flags=fast_bilinear,format=bgra[vout]",
+            StringComparison.Ordinal);
     }
 
     public static string AudioFilter(RenderSequence slice)
