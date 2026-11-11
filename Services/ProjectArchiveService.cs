@@ -166,7 +166,7 @@ internal static class ProjectArchiveService
                         to - from < entry.DurationSeconds - .1;
                 }
                 if (options.TrimUnusedMedia && !canTrim && assetClips.Length > 0)
-                    warnings.Add("Kept full original for " + entry.Path +
+                    warnings.Add("Kept full original for " + Path.GetFileName(entry.Path) +
                         " (multicam, remap, stabilization, still or too little unused footage).");
                 var name = "source_" + ArchiveIdToken(entry.Id) +
                     (canTrim ? ".mkv" : extension.ToLowerInvariant());
@@ -254,7 +254,7 @@ internal static class ProjectArchiveService
                     if (options.Proxies == ArchiveProxyMode.IncludeReady &&
                         existing is null)
                     {
-                        warnings.Add("No current ready proxy for " + entry.Path +
+                        warnings.Add("No current ready proxy for " + Path.GetFileName(entry.Path) +
                             "; recipient can regenerate it on project open.");
                         continue;
                     }
