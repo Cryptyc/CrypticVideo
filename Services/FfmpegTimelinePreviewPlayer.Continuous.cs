@@ -18,10 +18,8 @@ internal sealed record PreviewPlaybackTelemetry(
 /// </summary>
 internal sealed partial class FfmpegTimelinePreviewPlayer
 {
-    // 24 BGRA frames are ~47 MiB at 960x540, versus ~119 MiB
-    // previously queued by the 60-frame channel. We retain 0.8s
-    // lookahead to absorb FFmpeg window handoff/startup variance.
-    private const int BufferedVideoFrames = 24;
+    // The bounded queue's capacity is selected at playback startup based on
+    // current memory pressure. Existing 960x540 BGRA frames are ~2 MiB each.
     private const double AudioPrimeSeconds = .35;
     private const double AudioLookAheadSeconds = 2.5;
 
@@ -29,9 +27,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         PreviewDecodeMode mode, int generation, CancellationToken token)
     {
         var origin = Math.Round(start * Fps) / Fps;
-        static Channel<PreviewFrame> NewVideoQueue() =>
+        Channel<PreviewFrame> NewVideoQueue() =>
             Channel.CreateBounded<PreviewFrame>(
-                new BoundedChannelOptions(BufferedVideoFrames)
+                new BoundedChannelOptions(AdaptivePreviewPolicy.VideoQueueFrames())
                 {
                     SingleReader = true, SingleWriter = true,
                     FullMode = BoundedChannelFullMode.Wait
@@ -76,6 +74,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         var shownFrames = 0;
         var droppedFrames = 0;
         var maxLatenessMs = 0.0;
+        var reportedPresented = 0;
+        var reportedDropped = 0;
         var telemetryWatch = Stopwatch.StartNew();
         try
         {
@@ -183,6 +183,10 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     maxLatenessMs = Math.Max(maxLatenessMs, Math.Max(0, late * 1000));
                     if (telemetryWatch.Elapsed >= TimeSpan.FromSeconds(1))
                     {
+                        ObservePreviewInterval(shownFrames - reportedPresented,
+                            droppedFrames - reportedDropped);
+                        reportedPresented = shownFrames;
+                        reportedDropped = droppedFrames;
                         PlaybackTelemetry?.Invoke(generation, new PreviewPlaybackTelemetry(
                             shownFrames, droppedFrames, maxLatenessMs,
                             Math.Max(0, Elapsed())));
@@ -347,8 +351,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         // FFmpeg input indices. Audio-only sources never
                         // start decoders in the video worker.
                         var videoAttempt = TimelinePreviewGraph.ForVideo(attempt);
+                        var renderSize = AdaptivePreviewPolicy.Resolution(
+                            videoAttempt, ResolutionMode, SlowPreviewWindows);
                         script = await WriteScriptAsync(
-                            TimelinePreviewGraph.VideoFilter(videoAttempt, hardware, cuda), token);
+                            TimelinePreviewGraph.VideoFilter(videoAttempt,
+                                hardware, cuda, renderSize.Width, renderSize.Height), token);
                         process = StartProcess(videoAttempt, script,
                             video: true, hardware: hardware,
                             maxFrames: expectedFrames - currentIndex,

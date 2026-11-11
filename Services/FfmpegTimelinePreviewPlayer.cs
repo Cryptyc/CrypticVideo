@@ -43,6 +43,27 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     public event Action<int, PreviewPlaybackTelemetry>? PlaybackTelemetry;
 
     internal BackgroundPreviewCache? RenderCache { get; set; }
+    private int _previewResolution = (int)PreviewResolutionMode.Adaptive;
+    private int _slowPreviewWindows;
+
+    internal PreviewResolutionMode ResolutionMode
+    {
+        get => (PreviewResolutionMode)Volatile.Read(ref _previewResolution);
+        set => Volatile.Write(ref _previewResolution, (int)value);
+    }
+
+    internal int SlowPreviewWindows => Volatile.Read(ref _slowPreviewWindows);
+
+    private void ObservePreviewInterval(int presented, int dropped)
+    {
+        var total = presented + dropped;
+        if (total < 8) return;
+        var previous = SlowPreviewWindows;
+        if (dropped >= Math.Max(3, total / 8))
+            Interlocked.Exchange(ref _slowPreviewWindows, Math.Min(4, previous + 1));
+        else if (dropped == 0)
+            Interlocked.Exchange(ref _slowPreviewWindows, Math.Max(0, previous - 1));
+    }
 
     public int Generation => Volatile.Read(ref _generation);
     public bool IsPlaying { get { lock (_gate) return _playing; } }
@@ -51,6 +72,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         PreviewDecodeMode mode)
     {
         Stop();
+        Interlocked.Exchange(ref _slowPreviewWindows, 0);
         var cancellation = new CancellationTokenSource();
         int generation;
         lock (_gate)
@@ -412,9 +434,10 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     public static async Task DecodeStillBurstAsync(RenderSequence sequence,
         double position, int requestedFrames, PreviewDecodeMode mode,
         Func<int, byte[], Task> acceptFrame, CancellationToken token,
-        BackgroundPreviewCache? cache = null)
+        BackgroundPreviewCache? cache = null,
+        PreviewResolutionMode resolution = PreviewResolutionMode.Adaptive)
     {
-        if (requestedFrames is < 1 or > 12)
+        if (requestedFrames is < 1 or > 40)
             throw new ArgumentOutOfRangeException(nameof(requestedFrames));
 
         var frameWindow = TimelinePreviewGraph.ForVideo(
@@ -455,7 +478,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             try
             {
                 script = await WriteScriptAsync(
-                    TimelinePreviewGraph.VideoFilter(frameWindow, useD3D11, useCuda), token);
+                    TimelinePreviewGraph.VideoFilter(frameWindow, useD3D11, useCuda,
+                        AdaptivePreviewPolicy.Resolution(frameWindow, resolution, 0).Width,
+                        AdaptivePreviewPolicy.Resolution(frameWindow, resolution, 0).Height), token);
                 process = StartProcess(frameWindow, script,
                     video: true, hardware: useD3D11, maxFrames: count,
                     cudaCompositing: useCuda);

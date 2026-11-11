@@ -70,13 +70,18 @@ internal static class TimelinePreviewGraph
     /// sources that the next graph would never need to open. Avoid windows
     /// shorter than three seconds for tiny cuts to prevent launch churn.
     /// Audio retains its independent 60-second windows and continuous clock.
+    /// Simple video sources can keep one FFmpeg decoder open for 120 seconds.
     /// </summary>
     public static double VideoWindowSeconds(RenderSequence sequence, double position)
     {
         const double minimum = 5.0;
+        // Keep a simple source decoder alive for as much as two minutes,
+        // avoiding a costly FFmpeg process/filter launch every 60 seconds.
+        // Crowded timelines still use short windows to prune unused inputs.
+        const double persistentWindow = 120.0;
         var fps = Math.Max(1, sequence.FramesPerSecond);
         var visible = sequence.Clips.Where(clip => !clip.IsAudio &&
-            clip.Start < position + WindowSeconds &&
+            clip.Start < position + persistentWindow &&
             clip.Start + clip.Duration > position).ToArray();
 
         // Large black gaps need no source decoders. End the cheap colour-
@@ -104,7 +109,8 @@ internal static class TimelinePreviewGraph
             >= 14 => 12.0,
             >= 8 => 20.0,
             >= 4 => 30.0,
-            _ => WindowSeconds
+            >= 2.5 => WindowSeconds,
+            _ => persistentWindow
         };
 
         // A boundary is worth restarting only when a significant amount of
@@ -123,7 +129,7 @@ internal static class TimelinePreviewGraph
         var frames = Math.Max(1, (int)(atBoundary
             ? Math.Floor(ceiling * fps + 1e-6)
             : Math.Round(ceiling * fps)));
-        return Math.Min(WindowSeconds, frames / (double)fps);
+        return Math.Min(persistentWindow, frames / (double)fps);
     }
 
     public static RenderSequence Slice(RenderSequence sequence, double position,
@@ -247,10 +253,19 @@ internal static class TimelinePreviewGraph
     }
 
     public static string VideoFilter(RenderSequence slice,
-        bool hardwareDecoding = false, bool cudaCompositing = false)
+        bool hardwareDecoding = false, bool cudaCompositing = false,
+        int renderWidth = PreviewWidth, int renderHeight = PreviewHeight)
     {
+        // Composite at the selected internal resolution; retain the fixed
+        // BGRA viewer dimensions after a single final upsample. The cache
+        // and export paths still call this method at full resolution.
+        if (renderWidth is < 320 or > PreviewWidth ||
+            renderHeight is < 180 or > PreviewHeight ||
+            renderWidth * 9 != renderHeight * 16)
+            throw new ArgumentOutOfRangeException(nameof(renderWidth),
+                "Preview render size must be 16:9 and at least 320x180.");
         var settings = new ExportSettings("preview.mp4", "mpeg4",
-            PreviewWidth, PreviewHeight, 1000,
+            renderWidth, renderHeight, 1000,
             OutputColour: slice.ColourSettings?.WorkingSpace ??
                 VideoColourSpace.Rec709,
             SdrPreview: true);
@@ -261,12 +276,23 @@ internal static class TimelinePreviewGraph
             cudaCompositing: cudaCompositing);
         // CUDA hwdownload must first negotiate a supported software pixel
         // format; the subsequent CPU conversion yields Avalonia's packed BGRA.
-        return cudaCompositing
+        var result = cudaCompositing
             ? graph.Replace("hwdownload,format=yuv420p[vout]",
                 "hwdownload,format=yuv420p,format=bgra[vout]",
                 StringComparison.Ordinal)
             : graph.Replace("format=yuv420p[vout]", "format=bgra[vout]",
                 StringComparison.Ordinal);
+        if (renderWidth == PreviewWidth && renderHeight == PreviewHeight)
+            return result;
+        // The full graph must end in packed BGRA. Keep exactly one named
+        // output pad [vout] so existing FFmpeg -map and player strides work.
+        const string output = "format=bgra[vout]";
+        if (!result.Contains(output, StringComparison.Ordinal))
+            throw new InvalidOperationException(
+                "Unexpected FFmpeg preview output format during scaling.");
+        return result.Replace(output,
+            $"format=bgra,scale={PreviewWidth}:{PreviewHeight}:flags=fast_bilinear,format=bgra[vout]",
+            StringComparison.Ordinal);
     }
 
     public static string AudioFilter(RenderSequence slice)
