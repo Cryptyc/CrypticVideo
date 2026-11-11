@@ -5,6 +5,8 @@ namespace CrypticVideo.Services;
 /// <summary>FFmpeg 9-compatible, non-destructive advanced colour filters.</summary>
 internal static class AdvancedColourFilterBuilder
 {
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte>
+        MissingLuts = new(StringComparer.OrdinalIgnoreCase);
     private static string N(double v) => ClipEffectFilterBuilder.Number(v);
 
     public static string Build(ColorGrade? grade)
@@ -53,7 +55,17 @@ internal static class AdvancedColourFilterBuilder
         }
 
         if (!string.IsNullOrEmpty(grade.CubeLutPath))
-            filters += CubeLutService.Filter(grade.CubeLutPath);
+        {
+            if (File.Exists(grade.CubeLutPath))
+                filters += CubeLutService.Filter(grade.CubeLutPath);
+            else if (MissingLuts.TryAdd(grade.CubeLutPath, 0))
+                DiagnosticsLog.Write(
+                    "Offline colour LUT skipped without altering saved grade: " +
+                    grade.CubeLutPath);
+            // A missing optional LUT never stops the entire sequence from
+            // previewing. The original path stays in the project model so
+            // relinking/restoring the LUT restores the intended look.
+        }
 
         return filters;
     }

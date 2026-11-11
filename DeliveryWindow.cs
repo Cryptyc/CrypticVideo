@@ -612,6 +612,8 @@ internal sealed class DeliveryWindow : Window
                 }
                 catch (Exception ex)
                 {
+                    DiagnosticsLog.Write("Delivery failed (" +
+                        job.Settings.Format + ")", ex);
                     job.State = "Failed";
                     job.Detail = ex.Message;
                 }
