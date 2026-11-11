@@ -129,6 +129,7 @@ internal sealed class DeliveryWindow : Window
         _colour.SelectionChanged += (_, _) => UpdateProfessionalOptions();
         _mode.SelectionChanged += (_, _) => UpdateProfessionalOptions();
         _twoPass.IsCheckedChanged += (_, _) => UpdateProfessionalOptions();
+        _subtitleFile.TextChanged += (_, _) => UpdateProfessionalOptions();
         UpdateProfessionalOptions();
 
         var body = new StackPanel { Spacing = 12, Margin = new Thickness(20) };
@@ -422,6 +423,11 @@ internal sealed class DeliveryWindow : Window
     {
         var format = SelectedProfessionalFormat();
         var mp4 = format == ProfessionalExportFormat.Mp4;
+        if (_mode.SelectedIndex == 1 &&
+            (!mp4 || !string.IsNullOrWhiteSpace(_subtitleFile.Text)))
+            _mode.SelectedIndex = 2;
+        _videoBitrate.IsEnabled = mp4;
+        _audioBitrate.IsEnabled = format != ProfessionalExportFormat.PngSequence;
         _masterProfile.IsEnabled = !mp4 &&
             format != ProfessionalExportFormat.PngSequence;
         _codec.IsEnabled = mp4;
@@ -437,8 +443,9 @@ internal sealed class DeliveryWindow : Window
         {
             ProfessionalExportFormat.MovProRes =>
                 "ProRes MOV: 10-bit 4:2:2 intermediate, 24-bit PCM audio; " +
-                "software prores_ks required. Profiles: 422, 422 HQ, 4444 " +
-                "(alpha not retained by the existing opaque compositor).",
+                "software prores_ks required. Profiles: 422, 422 HQ, 4444. " +
+                "ProRes 4444 is encoded with an opaque alpha plane because " +
+                "CrypticVideo's compositor currently renders an opaque canvas.",
             ProfessionalExportFormat.MovDnxHr =>
                 "DNxHR MOV: SQ/HQ 8-bit 4:2:2 or HQX 10-bit 4:2:2; " +
                 "24-bit PCM audio. Software dnxhd required.",
