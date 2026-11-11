@@ -87,6 +87,7 @@ public partial class MainWindow
         UpdateTimecode();
         UpdateInspector();
         RefreshCaptionWorkspace();
+        _sourceWindow?.Refresh();
         MarkDirty(); // Invalidate the previous sequence's cached still FIRST.
         QueueStillPreview();
         SetStatus($"Editing sequence: {_project.ActiveSequence.Name}. " +

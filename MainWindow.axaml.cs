@@ -239,6 +239,7 @@ public partial class MainWindow : Window
             CancelKeyColorPicker();
             CloseMulticamMonitor();
             _mixerRefreshCancellation?.Cancel();
+            _sourceWindow?.Close();
             _deliveryWindow?.CloseForOwner();
             _deliveryWindow = null;
             _compositePlayer.Dispose();
@@ -505,6 +506,7 @@ public partial class MainWindow : Window
             UpdateInspector();
             UpdateTimecode();
             RefreshCaptionWorkspace();
+            _sourceWindow?.Refresh();
             _revision++;
             _dirty = isRecovery;
             _lastAutosavedRevision = isRecovery ? _revision : -1;

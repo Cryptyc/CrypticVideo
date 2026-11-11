@@ -32,6 +32,9 @@
               <MenuItem Header="Select all clips" Click="SelectAllClips_Click"/>
               <MenuItem Header="Copy clips" Click="CopyClips_Click"/>
               <MenuItem Header="Paste clips" Click="PasteClips_Click"/>
+              <MenuItem Header="Paste insert (ripple)" Click="PasteInsert_Click"/>
+              <MenuItem Header="Paste overwrite" Click="PasteOverwrite_Click"/>
+              <MenuItem Header="Precise trim…" Click="PreciseTrim_Click"/>
               <MenuItem Header="Split at playhead" Click="Split_Click"/>
               <MenuItem Header="Delete selected" Click="Delete_Click"/>
               <MenuItem Header="Ripple delete" Click="RippleDelete_Click"/>
@@ -45,6 +48,19 @@
               <MenuItem Header="Link selected" Click="LinkClips_Click"/>
               <MenuItem Header="Unlink" Click="UnlinkClips_Click"/>
               <MenuItem Header="Toggle magnetic snapping" Click="ToggleSnapping_Click"/>
+            </MenuItem>
+          </Menu>
+          <Menu Background="Transparent" VerticalAlignment="Center">
+            <MenuItem Header="Workflow">
+              <MenuItem Header="Source / Record monitor…" Click="SourceRecord_Click"/>
+              <Separator/>
+              <MenuItem Header="Previous empty gap" Click="PreviousGap_Click"/>
+              <MenuItem Header="Next empty gap" Click="NextGap_Click"/>
+              <MenuItem Header="Close gap at playhead" Click="RemoveGap_Click"/>
+              <MenuItem Header="Close all timeline gaps" Click="RemoveAllGaps_Click"/>
+              <Separator/>
+              <MenuItem Header="Zoom to fit timeline" Click="ZoomToFit_Click"/>
+              <MenuItem Header="Zoom to selected clips" Click="ZoomToSelection_Click"/>
             </MenuItem>
           </Menu>
           <Menu Background="Transparent" VerticalAlignment="Center">
@@ -168,6 +184,12 @@
             <Button Content="−" Click="ZoomOut_Click"/>
             <TextBlock Text="ZOOM" FontSize="10" Foreground="#A7B8D0" VerticalAlignment="Center"/>
             <Button Content="+" Click="ZoomIn_Click"/>
+            <Button Content="Source" Click="SourceRecord_Click"
+                    ToolTip.Tip="Source / Record monitor and three-point editing"/>
+            <Button Content="Fit" Click="ZoomToFit_Click"
+                    ToolTip.Tip="Zoom timeline to fit the active sequence"/>
+            <Button Content="Trim…" Click="PreciseTrim_Click"
+                    ToolTip.Tip="Numeric, frame-accurate trim of the selected clip"/>
             <Button Content="Demo clips" Click="Demo_Click"/>
             <Button Content="Undo" Click="Undo_Click"/>
             <Button Content="Redo" Click="Redo_Click"/>
