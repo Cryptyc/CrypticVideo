@@ -139,7 +139,7 @@ internal static class SmartEditingService
         var output = await RunAnalysisAsync(media.FilePath, clip,
             new[] { "-an", "-vf",
                 $"setpts=PTS-STARTPTS,select='gt(scene,{N(threshold)})',showinfo",
-                "-vsync", "0", "-f", "null", "-" }, token);
+                "-f", "null", "-" }, token);
         var cuts = new SortedSet<double> { 0,clip.Duration };
         foreach (var line in output.Split('\n'))
         {
