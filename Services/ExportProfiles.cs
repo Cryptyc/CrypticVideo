@@ -16,7 +16,10 @@ internal enum ExportEncoderMode { Automatic, HardwareOnly, SoftwareOnly, Manual 
 internal sealed record ExportProfile(
     string Id, string Label, string Description,
     int Width, int Height, int VideoBitrateKbps,
-    int AudioBitrateKbps, ExportVideoCodec Codec)
+    int AudioBitrateKbps, ExportVideoCodec Codec,
+    ProfessionalExportFormat Format = ProfessionalExportFormat.Mp4,
+    ProfessionalMasterProfile MasterProfile = ProfessionalMasterProfile.HighQuality,
+    bool TwoPass = false)
 {
     public override string ToString() => Label;
 }
