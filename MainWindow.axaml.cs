@@ -36,6 +36,7 @@ public partial class MainWindow : Window
     private long _lastAutosavedRevision = -1;
     private readonly SemaphoreSlim _saveGate = new(1, 1);
     private readonly DispatcherTimer _autosaveTimer = new() { Interval = TimeSpan.FromSeconds(45) };
+    private RecoverySession? _recoverySession;
     private readonly Dictionary<string, Control> _panels = new();
     private readonly Dictionary<string, Window> _floating = new();
     private ListBox? _mediaList;
@@ -219,7 +220,13 @@ public partial class MainWindow : Window
         UpdateProjectTitle();
         KeyDown += MainWindow_KeyDown;
         Closing += MainWindow_Closing;
-        Opened += async (_, _) => await TryRecoverUntitledAsync();
+        _recoverySession = RecoveryJournal.Start(_projectPath);
+        Opened += async (_, _) =>
+        {
+            await TryRestoreCrashedSessionAsync();
+            if (_projectPath is null && !_dirty)
+                await TryRecoverUntitledAsync();
+        };
         _autosaveTimer.Tick += async (_, _) => await AutosaveAsync();
         _autosaveTimer.Start();
         _effectHistoryTimer.Tick += (_, _) =>
@@ -232,6 +239,7 @@ public partial class MainWindow : Window
             _closing = true;
             _autosaveTimer.Stop();
             _effectHistoryTimer.Stop();
+            RecoveryJournal.Finish(_recoverySession);
             StopReverseShuttle();
             SetExplorerDropHighlight(false);
             _seekCancellation?.Cancel();
@@ -358,6 +366,8 @@ public partial class MainWindow : Window
                 string.Equals(previousPath, path, StringComparison.OrdinalIgnoreCase))
                 RemoveAutosave(previousPath);
             RemoveAutosave(path);
+            RefreshRecoveryJournal();
+            DiagnosticsLog.Write("Project saved: " + path);
             UpdateProjectTitle();
             SetStatus($"Project saved: {path}");
             return true;
@@ -366,6 +376,7 @@ public partial class MainWindow : Window
         {
             await ShowMessageAsync("Save failed", ex.Message);
             SetStatus($"Could not save project: {ex.Message}");
+            DiagnosticsLog.Write("Save project failed", ex);
             return false;
         }
         finally { _saveGate.Release(); }
@@ -395,6 +406,7 @@ public partial class MainWindow : Window
             {
                 if (_dirty) RemoveAutosave(_projectPath); // Explicit discard only.
                 ApplyProject(new EditorProject(), null, false, 310, 290, isRecovery: false);
+                RefreshRecoveryJournal();
                 SetStatus("New project created.");
             }
             finally { _saveGate.Release(); }
@@ -428,7 +440,21 @@ public partial class MainWindow : Window
                 if (answer == "Recover") { readPath = autosave; recovered = true; }
             }
 
-            var data = await ProjectFileService.ReadAsync(readPath);
+            ProjectFile data;
+            try
+            {
+                data = await ProjectFileService.ReadAsync(readPath);
+            }
+            catch (Exception failure) when (failure is IOException or InvalidDataException
+                or UnauthorizedAccessException)
+            {
+                DiagnosticsLog.Write("Project open failed; offering valid recovery", failure);
+                var candidate = await OfferRecoveryFallbackAsync(path, failure.Message);
+                if (candidate is null) return;
+                readPath = candidate.Value.Path;
+                data = candidate.Value.Document;
+                recovered = true;
+            }
             var loaded = ProjectFileService.ToModel(data, readPath);
 
             // Do not discard the currently open project until the new one has
@@ -442,6 +468,7 @@ public partial class MainWindow : Window
                     if (_dirty) RemoveAutosave(_projectPath); // Explicit discard only.
                     ApplyProject(loaded, path, data.MediaInspectorSwapped,
                         data.LeftDockWidth, data.RightDockWidth, recovered);
+                    RefreshRecoveryJournal();
                 }
                 finally { _saveGate.Release(); }
             }
@@ -450,6 +477,9 @@ public partial class MainWindow : Window
             var missing = loaded.Media.Where(m => m.IsMissing).ToArray();
             if (missing.Length > 0)
                 await ShowMissingMediaWarningAsync(missing);
+            var integrity = ProjectIntegrityService.Check(loaded);
+            DiagnosticsLog.Write("Opened project integrity: " +
+                ProjectIntegrityService.Summarize(integrity));
             SetStatus(recovered
                 ? $"Recovered autosave for {loaded.ProjectName}. Save to keep the recovered changes."
                 : missing.Length > 0
@@ -460,6 +490,7 @@ public partial class MainWindow : Window
         {
             await ShowMessageAsync("Unable to open project", ex.Message);
             SetStatus($"Open failed: {ex.Message}");
+            DiagnosticsLog.Write("Open project failed", ex);
         }
     }
 
@@ -538,6 +569,7 @@ public partial class MainWindow : Window
             var loaded = ProjectFileService.ToModel(data, path);
             ApplyProject(loaded, null, data.MediaInspectorSwapped,
                 data.LeftDockWidth, data.RightDockWidth, isRecovery: true);
+            RefreshRecoveryJournal();
             var missing = loaded.Media.Where(m => m.IsMissing).ToArray();
             if (missing.Length > 0) await ShowMissingMediaWarningAsync(missing);
             SetStatus("Recovered an unsaved project. Use Save As to keep it permanently.");
@@ -545,6 +577,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             await ShowMessageAsync("Autosave recovery failed", ex.Message);
+            DiagnosticsLog.Write("Untitled autosave recovery failed", ex);
         }
     }
 
@@ -561,10 +594,12 @@ public partial class MainWindow : Window
             var version = _revision;
             await ProjectFileService.SaveAsync(snapshot, path);
             _lastAutosavedRevision = version;
+            RefreshRecoveryJournal();
         }
         catch (Exception ex)
         {
             SetStatus($"Autosave failed: {ex.Message}");
+            DiagnosticsLog.Write("Autosave failed", ex);
         }
         finally { _saveGate.Release(); }
     }
