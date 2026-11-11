@@ -139,6 +139,26 @@ internal static class CaptionService
                 "Split longer films into nested sequences before importing.");
         if (!double.IsFinite(offset) || offset < 0)
             throw new ArgumentException("Invalid caption import offset.");
+        // A subtitle is a normal FFmpeg graphic input. Preflight the entire
+        // batch so import never partially mutates the timeline on failure.
+        if (project.Clips.Count + cues.Count > 256)
+            throw new InvalidOperationException(
+                "This export engine supports at most 256 media/title inputs per " +
+                "sequence. Reduce clips or split the video into nested sequences.");
+        var fps = project.FrameRate;
+        foreach (var cue in cues)
+        {
+            if (cue is null || !double.IsFinite(cue.Start) ||
+                !double.IsFinite(cue.End) || cue.Start < 0 ||
+                cue.End <= cue.Start || offset + cue.End > 24 * 3600 ||
+                string.IsNullOrWhiteSpace(cue.Text) || cue.Text.Length > 800)
+                throw new InvalidDataException("Invalid caption timing or text.");
+            var start = Math.Round((offset + cue.Start) * fps) / fps;
+            var end = Math.Max(start + 1d / fps,
+                Math.Round((offset + cue.End) * fps) / fps);
+            if (end > 24 * 3600)
+                throw new InvalidDataException("Caption extends beyond 24 hours.");
+        }
         var index = project.Tracks.FindIndex(t => t.Kind == TimelineTrackKind.Video &&
             t.Name == TrackName);
         if (index < 0)
@@ -149,7 +169,6 @@ internal static class CaptionService
         }
         if (project.LockedTracks[index])
             throw new InvalidOperationException("Unlock the caption track first.");
-        var fps = project.FrameRate;
         var added = new List<TimelineClip>();
         foreach (var cue in cues)
         {
