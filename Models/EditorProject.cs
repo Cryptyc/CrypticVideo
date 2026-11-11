@@ -166,6 +166,21 @@ public enum ClipEffectPreset
 /// <summary>Non-destructive title/lower-third data, embedded directly in a project.</summary>
 public enum TitleLayout { Center, LowerThird, Top }
 
+public enum TitleTextAlignment { Center, Left, Right }
+public enum MotionShapeKind { Rectangle, Ellipse, Line }
+
+/// <summary>Canvas-relative, independently editable graphics behind title
+/// typography. Immutable positional records are safe for undo and clipboard.</summary>
+public sealed record MotionShape(
+    MotionShapeKind Kind = MotionShapeKind.Rectangle,
+    double X = 960, double Y = 540,
+    double Width = 400, double Height = 140,
+    string Fill = "#AA5B52F5",
+    string Stroke = "#FFFFFFFF",
+    double StrokeWidth = 0,
+    double CornerRadius = 20,
+    double Rotation = 0);
+
 /// <summary>
 /// Font size and anchors are expressed in a 1920x1080 title canvas. Clip
 /// transform, opacity and fade envelopes are handled by the normal renderer.
@@ -184,7 +199,11 @@ public sealed record TitleGraphic(
     double ShadowY = 6,
     double ShadowBlur = 3,
     TitleLayout Layout = TitleLayout.Center,
-    string PanelColor = "#AA101726");
+    string PanelColor = "#AA101726",
+    bool Italic = false,
+    TitleTextAlignment Alignment = TitleTextAlignment.Center,
+    double Tracking = 0,
+    IReadOnlyList<MotionShape>? Shapes = null);
 
 public enum ClipKeyframeProperty
 {
