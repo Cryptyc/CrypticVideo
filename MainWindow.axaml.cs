@@ -273,6 +273,7 @@ public partial class MainWindow : Window
     {
         Timeline.Refresh();
         UpdateInspector();
+        RefreshCaptionWorkspace();
         if (!_replayingEdit) MarkDirty();
     }
 
@@ -503,6 +504,7 @@ public partial class MainWindow : Window
             Timeline.Refresh();
             UpdateInspector();
             UpdateTimecode();
+            RefreshCaptionWorkspace();
             _revision++;
             _dirty = isRecovery;
             _lastAutosavedRevision = isRecovery ? _revision : -1;
