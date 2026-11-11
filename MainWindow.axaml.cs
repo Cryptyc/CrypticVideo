@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Text.Json;
 using System.Globalization;
 using System.Collections.Specialized;
 using Avalonia;
@@ -37,6 +38,7 @@ public partial class MainWindow : Window
     private readonly SemaphoreSlim _saveGate = new(1, 1);
     private readonly DispatcherTimer _autosaveTimer = new() { Interval = TimeSpan.FromSeconds(45) };
     private RecoverySession? _recoverySession;
+    private bool _handledCrashRecoveryPrompt;
     private readonly Dictionary<string, Control> _panels = new();
     private readonly Dictionary<string, Window> _floating = new();
     private ListBox? _mediaList;
@@ -228,7 +230,7 @@ public partial class MainWindow : Window
         Opened += async (_, _) =>
         {
             await TryRestoreCrashedSessionAsync();
-            if (_projectPath is null && !_dirty)
+            if (_projectPath is null && !_dirty && !_handledCrashRecoveryPrompt)
                 await TryRecoverUntitledAsync();
         };
         _autosaveTimer.Tick += async (_, _) => await AutosaveAsync();
@@ -450,7 +452,7 @@ public partial class MainWindow : Window
                 data = await ProjectFileService.ReadAsync(readPath);
             }
             catch (Exception failure) when (failure is IOException or InvalidDataException
-                or UnauthorizedAccessException)
+                or UnauthorizedAccessException or JsonException or ArgumentException)
             {
                 DiagnosticsLog.Write("Project open failed; offering valid recovery", failure);
                 var candidate = await OfferRecoveryFallbackAsync(path, failure.Message);
