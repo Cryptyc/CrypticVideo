@@ -278,7 +278,7 @@ internal static class ProfessionalRenderService
             "-t", Number(sequence.DurationSeconds));
         if (settings.Format == ProfessionalExportFormat.MovProRes)
         {
-            var profile = settings.MasterProfile switch
+            var profiles = settings.MasterProfile switch
             {
                 ProfessionalMasterProfile.Standard => "2",
                 ProfessionalMasterProfile.HighQuality => "3",
@@ -286,7 +286,7 @@ internal static class ProfessionalRenderService
             };
             // Preserve FFmpeg's own vendor identity; do not falsely tag
             // third-party encodes as originating from Apple's encoder.
-            Add("-profile:v", profile);
+            Add("-profile:v", profiles);
         }
         else if (settings.Format == ProfessionalExportFormat.MovDnxHr)
         {
