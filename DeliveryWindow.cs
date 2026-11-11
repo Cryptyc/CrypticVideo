@@ -383,6 +383,18 @@ internal sealed class DeliveryWindow : Window
                 ? (ExportVideoCodec)Math.Clamp(_codec.SelectedIndex, 0, 1)
                 : ExportVideoCodec.Hevc;
             var subtitleFile = (_subtitleFile.Text ?? "").Trim();
+            // Each queued delivery owns its own subtitle payload. Editing
+            // the source SRT after queuing cannot change a running job.
+            string? subtitleText = null;
+            if (format != ProfessionalExportFormat.PngSequence &&
+                subtitleFile.Length != 0)
+            {
+                if (!File.Exists(subtitleFile) ||
+                    new FileInfo(subtitleFile).Length > 10 * 1024 * 1024)
+                    throw new ArgumentException("Choose a valid SRT file under 10 MiB.");
+                subtitleText = await File.ReadAllTextAsync(subtitleFile);
+                CaptionService.ParseSrt(subtitleText);
+            }
             var settings = new ExportSettings(output, "auto", resolution.Width,
                 resolution.Height, bitrate, SelectedAudioBitrate(),
                 codec, (ExportEncoderMode)Math.Clamp(_mode.SelectedIndex, 0, 2),
@@ -391,7 +403,8 @@ internal sealed class DeliveryWindow : Window
                     _masterProfile.SelectedIndex, 0, 2),
                 TwoPass: _twoPass.IsChecked == true,
                 SubtitleFile: format == ProfessionalExportFormat.PngSequence ||
-                    subtitleFile.Length == 0 ? null : subtitleFile);
+                    subtitleFile.Length == 0 ? null : subtitleFile,
+                SubtitleSrtText: subtitleText);
             TimelineRenderService.ValidateSettings(sequence, settings);
             var missing = TimelineNestedGraph.LeafInputs(sequence)
                 .Where(c => !string.IsNullOrWhiteSpace(c.SourcePath) &&
