@@ -1,11 +1,35 @@
 using Avalonia;
+using CrypticVideo.Services;
 
 namespace CrypticVideo;
 
 internal static class Program
 {
     [STAThread]
-    public static void Main(string[] args) => BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+    public static void Main(string[] args)
+    {
+        AppDomain.CurrentDomain.UnhandledException += (_, eventArgs) =>
+        {
+            DiagnosticsLog.Write("Unhandled application exception",
+                eventArgs.ExceptionObject as Exception);
+        };
+        TaskScheduler.UnobservedTaskException += (_, eventArgs) =>
+        {
+            DiagnosticsLog.Write("Unobserved background task failure",
+                eventArgs.Exception);
+            // Do not silently suppress this error; the handler is for
+            // diagnostics and does not change task-failure semantics.
+        };
+        try
+        {
+            BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
+        }
+        catch (Exception ex)
+        {
+            DiagnosticsLog.Write("Fatal editor startup/shutdown error", ex);
+            throw;
+        }
+    }
 
     public static AppBuilder BuildAvaloniaApp() =>
         AppBuilder.Configure<App>().UsePlatformDetect().WithInterFont().LogToTrace();
