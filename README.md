@@ -3658,3 +3658,103 @@ source directory or external media is ever deleted.
 No CI or automated build checks are added. Windows compilation,
 FFmpeg performance and the above regression cases should be verified
 locally before merging.
+
+## AI-Assisted Editing (offline)
+
+Open **Edit → AI-Assisted Editing…** after selecting an ordinary audio
+or video clip on the timeline. The assisted-editing workspace provides
+transcript-based editing, silence removal, scene detection and automatic
+speech rough cuts. It works against the **selected source clip** and creates
+a new, independently editable sequence; the original clips, track content,
+project media and files are never destructively changed.
+
+### Transcript-based editing
+
+- **Import timed transcript (SRT)…** loads a standard SubRip transcript
+  whose cue times are relative to the beginning of the selected **trimmed
+  clip** (00:00:00 at the clip's Source In).
+- **Transcribe locally (whisper.cpp)…** uses the existing optional offline
+  whisper.cpp `whisper-cli.exe` and user-selected GGML model. FFmpeg extracts
+  the clip's trimmed audio to 16 kHz mono for recognition. No cloud account,
+  internet service or third-party upload is required.
+- The workspace shows transcript phrases as timed, selectable ranges.
+  Search for words and use **Keep transcript matches** to select matching
+  passages; uncheck sections to remove them from the proposed edit.
+- **Create rough-cut sequence from selected ranges** retains the chosen
+  phrases in chronological order, joins overlapping or adjacent spans,
+  and adds configurable handles to reduce word clipping.
+- Transcription provides timed *cue-level* selections, not exact
+  word-by-word editing. Recognition timestamps and text may contain errors;
+  adjust cuts manually in the generated sequence if required.
+
+### Silence removal and scene detection
+
+- **Detect silence** uses FFmpeg's `silencedetect` filter on the selected
+  source clip's audio (default –35 dB, at least 0.40 seconds). The inverse
+  non-silent spans are presented as selections for review. Configure the
+  threshold, duration and handles in the workspace. This is amplitude-based
+  silence detection, **not** voice activity detection; loud background noise
+  may be retained and quiet speech may be classified as silence.
+- **Detect scenes** uses FFmpeg's scene-change score
+  (`select=gt(scene,threshold),showinfo`) to divide selected video footage
+  into separately selectable scenes (default threshold 0.35). The analysis
+  produces candidate **hard cuts**, not semantic shot understanding.
+- **Auto speech rough cut** immediately detects non-silent ranges and creates
+  a new sequence with silence removed. It requires a source with audio and
+  uses the same padding and clip-copying safeguards as the review workflow.
+
+### Source-aware, non-destructive assembly
+
+The new sequence is assembled using existing
+`TimelineClip.CopyTrimmed` semantics. Clip and source timestamps are
+frame-aligned, source mappings are retained, linked video/audio pairs
+receive a fresh link group per edit segment, keyframes and clip masks
+are cropped and rebased, and existing colour/effect settings are copied.
+The new timeline inherits the source sequence's track definitions and
+mix settings. The original remains available in the sequence selector;
+further refinement uses the regular timeline trim, ripple, colour, effects
+and audio tools.
+
+The workspace rejects nested sequences, still images, source clips with
+enabled speed/time remapping, offline media, and analyses longer than four
+hours. It limits the review workspace to 500 ranges, so divide very long
+recordings into smaller clips when necessary. Linked clips must have
+matching source offsets and timing. If a source clip is edited, relinked,
+or its active sequence changes during a long-running analysis, the stale
+result cannot be applied to the wrong edit. Analysis processes can be
+canceled and temporary whisper.cpp files are cleaned up.
+
+### Manual Windows regression scenarios
+
+1. Import an SRT for a trimmed speech clip. Search a keyword, choose
+   selected cues, create a rough cut, and verify source time offsets,
+   correct retained speech, frame-aligned joined clips and valid playback.
+2. Transcribe with local whisper.cpp and GGML model; compare generated
+   cues against actual speech. Cancel mid-transcription and confirm no
+   partial edits are applied.
+3. Run silence detection on speech with quiet pauses, background music
+   and sustained silence. Compare settings (threshold/minimum/padding);
+   verify kept regions and clip lengths. Generate an automatic speech
+   rough cut and inspect for accidentally removed quiet words.
+4. Detect scenes on footage with several hard cuts, dissolves and camera
+   movement. Verify boundaries are source-relative and false positives
+   can be unchecked before assembly.
+5. Use a selected video clip with linked audio, transform keyframes,
+   masks and effects. Create a rough cut, then verify A/V links and
+   keyframe timings in the new sequence and that original clips are
+   untouched.
+6. Try stills, nested sequences, speed-remapped clips, missing media,
+   a non-audio source for silence detection, and malformed SRT content.
+   Unsupported actions must fail gracefully.
+7. Start a long analysis, edit or relink its source, switch sequences,
+   cancel the analysis, or close the editor. A stale detection must not
+   create new clips or use the wrong source.
+8. Save and reload the generated project; verify both the original and
+   rough-cut sequence persist with their copied effects and link groups.
+9. Export the new sequence to MP4 or a professional master and compare
+   its audio/video segment alignment to preview.
+
+This milestone reuses existing FFmpeg 9 lookup and optional offline
+whisper.cpp. It adds **no remote AI dependency**, downloads, CI or build
+checks. The source scan and Windows integration scenarios should be
+tested locally before merging.
