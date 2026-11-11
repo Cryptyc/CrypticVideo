@@ -188,6 +188,7 @@ public partial class MainWindow
         Timeline.Refresh();
         TimelineScroll.Offset = new Vector(0, TimelineScroll.Offset.Y);
         UpdateTimelineViewport();
+        MarkDirty();
         SetStatus("Timeline zoomed to fit the active sequence.");
     }
 
@@ -209,6 +210,7 @@ public partial class MainWindow
         TimelineScroll.Offset = new Vector(Math.Max(0,
             from * _project.ZoomPixelsPerSecond - 32), TimelineScroll.Offset.Y);
         UpdateTimelineViewport();
+        MarkDirty();
         SetStatus($"Zoomed to {selection.Length} selected clip(s).");
     }
 
