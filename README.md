@@ -3148,3 +3148,100 @@ text, style and the caption track are saved inside the existing
 
 No CI or automated build checks have been added. Windows compilation and
 end-to-end transcription playback/export tests remain for local validation.
+
+## Advanced Timeline Workflow: Source/Record, insert, overwrite and navigation
+
+Open **Workflow → Source / Record monitor…** (or the timeline **Source**
+button). This is a modeless source viewer independent from the main record
+monitor, and uses a cancellable FFmpeg still-frame decoder to preview any
+imported video source without changing the timeline playback position.
+
+### Source and three-point editing
+
+- Select source media and a target video or audio track. Scrub the source
+  viewer and set source In/Out; use the record timeline playhead for record
+  In/Out. The four fields accept seconds or `hh:mm:ss.fff`.
+- **Exactly three endpoints must be set:** clear the unused fourth field.
+  CrypticVideo derives the missing endpoint from the marked source/record
+  duration, rounds times to sequence frames and validates source bounds.
+- **Insert (ripple)** splits crossing clips and shifts downstream footage
+  across all tracks, including downstream markers, while placing the selected
+  source on its target lane. **Overwrite** replaces only the selected target
+  video/audio lanes in the chosen record time interval, leaving other tracks
+  undisturbed. Linked source audio is inserted onto the corresponding audio
+  track when available. Existing track locks are respected before mutation.
+- The source editor keeps the source and record clocks independent; clicking
+  the source preview does not move the main sequence playhead. It updates
+  available source/target tracks after loading a project or changing sequence.
+
+### Gap tools and precise trims
+
+- **Workflow → Previous/Next empty gap** navigates to a genuinely empty time
+  interval across all timeline tracks, including hidden tracks. **Close gap
+  at playhead** removes a selected gap and pulls downstream clips and markers
+  earlier. **Close all timeline gaps** does this in one undoable edit.
+  Global gap closing requires every track unlocked to prevent modifying
+  protected material.
+- **Edit → Precise trim…** or the timeline **Trim…** button opens a numeric
+  start/end editor for the selected clip. It adjusts linked A/V together,
+  rebases source times and keyframes, clamps transitions and validates source
+  bounds. Speed-remapped clips use the existing visual advanced trim tools,
+  which preserve their time-remapping curves.
+- When dragging a clip's trim edge, a new high-contrast tooltip displays
+  its frame-aligned sequence edge, clip duration and current source timestamp.
+
+### Insert/overwrite paste and timeline navigation
+
+- **Edit → Paste insert (ripple)** inserts copied clip groups, splitting
+  boundary-crossing clips and shifting all downstream media/markers.
+- **Edit → Paste overwrite** replaces only occupied time spans of copied
+  clips on their destination tracks; unoccupied gaps between staggered
+  clipboard clips are preserved. Both operations retain copied media links,
+  effects, masks, nested references and keyframes, and generate new clip
+  and link-group identities. Copying from incompatible or missing sources,
+  writing to locked tracks or introducing nested-sequence cycles is rejected.
+- **Workflow → Zoom to fit** scales the whole active sequence into the
+  visible timeline (subject to the existing minimum/maximum zoom bounds).
+  **Zoom to selected clips** frames the selected clip span. Next/previous
+  gaps complement existing marker/edit-point navigation.
+- All operations are recorded through the editor's normal timeline undo/redo
+  history, without project schema changes or new FFmpeg dependencies.
+
+New configurable shortcut defaults (under **Options → Keyboard shortcuts**):
+`Ctrl+Alt+I` Source/Record, `Ctrl+Shift+I` paste insert,
+`Ctrl+Alt+P` paste overwrite, `Ctrl+Alt+T` precise trim,
+`Ctrl+Shift+G` next gap, `Ctrl+Alt+G` previous gap,
+`Ctrl+Alt+R` close gap, `Ctrl+Shift+F` zoom to fit,
+`Ctrl+Alt+F` zoom to selection. Existing custom shortcut files receive
+defaults for these new commands without losing earlier overrides.
+
+### Manual Windows regression checklist
+
+1. Open Source/Record on a video with audio. Scrub, mark source In/Out
+   and record In with record Out blank; insert at a populated cut. Verify
+   all downstream tracks/markers move by exactly the inserted duration,
+   split source/keyframes are preserved and inserted source A/V remains linked.
+2. Repeat with source In, record In/Out set and source Out blank. Verify
+   third-point duration derivation; negative source range, source end past
+   duration, fewer than three marks, and locked tracks must be rejected.
+3. Overwrite a sequence with existing layered video and audio, including
+   a clip crossing both edit boundaries. Verify only target lanes are
+   overwritten, with preserved portions and unaffected unrelated tracks.
+4. Copy three staggered clips, test paste insert and overwrite, then
+   undo/redo each. Verify staggered spaces, copied keyframes and link
+   groups, markers and track locks. Test nested references and multicam.
+5. Create gaps on several tracks; step between gaps, remove one and then
+   all. Hidden clips must prevent treating occupied time as a gap.
+   Confirm marker movement and a single undo step for remove-all.
+6. Trim a linked clip numerically with millisecond timecodes and by
+   dragging its edge. Confirm precise source timestamp tooltip, keyframes,
+   preview and render output. Test invalid source bounds, locked tracks
+   and a remapped clip.
+7. Zoom-to-fit and zoom-to-selection on short and long sequences; verify
+   horizontal scroll position, keyboard mapping and project save/open.
+8. Rapidly scrub the modeless source preview, switch sources, change
+   sequences, close the viewer, and quit while decoding. Confirm stale
+   source frames do not overwrite the selected source.
+
+No CI or build checks are added. Windows compilation and playback/edit
+regression checks should be performed locally before merging.
