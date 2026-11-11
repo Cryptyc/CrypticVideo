@@ -31,7 +31,7 @@ internal static class GraphicOverlayService
     public static string GetOrCreateTitle(TitleGraphic title)
     {
         Validate(title);
-        var recipe = "titles-1920x1080-v1|" + JsonSerializer.Serialize(title);
+        var recipe = "titles-1920x1080-v2|" + JsonSerializer.Serialize(title);
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(recipe)))
             .ToLowerInvariant();
         var path = Path.Combine(CacheDirectory, key + ".png");
@@ -107,8 +107,31 @@ internal static class GraphicOverlayService
             !double.IsFinite(title.ShadowX) || Math.Abs(title.ShadowX) > 32 ||
             !double.IsFinite(title.ShadowY) || Math.Abs(title.ShadowY) > 32 ||
             !double.IsFinite(title.ShadowBlur) ||
-            !Enum.IsDefined(title.Layout))
+            !Enum.IsDefined(title.Layout) ||
+            !Enum.IsDefined(title.Alignment) ||
+            !double.IsFinite(title.Tracking) || title.Tracking is < -5 or > 30)
             throw new InvalidDataException("Invalid title typography or layout.");
+
+        if (title.Shapes is { } shapes)
+        {
+            if (shapes.Count > 24)
+                throw new InvalidDataException("A title supports at most 24 shapes.");
+            foreach (var shape in shapes)
+            {
+                if (shape is null || !Enum.IsDefined(shape.Kind) ||
+                    !double.IsFinite(shape.X) || shape.X is < -1920 or > 3840 ||
+                    !double.IsFinite(shape.Y) || shape.Y is < -1080 or > 2160 ||
+                    !double.IsFinite(shape.Width) || shape.Width is < 1 or > 3840 ||
+                    !double.IsFinite(shape.Height) || shape.Height is < 1 or > 2160 ||
+                    !double.IsFinite(shape.Rotation) || Math.Abs(shape.Rotation) > 360 ||
+                    !double.IsFinite(shape.StrokeWidth) ||
+                    shape.StrokeWidth is < 0 or > 60 ||
+                    !double.IsFinite(shape.CornerRadius) ||
+                    shape.CornerRadius is < 0 or > 300 ||
+                    !IsColor(shape.Fill) || !IsColor(shape.Stroke))
+                    throw new InvalidDataException("Invalid shape geometry or colour.");
+            }
+        }
 
         foreach (var color in new[] { title.Color, title.OutlineColor,
                      title.ShadowColor, title.PanelColor })
@@ -132,17 +155,24 @@ internal static class GraphicOverlayService
     {
         canvas.Clear(SKColors.Transparent);
         using var face = SKTypeface.FromFamilyName(title.FontFamily,
-            title.Bold ? SKFontStyle.Bold : SKFontStyle.Normal);
+            new SKFontStyle(title.Bold ? SKFontStyleWeight.Bold : SKFontStyleWeight.Normal,
+                SKFontStyleWidth.Normal,
+                title.Italic ? SKFontStyleSlant.Italic : SKFontStyleSlant.Upright));
         using var textPaint = new SKPaint
         {
             IsAntialias = true,
             Typeface = face ?? SKTypeface.Default,
             TextSize = (float)title.FontSize,
-            TextAlign = SKTextAlign.Center,
+            TextAlign = SKTextAlign.Left,
             Color = Color(title.Color)
         };
 
-        var lines = Wrap(title.Text, textPaint, 1640);
+        // Shapes are part of the same raster source as text: transforms,
+        // keyframes, opacity, masks and export all use existing clip effects.
+        foreach (var shape in title.Shapes ?? Array.Empty<MotionShape>())
+            PaintShape(canvas, shape);
+
+        var lines = Wrap(title.Text, textPaint, 1640, (float)title.Tracking);
         var lineHeight = (float)title.FontSize * 1.22f;
         var total = lines.Length * lineHeight;
         var baseline = title.Layout switch
@@ -151,7 +181,16 @@ internal static class GraphicOverlayService
             TitleLayout.LowerThird => 812f,
             _ => 540f - total / 2 + (float)title.FontSize
         };
-        var x = CanvasWidth / 2f;
+        float TextX(string line)
+        {
+            var width = MeasuredTextWidth(textPaint, line, (float)title.Tracking);
+            return title.Alignment switch
+            {
+                TitleTextAlignment.Left => 160,
+                TitleTextAlignment.Right => CanvasWidth - 160 - width,
+                _ => (CanvasWidth - width) / 2
+            };
+        }
 
         if (title.Layout == TitleLayout.LowerThird)
         {
@@ -180,16 +219,79 @@ internal static class GraphicOverlayService
         for (var i = 0; i < lines.Length; i++)
         {
             var y = baseline + i * lineHeight;
+            var x = TextX(lines[i]);
             if (Color(title.ShadowColor).Alpha > 0)
-                canvas.DrawText(lines[i], x + (float)title.ShadowX,
-                    y + (float)title.ShadowY, shadowPaint);
+                DrawTrackedText(canvas, lines[i], x + (float)title.ShadowX,
+                    y + (float)title.ShadowY, shadowPaint, (float)title.Tracking);
             if (title.OutlineWidth > 0)
-                canvas.DrawText(lines[i], x, y, outlinePaint);
-            canvas.DrawText(lines[i], x, y, textPaint);
+                DrawTrackedText(canvas, lines[i], x, y, outlinePaint, (float)title.Tracking);
+            DrawTrackedText(canvas, lines[i], x, y, textPaint, (float)title.Tracking);
         }
     }
 
-    private static string[] Wrap(string text, SKPaint paint, float maxWidth)
+    private static float MeasuredTextWidth(SKPaint paint, string text, float tracking)
+    {
+        if (text.Length == 0) return 0;
+        return paint.MeasureText(text) + tracking * (text.Length - 1);
+    }
+
+    private static void DrawTrackedText(SKCanvas canvas, string value,
+        float x, float baseline, SKPaint paint, float tracking)
+    {
+        if (Math.Abs(tracking) < .01f)
+        {
+            canvas.DrawText(value, x, baseline, paint);
+            return;
+        }
+        foreach (var character in value)
+        {
+            var glyph = character.ToString();
+            canvas.DrawText(glyph, x, baseline, paint);
+            x += paint.MeasureText(glyph) + tracking;
+        }
+    }
+
+    private static void PaintShape(SKCanvas canvas, MotionShape shape)
+    {
+        canvas.Save();
+        try
+        {
+            canvas.Translate((float)shape.X, (float)shape.Y);
+            canvas.RotateDegrees((float)shape.Rotation);
+            var rect = new SKRect(-(float)shape.Width / 2,
+                -(float)shape.Height / 2, (float)shape.Width / 2,
+                (float)shape.Height / 2);
+            using var fill = new SKPaint { Color = Color(shape.Fill),
+                IsAntialias = true, Style = SKPaintStyle.Fill };
+            using var stroke = new SKPaint { Color = Color(shape.Stroke),
+                IsAntialias = true, Style = SKPaintStyle.Stroke,
+                StrokeWidth = (float)shape.StrokeWidth };
+            void Draw(SKPaint paint)
+            {
+                switch (shape.Kind)
+                {
+                    case MotionShapeKind.Rectangle:
+                        canvas.DrawRoundRect(rect,
+                            (float)shape.CornerRadius, (float)shape.CornerRadius, paint);
+                        break;
+                    case MotionShapeKind.Ellipse:
+                        canvas.DrawOval(rect, paint);
+                        break;
+                    case MotionShapeKind.Line:
+                        canvas.DrawLine(rect.Left, 0, rect.Right, 0, paint);
+                        break;
+                }
+            }
+            if (shape.Kind != MotionShapeKind.Line && fill.Color.Alpha > 0)
+                Draw(fill);
+            if (shape.StrokeWidth > 0 && stroke.Color.Alpha > 0)
+                Draw(stroke);
+        }
+        finally { canvas.Restore(); }
+    }
+
+    private static string[] Wrap(string text, SKPaint paint, float maxWidth,
+        float tracking)
     {
         if (string.IsNullOrWhiteSpace(text)) return new[] { " " };
         var result = new List<string>();
@@ -199,7 +301,7 @@ internal static class GraphicOverlayService
             foreach (var word in paragraph.Split(' ', StringSplitOptions.RemoveEmptyEntries))
             {
                 var candidate = line.Length == 0 ? word : line + " " + word;
-                if (paint.MeasureText(candidate) <= maxWidth)
+                if (MeasuredTextWidth(paint, candidate, tracking) <= maxWidth)
                 {
                     line = candidate;
                     continue;
@@ -209,7 +311,7 @@ internal static class GraphicOverlayService
                     result.Add(line);
                     line = "";
                 }
-                if (paint.MeasureText(word) <= maxWidth)
+                if (MeasuredTextWidth(paint, word, tracking) <= maxWidth)
                 {
                     line = word;
                     continue;
@@ -219,7 +321,7 @@ internal static class GraphicOverlayService
                 foreach (var character in word)
                 {
                     var extended = line + character;
-                    if (line.Length > 0 && paint.MeasureText(extended) > maxWidth)
+                    if (line.Length > 0 && MeasuredTextWidth(paint, extended, tracking) > maxWidth)
                     {
                         result.Add(line);
                         line = "";
