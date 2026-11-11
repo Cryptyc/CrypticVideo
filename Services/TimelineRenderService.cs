@@ -40,13 +40,27 @@ internal sealed record ExportEncoder(string Name, string Label)
     public override string ToString() => Label;
 }
 
+internal enum ProfessionalExportFormat
+{
+    Mp4, MovProRes, MovDnxHr, PngSequence
+}
+
+internal enum ProfessionalMasterProfile
+{
+    Standard, HighQuality, TenBit
+}
+
 internal sealed record ExportSettings(
     string Destination, string Encoder, int Width, int Height, int VideoBitrateKbps,
     int AudioBitrateKbps = 192,
     ExportVideoCodec Codec = ExportVideoCodec.H264,
     ExportEncoderMode Mode = ExportEncoderMode.Manual,
     VideoColourSpace OutputColour = VideoColourSpace.Rec709,
-    bool SdrPreview = false);
+    bool SdrPreview = false,
+    ProfessionalExportFormat Format = ProfessionalExportFormat.Mp4,
+    ProfessionalMasterProfile MasterProfile = ProfessionalMasterProfile.HighQuality,
+    bool TwoPass = false,
+    string? SubtitleFile = null);
 
 internal sealed record ExportResult(string Encoder, bool UsedGpu, bool FellBack,
     bool CompatibilityCodec, bool UsedGpuCompositing = false);
@@ -299,8 +313,40 @@ internal static class TimelineRenderService
         if (settings.Mode == ExportEncoderMode.Manual &&
             !SupportedVideoEncoders.Any(e => e.Name == settings.Encoder))
             throw new ArgumentException("Unsupported manual video encoder.");
-        if (!Path.GetExtension(settings.Destination).Equals(".mp4", StringComparison.OrdinalIgnoreCase))
-            throw new ArgumentException("The output must be an .mp4 file.");
+        if (!Enum.IsDefined(settings.Format) || !Enum.IsDefined(settings.MasterProfile))
+            throw new ArgumentException("Unsupported delivery format or master profile.");
+        var expectedExtension = settings.Format switch
+        {
+            ProfessionalExportFormat.Mp4 => ".mp4",
+            ProfessionalExportFormat.MovProRes or ProfessionalExportFormat.MovDnxHr => ".mov",
+            ProfessionalExportFormat.PngSequence => ".png",
+            _ => throw new ArgumentException("Unsupported delivery format.")
+        };
+        if (!Path.GetExtension(settings.Destination).Equals(expectedExtension,
+                StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException($"The selected delivery requires {expectedExtension}.");
+        if (settings.Format != ProfessionalExportFormat.Mp4 &&
+            settings.OutputColour != VideoColourSpace.Rec709)
+            throw new ArgumentException(
+                "Professional MOV and PNG presets currently support Rec.709 SDR only.");
+        if (settings.Format == ProfessionalExportFormat.PngSequence &&
+            (settings.TwoPass || settings.SubtitleFile is not null))
+            throw new ArgumentException(
+                "PNG sequences cannot use two-pass video encoding or embedded subtitles.");
+        if (settings.TwoPass && (settings.Format != ProfessionalExportFormat.Mp4 ||
+            settings.Mode == ExportEncoderMode.HardwareOnly ||
+            settings.Codec != ExportVideoCodec.H264))
+            throw new ArgumentException(
+                "Two-pass encoding requires MP4 H.264 with software x264.");
+        if (settings.SubtitleFile is not null &&
+            (!File.Exists(settings.SubtitleFile) ||
+             !Path.GetExtension(settings.SubtitleFile).Equals(".srt",
+                StringComparison.OrdinalIgnoreCase)))
+            throw new ArgumentException("Select an existing .srt caption file.");
+        if (settings.Format is ProfessionalExportFormat.MovProRes or
+            ProfessionalExportFormat.MovDnxHr &&
+            settings.Mode == ExportEncoderMode.HardwareOnly)
+            throw new ArgumentException("These professional masters require software encoders.");
         var output = Path.GetFullPath(settings.Destination);
         // Nested sequences have no direct SourcePath. Inspect ALL real leaf
         // inputs so exporting a parent cannot overwrite media used inside
@@ -583,6 +629,10 @@ internal static class TimelineRenderService
         CancellationToken token, bool background = false)
     {
         ValidateSettings(sequence, settings);
+        if (settings.Format != ProfessionalExportFormat.Mp4 ||
+            settings.TwoPass || settings.SubtitleFile is not null)
+            return await ProfessionalRenderService.RenderAsync(
+                sequence, settings, progress, token, background);
         var available = await DetectEncodersAsync(token);
         var candidates = ExportProfiles.Candidates(settings, available);
         if (candidates.Count == 0)
