@@ -63,6 +63,7 @@ internal static class TimelineWorkflowEditing
     private static void ClearRange(EditorProject project, double from, double to,
         IReadOnlySet<int> tracks)
     {
+        var rightGroups = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var clip in project.Clips.Where(c => tracks.Contains(c.TrackIndex)).ToArray())
         {
             var start = clip.Start;
@@ -79,6 +80,13 @@ internal static class TimelineWorkflowEditing
             if (end > to + 1e-7)
             {
                 var after = clip.CopyTrimmed(to, end - to, to - start);
+                if (!string.IsNullOrEmpty(after.LinkGroupId))
+                {
+                    if (!rightGroups.TryGetValue(after.LinkGroupId, out var next))
+                        rightGroups[after.LinkGroupId] = next =
+                            Guid.NewGuid().ToString("N");
+                    after.LinkGroupId = next;
+                }
                 after.KeepKeyframesInRange(to - start, clip.Duration);
                 after.ClampTransitionsToDuration(after.Duration);
                 project.Clips.Add(after);
@@ -122,12 +130,19 @@ internal static class TimelineWorkflowEditing
         {
             // Split every crossing clip first, then move every segment at/after
             // the cut. Preserve per-clip source-time mappings and keyframes.
+            var rightGroups = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var clip in project.Clips.ToArray())
             {
                 if (clip.Start + .000001 >= at ||
                     clip.Start + clip.Duration <= at + .000001) continue;
                 var leftDuration = at - clip.Start;
                 var right = clip.CopyTrimmed(at, clip.Duration - leftDuration, leftDuration);
+                if (!string.IsNullOrEmpty(right.LinkGroupId))
+                {
+                    if (!rightGroups.TryGetValue(right.LinkGroupId, out var next))
+                        rightGroups[right.LinkGroupId] = next = Guid.NewGuid().ToString("N");
+                    right.LinkGroupId = next;
+                }
                 right.KeepKeyframesInRange(leftDuration, clip.Duration);
                 right.ClampTransitionsToDuration(right.Duration);
                 clip.KeepKeyframesInRange(0, leftDuration);
@@ -200,12 +215,19 @@ internal static class TimelineWorkflowEditing
         if (mode == PlacementMode.Insert)
         {
             // A placeholder-free ripple operation: no fake clip or marker.
+            var rightGroups = new Dictionary<string, string>(StringComparer.Ordinal);
             foreach (var clip in project.Clips.ToArray())
             {
                 if (clip.Start + 1e-7 >= at ||
                     clip.Start + clip.Duration <= at + 1e-7) continue;
                 var left = at - clip.Start;
                 var right = clip.CopyTrimmed(at, clip.Duration - left, left);
+                if (!string.IsNullOrEmpty(right.LinkGroupId))
+                {
+                    if (!rightGroups.TryGetValue(right.LinkGroupId, out var next))
+                        rightGroups[right.LinkGroupId] = next = Guid.NewGuid().ToString("N");
+                    right.LinkGroupId = next;
+                }
                 right.KeepKeyframesInRange(left, clip.Duration);
                 right.ClampTransitionsToDuration(right.Duration);
                 clip.KeepKeyframesInRange(0, left);
