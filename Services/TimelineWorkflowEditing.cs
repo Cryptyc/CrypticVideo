@@ -249,12 +249,65 @@ internal static class TimelineWorkflowEditing
         return result;
     }
 
-    /// <summary>Locate empty intervals across all unlocked/visible timeline
-    /// media lanes, not gaps confined to one track.</summary>
+    /// <summary>Precise two-edge trim on selected/linked clips. Preserve
+    /// source offsets, clip effects and animated keyframes. Retimed source
+    /// clips must be trimmed using the existing visual advanced tools.</summary>
+    internal static IReadOnlyList<TimelineClip> Trim(
+        EditorProject project, string selectedId, double newStart, double newEnd)
+    {
+        var selected = project.Clips.FirstOrDefault(c => c.Id == selectedId) ??
+            throw new ArgumentException("Select a clip to trim.");
+        var group = TimelineEditing.WithLinkedClips(project, new[] { selected.Id });
+        if (group.Any(c => project.LockedTracks[c.TrackIndex] ||
+            c.TimeRemap.Enabled))
+            throw new InvalidOperationException(
+                "Unlock linked tracks and use visual trimming for speed-remapped clips.");
+        var fps = project.FrameRate;
+        newStart = Math.Round(newStart * fps) / fps;
+        newEnd = Math.Round(newEnd * fps) / fps;
+        if (!double.IsFinite(newStart) || !double.IsFinite(newEnd) ||
+            newStart < 0 || newEnd <= newStart + 1 / fps * .5 ||
+            newEnd > 24 * 3600)
+            throw new ArgumentException("Trim edges must define at least one frame.");
+        var startDelta = newStart - selected.Start;
+        var endDelta = newEnd - (selected.Start + selected.Duration);
+        foreach (var c in group)
+        {
+            var from = startDelta;
+            var to = c.Duration + endDelta;
+            var futureStart = c.Start + startDelta;
+            var sourceIn = c.SourceIn + from;
+            var sourceOut = c.SourceIn + to;
+            var source = project.Media.FirstOrDefault(m => m.Id == c.MediaId);
+            var limit = source?.DurationSeconds ??
+                (c.SourceSequenceId is not null
+                    ? project.Sequences.FirstOrDefault(s => s.Id == c.SourceSequenceId)?
+                        .DurationSeconds : null);
+            if (futureStart < -1e-7 || to - from < 1 / fps - 1e-7 ||
+                sourceIn < -1e-7 || (limit.HasValue &&
+                sourceOut > limit.Value + .00001))
+                throw new InvalidOperationException(
+                    "New trim extends beyond a linked clip or source media.");
+        }
+        foreach (var c in group)
+        {
+            var original = c.Duration;
+            c.SourceIn += startDelta;
+            c.Start += startDelta;
+            c.Duration = original + endDelta - startDelta;
+            c.KeepKeyframesInRange(startDelta, original + endDelta);
+            c.ClampTransitionsToDuration(c.Duration);
+        }
+        return group;
+    }
+
+    /// <summary>Locate genuinely empty sequence spans across all timeline
+    /// media lanes, including hidden tracks.</summary>
     internal static IReadOnlyList<Gap> Gaps(EditorProject project)
     {
-        var intervals = project.Clips.Where(c =>
-                project.Tracks[c.TrackIndex].Visible && c.Duration > 0)
+        // Include hidden and locked media too: a global gap must really
+        // be empty on every lane before downstream clips are shifted.
+        var intervals = project.Clips.Where(c => c.Duration > 0)
             .OrderBy(c => c.Start).ToArray();
         var gaps = new List<Gap>();
         var coveredUntil = 0d;
