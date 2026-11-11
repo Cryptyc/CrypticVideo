@@ -254,12 +254,35 @@ internal sealed class ProxyMediaService : IDisposable
                 if (!string.Equals(Fingerprint(job.Source), job.Key,
                         StringComparison.OrdinalIgnoreCase))
                     throw new IOException("Media changed while importing its portable proxy.");
-                if (!IsReady(staging))
-                    throw new InvalidDataException("Portable proxy is missing or empty.");
-                File.Move(staging, job.Destination, overwrite: true);
-                Interlocked.Increment(ref _readyRevision);
-                Notify(new ProxyUpdate(job.Name, ProxyState.Ready, 1));
-                return;
+                var compatible = false;
+                if (IsReady(staging))
+                {
+                    try
+                    {
+                        var probe = await FfmpegMediaService.ProbeAsync(staging, token);
+                        compatible = probe.HasVideo &&
+                            probe.DurationSeconds >= job.Duration - 1.0 &&
+                            probe.DurationSeconds <= job.Duration + 1.0;
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex) when (ex is IOException or InvalidDataException
+                        or InvalidOperationException or System.Text.Json.JsonException)
+                    {
+                        // A copied proxy may have been modified after archive
+                        // creation. Fall back to the normal encoder.
+                        compatible = false;
+                    }
+                }
+                if (compatible)
+                {
+                    File.Move(staging, job.Destination, overwrite: true);
+                    Interlocked.Increment(ref _readyRevision);
+                    Notify(new ProxyUpdate(job.Name, ProxyState.Ready, 1));
+                    return;
+                }
+                TryDelete(staging);
+                // Invalid portable cache is never used for playback; create
+                // a fresh proxy from the authoritative bundled source.
             }
             var start = new ProcessStartInfo
             {
