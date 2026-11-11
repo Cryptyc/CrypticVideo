@@ -132,9 +132,23 @@ internal static class ProfessionalRenderService
             {
                 token.ThrowIfCancellationRequested();
                 var firstPass = settings.TwoPass && pass == 1;
-                await File.WriteAllTextAsync(script,
-                    TimelineRenderService.BuildFilterGraph(sequence, settings,
-                        includeAudio: hasAudio && !firstPass), token);
+                var graph = TimelineRenderService.BuildFilterGraph(
+                    sequence, settings, includeAudio: hasAudio && !firstPass);
+                if (settings.Format != ProfessionalExportFormat.Mp4)
+                {
+                    // Convert directly from the composited working image to
+                    // the delivery pixel format. Never downsample to 4:2:0
+                    // and then expand to 4:2:2/4:4:4 or RGB, which would
+                    // irreversibly discard chroma before master encoding.
+                    const string sdrOutput = "format=yuv420p[vout]";
+                    if (!graph.Contains(sdrOutput, StringComparison.Ordinal))
+                        throw new InvalidOperationException(
+                            "Unexpected professional SDR compositor output.");
+                    graph = graph.Replace(sdrOutput,
+                        $"format={VideoFormat(settings)}[vout]",
+                        StringComparison.Ordinal);
+                }
+                await File.WriteAllTextAsync(script, graph, token);
                 var info = BuildProcess(sequence, settings, encoder, script,
                     output, passes, pass, firstPass, hasAudio && !firstPass);
                 progress?.Report(new RenderProgress((pass - 1d) / totalPasses,
