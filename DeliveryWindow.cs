@@ -48,6 +48,15 @@ internal sealed class DeliveryWindow : Window
     private readonly TextBox _presetName = new() { Watermark = "New preset name", Width = 185 };
     private readonly ComboBox _mode = new();
     private readonly ComboBox _colour = new();
+    private readonly ComboBox _professionalFormat = new();
+    private readonly ComboBox _masterProfile = new();
+    private readonly CheckBox _twoPass = new() { Content = "Two-pass x264 (MP4 H.264 only)" };
+    private readonly TextBox _subtitleFile = new() { Watermark = "Optional SRT sidecar to embed" };
+    private readonly TextBlock _formatHint = new()
+    {
+        TextWrapping = TextWrapping.Wrap,
+        Foreground = Brush.Parse("#B7C8DD"), FontSize = 11
+    };
     private readonly ListBox _queue = new() { MinHeight = 210 };
     private readonly TextBlock _selectedDetail = new() { TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _queueSummary = new();
@@ -104,14 +113,28 @@ internal sealed class DeliveryWindow : Window
             "Rec.2020 HDR10 PQ / 10-bit HEVC",
             "Rec.2020 HLG / 10-bit HEVC" };
         _colour.SelectedIndex = 0;
+        _professionalFormat.ItemsSource = new[]
+        {
+            "MP4 • H.264 / HEVC", "MOV • ProRes intermediate",
+            "MOV • DNxHR intermediate", "PNG frame sequence"
+        };
+        _professionalFormat.SelectedIndex = 0;
+        _masterProfile.ItemsSource = new[]
+        {
+            "Standard", "High quality", "10-bit / maximum quality"
+        };
+        _masterProfile.SelectedIndex = 1;
+        _professionalFormat.SelectionChanged += (_, _) => UpdateProfessionalOptions();
+        _twoPass.IsCheckedChanged += (_, _) => UpdateProfessionalOptions();
+        UpdateProfessionalOptions();
 
         var body = new StackPanel { Spacing = 12, Margin = new Thickness(20) };
         body.Children.Add(new TextBlock { Text = "EXPORT & DELIVERY",
             FontSize = 20, FontWeight = FontWeight.Bold,
             Foreground = Brush.Parse("#EEF3FD") });
         body.Children.Add(new TextBlock {
-            Text = "Queue full-resolution MP4 exports while you continue editing. " +
-                   "Each job captures its sequence and audio, effects and colour settings when added.",
+            Text = "Queue MP4, ProRes/DNxHR MOV masters or PNG image sequences " +
+                   "while continuing to edit. Jobs snapshot the timeline when queued.",
             Foreground = Brush.Parse("#BAC9E0"), TextWrapping = TextWrapping.Wrap });
         var options = new Grid { ColumnDefinitions = new ColumnDefinitions("2*,1*,2*"),
             ColumnSpacing = 12 };
@@ -126,6 +149,42 @@ internal sealed class DeliveryWindow : Window
         AddField(quality, "Video Mbps", _videoBitrate, 2);
         AddField(quality, "Audio", _audioBitrate, 3);
         body.Children.Add(quality);
+        var professional = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("2*,1*,2*"),
+            ColumnSpacing = 12
+        };
+        AddField(professional, "Delivery format", _professionalFormat, 0);
+        AddField(professional, "Master quality profile", _masterProfile, 1);
+        AddField(professional, "Optional embedded captions", _subtitleFile, 2);
+        body.Children.Add(professional);
+        var professionalRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 10
+        };
+        professionalRow.Children.Add(_twoPass);
+        var chooseSubtitle = new Button { Content = "Choose SRT…" };
+        chooseSubtitle.Click += async (_, _) =>
+        {
+            var files = await StorageProvider.OpenFilePickerAsync(
+                new FilePickerOpenOptions
+                {
+                    Title = "Choose SubRip subtitles to embed",
+                    AllowMultiple = false,
+                    FileTypeFilter = new[]
+                    {
+                        new FilePickerFileType("SubRip subtitle") { Patterns = new[] { "*.srt" } }
+                    }
+                });
+            var file = files.FirstOrDefault()?.TryGetLocalPath();
+            if (file is not null) _subtitleFile.Text = file;
+        };
+        professionalRow.Children.Add(chooseSubtitle);
+        var clearSubtitle = new Button { Content = "Clear SRT" };
+        clearSubtitle.Click += (_, _) => _subtitleFile.Text = "";
+        professionalRow.Children.Add(clearSubtitle);
+        body.Children.Add(professionalRow);
+        body.Children.Add(_formatHint);
         var presetsRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         presetsRow.Children.Add(_presetName);
         var savePreset = new Button { Content = "Save custom preset" };
@@ -260,7 +319,7 @@ internal sealed class DeliveryWindow : Window
         _progress.Value = (job?.Fraction ?? 0) * 100;
         _selectedDetail.Text = job is null ? "Select a render to inspect its output and progress." :
             $"{job.State} • {job.Name} • {job.Settings.Width}×{job.Settings.Height} • " +
-            $"{job.Sequence.FramesPerSecond} fps • {job.Settings.Codec} • " +
+            $"{job.Sequence.FramesPerSecond} fps • {job.Settings.Format} • " +
             $"{job.Settings.OutputColour}\n{job.Settings.Destination}\n{job.Detail}";
     }
 
@@ -288,20 +347,28 @@ internal sealed class DeliveryWindow : Window
             var resolution = ExportProfiles.Resolutions[Math.Clamp(
                 _resolution.SelectedIndex, 0, ExportProfiles.Resolutions.Count - 1)];
             var bitrate = ParseVideoBitrate();
+            var format = SelectedProfessionalFormat();
+            var extension = ProfessionalRenderService.Extension(format);
             var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
             {
-                Title = "Queue MP4 delivery",
-                DefaultExtension = "mp4",
-                SuggestedFileName = SafeName(name) + "-" + profile.Id + ".mp4",
-                FileTypeChoices = new[] {
-                    new FilePickerFileType("MP4 video") { Patterns = new[] { "*.mp4" } }
+                Title = format == ProfessionalExportFormat.PngSequence
+                    ? "Choose a name for a new PNG frame-sequence folder"
+                    : "Queue professional delivery",
+                DefaultExtension = extension.TrimStart('.'),
+                SuggestedFileName = SafeName(name) + "-" + profile.Id + extension,
+                FileTypeChoices = new[]
+                {
+                    new FilePickerFileType(ProfessionalRenderService.Label(format))
+                    {
+                        Patterns = new[] { "*" + extension }
+                    }
                 },
                 ShowOverwritePrompt = true
             });
             var output = file?.TryGetLocalPath();
             if (string.IsNullOrWhiteSpace(output)) return;
-            if (!output.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase))
-                output += ".mp4";
+            if (!output.EndsWith(extension, StringComparison.OrdinalIgnoreCase))
+                output += extension;
             output = Path.GetFullPath(output);
             if (_jobs.Any(j => j.State is "Queued" or "Rendering" or "Canceling" &&
                 string.Equals(j.Settings.Destination, output,
@@ -311,10 +378,15 @@ internal sealed class DeliveryWindow : Window
             var codec = colour == VideoColourSpace.Rec709
                 ? (ExportVideoCodec)Math.Clamp(_codec.SelectedIndex, 0, 1)
                 : ExportVideoCodec.Hevc;
+            var subtitleFile = (_subtitleFile.Text ?? "").Trim();
             var settings = new ExportSettings(output, "auto", resolution.Width,
                 resolution.Height, bitrate, SelectedAudioBitrate(),
                 codec, (ExportEncoderMode)Math.Clamp(_mode.SelectedIndex, 0, 2),
-                OutputColour: colour);
+                OutputColour: colour, Format: format,
+                MasterProfile: (ProfessionalMasterProfile)Math.Clamp(
+                    _masterProfile.SelectedIndex, 0, 2),
+                TwoPass: _twoPass.IsChecked == true,
+                SubtitleFile: subtitleFile.Length == 0 ? null : subtitleFile);
             TimelineRenderService.ValidateSettings(sequence, settings);
             var missing = TimelineNestedGraph.LeafInputs(sequence)
                 .Where(c => !string.IsNullOrWhiteSpace(c.SourcePath) &&
@@ -335,6 +407,43 @@ internal sealed class DeliveryWindow : Window
         {
             _status.Text = "Cannot queue delivery: " + ex.Message;
         }
+    }
+
+    private ProfessionalExportFormat SelectedProfessionalFormat() =>
+        (ProfessionalExportFormat)Math.Clamp(_professionalFormat.SelectedIndex, 0, 3);
+
+    private void UpdateProfessionalOptions()
+    {
+        var format = SelectedProfessionalFormat();
+        var mp4 = format == ProfessionalExportFormat.Mp4;
+        _masterProfile.IsEnabled = !mp4 &&
+            format != ProfessionalExportFormat.PngSequence;
+        _codec.IsEnabled = mp4;
+        _mode.IsEnabled = mp4;
+        _twoPass.IsEnabled = mp4 && _codec.SelectedIndex == 0 &&
+            _colour.SelectedIndex == 0 && _mode.SelectedIndex != 1;
+        if (!_twoPass.IsEnabled) _twoPass.IsChecked = false;
+        _subtitleFile.IsEnabled = format != ProfessionalExportFormat.PngSequence;
+        if (format != ProfessionalExportFormat.Mp4 && _colour.SelectedIndex != 0)
+            _colour.SelectedIndex = 0;
+        _colour.IsEnabled = mp4;
+        _formatHint.Text = format switch
+        {
+            ProfessionalExportFormat.MovProRes =>
+                "ProRes MOV: 10-bit 4:2:2 intermediate, 24-bit PCM audio; " +
+                "software prores_ks required. Profiles: 422, 422 HQ, 4444 " +
+                "(alpha not retained by the existing opaque compositor).",
+            ProfessionalExportFormat.MovDnxHr =>
+                "DNxHR MOV: SQ/HQ 8-bit 4:2:2 or HQX 10-bit 4:2:2; " +
+                "24-bit PCM audio. Software dnxhd required.",
+            ProfessionalExportFormat.PngSequence =>
+                "PNG frames are delivered in a NEW *_frames folder, beginning at " +
+                "frame_000001.png. No audio or embedded subtitles; the existing " +
+                "destination folder will never be overwritten.",
+            _ => "MP4 offers normal hardware/software H.264/HEVC, " +
+                "optional two-pass x264, and selectable mov_text subtitles. " +
+                "Embedding an SRT does not remove any burned-in caption graphics."
+        };
     }
 
     private void ApplyPreset(ExportProfile profile)
