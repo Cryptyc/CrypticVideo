@@ -157,8 +157,10 @@ internal static class ProjectArchiveService
                     to = Math.Min(entry.DurationSeconds,
                         assetClips.Max(c => c.SourceIn + c.Duration) +
                         options.HandleSeconds);
-                    from = Math.Floor(from * 30) / 30;
-                    to = Math.Ceiling(to * 30) / 30;
+                    var sourceFps = entry.FramesPerSecond is > 0 and <= 240
+                        ? entry.FramesPerSecond : 30;
+                    from = Math.Floor(from * sourceFps) / sourceFps;
+                    to = Math.Ceiling(to * sourceFps) / sourceFps;
                     to = Math.Min(to, entry.DurationSeconds);
                     canTrim = to - from > .1 &&
                         to - from < entry.DurationSeconds - .1;
@@ -177,8 +179,12 @@ internal static class ProjectArchiveService
                     await TranscodeSegmentAsync(original, output, from,
                         to - from, entry.HasVideo, entry.HasAudio, cancellationToken);
                     var info = await FfmpegMediaService.ProbeAsync(output, cancellationToken);
-                    if (info.DurationSeconds + .05 < to - from)
-                        throw new InvalidDataException("Trimmed source was shorter than requested.");
+                    if (info.DurationSeconds + .05 < to - from ||
+                        info.HasVideo != entry.HasVideo ||
+                        info.HasAudio != entry.HasAudio ||
+                        info.Width != entry.Width || info.Height != entry.Height)
+                        throw new InvalidDataException(
+                            "Trimmed source failed stream, dimensions or duration verification.");
                     // Clip positions remain the same; only source offsets
                     // shift to account for the new beginning of the file.
                     foreach (var clip in assetClips) clip.SourceIn -= from;
