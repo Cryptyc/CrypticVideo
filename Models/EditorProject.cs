@@ -164,7 +164,7 @@ public enum ClipEffectPreset
 }
 
 /// <summary>Non-destructive title/lower-third data, embedded directly in a project.</summary>
-public enum TitleLayout { Center, LowerThird, Top }
+public enum TitleLayout { Center, LowerThird, Top, Caption }
 
 public enum TitleTextAlignment { Center, Left, Right }
 public enum MotionShapeKind { Rectangle, Ellipse, Line }
