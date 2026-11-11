@@ -41,7 +41,8 @@ internal sealed class SourceRecordWindow : Window
     private static double? Read(TextBox box)
     {
         if (string.IsNullOrWhiteSpace(box.Text)) return null;
-        if (TimeSpan.TryParse(box.Text.Replace(',', '.'),
+        if (box.Text.Contains(':') &&
+            TimeSpan.TryParse(box.Text.Replace(',', '.'),
                 CultureInfo.InvariantCulture, out var span))
             return span.TotalSeconds;
         if (double.TryParse(box.Text, NumberStyles.Float,
