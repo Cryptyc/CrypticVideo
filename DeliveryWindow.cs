@@ -125,6 +125,9 @@ internal sealed class DeliveryWindow : Window
         };
         _masterProfile.SelectedIndex = 1;
         _professionalFormat.SelectionChanged += (_, _) => UpdateProfessionalOptions();
+        _codec.SelectionChanged += (_, _) => UpdateProfessionalOptions();
+        _colour.SelectionChanged += (_, _) => UpdateProfessionalOptions();
+        _mode.SelectionChanged += (_, _) => UpdateProfessionalOptions();
         _twoPass.IsCheckedChanged += (_, _) => UpdateProfessionalOptions();
         UpdateProfessionalOptions();
 
@@ -386,7 +389,8 @@ internal sealed class DeliveryWindow : Window
                 MasterProfile: (ProfessionalMasterProfile)Math.Clamp(
                     _masterProfile.SelectedIndex, 0, 2),
                 TwoPass: _twoPass.IsChecked == true,
-                SubtitleFile: subtitleFile.Length == 0 ? null : subtitleFile);
+                SubtitleFile: format == ProfessionalExportFormat.PngSequence ||
+                    subtitleFile.Length == 0 ? null : subtitleFile);
             TimelineRenderService.ValidateSettings(sequence, settings);
             var missing = TimelineNestedGraph.LeafInputs(sequence)
                 .Where(c => !string.IsNullOrWhiteSpace(c.SourcePath) &&
@@ -400,7 +404,9 @@ internal sealed class DeliveryWindow : Window
                 Settings = settings };
             _jobs.Add(job);
             RefreshQueue(_jobs.Count - 1);
-            _status.Text = $"Queued {Path.GetFileName(output)}. The editor remains usable.";
+            _status.Text = format == ProfessionalExportFormat.PngSequence
+                ? $"Queued image sequence {Path.GetFileNameWithoutExtension(output)}_frames. The editor remains usable."
+                : $"Queued {Path.GetFileName(output)}. The editor remains usable.";
             StartQueue();
         }
         catch (Exception ex)
