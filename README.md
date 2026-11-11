@@ -3508,9 +3508,10 @@ saves, 45-second dirty-project autosave and media-relink tools.
   current integrity audit and the local diagnostic log. It does not
   transmit data to a server. **Inspect the report before sharing it:**
   paths, exception messages and filenames may contain private data.
-- **File → Recovery Center…** shows the available snapshots for the
-  current project and allows restoration of the most recent valid
-  version after the normal unsaved-edits confirmation.
+- **File → Recovery Center…** lists the available autosave and saved
+  project generations for the current project. Select any version,
+  validate it before restoring, and confirm what to do with unsaved edits.
+  The selected document is opened in memory; disk files remain untouched.
 
 ### Manual Windows regression checklist
 
