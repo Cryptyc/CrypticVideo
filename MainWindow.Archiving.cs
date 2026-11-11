@@ -108,8 +108,13 @@ public partial class MainWindow
                     .Append(g.AudioMediaId)))
             .Where(s => !string.IsNullOrEmpty(s)).Distinct().ToHashSet();
         var required = _project.Media.Where(m => referenced.Contains(m.Id)).ToArray();
-        var bytes = required.Where(m => !m.IsMissing)
-            .Sum(m => new FileInfo(m.FilePath).Length);
+        static long ExistingSize(MediaAsset asset)
+        {
+            try { return asset.IsMissing ? 0 : new FileInfo(asset.FilePath).Length; }
+            catch (IOException) { return 0; }
+            catch (UnauthorizedAccessException) { return 0; }
+        }
+        var bytes = required.Sum(ExistingSize);
         estimate.Text = $"{required.Length}/{total} media assets referenced • " +
             $"{bytes / (1024d * 1024 * 1024):0.00} GiB input data before " +
             "optional transcoding, proxies and ZIP compression.";
