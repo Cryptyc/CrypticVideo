@@ -253,6 +253,8 @@ public partial class MainWindow : Window
             _maskTrackingCancellation?.Cancel();
             _stabilizationCancellation?.Cancel();
             _mediaOperationCancellation?.Cancel();
+            _smartEditCancellation?.Cancel();
+            _smartEditWindow?.Close();
             CancelKeyColorPicker();
             CloseMulticamMonitor();
             _mixerRefreshCancellation?.Cancel();
