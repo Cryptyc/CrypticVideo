@@ -20,7 +20,7 @@
               <Separator/>
               <MenuItem Header="Save Project" Click="SaveProject_Click"/>
               <MenuItem Header="Save Project As…" Click="SaveAsProject_Click"/>
-              <MenuItem Header="Collect Project Files & Archive…" Click="ProjectArchive_Click"/>
+              <MenuItem Header="Collect Project Files &amp; Archive…" Click="ProjectArchive_Click"/>
               <Separator/>
               <MenuItem Header="Recovery Center…" Click="RecoveryCenter_Click"/>
               <MenuItem Header="Validate Project…" Click="ValidateProject_Click"/>
