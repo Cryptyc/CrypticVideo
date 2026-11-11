@@ -70,6 +70,7 @@ public partial class MainWindow
                 continue;
             }
             var label = session.ProjectPath ?? "Untitled project";
+            _handledCrashRecoveryPrompt = true;
             var response = await AskAsync("Restore previous editing session",
                 "CrypticVideo found an editor session that did not close normally.\n\n" +
                 label + "\nLast activity: " + session.LastSeen.ToLocalTime().ToString("g") +
