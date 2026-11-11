@@ -3331,3 +3331,98 @@ output buffer shape even when internal compositing uses a lower resolution.
 
 No CI or build workflows are added. Windows compilation and real-device
 playback tests were not executed here and should be performed locally.
+
+## Professional Export Formats — MOV masters, PNG sequences and selectable captions
+
+Open the modeless **Delivery** workspace. In addition to the existing MP4
+H.264/HEVC presets, the **Delivery format** selector now supports:
+
+| Format | FFmpeg encoder | Profiles | Audio | Destination |
+| --- | --- | --- | --- | --- |
+| MP4 H.264 / HEVC | Existing GPU/software encoders | Existing SDR/HEVC HDR profiles | AAC stereo | `.mp4` |
+| ProRes MOV | `prores_ks` | ProRes 422, 422 HQ, 4444 | 24-bit PCM stereo | `.mov` |
+| DNxHR MOV | `dnxhd` | DNxHR SQ, HQ, HQX | 24-bit PCM stereo | `.mov` |
+| PNG frame sequence | `png` | RGB 8-bit | No audio | New `*_frames/` directory containing `frame_000001.png` onward |
+
+The renderer discovers the required software encoder from your installed
+FFmpeg 9 binary before starting a job, and fails clearly when that encoder
+is absent. The editor's existing FFmpeg video/audio compositor, colour
+controls, clip effects and keyframes remain the single rendering path.
+There are no new FFmpeg API assumptions such as `filter_complex_script`:
+all jobs use the existing FFmpeg 9-compatible `-/filter_complex` script
+option.
+
+**Master quality and bit depth:** ProRes 422/HQ uses 10-bit 4:2:2; ProRes
+4444 uses 10-bit 4:4:4 with an opaque alpha plane. DNxHR SQ/HQ use
+8-bit 4:2:2 and HQX uses 10-bit 4:2:2. Professional formats convert
+directly to the encoder's chroma/pixel layout rather than first
+downsampling the finished composite to YUV 4:2:0. The current SDR
+compositor still uses 8-bit RGBA for several internal processing stages;
+10-bit encoding **does not restore** precision or highlight detail
+already lost in those stages. This is a delivery-format improvement,
+not a new fully 10-bit linear-light processing pipeline. The existing
+HDR10/HLG HEVC export paths remain available in MP4 only.
+
+**Two-pass encoding:** In MP4 mode, enable **Two-pass x264** for
+rate-controlled H.264 encoding. It runs a video-only analysis pass then
+a final video/audio pass, reports progress across both passes and
+removes pass logs afterward. Two-pass is deliberately software-only
+and unavailable for HEVC, hardware-only modes, ProRes, DNxHR and PNG.
+
+**Selectable subtitles:** Choose an SRT subtitle file using **Choose
+SRT…** (or paste its path) for MP4/MOV. The renderer adds one selectable
+`mov_text` subtitle stream to the container, alongside the encoded
+video and audio. For subtitles created inside CrypticVideo, first export
+the active sequence's captions as SRT from the **Captions** workspace,
+then select that SRT for delivery. Queuing a job snapshots the SRT
+contents, so subsequent edits to the original SRT cannot change an
+already queued export. **Important:** Caption title clips visible in
+the editor are still burned into the image. Hide the CC caption video
+track before capturing an export if you want *only* selectable, non-burned
+subtitles. PNG frame sequences cannot embed audio or subtitles.
+
+**Export safety:** MOV/MP4 outputs are encoded to a unique temporary
+file in the destination directory and only published when the process
+exits successfully. PNG sequences are encoded into a private staging
+directory and atomically renamed into a **new** `*_frames` directory.
+The renderer never overwrites an existing frame-sequence directory,
+and canceled/failed jobs clean up their temporary output, subtitle
+snapshots, filter scripts and optional two-pass log files. Existing
+delivery presets load as MP4; named custom presets also remember the
+new delivery format, master quality and two-pass settings. The advanced
+single-export dialog continues to offer its original MP4 options;
+professional formats are in the background Delivery queue.
+
+### Manual Windows regression checklist
+
+1. Select ProRes 422 HQ and render a 1080p clip with linked audio;
+   inspect the MOV with `ffprobe -show_streams` for `prores`,
+   `yuv422p10le`, Rec.709 tags and 24-bit PCM stereo. Repeat with
+   ProRes 4444 and confirm the 4:4:4 pixel format.
+2. Render DNxHR HQ and HQX at 1920×1080 or UHD and verify codec
+   profile and 8/10-bit pixel formats. Invalid DNxHR dimensions
+   should be rejected before rendering.
+3. Render a short PNG sequence. Verify consecutive numbered frames,
+   expected dimensions and no audio. Cancel another sequence halfway
+   and confirm no partial final output folder remains. Attempt to reuse
+   an existing frame-sequence folder; the job must fail safely.
+4. Compare single-pass H.264 with two-pass x264 at identical bitrate
+   settings. Confirm progress shows pass 1 then pass 2, audio is present
+   only in the final MP4, and no pass-log/temp files remain.
+5. Export an SRT from the Captions workspace, hide the caption video
+   track and deliver MP4/MOV with the SRT embedded. Verify `mov_text`
+   appears as a separate subtitle stream and the picture has no
+   burned-in text. Check that a queue item retains the original SRT
+   content after the source file is edited or moved.
+6. Render HDR10 PQ and HLG MP4 using the pre-existing HEVC path,
+   including master colour metadata. Check ProRes/DNxHR SDR validation,
+   GPU-only mode restrictions and missing encoders.
+7. Queue multiple different formats, retry a deliberately failed job,
+   cancel an active one, save/load named presets and verify existing
+   completed destination files remain unchanged after errors.
+8. On a complex timeline, check transitions, titles, effects,
+   nested sequences, audio automation and loudness settings in MOV
+   and MP4 against the existing editor preview.
+
+No CI or build workflows have been added. Compile and run the manual
+format/encoder tests on Windows with your installed FFmpeg build.
