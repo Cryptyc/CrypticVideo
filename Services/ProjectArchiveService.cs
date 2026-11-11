@@ -293,8 +293,28 @@ internal static class ProjectArchiveService
             {
                 progress?.Report(new ProjectArchiveProgress(complete, total,
                     "Compressing verified archive"));
-                await Task.Run(() => ZipFile.CreateFromDirectory(stage, partialZip,
-                    CompressionLevel.Optimal, false), cancellationToken);
+                // Unlike ZipFile.CreateFromDirectory, streaming each entry
+                // supports cancellation while compressing multi-GB footage.
+                await using (var output = new FileStream(partialZip,
+                    FileMode.CreateNew, FileAccess.Write, FileShare.None,
+                    1024 * 1024, FileOptions.Asynchronous))
+                using (var archive = new ZipArchive(output, ZipArchiveMode.Create,
+                    leaveOpen: true))
+                {
+                    foreach (var file in Directory.EnumerateFiles(stage, "*",
+                        SearchOption.AllDirectories))
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        var relative = Path.GetRelativePath(stage, file).Replace('\\', '/');
+                        var entry = archive.CreateEntry(relative, CompressionLevel.Optimal);
+                        await using var src = new FileStream(file, FileMode.Open,
+                            FileAccess.Read, FileShare.Read,
+                            1024 * 1024, FileOptions.Asynchronous);
+                        using var compressed = entry.Open();
+                        await src.CopyToAsync(compressed, 1024 * 1024,
+                            cancellationToken);
+                    }
+                }
                 cancellationToken.ThrowIfCancellationRequested();
                 File.Move(partialZip, published);
             }
@@ -342,6 +362,13 @@ internal static class ProjectArchiveService
         await output.FlushAsync(cancellationToken);
         if (new FileInfo(source).Length != new FileInfo(destination).Length)
             throw new IOException("Copied source size mismatch.");
+        // Detect same-size mutations or storage faults before publishing.
+        await using var original = File.OpenRead(source);
+        await using var copied = File.OpenRead(destination);
+        var left = await SHA256.HashDataAsync(original, cancellationToken);
+        var right = await SHA256.HashDataAsync(copied, cancellationToken);
+        if (!left.AsSpan().SequenceEqual(right))
+            throw new IOException("Copied source content failed SHA-256 verification.");
     }
 
     private static async Task TranscodeSegmentAsync(string source, string output,
