@@ -93,8 +93,9 @@ internal static class RecoveryJournal
             {
                 var entry = JsonSerializer.Deserialize<RecoverySession>(
                     File.ReadAllText(path), Json);
-                if (entry is not null && entry.Id != currentId &&
-                    !Alive(entry.ProcessId))
+                if (entry is not null &&
+                    Guid.TryParseExact(entry.Id, "N", out _) &&
+                    entry.Id != currentId && !Alive(entry.ProcessId))
                     found.Add(entry);
             }
             catch (Exception ex) when (ex is IOException or JsonException
@@ -160,7 +161,9 @@ internal static class RecoveryJournal
     internal static async Task<(string Path, ProjectFile Document)?> FirstValidAsync(
         string? projectPath, CancellationToken token = default)
     {
-        foreach (var path in CandidatePaths(projectPath))
+        foreach (var path in CandidatePaths(projectPath)
+            .Where(File.Exists)
+            .OrderByDescending(File.GetLastWriteTimeUtc))
         {
             if (!File.Exists(path)) continue;
             try
