@@ -26,7 +26,7 @@ internal sealed class ProxyMediaService : IDisposable
     private const long MaxCacheBytes = 4L * 1024 * 1024 * 1024;
     private const long MinimumReadyBytes = 1024;
     private readonly record struct Job(string Key, string Source, string Destination,
-        string Name, double Duration, int Epoch);
+        string Name, double Duration, int Epoch, string? PortableSource = null);
     private readonly object _gate = new();
     private readonly HashSet<string> _scheduled = new(StringComparer.OrdinalIgnoreCase);
     private readonly Channel<Job> _channel = Channel.CreateUnbounded<Job>(
@@ -40,6 +40,7 @@ internal sealed class ProxyMediaService : IDisposable
     private bool _disposed;
     private int _epoch;
     private int _readyRevision;
+    private string? _portableProjectDirectory;
 
     public string CacheDirectory { get; } = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -77,6 +78,30 @@ internal sealed class ProxyMediaService : IDisposable
         Interlocked.Increment(ref _readyRevision);
     }
 
+    /// <summary>Ready proxy lookup independent of the UI playback toggle,
+    /// used when collecting existing proxies into a portable archive.</summary>
+    internal static string? ReadyProxyForFile(string source)
+    {
+        var key = Fingerprint(source);
+        if (key is null) return null;
+        var cache = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "CrypticVideo", "ProxyCache", key + ".mp4");
+        return IsReady(cache) ? cache : null;
+    }
+
+    /// <summary>Portable proxies live beside Project.crypticvideo, and are
+    /// opportunistically imported into the normal fingerprinted cache in the
+    /// background when media is queued. Existing cached versions win.</summary>
+    internal void SetPortableProjectDirectory(string? projectPath)
+    {
+        lock (_gate)
+        {
+            _portableProjectDirectory = projectPath is null ? null :
+                Path.GetDirectoryName(Path.GetFullPath(projectPath));
+        }
+    }
+
     public string? GetReadyProxy(MediaAsset media)
     {
         if (!Enabled || !IsEligible(media)) return null;
@@ -100,8 +125,13 @@ internal sealed class ProxyMediaService : IDisposable
             lock (_gate)
             {
                 if (_disposed || !_enabled || !_scheduled.Add(key)) continue;
+                var portable = _portableProjectDirectory is null ? null :
+                    Path.Combine(_portableProjectDirectory, "Proxies",
+                        ProjectArchiveService.ArchiveIdToken(media.Id) + ".mp4");
+                if (portable is not null && !IsReady(portable))
+                    portable = null;
                 job = new Job(key, Path.GetFullPath(media.FilePath), target,
-                    media.Name, media.DurationSeconds, _epoch);
+                    media.Name, media.DurationSeconds, _epoch, portable);
             }
             _channel.Writer.TryWrite(job);
             Notify(new ProxyUpdate(media.Name, ProxyState.Queued));
@@ -213,6 +243,24 @@ internal sealed class ProxyMediaService : IDisposable
         Process? process = null;
         try
         {
+            if (job.PortableSource is { } portable && IsReady(portable))
+            {
+                await using (var input = File.OpenRead(portable))
+                await using (var output = new FileStream(staging, FileMode.CreateNew,
+                    FileAccess.Write, FileShare.None, 1024 * 1024,
+                    FileOptions.Asynchronous))
+                    await input.CopyToAsync(output, token);
+                token.ThrowIfCancellationRequested();
+                if (!string.Equals(Fingerprint(job.Source), job.Key,
+                        StringComparison.OrdinalIgnoreCase))
+                    throw new IOException("Media changed while importing its portable proxy.");
+                if (!IsReady(staging))
+                    throw new InvalidDataException("Portable proxy is missing or empty.");
+                File.Move(staging, job.Destination, overwrite: true);
+                Interlocked.Increment(ref _readyRevision);
+                Notify(new ProxyUpdate(job.Name, ProxyState.Ready, 1));
+                return;
+            }
             var start = new ProcessStartInfo
             {
                 FileName = FfmpegMediaService.FindTool("ffmpeg"),
