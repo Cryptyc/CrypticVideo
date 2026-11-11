@@ -220,7 +220,11 @@ public partial class MainWindow : Window
         UpdateProjectTitle();
         KeyDown += MainWindow_KeyDown;
         Closing += MainWindow_Closing;
-        _recoverySession = RecoveryJournal.Start(_projectPath);
+        try { _recoverySession = RecoveryJournal.Start(_projectPath); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            DiagnosticsLog.Write("Crash-session journal initialization failed", ex);
+        }
         Opened += async (_, _) =>
         {
             await TryRestoreCrashedSessionAsync();
