@@ -675,6 +675,7 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            DiagnosticsLog.Write("Media relink failed", ex);
             await ShowMessageAsync("Relink failed", ex.Message);
         }
     }
@@ -2601,6 +2602,7 @@ public partial class MainWindow : Window
             return;
         }
         PausePlayback();
+        DiagnosticsLog.Write("Preview playback failure: " + error);
         SetStatus($"Preview error: {error}");
     }
 
@@ -2804,6 +2806,7 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() =>
             {
                 if (!_closing && !token.IsCancellationRequested)
+                    DiagnosticsLog.Write("Composite still preview failed", ex);
                     SetStatus($"Composite still preview failed: {ex.Message}");
             });
         }
