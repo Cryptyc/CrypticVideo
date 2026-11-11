@@ -528,6 +528,7 @@ public partial class MainWindow : Window
             _lastScopeFrame = -1;
             ResetAudioWorkspaceTelemetry();
             _timelineMediaCache.Clear();
+            _proxies.SetPortableProjectDirectory(path);
             _proxies.Queue(loaded.Media);
             _projectPath = path;
             Timeline.Project = loaded;

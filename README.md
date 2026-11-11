@@ -3548,3 +3548,113 @@ saves, 45-second dirty-project autosave and media-relink tools.
 
 No CI or build checks have been added; please compile and run the manual
 recovery scenarios on Windows before merging.
+
+## Project Consolidation & Archiving
+
+Choose **File → Collect Project Files & Archive…** to create a portable copy of
+the current project without changing or deleting the original project or
+source media. This uses the normal project-file model and retains all
+sequences, titles, effects, colour grades, audio settings, masks, multicam
+groups, clip timing and keyframes.
+
+The archive wizard offers six related features:
+
+1. **Collect referenced media.** The tool gathers footage and audio
+   referenced by *any* sequence (including inactive/nested sequences) or
+   multicam angle/audio source. Unused library entries are removed from
+   the **archived copy only**. Source files are copied with verified
+   SHA-256 checksums; original source files are never moved or deleted.
+2. **Trim unused footage.** Optional **Trim unused footage** plus
+   **0–30-second handles** consolidates the used source range into one
+   continuous FFV1 video / FLAC audio MKV per eligible source. This
+   re-encodes the selected range at source precision rather than doing an
+   approximate keyframe-only stream copy. Source In offsets on *all*
+   associated clips are rebased to the trimmed copy. A shared source
+   needed by multiple clips uses the union of its used sections (including
+   unused regions between them); the operation does **not** separately
+   segment or concatenate disconnected takes.
+3. **Proxy management.** Choose **Exclude**, **Include ready**, or
+   **Regenerate**. Existing compatible editor proxies are copied into
+   the bundle when available; stale proxies for newly trimmed media
+   aren't reused. Regenerate creates new low-bitrate editing proxies
+   from the archived media. When a folder or extracted archive is
+   opened, CrypticVideo imports packaged proxies into its normal
+   fingerprinted background proxy cache and can use them for playback.
+4. **Portable project paths.** Archived sources are stored under
+   `Media/`, external colour LUTs under `LUTs/`, and optional proxies
+   under `Proxies/`. The project copy is saved as
+   `Project.crypticvideo` and all referenced media/LUT paths are
+   relative to that project file. This makes the folder relocatable to
+   another drive or machine.
+5. **Project archive.** Output either a consolidated folder or a single
+   **ZIP** package. ZIP recipients should extract the complete archive
+   into one folder, then open `Project.crypticvideo`. A ZIP is not
+   directly opened as a project file. Both forms are staged under an
+   unpredictable temporary folder and only published after completion;
+   the ZIP compression stream supports cancellation. Existing destination
+   folders/files are never silently overwritten.
+6. **Project validation and verification.** Before copying, the archive
+   wizard checks the existing integrity report for structural errors,
+   ensures all referenced original media and LUTs exist, checks available
+   disk space where possible, and refuses incomplete sources. Copies
+   are checked against originals by SHA-256; the archived project is
+   reloaded and checked for valid references before publication. The
+   bundle contains `archive-manifest.json` with individual file sizes,
+   SHA-256 digests, warnings, and the names of font families used by
+   title clips.
+
+### Supported trim constraints
+
+Trimming is intentionally conservative to avoid damaging edits. The
+archive preserves **full original sources** for multicam groups,
+time-remapped clips, stabilized footage, still images, HDR/wide-gamut
+sources and non-8-bit or RGB sources. It only trims ordinary supported
+8-bit SDR sources and only when meaningful unused footage exists.
+If those criteria aren't met, the full original is copied and a warning
+is recorded in the manifest. FFV1 is lossless but its file size may
+exceed that of the original H.264/HEVC source; available-space estimates
+are therefore indicative, not an upper bound. A failed or canceled
+transcode removes the partial staged bundle.
+
+### Fonts and third-party dependencies
+
+Archive manifests list referenced title **font-family names**. They do
+not include operating-system or third-party font binaries (which may
+have separate licensing terms). Install properly licensed matching fonts
+on the receiving system for identical title layouts. The archive also
+does not package FFmpeg executables or editor plugins. No original
+source directory or external media is ever deleted.
+
+### Manual Windows verification
+
+1. Archive a project with two sequences, a nested sequence, multicam
+   and a large unused media library. Verify all referenced assets are
+   present and unused library entries are absent from the **copy**.
+2. Copy the consolidated folder to another drive, open
+   `Project.crypticvideo`, and check all media, LUTs, grades, clips,
+   titles, masks and keyframes. Use File → Validate Project to confirm
+   the consolidated copy has no missing media or external LUTs.
+3. Test optional trimmed footage with source handles and linked audio,
+   including two timeline clips referencing different sections of the
+   same source. Check timeline Source In offsets and preview/export.
+   Repeat with stabilized footage, retimed clips, HDR video and multicam
+   to verify those sources remain complete originals.
+4. Archive with ready proxies, open the portable project and verify
+   the cache imports matching proxies. Test regeneration and omission,
+   including a stale original proxy after trimming.
+5. Create and extract a ZIP archive. Inspect
+   `archive-manifest.json` and verify its SHA-256 hashes against
+   extracted files; open the project and check portable relative paths.
+6. Cancel during a long media copy, FFV1 transcode, proxy generation
+   and ZIP compression. Ensure no partial final package appears and
+   no source media/project is modified.
+7. Test missing media/LUTs, insufficient storage, write permission
+   failures, duplicate destination names and corrupt project data.
+   The operation should explain the failure and leave the original
+   project and existing destination untouched.
+8. Include a title using a custom font and verify the font-family
+   dependency appears in the manifest without embedding font binaries.
+
+No CI or automated build checks are added. Windows compilation,
+FFmpeg performance and the above regression cases should be verified
+locally before merging.
