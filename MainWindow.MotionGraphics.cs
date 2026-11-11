@@ -16,6 +16,8 @@ public partial class MainWindow
     private StackPanel? _motionShapeEditors;
     private ComboBox? _motionSavedStyles;
     private TextBox? _motionStyleName;
+    private bool _motionStylesLoaded;
+    private TitleGraphic? _displayedShapesTitle;
 
     private Control BuildMotionGraphicsPanel()
     {
@@ -75,6 +77,7 @@ public partial class MainWindow
             try
             {
                 TitleStyleLibrary.Save(_motionStyleName?.Text ?? "", title);
+                _motionStylesLoaded = false;
                 RefreshSavedTitleStyles();
                 SetStatus("Saved reusable title style.");
             }
@@ -97,6 +100,7 @@ public partial class MainWindow
             try
             {
                 TitleStyleLibrary.Delete(style.Name);
+                _motionStylesLoaded = false;
                 RefreshSavedTitleStyles();
                 SetStatus($"Deleted title style: {style.Name}.");
             }
@@ -164,7 +168,8 @@ public partial class MainWindow
 
     private void RefreshSavedTitleStyles()
     {
-        if (_motionSavedStyles is null) return;
+        if (_motionSavedStyles is null || _motionStylesLoaded) return;
+        _motionStylesLoaded = true;
         var previous = (_motionSavedStyles.SelectedItem as SavedTitleStyle)?.Name;
         var styles = TitleStyleLibrary.Load();
         _motionSavedStyles.ItemsSource = styles;
@@ -226,7 +231,9 @@ public partial class MainWindow
 
     private void RefreshShapeEditors(TitleGraphic? title)
     {
-        if (_motionShapeEditors is null) return;
+        if (_motionShapeEditors is null ||
+            ReferenceEquals(title, _displayedShapesTitle)) return;
+        _displayedShapesTitle = title;
         _motionShapeEditors.Children.Clear();
         var shapes = title?.Shapes ?? Array.Empty<MotionShape>();
         if (shapes.Count == 0)
