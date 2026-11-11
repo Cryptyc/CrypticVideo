@@ -143,7 +143,17 @@ internal static class ProjectFileService
             token.ThrowIfCancellationRequested();
             // Rotate only fully readable project snapshots. A failed save
             // never changes the previous target, nor its recovery versions.
-            await RecoveryJournal.SnapshotPreviousAsync(target, token);
+            try
+            {
+                await RecoveryJournal.SnapshotPreviousAsync(target, token);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // An inaccessible backup folder must never prevent the
+                // primary atomic project save.
+                DiagnosticsLog.Write("Could not rotate project recovery copies", ex);
+            }
             token.ThrowIfCancellationRequested();
             File.Move(temporary, target, overwrite: true);
         }
