@@ -180,7 +180,6 @@ internal static class CaptionService
             var graphic = DefaultGraphic(cue.Text, style);
             GraphicOverlayService.Validate(graphic);
             var clip = project.AddTitle(graphic, index, start);
-            clip.Name = "Caption";
             clip.Duration = end - start;
             added.Add(clip);
         }
