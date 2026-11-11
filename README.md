@@ -3426,3 +3426,124 @@ professional formats are in the background Delivery queue.
 
 No CI or build workflows have been added. Compile and run the manual
 format/encoder tests on Windows with your installed FFmpeg build.
+
+## Stability & Recovery
+
+CrypticVideo now includes an opt-in **Recovery Center**, a project integrity
+audit and local diagnostic reports. It extends the existing atomic project
+saves, 45-second dirty-project autosave and media-relink tools.
+
+### Autosave versions and safe project saves
+
+- Saves continue to write a complete project JSON document to a temporary
+  sibling file, then atomically replace the target. Before a replacement,
+  CrypticVideo validates the *previous* document and rotates up to three
+  prior valid versions alongside it, named `<filename>.recovery1`,
+  `.recovery2`, `.recovery3`. The same history applies to autosave
+  sidecars. Validating the old document avoids promoting corrupt content
+  into the recovery history.
+- Backup rotation is best-effort: a failed recovery copy is logged but
+  does not prevent the main atomic save. Existing backups are never
+  deleted automatically when a project opens. Restoring a backup only
+  changes the in-memory editor, not the original disk project.
+- Saved projects continue to use `<project>.crypticvideo.autosave`, in the
+  project directory; unsaved projects use
+  `%LOCALAPPDATA%\\CrypticVideo\\Autosave\\Untitled.crypticvideo.autosave`.
+  Keeping recovery files next to their source project preserves the
+  relative media paths already used by project serialization.
+
+### Crash-session restoration
+
+- On startup, the editor creates a per-process session journal under
+  `%LOCALAPPDATA%\\CrypticVideo\\Recovery`. Each autosave, project
+  switch and successful save records the active project path. A normal
+  shutdown removes the journal; an abnormal exit leaves it behind.
+- On a later startup, journal records belonging to **no-longer-running**
+  editor processes are offered for restoration. If more than one
+  CrypticVideo instance is active, a live instance's journal is not
+  treated as crashed. The recovery dialog offers **Restore**, **Later**,
+  and **Dismiss**.
+- The newest structurally valid autosave, backup or saved project is
+  loaded as an editable recovery version. The project is marked dirty
+  until explicitly saved; opening a recovery version does not silently
+  overwrite the original project file. No automatic media deletion or
+  relinking occurs during restoration.
+- If a user opens a malformed or partially written project, the app
+  searches known recovery copies, validates each using the existing
+  project-file validator, and offers a valid alternate instead of
+  replacing the current editing project with partially loaded data.
+  When every copy fails, the existing editor state and disk files
+  remain untouched.
+
+### Integrity checking and offline assets
+
+- **File → Validate Project…** audits imported media, zero-byte files,
+  fingerprint size changes, missing media references, nested sequence
+  references and cycles, duplicate identifiers, missing external 3D
+  LUTs and invalid clip geometry across **all** sequences, including
+  inactive ones. Warnings do not mutate or remove the project.
+- Missing footage remains offline while preserving its clip timings,
+  effects, keys and stable media IDs. The existing **Find missing** and
+  **Relink** controls remain the supported replacement workflow.
+- A missing optional `.cube` LUT is reported in the integrity audit
+  and local diagnostics. While its source file is offline the LUT filter
+  is skipped, allowing video preview and renders to proceed without
+  tearing out the grade or overwriting its file reference. Because the
+  missing LUT can change appearance, review/restore it before final
+  export. Once the original LUT file is accessible again the stored
+  grade reference takes effect.
+- The audit checks project references, metadata and file existence;
+  it is **not** a full video bitstream decode or a guarantee that every
+  media container or effect will decode successfully.
+
+### Local diagnostics
+
+- The application logs project load/save/recovery failures, unhandled
+  application exceptions, unobserved background task failures and
+  offline LUT occurrences locally to
+  `%LOCALAPPDATA%\\CrypticVideo\\Diagnostics\\editor.log`.
+  Logs rotate at approximately 2 MB, retaining one preceding log.
+- **File → Export Diagnostics…** writes a text report containing app/
+  runtime/OS information, current project/autosave paths, the full
+  current integrity audit and the local diagnostic log. It does not
+  transmit data to a server. **Inspect the report before sharing it:**
+  paths, exception messages and filenames may contain private data.
+- **File → Recovery Center…** shows the available snapshots for the
+  current project and allows restoration of the most recent valid
+  version after the normal unsaved-edits confirmation.
+
+### Manual Windows regression checklist
+
+1. Edit an untitled project for at least 45 seconds, let autosave complete,
+   then force-kill CrypticVideo. Restart and restore the untitled session;
+   verify clips, effects and playhead, then save it as a named project.
+2. Save a named project, modify and autosave again, force-kill the app.
+   Restore the named session; confirm the original project on disk was
+   not overwritten before choosing Save.
+3. Save a project at least four times and inspect
+   `.recovery1`–`.recovery3`. Corrupt the current project JSON,
+   reopen it, and choose recovery. Ensure a valid saved backup opens
+   and the corrupt original remains available for diagnosis.
+4. Corrupt an autosave file, crash, and restart. Confirm older validated
+   versions are considered and no partially loaded state replaces the
+   existing editor. Test a recovery dialog's Later and Dismiss actions.
+5. Open two simultaneous editor instances. Crash one while keeping the
+   other running; restarting a third instance must not offer the
+   still-running instance's journal as a crashed session.
+6. Load a project with an offline video and missing `.cube` LUT.
+   Check the audit, playable sections of preview, and that relinking
+   media / restoring the LUT recovers the original project references.
+7. Add clips to multiple sequences, nested sequences and multicam.
+   Run Validate Project and verify the current and inactive sequences
+   are included. Confirm no footage or effects are mutated by an audit.
+8. Export a diagnostics report, verify log rotation and inspect sensitive
+   local paths before sharing. Test a read-only backup directory:
+   the main project save must still succeed if recovery-copy rotation
+   cannot be completed.
+9. Verify normal close, Save, Discard, Cancel and Save As paths still
+   respect unsaved edits and do not leave false crash journals.
+10. Simulate unavailable storage during autosave and verify errors are
+    logged without interrupting editing or corrupting the last saved file.
+
+No CI or build checks have been added; please compile and run the manual
+recovery scenarios on Windows before merging.
