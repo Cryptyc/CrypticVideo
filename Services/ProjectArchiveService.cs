@@ -20,7 +20,7 @@ internal sealed record ProjectArchiveResult(string Path, int MediaCount,
 internal sealed record ArchiveFileEntry(string RelativePath, long Bytes, string Sha256);
 internal sealed record ArchiveManifest(int SchemaVersion, DateTimeOffset CreatedUtc,
     string ProjectFile, IReadOnlyList<ArchiveFileEntry> Files,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings, IReadOnlyList<string> RequiredFontFamilies);
 
 /// <summary>Builds a completely separate, relocatable project copy, staging
 /// every output before an atomic publish. Never changes source files or
@@ -142,6 +142,8 @@ internal static class ProjectArchiveService
                     !multicam && !GraphicOverlayService.IsImageFile(original) &&
                     !assetClips.Any(c => c.TimeRemap?.Enabled == true ||
                         c.Stabilization?.Enabled == true) &&
+                    entry.ColourInfo is { BitDepth: <= 8, Rgb: false } &&
+                    entry.ColourInfo.Profile == VideoColourSpace.Rec709 &&
                     entry.DurationSeconds > 0;
                 // Keep frame boundaries and handles. Use one continuous
                 // source span per media ID so every timeline reference
@@ -186,7 +188,9 @@ internal static class ProjectArchiveService
                     entry.Height = info.Height;
                     entry.HasVideo = info.HasVideo;
                     entry.HasAudio = info.HasAudio;
-                    entry.ColourInfo = info.ColourInfo;
+                    // Preserve the original verified Rec.709 source
+                    // interpretation (including manual colour overrides).
+                    // The trimmed FFV1 container may have fewer stream tags.
                     trimmed++;
                 }
                 else await CopyFileAsync(original, output, cancellationToken);
@@ -284,8 +288,18 @@ internal static class ProjectArchiveService
                 files.Add(new ArchiveFileEntry(relative, stream.Length,
                     Convert.ToHexString(digest)));
             }
+            var fonts = copy.Sequences.SelectMany(s => s.Clips)
+                .Where(clip => clip.Title is not null)
+                .Select(clip => clip.Title!.FontFamily)
+                .Where(name => !string.IsNullOrWhiteSpace(name))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .OrderBy(name => name, StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            if (fonts.Length > 0)
+                warnings.Add("Title font families are listed in the manifest, " +
+                    "but fonts are not copied: install licensed fonts on the destination.");
             var manifest = new ArchiveManifest(1, DateTimeOffset.UtcNow,
-                projectFile, files, warnings);
+                projectFile, files, warnings, fonts);
             await File.WriteAllTextAsync(Path.Combine(stage, "archive-manifest.json"),
                 JsonSerializer.Serialize(manifest, Json), cancellationToken);
             complete++;
@@ -354,12 +368,14 @@ internal static class ProjectArchiveService
         CancellationToken cancellationToken)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
-        await using var input = new FileStream(source, FileMode.Open,
-            FileAccess.Read, FileShare.Read, 1024 * 1024, FileOptions.Asynchronous);
-        await using var output = new FileStream(destination, FileMode.CreateNew,
-            FileAccess.Write, FileShare.None, 1024 * 1024, FileOptions.Asynchronous);
-        await input.CopyToAsync(output, 1024 * 1024, cancellationToken);
-        await output.FlushAsync(cancellationToken);
+        await using (var input = new FileStream(source, FileMode.Open,
+            FileAccess.Read, FileShare.Read, 1024 * 1024, FileOptions.Asynchronous))
+        await using (var output = new FileStream(destination, FileMode.CreateNew,
+            FileAccess.Write, FileShare.None, 1024 * 1024, FileOptions.Asynchronous))
+        {
+            await input.CopyToAsync(output, 1024 * 1024, cancellationToken);
+            await output.FlushAsync(cancellationToken);
+        }
         if (new FileInfo(source).Length != new FileInfo(destination).Length)
             throw new IOException("Copied source size mismatch.");
         // Detect same-size mutations or storage faults before publishing.
