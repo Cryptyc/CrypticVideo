@@ -873,7 +873,12 @@ public sealed class EditorProject
             .Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max();
         var clip = new TimelineClip
         {
-            Name = graphic.Layout == TitleLayout.LowerThird ? "Lower third" : "Title",
+            Name = graphic.Layout switch
+            {
+                TitleLayout.LowerThird => "Lower third",
+                TitleLayout.Caption => "Caption",
+                _ => "Title"
+            },
             TrackIndex = track, Start = Math.Max(0, start ?? last),
             Duration = 5, Title = graphic
         };
