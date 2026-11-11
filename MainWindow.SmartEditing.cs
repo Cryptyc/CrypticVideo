@@ -66,8 +66,10 @@ public partial class MainWindow
         var transcribe=new Button{Content="Transcribe locally (whisper.cpp)…"};
         var silence=new Button{Content="Detect silence"};
         var scenes=new Button{Content="Detect scenes"};
+        var autoCut=new Button{Content="Auto speech rough cut"};
         sourceRow.Children.Add(import); sourceRow.Children.Add(transcribe);
         sourceRow.Children.Add(silence); sourceRow.Children.Add(scenes);
+        sourceRow.Children.Add(autoCut);
         root.Children.Add(sourceRow);
 
         var opts=new StackPanel{Orientation=Orientation.Horizontal,Spacing=9};
@@ -179,12 +181,13 @@ public partial class MainWindow
             status.Text="Selected matching ranges. Clear the filter to review all.";
         };
 
-        async Task AnalyzeAsync(Func<CancellationToken,Task<IReadOnlyList<SmartEditRange>>> job)
+        async Task<bool> AnalyzeAsync(Func<CancellationToken,Task<IReadOnlyList<SmartEditRange>>> job)
         {
-            if(busyFlag)return;
+            if(busyFlag)return false;
             busyFlag=true;
             import.IsEnabled=false;transcribe.IsEnabled=false;
             scenes.IsEnabled=false;silence.IsEnabled=false;
+            autoCut.IsEnabled=false;
             abort.IsEnabled=true;busy.IsVisible=true;
             using var cancel=new CancellationTokenSource();
             _smartEditCancellation=cancel;
@@ -196,18 +199,25 @@ public partial class MainWindow
                     "Project or source sequence changed during analysis. Reopen the workspace.");
                 Show(ranges);
                 Filter();
+                return true;
             }
-            catch(OperationCanceledException){status.Text="Analysis canceled; no changes made.";}
+            catch(OperationCanceledException)
+            {
+                status.Text="Analysis canceled; no changes made.";
+                return false;
+            }
             catch(Exception ex)
             {
                 DiagnosticsLog.Write("AI-assisted analysis failed",ex);
                 status.Text="Analysis failed: "+ex.Message;
+                return false;
             }
             finally
             {
                 busyFlag=false;_smartEditCancellation=null;
                 import.IsEnabled=true;transcribe.IsEnabled=true;
                 scenes.IsEnabled=true;silence.IsEnabled=true;
+                autoCut.IsEnabled=true;
                 abort.IsEnabled=false;busy.IsVisible=false;
             }
         }
@@ -300,14 +310,15 @@ public partial class MainWindow
                 return SmartEditingService.Transcript(cues,selected.Duration);
             });
         };
-        create.Click+=(_,_)=>
+        void CreateRoughCut(bool allRanges)
         {
             try
             {
                 if(busyFlag || Stale())
                     throw new InvalidOperationException(
                         "Analysis is running or source sequence changed.");
-                var selectedRanges=current.Where(x=>x.Choice.IsChecked==true)
+                var selectedRanges=current.Where(x=>allRanges ||
+                        x.Choice.IsChecked==true)
                     .Select(x=>x.Range).ToArray();
                 if(selectedRanges.Length==0)
                     throw new InvalidOperationException("Select at least one range.");
@@ -330,6 +341,26 @@ public partial class MainWindow
                 DiagnosticsLog.Write("Assisted rough cut failed",ex);
                 status.Text="Cannot build rough cut: "+ex.Message;
             }
+        }
+        create.Click+=(_,_)=>CreateRoughCut(false);
+        autoCut.Click+=async(_,_)=>
+        {
+            if(!media.HasAudio)
+            {
+                status.Text="An automatic speech rough cut requires source audio.";
+                return;
+            }
+            var success=await AnalyzeAsync(token=>
+            {
+                status.Text="Detecting speech regions for an automatic rough cut…";
+                return SmartEditingService.DetectSilenceAsync(selected,media,
+                    Read(threshold,-75,-15,"Noise threshold"),
+                    Read(duration,.1,5,"Minimum silence"),
+                    Read(handles,0,1,"Silence padding"),
+                    _project.FrameRate,token);
+            });
+            if(success && current.Count>0 && !Stale())
+                CreateRoughCut(true);
         };
         window.Closing+=(_,_)=>_smartEditCancellation?.Cancel();
         window.Closed+=(_,_)=>
