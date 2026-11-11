@@ -69,12 +69,16 @@ internal static class RecoveryJournal
         }
     }
 
-    private static bool Alive(int id)
+    private static bool Alive(RecoverySession session)
     {
         try
         {
-            using var process = Process.GetProcessById(id);
-            return !process.HasExited;
+            using var process = Process.GetProcessById(session.ProcessId);
+            if (process.HasExited) return false;
+            // Windows can recycle process IDs. A new process started after
+            // the journal was created cannot own this older session.
+            return process.StartTime.ToUniversalTime() <=
+                session.Started.UtcDateTime.AddSeconds(5);
         }
         catch (ArgumentException) { return false; }
         catch (InvalidOperationException) { return false; }
@@ -95,7 +99,7 @@ internal static class RecoveryJournal
                     File.ReadAllText(path), Json);
                 if (entry is not null &&
                     Guid.TryParseExact(entry.Id, "N", out _) &&
-                    entry.Id != currentId && !Alive(entry.ProcessId))
+                    entry.Id != currentId && !Alive(entry))
                     found.Add(entry);
             }
             catch (Exception ex) when (ex is IOException or JsonException
