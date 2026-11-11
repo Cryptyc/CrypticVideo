@@ -122,10 +122,19 @@ internal static class ProfessionalRenderService
             $"crypticvideo-master-{Guid.NewGuid():N}.txt");
         var passes = Path.Combine(Path.GetTempPath(),
             $"crypticvideo-pass-{Guid.NewGuid():N}");
+        var subtitleCopy = Path.Combine(Path.GetTempPath(),
+            $"crypticvideo-subtitles-{Guid.NewGuid():N}.srt");
+        var subtitleSource = settings.SubtitleFile;
         var hasAudio = !isSequence && TimelineRenderService.HasAudio(sequence);
         try
         {
             if (isSequence) Directory.CreateDirectory(temporary);
+            if (settings.SubtitleSrtText is not null)
+            {
+                await File.WriteAllTextAsync(subtitleCopy,
+                    settings.SubtitleSrtText, token);
+                subtitleSource = subtitleCopy;
+            }
             var output = isSequence ? Path.Combine(temporary, "frame_%06d.png") : temporary;
             var totalPasses = settings.TwoPass ? 2 : 1;
             for (var pass = 1; pass <= totalPasses; pass++)
@@ -150,7 +159,8 @@ internal static class ProfessionalRenderService
                 }
                 await File.WriteAllTextAsync(script, graph, token);
                 var info = BuildProcess(sequence, settings, encoder, script,
-                    output, passes, pass, firstPass, hasAudio && !firstPass);
+                    output, passes, pass, firstPass, hasAudio && !firstPass,
+                    subtitleSource);
                 progress?.Report(new RenderProgress((pass - 1d) / totalPasses,
                     firstPass ? "Analysing video (pass 1 of 2)…" :
                     $"Encoding {Label(settings.Format)}" +
@@ -206,6 +216,7 @@ internal static class ProfessionalRenderService
         finally
         {
             TryDelete(script);
+            TryDelete(subtitleCopy);
             TryDelete(temporary);
             if (Directory.Exists(temporary))
             {
@@ -221,7 +232,8 @@ internal static class ProfessionalRenderService
 
     private static ProcessStartInfo BuildProcess(RenderSequence sequence,
         ExportSettings settings, string encoder, string filterScript,
-        string output, string passFile, int pass, bool firstPass, bool includeAudio)
+        string output, string passFile, int pass, bool firstPass, bool includeAudio,
+        string? subtitleSource)
     {
         var info = new ProcessStartInfo
         {
@@ -250,10 +262,10 @@ internal static class ProfessionalRenderService
             }
         }
 
-        var hasSubtitle = !firstPass && settings.SubtitleFile is not null &&
+        var hasSubtitle = !firstPass && subtitleSource is not null &&
             settings.Format != ProfessionalExportFormat.PngSequence;
         var subtitleInputIndex = TimelineNestedGraph.LeafInputs(sequence).Count;
-        if (hasSubtitle) Add("-i", settings.SubtitleFile!);
+        if (hasSubtitle) Add("-i", subtitleSource!);
         Add("-/filter_complex", filterScript, "-map", "[vout]");
         if (includeAudio) Add("-map", "[aout]");
         else Add("-an");
