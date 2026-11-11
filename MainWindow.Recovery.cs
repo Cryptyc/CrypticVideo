@@ -127,40 +127,95 @@ public partial class MainWindow
                     "for the current project.");
                 return;
             }
-            var latest = await RecoveryJournal.FirstValidAsync(current);
-            if (latest is null)
+            var dialog = new Window
             {
-                await ShowMessageAsync("Recovery Center",
-                    "Recovery copies exist, but none passed the project " +
-                    "integrity validation. No files were modified.");
-                return;
-            }
-            var list = string.Join("\n", files.Take(9).Select(item =>
-                $"• {item.Date:g}  {Path.GetFileName(item.Path)}"));
-            var response = await AskAsync("Recovery Center",
-                "Available autosave / backup versions:\n" + list +
-                "\n\nRestore the newest valid version? This changes the " +
-                "in-memory editor only. No saved project is overwritten.",
-                "Restore", "Cancel");
-            if (response != "Restore" || !await ConfirmReplaceProjectAsync()) return;
-            var snapshot = latest.Value;
-            var model = ProjectFileService.ToModel(snapshot.Document, snapshot.Path);
+                Title = "Recovery Center — CrypticVideo",
+                Width = 780, Height = 430, MinWidth = 600,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Background = Avalonia.Media.Brush.Parse("#171B24")
+            };
+            var panel = new StackPanel
+            {
+                Margin = new Avalonia.Thickness(18), Spacing = 11
+            };
+            panel.Children.Add(new TextBlock
+            {
+                Text = "RESTORE A PREVIOUS PROJECT VERSION",
+                Foreground = Avalonia.Media.Brush.Parse("#E4EEFA"),
+                FontSize = 16, FontWeight = Avalonia.Media.FontWeight.SemiBold
+            });
+            panel.Children.Add(new TextBlock
+            {
+                Text = "Select an autosave or project backup below. Each version " +
+                    "is checked before loading. The original file is never " +
+                    "overwritten until you explicitly save your recovery.",
+                TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+                Foreground = Avalonia.Media.Brush.Parse("#B4C8DE")
+            });
+            var picker = new ListBox
+            {
+                Height = 185,
+                ItemsSource = files.Select(item =>
+                    $"{item.Date:g}    {Path.GetFileName(item.Path)}").ToArray(),
+                SelectedIndex = 0
+            };
+            panel.Children.Add(picker);
+            var message = new TextBlock
+            {
+                Text = "Versions are stored beside the project to preserve " +
+                    "relative media paths.",
+                TextWrapping = Avalonia.Media.TextWrapping.Wrap,
+                Foreground = Avalonia.Media.Brush.Parse("#C8D8EF")
+            };
+            panel.Children.Add(message);
+            var actions = new StackPanel
+            {
+                Orientation = Avalonia.Layout.Orientation.Horizontal,
+                Spacing = 8, HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right
+            };
+            var cancel = new Button { Content = "Cancel" };
+            cancel.Click += (_, _) => dialog.Close("");
+            actions.Children.Add(cancel);
+            var restore = new Button { Content = "Validate & restore selected" };
+            restore.Click += async (_, _) =>
+            {
+                var i = picker.SelectedIndex;
+                if (i < 0 || i >= files.Length) return;
+                try
+                {
+                    var selected = files[i].Path;
+                    var data = await ProjectFileService.ReadAsync(selected);
+                    ProjectFileService.ToModel(data, selected);
+                    dialog.Close(selected);
+                }
+                catch (Exception ex)
+                {
+                    DiagnosticsLog.Write("Selected recovery snapshot failed validation", ex);
+                    message.Text = "This copy cannot be restored: " + ex.Message +
+                        ". Choose an older version.";
+                }
+            };
+            actions.Children.Add(restore);
+            panel.Children.Add(actions);
+            dialog.Content = panel;
+            var path = await dialog.ShowDialog<string>(this);
+            if (string.IsNullOrEmpty(path) || !await ConfirmReplaceProjectAsync()) return;
+            var doc = await ProjectFileService.ReadAsync(path);
+            var model = ProjectFileService.ToModel(doc, path);
             await _importGate.WaitAsync();
             try
             {
                 await _saveGate.WaitAsync();
                 try
                 {
-                    ApplyProject(model, current,
-                        snapshot.Document.MediaInspectorSwapped,
-                        snapshot.Document.LeftDockWidth,
-                        snapshot.Document.RightDockWidth, true);
+                    ApplyProject(model, current, doc.MediaInspectorSwapped,
+                        doc.LeftDockWidth, doc.RightDockWidth, true);
                     RefreshRecoveryJournal();
                 }
                 finally { _saveGate.Release(); }
             }
             finally { _importGate.Release(); }
-            SetStatus("Recovered valid snapshot from " + snapshot.Path +
+            SetStatus("Recovered selected snapshot: " + path +
                 ". Save to keep these changes.");
         }
         catch (Exception ex)
