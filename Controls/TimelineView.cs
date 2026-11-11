@@ -429,6 +429,28 @@ public partial class TimelineView : Control
             context.DrawLine(new Pen(_playhead, 2), new Point(px, 3), new Point(px, Bounds.Height));
             context.FillRectangle(_playhead, new Rect(px - 5, 0, 10, 10));
         }
+        // During a trim show frame-aligned source and sequence edge times
+        // in a high-contrast tooltip, even when a narrow clip hides its label.
+        if (_activeClip is { } trimClip &&
+            _gesture is Gesture.TrimStart or Gesture.TrimEnd)
+        {
+            var edge = _gesture == Gesture.TrimStart
+                ? trimClip.Start : trimClip.Start + trimClip.Duration;
+            var text = _gesture == Gesture.TrimStart ? "TRIM IN" : "TRIM OUT";
+            var x = Math.Clamp(XAt(edge) + 10,
+                HeaderWidth + 6, Math.Max(HeaderWidth + 6, Bounds.Width - 280));
+            var y = Math.Clamp(RulerHeight + trimClip.TrackIndex * TrackHeight - 31,
+                RulerHeight + 3, Math.Max(RulerHeight + 3, Bounds.Height - 53));
+            context.FillRectangle(Brush.Parse("#ED0F1725"), new Rect(x, y, 268, 45));
+            context.DrawRectangle(null, new Pen(_blueTop, 1),
+                new Rect(x, y, 268, 45));
+            Label(context, $"{text}  {edge:0.000}s  •  {trimClip.Duration:0.000}s",
+                x + 8, y + 4, 12, Brushes.White);
+            var sourceEdge = _gesture == Gesture.TrimStart
+                ? trimClip.SourceIn : trimClip.SourceAt(trimClip.Duration);
+            Label(context, $"SOURCE {sourceEdge:0.000}s  ·  {Project.FrameRate:0.###} fps",
+                x + 8, y + 24, 10, _fadeHandleBrush);
+        }
         context.FillRectangle(_header, new Rect(0, 0, HeaderWidth - 1, RulerHeight));
         Label(context, "TRACKS", 14, 9, 11, _muted);
         context.DrawLine(new Pen(_border), new Point(HeaderWidth - 1, 0), new Point(HeaderWidth - 1, Bounds.Height));
@@ -1003,6 +1025,8 @@ public partial class TimelineView : Control
             SelectClips(Linked(clip).Select(c => c.Id), clip.Id);
             var writable = !Linked(clip).Any(c => Project.LockedTracks[c.TrackIndex]);
             Add("Split at playhead", "Split", writable);
+            Add("Precise trim…", "PreciseTrim", writable);
+            Add("Zoom to selection", "ZoomSelection");
             Add("Copy selected clips", "Copy");
             Add("Delete selected clips", "Delete", writable);
             Add("Ripple delete", "RippleDelete", writable);
@@ -1018,6 +1042,13 @@ public partial class TimelineView : Control
         else
         {
             Add("Paste at playhead", "Paste");
+            Add("Paste insert (ripple)", "PasteInsert");
+            Add("Paste overwrite", "PasteOverwrite");
+            Add("Source / Record monitor…", "SourceRecord");
+            Add("Close gap at playhead", "RemoveGap");
+            Add("Next empty gap", "NextGap");
+            Add("Previous empty gap", "PreviousGap");
+            Add("Zoom to fit", "ZoomFit");
             Add("Add marker at playhead", "Marker");
             Add("Select all clips", "SelectAll");
         }
