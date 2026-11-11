@@ -3245,3 +3245,89 @@ defaults for these new commands without losing earlier overrides.
 
 No CI or build checks are added. Windows compilation and playback/edit
 regression checks should be performed locally before merging.
+
+## Playback Engine 2.0 — adaptive preview and bounded decoding
+
+The main viewer now has a **Preview: Auto / Full / Fast** selector next to the
+existing GPU and proxy controls. This is a preview-only preference stored in
+`%LOCALAPPDATA%\\CrypticVideo\\preview-engine2.json`. It never changes
+delivery resolution, project media or exported pixel formats.
+
+- **Adaptive resolution.** Full composites directly at the established
+  960×540 viewer size; Fast composites at 640×360 and scales its result
+  once to 960×540 packed BGRA. Auto uses full for simple timelines but
+  reduces render workload for multi-layer/effect-heavy sections, elevated
+  memory pressure, or repeated dropped-frame intervals. Slow-window
+  hysteresis avoids flipping quality on every isolated late frame.
+  Frame size, UI bitmap stride, frame rate, audio clock and caching keys
+  are unchanged. Already rendered full-quality FFV1 cache tiles remain
+  preferred, even when live preview is in Fast mode.
+- **Long-lived video decoders.** Simple uninterrupted video sources
+  extend their FFmpeg decoder windows from 60 to 120 seconds. More
+  complicated compositions still use shorter graph windows to limit the
+  number of concurrent source decoders. Audio stays on the existing
+  independently buffered, uninterrupted output-device clock; multicam
+  angle switches retain the current video-only replacement behavior.
+- **Progressive scrub prefetching.** Each uncached seek launches a decoder
+  session that progressively fills a bounded 10–28-frame forward window
+  (depending on complexity, mode and memory pressure). Frame stepping or
+  scrubbing within that active range reuses the *same running process*
+  instead of starting one FFmpeg graph per frame. Cached seeks still take
+  priority; the first decoded frame appears before the rest have decoded.
+  Superseded seeks cancel the prior decoder and cannot overwrite a newer
+  timeline revision.
+- **Memory budgets.** Realtime raw BGRA video uses a bounded channel sized
+  to approximately 18 frames normally or eight under high system memory
+  pressure. The compositor still LRU tracks its frame count and estimated
+  bytes and contracts from 36 to 12 frames under pressure; it never retains
+  pooled playback buffers without copying. The FFV1 disk cache retains its
+  existing independent size limit and atomic writes.
+- **GPU paths.** Auto continues to attempt CUDA compositing for eligible
+  stacked videos or D3D11VA decode where supported, with failure
+  remembered and software fallback preserved. Preview adaptation happens
+  *before* the final CPU-readable BGRA conversion, so the expensive
+  effect/compositing graph can work on fewer pixels. The view now reports
+  the backend, preview mode, dropped-frame count, worst lateness and still
+  cache memory. It does **not** claim GPU zero-copy presentation: Avalonia
+  still consumes a CPU BGRA bitmap, and FFmpeg must download GPU output.
+- **Quality policy.** Switching the preview mode during playback stops and
+  restarts the video/audio preview at the current position, allowing
+  the selected quality to take effect without keeping an old decoder
+  process alive. Custom export or HDR profiles are unaffected.
+
+### Scope and constraints
+
+This release reuses FFmpeg 9's `-/filter_complex` script invocation and the
+existing render graphs, stereo audio sync, preview cache, hardware fallback
+and colour-management pipeline. It does not introduce a new native decoder,
+hardware texture sharing or true zero-copy GPU-to-Avalonia rendering. The
+persistent decoder reuse applies **within** live playback windows and
+nearby seek-prefetch sessions; seeking to an unrelated point deliberately
+restarts a process for correctness. Video frames retain the same 960×540
+output buffer shape even when internal compositing uses a lower resolution.
+
+### Manual Windows playback regression
+
+1. Play a simple 4K source for more than two minutes and verify smooth
+   decoder-window handoff and uninterrupted audio without timing drift.
+2. Build a four-layer timeline with colour/effects and compare Auto, Full
+   and Fast. The viewer must remain 960×540; Fast should reduce
+   compositing workload with a softer image, not alter export quality.
+3. Seek and frame-step repeatedly within one second of video: verify
+   progressive frames, fewer decoder restarts and no old frame presented
+   after a rapid distant seek.
+4. Scrub at clip boundaries, through transitions, nested sequences,
+   GPU-eligible multi-layer effects and black gaps. Confirm correct
+   frame ordering and no missing/duplicated sound.
+5. Turn CUDA/D3D11 acceleration on and off. Test an unsupported driver
+   to verify the existing software fallback and absence of retry loops.
+6. Run with low available RAM and a large project. Confirm preview
+   continues with smaller cache/queue limits and no unbounded BGRA growth.
+7. Revisit existing FFV1-cached tiles, colour scopes, the mask editor
+   and HDR preview. Cached and uncached outputs must remain aligned.
+8. Deliver a full-resolution MP4 while using Fast live preview and
+   verify that the delivered format, frame size and colour metadata
+   match export settings rather than preview quality.
+
+No CI or build workflows are added. Windows compilation and real-device
+playback tests were not executed here and should be performed locally.
