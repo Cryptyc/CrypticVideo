@@ -21,6 +21,10 @@
               <MenuItem Header="Save Project" Click="SaveProject_Click"/>
               <MenuItem Header="Save Project As…" Click="SaveAsProject_Click"/>
               <Separator/>
+              <MenuItem Header="Recovery Center…" Click="RecoveryCenter_Click"/>
+              <MenuItem Header="Validate Project…" Click="ValidateProject_Click"/>
+              <MenuItem Header="Export Diagnostics…" Click="ExportDiagnostics_Click"/>
+              <Separator/>
               <MenuItem Header="Export Video…" Click="Export_Click"/>
             </MenuItem>
           </Menu>
