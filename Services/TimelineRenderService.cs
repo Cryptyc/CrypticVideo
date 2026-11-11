@@ -60,7 +60,8 @@ internal sealed record ExportSettings(
     ProfessionalExportFormat Format = ProfessionalExportFormat.Mp4,
     ProfessionalMasterProfile MasterProfile = ProfessionalMasterProfile.HighQuality,
     bool TwoPass = false,
-    string? SubtitleFile = null);
+    string? SubtitleFile = null,
+    string? SubtitleSrtText = null);
 
 internal sealed record ExportResult(string Encoder, bool UsedGpu, bool FellBack,
     bool CompatibilityCodec, bool UsedGpuCompositing = false);
@@ -330,7 +331,8 @@ internal static class TimelineRenderService
             throw new ArgumentException(
                 "Professional MOV and PNG presets currently support Rec.709 SDR only.");
         if (settings.Format == ProfessionalExportFormat.PngSequence &&
-            (settings.TwoPass || settings.SubtitleFile is not null))
+            (settings.TwoPass || settings.SubtitleFile is not null ||
+             settings.SubtitleSrtText is not null))
             throw new ArgumentException(
                 "PNG sequences cannot use two-pass video encoding or embedded subtitles.");
         if (settings.TwoPass && (settings.Format != ProfessionalExportFormat.Mp4 ||
@@ -348,7 +350,11 @@ internal static class TimelineRenderService
             settings.Mode == ExportEncoderMode.HardwareOnly)
             throw new ArgumentException(
                 "ProRes, DNxHR and PNG require software encoders. Select Software only.");
-        if (settings.SubtitleFile is not null &&
+        if (settings.SubtitleSrtText is not null &&
+            (settings.SubtitleSrtText.Length > 10 * 1024 * 1024 ||
+             settings.SubtitleSrtText.Length == 0))
+            throw new ArgumentException("Embedded subtitle snapshot is empty or too large.");
+        if ((settings.SubtitleFile is not null || settings.SubtitleSrtText is not null) &&
             settings.Mode == ExportEncoderMode.HardwareOnly)
             throw new ArgumentException(
                 "Embedded subtitle delivery currently uses software encoding. " +
@@ -646,7 +652,8 @@ internal static class TimelineRenderService
     {
         ValidateSettings(sequence, settings);
         if (settings.Format != ProfessionalExportFormat.Mp4 ||
-            settings.TwoPass || settings.SubtitleFile is not null)
+            settings.TwoPass || settings.SubtitleFile is not null ||
+            settings.SubtitleSrtText is not null)
             return await ProfessionalRenderService.RenderAsync(
                 sequence, settings, progress, token, background);
         var available = await DetectEncodersAsync(token);
