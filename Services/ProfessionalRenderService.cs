@@ -258,7 +258,9 @@ internal static class ProfessionalRenderService
                 ProfessionalMasterProfile.HighQuality => "3",
                 _ => "4"
             };
-            Add("-profile:v", profile, "-vendor", "apl0");
+            // Preserve FFmpeg's own vendor identity; do not falsely tag
+            // third-party encodes as originating from Apple's encoder.
+            Add("-profile:v", profile);
         }
         else if (settings.Format == ProfessionalExportFormat.MovDnxHr)
         {
@@ -278,7 +280,16 @@ internal static class ProfessionalRenderService
                 Add("-pass", pass.ToString(CultureInfo.InvariantCulture),
                     "-passlogfile", passFile);
             if (settings.Codec == ExportVideoCodec.Hevc)
+            {
                 Add("-tag:v", "hvc1");
+                if (settings.OutputColour == VideoColourSpace.Rec2020Pq)
+                {
+                    var colour = sequence.ColourSettings ??
+                        new ColourManagementSettings();
+                    Add("-x265-params", "hdr10=1:max-cll=" +
+                        colour.ExportMaxCll + "," + colour.ExportMaxFall);
+                }
+            }
         }
 
         if (includeAudio)
