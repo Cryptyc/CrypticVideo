@@ -41,7 +41,7 @@ Create a Windows x64 release directory using:
 dotnet publish CrypticVideo.csproj -c Release -r win-x64 --self-contained false -o publish/CrypticVideo
 ```
 
-Run `publish/CrypticVideo/CrypticVideo.exe` to start the published editor. Because this is a **framework-dependent** publication, the destination computer needs the compatible .NET 8 Desktop Runtime.
+Run `publish/CrypticVideo/CrypticVideo.exe` to start the published editor. Because this is a **framework-dependent** publication, the destination computer needs the compatible .NET 8 Runtime.
 
 When copying or distributing the published application, **keep the entire output directory**, particularly its `ffmpeg` folder and associated notices.
 
@@ -50,7 +50,7 @@ When copying or distributing the published application, **keep the entire output
 - **Restore fails:** check your network access and NuGet package sources, then rerun `dotnet restore`.
 - **FFmpeg download fails:** rerun the build with a working connection; the pinned archive is verified and cached once downloaded.
 - **Media cannot be read:** confirm `ffmpeg.exe` and `ffprobe.exe` are present in the output's `ffmpeg` folder.
-- **Published EXE does not launch:** install the .NET 8 Desktop Runtime for Windows x64.
+- **Published EXE does not launch:** install the .NET 8 Runtime for Windows x64.
 
 For the FFmpeg source, checksum and license information, see `third_party/ffmpeg/NOTICE.md`.
 
