@@ -341,13 +341,29 @@ internal static class TimelineRenderService
         if (settings.SubtitleFile is not null &&
             (!File.Exists(settings.SubtitleFile) ||
              !Path.GetExtension(settings.SubtitleFile).Equals(".srt",
-                StringComparison.OrdinalIgnoreCase)))
-            throw new ArgumentException("Select an existing .srt caption file.");
-        if (settings.Format is ProfessionalExportFormat.MovProRes or
-            ProfessionalExportFormat.MovDnxHr &&
+                StringComparison.OrdinalIgnoreCase) ||
+             new FileInfo(settings.SubtitleFile).Length > 10 * 1024 * 1024))
+            throw new ArgumentException("Select an existing .srt caption file under 10 MiB.");
+        if (settings.Format != ProfessionalExportFormat.Mp4 &&
             settings.Mode == ExportEncoderMode.HardwareOnly)
-            throw new ArgumentException("These professional masters require software encoders.");
+            throw new ArgumentException(
+                "ProRes, DNxHR and PNG require software encoders. Select Software only.");
+        if (settings.SubtitleFile is not null &&
+            settings.Mode == ExportEncoderMode.HardwareOnly)
+            throw new ArgumentException(
+                "Embedded subtitle delivery currently uses software encoding. " +
+                "Select Automatic or Software only.");
+        if (settings.Format == ProfessionalExportFormat.MovDnxHr &&
+            (settings.Width % 16 != 0 || settings.Height % 2 != 0))
+            throw new ArgumentException(
+                "DNxHR requires frame widths divisible by 16. " +
+                "Choose a standard landscape resolution.");
         var output = Path.GetFullPath(settings.Destination);
+        if (settings.SubtitleFile is not null &&
+            string.Equals(Path.GetFullPath(settings.SubtitleFile), output,
+                StringComparison.OrdinalIgnoreCase))
+            throw new ArgumentException(
+                "The delivery destination must not overwrite its subtitle input.");
         // Nested sequences have no direct SourcePath. Inspect ALL real leaf
         // inputs so exporting a parent cannot overwrite media used inside
         // one of its descendants.
