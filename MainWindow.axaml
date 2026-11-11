@@ -100,6 +100,9 @@
           <Button x:Name="EffectsWorkspaceButton" Content="Effects"
                   Classes="ghost" FontWeight="SemiBold" FontSize="12"
                   Click="EffectsWorkspace_Click"/>
+          <Button Content="Captions" Classes="ghost" FontWeight="SemiBold"
+                  FontSize="12" Click="Captions_Click"
+                  ToolTip.Tip="Edit subtitles, import/export SRT, and transcribe audio"/>
           <Button Content="Deliver ↗" Classes="ghost" FontWeight="SemiBold"
                   FontSize="12" Click="Export_Click"
                   ToolTip.Tip="Open the background export queue (Ctrl+E)"/>
