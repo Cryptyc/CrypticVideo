@@ -141,6 +141,10 @@ internal static class ProjectFileService
             var json = JsonSerializer.Serialize(project, JsonOptions);
             await File.WriteAllTextAsync(temporary, json, token);
             token.ThrowIfCancellationRequested();
+            // Rotate only fully readable project snapshots. A failed save
+            // never changes the previous target, nor its recovery versions.
+            await RecoveryJournal.SnapshotPreviousAsync(target, token);
+            token.ThrowIfCancellationRequested();
             File.Move(temporary, target, overwrite: true);
         }
         finally
