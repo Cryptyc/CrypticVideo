@@ -2536,10 +2536,19 @@ public partial class MainWindow : Window
     {
         if (_closing || !_playingRequested || generation != _activePlaybackGeneration ||
             _viewerDetail is null) return;
+        // Reassess the retained still-cache budget once per telemetry tick.
+        // GC / system memory pressure may change while the user plays a
+        // sequence; a bounded queue alone does not bound the UI still LRU.
+        _stillCache.SetCapacity(AdaptivePreviewPolicy.StillCacheFrames());
         var observed = sample.Presented + sample.Dropped;
         var percentage = observed == 0 ? 0 : sample.Dropped * 100.0 / observed;
-        _viewerDetail.Text = $"{_previewBackendLabel} • dropped {sample.Dropped}/{observed} " +
-            $"({percentage:0.0}%) • peak late {sample.MaximumLatenessMs:0} ms";
+        var cacheMiB = _stillCache.EstimatedBytes / (1024.0 * 1024);
+        var quality = _previewResolutionMode == PreviewResolutionMode.Adaptive &&
+            _compositePlayer.SlowPreviewWindows >= 2
+            ? "Auto→Fast" : _previewResolutionMode.ToString();
+        _viewerDetail.Text = $"{_previewBackendLabel} • {quality} • dropped " +
+            $"{sample.Dropped}/{observed} ({percentage:0.0}%) • " +
+            $"late {sample.MaximumLatenessMs:0} ms • stills {cacheMiB:0} MiB";
     }
 
     private void OnPlaybackFailure(int generation, string error)
