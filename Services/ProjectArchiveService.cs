@@ -28,6 +28,10 @@ internal sealed record ArchiveManifest(int SchemaVersion, DateTimeOffset Created
 internal static class ProjectArchiveService
 {
     private static readonly JsonSerializerOptions Json = new() { WriteIndented = true };
+    internal static string ArchiveIdToken(string id) =>
+        Convert.ToHexString(SHA256.HashData(
+            System.Text.Encoding.UTF8.GetBytes(id)))[..24].ToLowerInvariant();
+
     private static string N(double x) =>
         x.ToString("0.######", CultureInfo.InvariantCulture);
 
@@ -160,7 +164,8 @@ internal static class ProjectArchiveService
                 if (options.TrimUnusedMedia && !canTrim && assetClips.Length > 0)
                     warnings.Add("Kept full original for " + entry.Path +
                         " (multicam, remap, stabilization, still or too little unused footage).");
-                var name = "source_" + entry.Id + (canTrim ? ".mkv" : extension.ToLowerInvariant());
+                var name = "source_" + ArchiveIdToken(entry.Id) +
+                    (canTrim ? ".mkv" : extension.ToLowerInvariant());
                 var relative = "Media/" + name;
                 var output = Path.Combine(stage, "Media", name);
                 progress?.Report(new ProjectArchiveProgress(complete, total,
@@ -229,7 +234,7 @@ internal static class ProjectArchiveService
                     m.HasVideo && m.Width * (long)m.Height >= 1920L * 1080))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    var output = Path.Combine(proxyDir, entry.Id + ".mp4");
+                    var output = Path.Combine(proxyDir, ArchiveIdToken(entry.Id) + ".mp4");
                     var source = inputs[entry.Id];
                     var existing = !inputs.ContainsKey(entry.Id) ? null :
                         ProxyMediaService.ReadyProxyForFile(source);
