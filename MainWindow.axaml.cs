@@ -96,6 +96,8 @@ public partial class MainWindow : Window
     private TextBlock? _previewPlaceholder;
     private Button? _viewerPlayButton;
     private Button? _gpuDecodeButton;
+    private Button? _previewQualityButton;
+    private PreviewResolutionMode _previewResolutionMode = PreviewEngine2Settings.Load();
     private CancellationTokenSource? _seekCancellation;
     // At most one native still-render process per editor. Cancelled scrubs
     // release this slot before the newest request starts FFmpeg.
@@ -118,6 +120,7 @@ public partial class MainWindow : Window
         Timeline.ThumbnailMode = _editorSettings.Thumbnails;
         InitializeRenderCache();
         _decodeMode = PlaybackPreferences.Load();
+        _compositePlayer.ResolutionMode = _previewResolutionMode;
         _proxyMode = ProxyPreferences.Load();
         _proxies.SetEnabled(_proxyMode == ProxyMode.Auto);
         _proxies.Changed += progress => Dispatcher.UIThread.Post(() =>
@@ -1114,6 +1117,18 @@ public partial class MainWindow : Window
             Orientation = Orientation.Horizontal, Spacing = 4,
             HorizontalAlignment = HorizontalAlignment.Left
         };
+        _previewQualityButton = new Button
+        {
+            Classes = { "ghost" }, FontSize = 11, MinWidth = 84
+        };
+        _previewQualityButton.Click += TogglePreviewQuality_Click;
+        ToolTip.SetTip(_previewQualityButton,
+            "Playback Engine 2.0: Adaptive selects 640x360 internal " +
+            "compositing for busy timelines/slow playback and upscales to the " +
+            "existing viewer. Full uses 960x540; Fast forces 640x360. " +
+            "Delivery and lossless preview-cache quality never change.");
+        UpdatePreviewQualityButton();
+        previewSettings.Children.Add(_previewQualityButton);
         previewSettings.Children.Add(_gpuDecodeButton);
         previewSettings.Children.Add(_proxyButton);
         previewSettings.Children.Add(_rebuildProxyButton);
@@ -2605,6 +2620,7 @@ public partial class MainWindow : Window
     {
         if (_playingRequested || _closing) return;
         RequestRenderCacheSchedule();
+        _stillCache.SetCapacity(AdaptivePreviewPolicy.StillCacheFrames());
         if (_project.Clips.Count == 0)
         {
             _videoScopes?.Reset();
@@ -2659,13 +2675,16 @@ public partial class MainWindow : Window
                 return;
             }
 
-            // A ten-frame burst is cheap for a simple clip, but wasteful
-            // when FFmpeg must composite several heavily effected layers.
-            // Limit those seeks to four frames while keeping the first
-            // frame progressive and instantly displayable.
+            // A reusable seek-decoder session progressively warms the next
+            // fraction of a second. A nearby second seek attaches to the
+            // same active process rather than relaunching a new FFmpeg graph.
+            // Bound the prefetch size by complexity and memory pressure.
             var warmWindow = TimelinePreviewGraph.VideoWindowSeconds(
                 sequence, frame / (double)_project.FrameRate);
-            var maxFramesToWarm = warmWindow <= 20 ? 4 : 10;
+            var maxFramesToWarm = Math.Min(
+                AdaptivePreviewPolicy.PrefetchFrames(sequence,
+                    frame / (double)_project.FrameRate, _previewResolutionMode),
+                Math.Max(1, (int)Math.Ceiling(warmWindow * _project.FrameRate)));
             var remainingFrames = Math.Max(1, (int)Math.Ceiling(
                 (sequence.DurationSeconds - frame / (double)_project.FrameRate) *
                 _project.FrameRate - .0001));
@@ -2725,7 +2744,7 @@ public partial class MainWindow : Window
                             DisplayFrame(new PreviewFrame(-1, pixels,
                                 frameNumber / (double)_project.FrameRate));
                     }).GetTask();
-                }, token, _renderCache), token);
+                }, token, _renderCache, _previewResolutionMode), token);
             }
             finally { _stillDecodeGate.Release(); }
         }
