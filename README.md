@@ -3028,3 +3028,56 @@ Windows Explorer/taskbar can cache application icons. After rebuilding, close
 any running CrypticVideo process, unpin/re-pin any old shortcut if necessary,
 and launch the newly built EXE to see the icon. No FFmpeg functionality or
 project files are affected.
+
+## Advanced Titles & Motion Graphics
+
+Title clips now support non-destructive **advanced typography** and graphic
+shape layers, using the same Skia-to-transparent-PNG pipeline as existing
+editable titles. Every clip remains a standard editable timeline item: nested
+sequences, GPU/software preview, FFmpeg export, undo/redo, copy/paste,
+opacity, fades, effects and animation keyframes still use the existing engine.
+
+- **Typography:** choose regular/bold and italic, center/left/right paragraph
+  alignment and adjustable letter spacing (-5 to 30 pixels at 1080p), alongside
+  the existing font family, size, colours, stroke, shadow and lower-third panel.
+- **Shape layers:** add up to 24 rectangles, ellipses and lines per title,
+  edit canvas X/Y, dimensions, rotation, corner roundness, stroke width, fill
+  and stroke colour (ARGB hex), reorder shapes, or remove them. Shape order
+  affects rendering order; graphics paint behind the title text. Positions
+  use the same 1920x1080 coordinate canvas as typography. No external image
+  file is needed: shape data is stored inside the TitleGraphic project record.
+- **Reusable designs:** one-click Neon, Minimal, Broadcast and Callout designs;
+  save up to 30 named user title styles and reapply them to another title.
+  Applying a style preserves the selected clip's words. Styles are stored in
+  `%LOCALAPPDATA%\\CrypticVideo\\title-styles.json`; clip content remains
+  saved in the normal project document.
+- **Motion presets:** the existing Fade, Slide up and Pop presets are joined by
+  Fly left, Fly right, Drift and Spin. Presets create/edit native timeline
+  transform keyframes (typically with ease-out) and video fades, so they render
+  identically in preview and export. The existing curve/keyframe editor can
+  fine-tune timing and values afterwards.
+- **Shared transform:** all shapes and typography in a title clip are rasterised
+  together and **move as a group** under that clip's transform keyframes.
+  Independent per-shape motion paths and character-by-character animated text
+  are not implemented. These extensions do not alter existing titles unless
+  the user edits them; missing properties on older files use existing defaults.
+- Title raster-cache keys use a bumped schema version, preventing stale
+  pre-upgrade previews from being reused.
+
+### Manual Windows checks
+
+1. Create a normal and a lower-third title; test italics, alignment and
+   letter spacing with multiline text, outlines and shadows. Verify text stays
+   within the canvas and existing title appearance remains unchanged by default.
+2. Add rectangles, ellipses and lines; modify fill, opacity via #AARRGGBB,
+   stroke width, position, rotation and order. Undo, redo, copy, paste, split,
+   save/open the project, and confirm all shapes and properties persist.
+3. Apply each built-in design and each entrance preset; inspect the existing
+   keyframe curve editor and adjust the animation. Preview, scrub and export
+   the title over ordinary footage, including nested sequences.
+4. Save, apply and delete a custom style; restart CrypticVideo to confirm
+   local styles persist and applying a style does not replace a title's words.
+5. Open a project created before this update and check its original title
+   rendering and project-file compatibility.
+
+No CI or automated build checks are introduced.

@@ -1444,6 +1444,19 @@ public partial class MainWindow : Window
             animationButtons.Children.Add(button);
         }
         panel.Children.Add(animationButtons);
+        var advancedMotion = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
+        foreach (var (name, preset) in new[]
+        {
+            ("Fly left", "fly-left"), ("Fly right", "fly-right"),
+            ("Drift", "drift"), ("Spin", "spin")
+        })
+        {
+            var button = new Button { Content = name, Padding = new Thickness(7, 5) };
+            button.Click += (_, _) => ApplyTitleAnimation(preset);
+            advancedMotion.Children.Add(button);
+        }
+        panel.Children.Add(advancedMotion);
+        panel.Children.Add(BuildMotionGraphicsPanel());
 
         panel.Children.Add(new TextBlock
         {
@@ -1474,13 +1487,30 @@ public partial class MainWindow : Window
                 KeyframeEasing.EaseOut);
             clip.SetKeyframe(ClipKeyframeProperty.PositionY, seconds, clip.PositionY);
         }
-        else if (preset == "pop")
+        else if (preset == "pop" || preset == "drift")
         {
             clip.Keyframes.RemoveAll(k => k.Property == ClipKeyframeProperty.Zoom);
             clip.SetKeyframe(ClipKeyframeProperty.Zoom, 0,
-                Math.Clamp(clip.Zoom * .7, .25, 4),
+                Math.Clamp(clip.Zoom * (preset == "drift" ? 1.2 : .7), .25, 4),
                 KeyframeEasing.EaseOut);
             clip.SetKeyframe(ClipKeyframeProperty.Zoom, seconds, clip.Zoom);
+        }
+        else if (preset == "fly-left" || preset == "fly-right")
+        {
+            clip.Keyframes.RemoveAll(k => k.Property == ClipKeyframeProperty.PositionX);
+            clip.SetKeyframe(ClipKeyframeProperty.PositionX, 0,
+                Math.Clamp(clip.PositionX + (preset == "fly-left" ? -460 : 460),
+                    -960, 960), KeyframeEasing.EaseOut);
+            clip.SetKeyframe(ClipKeyframeProperty.PositionX, seconds, clip.PositionX);
+        }
+        else if (preset == "spin")
+        {
+            clip.Keyframes.RemoveAll(k => k.Property == ClipKeyframeProperty.Rotation);
+            clip.SetKeyframe(ClipKeyframeProperty.Rotation, 0,
+                Math.Clamp(clip.RotationDegrees - 45, -180, 180),
+                KeyframeEasing.EaseOut);
+            clip.SetKeyframe(ClipKeyframeProperty.Rotation, seconds,
+                clip.RotationDegrees);
         }
         CommitEdit();
         QueueEffectRefresh(clip);
@@ -1886,6 +1916,7 @@ public partial class MainWindow : Window
             if (_titleShadowY is not null) _titleShadowY.Value = title?.ShadowY ?? 6;
             if (_titleShadowBlur is not null)
                 _titleShadowBlur.Value = title?.ShadowBlur ?? 3;
+            RefreshMotionGraphicsPanel(title);
             var values = clip?.GetEffectsAt(clip is null ? 0 : ClipRelativeTime(clip));
             SetEffectValue(_rotationSlider, _rotationValue, values?.RotationDegrees ?? 0);
             SetEffectValue(_zoomSlider, _zoomValue, values?.Zoom ?? 1);
