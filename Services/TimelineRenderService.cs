@@ -341,10 +341,13 @@ internal static class TimelineRenderService
             throw new ArgumentException(
                 "Two-pass encoding requires MP4 H.264 with software x264.");
         if (settings.SubtitleFile is not null &&
-            (!File.Exists(settings.SubtitleFile) ||
-             !Path.GetExtension(settings.SubtitleFile).Equals(".srt",
+            (!Path.GetExtension(settings.SubtitleFile).Equals(".srt",
                 StringComparison.OrdinalIgnoreCase) ||
-             new FileInfo(settings.SubtitleFile).Length > 10 * 1024 * 1024))
+             (settings.SubtitleSrtText is null &&
+                !File.Exists(settings.SubtitleFile)) ||
+             (settings.SubtitleSrtText is null &&
+                File.Exists(settings.SubtitleFile) &&
+                new FileInfo(settings.SubtitleFile).Length > 10 * 1024 * 1024)))
             throw new ArgumentException("Select an existing .srt caption file under 10 MiB.");
         if (settings.Format != ProfessionalExportFormat.Mp4 &&
             settings.Mode == ExportEncoderMode.HardwareOnly)
