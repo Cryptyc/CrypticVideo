@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
@@ -90,6 +91,9 @@ internal sealed class SourceRecordWindow : Window
             _recordOut.Text = "";
             RequestFrame();
         };
+        _track.ItemTemplate = new FuncDataTemplate<TimelineTrack>((track, _) =>
+            new TextBlock { Text = track is null ? "" :
+                $"{track.Name}  ({track.Kind})" });
         _source.HorizontalAlignment = HorizontalAlignment.Stretch;
         root.Children.Add(_source);
         var imageHolder = new Border
