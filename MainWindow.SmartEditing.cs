@@ -338,7 +338,6 @@ public partial class MainWindow
             _smartEditCancellation?.Cancel();
             _smartEditCancellation=null;
         };
-        ContentControl? unused=null;
         window.Content=new ScrollViewer{Content=root};
         window.Show(this);
     }
