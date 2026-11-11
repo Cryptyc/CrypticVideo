@@ -47,6 +47,9 @@ internal static class ProfessionalRenderService
     private static string VideoFormat(ExportSettings settings) =>
         settings.Format switch
         {
+            ProfessionalExportFormat.MovProRes when
+                settings.MasterProfile == ProfessionalMasterProfile.TenBit =>
+                "yuva444p10le",
             ProfessionalExportFormat.MovProRes => "yuv422p10le",
             ProfessionalExportFormat.MovDnxHr when
                 settings.MasterProfile == ProfessionalMasterProfile.TenBit =>
@@ -97,6 +100,7 @@ internal static class ProfessionalRenderService
         ExportSettings settings, IProgress<RenderProgress>? progress,
         CancellationToken token, bool background)
     {
+        TimelineRenderService.ValidateSettings(sequence, settings);
         var encoder = Encoder(settings);
         await RequireEncoderAsync(encoder, token);
         var target = Path.GetFullPath(settings.Destination);
