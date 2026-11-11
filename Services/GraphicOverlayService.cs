@@ -179,6 +179,8 @@ internal static class GraphicOverlayService
         {
             TitleLayout.Top => 160f,
             TitleLayout.LowerThird => 812f,
+            TitleLayout.Caption => Math.Max(150f,
+                972f - (lines.Length - 1) * lineHeight),
             _ => 540f - total / 2 + (float)title.FontSize
         };
         float TextX(string line)
@@ -192,6 +194,19 @@ internal static class GraphicOverlayService
             };
         }
 
+        if (title.Layout == TitleLayout.Caption)
+        {
+            // Keep caption edges inside the broadcast-safe lower area.
+            var top = baseline - (float)title.FontSize - 28;
+            var bottom = baseline + (lines.Length - 1) * lineHeight + 25;
+            using var panel = new SKPaint
+            {
+                Color = Color(title.PanelColor),
+                IsAntialias = true
+            };
+            canvas.DrawRoundRect(new SKRect(105, top, CanvasWidth - 105,
+                Math.Min(CanvasHeight - 35, bottom)), 16, 16, panel);
+        }
         if (title.Layout == TitleLayout.LowerThird)
         {
             var top = baseline - (float)title.FontSize - 28;

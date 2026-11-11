@@ -273,6 +273,7 @@ public partial class MainWindow : Window
     {
         Timeline.Refresh();
         UpdateInspector();
+        RefreshCaptionWorkspace();
         if (!_replayingEdit) MarkDirty();
     }
 
@@ -503,6 +504,7 @@ public partial class MainWindow : Window
             Timeline.Refresh();
             UpdateInspector();
             UpdateTimecode();
+            RefreshCaptionWorkspace();
             _revision++;
             _dirty = isRecovery;
             _lastAutosavedRevision = isRecovery ? _revision : -1;
@@ -1372,7 +1374,7 @@ public partial class MainWindow : Window
         });
         _titleLayout = new ComboBox
         {
-            ItemsSource = new[] { "Centred title", "Lower third", "Top title" },
+            ItemsSource = new[] { "Centred title", "Lower third", "Top title", "Captions" },
             SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch
         };
         _titleLayout.SelectionChanged += (_, _) =>

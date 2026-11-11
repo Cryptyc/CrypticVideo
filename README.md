@@ -3081,3 +3081,70 @@ opacity, fades, effects and animation keyframes still use the existing engine.
    rendering and project-file compatibility.
 
 No CI or automated build checks are introduced.
+
+## Subtitles, captions & optional offline transcription
+
+Choose **Captions** in the workspace toolbar. A modeless caption editor opens
+alongside the normal timeline. Captions are backed by ordinary editable title
+clips on the topmost video track, automatically named **CC • Captions**. They
+share the existing title rendering pipeline, so they appear in the monitor,
+nested sequences, and the normal MP4 export as **burned-in** text. Their timing,
+text, style and the caption track are saved inside the existing
+`.crypticvideo` project and participate in the normal timeline undo/redo.
+
+- **SRT import/export:** import standard SubRip `.srt` files with
+  `HH:MM:SS,mmm --> HH:MM:SS,mmm` timings, multiline captions and optional
+  cue numbers. The importer accepts period or comma milliseconds. Imported
+  captions are frame-aligned. **Export SRT** writes an external UTF-8 sidecar
+  for the active sequence (sorted by timeline position), independently of the
+  burned-in MP4 subtitles. Re-importing appends rather than overwrites cues.
+- **Caption editor:** select a caption row to change the text, start/end times,
+  or choose Classic, High Contrast or Neon styling. Add a 2.5-second caption
+  at the current playhead, delete the selected caption, or preview it in the
+  normal editor. Caption clips can also be trimmed, repositioned, copied and
+  keyframed using the existing timeline/title inspector.
+- **Local speech recognition:** first select an ordinary audio or video clip
+  on the timeline. Press **Transcribe selected clip…** and choose an installed
+  [whisper.cpp](https://github.com/ggml-org/whisper.cpp) `whisper-cli.exe`
+  executable and an appropriate locally downloaded GGML `.bin` model.
+  CrypticVideo extracts exactly the clip's source audio as 16 kHz mono WAV
+  with the bundled FFmpeg, invokes whisper.cpp with `-osrt -of` and adds
+  the recognised subtitles at that clip's timeline start. This supplies
+  initial automatic cue timing, which you can refine in the editor.
+  Progress and cancellation are available; transcription runs offline and
+  temporary WAV/transcript files are removed afterward. No external cloud
+  service, Whisper binary, or speech model is bundled.
+- The source clip must have audio and must not be a retimed or nested clip.
+  Audio is transcribed from its original source track, not the final mixed
+  timeline (master effects, ducking and combined dialogue are not analysed).
+  Select a source clip and transcribe it separately if needed.
+- **Capacity:** this release conservatively supports up to 180 caption cues
+  per sequence and checks against the engine's existing 256-FFmpeg-input
+  ceiling before import. For longer captioned productions, split sections
+  into nested sequences. Captions are baked into video; the MP4 exporter does
+  not yet mux separate toggleable subtitle streams. Multi-language switching
+  and word-by-word karaoke captions are not included.
+- A caption is a title whose layout is **Captions**. Editing its layout away
+  from Captions in the standard title inspector makes it a normal title,
+  so it no longer appears in SRT export. Audio tracks and existing title
+  clips are otherwise unaffected.
+
+### Manual Windows checks
+
+1. Import a short SRT with multiline captions, milliseconds, blank lines and
+   optional cue numbers. Edit a cue, preview it over footage, then export SRT
+   and compare its timestamps. Repeat with a period-decimal timecode.
+2. Add/remove a caption and undo/redo; trim the caption clip, move it,
+   change styles, and save/reopen the project. Verify the CC track and all
+   captions persist and the caption editor updates when switching sequences.
+3. Export an MP4 with and without captions on the visible track. Check the
+   monitor, render output and captions inside a nested sequence.
+4. Select a short dialogue clip, choose a working whisper.cpp CLI and GGML
+   model, run transcription and edit the generated timings. Cancel a longer
+   transcription and confirm no partial caption import or temp file remains.
+5. Check invalid SRT input, missing CLI/model files, locked caption tracks,
+   very large imports, no-audio clips and user-cancelled file pickers. Existing
+   edits and files must remain intact on failure.
+
+No CI or automated build checks have been added. Windows compilation and
+end-to-end transcription playback/export tests remain for local validation.
