@@ -164,7 +164,38 @@ internal static class TimelineEditing
             .Where(c => !string.IsNullOrEmpty(c.LinkGroupId)).ToArray();
         if (clips.Length == 0 || clips.Any(c => project.LockedTracks[c.TrackIndex]))
             return false;
-        foreach (var clip in clips) clip.LinkGroupId = "";
+        // The video must not resume its embedded audio when an explicit
+        // audio companion is unlinked. Otherwise the same soundtrack
+        // plays twice and the video cannot truly be muted independently.
+        var detachedGroups = clips.Where(c => c.IsAudio)
+            .Select(c => c.LinkGroupId).ToHashSet(StringComparer.Ordinal);
+        foreach (var clip in clips)
+        {
+            if (!clip.IsAudio && detachedGroups.Contains(clip.LinkGroupId))
+                clip.SuppressEmbeddedAudio = true;
+            clip.LinkGroupId = "";
+        }
+        return true;
+    }
+
+    /// <summary>Detach an existing linked A/V pair without changing timing,
+    /// media IDs, effects or track placement. Does not duplicate an audio
+    /// clip: imported videos already have an explicit linked audio clip.</summary>
+    public static bool SeparateVideoAudio(EditorProject project, string clickedId)
+    {
+        var clicked = project.Clips.FirstOrDefault(c => c.Id == clickedId);
+        if (clicked is null || string.IsNullOrEmpty(clicked.LinkGroupId))
+            return false;
+        var group = project.Clips.Where(c => c.LinkGroupId == clicked.LinkGroupId)
+            .ToArray();
+        if (!group.Any(c => c.IsAudio) || !group.Any(c => !c.IsAudio) ||
+            group.Any(c => project.LockedTracks[c.TrackIndex]))
+            return false;
+        foreach (var clip in group)
+        {
+            if (!clip.IsAudio) clip.SuppressEmbeddedAudio = true;
+            clip.LinkGroupId = "";
+        }
         return true;
     }
 
@@ -251,7 +282,7 @@ internal sealed record TimelineClipState(
     string Id, string Name, string MediaId, string? SourceSequenceId,
     string LinkGroupId, int TrackIndex,
     double Start, double Duration, double SourceIn, bool IsAudio,
-    double RotationDegrees, double Zoom, double PositionX, double PositionY, double VolumeDb,
+    bool SuppressEmbeddedAudio, double RotationDegrees, double Zoom, double PositionX, double PositionY, double VolumeDb,
     ClipEffectPreset EffectPreset, double Opacity, ColorGrade Grade,
     VideoTransitionKind VideoTransition, double VideoFadeIn, double VideoFadeOut,
     AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut,
@@ -264,7 +295,8 @@ internal sealed record TimelineClipState(
     public static TimelineClipState Capture(TimelineClip c) => new(
         c.Id, c.Name, c.MediaId, c.SourceSequenceId, c.LinkGroupId,
         c.TrackIndex, c.Start,
-        c.Duration, c.SourceIn, c.IsAudio, c.RotationDegrees,
+        c.Duration, c.SourceIn, c.IsAudio, c.SuppressEmbeddedAudio,
+        c.RotationDegrees,
         c.Zoom, c.PositionX, c.PositionY, c.VolumeDb,
         c.EffectPreset, c.Opacity, c.Grade, c.VideoTransition, c.VideoFadeIn, c.VideoFadeOut,
         c.AudioTransition, c.AudioFadeIn, c.AudioFadeOut,
@@ -281,7 +313,9 @@ internal sealed record TimelineClipState(
             Id = Id, Name = Name, MediaId = MediaId,
             SourceSequenceId = SourceSequenceId, LinkGroupId = LinkGroupId,
             TrackIndex = TrackIndex, Start = Start, Duration = Duration, SourceIn = SourceIn,
-            IsAudio = IsAudio, RotationDegrees = RotationDegrees, Zoom = Zoom,
+            IsAudio = IsAudio,
+            SuppressEmbeddedAudio = SuppressEmbeddedAudio,
+            RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             Title = Title,
             Stabilization = Stabilization, VideoKey = VideoKey,
