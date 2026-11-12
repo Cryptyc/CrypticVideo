@@ -938,15 +938,14 @@ public partial class MainWindow : Window
     {
         var clickedId = Timeline.SelectedClipId;
         if (clickedId is null) return;
+        var separated = false;
         ExecuteTimelineCommand(
-            () => TimelineEditing.SeparateVideoAudio(_project, clickedId),
+            () => separated = TimelineEditing.SeparateVideoAudio(_project, clickedId),
             "Video and audio separated. Move, trim or mute them independently.",
-            "Select a linked video/audio pair on an unlocked timeline.");
-        // The context menu initially selects both members of the link.
-        // Select only the right-clicked clip after detachment so dragging
-        // it will not continue moving the other (now unlinked) component.
-        if (_project.Clips.Any(c => c.Id == clickedId &&
-                string.IsNullOrEmpty(c.LinkGroupId)))
+            "Select a video/audio clip on unlocked tracks.");
+        // The context menu initially selects the entire link group.
+        // Only retain the clicked clip after a successful detachment.
+        if (separated)
             Timeline.SelectClips(new[] { clickedId }, clickedId);
     }
 
