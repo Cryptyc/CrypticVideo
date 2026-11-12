@@ -185,8 +185,9 @@ internal static class TimelineRenderService
                     // A continuous audio-master clip carries sound for a
                     // multicam take; switching video angles must not layer
                     // their embedded audio on top.
-                    hasAudio = clip.IsAudio || string.IsNullOrEmpty(clip.MulticamGroupId)
-                        ? asset.HasAudio : false;
+                    hasAudio = (clip.IsAudio || !clip.SuppressEmbeddedAudio) &&
+                        (clip.IsAudio || string.IsNullOrEmpty(clip.MulticamGroupId))
+                        && asset.HasAudio;
                     if (!clip.IsAudio && !still && clip.Stabilization.Enabled)
                     {
                         var prepared = VideoStabilizationService.ReadyPath(
