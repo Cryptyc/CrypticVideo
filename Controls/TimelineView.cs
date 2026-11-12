@@ -1031,13 +1031,11 @@ public partial class TimelineView : Control
             Add("Delete selected clips", "Delete", writable);
             Add("Ripple delete", "RippleDelete", writable);
             Add("Link selected clips", "Link", writable);
-            // The clicked clip may be video or its linked audio companion.
-            // Only show the dedicated separation command for a real A/V
-            // group; unrelated groups retain the ordinary Unlink action.
-            var linked = Linked(clip);
-            if (!string.IsNullOrEmpty(clip.LinkGroupId) &&
-                linked.Any(c => c.IsAudio) && linked.Any(c => !c.IsAudio))
-                Add("Separate video and audio", "SeparateVideoAudio", writable);
+            // Also supports legacy clips whose audio is still embedded
+            // in the video. Disabled for audio-only, offline/unavailable
+            // streams and locked destination tracks.
+            Add("Separate video and audio", "SeparateVideoAudio",
+                TimelineEditing.CanSeparateVideoAudio(Project, clip));
             Add("Unlink selected clips", "Unlink", writable);
         }
         else if (row >= 0 && position.X < HeaderWidth)
