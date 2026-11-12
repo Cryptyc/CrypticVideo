@@ -178,24 +178,80 @@ internal static class TimelineEditing
         return true;
     }
 
-    /// <summary>Detach an existing linked A/V pair without changing timing,
-    /// media IDs, effects or track placement. Does not duplicate an audio
-    /// clip: imported videos already have an explicit linked audio clip.</summary>
+    /// <summary>A linked A/V pair can be detached, or an old video clip
+    /// with only embedded audio can be given an explicit audio lane.
+    /// The latter must have a writable compatible audio track.</summary>
+    public static bool CanSeparateVideoAudio(EditorProject project, TimelineClip clip)
+    {
+        if (!string.IsNullOrEmpty(clip.LinkGroupId))
+        {
+            var group = project.Clips.Where(c => c.LinkGroupId == clip.LinkGroupId)
+                .ToArray();
+            if (group.Any(c => c.IsAudio) && group.Any(c => !c.IsAudio))
+                return !group.Any(c => project.LockedTracks[c.TrackIndex]);
+        }
+
+        if (clip.IsAudio || clip.SuppressEmbeddedAudio ||
+            !string.IsNullOrEmpty(clip.SourceSequenceId) ||
+            !string.IsNullOrEmpty(clip.MulticamGroupId) ||
+            clip.Title is not null || !project.IsVideoTrack(clip.TrackIndex) ||
+            project.LockedTracks[clip.TrackIndex] ||
+            project.Tracks.Count == project.VideoTrackCount ||
+            !project.Media.Any(asset => asset.Id == clip.MediaId && asset.HasAudio))
+            return false;
+        var audioTrack = project.LinkedAudioTrackForVideo(clip.TrackIndex);
+        return !project.LockedTracks[audioTrack];
+    }
+
+    /// <summary>Separate an existing linked audio/video pair without
+    /// relocating either clip. A legacy video with embedded audio instead
+    /// gains a separate A-track clip with matching source timing.
+    /// In both cases the video stops contributing duplicate embedded sound.</summary>
     public static bool SeparateVideoAudio(EditorProject project, string clickedId)
     {
         var clicked = project.Clips.FirstOrDefault(c => c.Id == clickedId);
-        if (clicked is null || string.IsNullOrEmpty(clicked.LinkGroupId))
+        if (clicked is null || !CanSeparateVideoAudio(project, clicked))
             return false;
-        var group = project.Clips.Where(c => c.LinkGroupId == clicked.LinkGroupId)
-            .ToArray();
-        if (!group.Any(c => c.IsAudio) || !group.Any(c => !c.IsAudio) ||
-            group.Any(c => project.LockedTracks[c.TrackIndex]))
-            return false;
-        foreach (var clip in group)
+
+        if (!string.IsNullOrEmpty(clicked.LinkGroupId))
         {
-            if (!clip.IsAudio) clip.SuppressEmbeddedAudio = true;
-            clip.LinkGroupId = "";
+            var group = project.Clips.Where(c => c.LinkGroupId == clicked.LinkGroupId)
+                .ToArray();
+            if (group.Any(c => c.IsAudio) && group.Any(c => !c.IsAudio))
+            {
+                foreach (var clip in group)
+                {
+                    if (!clip.IsAudio) clip.SuppressEmbeddedAudio = true;
+                    clip.LinkGroupId = "";
+                }
+                return true;
+            }
         }
+
+        // Older and independently inserted video clips may still play
+        // embedded audio without a dedicated audio clip. Materialize one.
+        var audio = new TimelineClip
+        {
+            Name = clicked.Name,
+            MediaId = clicked.MediaId,
+            TrackIndex = project.LinkedAudioTrackForVideo(clicked.TrackIndex),
+            Start = clicked.Start,
+            Duration = clicked.Duration,
+            SourceIn = clicked.SourceIn,
+            IsAudio = true,
+            TimeRemap = clicked.TimeRemap.DeepCopy(),
+            VolumeDb = clicked.VolumeDb,
+            AudioTransition = clicked.AudioTransition,
+            AudioFadeIn = clicked.AudioFadeIn,
+            AudioFadeOut = clicked.AudioFadeOut
+        };
+        audio.Keyframes.AddRange(clicked.Keyframes.Where(k =>
+            k.Property == ClipKeyframeProperty.VolumeDb));
+        audio.EffectStack.AddRange(clicked.EffectStack.Where(effect =>
+            StackEffectRules.IsAudio(effect.Kind)));
+        project.Clips.Add(audio);
+        clicked.SuppressEmbeddedAudio = true;
+        clicked.LinkGroupId = "";
         return true;
     }
 
