@@ -934,6 +934,22 @@ public partial class MainWindow : Window
             "Unlinked the selected clips.",
             "Select a linked clip to unlink its group.");
 
+    private void SeparateVideoAudio_Click()
+    {
+        var clickedId = Timeline.SelectedClipId;
+        if (clickedId is null) return;
+        ExecuteTimelineCommand(
+            () => TimelineEditing.SeparateVideoAudio(_project, clickedId),
+            "Video and audio separated. Move, trim or mute them independently.",
+            "Select a linked video/audio pair on an unlocked timeline.");
+        // The context menu initially selects both members of the link.
+        // Select only the right-clicked clip after detachment so dragging
+        // it will not continue moving the other (now unlinked) component.
+        if (_project.Clips.Any(c => c.Id == clickedId &&
+                string.IsNullOrEmpty(c.LinkGroupId)))
+            Timeline.SelectClips(new[] { clickedId }, clickedId);
+    }
+
     private void UpdateTimelineViewport()
     {
         Timeline.SetViewport(TimelineScroll.Offset.X, TimelineScroll.Viewport.Width);
