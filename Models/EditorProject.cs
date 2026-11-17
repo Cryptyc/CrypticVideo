@@ -427,7 +427,8 @@ public sealed class TimelineClip
             EffectValue(ClipKeyframeProperty.VolumeDb, clipTime),
             EffectPreset, Math.Clamp(opacity, 0, 1), Grade,
             EffectStack.ToArray(), Masks.Select(m => m.DeepCopy()).ToArray(),
-            VideoKey, DialogueCleanup.DeepCopy(), AdjustmentStrength);
+            VideoKey, DialogueCleanup.DeepCopy(),
+            EffectValue(ClipKeyframeProperty.AdjustmentStrength, clipTime));
     }
 
     public void SetKeyframe(ClipKeyframeProperty property, double time, double value,
