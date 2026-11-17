@@ -2851,10 +2851,15 @@ public partial class MainWindow : Window
         // Respect user-remapped shortcuts, including disabled/default-changed
         // arrow gestures. Never steal cursor movement from editable controls.
         var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
-        if (command is not ("StepBack" or "StepForward")) return;
+        if (command is not ("StepBack" or "StepForward" or
+            "StepFiveBack" or "StepFiveForward" or
+            "StepSecondBack" or "StepSecondForward" or
+            "TimelineStart" or "TimelineEnd")) return;
         if (e.Source is TextBox or ComboBox or Slider or NumericUpDown)
             return;
-        StepFrame(command == "StepForward" ? 1 : -1);
+        if (command is "StepBack" or "StepForward")
+            StepFrame(command == "StepForward" ? 1 : -1);
+        else DispatchKeyboardWorkflow(command);
         e.Handled = true;
     }
 
