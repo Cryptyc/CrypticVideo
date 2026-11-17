@@ -195,6 +195,7 @@ public partial class MainWindow : Window
             UpdateTrackMix(track, settings => settings with { Solo = value });
         Timeline.TrackLockChanged += ToggleTrackLock;
         Timeline.MarkerEditRequested += marker => _ = RenameMarkerAsync(marker);
+        Timeline.ReviewCommentRequested += OpenReviewNote;
         Timeline.SequenceClipOpened += OpenNestedSequence;
         Timeline.EditRejected += SetStatus;
         _reverseTimer.Tick += (_, _) => AdvanceReverseShuttle();
@@ -265,6 +266,8 @@ public partial class MainWindow : Window
             CloseMulticamMonitor();
             _mixerRefreshCancellation?.Cancel();
             _sourceWindow?.Close();
+            _reviewPackageCancellation?.Cancel();
+            _reviewWindow?.Close();
             _deliveryWindow?.CloseForOwner();
             _deliveryWindow = null;
             _compositePlayer.Dispose();
@@ -300,6 +303,7 @@ public partial class MainWindow : Window
         Timeline.Refresh();
         UpdateInspector();
         RefreshCaptionWorkspace();
+        RefreshReviewWorkspace();
         if (!_replayingEdit) MarkDirty();
     }
 
@@ -555,6 +559,7 @@ public partial class MainWindow : Window
             UpdateInspector();
             UpdateTimecode();
             RefreshCaptionWorkspace();
+        RefreshReviewWorkspace();
             _sourceWindow?.Refresh();
             _revision++;
             _dirty = isRecovery;
@@ -790,6 +795,7 @@ public partial class MainWindow : Window
         if (_editHistory.Record(original, current)) MarkDirty();
         Timeline.Refresh();
         UpdateInspector();
+        if (_reviewWindow is not null) UpdateReviewComparison();
     }
 
     private void ApplyHistoryState(TimelineState state)
