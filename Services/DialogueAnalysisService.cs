@@ -79,7 +79,7 @@ internal static class DialogueAnalysisService
         if (profiles.Count == 0)
             throw new InvalidOperationException(
                 "FFmpeg did not return a noise signature. Select a longer noise-only section.");
-        var parts = profiles[^1].Groups[1].Value.Split(' ',
+        var parts = profiles[profiles.Count - 1].Groups[1].Value.Split(' ',
             StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
         if (parts.Length != 15)
             throw new InvalidOperationException("FFmpeg returned an incomplete 15-band noise signature.");
