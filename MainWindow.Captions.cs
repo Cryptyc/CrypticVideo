@@ -322,16 +322,20 @@ public partial class MainWindow
         var id = clip.Id;
         MutateCaptions(() =>
         {
-            clip.Start = start;
-            clip.Duration = end - start;
+            CaptionAdvancedService.SetCaptionBounds(_project, clip,
+                start, end, snap: false);
             if (!System.Text.RegularExpressions.Regex.Matches(
                     clip.Title!.Text, @"\S+").Select(m => m.Value)
                 .SequenceEqual(System.Text.RegularExpressions.Regex.Matches(
                     words, @"\S+").Select(m => m.Value), StringComparer.Ordinal))
                 clip.CaptionWords.Clear();
             clip.Title = clip.CaptionPreset == (int)style
-                ? clip.Title with { Text = words }
-                : CaptionService.ApplyStyle(clip.Title with { Text = words }, style);
+                ? clip.Title with { Text = words,
+                    HighlightWordIndex = clip.Title.HighlightWordIndex >= 0 &&
+                        clip.CaptionWords.Count == 0 ? -1 :
+                        clip.Title.HighlightWordIndex }
+                : CaptionService.ApplyStyle(clip.Title with
+                    { Text = words, HighlightWordIndex = -1 }, style);
             clip.CaptionPreset = (int)style;
         });
         RefreshCaptionWorkspace(id);
@@ -386,7 +390,7 @@ public partial class MainWindow
             MutateCaptions(() => CaptionService.Import(_project, cues, style: style));
             CaptionMessage($"Imported {cues.Count} {format} subtitles into the caption track.");
         }
-        catch (Exception ex) { CaptionMessage("SRT import failed: " + ex.Message); }
+        catch (Exception ex) { CaptionMessage("Subtitle import failed: " + ex.Message); }
     }
 
     private async Task ExportCaptionsAsync()
@@ -406,9 +410,17 @@ public partial class MainWindow
                 SuggestedFileName = _project.ActiveSequence.Name + ".srt",
                 FileTypeChoices = new[]
                 {
-                    new FilePickerFileType("Subtitle files")
+                    new FilePickerFileType("SubRip (.srt)")
                     {
-                        Patterns = new[] { "*.srt", "*.vtt", "*.ass", "*.ssa" }
+                        Patterns = new[] { "*.srt" }
+                    },
+                    new FilePickerFileType("WebVTT (.vtt)")
+                    {
+                        Patterns = new[] { "*.vtt" }
+                    },
+                    new FilePickerFileType("Advanced SubStation Alpha (.ass)")
+                    {
+                        Patterns = new[] { "*.ass", "*.ssa" }
                     }
                 },
                 ShowOverwritePrompt = true
@@ -421,7 +433,7 @@ public partial class MainWindow
             await File.WriteAllTextAsync(path, output, System.Text.Encoding.UTF8);
             CaptionMessage($"Exported {cues.Count} {format} subtitles to {path}.");
         }
-        catch (Exception ex) { CaptionMessage("SRT export failed: " + ex.Message); }
+        catch (Exception ex) { CaptionMessage("Subtitle export failed: " + ex.Message); }
     }
 
     private async Task TranscribeSelectedClipAsync()
