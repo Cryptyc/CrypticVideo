@@ -11,7 +11,8 @@ internal sealed record MediaIngestReport(
     int FrameSamples, int Width, int Height, int RotationDegrees,
     string AudioCodec, int AudioSampleRate, string AudioChannels,
     string Timecode, string ColourPrimaries, string ColourTransfer,
-    double DurationSeconds, IReadOnlyList<string> Issues)
+    double DurationSeconds, int VideoStreams, int AudioStreams,
+    IReadOnlyList<string> Issues)
 {
     public string Describe() =>
         $"{Name}\nContainer: {Container}\nVideo: {VideoCodec} " +
@@ -20,6 +21,7 @@ internal sealed record MediaIngestReport(
         $" • {(VariableFrameRate ? "VFR indicators detected" : "No VFR indicators in sample")}" +
         $" ({FrameSamples} frames sampled)\n" +
         $"Audio: {AudioCodec} • {AudioSampleRate} Hz • {AudioChannels}\n" +
+        $"Streams: {VideoStreams} video, {AudioStreams} audio\n" +
         $"Rotation: {RotationDegrees}° • Timecode: {(Timecode.Length > 0 ? Timecode : "not present")}\n" +
         $"Colour: {ColourPrimaries} / {ColourTransfer}\nDuration: {DurationSeconds:0.###}s\n\n" +
         (Issues.Count == 0 ? "No ingest warnings." :
@@ -168,6 +170,10 @@ internal static class MediaIngestService
             issues.Add("10-bit HEVC needs a high-bit-depth colour-preserving pipeline.");
         if(Prop(video,"codec_name") is "av1" or "vp9")
             issues.Add("Advanced codec: software decoding may be slower; consider a proxy.");
+        var videoStreams=streams.Count(x=>Prop(x,"codec_type")=="video");
+        var audioStreams=streams.Count(x=>Prop(x,"codec_type")=="audio");
+        if(videoStreams>1 || audioStreams>1)
+            issues.Add("Multiple picture/sound streams: keep original, as this conform recipe handles one of each.");
         if(audio.ValueKind==JsonValueKind.Object &&
            (int)Number(audio,"sample_rate") is >0 and not 48000)
             issues.Add("Audio isn't 48 kHz; conforming can resample with timestamp correction.");
@@ -186,7 +192,8 @@ internal static class MediaIngestService
             Prop(audio,"codec_name"),(int)Number(audio,"sample_rate"),
             Prop(audio,"channel_layout"),Tag(video,"timecode") is { Length:>0 } tc
                 ?tc:Tag(format,"timecode"),
-            Prop(video,"color_primaries"),transfer,Number(format,"duration"),issues);
+            Prop(video,"color_primaries"),transfer,Number(format,"duration"),
+            videoStreams,audioStreams,issues);
     }
 
     public static async Task<string> ConformAsync(MediaAsset original,
@@ -208,6 +215,9 @@ internal static class MediaIngestService
         if(original.HasVideo)
         {
             var inspected=await InspectAsync(source,token);
+            if(inspected.VideoStreams>1 || inspected.AudioStreams>1)
+                throw new InvalidOperationException(
+                    "Multiple source streams must be preserved; this recipe supports one video and one audio stream.");
             if(inspected.ColourTransfer is "smpte2084" or "arib-std-b67" ||
                 inspected.RotationDegrees%360!=0 ||
                 inspected.PixelFormat.Contains("p10",StringComparison.OrdinalIgnoreCase) ||
