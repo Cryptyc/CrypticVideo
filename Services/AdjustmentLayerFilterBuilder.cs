@@ -27,7 +27,7 @@ internal static class AdjustmentLayerFilterBuilder
         // A neutral layer is a no-op, avoiding unnecessary image conversion.
         var chain = ClipEffectFilterBuilder.Preset(clip.Effects.EffectPreset) +
             ClipEffectFilterBuilder.ColourGrade(clip.Effects.Grade) +
-            StackEffectFilterBuilder.Video(clip.Effects.EffectStack);
+            StackEffectFilterBuilder.Video(clip.Effects.EffectStack, layer);
         if (chain.Length == 0)
             return $"[base{layer}]null[base{layer + 1}];";
 
