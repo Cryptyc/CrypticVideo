@@ -26,7 +26,8 @@ internal static class GpuCompositingSupport
         // Nested groups may have their own independent composite output.
         // Keep them on the proven software path until hardware frame mapping
         // across nested filter graphs has been separately validated.
-        !ContainsNested(sequence);
+        !ContainsNested(sequence) &&
+        !sequence.Clips.Any(clip => clip.IsAdjustmentLayer);
 
     private static bool ContainsNested(RenderSequence sequence) =>
         sequence.Clips.Any(c => c.NestedSequence is not null);
