@@ -141,7 +141,15 @@ internal static class CaptionFormatService
     private static IReadOnlyList<CaptionCue> ParseAss(string text)
     {
         var cues = new List<CaptionCue>();
+        var styles = new Dictionary<string, TitleGraphic>(
+            StringComparer.OrdinalIgnoreCase);
         var eventSection = false;
+        var styleSection = false;
+        string[] styleColumns = { "Name", "Fontname", "Fontsize",
+            "PrimaryColour", "SecondaryColour", "OutlineColour", "BackColour",
+            "Bold", "Italic", "Underline", "StrikeOut", "ScaleX", "ScaleY",
+            "Spacing", "Angle", "BorderStyle", "Outline", "Shadow",
+            "Alignment", "MarginL", "MarginR", "MarginV", "Encoding" };
         string[] columns = { "Layer", "Start", "End", "Style", "Name",
             "MarginL", "MarginR", "MarginV", "Effect", "Text" };
         foreach (var raw in text.TrimStart('\uFEFF')
@@ -151,12 +159,61 @@ internal static class CaptionFormatService
             if (line.StartsWith("[", StringComparison.Ordinal))
             {
                 eventSection = line.Equals("[Events]", StringComparison.OrdinalIgnoreCase);
+                styleSection = line.Equals("[V4+ Styles]", StringComparison.OrdinalIgnoreCase) ||
+                    line.Equals("[V4 Styles]", StringComparison.OrdinalIgnoreCase);
+                continue;
+            }
+            if (styleSection)
+            {
+                if (line.StartsWith("Format:", StringComparison.OrdinalIgnoreCase))
+                {
+                    styleColumns = line[7..].Split(',').Select(c => c.Trim()).ToArray();
+                    continue;
+                }
+                if (!line.StartsWith("Style:", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var values = line[6..].Split(',', styleColumns.Length);
+                if (values.Length != styleColumns.Length) continue;
+                string Value(string key)
+                {
+                    var index = Array.FindIndex(styleColumns, c =>
+                        c.Equals(key, StringComparison.OrdinalIgnoreCase));
+                    return index < 0 ? "" : values[index].Trim();
+                }
+                var name = Value("Name");
+                if (name.Length == 0 || name.Length > 128) continue;
+                var font = Value("Fontname");
+                var standard = CaptionService.DefaultGraphic(" ", CaptionService.CaptionStyle.Classic);
+                double Float(string key, double fallback, double min, double max) =>
+                    double.TryParse(Value(key), NumberStyles.Float,
+                        CultureInfo.InvariantCulture, out var n) &&
+                    double.IsFinite(n) ? Math.Clamp(n, min, max) : fallback;
+                var alignment = Value("Alignment") switch
+                {
+                    "1" or "4" or "7" => TitleTextAlignment.Left,
+                    "3" or "6" or "9" => TitleTextAlignment.Right,
+                    _ => TitleTextAlignment.Center
+                };
+                var graphic = standard with
+                {
+                    FontFamily = font.Length is >= 1 and <= 128 ? font : "Arial",
+                    FontSize = Float("Fontsize", 54, 18, 240),
+                    Color = FromAssColor(Value("PrimaryColour"), standard.Color),
+                    OutlineColor = FromAssColor(Value("OutlineColour"), standard.OutlineColor),
+                    PanelColor = FromAssColor(Value("BackColour"), standard.PanelColor),
+                    Bold = Value("Bold") != "0",
+                    Italic = Value("Italic") == "-1",
+                    OutlineWidth = Float("Outline", 3, 0, 24),
+                    Tracking = Float("Spacing", 0, -5, 30),
+                    Alignment = alignment
+                };
+                styles[name] = graphic;
                 continue;
             }
             if (!eventSection) continue;
             if (line.StartsWith("Format:", StringComparison.OrdinalIgnoreCase))
             {
-                columns = line[7..].Split(',').Select(s => s.Trim()).ToArray();
+                columns = line[7..].Split(',').Select(c => c.Trim()).ToArray();
                 continue;
             }
             if (!line.StartsWith("Dialogue:", StringComparison.OrdinalIgnoreCase))
@@ -178,7 +235,10 @@ internal static class CaptionFormatService
                 .Replace(@"\N", "\n").Replace(@"\n", "\n")
                 .Replace(@"\h", " ").Trim();
             Guard(start, end, plain);
-            cues.Add(new CaptionCue(start, end, plain, words, Field("Name")));
+            var styleName = Field("Style");
+            styles.TryGetValue(styleName, out var graphic);
+            cues.Add(new CaptionCue(start, end, plain, words, Field("Name"),
+                graphic is null ? null : graphic with { Text = plain }));
         }
         return cues.OrderBy(c => c.Start).ToArray();
     }
@@ -208,6 +268,19 @@ internal static class CaptionFormatService
             at += length;
         }
         return CaptionWordTiming.Valid(words, duration) ? words : null;
+    }
+
+    private static string FromAssColor(string source, string fallback)
+    {
+        var value = source.Trim().Trim('&').TrimStart('&');
+        if (value.StartsWith("H", StringComparison.OrdinalIgnoreCase))
+            value = value[1..];
+        if (value.Length is < 6 or > 8 ||
+            !value.All(char.IsAsciiHexDigit))
+            return fallback;
+        value = value.PadLeft(8, '0');
+        var alpha = 255 - Convert.ToInt32(value[..2], 16);
+        return $"#{alpha:X2}{value[6..8]}{value[4..6]}{value[2..4]}";
     }
 
     private static string AssColor(string html)
