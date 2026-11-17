@@ -176,7 +176,94 @@ internal static class TimelineEditing
             .Where(c => !string.IsNullOrEmpty(c.LinkGroupId)).ToArray();
         if (clips.Length == 0 || clips.Any(c => project.LockedTracks[c.TrackIndex]))
             return false;
-        foreach (var clip in clips) clip.LinkGroupId = "";
+        // The video must not resume its embedded audio when an explicit
+        // audio companion is unlinked. Otherwise the same soundtrack
+        // plays twice and the video cannot truly be muted independently.
+        var detachedGroups = clips.Where(c => c.IsAudio)
+            .Select(c => c.LinkGroupId).ToHashSet(StringComparer.Ordinal);
+        foreach (var clip in clips)
+        {
+            if (!clip.IsAudio && detachedGroups.Contains(clip.LinkGroupId))
+                clip.SuppressEmbeddedAudio = true;
+            clip.LinkGroupId = "";
+        }
+        return true;
+    }
+
+    /// <summary>A linked A/V pair can be detached, or an old video clip
+    /// with only embedded audio can be given an explicit audio lane.
+    /// The latter must have a writable compatible audio track.</summary>
+    public static bool CanSeparateVideoAudio(EditorProject project, TimelineClip clip)
+    {
+        if (!string.IsNullOrEmpty(clip.LinkGroupId))
+        {
+            var group = project.Clips.Where(c => c.LinkGroupId == clip.LinkGroupId)
+                .ToArray();
+            if (group.Any(c => c.IsAudio) && group.Any(c => !c.IsAudio))
+                return !group.Any(c => project.LockedTracks[c.TrackIndex]);
+        }
+
+        if (clip.IsAudio || clip.SuppressEmbeddedAudio ||
+            !string.IsNullOrEmpty(clip.SourceSequenceId) ||
+            !string.IsNullOrEmpty(clip.MulticamGroupId) ||
+            clip.Title is not null || !project.IsVideoTrack(clip.TrackIndex) ||
+            project.LockedTracks[clip.TrackIndex] ||
+            project.Tracks.Count == project.VideoTrackCount ||
+            !project.Media.Any(asset => asset.Id == clip.MediaId && asset.HasAudio))
+            return false;
+        var audioTrack = project.LinkedAudioTrackForVideo(clip.TrackIndex);
+        return !project.LockedTracks[audioTrack];
+    }
+
+    /// <summary>Separate an existing linked audio/video pair without
+    /// relocating either clip. A legacy video with embedded audio instead
+    /// gains a separate A-track clip with matching source timing.
+    /// In both cases the video stops contributing duplicate embedded sound.</summary>
+    public static bool SeparateVideoAudio(EditorProject project, string clickedId)
+    {
+        var clicked = project.Clips.FirstOrDefault(c => c.Id == clickedId);
+        if (clicked is null || !CanSeparateVideoAudio(project, clicked))
+            return false;
+
+        if (!string.IsNullOrEmpty(clicked.LinkGroupId))
+        {
+            var group = project.Clips.Where(c => c.LinkGroupId == clicked.LinkGroupId)
+                .ToArray();
+            if (group.Any(c => c.IsAudio) && group.Any(c => !c.IsAudio))
+            {
+                foreach (var clip in group)
+                {
+                    if (!clip.IsAudio) clip.SuppressEmbeddedAudio = true;
+                    clip.LinkGroupId = "";
+                }
+                return true;
+            }
+        }
+
+        // Older and independently inserted video clips may still play
+        // embedded audio without a dedicated audio clip. Materialize one.
+        var audio = new TimelineClip
+        {
+            Name = clicked.Name,
+            MediaId = clicked.MediaId,
+            TrackIndex = project.LinkedAudioTrackForVideo(clicked.TrackIndex),
+            Start = clicked.Start,
+            Duration = clicked.Duration,
+            SourceIn = clicked.SourceIn,
+            IsAudio = true,
+            TimeRemap = clicked.TimeRemap.DeepCopy(),
+            VolumeDb = clicked.VolumeDb,
+            AudioTransition = clicked.AudioTransition,
+            AudioFadeIn = clicked.AudioFadeIn,
+            AudioFadeOut = clicked.AudioFadeOut
+        };
+        audio.Keyframes.AddRange(clicked.Keyframes.Where(k =>
+            k.Property == ClipKeyframeProperty.VolumeDb));
+        audio.EffectStack.AddRange(clicked.EffectStack.Where(effect =>
+            StackEffectRules.IsAudio(effect.Kind)));
+        project.Clips.Add(audio);
+        clicked.SuppressEmbeddedAudio = true;
+        clicked.LinkGroupId = "";
         return true;
     }
 
@@ -281,7 +368,7 @@ internal sealed record TimelineClipState(
     string Id, string Name, string MediaId, string? SourceSequenceId,
     string LinkGroupId, int TrackIndex,
     double Start, double Duration, double SourceIn, bool IsAudio,
-    double RotationDegrees, double Zoom, double PositionX, double PositionY, double VolumeDb,
+    bool SuppressEmbeddedAudio, double RotationDegrees, double Zoom, double PositionX, double PositionY, double VolumeDb,
     ClipEffectPreset EffectPreset, double Opacity, ColorGrade Grade,
     VideoTransitionKind VideoTransition, double VideoFadeIn, double VideoFadeOut,
     AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut,
@@ -294,7 +381,8 @@ internal sealed record TimelineClipState(
     public static TimelineClipState Capture(TimelineClip c) => new(
         c.Id, c.Name, c.MediaId, c.SourceSequenceId, c.LinkGroupId,
         c.TrackIndex, c.Start,
-        c.Duration, c.SourceIn, c.IsAudio, c.RotationDegrees,
+        c.Duration, c.SourceIn, c.IsAudio, c.SuppressEmbeddedAudio,
+        c.RotationDegrees,
         c.Zoom, c.PositionX, c.PositionY, c.VolumeDb,
         c.EffectPreset, c.Opacity, c.Grade, c.VideoTransition, c.VideoFadeIn, c.VideoFadeOut,
         c.AudioTransition, c.AudioFadeIn, c.AudioFadeOut,
@@ -311,7 +399,9 @@ internal sealed record TimelineClipState(
             Id = Id, Name = Name, MediaId = MediaId,
             SourceSequenceId = SourceSequenceId, LinkGroupId = LinkGroupId,
             TrackIndex = TrackIndex, Start = Start, Duration = Duration, SourceIn = SourceIn,
-            IsAudio = IsAudio, RotationDegrees = RotationDegrees, Zoom = Zoom,
+            IsAudio = IsAudio,
+            SuppressEmbeddedAudio = SuppressEmbeddedAudio,
+            RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             Title = Title,
             Stabilization = Stabilization, VideoKey = VideoKey,

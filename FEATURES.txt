@@ -3610,6 +3610,38 @@ FFmpeg performance and the above regression cases should be verified
 locally before merging.
 
 
+## Separating video and audio on the timeline
+
+Right-click any clip and choose **Separate video and audio**. The command is
+available when the clip belongs to a linked video/audio pair, or when a
+standalone video clip contains an audio stream that can be placed onto an
+unlocked audio track. For clips without sound or unavailable audio tracks,
+the menu item is disabled.
+
+- An existing linked video/audio pair is **unlinked** without changing clip
+  start, trim, source position, effects or audio track placement. Either
+  clip can then be selected, moved, trimmed or deleted independently.
+- If an older video clip contains embedded audio but has no separate A-track
+  clip, the command creates one on the normal compatible audio track.
+  Original audio timing, source in, fades, volume automation and audio-stack
+  effects are carried into the new audio clip.
+- After separating an A/V pair, the video **no longer plays embedded audio**.
+  Otherwise the explicit audio clip and original video would both produce
+  the same soundtrack. The independent audio remains audible even if it
+  moves away from the video, and deleting/muting it does not re-enable the
+  video soundtrack.
+- The right-clicked clip becomes the sole selection after separating, so
+  dragging it will not also move the formerly linked component.
+- Separation is a regular undoable timeline edit and its audio-suppression
+  state is included in saved .crypticvideo project files. Older projects
+  without that state still load normally.
+
+Manual checks: detach a normal imported video/audio pair and move the
+audio independently; undo/redo; save and reopen; mute and delete the audio
+without doubled sound; try a legacy standalone video clip, a video without
+audio, and locked video/audio tracks.
+
+
 ## Keyboard frame-by-frame timeline navigation
 
 With the timeline or another non-editable part of the main editor focused:

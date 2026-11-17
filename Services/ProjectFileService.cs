@@ -114,6 +114,7 @@ internal static class ProjectFileService
         MulticamGroupId = c.MulticamGroupId, MulticamAngleId = c.MulticamAngleId,
         TrackIndex = c.TrackIndex, Start = c.Start, Duration = c.Duration,
         SourceIn = c.SourceIn, IsAudio = c.IsAudio,
+        SuppressEmbeddedAudio = c.SuppressEmbeddedAudio,
         RotationDegrees = c.RotationDegrees, Zoom = c.Zoom,
         PositionX = c.PositionX, PositionY = c.PositionY,
         VolumeDb = c.VolumeDb, EffectPreset = c.EffectPreset,
@@ -300,7 +301,9 @@ internal static class ProjectFileService
             MulticamAngleId = item.MulticamAngleId ?? "",
             TrackIndex = item.TrackIndex,
             Start = item.Start, Duration = item.Duration, SourceIn = item.SourceIn,
-            IsAudio = item.IsAudio, RotationDegrees = item.RotationDegrees,
+            IsAudio = item.IsAudio,
+            SuppressEmbeddedAudio = item.SuppressEmbeddedAudio,
+            RotationDegrees = item.RotationDegrees,
             Zoom = item.Zoom, PositionX = item.PositionX, PositionY = item.PositionY,
             VolumeDb = item.VolumeDb, EffectPreset = item.EffectPreset,
             Opacity = item.Opacity, Grade = AbsoluteGrade(item.Grade, directory) ?? new ColorGrade(),
@@ -767,6 +770,7 @@ internal sealed class ClipEntry
     public double Duration { get; set; }
     public double SourceIn { get; set; }
     public bool IsAudio { get; set; }
+    public bool SuppressEmbeddedAudio { get; set; }
     public double RotationDegrees { get; set; }
     public double Zoom { get; set; } = 1;
     public double PositionX { get; set; }

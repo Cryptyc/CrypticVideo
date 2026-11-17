@@ -341,6 +341,11 @@ public sealed class TimelineClip
     }
 
     public bool IsAudio { get; init; }
+    /// <summary>When a video's soundtrack has been detached into an
+    /// independently movable audio clip, prevent its embedded stream from
+    /// playing a second time. This persists even if the audio clip moves
+    /// or is deleted.</summary>
+    public bool SuppressEmbeddedAudio { get; set; }
     public string LinkGroupId { get; set; } = "";
     public string MulticamGroupId { get; set; } = "";
     public string MulticamAngleId { get; set; } = "";
@@ -471,6 +476,7 @@ public sealed class TimelineClip
             TrackIndex = TrackIndex,
             Start = start, Duration = duration, SourceIn = sourceIn,
             TimeRemap = TimeRemap.DeepCopy(), IsAudio = IsAudio,
+            SuppressEmbeddedAudio = SuppressEmbeddedAudio,
             LinkGroupId = LinkGroupId,
             MulticamGroupId = MulticamGroupId, MulticamAngleId = MulticamAngleId,
             Title = Title,
@@ -639,7 +645,8 @@ public sealed class EditorProject
         // unlinked audio in a video asset, or through another nested clip.
         return sequence.Clips.Any(clip =>
             clip.IsAudio ||
-            (!string.IsNullOrEmpty(clip.MediaId) &&
+            (!clip.SuppressEmbeddedAudio &&
+             !string.IsNullOrEmpty(clip.MediaId) &&
              Media.Any(asset => asset.Id == clip.MediaId && asset.HasAudio) &&
              (string.IsNullOrEmpty(clip.LinkGroupId) ||
               !sequence.Clips.Any(other => other.IsAudio &&

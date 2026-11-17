@@ -1046,6 +1046,11 @@ public partial class TimelineView : Control
             Add("Delete selected clips", "Delete", writable);
             Add("Ripple delete", "RippleDelete", writable);
             Add("Link selected clips", "Link", writable);
+            // Also supports legacy clips whose audio is still embedded
+            // in the video. Disabled for audio-only, offline/unavailable
+            // streams and locked destination tracks.
+            Add("Separate video and audio", "SeparateVideoAudio",
+                TimelineEditing.CanSeparateVideoAudio(Project, clip));
             Add("Unlink selected clips", "Unlink", writable);
         }
         else if (row >= 0 && position.X < HeaderWidth)

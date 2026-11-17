@@ -88,6 +88,7 @@ public partial class MainWindow
             case "RippleDelete": RippleDelete_Click(null, new RoutedEventArgs()); break;
             case "Link": LinkClips_Click(null, new RoutedEventArgs()); break;
             case "Unlink": UnlinkClips_Click(null, new RoutedEventArgs()); break;
+            case "SeparateVideoAudio": SeparateVideoAudio_Click(); break;
             case "Marker": ToggleMarker_Click(null, new RoutedEventArgs()); break;
             case "SelectAll": SelectAllClips_Click(null, new RoutedEventArgs()); break;
             case "ManageTracks": ManageTracks_Click(null, new RoutedEventArgs()); break;
