@@ -148,6 +148,16 @@ public partial class TimelineView
         }
     }
 
+    protected override void OnPointerExited(PointerEventArgs e)
+    {
+        base.OnPointerExited(e);
+        if (_gesture != Gesture.None) return;
+        if (_hoverClipId is null) return;
+        _hoverClipId = null;
+        _hoverRegion = "";
+        InvalidateVisual();
+    }
+
     private void DrawPrecisionFeedback(DrawingContext context)
     {
         if (Project is null) return;
