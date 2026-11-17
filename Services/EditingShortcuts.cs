@@ -91,7 +91,7 @@ internal static class EditingShortcuts
         new Command("WorkspaceEffects", "Effects workspace", "Ctrl+D4"),
         new Command("FocusTimeline", "Focus timeline", "Ctrl+Alt+L"),
         new Command("FullscreenPreview", "Toggle fullscreen preview", "F"),
-        new Command("MaximizeViewer", "Maximize preview panel", "Ctrl+Alt+V")
+        new Command("MaximizeViewer", "Maximize panel under pointer", "Ctrl+Alt+V")
     };
 
     private static string FilePath => Path.Combine(
