@@ -74,6 +74,18 @@ internal static class TimelineEditing
         if (selected.Count == 0) return false;
         var from = selected.Min(c => c.Start);
         var to = selected.Max(c => c.Start + c.Duration);
+        return RippleDeleteRange(project, from, to);
+    }
+
+    /// <summary>Ripple-remove a timeline interval across all tracks.
+    /// Refuses to alter any locked downstream clip or track.</summary>
+    public static bool RippleDeleteRange(EditorProject project, double from, double to)
+    {
+        from = Quantize(project, from);
+        to = Quantize(project, to);
+        if (!double.IsFinite(from) || !double.IsFinite(to) ||
+            from < 0 || to > project.ActiveSequence.DurationSeconds + .0001)
+            return false;
         if (to - from < Frame(project) * .5) return false;
         if (project.Clips.Any(c => project.LockedTracks[c.TrackIndex] &&
             c.Start + c.Duration > from + 1e-7)) return false;
