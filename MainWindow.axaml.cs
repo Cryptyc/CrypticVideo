@@ -213,6 +213,8 @@ public partial class MainWindow : Window
         _panels["viewer"] = BuildViewerPanel();
         _panels["inspector"] = BuildInspectorPanel();
         Timeline.EffectDropped += OnTimelineEffectDropped;
+        // The hovered-panel maximise shortcut also works on the timeline.
+        TimelinePanel.PointerEntered += (_, _) => _keyboardHoveredPanelKey = "timeline";
         DockAll();
         UpdateEffectsWorkspaceButtons();
         RefreshSequencePicker();
@@ -268,6 +270,10 @@ public partial class MainWindow : Window
             _sourceWindow?.Close();
             _reviewPackageCancellation?.Cancel();
             _reviewWindow?.Close();
+            // Owned timeline must close with the editor. _closing is already
+            // set, so its Closed handler won't attempt to redock UI during
+            // application teardown.
+            _timelineWindow?.Close();
             _deliveryWindow?.CloseForOwner();
             _deliveryWindow = null;
             _compositePlayer.Dispose();
@@ -736,7 +742,14 @@ public partial class MainWindow : Window
 
     private async void MainWindow_Closing(object? sender, WindowClosingEventArgs e)
     {
-        if (_allowClose || !_dirty) return;
+        if (_allowClose || !_dirty)
+        {
+            // Mark the editor as shutting down before Avalonia closes
+            // owned floating windows, so the detached timeline's Closed
+            // handler cannot reattach controls during owner teardown.
+            _closing = true;
+            return;
+        }
         e.Cancel = true;
         if (_closeDialogActive) return;
         _closeDialogActive = true;
@@ -2277,8 +2290,11 @@ public partial class MainWindow : Window
     private void Swap_Click(object? sender, RoutedEventArgs e) { _swapped = !_swapped; DockAll(); MarkDirty(); SetStatus("Media bin and inspector dock positions swapped."); }
     private void ResetLayout_Click(object? sender, RoutedEventArgs e)
     {
+        DockTimeline();
         foreach (var window in _floating.Values.ToArray()) window.Close();
         _swapped = false;
+        _timelineDockHeight = new GridLength(390);
+        EditorRootGrid.RowDefinitions[4].Height = _timelineDockHeight;
         WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(310);
         WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(290);
         DockAll(); MarkDirty(); SetStatus("Workspace layout reset.");
@@ -2352,7 +2368,10 @@ public partial class MainWindow : Window
         SetStatus("Delivery workspace opened. Queue exports and keep editing.");
     }
 
-    private void ViewMenu_Click(object? sender, RoutedEventArgs e) => SetStatus("Use ↗ on each dock to float its panel; close the floating window to dock it again.");
+    private void ViewMenu_Click(object? sender, RoutedEventArgs e) =>
+        SetStatus("Use ↗ on any panel to float it. Use Detach Timeline in the " +
+            "timeline header or Layout toolbar to move the timeline to another monitor; " +
+            "close the floating window to dock it again.");
     private void Help_Click(object? sender, RoutedEventArgs e) => SetStatus("CrypticVideo 0.25 — dedicated audio mixing, track automation, ducking, spectrum and LUFS.");
 
     private void SetPlayButtons()

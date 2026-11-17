@@ -4456,3 +4456,68 @@ previously supported versions (including v18).
 No CI, build workflow or automated build check was added. Windows
 Avalonia compilation and browser/MP4 package workflows should be
 tested locally before merging.
+
+
+## Detachable Timeline Window
+
+CrypticVideo's complete multi-track timeline can now be detached from the
+main editing window, moved to another display and docked back at any time.
+
+- Use **Detach Timeline ↗** in the Layout toolbar, **↗ Detach** in the
+  timeline header, **Workflow → Detach Timeline…**, or the configurable
+  **Ctrl+Alt+Shift+L** shortcut. Once floated, the commands change to
+  **Dock Timeline** / **↙ Dock**.
+- Detaching opens a real, resizable operating-system window headed
+  **CrypticVideo — Timeline · [sequence name]**. Move the title bar onto
+  another monitor, resize or maximise it, and continue editing normally.
+- The *same* timeline control, scroll viewer and editing toolbar are
+  reparented into the floating window. They keep the current selection,
+  zoom, horizontal/vertical scroll, track sizes, snapping, undo/redo,
+  markers, review pins, audio waveforms, thumbnails, and drag-and-drop
+  editing. Play, pause, frame-step and customised keyboard shortcuts
+  still dispatch through the main editor.
+- The empty timeline dock and divider collapse when detached, making
+  extra room for the source/preview/workspace. The main editor retains
+  its preview monitor, media bin, effects and inspector.
+- Click **Dock Timeline** or simply close the floating timeline window
+  to restore the same panel in the original editor. Its previous docked
+  height and divider are restored; the project and playback engine are
+  never recreated or reloaded.
+- **Options → Workspace layouts…** can save the detached or docked
+  state and floating window size as part of a named layout preset.
+  Older workspace presets still load with a docked timeline.
+  The window's screen position is intentionally not persisted so users
+  cannot lose it off-screen after disconnecting a monitor.
+- **Reset** returns the timeline to its normal dock with the standard
+  height. Closing CrypticVideo also closes its floating timeline window
+  without attempting to recreate it while the editor is shutting down.
+
+### Windows manual verification
+1. Import media, place several linked video/audio clips on multiple
+   tracks, select a clip, zoom and scroll, then detach the timeline.
+   The same selected clip, timecode, scroll position, thumbnails,
+   waveforms and monitor playback should remain available.
+2. Move the detached window to a second monitor and resize/maximise
+   it. Use mouse trimming, splitting, ripple edits, clip drag/drop
+   from the media bin/Explorer, snapping, track locks, playback,
+   step-by-frame arrows, and Ctrl+Z / Ctrl+Y. Check that changes
+   update the preview monitor in the main window.
+3. Switch sequences and load a new project while the timeline is
+   detached. Its title, labels and clips must reflect the active
+   sequence, without producing a duplicate timeline instance.
+4. Dock via the floating-window header, via the main Layout toolbar,
+   via the Workflow menu, with Ctrl+Alt+Shift+L, and by closing the
+   floating window. Each route should restore the original dock and
+   splitter, preserving edit/selection/history state.
+5. Save a named workspace layout with a floated timeline and reopen
+   that layout. Save another with the timeline docked. Confirm old
+   saved workspace presets and custom keyboard bindings still load.
+6. Detach while playback is active, change track size or thumbnail
+   preference, and run on-screen review and caption operations.
+   Confirm no stale visual parenting, lost focus, duplicate event
+   callbacks or crashes. Test Reset and application shutdown with
+   a detached timeline, including the unsaved-project confirmation
+   and Cancel path.
+
+No CI, automated build, or GitHub Actions workflow is added. Compile
+and test the Avalonia UI manually on Windows before merging.
