@@ -27,7 +27,9 @@ public sealed record ReviewVersion(
 
 public sealed record ReviewSignoff(
     string Id, string VersionId, string Reviewer, ReviewDecision Decision,
-    string Note, DateTimeOffset CreatedUtc);
+    string Note, DateTimeOffset CreatedUtc,
+    bool PictureChecked = false, bool AudioChecked = false,
+    bool CaptionsChecked = false, bool FeedbackChecked = false);
 
 public static class ReviewRules
 {
@@ -80,7 +82,10 @@ public static class ReviewRules
     public static bool ValidSignoff(ReviewSignoff? signoff) =>
         signoff is not null && Id(signoff.Id) && Id(signoff.VersionId) &&
         Person(signoff.Reviewer) && Enum.IsDefined(signoff.Decision) &&
-        signoff.Note is { Length: <= 2000 } && Utc(signoff.CreatedUtc);
+        signoff.Note is { Length: <= 2000 } && Utc(signoff.CreatedUtc) &&
+        (signoff.Decision != ReviewDecision.Approved ||
+         (signoff.PictureChecked && signoff.AudioChecked &&
+          signoff.CaptionsChecked && signoff.FeedbackChecked));
 
     public static bool ValidCollection(
         IReadOnlyList<ReviewComment>? comments,
