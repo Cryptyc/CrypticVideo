@@ -31,6 +31,7 @@ public partial class MainWindow
             SequencePicker.ItemsSource = _project.Sequences.ToArray();
             SequencePicker.SelectedItem = _project.ActiveSequence;
             ActiveSequenceTitle.Text = _project.ActiveSequence.Name;
+        UpdateTimelineWindowTitle();
         }
         finally { _updatingSequencePicker = false; }
     }
