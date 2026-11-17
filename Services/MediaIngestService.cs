@@ -203,6 +203,19 @@ internal static class MediaIngestService
             throw new IOException("Original source is missing or empty.");
         if(original.IsStillImage)
             throw new InvalidOperationException("Still images don't need frame-rate conforming.");
+        // Re-inspect the actual camera original rather than trusting
+        // metadata from old saved projects, which may lack HDR/rotation tags.
+        if(original.HasVideo)
+        {
+            var inspected=await InspectAsync(source,token);
+            if(inspected.ColourTransfer is "smpte2084" or "arib-std-b67" ||
+                inspected.RotationDegrees%360!=0 ||
+                inspected.PixelFormat.Contains("p10",StringComparison.OrdinalIgnoreCase) ||
+                inspected.PixelFormat.Contains("p12",StringComparison.OrdinalIgnoreCase) ||
+                inspected.PixelFormat.Contains("p16",StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException(
+                    "Source uses HDR, high-bit-depth or rotation metadata. Preserve the original and use proxy editing.");
+        }
         if(original.ColourInfo.Profile is VideoColourSpace.Rec2020Pq or
            VideoColourSpace.Rec2020Hlg ||
            original.ColourInfo.Detected is SourceColourOverride.Rec2020Pq or
