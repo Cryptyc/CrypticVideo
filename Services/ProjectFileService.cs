@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 19;
+    public const int CurrentVersion = 20;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -117,6 +117,8 @@ internal static class ProjectFileService
         MulticamGroupId = c.MulticamGroupId, MulticamAngleId = c.MulticamAngleId,
         TrackIndex = c.TrackIndex, Start = c.Start, Duration = c.Duration,
         SourceIn = c.SourceIn, IsAudio = c.IsAudio,
+        IsAdjustmentLayer = c.IsAdjustmentLayer,
+        AdjustmentStrength = c.AdjustmentStrength,
         SuppressEmbeddedAudio = c.SuppressEmbeddedAudio,
         DialogueCleanup = c.DialogueCleanup.DeepCopy(),
         CaptionWords = c.CaptionWords.ToList(),
@@ -315,6 +317,8 @@ internal static class ProjectFileService
             TrackIndex = item.TrackIndex,
             Start = item.Start, Duration = item.Duration, SourceIn = item.SourceIn,
             IsAudio = item.IsAudio,
+            IsAdjustmentLayer = item.IsAdjustmentLayer,
+            AdjustmentStrength = item.AdjustmentStrength,
             SuppressEmbeddedAudio = item.SuppressEmbeddedAudio,
             DialogueCleanup = item.DialogueCleanup?.DeepCopy() ?? new(),
             CaptionSpeaker = item.CaptionSpeaker ?? "",
@@ -352,7 +356,7 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 18 or CurrentVersion))
+        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 18 or 19 or CurrentVersion))
             throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1–{CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
@@ -511,6 +515,22 @@ internal static class ProjectFileService
                 (clip.MulticamAngleId?.Length ?? 0) > 128 ||
                 !ValidNonnegative(clip.Start) || !ValidPositive(clip.Duration) ||
                 !ValidNonnegative(clip.SourceIn) ||
+                !double.IsFinite(clip.AdjustmentStrength) ||
+                clip.AdjustmentStrength is < 0 or > 1 ||
+                (clip.IsAdjustmentLayer &&
+                    (clip.IsAudio || !string.IsNullOrEmpty(clip.MediaId) ||
+                     clip.Title is not null ||
+                     !string.IsNullOrEmpty(clip.SourceSequenceId) ||
+                     !string.IsNullOrEmpty(clip.MulticamGroupId) ||
+                     clip.TimeRemap is { Enabled: true } ||
+                     clip.Stabilization is { Enabled: true } ||
+                     clip.VideoKey is { Mode: not VideoKeyMode.Off } ||
+                     clip.RotationDegrees != 0 || clip.Zoom != 1 ||
+                     clip.PositionX != 0 || clip.PositionY != 0 ||
+                     clip.VolumeDb != 0 ||
+                     clip.AudioTransition != AudioTransitionKind.None ||
+                     clip.AudioFadeIn != 0 || clip.AudioFadeOut != 0)) ||
+                (!clip.IsAdjustmentLayer && clip.AdjustmentStrength != 1) ||
                 !double.IsFinite(clip.RotationDegrees) || Math.Abs(clip.RotationDegrees) > 180 ||
                 !double.IsFinite(clip.Zoom) || clip.Zoom < 0.25 || clip.Zoom > 4 ||
                 !double.IsFinite(clip.PositionX) || Math.Abs(clip.PositionX) > 960 ||
@@ -612,9 +632,13 @@ internal static class ProjectFileService
                     ClipKeyframeProperty.PositionX => keyframe.Value is >= -960 and <= 960,
                     ClipKeyframeProperty.PositionY => keyframe.Value is >= -540 and <= 540,
                     ClipKeyframeProperty.VolumeDb => keyframe.Value is >= -60 and <= 12,
+                    ClipKeyframeProperty.AdjustmentStrength =>
+                        clip.IsAdjustmentLayer && keyframe.Value is >= 0 and <= 1,
                     _ => false
                 };
                 if (!Enum.IsDefined(keyframe.Property) || !Enum.IsDefined(keyframe.Easing) ||
+                    (clip.IsAdjustmentLayer &&
+                        keyframe.Property != ClipKeyframeProperty.AdjustmentStrength) ||
                     !double.IsFinite(keyframe.Time) ||
                     keyframe.Time < 0 || keyframe.Time > clip.Duration + 1e-6 ||
                     !double.IsFinite(keyframe.Value) || !permitted ||
@@ -802,6 +826,8 @@ internal sealed class ClipEntry
     public double Duration { get; set; }
     public double SourceIn { get; set; }
     public bool IsAudio { get; set; }
+    public bool IsAdjustmentLayer { get; set; }
+    public double AdjustmentStrength { get; set; } = 1;
     public bool SuppressEmbeddedAudio { get; set; }
     public DialogueCleanupSettings? DialogueCleanup { get; set; }
     public List<CaptionWordTiming> CaptionWords { get; set; } = new();

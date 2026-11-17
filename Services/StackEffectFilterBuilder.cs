@@ -11,34 +11,69 @@ internal static class StackEffectFilterBuilder
 {
     private static string N(double value) => ClipEffectFilterBuilder.Number(value);
 
-    public static string Video(IEnumerable<StackEffect>? effects)
+    /// <summary>
+    /// When a filter has animated amount keys, evaluate its true endpoint
+    /// settings on two branches and blend those results by a frame-evaluated
+    /// curve. This works for exposure, blur, saturation, grading and every
+    /// other whitelisted video kind, including filters lacking eval=frame.
+    /// The interpolation is a perceptual crossfade between effect endpoints
+    /// (not always mathematically equal to an intermediate kernel radius).
+    /// </summary>
+    public static string Video(IEnumerable<StackEffect>? effects, int layer = 0)
     {
         var filters = "";
+        var index = 0;
         foreach (var effect in effects ?? Array.Empty<StackEffect>())
         {
             if (!StackEffectRules.IsValid(effect, isAudio: false))
                 throw new ArgumentException("Invalid video effect stack.");
-            if (!effect.Enabled) continue;
-            var a = effect.Amount;
-            filters += effect.Kind switch
+            if (!effect.Enabled) { index++; continue; }
+            if (effect.AmountKeys is not { Count: > 0 } keys)
             {
-                StackEffectKind.Grayscale => ",hue=s=" + N(1 - a),
-                StackEffectKind.Sepia => Sepia(a),
-                StackEffectKind.Blur => a < .001 ? "" : ",gblur=sigma=" + N(a),
-                StackEffectKind.Sharpen => a < .001 ? "" : ",unsharp=5:5:" + N(a),
-                StackEffectKind.Exposure => Math.Abs(a) < 1e-6 ? "" :
-                    ",exposure=exposure=" + N(a),
-                StackEffectKind.Contrast => ",eq=contrast=" + N(a),
-                StackEffectKind.Saturation => ",eq=saturation=" + N(a),
-                StackEffectKind.Gamma => ",eq=gamma=" + N(a),
-                StackEffectKind.Vibrance => Math.Abs(a) < 1e-6 ? "" :
-                    ",vibrance=intensity=" + N(a),
-                StackEffectKind.ColourLook => Look(effect.Grade!, a),
-                _ => ""
-            };
+                filters += StaticVideo(effect, effect.Amount);
+                index++;
+                continue;
+            }
+            var minimum = keys.Min(k => k.Amount);
+            var maximum = keys.Max(k => k.Amount);
+            if (maximum - minimum < 1e-6)
+            {
+                filters += StaticVideo(effect, minimum);
+                index++;
+                continue;
+            }
+            var name = layer + "_" + index;
+            var low = StaticVideo(effect, minimum);
+            var high = StaticVideo(effect, maximum);
+            var position = StackEffectAutomation.Curve(effect, "T");
+            var fraction = $"(({position}-{N(minimum)})/{N(maximum - minimum)})";
+            filters += $",split=2[fxLow{name}][fxHigh{name}];" +
+                $"[fxLow{name}]null{low}[fxLowReady{name}];" +
+                $"[fxHigh{name}]null{high}[fxHighReady{name}];" +
+                $"[fxLowReady{name}][fxHighReady{name}]" +
+                $"blend=all_expr='A*(1-({fraction}))+B*({fraction})'[fxMixed{name}];" +
+                $"[fxMixed{name}]null";
+            index++;
         }
         return filters;
     }
+
+    private static string StaticVideo(StackEffect effect, double a) => effect.Kind switch
+    {
+        StackEffectKind.Grayscale => ",hue=s=" + N(1 - a),
+        StackEffectKind.Sepia => Sepia(a),
+        StackEffectKind.Blur => a < .001 ? "" : ",gblur=sigma=" + N(a),
+        StackEffectKind.Sharpen => a < .001 ? "" : ",unsharp=5:5:" + N(a),
+        StackEffectKind.Exposure => Math.Abs(a) < 1e-6 ? "" :
+            ",exposure=exposure=" + N(a),
+        StackEffectKind.Contrast => ",eq=contrast=" + N(a),
+        StackEffectKind.Saturation => ",eq=saturation=" + N(a),
+        StackEffectKind.Gamma => ",eq=gamma=" + N(a),
+        StackEffectKind.Vibrance => Math.Abs(a) < 1e-6 ? "" :
+            ",vibrance=intensity=" + N(a),
+        StackEffectKind.ColourLook => Look(effect.Grade!, a),
+        _ => ""
+    };
 
     private static string Sepia(double strength)
     {

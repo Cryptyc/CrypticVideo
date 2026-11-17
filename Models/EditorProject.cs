@@ -158,7 +158,8 @@ public sealed record ClipEffects(
     IReadOnlyList<StackEffect>? EffectStack = null,
     IReadOnlyList<ClipMask>? Masks = null,
     VideoKeySettings? Key = null,
-    DialogueCleanupSettings? DialogueCleanup = null)
+    DialogueCleanupSettings? DialogueCleanup = null,
+    double AdjustmentStrength = 1)
 {
     public bool HasVideoTransform => Math.Abs(RotationDegrees) > 0.0001 ||
                                      Math.Abs(Zoom - 1) > 0.0001 ||
@@ -231,7 +232,8 @@ public enum ClipKeyframeProperty
     Zoom,
     PositionX,
     PositionY,
-    VolumeDb
+    VolumeDb,
+    AdjustmentStrength
 }
 
 public enum VideoTransitionKind
@@ -357,6 +359,11 @@ public sealed class TimelineClip
     }
 
     public bool IsAudio { get; init; }
+    /// <summary>Timeline-local, transparent post-composite effect carrier.
+    /// Adjustment layers have no media/title/sequence source and render
+    /// over already composited lower tracks, never as an input decoder.</summary>
+    public bool IsAdjustmentLayer { get; init; }
+    public double AdjustmentStrength { get; set; } = 1;
     /// <summary>When a video's soundtrack has been detached into an
     /// independently movable audio clip, prevent its embedded stream from
     /// playing a second time. This persists even if the audio clip moves
@@ -420,7 +427,8 @@ public sealed class TimelineClip
             EffectValue(ClipKeyframeProperty.VolumeDb, clipTime),
             EffectPreset, Math.Clamp(opacity, 0, 1), Grade,
             EffectStack.ToArray(), Masks.Select(m => m.DeepCopy()).ToArray(),
-            VideoKey, DialogueCleanup.DeepCopy());
+            VideoKey, DialogueCleanup.DeepCopy(),
+            EffectValue(ClipKeyframeProperty.AdjustmentStrength, clipTime));
     }
 
     public void SetKeyframe(ClipKeyframeProperty property, double time, double value,
@@ -469,7 +477,7 @@ public sealed class TimelineClip
     public ClipEffects GetEffects() => new(RotationDegrees, Zoom, PositionX, PositionY,
         VolumeDb, EffectPreset, Opacity, Grade, EffectStack.ToArray(),
         Masks.Select(m => m.DeepCopy()).ToArray(), VideoKey,
-        DialogueCleanup.DeepCopy());
+        DialogueCleanup.DeepCopy(), AdjustmentStrength);
 
     public void ResetEffects()
     {
@@ -479,6 +487,7 @@ public sealed class TimelineClip
         PositionY = 0;
         VolumeDb = 0;
         DialogueCleanup = new();
+        AdjustmentStrength = 1;
         EffectPreset = ClipEffectPreset.None;
         Opacity = 1;
         Grade = new();
@@ -503,6 +512,8 @@ public sealed class TimelineClip
             TrackIndex = TrackIndex,
             Start = start, Duration = duration, SourceIn = sourceIn,
             TimeRemap = TimeRemap.DeepCopy(), IsAudio = IsAudio,
+            IsAdjustmentLayer = IsAdjustmentLayer,
+            AdjustmentStrength = AdjustmentStrength,
             SuppressEmbeddedAudio = SuppressEmbeddedAudio,
             LinkGroupId = LinkGroupId,
             MulticamGroupId = MulticamGroupId, MulticamAngleId = MulticamAngleId,
@@ -547,6 +558,9 @@ public sealed class TimelineClip
             .OrderBy(k => k.Time).ToArray();
         Keyframes.Clear();
         Keyframes.AddRange(rebased);
+        for (var i = 0; i < EffectStack.Count; i++)
+            EffectStack[i] = StackEffectAutomation.Rebase(
+                EffectStack[i], from, Math.Max(0, to - from));
         for (var i = 0; i < Masks.Count; i++)
             Masks[i] = Masks[i].Crop(from, to);
     }
@@ -939,6 +953,29 @@ public sealed class EditorProject
             },
             TrackIndex = track, Start = Math.Max(0, start ?? last),
             Duration = 5, Title = graphic
+        };
+        Clips.Add(clip);
+        return clip;
+    }
+
+    /// <summary>Add an ordinary draggable/trimmed/splittable video-track
+    /// adjustment clip above underlying footage. Its source is transparent;
+    /// only its grade, stack, masks, fades and strength affect the composite.</summary>
+    public TimelineClip AddAdjustmentLayer(int track = 0, double? start = null,
+        double duration = 10)
+    {
+        if (!IsVideoTrack(track) || LockedTracks[track])
+            throw new InvalidOperationException(
+                "Choose an unlocked video track for the adjustment layer.");
+        if (!double.IsFinite(duration) || duration <= 0 || duration > 24 * 3600)
+            throw new ArgumentOutOfRangeException(nameof(duration));
+        var at = Math.Round(Math.Max(0, start ?? PlayheadSeconds) * FrameRate) /
+            (double)FrameRate;
+        var clip = new TimelineClip
+        {
+            Name = "Adjustment Layer", TrackIndex = track, Start = at,
+            Duration = Math.Round(Math.Max(duration, 1d / FrameRate) * FrameRate) /
+                FrameRate, IsAdjustmentLayer = true
         };
         Clips.Add(clip);
         return clip;

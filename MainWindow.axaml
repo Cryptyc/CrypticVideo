@@ -42,6 +42,8 @@
               <MenuItem Header="Precise trim…" Click="PreciseTrim_Click"/>
               <MenuItem Header="AI-Assisted Editing…" Click="SmartEditing_Click"/>
       <MenuItem Header="Dialogue Cleanup…" Click="DialogueCleanup_Click"/>
+              <MenuItem Header="Add Adjustment Layer…" Click="AddAdjustmentLayer_Click"/>
+              <MenuItem Header="Effect Presets…" Click="EffectPresets_Click"/>
               <MenuItem Header="Split at playhead" Click="Split_Click"/>
               <MenuItem Header="Delete selected" Click="Delete_Click"/>
               <MenuItem Header="Ripple delete" Click="RippleDelete_Click"/>
@@ -60,6 +62,7 @@
           <Menu Background="Transparent" VerticalAlignment="Center">
             <MenuItem Header="Workflow">
               <MenuItem Header="Source / Record monitor…" Click="SourceRecord_Click"/>
+              <MenuItem Header="Adjustment Layers &amp; Presets…" Click="EffectPresets_Click"/>
               <MenuItem x:Name="TimelineWindowMenuItem" Header="Detach Timeline…" Click="ToggleTimelineWindow_Click"/>
               <MenuItem Header="Review &amp; Collaboration…" Click="Review_Click"/>
               <Separator/>
@@ -212,6 +215,10 @@
             <Button Content="Undo" Click="Undo_Click"/>
             <Button Content="Redo" Click="Redo_Click"/>
             <Button x:Name="SnapToggleButton" Content="Snap: On" Click="ToggleSnapping_Click"/>
+            <Button Content="+ Adjustment" Click="AddAdjustmentLayer_Click"
+                    ToolTip.Tip="Create an adjustment layer on a video track above selected footage"/>
+            <Button Content="Presets" Click="EffectPresets_Click"
+                    ToolTip.Tip="Save, search, import, export or apply reusable effect recipes"/>
             <Button Content="Split" Click="Split_Click"/>
             <Button Content="Ripple" Click="RippleDelete_Click"/>
             <Button Content="Marker" Click="ToggleMarker_Click"/>

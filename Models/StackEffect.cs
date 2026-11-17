@@ -14,9 +14,13 @@ public enum StackEffectKind
 /// Id is stable across edits, undo, copy/split and project save/load.
 /// A colour-look instance carries its own grade, independent of the base grade.
 /// </summary>
+public sealed record StackAmountKeyframe(
+    double Time, double Amount, KeyframeEasing Easing = KeyframeEasing.Linear);
+
 public sealed record StackEffect(
     string Id, StackEffectKind Kind, double Amount, bool Enabled = true,
-    ColorGrade? Grade = null);
+    ColorGrade? Grade = null,
+    IReadOnlyList<StackAmountKeyframe>? AmountKeys = null);
 
 /// <summary>Single source for slider limits, initial settings and validation.</summary>
 internal static class StackEffectRules
@@ -86,6 +90,18 @@ internal static class StackEffectRules
             return false;
         var (min, max, _, _) = Range(effect.Kind);
         if (effect.Amount < min || effect.Amount > max) return false;
+        if (effect.AmountKeys is { } keys)
+        {
+            if (keys.Count > 64 ||
+                keys.Any(k => k is null ||
+                    !double.IsFinite(k.Time) || k.Time < 0 ||
+                    k.Time > 24 * 3600 || !double.IsFinite(k.Amount) ||
+                    k.Amount < min || k.Amount > max ||
+                    !Enum.IsDefined(k.Easing)) ||
+                keys.Zip(keys.Skip(1)).Any(pair =>
+                    pair.Second.Time - pair.First.Time < 1e-5))
+                return false;
+        }
         return effect.Kind == StackEffectKind.ColourLook
             ? ColorGrade.IsValid(effect.Grade)
             : effect.Grade is null;

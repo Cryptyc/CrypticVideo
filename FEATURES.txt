@@ -4521,3 +4521,132 @@ main editing window, moved to another display and docked back at any time.
 
 No CI, automated build, or GitHub Actions workflow is added. Compile
 and test the Avalonia UI manually on Windows before merging.
+
+
+## Adjustment Layers & Reusable Effect Presets
+
+CrypticVideo can place transparent, source-free **Adjustment Layer**
+clips on video tracks. The clip processes the already composited picture
+on tracks beneath it, instead of changing every individual source.
+
+### 1. Adjustment layer timeline workflow
+- Create via **Edit → Add Adjustment Layer…** or **+ Adjustment** in
+  the timeline toolbar. A purple **ADJUSTMENT** clip is added to an
+  unlocked video track above the selected clip (or the topmost video
+  track when nothing is selected), starting at the playhead.
+- Move, trim, split, ripple, duplicate, copy/paste or delete the layer
+  using the ordinary timeline editing tools. Locking, snapping and
+  per-sequence undo/redo use the normal timeline state snapshots.
+- No fake media file is imported, no extra decoder is opened, and the
+  audio tracks are untouched.
+
+### 2. Post-composite video effects
+- The layer's base style, colour grade, ordered video-effect stack,
+  opacity, existing video fades and manually authored masks operate
+  on the composited picture below it. Multiple adjustment layers
+  process sequentially in track order; a higher layer can process the
+  output of a lower layer.
+- Geometry, source remapping, video keying and stabilisation are not
+  adjustment-layer operations; ordinary footage clips retain those
+  controls. Edit only the appearance/strength and optionally restrict
+  the effect to a spatial mask.
+- The editor does **not** apply visual adjustments to audio.
+- The existing FFmpeg graph uses a split/processed/alpha-overlay
+  operation on the underlying composite. It is not a second video
+  track made from a solid-colour media asset.
+
+### 3. Keyframed adjustments and individual effect amounts
+- Choose **Adjustment strength** in the keyframe editor, or use the
+  strength slider in the Inspector. Set 0 for no adjustment, 1 for
+  the full effect, and place frame-aligned points with linear/eased/
+  hold interpolation.
+- Every ordered video-filter instance has its own **◆ Set amount key**
+  / **− Remove key** buttons. Once a filter has amount keys, moving
+  its parameter slider writes a key at the playhead. This works for
+  exposure, contrast, saturation, blur, sharpening, colour looks and
+  other whitelisted visual filter amounts.
+- FFmpeg interpolates between the two keyed endpoint appearances
+  with a frame-evaluated blend. This is exact for linear colour
+  transforms and a *visual crossfade* for filters with non-linear
+  kernels (e.g. blur radius). Curves remain editable and are
+  correctly rebased when clips are split or preview is windowed.
+
+### 4. Capture and reuse effect looks
+- Open **Edit → Effect Presets…**, **Workflow → Adjustment Layers &
+  Presets…**, the **Presets** button on the timeline, or the ordered
+  effect-stack Inspector's **Browse / save reusable effect presets…**
+  button.
+- Save a selected footage or adjustment clip's base style, colour
+  grade, ordered filter instances (including amount keyframes),
+  manually authored masks, opacity and adjustment strength as a named
+  preset in a category.
+- Applying a preset creates new effect and mask IDs and replaces the
+  target clip's visual stack/grade/masks. It does not move/trim clips,
+  change source media, or clear existing transform keyframes.
+  Presets are user-global, but applied looks are embedded in the
+  project and survive project transfer.
+- Presets referencing local LUTs still require the relevant LUT file
+  to be available on the receiving computer.
+
+### 5. Professional preset library manager
+- Six starter looks: Clean Natural, Cinematic Contrast, Warm Skin
+  Tones, Cool Documentary, Soft Vintage and Vivid Punch.
+- Search by name/category/effect, filter by category, duplicate or
+  delete presets, export/import individual **.crypticfx** recipes,
+  and explicitly restore the starter library after confirmation.
+- Presets are stored under local application data. Imports are
+  bounded, schema-validated against approved filter types and amount
+  limits, and never inject raw FFmpeg filter commands. Saves are
+  transactional with temporary files.
+- Saved workspace and project files are unchanged by modifying the
+  global preset library until a user explicitly applies a preset.
+
+### 6. Consistent nested, cached-preview and exported results
+- A single graph builder is shared by full exports, nested sequences,
+  frame-accurate playback slices, proxies and still/preview cache
+  rendering. Source-free adjustment clips are omitted from the
+  FFmpeg media input list, and audio/video input numbering remains
+  aligned. Nested graph output labels are namespaced to avoid
+  collisions with duplicate effect instances.
+- The established software FFmpeg compositor handles adjustment
+  layers. GPU-accelerated encoding remains available independently,
+  while GPU compositing falls back for adjustment-layer sequences;
+  the GPU-native rendering engine itself is unchanged.
+- Project format **v20** persists the new clip type, strength and
+  effect-instance amount keyframes. Older supported project
+  versions, including v19, still open with ordinary clips and
+  preexisting effect settings unaffected.
+- No CI, automated build checks or GitHub Actions workflows are
+  included in this implementation.
+
+### Suggested Windows regression checks
+1. Create an adjustment layer on V1/V2/V3 above multiple clips,
+   move/trim/split/ripple/duplicate it, lock its track and confirm
+   ordinary footage on the upper tracks remains unaffected.
+2. Stack exposure, saturation, sharpen, blur and a colour look;
+   change effect order, enable/disable filters and masks, then
+   compare preview against a short CPU and GPU-encoded export.
+3. Keyframe adjustment strength 0→1, then separately keyframe
+   saturation and blur amounts with EaseIn, Hold and Linear.
+   Scrub inside/outside the layer and through the exact split/trim
+   boundary; compare still frames with full video export.
+4. Add masks including feather/inversion/tracked points; test
+   overlapping adjustment clips and a nested sequence containing
+   adjustments. Ensure parent layers do not edit child source
+   footage and no FFmpeg input-label errors occur.
+5. Save, close and reopen a v20 project. Undo/redo effect changes,
+   split/copy/paste, preset apply and layer creation. Open an
+   older v19 project to verify backwards compatibility.
+6. Save a preset with multiple duplicated effects and amount
+   keyframes, search/category-filter, duplicate it, apply it to
+   footage and a shorter adjustment layer, export/import
+   .crypticfx and restore starter presets. Confirm presets with
+   invalid/malformed filters cannot be imported.
+7. Preview complex sequences with proxies, image clips, linked
+   audio and more than one adjustment. Check normal audio
+   export is unaffected, the software compositor fallback is
+   selected, hardware video encoding is still available, and
+   the GPU-native architecture has not changed.
+
+The Windows/Avalonia build and FFmpeg integration tests must be run
+locally before merging.

@@ -18,7 +18,8 @@ internal sealed record RenderClip(
     RenderSequence? NestedSequence = null,
     double MaskLocalStart = 0, ClipTimeRemap? Remap = null,
     MediaColourInfo? ColourInfo = null,
-    string? CaptionText = null, string CaptionGroupId = "")
+    string? CaptionText = null, string CaptionGroupId = "",
+    bool IsAdjustmentLayer = false)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
 }
@@ -128,7 +129,19 @@ internal static class TimelineRenderService
                 string source;
                 bool still;
                 bool hasAudio;
-                if (!string.IsNullOrEmpty(clip.SourceSequenceId))
+                if (clip.IsAdjustmentLayer)
+                {
+                    if (clip.IsAudio || clip.MediaId.Length != 0 ||
+                        clip.Title is not null ||
+                        !string.IsNullOrEmpty(clip.SourceSequenceId) ||
+                        clip.TimeRemap.Enabled)
+                        throw new InvalidOperationException(
+                            "Adjustment layers must be video-track, source-free effect carriers.");
+                    source = "";
+                    still = false;
+                    hasAudio = false;
+                }
+                else if (!string.IsNullOrEmpty(clip.SourceSequenceId))
                 {
                     var child = project.Sequences.FirstOrDefault(seq =>
                         seq.Id == clip.SourceSequenceId) ??
@@ -220,6 +233,7 @@ internal static class TimelineRenderService
                     CaptionText: clip.Title?.Layout == TitleLayout.Caption
                         ? clip.Title.Text : null,
                     CaptionGroupId: clip.CaptionGroupId,
+                    IsAdjustmentLayer: clip.IsAdjustmentLayer,
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
                             Detected: project.ColourSettings.WorkingSpace switch
@@ -427,27 +441,50 @@ internal static class TimelineRenderService
         if (cudaCompositing && VideoColourManagement.Hdr(working))
             throw new InvalidOperationException(
                 "10-bit HDR compositing uses the high precision software pipeline.");
+        // Source-free adjustment clips never consume an FFmpeg input, but
+        // all media/video/audio tags must use the same compact numbering.
+        var sourceIndices = new int[sequence.Clips.Count];
+        var sourceCount = 0;
+        for (var i = 0; i < sequence.Clips.Count; i++)
+        {
+            sourceIndices[i] = sourceCount;
+            if (!sequence.Clips[i].IsAdjustmentLayer) sourceCount++;
+        }
         if (includeVideo)
         {
         output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds}," +
             (cudaCompositing ? "format=yuv420p,hwupload[base0];" :
                 VideoColourManagement.CompositorBase(working)));
 
-        // Lower video tracks behind upper video tracks. Later clips on the same
-        // track are drawn after earlier clips, matching the preview priority.
-        var sorted = sequence.Clips.Select((clip, index) => (clip, index))
+        // Lower video tracks behind upper tracks; adjustment clips process
+        // the already composited layers *at their point in this ordering*.
+        var sorted = sequence.Clips.Select((clip, index) =>
+            (clip, index: sourceIndices[index], originalIndex: index))
             .Where(item => !item.clip.IsAudio &&
                 (sequence.Tracks is null ||
                  item.clip.TrackIndex >= sequence.Tracks.Count ||
                  sequence.Tracks[item.clip.TrackIndex].Visible))
             .OrderByDescending(item => item.clip.TrackIndex)
+            .ThenBy(item => item.clip.IsAdjustmentLayer ? 1 : 0)
             .ThenBy(item => item.clip.Start)
-            .ThenBy(item => item.index)
+            .ThenBy(item => item.originalIndex)
             .ToArray();
 
         for (var layer = 0; layer < sorted.Length; layer++)
         {
-            var (clip, index) = sorted[layer];
+            var (clip, index, _) = sorted[layer];
+            if (clip.IsAdjustmentLayer)
+            {
+                if (cudaCompositing)
+                    throw new InvalidOperationException(
+                        "Adjustment layer compositing uses the established software FFmpeg path.");
+                var trackOpacityForLayer = sequence.Tracks is { } definitions &&
+                    clip.TrackIndex >= 0 && clip.TrackIndex < definitions.Count
+                        ? definitions[clip.TrackIndex].Opacity : 1;
+                output.Append(AdjustmentLayerFilterBuilder.Build(
+                    clip, layer, trackOpacityForLayer));
+                continue;
+            }
             var frames = clip.Keyframes;
             var angle = ClipEffectFilterBuilder.Curve(clip.Effects, frames,
                 ClipKeyframeProperty.Rotation);
@@ -478,7 +515,7 @@ internal static class TimelineRenderService
             output.Append(ClipEffectFilterBuilder.ColourGrade(clip.Effects.Grade));
             // The new ordered stack runs after legacy style/base grade and
             // before transforms/compositing, preserving effect order.
-            output.Append(StackEffectFilterBuilder.Video(clip.Effects.EffectStack));
+            output.Append(StackEffectFilterBuilder.Video(clip.Effects.EffectStack, layer));
             if (effectsMasks.Length > 0)
             {
                 output.Append(ClipMaskFilterBuilder.Video(effectsMasks, clip.MaskLocalStart));
@@ -548,7 +585,8 @@ internal static class TimelineRenderService
         {
             // Linked video/audio clips contribute only the linked audio clip.
             // Every other audio-bearing source feeds its assigned track bus.
-            var audio = sequence.Clips.Select((clip, index) => (clip, index))
+            var audio = sequence.Clips.Select((clip, i) =>
+                (clip, index: sourceIndices[i]))
                 .Where(item => item.clip.HasAudio && (
                     item.clip.IsAudio ||
                     string.IsNullOrEmpty(item.clip.LinkGroupId) ||

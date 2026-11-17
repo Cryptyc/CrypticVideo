@@ -181,6 +181,12 @@ internal static class TimelinePreviewGraph
                 SourceIn = nested is not null || original.IsStillImage
                     ? 0 : original.TimeRemap.SourceAt(original.SourceIn, skipped),
                 Remap = original.TimeRemap.Slice(skipped).DeepCopy(),
+                Effects = original.Effects with
+                {
+                    EffectStack = original.Effects.EffectStack?.Select(e =>
+                        StackEffectAutomation.Rebase(e, skipped, length,
+                            sequence.FramesPerSecond)).ToArray()
+                },
                 NestedSequence = nested,
                 Duration = length,
                 HasAudio = audioFromVideo,

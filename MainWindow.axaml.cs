@@ -274,7 +274,8 @@ public partial class MainWindow : Window
             // set, so its Closed handler won't attempt to redock UI during
             // application teardown.
             _timelineWindow?.Close();
-            _deliveryWindow?.CloseForOwner();
+            _effectPresetsWindow?.Close();
+        _deliveryWindow?.CloseForOwner();
             _deliveryWindow = null;
             _compositePlayer.Dispose();
             _renderCacheDebounce.Stop();
@@ -1287,20 +1288,23 @@ public partial class MainWindow : Window
         body.Children.Add(BuildTimeRemapPanel());
 
         _videoEffectsSection = new StackPanel { Spacing = 10 };
-        _videoEffectsSection.Children.Add(SectionTitle("VIDEO TRANSFORM"));
-        _videoEffectsSection.Children.Add(BuildEffectControl("Rotation", -180, 180, 0, "°",
+        _videoTransformSection = new StackPanel { Spacing = 10 };
+        _videoTransformSection.Children.Add(SectionTitle("VIDEO TRANSFORM"));
+        _videoTransformSection.Children.Add(BuildEffectControl("Rotation", -180, 180, 0, "°",
             (c, v) => c.RotationDegrees = v, out _rotationSlider, out _rotationValue));
-        _videoEffectsSection.Children.Add(BuildEffectControl("Zoom", 0.25, 4, 1, "×",
+        _videoTransformSection.Children.Add(BuildEffectControl("Zoom", 0.25, 4, 1, "×",
             (c, v) => c.Zoom = v, out _zoomSlider, out _zoomValue));
-        _videoEffectsSection.Children.Add(BuildEffectControl("Position X", -960, 960, 0, "px",
+        _videoTransformSection.Children.Add(BuildEffectControl("Position X", -960, 960, 0, "px",
             (c, v) => c.PositionX = v, out _positionXSlider, out _positionXValue));
-        _videoEffectsSection.Children.Add(BuildEffectControl("Position Y", -540, 540, 0, "px",
+        _videoTransformSection.Children.Add(BuildEffectControl("Position Y", -540, 540, 0, "px",
             (c, v) => c.PositionY = v, out _positionYSlider, out _positionYValue));
+        _videoEffectsSection.Children.Add(_videoTransformSection);
         _videoEffectsSection.Children.Add(SectionTitle("BASE VIDEO EFFECTS (LEGACY)"));
         _effectPresetPicker = BuildEffectPicker("Base style", Enum.GetNames<ClipEffectPreset>(),
             (clip, index) => clip.EffectPreset = (ClipEffectPreset)index);
         _videoEffectsSection.Children.Add(_effectPresetPicker);
         _videoEffectsSection.Children.Add(BuildColorGradePanel());
+        _videoEffectsSection.Children.Add(BuildAdjustmentStrengthPanel());
         _videoEffectsSection.Children.Add(BuildEffectControl("Opacity", 0, 1, 1, "×",
             (c, v) => c.Opacity = v, out _opacitySlider, out _opacityValue));
         _videoEffectsSection.Children.Add(SectionTitle("VIDEO TRANSITIONS"));
@@ -1334,7 +1338,11 @@ public partial class MainWindow : Window
         animation.Children.Add(SectionTitle("ANIMATION KEYFRAMES"));
         _keyframePropertyPicker = new ComboBox
         {
-            ItemsSource = new[] { "Rotation", "Zoom", "Position X", "Position Y", "Volume" },
+            ItemsSource = new[]
+            {
+                "Rotation", "Zoom", "Position X", "Position Y",
+                "Volume", "Adjustment strength"
+            },
             SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch
         };
         _keyframePropertyPicker.SelectionChanged += (_, _) =>
@@ -1742,6 +1750,7 @@ public partial class MainWindow : Window
         "Position X" => ClipKeyframeProperty.PositionX,
         "Position Y" => ClipKeyframeProperty.PositionY,
         "Volume" => ClipKeyframeProperty.VolumeDb,
+        "Adjustment strength" => ClipKeyframeProperty.AdjustmentStrength,
         _ => null
     };
 
@@ -1750,7 +1759,7 @@ public partial class MainWindow : Window
             _project.FrameRate, 0, clip.Duration);
 
     private ClipKeyframeProperty ActiveKeyframeProperty() =>
-        (ClipKeyframeProperty)Math.Clamp(_keyframePropertyPicker?.SelectedIndex ?? 0, 0, 4);
+        (ClipKeyframeProperty)Math.Clamp(_keyframePropertyPicker?.SelectedIndex ?? 0, 0, 5);
 
     private void AddKeyframeAtPlayhead()
     {
@@ -1762,6 +1771,13 @@ public partial class MainWindow : Window
             return;
         }
         var property = ActiveKeyframeProperty();
+        if (clip.IsAdjustmentLayer !=
+            (property == ClipKeyframeProperty.AdjustmentStrength))
+        {
+            SetStatus("Adjustment layers animate Adjustment strength. " +
+                "Other clips use the ordinary transform or audio keyframes.");
+            return;
+        }
         var time = ClipRelativeTime(clip);
         var value = clip.EffectValue(property, time);
         BeginEdit();
@@ -1984,6 +2000,10 @@ public partial class MainWindow : Window
             _titleEffectsSection.IsVisible = clip?.Title is not null;
         if (_videoEffectsSection is not null)
             _videoEffectsSection.IsVisible = clip is { IsAudio: false };
+        if (_videoTransformSection is not null)
+            _videoTransformSection.IsVisible = clip?.IsAdjustmentLayer != true;
+        if (_adjustmentStrengthPanel is not null)
+            _adjustmentStrengthPanel.IsVisible = clip?.IsAdjustmentLayer == true;
         if (_audioEffectsSection is not null)
             _audioEffectsSection.IsVisible = clip is not null &&
             (clip.IsAudio || (asset?.HasAudio ?? false));
@@ -1995,7 +2015,15 @@ public partial class MainWindow : Window
         // even when no clip is selected. Only the editing controls should
         // become disabled (a disabled parent dims all descendants).
         if (_keyframePropertyPicker is not null)
+        {
             _keyframePropertyPicker.IsEnabled = clip is not null;
+            if (clip?.IsAdjustmentLayer == true &&
+                _keyframePropertyPicker.SelectedIndex != 5)
+                _keyframePropertyPicker.SelectedIndex = 5;
+            else if (clip?.IsAdjustmentLayer != true &&
+                _keyframePropertyPicker.SelectedIndex == 5)
+                _keyframePropertyPicker.SelectedIndex = 0;
+        }
         if (_keyframePreviousButton is not null)
             _keyframePreviousButton.IsEnabled = clip is not null;
         if (_keyframeNextButton is not null)
@@ -2040,6 +2068,8 @@ public partial class MainWindow : Window
             SetEffectValue(_positionYSlider, _positionYValue, values?.PositionY ?? 0);
             SetEffectValue(_volumeSlider, _volumeValue, values?.VolumeDb ?? 0);
             SetEffectValue(_opacitySlider, _opacityValue, clip?.Opacity ?? 1);
+            SetEffectValue(_adjustmentStrengthSlider, _adjustmentStrengthValue,
+                values?.AdjustmentStrength ?? 1);
             // Draggable transition handles can exceed the old fixed 3-second
             // preset range, so the property sliders must show their real value.
             var maxFade = Math.Max(3, clip?.Duration ?? 3);

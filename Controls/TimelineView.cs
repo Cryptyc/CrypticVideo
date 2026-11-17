@@ -232,7 +232,8 @@ public partial class TimelineView : Control
                 var w = Math.Max(2, clip.Duration * Pps);
                 var rect = new Rect(x, y, w, TrackHeight - 14);
                 var nested = !string.IsNullOrEmpty(clip.SourceSequenceId);
-                context.DrawRectangle(nested ? Brush.Parse("#465A82") :
+                context.DrawRectangle(clip.IsAdjustmentLayer ?
+                        Brush.Parse("#725194") : nested ? Brush.Parse("#465A82") :
                         clip.IsAudio ? _green : _blue,
                     _selected.Contains(clip.Id) ? new Pen(_selectionBrush, 2) : new Pen(_border), rect, 5, 5);
 
@@ -325,7 +326,10 @@ public partial class TimelineView : Control
 
                 if (w > 42)
                 {
-                    var label = nested ? "▣  " +
+                    var label = clip.IsAdjustmentLayer ? "◆  ADJUSTMENT  " +
+                            (clip.EffectStack.Count > 0
+                                ? clip.EffectStack.Count + " FX" : "BASE LOOK") :
+                        nested ? "▣  " +
                         (Project.Sequences.FirstOrDefault(seq =>
                             seq.Id == clip.SourceSequenceId)?.Name ?? clip.Name) :
                         clip.Title is { } graphic
