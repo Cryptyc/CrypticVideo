@@ -87,8 +87,17 @@ internal static class MediaIngestService
             issues.Add("HDR footage: preserve source bit depth and colour metadata.");
         if(asset.ColourInfo.BitDepth>8)
             issues.Add("High-bit-depth footage needs a colour-preserving workflow.");
-        if(asset.HasAudio && asset.HasVideo)
-            issues.Add("Check audio timestamps on long screen or phone recordings.");
+        if (asset.HasVideo && asset.NominalFramesPerSecond > 0 &&
+            asset.FramesPerSecond > 0 &&
+            Math.Abs(asset.NominalFramesPerSecond-asset.FramesPerSecond) /
+                asset.NominalFramesPerSecond > .012)
+            issues.Add("Nominal and average frame rate differ; inspect for VFR timestamps.");
+        if (asset.HasAudio && asset.AudioSampleRate is > 0 and not 48000)
+            issues.Add("Non-48 kHz audio: resampling may improve sync compatibility.");
+        if (asset.HasVideo && asset.RotationDegrees % 360 != 0)
+            issues.Add("Rotation metadata present; verify the orientation on export.");
+        if (asset.HasVideo && asset.VideoCodec is "av1" or "vp9")
+            issues.Add("Advanced video codec may require a playback proxy.");
         return issues;
     }
 
@@ -101,7 +110,7 @@ internal static class MediaIngestService
             "-v","error","-select_streams","v:0,a:0",
             "-read_intervals","%+8","-show_streams","-show_format",
             "-show_frames","-show_entries",
-            "stream=index,codec_type,codec_name,pix_fmt,width,height,avg_frame_rate,r_frame_rate,sample_rate,channel_layout,color_primaries,color_transfer:stream_tags=rotate,timecode:stream_side_data=rotation:format=format_name,duration:format_tags=timecode:frame=best_effort_timestamp_time",
+            "stream=index,codec_type,codec_name,pix_fmt,width,height,avg_frame_rate,r_frame_rate,sample_rate,channel_layout,color_primaries,color_transfer:stream_tags=rotate,timecode:stream_side_data=rotation:format=format_name,duration:format_tags=timecode:frame=media_type,best_effort_timestamp_time",
             "-of","json",path
         };
         // ffprobe does not accept multiple stream specifiers in one
@@ -318,7 +327,15 @@ internal static class MediaIngestService
             DurationSeconds=probed.DurationSeconds,HasVideo=probed.HasVideo,
             HasAudio=probed.HasAudio,Width=probed.Width,Height=probed.Height,
             FramesPerSecond=probed.FramesPerSecond,
-            ColourInfo=probed.ColourInfo,
+            NominalFramesPerSecond=probed.NominalFramesPerSecond,
+            VideoCodec=probed.VideoCodec, AudioCodec=probed.AudioCodec,
+            PixelFormat=probed.PixelFormat,
+            AudioSampleRate=probed.AudioSampleRate,
+            AudioChannelLayout=probed.AudioChannelLayout,
+            RotationDegrees=probed.RotationDegrees,
+            SourceTimecode=probed.SourceTimecode,
+            ColourInfo=probed.ColourInfo with
+                { Override=previous.ColourInfo.Override },
             BinId=previous.BinId,Tags=previous.Tags,Rating=previous.Rating,
             Notes=previous.Notes
         };
