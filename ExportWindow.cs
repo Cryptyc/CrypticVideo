@@ -593,7 +593,7 @@ internal sealed class ExportWindow : Window
                     var qc = await ExportQualityControlService.AnalyseAsync(
                         destination, new ExportQcOptions(), _sequence.DurationSeconds,
                         settings.Width, settings.Height, _sequence.FramesPerSecond,
-                        _sequence.Clips.Any(c => c.HasAudio),false,null,
+                        TimelineRenderService.HasAudio(_sequence),false,null,
                         _renderCancellation.Token);
                     var reportFile = await ExportQualityControlService.SaveReportAsync(
                         qc, _renderCancellation.Token);
