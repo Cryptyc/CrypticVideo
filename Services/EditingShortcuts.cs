@@ -50,7 +50,46 @@ internal static class EditingShortcuts
         new Command("NextEdit", "Next edit point", "Down"),
         new Command("PrevMarker", "Previous marker", "PageUp"),
         new Command("NextMarker", "Next marker", "PageDown"),
-        new Command("Play", "Play / pause", "Space")
+        new Command("Play", "Play / pause", "Space"),
+        // Navigation
+        new Command("StepFiveBack", "Back five frames", "Shift+Left"),
+        new Command("StepFiveForward", "Forward five frames", "Shift+Right"),
+        new Command("StepSecondBack", "Back one second", "Alt+Left"),
+        new Command("StepSecondForward", "Forward one second", "Alt+Right"),
+        new Command("TimelineStart", "Go to timeline start", "Home"),
+        new Command("TimelineEnd", "Go to timeline end", "End"),
+        new Command("GoTimecode", "Go to timecode", "Ctrl+G"),
+        // Trimming
+        new Command("MarkIn", "Mark In point", "I"),
+        new Command("MarkOut", "Mark Out point", "O"),
+        new Command("RippleTrimStart", "Ripple trim start to playhead", "Q"),
+        new Command("RippleTrimEnd", "Ripple trim end to playhead", "W"),
+        // Clip manipulation
+        new Command("NudgeLeft", "Nudge clip one frame left", "Alt+Shift+Left"),
+        new Command("NudgeRight", "Nudge clip one frame right", "Alt+Shift+Right"),
+        new Command("MoveTrackUp", "Move clip one track up", "Shift+Up"),
+        new Command("MoveTrackDown", "Move clip one track down", "Shift+Down"),
+        new Command("DuplicateClip", "Duplicate selected clips", "Ctrl+D"),
+        new Command("SelectAtPlayhead", "Select clip at playhead", "Ctrl+Alt+U"),
+        // Keyframes
+        new Command("AddKeyframe", "Add keyframe at playhead", "Ctrl+Alt+K"),
+        new Command("RemoveKeyframe", "Remove keyframe at playhead", "Ctrl+Shift+K"),
+        new Command("PreviousKeyframe", "Previous keyframe", "Alt+PageUp"),
+        new Command("NextKeyframe", "Next keyframe", "Alt+PageDown"),
+        // Audio
+        new Command("MuteAudioTrack", "Mute selected audio track", "Ctrl+Shift+M"),
+        new Command("NormalizeMaster", "Toggle master loudness normalization", "Ctrl+Alt+N"),
+        new Command("AudioKeyframe", "Add volume keyframe", "Ctrl+Alt+M"),
+        new Command("AudioFadeIn", "Add audio fade-in", "Ctrl+Alt+H"),
+        new Command("AudioFadeOut", "Add audio fade-out", "Ctrl+Shift+H"),
+        // Workspace
+        new Command("WorkspaceEditing", "Editing workspace", "Ctrl+D1"),
+        new Command("WorkspaceColour", "Colour workspace", "Ctrl+D2"),
+        new Command("WorkspaceAudio", "Audio workspace", "Ctrl+D3"),
+        new Command("WorkspaceEffects", "Effects workspace", "Ctrl+D4"),
+        new Command("FocusTimeline", "Focus timeline", "Ctrl+Alt+L"),
+        new Command("FullscreenPreview", "Toggle fullscreen preview", "F"),
+        new Command("MaximizeViewer", "Maximize preview panel", "Ctrl+Alt+V")
     };
 
     private static string FilePath => Path.Combine(
