@@ -163,7 +163,9 @@ public partial class MainWindow
                 return new TextBlock { Text = "(unknown media)" };
             var label = new TextBlock
             {
-                Text = asset.Name + (asset.IsMissing ? "  [OFFLINE]" : ""),
+                Text = asset.Name +
+                    (asset.IsConformed ? "  [CONFORMED]" : "") +
+                    (asset.IsMissing ? "  [OFFLINE]" : ""),
                 FontSize = 12, FontWeight = FontWeight.SemiBold,
                 Foreground = Brush.Parse(asset.IsMissing ? "#FFB78D" : "#E6EEFA"),
                 TextTrimming = TextTrimming.CharacterEllipsis
@@ -256,11 +258,14 @@ public partial class MainWindow
         var actions = new WrapPanel { Orientation = Orientation.Horizontal };
         var import = new Button { Content = "+ Import", FontSize = 10 };
         import.Click += Import_Click;
+        var ingest = new Button { Content = "Inspect / Conform", FontSize = 10 };
+        ingest.Click += MediaIngest_Click;
         var relink = new Button { Content = "Relink", FontSize = 10 };
         relink.Click += RelinkMedia_Click;
         var add = new Button { Content = "Add to timeline", FontSize = 10 };
         add.Click += (_, _) => AddSelectedMediaToTimeline();
         actions.Children.Add(import);
+        actions.Children.Add(ingest);
         actions.Children.Add(relink);
         actions.Children.Add(add);
         footer.Children.Add(actions);
@@ -343,7 +348,8 @@ public partial class MainWindow
         }
         var asset = chosen[0];
         _mediaDetails.Text = $"{asset.Name} • " +
-            (asset.IsMissing ? "OFFLINE" : asset.Kind) +
+            (asset.IsMissing ? "OFFLINE" :
+                asset.IsConformed ? "CONFORMED " + asset.Kind : asset.Kind) +
             (asset.FramesPerSecond > 0 ? $" • {asset.FramesPerSecond:0.##}fps" : "") +
             (asset.Rating > 0 ? $" • {asset.Rating}/5 ★" : "") +
             (asset.Tags.Length > 0 ? "\nTags: " + asset.Tags : "") +
