@@ -17,7 +17,8 @@ internal sealed record RenderClip(
     string? PreviewVideoPath = null, bool IsStillImage = false,
     RenderSequence? NestedSequence = null,
     double MaskLocalStart = 0, ClipTimeRemap? Remap = null,
-    MediaColourInfo? ColourInfo = null)
+    MediaColourInfo? ColourInfo = null,
+    string? CaptionText = null, string CaptionGroupId = "")
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
 }
@@ -61,7 +62,9 @@ internal sealed record ExportSettings(
     ProfessionalMasterProfile MasterProfile = ProfessionalMasterProfile.HighQuality,
     bool TwoPass = false,
     string? SubtitleFile = null,
-    string? SubtitleSrtText = null);
+    string? SubtitleSrtText = null,
+    SubtitleDeliveryMode CaptionDelivery = SubtitleDeliveryMode.BurnIn,
+    string? CaptionSidecarText = null);
 
 internal sealed record ExportResult(string Encoder, bool UsedGpu, bool FellBack,
     bool CompatibilityCodec, bool UsedGpuCompositing = false);
@@ -214,6 +217,9 @@ internal static class TimelineRenderService
                     clip.AudioTransition, clip.AudioFadeIn, clip.AudioFadeOut,
                     IsStillImage: still, NestedSequence: nested,
                     Remap: clip.TimeRemap.DeepCopy(),
+                    CaptionText: clip.Title?.Layout == TitleLayout.Caption
+                        ? clip.Title.Text : null,
+                    CaptionGroupId: clip.CaptionGroupId,
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
                             Detected: project.ColourSettings.WorkingSpace switch
@@ -354,6 +360,18 @@ internal static class TimelineRenderService
             settings.Mode == ExportEncoderMode.HardwareOnly)
             throw new ArgumentException(
                 "ProRes, DNxHR and PNG require software encoders. Select Software only.");
+        if (!Enum.IsDefined(settings.CaptionDelivery))
+            throw new ArgumentException("Unsupported subtitle delivery mode.");
+        if (settings.CaptionDelivery == SubtitleDeliveryMode.EmbedMovText &&
+            (settings.Format != ProfessionalExportFormat.Mp4 ||
+             (string.IsNullOrEmpty(settings.SubtitleSrtText) &&
+              string.IsNullOrEmpty(settings.SubtitleFile))))
+            throw new ArgumentException("Selectable captions require an MP4 and valid SRT cues.");
+        if (settings.CaptionDelivery == SubtitleDeliveryMode.SidecarSrt &&
+            (settings.Format == ProfessionalExportFormat.PngSequence ||
+             string.IsNullOrWhiteSpace(settings.CaptionSidecarText) ||
+             settings.CaptionSidecarText.Length > 10 * 1024 * 1024))
+            throw new ArgumentException("SRT sidecar delivery requires subtitle cues and a video output.");
         if (settings.SubtitleSrtText is not null &&
             (settings.SubtitleSrtText.Length > 10 * 1024 * 1024 ||
              settings.SubtitleSrtText.Length == 0))
@@ -656,6 +674,8 @@ internal static class TimelineRenderService
         CancellationToken token, bool background = false)
     {
         ValidateSettings(sequence, settings);
+        if (settings.CaptionDelivery != SubtitleDeliveryMode.BurnIn)
+            sequence = CaptionDeliveryService.WithoutBurnedCaptions(sequence);
         if (settings.Format != ProfessionalExportFormat.Mp4 ||
             settings.TwoPass || settings.SubtitleFile is not null ||
             settings.SubtitleSrtText is not null)
