@@ -28,7 +28,7 @@ public partial class MainWindow
         QueueStillPreview();
     }
 
-    private async void MediaIngest_Click(object? sender,RoutedEventArgs e)
+    private void MediaIngest_Click(object? sender,RoutedEventArgs e)
     {
         if(_mediaIngestWindow is not null)
         {
