@@ -375,6 +375,16 @@ public partial class MainWindow
     private void MaximizeHoveredPanel()
     {
         var key = _keyboardHoveredPanelKey;
+        if (key == "timeline")
+        {
+            if (_timelineWindow is null) DetachTimeline();
+            if (_timelineWindow is not { } timelineWindow) return;
+            timelineWindow.WindowState =
+                timelineWindow.WindowState == WindowState.Maximized
+                    ? WindowState.Normal : WindowState.Maximized;
+            timelineWindow.Activate();
+            return;
+        }
         if (!_panels.ContainsKey(key)) key = "viewer";
         if (!_floating.TryGetValue(key, out var window))
         {
