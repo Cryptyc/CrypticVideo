@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
@@ -14,6 +15,7 @@ internal static class ReviewService
     {
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
         PropertyNameCaseInsensitive = true,
+        Converters = { new JsonStringEnumConverter() },
         WriteIndented = true
     };
 
