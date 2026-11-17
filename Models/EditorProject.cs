@@ -26,6 +26,14 @@ public sealed class MediaAsset
     public int Width { get; init; }
     public int Height { get; init; }
     public double FramesPerSecond { get; init; }
+    public double NominalFramesPerSecond { get; init; }
+    public string VideoCodec { get; init; } = "";
+    public string AudioCodec { get; init; } = "";
+    public string PixelFormat { get; init; } = "";
+    public int AudioSampleRate { get; init; }
+    public string AudioChannelLayout { get; init; } = "";
+    public int RotationDegrees { get; init; }
+    public string SourceTimecode { get; init; } = "";
     public MediaColourInfo ColourInfo { get; set; } = new();
     // Organization is attached to a stable media ID, not a file path.
     // Relinking must preserve these per-asset annotations.
