@@ -48,7 +48,7 @@ public partial class MainWindow
         content.Children.Add(new TextBlock
         {
             Text = "Captions are editable clips on a dedicated CC video track. " +
-                "Import/export SRT, adjust timing and style, or transcribe " +
+                "Import/export SRT, WebVTT or ASS, refine word timings and styles, or transcribe " +
                 "a selected audio/video clip with local whisper.cpp.",
             Foreground = Brush.Parse("#BACAE2"),
             TextWrapping = TextWrapping.Wrap
@@ -67,10 +67,10 @@ public partial class MainWindow
         Action("+ Add caption", AddCaption);
         Action("Delete", DeleteCaption);
         Action("Preview", PreviewCaption);
-        var importButton = new Button { Content = "Import SRT…" };
+        var importButton = new Button { Content = "Import SRT / VTT / ASS…" };
         importButton.Click += async (_, _) => await ImportCaptionsAsync();
         controls.Children.Add(importButton);
-        var exportButton = new Button { Content = "Export SRT…" };
+        var exportButton = new Button { Content = "Export SRT / VTT / ASS…" };
         exportButton.Click += async (_, _) => await ExportCaptionsAsync();
         controls.Children.Add(exportButton);
         content.Children.Add(controls);
@@ -88,7 +88,7 @@ public partial class MainWindow
         _captionEnd = new TextBox { Text = "00:00:02.500" };
         _captionStyle = new ComboBox
         {
-            ItemsSource = new[] { "Classic", "High contrast", "Neon" },
+            ItemsSource = new[] { "Classic", "High contrast", "Neon", "Documentary", "Social", "Broadcast" },
             SelectedIndex = 0
         };
         void Field(string label, Control editor, int index)
@@ -121,6 +121,7 @@ public partial class MainWindow
         };
         applyButton.Click += (_, _) => ApplyCaptionChanges();
         content.Children.Add(applyButton);
+        content.Children.Add(BuildAdvancedCaptionTools());
 
         content.Children.Add(new TextBlock
         {
@@ -159,6 +160,7 @@ public partial class MainWindow
         window.Content = new ScrollViewer { Content = content };
         window.Closed += (_, _) =>
         {
+            CloseAdvancedCaptionTools();
             _captionTranscription?.Cancel();
             _captionWindow = null;
             _captionList = null;
@@ -246,6 +248,7 @@ public partial class MainWindow
             if (_captionText is not null) _captionText.Text = graphic.Text;
         }
         finally { _captionSyncing = false; }
+        SyncAdvancedCaptionTools();
     }
 
     private void MutateCaptions(Action action)
@@ -315,13 +318,21 @@ public partial class MainWindow
         start = Math.Round(start * fps) / fps;
         end = Math.Max(start + 1d / fps, Math.Round(end * fps) / fps);
         var style = (CaptionService.CaptionStyle)
-            Math.Clamp(_captionStyle?.SelectedIndex ?? 0, 0, 2);
+            Math.Clamp(_captionStyle?.SelectedIndex ?? 0, 0, 5);
         var id = clip.Id;
         MutateCaptions(() =>
         {
             clip.Start = start;
             clip.Duration = end - start;
-            clip.Title = CaptionService.ApplyStyle(clip.Title with { Text = words }, style);
+            if (!System.Text.RegularExpressions.Regex.Matches(
+                    clip.Title!.Text, @"\S+").Select(m => m.Value)
+                .SequenceEqual(System.Text.RegularExpressions.Regex.Matches(
+                    words, @"\S+").Select(m => m.Value), StringComparer.Ordinal))
+                clip.CaptionWords.Clear();
+            clip.Title = clip.CaptionPreset == (int)style
+                ? clip.Title with { Text = words }
+                : CaptionService.ApplyStyle(clip.Title with { Text = words }, style);
+            clip.CaptionPreset = (int)style;
         });
         RefreshCaptionWorkspace(id);
         CaptionMessage("Caption text, timing and style updated.");
@@ -354,20 +365,26 @@ public partial class MainWindow
         {
             var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
             {
-                Title = "Import SubRip subtitles (.srt)",
+                Title = "Import subtitle file (.srt, .vtt, .ass, .ssa)",
                 AllowMultiple = false,
                 FileTypeFilter = new[]
                 {
-                    new FilePickerFileType("SubRip captions") { Patterns = new[] { "*.srt" } }
+                    new FilePickerFileType("Subtitle files")
+                    {
+                        Patterns = new[] { "*.srt", "*.vtt", "*.ass", "*.ssa" }
+                    }
                 }
             });
             var path = files.FirstOrDefault()?.TryGetLocalPath();
             if (path is null) return;
-            var cues = CaptionService.ParseSrt(await File.ReadAllTextAsync(path));
+            if (new FileInfo(path).Length > 10 * 1024 * 1024)
+                throw new InvalidDataException("Subtitle file exceeds 10 MiB.");
+            var format = CaptionFormatService.FromPath(path);
+            var cues = CaptionFormatService.Parse(await File.ReadAllTextAsync(path), format);
             var style = (CaptionService.CaptionStyle)
-                Math.Clamp(_captionStyle?.SelectedIndex ?? 0, 0, 2);
+                Math.Clamp(_captionStyle?.SelectedIndex ?? 0, 0, 5);
             MutateCaptions(() => CaptionService.Import(_project, cues, style: style));
-            CaptionMessage($"Imported {cues.Count} subtitles into the caption track.");
+            CaptionMessage($"Imported {cues.Count} {format} subtitles into the caption track.");
         }
         catch (Exception ex) { CaptionMessage("SRT import failed: " + ex.Message); }
     }
@@ -376,31 +393,33 @@ public partial class MainWindow
     {
         try
         {
-            var clips = CaptionService.Captions(_project.ActiveSequence);
-            if (clips.Length == 0)
+            var cues = CaptionService.LogicalCues(_project.ActiveSequence);
+            if (cues.Count == 0)
             {
                 CaptionMessage("No captions to export.");
                 return;
             }
             var file = await StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
             {
-                Title = "Export captions as SRT",
+                Title = "Export subtitle file (.srt, .vtt or .ass)",
                 DefaultExtension = "srt",
                 SuggestedFileName = _project.ActiveSequence.Name + ".srt",
                 FileTypeChoices = new[]
                 {
-                    new FilePickerFileType("SubRip captions") { Patterns = new[] { "*.srt" } }
+                    new FilePickerFileType("Subtitle files")
+                    {
+                        Patterns = new[] { "*.srt", "*.vtt", "*.ass", "*.ssa" }
+                    }
                 },
                 ShowOverwritePrompt = true
             });
             var path = file?.TryGetLocalPath();
             if (path is null) return;
-            if (!path.EndsWith(".srt", StringComparison.OrdinalIgnoreCase))
-                path += ".srt";
-            var srt = CaptionService.WriteSrt(clips.Select(c =>
-                new CaptionCue(c.Start, c.Start + c.Duration, c.Title!.Text)));
-            await File.WriteAllTextAsync(path, srt, System.Text.Encoding.UTF8);
-            CaptionMessage($"Exported {clips.Length} subtitles to {path}.");
+            if (Path.GetExtension(path).Length == 0) path += ".srt";
+            var format = CaptionFormatService.FromPath(path);
+            var output = CaptionFormatService.Write(cues, format);
+            await File.WriteAllTextAsync(path, output, System.Text.Encoding.UTF8);
+            CaptionMessage($"Exported {cues.Count} {format} subtitles to {path}.");
         }
         catch (Exception ex) { CaptionMessage("SRT export failed: " + ex.Message); }
     }
@@ -456,8 +475,20 @@ public partial class MainWindow
                 throw new InvalidOperationException(
                     "Sequence changed during transcription. Switch back and retry.");
             MutateCaptions(() =>
-                CaptionService.Import(_project, captions, offset: clip.Start));
-            CaptionMessage($"Transcription complete: added {captions.Count} editable captions.");
+            {
+                var imported = CaptionService.Import(_project, captions, offset: clip.Start);
+                foreach (var item in imported)
+                {
+                    try
+                    {
+                        item.CaptionWords.AddRange(CaptionAdvancedService.EstimateWords(
+                            item.Title!.Text, item.Duration, _project.FrameRate));
+                    }
+                    catch (InvalidOperationException) { /* More words than frames in this cue. */ }
+                }
+            });
+            CaptionMessage($"Transcription complete: {captions.Count} editable captions. " +
+                "Word boundaries are estimated from cue timings; refine them against audio.");
         }
         catch (OperationCanceledException)
         {
