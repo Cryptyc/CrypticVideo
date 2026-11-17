@@ -205,14 +205,16 @@ public partial class MainWindow
 
         var slider = new Slider
         {
-            Minimum = range.Min, Maximum = range.Max, Value = effect.Amount,
+            Minimum = range.Min, Maximum = range.Max,
+            Value = StackEffectAutomation.Evaluate(effect,
+                SelectedClip() is { } current ? ClipRelativeTime(current) : 0),
             TickFrequency = range.Max - range.Min > 100 ? 10 : .01,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             IsEnabled = editable
         };
         var value = new TextBlock
         {
-            Text = DisplayStackValue(effect.Amount, range.Unit),
+            Text = DisplayStackValue(slider.Value, range.Unit),
             Width = 78, TextAlignment = TextAlignment.Right,
             Foreground = Brush.Parse("#D2E1F6"),
             FontSize = 11, VerticalAlignment = VerticalAlignment.Center
@@ -225,11 +227,97 @@ public partial class MainWindow
         slider.ValueChanged += (_, _) =>
         {
             value.Text = DisplayStackValue(slider.Value, range.Unit);
-            ChangeStackSlider(id, item => item with { Amount = slider.Value });
+            ChangeStackSlider(id, item =>
+            {
+                if (StackEffectRules.IsAudio(item.Kind) ||
+                    item.AmountKeys is not { Count: > 0 })
+                    return item with { Amount = slider.Value };
+                var currentClip = SelectedClip();
+                if (currentClip is null) return item;
+                return item with
+                {
+                    AmountKeys = StackEffectAutomation.Set(
+                        item, ClipRelativeTime(currentClip), slider.Value,
+                        _project.FrameRate)
+                };
+            });
         };
 
         var controls = new StackPanel { Spacing = 5,
             Children = { headingRow, sliderRow } };
+
+        // Each video stack filter can have its own amount envelope. The
+        // existing keyframe toolbar still edits clip transform/strength
+        // keys, while these buttons apply only to this filter instance.
+        if (!StackEffectRules.IsAudio(effect.Kind))
+        {
+            var amountKeys = effect.AmountKeys ?? Array.Empty<StackAmountKeyframe>();
+            var keysRow = new StackPanel
+            {
+                Orientation = Orientation.Horizontal, Spacing = 7
+            };
+            var addKey = new Button
+            {
+                Content = "◆ Set amount key", IsEnabled = editable
+            };
+            var removeKey = new Button
+            {
+                Content = "− Remove key", IsEnabled = editable && amountKeys.Count > 0
+            };
+            var keySummary = new TextBlock
+            {
+                Text = $"{amountKeys.Count} key(s) · frame-snapped",
+                FontSize = 10, Foreground = Brush.Parse("#B5D6F4"),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            addKey.Click += (_, _) => ChangeStack(id, item =>
+            {
+                var clip = SelectedClip();
+                if (clip is null) return item;
+                var at = ClipRelativeTime(clip);
+                var existing = item.AmountKeys ?? Array.Empty<StackAmountKeyframe>();
+                // A baseline makes the first late keyframe a deliberate
+                // transition instead of retroactively changing all frames.
+                var seed = existing.Count == 0 && at > 1d / _project.FrameRate
+                    ? new[] { new StackAmountKeyframe(0, item.Amount) }
+                    : existing.ToArray();
+                return item with
+                {
+                    AmountKeys = StackEffectAutomation.Set(
+                        item with { AmountKeys = seed }, at,
+                        StackEffectAutomation.Evaluate(item, at),
+                        _project.FrameRate)
+                };
+            });
+            removeKey.Click += (_, _) => ChangeStack(id, item =>
+            {
+                var clip = SelectedClip();
+                if (clip is null) return item;
+                var at = ClipRelativeTime(clip);
+                var remaining = StackEffectAutomation.RemoveAt(
+                    item, at, _project.FrameRate);
+                return item with
+                {
+                    Amount = remaining.Count == 0
+                        ? StackEffectAutomation.Evaluate(item, at)
+                        : item.Amount,
+                    AmountKeys = remaining
+                };
+            });
+            keysRow.Children.Add(addKey);
+            keysRow.Children.Add(removeKey);
+            keysRow.Children.Add(keySummary);
+            controls.Children.Add(keysRow);
+            if (amountKeys.Count > 0)
+                controls.Children.Add(new TextBlock
+                {
+                    Text = "With amount keys, moving this slider writes a " +
+                        "keyframe at the playhead. Filters blend between " +
+                        "their keyed endpoint appearances.",
+                    FontSize = 10, Foreground = Brush.Parse("#AABDD5"),
+                    TextWrapping = TextWrapping.Wrap
+                });
+        }
 
         if (effect.Kind == StackEffectKind.ColourLook &&
             effect.Grade is { } colour)
