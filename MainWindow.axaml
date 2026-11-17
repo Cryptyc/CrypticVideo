@@ -168,7 +168,11 @@
     <ContentControl x:Name="TimelineDockHost" Grid.Row="4">
     <Border x:Name="TimelinePanel" Margin="7,0,7,6" Background="#171B24" BorderBrush="#303848" BorderThickness="1" CornerRadius="7">
       <Grid RowDefinitions="44,43,*">
-        <Grid ColumnDefinitions="*,Auto" Background="#1E2430">
+        <!-- Detached windows may be narrower than the editing toolbar.
+             Scroll its controls instead of clipping Split/Undo/Redo. -->
+        <ScrollViewer Grid.Row="0" HorizontalScrollBarVisibility="Auto"
+                      VerticalScrollBarVisibility="Disabled">
+        <Grid MinWidth="1420" ColumnDefinitions="*,Auto" Background="#1E2430">
           <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center" Margin="14,0">
             <TextBlock Text="TIMELINE" FontSize="11" FontWeight="Bold" Foreground="#DCE4F2"/>
             <ComboBox x:Name="TimelineToolPicker" Width="118" SelectedIndex="0"
@@ -214,6 +218,7 @@
             <Button Content="Delete" Click="Delete_Click"/>
           </StackPanel>
         </Grid>
+        </ScrollViewer>
         <Border Grid.Row="1" Background="#1A1F29" BorderBrush="#2C3544" BorderThickness="0,1,0,1">
           <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto" Margin="13,0">
             <Button Classes="ghost" Content="◀" Click="StepBack_Click"/>
