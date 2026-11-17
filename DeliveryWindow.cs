@@ -18,13 +18,16 @@ namespace CrypticVideo;
 /// render snapshot: editing, switching sequences and saving the live project
 /// cannot change a render that is already queued.
 /// </summary>
-internal sealed class DeliveryWindow : Window
+internal sealed partial class DeliveryWindow : Window
 {
     private sealed class DeliveryJob
     {
         public required string Name { get; init; }
         public required RenderSequence Sequence { get; init; }
         public required ExportSettings Settings { get; init; }
+        public bool RunQc { get; init; }
+        public ExportQcReport? QcReport { get; set; }
+        public string QcReportPath { get; set; } = "";
         public string State { get; set; } = "Queued";
         public string Detail { get; set; } = "";
         public double Fraction { get; set; }
@@ -51,6 +54,13 @@ internal sealed class DeliveryWindow : Window
     private readonly ComboBox _professionalFormat = new();
     private readonly ComboBox _masterProfile = new();
     private readonly CheckBox _twoPass = new() { Content = "Two-pass x264 (MP4 H.264 only)" };
+    private readonly CheckBox _qualityCheck = new()
+    {
+        Content = "Run post-export quality control (decode, black frames, silence, peaks and A/V timing)",
+        IsChecked = true
+    };
+    private readonly Button _recheck = new() { Content = "QC selected export" };
+    private readonly Button _report = new() { Content = "View QC report" };
     private readonly TextBox _subtitleFile = new() { Watermark = "Optional SRT sidecar to embed" };
     private readonly TextBlock _formatHint = new()
     {
@@ -188,6 +198,7 @@ internal sealed class DeliveryWindow : Window
         clearSubtitle.Click += (_, _) => _subtitleFile.Text = "";
         professionalRow.Children.Add(clearSubtitle);
         body.Children.Add(professionalRow);
+        body.Children.Add(_qualityCheck);
         body.Children.Add(_formatHint);
         var presetsRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         presetsRow.Children.Add(_presetName);
@@ -233,6 +244,11 @@ internal sealed class DeliveryWindow : Window
             }
             else if (job is { State: "Queued" })
                 job.State = "Canceled";
+            else if (job is { State: "Checking" })
+            {
+                job.State = "Canceling";
+                job.Cancellation?.Cancel();
+            }
             RefreshQueue();
         };
         _retry.Click += (_, _) =>
@@ -252,6 +268,10 @@ internal sealed class DeliveryWindow : Window
         _down.Click += (_, _) => Move(1);
         foreach (var b in new[] { _cancel, _retry, _remove, _up, _down })
             tools.Children.Add(b);
+        _recheck.Click += async (_, _) => await RecheckSelectedAsync();
+        _report.Click += (_, _) => ShowSelectedQcReport();
+        tools.Children.Add(_recheck);
+        tools.Children.Add(_report);
         body.Children.Add(tools);
         body.Children.Add(_queueSummary);
         body.Children.Add(_progress);
@@ -304,7 +324,7 @@ internal sealed class DeliveryWindow : Window
         _queue.ItemsSource = _jobs.Select(j => j.Label).ToArray();
         _queue.SelectedIndex = Math.Clamp(selectedIndex, -1, _jobs.Count - 1);
         _queueSummary.Text = $"{_jobs.Count(j => j.State == "Queued")} queued  •  " +
-            $"{_jobs.Count(j => j.State is "Rendering" or "Canceling")} active  •  " +
+            $"{_jobs.Count(j => j.State is "Rendering" or "Canceling" or "Checking")} active  •  " +
             $"{_jobs.Count(j => j.State == "Completed")} completed";
         RefreshSelection();
     }
@@ -312,9 +332,11 @@ internal sealed class DeliveryWindow : Window
     private void RefreshSelection()
     {
         var job = Selected();
-        var running = job?.State is "Rendering" or "Canceling";
-        _cancel.IsEnabled = job?.State is "Queued" or "Rendering";
+        var running = job?.State is "Rendering" or "Canceling" or "Checking";
+        _cancel.IsEnabled = job?.State is "Queued" or "Rendering" or "Checking";
         _retry.IsEnabled = job?.State is "Canceled" or "Failed";
+        _recheck.IsEnabled = job?.State == "Completed" && !_workerRunning;
+        _report.IsEnabled = job?.QcReport is not null;
         _remove.IsEnabled = job is not null && !running;
         _up.IsEnabled = job?.State == "Queued" && _queue.SelectedIndex > 0 &&
             _jobs[_queue.SelectedIndex - 1].State == "Queued";
@@ -324,7 +346,10 @@ internal sealed class DeliveryWindow : Window
         _selectedDetail.Text = job is null ? "Select a render to inspect its output and progress." :
             $"{job.State} • {job.Name} • {job.Settings.Width}×{job.Settings.Height} • " +
             $"{job.Sequence.FramesPerSecond} fps • {job.Settings.Format} • " +
-            $"{job.Settings.OutputColour}\n{job.Settings.Destination}\n{job.Detail}";
+            $"{job.Settings.OutputColour}\n{job.Settings.Destination}\n{job.Detail}" +
+            (job.QcReport is null ? "" :
+                $"\nQC: {job.QcReport.Summary}" +
+                (job.QcReportPath.Length == 0 ? "" : "\n" + job.QcReportPath));
     }
 
     private void Move(int direction)
@@ -415,6 +440,7 @@ internal sealed class DeliveryWindow : Window
                 throw new InvalidOperationException("Missing source media: " +
                     string.Join(", ", missing));
             var job = new DeliveryJob { Name = name, Sequence = sequence,
+            RunQc = _qualityCheck.IsChecked == true,
                 Settings = settings };
             _jobs.Add(job);
             RefreshQueue(_jobs.Count - 1);
@@ -603,6 +629,8 @@ internal sealed class DeliveryWindow : Window
                     job.Detail = $"Encoder: {result.Encoder}" +
                         (result.FellBack ? " (fallback)" : "") +
                         $" • elapsed {job.Watch.Elapsed:hh\\:mm\\:ss}";
+                    if (job.RunQc)
+                        await RunJobQcAsync(job, job.Cancellation.Token);
                     RecordHistory(job);
                 }
                 catch (OperationCanceledException)
