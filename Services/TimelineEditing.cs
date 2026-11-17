@@ -377,7 +377,8 @@ internal sealed record TimelineClipState(
     string EffectStackJson, string MasksJson,
     VideoStabilizationSettings Stabilization, VideoKeySettings VideoKey,
     string MulticamGroupId, string MulticamAngleId,
-    string TimeRemapJson, string DialogueCleanupJson)
+    string TimeRemapJson, string DialogueCleanupJson,
+    string CaptionWordsJson, string CaptionSpeaker, string CaptionGroupId)
 {
     public static TimelineClipState Capture(TimelineClip c) => new(
         c.Id, c.Name, c.MediaId, c.SourceSequenceId, c.LinkGroupId,
@@ -392,7 +393,8 @@ internal sealed record TimelineClipState(
         JsonSerializer.Serialize(c.Masks), c.Stabilization, c.VideoKey,
         c.MulticamGroupId, c.MulticamAngleId,
         JsonSerializer.Serialize(c.TimeRemap),
-        JsonSerializer.Serialize(c.DialogueCleanup));
+        JsonSerializer.Serialize(c.DialogueCleanup),
+        JsonSerializer.Serialize(c.CaptionWords), c.CaptionSpeaker, c.CaptionGroupId);
 
     public TimelineClip Restore()
     {
@@ -408,6 +410,7 @@ internal sealed record TimelineClipState(
             RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             Title = Title,
+            CaptionSpeaker = CaptionSpeaker, CaptionGroupId = CaptionGroupId,
             Stabilization = Stabilization, VideoKey = VideoKey,
             TimeRemap = JsonSerializer.Deserialize<ClipTimeRemap>(TimeRemapJson)
                 ?? new ClipTimeRemap(),
@@ -416,6 +419,8 @@ internal sealed record TimelineClipState(
             VideoTransition = VideoTransition, VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,
             AudioTransition = AudioTransition, AudioFadeIn = AudioFadeIn, AudioFadeOut = AudioFadeOut
         };
+        clip.CaptionWords.AddRange(JsonSerializer.Deserialize<CaptionWordTiming[]>(
+            CaptionWordsJson) ?? Array.Empty<CaptionWordTiming>());
         clip.Keyframes.AddRange(JsonSerializer.Deserialize<ClipKeyframe[]>(KeyframesJson) ??
             Array.Empty<ClipKeyframe>());
         clip.Masks.AddRange(JsonSerializer.Deserialize<ClipMask[]>(MasksJson) ??
