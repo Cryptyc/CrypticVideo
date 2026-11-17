@@ -274,6 +274,7 @@ public partial class MainWindow
             case "PasteOverwrite": PasteOverwrite_Click(null, e); break;
             case "SourceRecord": SourceRecord_Click(null, e); break;
             case "PreciseTrim": PreciseTrim_Click(null, e); break;
+            case "PrecisionEdit": TimelinePrecisionEdit_Click(); break;
             case "NextGap": NextGap_Click(null, e); break;
             case "PreviousGap": PreviousGap_Click(null, e); break;
             case "RemoveGap": RemoveGap_Click(null, e); break;
