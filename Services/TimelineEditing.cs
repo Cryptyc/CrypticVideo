@@ -376,7 +376,7 @@ internal sealed record TimelineClipState(
     string EffectStackJson, string MasksJson,
     VideoStabilizationSettings Stabilization, VideoKeySettings VideoKey,
     string MulticamGroupId, string MulticamAngleId,
-    string TimeRemapJson)
+    string TimeRemapJson, DialogueCleanupSettings DialogueCleanup)
 {
     public static TimelineClipState Capture(TimelineClip c) => new(
         c.Id, c.Name, c.MediaId, c.SourceSequenceId, c.LinkGroupId,
@@ -390,7 +390,7 @@ internal sealed record TimelineClipState(
         c.Title, JsonSerializer.Serialize(c.EffectStack),
         JsonSerializer.Serialize(c.Masks), c.Stabilization, c.VideoKey,
         c.MulticamGroupId, c.MulticamAngleId,
-        JsonSerializer.Serialize(c.TimeRemap));
+        JsonSerializer.Serialize(c.TimeRemap), c.DialogueCleanup.DeepCopy());
 
     public TimelineClip Restore()
     {
@@ -401,6 +401,7 @@ internal sealed record TimelineClipState(
             TrackIndex = TrackIndex, Start = Start, Duration = Duration, SourceIn = SourceIn,
             IsAudio = IsAudio,
             SuppressEmbeddedAudio = SuppressEmbeddedAudio,
+            DialogueCleanup = DialogueCleanup.DeepCopy(),
             RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             Title = Title,
