@@ -107,6 +107,17 @@ internal static class ProfessionalTransitionLibrary
     public static string Label(VideoTransitionKind kind) =>
         All.FirstOrDefault(d => d.Kind == kind)?.Name ?? "Unknown transition";
 
+    /// <summary>A split creates new interior cut edges. Do not repeat the
+    /// original entrance/exit animation on the new seam. Only the former
+    /// outer edges retain their authored motion transition.</summary>
+    public static void PreserveOuterEdgesAfterSplit(
+        TimelineClip left, TimelineClip right)
+    {
+        if (!IsProfessional(left.VideoTransition)) return;
+        left.VideoFadeOut = 0;
+        right.VideoFadeIn = 0;
+    }
+
     public static void Apply(TimelineClip clip, VideoTransitionKind kind,
         double seconds, bool incoming, bool outgoing,
         KeyframeEasing easing, double softness)
