@@ -23,6 +23,7 @@ internal static class EditingShortcuts
         new Command("PasteInsert", "Paste insert", "Ctrl+Shift+I"),
         new Command("PasteOverwrite", "Paste overwrite", "Ctrl+Alt+P"),
         new Command("PreciseTrim", "Precise trim", "Ctrl+Alt+T"),
+        new Command("PrecisionEdit", "Precision timeline editing", "Ctrl+Alt+Shift+T"),
         new Command("NextGap", "Next empty gap", "Ctrl+Shift+G"),
         new Command("PreviousGap", "Previous empty gap", "Ctrl+Alt+G"),
         new Command("RemoveGap", "Close gap at playhead", "Ctrl+Alt+R"),
@@ -50,7 +51,48 @@ internal static class EditingShortcuts
         new Command("NextEdit", "Next edit point", "Down"),
         new Command("PrevMarker", "Previous marker", "PageUp"),
         new Command("NextMarker", "Next marker", "PageDown"),
-        new Command("Play", "Play / pause", "Space")
+        new Command("Play", "Play / pause", "Space"),
+        // Navigation
+        new Command("StepFiveBack", "Back five frames", "Shift+Left"),
+        new Command("StepFiveForward", "Forward five frames", "Shift+Right"),
+        new Command("StepSecondBack", "Back one second", "Alt+Left"),
+        new Command("StepSecondForward", "Forward one second", "Alt+Right"),
+        new Command("TimelineStart", "Go to timeline start", "Home"),
+        new Command("TimelineEnd", "Go to timeline end", "End"),
+        new Command("GoTimecode", "Go to timecode", "Ctrl+G"),
+        // Trimming
+        new Command("MarkIn", "Mark In point", "I"),
+        new Command("MarkOut", "Mark Out point", "O"),
+        new Command("RippleTrimStart", "Ripple trim start to playhead", "Q"),
+        new Command("RippleTrimEnd", "Ripple trim end to playhead", "W"),
+        new Command("SelectMarkedRange", "Select clips within In/Out points", "Ctrl+Alt+J"),
+        new Command("RippleDeleteMarked", "Ripple delete In/Out range", "Ctrl+Shift+J"),
+        // Clip manipulation
+        new Command("NudgeLeft", "Nudge clip one frame left", "Alt+Shift+Left"),
+        new Command("NudgeRight", "Nudge clip one frame right", "Alt+Shift+Right"),
+        new Command("MoveTrackUp", "Move clip one track up", "Shift+Up"),
+        new Command("MoveTrackDown", "Move clip one track down", "Shift+Down"),
+        new Command("DuplicateClip", "Duplicate selected clips", "Ctrl+D"),
+        new Command("SelectAtPlayhead", "Select clip at playhead", "Ctrl+Alt+U"),
+        // Keyframes
+        new Command("AddKeyframe", "Add keyframe at playhead", "Ctrl+Alt+K"),
+        new Command("RemoveKeyframe", "Remove keyframe at playhead", "Ctrl+Shift+K"),
+        new Command("PreviousKeyframe", "Previous keyframe", "Alt+PageUp"),
+        new Command("NextKeyframe", "Next keyframe", "Alt+PageDown"),
+        // Audio
+        new Command("MuteAudioTrack", "Mute selected audio track", "Ctrl+Shift+M"),
+        new Command("NormalizeMaster", "Toggle master loudness normalization", "Ctrl+Alt+N"),
+        new Command("AudioKeyframe", "Add volume keyframe", "Ctrl+Alt+M"),
+        new Command("AudioFadeIn", "Add audio fade-in", "Ctrl+Alt+H"),
+        new Command("AudioFadeOut", "Add audio fade-out", "Ctrl+Shift+H"),
+        // Workspace
+        new Command("WorkspaceEditing", "Editing workspace", "Ctrl+D1"),
+        new Command("WorkspaceColour", "Colour workspace", "Ctrl+D2"),
+        new Command("WorkspaceAudio", "Audio workspace", "Ctrl+D3"),
+        new Command("WorkspaceEffects", "Effects workspace", "Ctrl+D4"),
+        new Command("FocusTimeline", "Focus timeline", "Ctrl+Alt+L"),
+        new Command("FullscreenPreview", "Toggle fullscreen preview", "F"),
+        new Command("MaximizeViewer", "Maximize panel under pointer", "Ctrl+Alt+V")
     };
 
     private static string FilePath => Path.Combine(
@@ -131,10 +173,47 @@ internal static class EditingShortcuts
             var saved = JsonSerializer.Deserialize<Dictionary<string, string>>(
                 File.ReadAllText(FilePath));
             if (saved is null) return defaults;
-            // Partial or outdated files retain defaults for newly added commands.
+
+            // Preserve existing user choices first. New defaults may overlap
+            // a previously customized shortcut; never reset the entire
+            // preference file just because a new command was introduced.
+            var merged = new Dictionary<string, string>(StringComparer.Ordinal);
+            var occupied = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var cmd in Commands)
-                if (saved.TryGetValue(cmd.Id, out var value)) defaults[cmd.Id] = value;
-            return Validate(defaults, out _) ? defaults : Defaults();
+            {
+                if (!saved.TryGetValue(cmd.Id, out var custom) ||
+                    !TryParse(custom, out _, out _, out var key) ||
+                    !occupied.Add(key)) continue;
+                merged[cmd.Id] = custom;
+            }
+            foreach (var cmd in Commands)
+            {
+                if (merged.ContainsKey(cmd.Id)) continue;
+                TryParse(cmd.Default, out var key, out _, out var canonical);
+                var choice = cmd.Default;
+                if (occupied.Contains(canonical))
+                {
+                    // The old user binding wins; give the new command a
+                    // distinct modifier-rich default that can be edited in
+                    // Keyboard Shortcuts afterwards.
+                    foreach (var prefix in new[]
+                    {
+                        "Ctrl+Alt+Shift+", "Ctrl+Shift+", "Ctrl+Alt+",
+                        "Alt+Shift+"
+                    })
+                    {
+                        var candidate = prefix + key;
+                        if (!TryParse(candidate, out _, out _, out var alternate) ||
+                            occupied.Contains(alternate)) continue;
+                        choice = candidate;
+                        canonical = alternate;
+                        break;
+                    }
+                }
+                merged[cmd.Id] = choice;
+                occupied.Add(canonical);
+            }
+            return Validate(merged, out _) ? merged : defaults;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
                                     or JsonException) { return defaults; }

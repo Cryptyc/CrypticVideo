@@ -7,6 +7,15 @@ public sealed class MediaAsset
 {
     public string Id { get; init; } = Guid.NewGuid().ToString("N");
     public string FilePath { get; init; } = "";
+    /// <summary>Original camera/source file retained when a conformed
+    /// editing copy is activated. Empty for never-conformed assets.</summary>
+    public string OriginalFilePath { get; init; } = "";
+    /// <summary>Optional completed editing-friendly file. The active
+    /// FilePath points at either it or OriginalFilePath.</summary>
+    public string ConformedFilePath { get; init; } = "";
+    public bool IsConformed => ConformedFilePath.Length > 0 &&
+        string.Equals(FilePath, ConformedFilePath,
+            StringComparison.OrdinalIgnoreCase);
     public string Name => Path.GetFileName(FilePath);
     public string Kind => Path.GetExtension(FilePath).ToUpperInvariant().TrimStart('.');
     public bool IsStillImage => GraphicOverlayService.IsImageFile(FilePath);
@@ -17,6 +26,14 @@ public sealed class MediaAsset
     public int Width { get; init; }
     public int Height { get; init; }
     public double FramesPerSecond { get; init; }
+    public double NominalFramesPerSecond { get; init; }
+    public string VideoCodec { get; init; } = "";
+    public string AudioCodec { get; init; } = "";
+    public string PixelFormat { get; init; } = "";
+    public int AudioSampleRate { get; init; }
+    public string AudioChannelLayout { get; init; } = "";
+    public int RotationDegrees { get; init; }
+    public string SourceTimecode { get; init; } = "";
     public MediaColourInfo ColourInfo { get; set; } = new();
     // Organization is attached to a stable media ID, not a file path.
     // Relinking must preserve these per-asset annotations.

@@ -25,6 +25,27 @@ public partial class MainWindow
 
     private void TimelineContextCommand(string command)
     {
+        if (command.StartsWith("SelectTrack:", StringComparison.Ordinal) &&
+            int.TryParse(command["SelectTrack:".Length..], out var track))
+        {
+            var ids = _project.Clips.Where(c => c.TrackIndex == track)
+                .Select(c => c.Id).ToArray();
+            Timeline.SelectClips(ids);
+            SetStatus($"Selected {ids.Length} clips on track {_project.Tracks[track].Name}.");
+            return;
+        }
+        if (command.StartsWith("SelectRight:", StringComparison.Ordinal))
+        {
+            var sourceId = command["SelectRight:".Length..];
+            var clip = _project.Clips.FirstOrDefault(c => c.Id == sourceId);
+            if (clip is null) return;
+            var ids = _project.Clips.Where(c =>
+                c.TrackIndex == clip.TrackIndex &&
+                c.Start >= clip.Start - 1e-7).Select(c => c.Id);
+            Timeline.SelectClips(ids, clip.Id);
+            SetStatus("Selected clips to the right; linked partners remain selected.");
+            return;
+        }
         switch (command)
         {
             case "Split": Split_Click(null, new RoutedEventArgs()); break;
@@ -33,6 +54,30 @@ public partial class MainWindow
             case "PasteInsert": PasteInsert_Click(null, new RoutedEventArgs()); break;
             case "PasteOverwrite": PasteOverwrite_Click(null, new RoutedEventArgs()); break;
             case "PreciseTrim": PreciseTrim_Click(null, new RoutedEventArgs()); break;
+            case "PrecisionEdit": TimelinePrecisionEdit_Click(); break;
+            case "SnapClipEdges":
+                Timeline.SnapToClipEdges = !Timeline.SnapToClipEdges;
+                SetStatus(Timeline.SnapToClipEdges ?
+                    "Clip-edge snapping enabled." : "Clip-edge snapping disabled.");
+                break;
+            case "SnapMarkers":
+                Timeline.SnapToMarkers = !Timeline.SnapToMarkers;
+                SetStatus(Timeline.SnapToMarkers ?
+                    "Marker snapping enabled." : "Marker snapping disabled.");
+                break;
+            case "SnapPlayhead":
+                Timeline.SnapToPlayhead = !Timeline.SnapToPlayhead;
+                SetStatus(Timeline.SnapToPlayhead ?
+                    "Playhead snapping enabled." : "Playhead snapping disabled.");
+                break;
+            case "SnapStronger":
+                Timeline.SnapStrengthPixels = Math.Min(24, Timeline.SnapStrengthPixels + 3);
+                SetStatus($"Snap magnet threshold: {Timeline.SnapStrengthPixels} pixels.");
+                break;
+            case "SnapWeaker":
+                Timeline.SnapStrengthPixels = Math.Max(2, Timeline.SnapStrengthPixels - 3);
+                SetStatus($"Snap magnet threshold: {Timeline.SnapStrengthPixels} pixels.");
+                break;
             case "SourceRecord": SourceRecord_Click(null, new RoutedEventArgs()); break;
             case "NextGap": NextGap_Click(null, new RoutedEventArgs()); break;
             case "PreviousGap": PreviousGap_Click(null, new RoutedEventArgs()); break;
@@ -214,6 +259,7 @@ public partial class MainWindow
 
     private void DispatchShortcut(string command, RoutedEventArgs e)
     {
+        if (DispatchKeyboardWorkflow(command)) return;
         switch (command)
         {
             case "Save": SaveProject_Click(null, e); break;
@@ -229,6 +275,7 @@ public partial class MainWindow
             case "PasteOverwrite": PasteOverwrite_Click(null, e); break;
             case "SourceRecord": SourceRecord_Click(null, e); break;
             case "PreciseTrim": PreciseTrim_Click(null, e); break;
+            case "PrecisionEdit": TimelinePrecisionEdit_Click(); break;
             case "NextGap": NextGap_Click(null, e); break;
             case "PreviousGap": PreviousGap_Click(null, e); break;
             case "RemoveGap": RemoveGap_Click(null, e); break;

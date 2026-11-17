@@ -151,10 +151,8 @@ public partial class TimelineView
             (e.KeyModifiers & KeyModifiers.Shift) == 0)
         {
             var proposed = _advancedAnchor + delta;
-            var snapped = TimelineEditing.Snap(Project, proposed,
-                _advancedEdit.AffectedClipIds, Pps);
-            if (Math.Abs(snapped - proposed) > 1e-6)
-                _snapGuideTime = snapped;
+            var snapped = SnapWithGuide(proposed,
+                _advancedEdit.AffectedClipIds);
             delta = snapped - _advancedAnchor;
         }
         _advancedEdit.Apply(delta);

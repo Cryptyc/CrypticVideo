@@ -3640,3 +3640,560 @@ Manual checks: detach a normal imported video/audio pair and move the
 audio independently; undo/redo; save and reopen; mute and delete the audio
 without doubled sound; try a legacy standalone video clip, a video without
 audio, and locked video/audio tracks.
+
+
+## Keyboard frame-by-frame timeline navigation
+
+With the timeline or another non-editable part of the main editor focused:
+
+- **Right Arrow** advances the playhead by exactly one project frame.
+- **Left Arrow** moves the playhead back by exactly one project frame.
+- Holding a direction repeats frame steps; stepping while playback is active
+  pauses playback and updates both the playhead/timecode and still preview.
+- Navigation is bounded to frame zero and the end of the active sequence.
+  It uses integer frame positions at the project's frame rate, preventing
+  repeated floating-point rounding drift.
+- Arrow keys continue to move the caret/selection inside text input and
+  operate normal editor controls such as drop-down lists and sliders.
+- The bindings remain customizable in Keyboard Shortcuts; custom bindings
+  for Previous frame / Next frame continue to work.
+
+Manual regression: select a timeline clip and use Left/Right repeatedly;
+verify the timecode moves by exactly one frame per press, including at
+the first and final frames. Verify the same keys still work in title and
+search text boxes, property sliders and keyboard-shortcut preferences.
+
+## Extended keyboard editing workflow
+
+CrypticVideo's **Keyboard Shortcuts** window now contains a searchable list
+of customizable bindings. Existing bindings are preserved when the new
+commands are loaded and conflicts are rejected.
+
+### 1. Advanced playhead navigation
+
+| Shortcut | Action |
+| --- | --- |
+| Shift+Left / Shift+Right | Step backward / forward five exact project frames |
+| Alt+Left / Alt+Right | Step backward / forward one second |
+| Home / End | Seek to sequence start / end |
+| Ctrl+G | Enter HH:MM:SS:FF and jump to that timecode |
+
+These use the existing seek/preview path, pause playback when stepping,
+and clamp the destination to the active sequence duration.
+
+### 2. Marks and ripple trimming
+
+| Shortcut | Action |
+| --- | --- |
+| I / O | Store In / Out on the current sequence |
+| Q / W | Ripple-remove the interval from selected clip's start / end to playhead |
+| Ctrl+Alt+J | Select clips intersecting the marked In–Out region |
+| Ctrl+Shift+J | Ripple-delete the marked In–Out region |
+
+Ripple trimming uses the timeline's existing frame-aligned
+**ripple-delete-across-all-tracks** implementation. It adjusts clips
+that overlap the removed interval, rebases source times/keyframes,
+shifts subsequent clips/markers and refuses the edit if any locked
+downstream lane would be changed. In/Out marks are editor-session state,
+specific to the current sequence, not persistent project markers.
+
+### 3. Clip manipulation
+
+| Shortcut | Action |
+| --- | --- |
+| Alt+Shift+Left / Alt+Shift+Right | Nudge selected clips one frame |
+| Shift+Up / Shift+Down | Move selected clips to an adjacent compatible track |
+| Ctrl+D | Duplicate linked selections after their occupied time range |
+| Ctrl+Alt+U | Select the uppermost clip under the playhead |
+
+Nudges and track moves affect every linked partner together and
+reject locked source/destination tracks or incompatible track kinds.
+Duplication creates fresh clip IDs and fresh link-group IDs while
+preserving effects and source references. It refuses destination
+overlaps rather than replacing existing footage.
+
+### 4. Keyframes
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+Alt+K | Add or replace active-property keyframe |
+| Ctrl+Shift+K | Remove active-property keyframe at playhead |
+| Alt+PageUp / Alt+PageDown | Previous / next keyframe of active property |
+
+Keyframes follow the inspector's selected animation property. Editing
+commands require an unlocked selection and use the existing undo/redo
+transaction, keyframe interpolation and preview update paths.
+
+### 5. Audio editing
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+Shift+M | Toggle mute on the selected audio clip's *track* |
+| Ctrl+Alt+N | Toggle master loudness normalization |
+| Ctrl+Alt+M | Add volume automation keyframe on selected audio clip |
+| Ctrl+Alt+H / Ctrl+Shift+H | Add 350 ms audio fade-in / fade-out (clamped to clip length) |
+
+Audio commands preserve other mixer settings and source clips. Track
+mute is **not** a destructive change to clip gain, and master
+normalization is the existing FFmpeg loudness-normalization setting,
+not a one-time analysis/rewrite of a selected source file.
+
+### 6. Workspace and panel control
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+1 / 2 / 3 / 4 | Editing / Colour / Audio / Effects workspace |
+| Ctrl+Alt+L | Focus timeline |
+| F | Toggle detachable fullscreen preview |
+| Ctrl+Alt+V | Maximize / restore the panel last hovered by the pointer |
+
+The preview fullscreen window also accepts F to exit fullscreen and
+Escape to dock the preview back into the editor. Maximization works for
+the currently hovered dockable panel, including media, effects, scopes,
+mixer, inspector and viewer.
+
+All new bindings share the existing remappable shortcut dispatcher.
+Text boxes, dropdowns, sliders and numeric editors keep their own
+keyboard editing/navigation. Mutating timeline/audio actions are one
+undoable edit each; navigation/workspace changes do not create undo
+history entries.
+
+### Windows manual regression checklist
+
+1. Hold the 5-frame and 1-second keys; check exact frame boundaries and
+   no cumulative seek drift. Try Home/End on an empty/short sequence.
+2. Enter valid and invalid timecodes, including one beyond the sequence end.
+   Confirm the playhead and still preview show the intended frame.
+3. Mark In and Out, select the overlap range and ripple-delete it. Undo/redo;
+   repeat with a downstream locked track, which must reject the edit.
+4. Test Q and W on video linked to audio, overlapping footage on other
+   tracks, markers after the cut and source keyframes. Verify source
+   offsets and linked A/V stay aligned and no locked clip is modified.
+5. Nudge a linked A/V pair, move across adjacent compatible tracks,
+   duplicate at a free region, then attempt each with locked source/
+   destination and an occupied duplicate destination.
+6. Add/remove/navigate zoom and volume keyframes with animation curves;
+   test locked clips and undo/redo.
+7. Toggle track mute, master loudness normalization, volume keyframes
+   and fades. Verify playback/export, project save/reload and undo/redo.
+8. Switch all workspaces, focus the timeline, maximize and fullscreen the
+   preview and exit with F/Escape. Confirm panes dock as before.
+9. Search and customize a shortcut; restart the editor and verify it
+   still works. Attempt a conflicting binding and verify it is rejected.
+10. Press every new navigation key while typing in a title, renaming
+    a marker, or adjusting a numeric field; editing focus must win.
+
+No CI or automated build checks were added. Build and verify manually on
+Windows before merging.
+
+## Professional Media Ingest & Conform
+
+Select one or more assets in **Media Bin** and choose **Inspect / Conform**.
+This opens the offline ingest review and transcode workspace. Existing
+media files, clip IDs and timeline edits remain intact.
+
+### Six improvements
+
+1. **Variable Frame Rate inspection and conforming.** The inspector reads
+   FFprobe's average/nominal frame rates and a bounded sample of decoded
+   video frame timestamps to identify likely VFR recordings (phone, screen
+   capture and game footage). VFR classification is **heuristic** and a
+   short sample can miss changes later in a recording. Optionally create
+   a constant-frame-rate editing copy at 24, 25, 30 or 60 fps using
+   FFmpeg's timestamp-aware `fps` filter.
+2. **Audio conforming.** Standardize imported audio to 48 kHz stereo
+   FLAC with FFmpeg asynchronous timestamp resampling. This is available
+   for audio-only files and sources containing video+audio. Changing
+   channel layout is intentional: multichannel originals are preserved
+   for later restoration.
+3. **Media metadata inspector.** Inspect video/audio codecs, container,
+   dimensions, pixel format, average and nominal frame rates, probable
+   VFR, duration, audio sample rate/layout, rotation, colour
+   primaries/transfer and embedded timecode. Basic metadata is visible
+   in Media Bin details and saved with the project for offline inspection.
+4. **Automatic compatibility checks.** Standard media import reports
+   advisories for unknown/mismatched frame rates, non-48 kHz audio,
+   rotation tags, HDR/high bit depth, advanced codecs and high frame
+   rates. Detailed analysis includes timestamp-based VFR and source
+   rotation/timecode inspection, without an online service.
+5. **Smart batch transcoding.** Choose an output folder and conform
+   selected files to lossless FFV1/FLAC MKV. **Only conform flagged
+   sources** can skip assets without detailed compatibility warnings.
+   Work runs asynchronously, reports progress and supports cancellation.
+   Temporary files are removed after failure or cancellation; completed
+   copies are validated for stream count, size, dimensions and duration
+   before activation. The original input is never overwritten.
+6. **Original/conformed switching.** Every imported asset retains the
+   same stable media ID across its original and optional conformed copy.
+   The workspace offers **Use original source** and **Use existing
+   conformed copy**, validating source stream compatibility and the
+   maximum source time required by clips in all sequences. Colours,
+   media bin organization, annotations, timeline trims and references
+   are retained. Switching invalidates preview/render caches and updates
+   the saved `.crypticvideo` file's original/conformed paths.
+
+### Media and colour safety
+
+Conformed media is optional and stored in a folder chosen by the editor,
+not in the original footage's location unless that folder is explicitly
+selected. Output files use a unique media-ID suffix and are published
+from an incomplete temporary file only after reprobing. Existing output
+names are never overwritten. Lossless FFV1 video files can be **much
+larger** than H.264 or HEVC recordings; ensure significant free space
+before transcoding. A small `.mkv.json` sidecar records the source path,
+source size/timestamp and the conversion recipe (review that original
+path before sharing the sidecar externally).
+
+For safety, the first conform implementation **does not transcode**
+HDR/PQ/HLG, high-bit-depth, rotation-tagged or multi-stream video/audio
+recordings (more than one audio or video stream). Those sources keep
+their originals and can use the existing proxy workflow. No tone
+mapping, hidden colour-space conversion or incorrect rotation metadata
+should be introduced by the conform operation. Conversion of VFR to CFR
+may duplicate or drop frames to preserve elapsed time; a matched
+source-clip duration does not guarantee bit-identical frame mapping.
+Review edits, sync and timing after conforming.
+
+The archived-project workflow packages the **currently active** media
+file and clears references to external alternative versions inside the
+portable archive. An extracted archive thus remains self-contained.
+Original project files continue to retain both paths for switching.
+
+### Windows manual verification
+
+1. Import a 48 kHz CFR clip, 44.1 kHz audio-only WAV, iPhone VFR clip
+   and screen recording. Verify import warnings, detailed stream metadata,
+   nominal/average rates and timestamp-based VFR indicators.
+2. Conform the VFR video to 30 fps, then inspect the produced MKV and
+   verify that playback, seeking and export use the editing copy.
+   Check A/V sync at the start, middle and end of long recordings.
+3. Conform the 44.1 kHz audio recording; verify 48 kHz stereo FLAC
+   playback. Check a 5.1-channel source and original channel restoration.
+4. On a project containing split, trimmed, nested and multicam clips,
+   switch media between original and conformed versions. Verify every
+   media ID/source in point and the visible edit remain unchanged.
+5. Save/reopen a project with activated conformed sources. Verify paths,
+   codec/rate metadata and bin tags/ratings/notes; remove a conformed
+   file and use the original-switch command to recover playback.
+6. Test batch selection and **Only conform flagged**, cancel partway
+   through a lengthy conversion and check no original input is changed
+   and no half-written project activation occurs.
+7. Test HDR10/HLG, 10-bit HEVC, 90-degree rotation metadata, offline
+   files, read-only output locations, insufficient disk space and an
+   existing output name. The first conform implementation must refuse
+   unsafe jobs cleanly, preserving the original.
+8. Create a consolidated project folder and ZIP with an activated
+   conformed source; extract/open it and ensure the project doesn't
+   reference external unbundled alternatives.
+9. After each switch, check still previews, timeline thumbnails,
+   proxy generation and smart preview caches for stale frames.
+10. Export the original and conformed versions and compare source
+    orientation, colour profile and audio start/stop sync.
+
+No CI workflows or build checks were added. Compile and perform these
+regressions manually on Windows before merging.
+
+## Advanced Timeline UX & Precision Editing
+
+The existing Avalonia timeline has been extended without replacing the FFmpeg
+rendering system or introducing a second edit model.
+
+### Multi-clip selection and navigation
+
+- **Shift-drag on empty timeline space** draws a blue marquee across any
+  number of video and audio tracks. Clips intersecting its time/track rectangle
+  are selected together; linked audio/video partners are included.
+- **Ctrl-drag on empty timeline space** extends the existing selection with
+  all intersecting clips. A tiny click does not accidentally select clips.
+- Clip right-click menu: **Select all clips on this track** and
+  **Select clips to the right on track**. These operations are non-destructive
+  and include linked partners even when their tracks differ.
+- Existing Ctrl-click, Shift-click, Ctrl+A, selected-clip indicators and
+  linked selection behaviour are preserved.
+
+### Precision editing
+
+Right-click an unlocked timeline clip and choose **Precision edit
+(roll / slip / slide / track)…**. The numeric dialog accepts whole project
+frames, so edits never accumulate fractional-frame drift. The dialog is also
+available through the customizable **Ctrl+Alt+Shift+T** shortcut.
+
+- **Set timeline start:** enter the exact absolute frame where the selected
+  clip and its linked partners should begin.
+- **Move to track:** choose a destination video/audio track. Linked companions
+  are routed to compatible lanes, and the entire move is rejected if any
+  target is missing, locked or occupied by another clip.
+- **Ripple trim in/out:** change clip length by a signed number of frames
+  and move the existing advanced-edit followers/markers using the same
+  logic as the Ripple tool.
+- **Roll edit in/out:** adjust the cut between adjoining clips while
+  preserving the pair's overall duration.
+- **Slip edit:** move source In/Out within a fixed timeline duration.
+- **Slide edit:** move a clip between its neighbours, adjusting their
+  edit points without changing the combined sequence length.
+
+The precision dialog invokes the existing `AdvancedTimelineEdit` planner
+and `TimelineEditHistory` transaction. Linked groups are edited together;
+missing adjacent clips, locked downstream tracks, incompatible track kinds,
+time-remapped clips and insufficient source handles safely prevent edits.
+No source files are rewritten. A rejected/unchanged command creates no
+undo step. Undo/redo restores the timeline exactly as for normal drags.
+
+### Snapping and visual feedback
+
+- The timeline right-click menu can enable/disable **Snap to clip edges**,
+  **Snap to markers** and **Snap to playhead** separately.
+- **Increase / Decrease snap strength** changes the magnetic search radius
+  (2–24 screen pixels), independently of timeline zoom. The existing Snap
+  toggle still enables/disables all snapping; holding **Shift** during a
+  drag temporarily bypasses snapping.
+- Snapped edits show the actual destination target rather than the current
+  edge position, with a readable label such as Clip in, Clip out, Marker or
+  Playhead.
+- Hovering clip edges highlights trim handles. Hovering fade handles or
+  using roll/slip/slide tools provides clearer edit affordances.
+- During clip moves, advanced edits and fade adjustment, a high-contrast
+  overlay shows exact time or fade length in seconds. Existing trim overlays
+  show sequence-edge/source-edge time and project FPS.
+- Marquee selection is visually highlighted while the pointer is held
+  down; it never alters the project until selection completes.
+
+### Manual Windows checks
+
+1. Use Shift-drag to select clips across three video and two audio tracks.
+   Repeat with Ctrl-drag to extend selection. Verify linked groups and
+   normal Ctrl-click/Shift-click behaviour remain correct.
+2. Select all clips on a track and clips to the right using the context
+   menu. Verify clips on other tracks are selected only through links.
+3. Precision-position a linked A/V clip at an absolute frame, then undo and
+   redo. Verify the audio remains aligned and no partial move occurs.
+4. Move the selected clip to another compatible track; test occupied,
+   locked and wrong-type destinations. Verify that each rejection leaves
+   all linked clips unchanged.
+5. Perform ±1, ±10, and large signed ripple, roll, slip and slide edits.
+   Check source In, duration, neighbour boundaries, keyframes, masks and
+   markers. Test clips with insufficient source handles.
+6. Disable marker snapping while keeping clip snapping enabled, and
+   conversely. Verify the guide line and target type; change strength,
+   zoom level, and hold Shift to temporarily bypass.
+7. Drag transition handles at several zoom levels. Verify fade lengths
+   remain frame-aligned, visible and adjustable, including very short clips.
+8. Test dragging/precision editing near timeline time zero, with locked
+   tracks and linked audio. Undo/redo and save/reopen the edited project.
+9. Confirm complex scenes, effects and export behave exactly as before;
+   no changes to the FFmpeg backend were introduced.
+
+No CI or automated build checks were added or run. Verify the Avalonia
+interaction flows locally on Windows before merging.
+
+## Export Quality Control (post-render)
+
+CrypticVideo now provides an optional, **non-destructive quality-control
+pass** for finished delivery files. QC never modifies the render, edits
+the timeline or deletes a delivered file. It uses the bundled FFmpeg 9
+and FFprobe. Checks operate on the committed output, not on a temporary
+render or an estimation based only on the source media.
+
+### Using QC
+
+- In **Export & Delivery**, keep **Run post-export quality control**
+  checked when queueing a job. This setting is captured with each job;
+  changing it later will not affect queued renders.
+- After rendering completes, QC checks the delivered asset and saves a
+  sibling `.qc.json` report. Queue details show **PASS** or **FAILED**,
+  warning/error counts and the first finding. **View QC report** shows
+  all timestamped findings.
+- Select a completed delivery and choose **QC selected export** to run
+  QC again without re-encoding. It uses the immutable job's expected
+  resolution, duration, frame rate and audio requirements.
+- The **Advanced single export** MP4 dialog has a corresponding checked
+  by-default quality-control option. When enabled, the QC summary and
+  JSON report location appear below the completed export information.
+- A QC run can be canceled. Canceling or failing QC **never cancels,
+  rolls back or deletes the finished render**. An exported asset can be
+  successful with QC warnings or even QC errors requiring manual review.
+  Reports are separate files; sharing media does not embed QC metadata.
+
+### What gets checked
+
+1. **File/container validation:** verify file exists and is nonempty,
+   run FFprobe, check a readable container and expected video/audio
+   streams, expected resolution, delivered duration and source/file
+   changes during scanning. A SHA-256 fingerprint of successful
+   container exports is saved for chain-of-custody checks. A full
+   FFmpeg decode detects corrupt video/audio packets and incomplete
+   playable data; decode errors count as QC **errors**.
+2. **Black frames:** FFmpeg `blackdetect` flags spans longer than
+   0.30 seconds with about 98% dark pixels. Results have start and
+   end timestamps. Intentional fade-to-black, title cards and black
+   leader can legitimately trigger **warnings**.
+3. **Audio clipping risk:** FFmpeg `astats` inspects decoded audio
+   sample peaks. Peaks of -0.1 dBFS or louder trigger a **warning**
+   to review for digital clipping. Sample peak checks cannot prove
+   distortion or reliably detect inter-sample true-peak overs.
+4. **Silence:** FFmpeg `silencedetect` flags audio below -50 dBFS
+   lasting at least 1.5 seconds, including long trailing silence.
+   Intentional quiet passages may be flagged. This is amplitude
+   detection, not speech detection.
+5. **Audio/video synchronisation indicators:** FFprobe compares
+   stream start timestamps (warning if more than 120 ms apart) and
+   video/audio stream lengths (warning if more than 500 ms apart).
+   This detects likely container-timestamp problems and unexpected
+   gaps/tails but **cannot verify perceptual lip sync**; listening
+   and reviewing the result is still necessary.
+6. **PNG image-sequence validation:** count frames against the
+   expected timeline frame count, check numbering for gaps and
+   out-of-order names, verify minimum file size and output dimensions,
+   and fully decode the image sequence to detect corrupt PNGs and
+   black spans. PNG files have no embedded audio, so silence,
+   clipping and A/V sync checks are not applicable.
+
+### Reports and issue severity
+
+Reports include path, UTC scan date, bytes, expected and observed
+duration, video/audio presence, full-decode completion, SHA-256 when
+available and an array of typed findings with severity, category,
+description and timecode ranges in seconds. They are saved adjacent to
+the export as `<output filename>.qc.json` (or next to the PNG frame
+folder). Existing report files may be replaced by a fresh check,
+but **never** the exported media itself.
+
+**Error:** missing/corrupt streams, unplayable output, mismatched
+dimensions or significant duration deviation. **Warning:** black
+frames, unusually quiet regions, sample peaks near full scale or
+A/V timestamp drift indicators. **Info:** scope/feature limitations.
+A **PASS with warnings** means all hard integrity checks passed;
+it does not certify creative quality.
+
+QC requires an extra decode pass and SHA-256 read, so it can take
+significant time and I/O on long 4K/HDR masters. The queue remains
+modeless during analysis. Report thresholds are currently fixed
+defaults; users can rerun the same checks on a completed file.
+
+### Windows manual regression checklist
+
+1. Export a valid 1080p 30 FPS H.264 MP4. Verify QC PASS with no
+   false container/dimension errors and a saved JSON report.
+2. Export ProRes and DNxHR MOV, HEVC/HDR MP4 and PNG frame sequences.
+   Validate correct stream detection, frame count and output dimensions.
+3. Export a sequence with 1 second of intentional black leader and
+   2 seconds of silence; confirm warnings show correct ranges.
+4. Export audio close to 0 dBFS and quieter clean dialogue; confirm
+   clipping *risk* is reported without claiming definitive distortion.
+5. Deliver video with intentional audio lead/lag and very different
+   stream lengths; check timestamp warnings and expected tolerances.
+6. Corrupt/truncate a copy of a completed export and rerun QC. Confirm
+   a decode/container error or missing-frame error; the original remains
+   available and the QC process never overwrites it.
+7. Turn QC off for one queued job and on for another, then change the
+   checkbox. Verify settings remain per-job and QC runs only when
+   requested.
+8. Cancel a running QC pass (not the render). Confirm the committed
+   file is retained, queue shows Completed and manual recheck works.
+9. Save/read the JSON QC report, reopen the delivery workspace and
+   inspect warnings including file fingerprint and timestamp ranges.
+10. Verify no changes to playback, image colour management, encoding,
+    existing project files, export fallback or the GPU-native engine.
+
+No CI, build checks or workflows were added or run. Build and validate
+these scenarios manually on Windows before merging.
+
+## AI-Assisted Editing (offline)
+
+Open **Edit → AI-Assisted Editing…** after selecting an ordinary audio
+or video clip on the timeline. The assisted-editing workspace provides
+transcript-based editing, silence removal, scene detection and automatic
+speech rough cuts. It works against the **selected source clip** and creates
+a new, independently editable sequence; the original clips, track content,
+project media and files are never destructively changed.
+
+### Transcript-based editing
+
+- **Import timed transcript (SRT)…** loads a standard SubRip transcript
+  whose cue times are relative to the beginning of the selected **trimmed
+  clip** (00:00:00 at the clip's Source In).
+- **Transcribe locally (whisper.cpp)…** uses the existing optional offline
+  whisper.cpp `whisper-cli.exe` and user-selected GGML model. FFmpeg extracts
+  the clip's trimmed audio to 16 kHz mono for recognition. No cloud account,
+  internet service or third-party upload is required.
+- The workspace shows transcript phrases as timed, selectable ranges.
+  Search for words and use **Keep transcript matches** to select matching
+  passages; uncheck sections to remove them from the proposed edit.
+- **Create rough-cut sequence from selected ranges** retains the chosen
+  phrases in chronological order, joins overlapping or adjacent spans,
+  and adds configurable handles to reduce word clipping.
+- Transcription provides timed *cue-level* selections, not exact
+  word-by-word editing. Recognition timestamps and text may contain errors;
+  adjust cuts manually in the generated sequence if required.
+
+### Silence removal and scene detection
+
+- **Detect silence** uses FFmpeg's `silencedetect` filter on the selected
+  source clip's audio (default –35 dB, at least 0.40 seconds). The inverse
+  non-silent spans are presented as selections for review. Configure the
+  threshold, duration and handles in the workspace. This is amplitude-based
+  silence detection, **not** voice activity detection; loud background noise
+  may be retained and quiet speech may be classified as silence.
+- **Detect scenes** uses FFmpeg's scene-change score
+  (`select=gt(scene,threshold),showinfo`) to divide selected video footage
+  into separately selectable scenes (default threshold 0.35). The analysis
+  produces candidate **hard cuts**, not semantic shot understanding.
+- **Auto speech rough cut** immediately detects non-silent ranges and creates
+  a new sequence with silence removed. It requires a source with audio and
+  uses the same padding and clip-copying safeguards as the review workflow.
+
+### Source-aware, non-destructive assembly
+
+The new sequence is assembled using existing
+`TimelineClip.CopyTrimmed` semantics. Clip and source timestamps are
+frame-aligned, source mappings are retained, linked video/audio pairs
+receive a fresh link group per edit segment, keyframes and clip masks
+are cropped and rebased, and existing colour/effect settings are copied.
+The new timeline inherits the source sequence's track definitions and
+mix settings. The original remains available in the sequence selector;
+further refinement uses the regular timeline trim, ripple, colour, effects
+and audio tools.
+
+The workspace rejects nested sequences, still images, source clips with
+enabled speed/time remapping, offline media, and analyses longer than four
+hours. It limits the review workspace to 500 ranges, so divide very long
+recordings into smaller clips when necessary. Linked clips must have
+matching source offsets and timing. If a source clip is edited, relinked,
+or its active sequence changes during a long-running analysis, the stale
+result cannot be applied to the wrong edit. Analysis processes can be
+canceled and temporary whisper.cpp files are cleaned up.
+
+### Manual Windows regression scenarios
+
+1. Import an SRT for a trimmed speech clip. Search a keyword, choose
+   selected cues, create a rough cut, and verify source time offsets,
+   correct retained speech, frame-aligned joined clips and valid playback.
+2. Transcribe with local whisper.cpp and GGML model; compare generated
+   cues against actual speech. Cancel mid-transcription and confirm no
+   partial edits are applied.
+3. Run silence detection on speech with quiet pauses, background music
+   and sustained silence. Compare settings (threshold/minimum/padding);
+   verify kept regions and clip lengths. Generate an automatic speech
+   rough cut and inspect for accidentally removed quiet words.
+4. Detect scenes on footage with several hard cuts, dissolves and camera
+   movement. Verify boundaries are source-relative and false positives
+   can be unchecked before assembly.
+5. Use a selected video clip with linked audio, transform keyframes,
+   masks and effects. Create a rough cut, then verify A/V links and
+   keyframe timings in the new sequence and that original clips are
+   untouched.
+6. Try stills, nested sequences, speed-remapped clips, missing media,
+   a non-audio source for silence detection, and malformed SRT content.
+   Unsupported actions must fail gracefully.
+7. Start a long analysis, edit or relink its source, switch sequences,
+   cancel the analysis, or close the editor. A stale detection must not
+   create new clips or use the wrong source.
+8. Save and reload the generated project; verify both the original and
+   rough-cut sequence persist with their copied effects and link groups.
+9. Export the new sequence to MP4 or a professional master and compare
+   its audio/video segment alignment to preview.
+
+This milestone reuses existing FFmpeg 9 lookup and optional offline
+whisper.cpp. It adds **no remote AI dependency**, downloads, CI or build
+checks. The source scan and Windows integration scenarios should be
+tested locally before merging.
