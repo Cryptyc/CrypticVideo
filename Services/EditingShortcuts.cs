@@ -23,6 +23,7 @@ internal static class EditingShortcuts
         new Command("PasteInsert", "Paste insert", "Ctrl+Shift+I"),
         new Command("PasteOverwrite", "Paste overwrite", "Ctrl+Alt+P"),
         new Command("PreciseTrim", "Precise trim", "Ctrl+Alt+T"),
+        new Command("PrecisionEdit", "Precision timeline editing", "Ctrl+Alt+Shift+T"),
         new Command("NextGap", "Next empty gap", "Ctrl+Shift+G"),
         new Command("PreviousGap", "Previous empty gap", "Ctrl+Alt+G"),
         new Command("RemoveGap", "Close gap at playhead", "Ctrl+Alt+R"),

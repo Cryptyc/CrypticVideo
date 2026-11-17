@@ -3860,3 +3860,96 @@ Original project files continue to retain both paths for switching.
 
 No CI workflows or build checks were added. Compile and perform these
 regressions manually on Windows before merging.
+
+## Advanced Timeline UX & Precision Editing
+
+The existing Avalonia timeline has been extended without replacing the FFmpeg
+rendering system or introducing a second edit model.
+
+### Multi-clip selection and navigation
+
+- **Shift-drag on empty timeline space** draws a blue marquee across any
+  number of video and audio tracks. Clips intersecting its time/track rectangle
+  are selected together; linked audio/video partners are included.
+- **Ctrl-drag on empty timeline space** extends the existing selection with
+  all intersecting clips. A tiny click does not accidentally select clips.
+- Clip right-click menu: **Select all clips on this track** and
+  **Select clips to the right on track**. These operations are non-destructive
+  and include linked partners even when their tracks differ.
+- Existing Ctrl-click, Shift-click, Ctrl+A, selected-clip indicators and
+  linked selection behaviour are preserved.
+
+### Precision editing
+
+Right-click an unlocked timeline clip and choose **Precision edit
+(roll / slip / slide / track)…**. The numeric dialog accepts whole project
+frames, so edits never accumulate fractional-frame drift. The dialog is also
+available through the customizable **Ctrl+Alt+Shift+T** shortcut.
+
+- **Set timeline start:** enter the exact absolute frame where the selected
+  clip and its linked partners should begin.
+- **Move to track:** choose a destination video/audio track. Linked companions
+  are routed to compatible lanes, and the entire move is rejected if any
+  target is missing, locked or occupied by another clip.
+- **Ripple trim in/out:** change clip length by a signed number of frames
+  and move the existing advanced-edit followers/markers using the same
+  logic as the Ripple tool.
+- **Roll edit in/out:** adjust the cut between adjoining clips while
+  preserving the pair's overall duration.
+- **Slip edit:** move source In/Out within a fixed timeline duration.
+- **Slide edit:** move a clip between its neighbours, adjusting their
+  edit points without changing the combined sequence length.
+
+The precision dialog invokes the existing `AdvancedTimelineEdit` planner
+and `TimelineEditHistory` transaction. Linked groups are edited together;
+missing adjacent clips, locked downstream tracks, incompatible track kinds,
+time-remapped clips and insufficient source handles safely prevent edits.
+No source files are rewritten. A rejected/unchanged command creates no
+undo step. Undo/redo restores the timeline exactly as for normal drags.
+
+### Snapping and visual feedback
+
+- The timeline right-click menu can enable/disable **Snap to clip edges**,
+  **Snap to markers** and **Snap to playhead** separately.
+- **Increase / Decrease snap strength** changes the magnetic search radius
+  (2–24 screen pixels), independently of timeline zoom. The existing Snap
+  toggle still enables/disables all snapping; holding **Shift** during a
+  drag temporarily bypasses snapping.
+- Snapped edits show the actual destination target rather than the current
+  edge position, with a readable label such as Clip in, Clip out, Marker or
+  Playhead.
+- Hovering clip edges highlights trim handles. Hovering fade handles or
+  using roll/slip/slide tools provides clearer edit affordances.
+- During clip moves, advanced edits and fade adjustment, a high-contrast
+  overlay shows exact time or fade length in seconds. Existing trim overlays
+  show sequence-edge/source-edge time and project FPS.
+- Marquee selection is visually highlighted while the pointer is held
+  down; it never alters the project until selection completes.
+
+### Manual Windows checks
+
+1. Use Shift-drag to select clips across three video and two audio tracks.
+   Repeat with Ctrl-drag to extend selection. Verify linked groups and
+   normal Ctrl-click/Shift-click behaviour remain correct.
+2. Select all clips on a track and clips to the right using the context
+   menu. Verify clips on other tracks are selected only through links.
+3. Precision-position a linked A/V clip at an absolute frame, then undo and
+   redo. Verify the audio remains aligned and no partial move occurs.
+4. Move the selected clip to another compatible track; test occupied,
+   locked and wrong-type destinations. Verify that each rejection leaves
+   all linked clips unchanged.
+5. Perform ±1, ±10, and large signed ripple, roll, slip and slide edits.
+   Check source In, duration, neighbour boundaries, keyframes, masks and
+   markers. Test clips with insufficient source handles.
+6. Disable marker snapping while keeping clip snapping enabled, and
+   conversely. Verify the guide line and target type; change strength,
+   zoom level, and hold Shift to temporarily bypass.
+7. Drag transition handles at several zoom levels. Verify fade lengths
+   remain frame-aligned, visible and adjustable, including very short clips.
+8. Test dragging/precision editing near timeline time zero, with locked
+   tracks and linked audio. Undo/redo and save/reopen the edited project.
+9. Confirm complex scenes, effects and export behave exactly as before;
+   no changes to the FFmpeg backend were introduced.
+
+No CI or automated build checks were added or run. Verify the Avalonia
+interaction flows locally on Windows before merging.

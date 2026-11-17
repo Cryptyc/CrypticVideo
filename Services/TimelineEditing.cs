@@ -180,41 +180,59 @@ internal static class TimelineEditing
         return true;
     }
 
+    /// <summary>Time-based magnetic alignment; never changes frame quantisation.
+    /// Source categories can be toggled independently by the timeline UI.
+    /// The optional result identifies the actual target, not just the dragged
+    /// edge, so guide lines remain accurate when snapping a clip's far edge.</summary>
     public static double Snap(EditorProject project, double proposed,
         IEnumerable<string> excludedIds, double pixelsPerSecond, double? otherEdge = null,
-        bool enabled = true, bool includePlayhead = true)
+        bool enabled = true, bool includePlayhead = true,
+        bool snapClips = true, bool snapMarkers = true,
+        int thresholdPixels = 9)
+        => SnapDetailed(project, proposed, excludedIds, pixelsPerSecond, otherEdge,
+            enabled, includePlayhead, snapClips, snapMarkers, thresholdPixels).Time;
+
+    public static (double Time, double? Target, string Kind) SnapDetailed(
+        EditorProject project, double proposed, IEnumerable<string> excludedIds,
+        double pixelsPerSecond, double? otherEdge = null, bool enabled = true,
+        bool includePlayhead = true, bool snapClips = true,
+        bool snapMarkers = true, int thresholdPixels = 9)
     {
-        if (!enabled) return proposed;
+        if (!enabled) return (proposed, null, "");
         var excluded = excludedIds.ToHashSet(StringComparer.Ordinal);
-        var threshold = 9.0 / Math.Max(1, pixelsPerSecond);
-        var bestDelta = 0.0;
+        var threshold = Math.Clamp(thresholdPixels, 2, 24) /
+            Math.Max(1, pixelsPerSecond);
         var best = threshold + 1e-7;
-        var anchors = new List<double> { 0 };
-        // The playhead cannot magnetically snap to its previous position
-        // while it is itself being dragged.
-        if (includePlayhead) anchors.Add(project.PlayheadSeconds);
-        anchors.AddRange(project.Markers.Select(m => m.Time));
-        foreach (var clip in project.Clips)
+        var bestDelta = 0d;
+        double? chosen = null;
+        string kind = "";
+        var anchors = new List<(double Time, string Kind)>
         {
-            if (excluded.Contains(clip.Id)) continue;
-            anchors.Add(clip.Start);
-            anchors.Add(clip.Start + clip.Duration);
-        }
+            (0, "Sequence start")
+        };
+        if (includePlayhead) anchors.Add((project.PlayheadSeconds, "Playhead"));
+        if (snapMarkers)
+            anchors.AddRange(project.Markers.Select(m => (m.Time, "Marker")));
+        if (snapClips)
+            foreach (var clip in project.Clips)
+            {
+                if (excluded.Contains(clip.Id)) continue;
+                anchors.Add((clip.Start, "Clip in"));
+                anchors.Add((clip.Start + clip.Duration, "Clip out"));
+            }
         foreach (var anchor in anchors)
-        {
             foreach (var edge in otherEdge is null
                 ? new[] { proposed } : new[] { proposed, otherEdge.Value })
             {
-                var delta = anchor - edge;
+                var delta = anchor.Time - edge;
                 var distance = Math.Abs(delta);
-                if (distance < best && distance <= threshold)
-                {
-                    best = distance;
-                    bestDelta = delta;
-                }
+                if (distance >= best || distance > threshold) continue;
+                best = distance;
+                bestDelta = delta;
+                chosen = anchor.Time;
+                kind = anchor.Kind;
             }
-        }
-        return Math.Max(0, proposed + bestDelta);
+        return (Math.Max(0, proposed + bestDelta), chosen, kind);
     }
 
     public static bool ToggleMarker(EditorProject project, double position)
