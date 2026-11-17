@@ -99,13 +99,29 @@ internal static class ExportQualityControlService
             throw new ArgumentException("Invalid expected sequence duration.");
         if (imageSequence)
             return await InspectImageSequenceAsync(exportedFile,expectedDuration,
-                expectedWidth,expectedHeight,expectedFps,token);
+                expectedWidth,expectedHeight,expectedFps,options,token);
         var path=Path.GetFullPath(exportedFile);
         if(!File.Exists(path)) throw new FileNotFoundException("Export is missing.",path);
-        var length=new FileInfo(path).Length;
+        var sourceInfo=new FileInfo(path);
+        var length=sourceInfo.Length;
+        var modified=sourceInfo.LastWriteTimeUtc;
         if(length==0)throw new InvalidDataException("Export file is empty.");
         progress?.Report("Checking container, stream metadata and duration…");
-        var probe=await ReadProbeAsync(path,token);
+        string probe;
+        try
+        {
+            probe=await ReadProbeAsync(path,token);
+            using var parsed=JsonDocument.Parse(probe);
+        }
+        catch(OperationCanceledException){throw;}
+        catch(Exception ex) when (ex is IOException or InvalidDataException or
+            JsonException or InvalidOperationException)
+        {
+            return new ExportQcReport(path,DateTimeOffset.UtcNow,length,"",0,
+                expectedDuration,false,false,false,false,
+                new[] { new ExportQcIssue(ExportQcSeverity.Error,"Container",
+                    "Unreadable or invalid export container: "+ex.Message) });
+        }
         using var document=JsonDocument.Parse(probe);
         var root=document.RootElement;
         var format=root.TryGetProperty("format",out var value)?value:default;
@@ -172,6 +188,10 @@ internal static class ExportQualityControlService
                 "Full frame/audio decode disabled; container metadata only."));
         progress?.Report("Calculating SHA-256 fingerprint…");
         var hash=await HashAsync(path,token);
+        sourceInfo.Refresh();
+        if(sourceInfo.Length!=length || sourceInfo.LastWriteTimeUtc!=modified)
+            issues.Add(new(ExportQcSeverity.Error,"Integrity",
+                "The exported file was modified during QC. Rerun validation."));
         return new ExportQcReport(path,DateTimeOffset.UtcNow,length,hash,duration,
             expectedDuration,videoPresent,audioPresent,decoded,false,issues);
     }
@@ -222,10 +242,15 @@ internal static class ExportQualityControlService
             out seconds) && double.IsFinite(seconds);
 
     private static async Task<IReadOnlyList<string>> ScanAsync(string path,
-        bool video,bool audio,ExportQcOptions options,CancellationToken token)
+        bool video,bool audio,ExportQcOptions options,CancellationToken token,
+        bool imageSequence=false,int imageFps=30)
     {
         var args=new List<string>{"-hide_banner","-nostdin","-loglevel","info",
-            "-xerror","-err_detect","explode","-i",path};
+            "-xerror","-err_detect","explode"};
+        if(imageSequence)
+            args.AddRange(new[]{"-framerate",imageFps.ToString(
+                CultureInfo.InvariantCulture),"-start_number","1"});
+        args.AddRange(new[]{"-i",path});
         if(video)
         {
             args.AddRange(new[]{"-map","0:v:0",
@@ -306,7 +331,7 @@ internal static class ExportQualityControlService
 
     private static async Task<ExportQcReport> InspectImageSequenceAsync(
         string destination,double duration,int width,int height,int fps,
-        CancellationToken token)
+        ExportQcOptions options,CancellationToken token)
     {
         var dir=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(destination))!,
             Path.GetFileNameWithoutExtension(destination)+"_frames");
@@ -347,11 +372,28 @@ internal static class ExportQualityControlService
                 issues.Add(new(ExportQcSeverity.Error,"Dimensions",
                     "PNG dimensions don't match requested output resolution."));
         }
+        var decoded=false;
+        if(files.Length>0 && options.FullDecode && fps>0)
+        {
+            try
+            {
+                var findings=await ScanAsync(Path.Combine(dir,"frame_%06d.png"),
+                    true,false,options,token,imageSequence:true,imageFps:fps);
+                ReadFindings(findings,issues,options,duration);
+                decoded=true;
+            }
+            catch(OperationCanceledException){throw;}
+            catch(Exception ex) when (ex is IOException or InvalidOperationException)
+            {
+                issues.Add(new(ExportQcSeverity.Error,"Decode",
+                    "A PNG frame failed decoding: "+ex.Message));
+            }
+        }
         issues.Add(new(ExportQcSeverity.Info,"Scope",
-            "Image sequence contains no encoded audio. Detailed picture analysis requires a separate video export."));
+            "Image sequence has no embedded audio; silence/clipping/A/V sync checks are not applicable."));
         return new ExportQcReport(dir,DateTimeOffset.UtcNow,bytes,"",
             fps>0?files.Length/(double)fps:0,duration,files.Length>0,false,
-            issues.All(i=>i.Severity!=ExportQcSeverity.Error),true,issues);
+            decoded,true,issues);
     }
 
     public static async Task<string> SaveReportAsync(ExportQcReport report,
