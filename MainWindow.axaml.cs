@@ -1892,7 +1892,7 @@ public partial class MainWindow : Window
         // must not jump directly between extremes on these sliders.
         var grading = title is "Exposure" or "Contrast" or "Saturation" or
             "Vibrance" or "Gamma" or "Temperature" or "Tint" or
-            "Shadows" or "Highlights";
+            "Shadows" or "Highlights" or "Wipe feather";
         var control = new Slider
         {
             Minimum = minimum, Maximum = maximum, Value = defaultValue,
