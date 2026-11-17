@@ -445,6 +445,11 @@ internal static class TimelineRenderService
         if (cudaCompositing && VideoColourManagement.Hdr(working))
             throw new InvalidOperationException(
                 "10-bit HDR compositing uses the high precision software pipeline.");
+        if (cudaCompositing && sequence.Clips.Any(c =>
+            ProfessionalTransitionLibrary.IsProfessional(c.VideoTransition)))
+            throw new InvalidOperationException(
+                "Advanced spatial and motion transitions use the existing " +
+                "software compositor; the encoder may still use GPU acceleration.");
         // Source-free adjustment clips never consume an FFmpeg input, but
         // all media/video/audio tags must use the same compact numbering.
         var sourceIndices = new int[sequence.Clips.Count];
