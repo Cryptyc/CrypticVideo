@@ -2856,7 +2856,10 @@ public partial class MainWindow : Window
         if (command is not ("StepBack" or "StepForward" or
             "StepFiveBack" or "StepFiveForward" or
             "StepSecondBack" or "StepSecondForward" or
-            "TimelineStart" or "TimelineEnd")) return;
+            "TimelineStart" or "TimelineEnd" or
+            "NudgeLeft" or "NudgeRight" or
+            "MoveTrackUp" or "MoveTrackDown" or
+            "PreviousKeyframe" or "NextKeyframe")) return;
         if (e.Source is TextBox or ComboBox or Slider or NumericUpDown)
             return;
         if (command is "StepBack" or "StepForward")
