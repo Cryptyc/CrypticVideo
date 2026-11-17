@@ -213,6 +213,8 @@ public partial class MainWindow : Window
         _panels["viewer"] = BuildViewerPanel();
         _panels["inspector"] = BuildInspectorPanel();
         Timeline.EffectDropped += OnTimelineEffectDropped;
+        // The hovered-panel maximise shortcut also works on the timeline.
+        TimelinePanel.PointerEntered += (_, _) => _keyboardHoveredPanelKey = "timeline";
         DockAll();
         UpdateEffectsWorkspaceButtons();
         RefreshSequencePicker();
