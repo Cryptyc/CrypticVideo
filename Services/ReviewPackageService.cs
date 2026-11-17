@@ -83,9 +83,17 @@ internal static class ReviewPackageService
 
     private static string Csv(IReadOnlyList<ReviewComment> notes)
     {
-        static string Cell(string value) =>
-            "\"" + value.Replace("\"", "\"\"").Replace("\r", " ")
-                .Replace("\n", " ") + "\"";
+        static string Cell(string value)
+        {
+            // Spreadsheet cells beginning with formula operators must be
+            // treated as text, never evaluated by CSV viewers.
+            var safe = value.Replace("\r", " ").Replace("\n", " ");
+            var trimmed = safe.TrimStart();
+            if (trimmed.StartsWith('=') || trimmed.StartsWith('+') ||
+                trimmed.StartsWith('-') || trimmed.StartsWith('@'))
+                safe = "'" + safe;
+            return "\"" + safe.Replace("\"", "\"\"") + "\"";
+        }
         var rows = new StringBuilder(
             "ID,TimeSeconds,EndSeconds,Priority,Status,Author,Text,Replies\r\n");
         foreach (var note in notes.OrderBy(n => n.Start))
