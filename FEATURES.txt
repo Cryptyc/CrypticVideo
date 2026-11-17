@@ -3608,3 +3608,25 @@ source directory or external media is ever deleted.
 No CI or automated build checks are added. Windows compilation,
 FFmpeg performance and the above regression cases should be verified
 locally before merging.
+
+
+## Keyboard frame-by-frame timeline navigation
+
+With the timeline or another non-editable part of the main editor focused:
+
+- **Right Arrow** advances the playhead by exactly one project frame.
+- **Left Arrow** moves the playhead back by exactly one project frame.
+- Holding a direction repeats frame steps; stepping while playback is active
+  pauses playback and updates both the playhead/timecode and still preview.
+- Navigation is bounded to frame zero and the end of the active sequence.
+  It uses integer frame positions at the project's frame rate, preventing
+  repeated floating-point rounding drift.
+- Arrow keys continue to move the caret/selection inside text input and
+  operate normal editor controls such as drop-down lists and sliders.
+- The bindings remain customizable in Keyboard Shortcuts; custom bindings
+  for Previous frame / Next frame continue to work.
+
+Manual regression: select a timeline clip and use Left/Right repeatedly;
+verify the timecode moves by exactly one frame per press, including at
+the first and final frames. Verify the same keys still work in title and
+search text boxes, property sliders and keyboard-shortcut preferences.
