@@ -194,7 +194,7 @@ internal static class CaptionFormatService
                     "3" or "6" or "9" => TitleTextAlignment.Right,
                     _ => TitleTextAlignment.Center
                 };
-                var graphic = standard with
+                var styleGraphic = standard with
                 {
                     FontFamily = font.Length is >= 1 and <= 128 ? font : "Arial",
                     FontSize = Float("Fontsize", 54, 18, 240),
@@ -207,7 +207,7 @@ internal static class CaptionFormatService
                     Tracking = Float("Spacing", 0, -5, 30),
                     Alignment = alignment
                 };
-                styles[name] = graphic;
+                styles[name] = styleGraphic;
                 continue;
             }
             if (!eventSection) continue;
