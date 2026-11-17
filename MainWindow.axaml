@@ -5,7 +5,7 @@
         Icon="avares://CrypticVideo/Assets/CrypticVideo.ico"
         Title="CrypticVideo — Video Editor" Width="1510" Height="920" MinWidth="1030" MinHeight="640"
         WindowStartupLocation="CenterScreen">
-  <Grid RowDefinitions="48,48,*,5,390,27">
+  <Grid x:Name="EditorRootGrid" RowDefinitions="48,48,*,5,390,27">
     <!-- Application toolbar -->
     <Border Grid.Row="0" Background="#171B24" BorderBrush="#2C3240" BorderThickness="0,0,0,1">
       <Grid ColumnDefinitions="Auto,*,Auto" Margin="17,0">
@@ -60,6 +60,7 @@
           <Menu Background="Transparent" VerticalAlignment="Center">
             <MenuItem Header="Workflow">
               <MenuItem Header="Source / Record monitor…" Click="SourceRecord_Click"/>
+              <MenuItem x:Name="TimelineWindowMenuItem" Header="Detach Timeline…" Click="ToggleTimelineWindow_Click"/>
               <MenuItem Header="Review &amp; Collaboration…" Click="Review_Click"/>
               <Separator/>
               <MenuItem Header="Previous empty gap" Click="PreviousGap_Click"/>
@@ -146,6 +147,8 @@
           <Button Content="Layouts…" Click="WorkspaceLayouts_Click"
                   ToolTip.Tip="Save and restore your preferred panel and timeline arrangement"/>
           <Button Content="Media ↔ Inspector" Click="Swap_Click"/>
+          <Button x:Name="TimelineWindowToggle" Content="Detach Timeline ↗" Click="ToggleTimelineWindow_Click"
+                  ToolTip.Tip="Move the full timeline into its own resizable window, or dock it back here"/>
           <Button Content="Reset" Click="ResetLayout_Click"/>
         </StackPanel>
       </Grid>
@@ -159,10 +162,11 @@
       <GridSplitter Grid.Column="3" ResizeDirection="Columns"/>
       <ContentControl x:Name="RightDock" Grid.Column="4"/>
     </Grid>
-    <GridSplitter Grid.Row="3" ResizeDirection="Rows" Background="#333B4B" Margin="7,0"/>
+    <GridSplitter x:Name="TimelineSplitter" Grid.Row="3" ResizeDirection="Rows" Background="#333B4B" Margin="7,0"/>
 
-    <!-- Timeline dock -->
-    <Border Grid.Row="4" Margin="7,0,7,6" Background="#171B24" BorderBrush="#303848" BorderThickness="1" CornerRadius="7">
+    <!-- This single named timeline panel moves between the dock and its own window. -->
+    <ContentControl x:Name="TimelineDockHost" Grid.Row="4">
+    <Border x:Name="TimelinePanel" Margin="7,0,7,6" Background="#171B24" BorderBrush="#303848" BorderThickness="1" CornerRadius="7">
       <Grid RowDefinitions="44,43,*">
         <Grid ColumnDefinitions="*,Auto" Background="#1E2430">
           <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center" Margin="14,0">
@@ -189,6 +193,8 @@
             </ComboBox>
           </StackPanel>
           <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="7" VerticalAlignment="Center" Margin="0,0,14,0">
+            <Button x:Name="TimelineHeaderDockButton" Content="↗ Detach" Click="ToggleTimelineWindow_Click"
+                    ToolTip.Tip="Detach this timeline onto another monitor; click again to dock"/>
             <Button Content="−" Click="ZoomOut_Click"/>
             <TextBlock Text="ZOOM" FontSize="10" Foreground="#A7B8D0" VerticalAlignment="Center"/>
             <Button Content="+" Click="ZoomIn_Click"/>
@@ -222,6 +228,7 @@
         </ScrollViewer>
       </Grid>
     </Border>
+    </ContentControl>
 
     <!-- Status -->
     <Border Grid.Row="5" Background="#171B24" BorderBrush="#303848" BorderThickness="0,1,0,0">
