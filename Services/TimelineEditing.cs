@@ -53,6 +53,7 @@ internal static class TimelineEditing
             var right = clip.CopyTrimmed(time, length - offset, offset);
             right.KeepKeyframesInRange(offset, length);
             clip.KeepKeyframesInRange(0, offset);
+            ProfessionalTransitionLibrary.PreserveOuterEdgesAfterSplit(clip, right);
             clip.ClampTransitionsToDuration(offset);
             right.ClampTransitionsToDuration(length - offset);
             if (!string.IsNullOrEmpty(clip.LinkGroupId))
@@ -124,6 +125,7 @@ internal static class TimelineEditing
                 var tail = clip.CopyTrimmed(from, end - to, to - start);
                 tail.KeepKeyframesInRange(to - start, end - start);
                 clip.KeepKeyframesInRange(0, from - start);
+                ProfessionalTransitionLibrary.PreserveOuterEdgesAfterSplit(clip, tail);
                 clip.ClampTransitionsToDuration(from - start);
                 tail.ClampTransitionsToDuration(end - to);
                 if (!string.IsNullOrEmpty(clip.LinkGroupId))
@@ -138,6 +140,9 @@ internal static class TimelineEditing
             else if (start < from)
             {
                 clip.KeepKeyframesInRange(0, from - start);
+                if (ProfessionalTransitionLibrary.IsProfessional(
+                    clip.VideoTransition))
+                    clip.VideoFadeOut = 0;
                 clip.Duration = from - start;
                 clip.ClampTransitionsToDuration(clip.Duration);
             }
@@ -151,6 +156,9 @@ internal static class TimelineEditing
                 clip.Duration = end - to;
                 clip.SourceIn = clip.SourceAt(skipped);
                 clip.TimeRemap = clip.TimeRemap.Slice(skipped);
+                if (ProfessionalTransitionLibrary.IsProfessional(
+                    clip.VideoTransition))
+                    clip.VideoFadeIn = 0;
                 clip.ClampTransitionsToDuration(clip.Duration);
             }
         }
