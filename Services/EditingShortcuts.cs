@@ -172,10 +172,47 @@ internal static class EditingShortcuts
             var saved = JsonSerializer.Deserialize<Dictionary<string, string>>(
                 File.ReadAllText(FilePath));
             if (saved is null) return defaults;
-            // Partial or outdated files retain defaults for newly added commands.
+
+            // Preserve existing user choices first. New defaults may overlap
+            // a previously customized shortcut; never reset the entire
+            // preference file just because a new command was introduced.
+            var merged = new Dictionary<string, string>(StringComparer.Ordinal);
+            var occupied = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var cmd in Commands)
-                if (saved.TryGetValue(cmd.Id, out var value)) defaults[cmd.Id] = value;
-            return Validate(defaults, out _) ? defaults : Defaults();
+            {
+                if (!saved.TryGetValue(cmd.Id, out var custom) ||
+                    !TryParse(custom, out _, out _, out var key) ||
+                    !occupied.Add(key)) continue;
+                merged[cmd.Id] = custom;
+            }
+            foreach (var cmd in Commands)
+            {
+                if (merged.ContainsKey(cmd.Id)) continue;
+                TryParse(cmd.Default, out var key, out _, out var canonical);
+                var choice = cmd.Default;
+                if (occupied.Contains(canonical))
+                {
+                    // The old user binding wins; give the new command a
+                    // distinct modifier-rich default that can be edited in
+                    // Keyboard Shortcuts afterwards.
+                    foreach (var prefix in new[]
+                    {
+                        "Ctrl+Alt+Shift+", "Ctrl+Shift+", "Ctrl+Alt+",
+                        "Alt+Shift+"
+                    })
+                    {
+                        var candidate = prefix + key;
+                        if (!TryParse(candidate, out _, out _, out var alternate) ||
+                            occupied.Contains(alternate)) continue;
+                        choice = candidate;
+                        canonical = alternate;
+                        break;
+                    }
+                }
+                merged[cmd.Id] = choice;
+                occupied.Add(canonical);
+            }
+            return Validate(merged, out _) ? merged : defaults;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
                                     or JsonException) { return defaults; }
