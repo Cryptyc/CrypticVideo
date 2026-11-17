@@ -264,8 +264,7 @@ internal static class ExportQualityControlService
         token.ThrowIfCancellationRequested();
         if(process.ExitCode!=0)
             throw new InvalidOperationException("FFmpeg reported decode errors: "+
-                string.Join(" | ",tail).Take(900).Aggregate(new StringBuilder(),
-                    (builder,c)=>builder.Append(c)).ToString());
+                string.Join(" | ",tail)[..Math.Min(900,string.Join(" | ",tail).Length)]);
         return lines;
     }
 
