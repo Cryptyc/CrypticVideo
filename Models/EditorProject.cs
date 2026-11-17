@@ -558,6 +558,9 @@ public sealed class TimelineClip
             .OrderBy(k => k.Time).ToArray();
         Keyframes.Clear();
         Keyframes.AddRange(rebased);
+        for (var i = 0; i < EffectStack.Count; i++)
+            EffectStack[i] = StackEffectAutomation.Rebase(
+                EffectStack[i], from, Math.Max(0, to - from));
         for (var i = 0; i < Masks.Count; i++)
             Masks[i] = Masks[i].Crop(from, to);
     }
