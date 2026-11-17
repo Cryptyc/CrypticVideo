@@ -16,6 +16,7 @@ internal static class ClipKeyframeMath
             ClipKeyframeProperty.PositionX => (-960, 960),
             ClipKeyframeProperty.PositionY => (-540, 540),
             ClipKeyframeProperty.VolumeDb => (-60, 12),
+            ClipKeyframeProperty.AdjustmentStrength => (0, 1),
             _ => (0, 1)
         };
 
@@ -110,6 +111,7 @@ internal static class ClipKeyframeMath
             ClipKeyframeProperty.Zoom => original.Zoom,
             ClipKeyframeProperty.PositionX => original.PositionX,
             ClipKeyframeProperty.PositionY => original.PositionY,
+            ClipKeyframeProperty.AdjustmentStrength => original.AdjustmentStrength,
             _ => original.VolumeDb
         };
 
