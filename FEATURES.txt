@@ -3713,10 +3713,12 @@ not a one-time analysis/rewrite of a selected source file.
 | Ctrl+1 / 2 / 3 / 4 | Editing / Colour / Audio / Effects workspace |
 | Ctrl+Alt+L | Focus timeline |
 | F | Toggle detachable fullscreen preview |
-| Ctrl+Alt+V | Maximize / restore detached preview |
+| Ctrl+Alt+V | Maximize / restore the panel last hovered by the pointer |
 
 The preview fullscreen window also accepts F to exit fullscreen and
-Escape to dock the preview back into the editor.
+Escape to dock the preview back into the editor. Maximization works for
+the currently hovered dockable panel, including media, effects, scopes,
+mixer, inspector and viewer.
 
 All new bindings share the existing remappable shortcut dispatcher.
 Text boxes, dropdowns, sliders and numeric editors keep their own
