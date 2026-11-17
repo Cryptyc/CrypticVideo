@@ -129,9 +129,19 @@ internal static class ProfessionalTransitionLibrary
         }
         else
         {
-            // Preserve existing transition on an untouched side.
-            if (incoming) clip.VideoFadeIn = seconds;
-            if (outgoing) clip.VideoFadeOut = seconds;
+            // Applying only one edge must not silently shorten the
+            // opposite edge. Both edges share the available clip duration.
+            if (incoming && outgoing)
+            {
+                clip.VideoFadeIn = Math.Min(seconds, clip.Duration / 2);
+                clip.VideoFadeOut = Math.Min(seconds, clip.Duration - clip.VideoFadeIn);
+            }
+            else if (incoming)
+                clip.VideoFadeIn = Math.Min(seconds,
+                    Math.Max(0, clip.Duration - clip.VideoFadeOut));
+            else if (outgoing)
+                clip.VideoFadeOut = Math.Min(seconds,
+                    Math.Max(0, clip.Duration - clip.VideoFadeIn));
             clip.ClampTransitionsToDuration(clip.Duration);
         }
     }
