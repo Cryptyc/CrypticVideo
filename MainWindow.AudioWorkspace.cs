@@ -82,6 +82,9 @@ public partial class MainWindow
                 "remain in the Clip Properties mixer.");
         };
         stack.Children.Add(details);
+        var cleanup = new Button { Content = "Open Dialogue Cleanup for selected clips…" };
+        cleanup.Click += DialogueCleanup_Click;
+        stack.Children.Add(cleanup);
         var scroll = new ScrollViewer
         {
             Content = stack,
