@@ -187,37 +187,39 @@ internal static class CaptionAdvancedService
     public static IReadOnlyList<Finding> Check(EditorProject project,
         double maxCharactersPerSecond = 20, int maxLineLength = 42)
     {
-        var clips = CaptionService.Captions(project.ActiveSequence);
+        var physical = CaptionService.Captions(project.ActiveSequence);
+        var cues = CaptionService.LogicalCues(project.ActiveSequence);
         var result = new List<Finding>();
         var otherEnd = project.Clips.Where(c => !CaptionService.IsCaption(c))
             .Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max();
-        TimelineClip? prior = null;
-        foreach (var c in clips)
+        var priorEnd = 0d;
+        foreach (var cue in cues)
         {
-            var text = c.Title!.Text.Replace("\r", "");
+            var clip = physical.First(c => Math.Abs(c.Start - cue.Start) < .0001 &&
+                c.Title?.Text == cue.Text);
+            var text = cue.Text.Replace("\r", "");
             var lines = text.Split('\n');
-            if (prior is not null && c.Start < prior.Start + prior.Duration - .001)
-                result.Add(new Finding(c.Id, "Overlaps previous caption", c.Start, true));
-            if (c.Start + c.Duration > otherEnd + 1d / project.FrameRate)
-                result.Add(new Finding(c.Id, "Extends past the programme media", c.Start, true));
-            if (lines.Length > 2)
-                result.Add(new Finding(c.Id, "More than two text lines", c.Start));
+            void Report(string message, bool error = false) =>
+                result.Add(new Finding(clip.Id, message, cue.Start, error));
+            if (cue.Start < priorEnd - .001)
+                Report("Overlaps previous caption", true);
+            if (otherEnd > 0 &&
+                cue.End > otherEnd + 1d / project.FrameRate)
+                Report("Extends past the programme media", true);
+            if (lines.Length > 2) Report("More than two text lines");
             if (lines.Any(l => l.Length > maxLineLength))
-                result.Add(new Finding(c.Id, $"Line longer than {maxLineLength} characters", c.Start));
+                Report($"Line longer than {maxLineLength} characters");
+            var duration = cue.End - cue.Start;
             var cps = text.Count(ch => !char.IsWhiteSpace(ch)) /
-                Math.Max(0.05, c.Duration);
+                Math.Max(0.05, duration);
             if (cps > maxCharactersPerSecond)
-                result.Add(new Finding(c.Id,
-                    $"Reading speed {cps:0.#} cps exceeds {maxCharactersPerSecond:0.#}", c.Start));
-            if (c.Duration < 0.8)
-                result.Add(new Finding(c.Id, "Duration under 0.8 seconds", c.Start));
-            if (c.Duration > 7)
-                result.Add(new Finding(c.Id, "Duration over 7 seconds", c.Start));
-            if (text.Trim().Length == 0)
-                result.Add(new Finding(c.Id, "Empty caption", c.Start, true));
-            if (!CaptionWordTiming.Valid(c.CaptionWords, c.Duration))
-                result.Add(new Finding(c.Id, "Invalid word timing", c.Start, true));
-            prior = c;
+                Report($"Reading speed {cps:0.#} cps exceeds {maxCharactersPerSecond:0.#}");
+            if (duration < 0.8) Report("Duration under 0.8 seconds");
+            if (duration > 7) Report("Duration over 7 seconds");
+            if (text.Trim().Length == 0) Report("Empty caption", true);
+            if (cue.Words is { } words && !CaptionWordTiming.Valid(words, duration))
+                Report("Invalid word timing", true);
+            priorEnd = Math.Max(priorEnd, cue.End);
         }
         return result;
     }
