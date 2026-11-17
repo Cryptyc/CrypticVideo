@@ -131,14 +131,18 @@ public partial class MainWindow
             Timeline.TrackHeightPixels, _swapped,
             _audioWorkspaceVisible ? "Audio" :
             _colourWorkspaceVisible ? "Color" :
-            _effectsBrowserVisible ? "Effects" : "Editing",
-            _timelineWindow is not null,
-            _timelineWindow is { WindowState: WindowState.Normal } floating
-                ? Math.Clamp(floating.Bounds.Width, 720, 8192)
-                : _timelineFloatWidth,
-            _timelineWindow is { WindowState: WindowState.Normal } detached
-                ? Math.Clamp(detached.Bounds.Height, 300, 8192)
-                : _timelineFloatHeight);
+            _effectsBrowserVisible ? "Effects" : "Editing")
+        {
+            TimelineFloating = _timelineWindow is not null,
+            TimelineWindowWidth =
+                _timelineWindow is { WindowState: WindowState.Normal } floating
+                    ? Math.Clamp(floating.Bounds.Width, 720, 8192)
+                    : _timelineFloatWidth,
+            TimelineWindowHeight =
+                _timelineWindow is { WindowState: WindowState.Normal } detached
+                    ? Math.Clamp(detached.Bounds.Height, 300, 8192)
+                    : _timelineFloatHeight
+        };
     }
 
     private void ApplyWorkspaceLayout(WorkspaceLayoutPreset preset)
