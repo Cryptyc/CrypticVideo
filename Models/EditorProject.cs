@@ -599,6 +599,9 @@ public sealed class EditorSequence
     public int VideoTrackCount => Tracks.Count(t => t.Kind == TimelineTrackKind.Video);
     public bool[] LockedTracks { get; set; } = new bool[5];
     public List<TimelineMarker> Markers { get; } = new();
+    public List<ReviewComment> ReviewComments { get; } = new();
+    public List<ReviewVersion> ReviewVersions { get; } = new();
+    public List<ReviewSignoff> ReviewSignoffs { get; } = new();
     public AudioTrackSettings[] AudioTracks { get; set; } =
         Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToArray();
     public MasterAudioSettings MasterAudio { get; set; } = new();
