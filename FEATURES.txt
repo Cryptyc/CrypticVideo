@@ -3953,3 +3953,115 @@ undo step. Undo/redo restores the timeline exactly as for normal drags.
 
 No CI or automated build checks were added or run. Verify the Avalonia
 interaction flows locally on Windows before merging.
+
+## Export Quality Control (post-render)
+
+CrypticVideo now provides an optional, **non-destructive quality-control
+pass** for finished delivery files. QC never modifies the render, edits
+the timeline or deletes a delivered file. It uses the bundled FFmpeg 9
+and FFprobe. Checks operate on the committed output, not on a temporary
+render or an estimation based only on the source media.
+
+### Using QC
+
+- In **Export & Delivery**, keep **Run post-export quality control**
+  checked when queueing a job. This setting is captured with each job;
+  changing it later will not affect queued renders.
+- After rendering completes, QC checks the delivered asset and saves a
+  sibling `.qc.json` report. Queue details show **PASS** or **FAILED**,
+  warning/error counts and the first finding. **View QC report** shows
+  all timestamped findings.
+- Select a completed delivery and choose **QC selected export** to run
+  QC again without re-encoding. It uses the immutable job's expected
+  resolution, duration, frame rate and audio requirements.
+- The **Advanced single export** MP4 dialog has a corresponding checked
+  by-default quality-control option. When enabled, the QC summary and
+  JSON report location appear below the completed export information.
+- A QC run can be canceled. Canceling or failing QC **never cancels,
+  rolls back or deletes the finished render**. An exported asset can be
+  successful with QC warnings or even QC errors requiring manual review.
+  Reports are separate files; sharing media does not embed QC metadata.
+
+### What gets checked
+
+1. **File/container validation:** verify file exists and is nonempty,
+   run FFprobe, check a readable container and expected video/audio
+   streams, expected resolution, delivered duration and source/file
+   changes during scanning. A SHA-256 fingerprint of successful
+   container exports is saved for chain-of-custody checks. A full
+   FFmpeg decode detects corrupt video/audio packets and incomplete
+   playable data; decode errors count as QC **errors**.
+2. **Black frames:** FFmpeg `blackdetect` flags spans longer than
+   0.30 seconds with about 98% dark pixels. Results have start and
+   end timestamps. Intentional fade-to-black, title cards and black
+   leader can legitimately trigger **warnings**.
+3. **Audio clipping risk:** FFmpeg `astats` inspects decoded audio
+   sample peaks. Peaks of -0.1 dBFS or louder trigger a **warning**
+   to review for digital clipping. Sample peak checks cannot prove
+   distortion or reliably detect inter-sample true-peak overs.
+4. **Silence:** FFmpeg `silencedetect` flags audio below -50 dBFS
+   lasting at least 1.5 seconds, including long trailing silence.
+   Intentional quiet passages may be flagged. This is amplitude
+   detection, not speech detection.
+5. **Audio/video synchronisation indicators:** FFprobe compares
+   stream start timestamps (warning if more than 120 ms apart) and
+   video/audio stream lengths (warning if more than 500 ms apart).
+   This detects likely container-timestamp problems and unexpected
+   gaps/tails but **cannot verify perceptual lip sync**; listening
+   and reviewing the result is still necessary.
+6. **PNG image-sequence validation:** count frames against the
+   expected timeline frame count, check numbering for gaps and
+   out-of-order names, verify minimum file size and output dimensions,
+   and fully decode the image sequence to detect corrupt PNGs and
+   black spans. PNG files have no embedded audio, so silence,
+   clipping and A/V sync checks are not applicable.
+
+### Reports and issue severity
+
+Reports include path, UTC scan date, bytes, expected and observed
+duration, video/audio presence, full-decode completion, SHA-256 when
+available and an array of typed findings with severity, category,
+description and timecode ranges in seconds. They are saved adjacent to
+the export as `<output filename>.qc.json` (or next to the PNG frame
+folder). Existing report files may be replaced by a fresh check,
+but **never** the exported media itself.
+
+**Error:** missing/corrupt streams, unplayable output, mismatched
+dimensions or significant duration deviation. **Warning:** black
+frames, unusually quiet regions, sample peaks near full scale or
+A/V timestamp drift indicators. **Info:** scope/feature limitations.
+A **PASS with warnings** means all hard integrity checks passed;
+it does not certify creative quality.
+
+QC requires an extra decode pass and SHA-256 read, so it can take
+significant time and I/O on long 4K/HDR masters. The queue remains
+modeless during analysis. Report thresholds are currently fixed
+defaults; users can rerun the same checks on a completed file.
+
+### Windows manual regression checklist
+
+1. Export a valid 1080p 30 FPS H.264 MP4. Verify QC PASS with no
+   false container/dimension errors and a saved JSON report.
+2. Export ProRes and DNxHR MOV, HEVC/HDR MP4 and PNG frame sequences.
+   Validate correct stream detection, frame count and output dimensions.
+3. Export a sequence with 1 second of intentional black leader and
+   2 seconds of silence; confirm warnings show correct ranges.
+4. Export audio close to 0 dBFS and quieter clean dialogue; confirm
+   clipping *risk* is reported without claiming definitive distortion.
+5. Deliver video with intentional audio lead/lag and very different
+   stream lengths; check timestamp warnings and expected tolerances.
+6. Corrupt/truncate a copy of a completed export and rerun QC. Confirm
+   a decode/container error or missing-frame error; the original remains
+   available and the QC process never overwrites it.
+7. Turn QC off for one queued job and on for another, then change the
+   checkbox. Verify settings remain per-job and QC runs only when
+   requested.
+8. Cancel a running QC pass (not the render). Confirm the committed
+   file is retained, queue shows Completed and manual recheck works.
+9. Save/read the JSON QC report, reopen the delivery workspace and
+   inspect warnings including file fingerprint and timestamp ranges.
+10. Verify no changes to playback, image colour management, encoding,
+    existing project files, export fallback or the GPU-native engine.
+
+No CI, build checks or workflows were added or run. Build and validate
+these scenarios manually on Windows before merging.
