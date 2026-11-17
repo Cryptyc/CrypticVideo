@@ -655,7 +655,11 @@ internal sealed partial class DeliveryWindow : Window
                 }
             }
         }
-        finally { _workerRunning = false; }
+        finally
+        {
+            _workerRunning = false;
+            RefreshQueue(); // Re-enable manual QC when the delivery queue is idle.
+        }
     }
 
     private void RecordHistory(DeliveryJob job)
