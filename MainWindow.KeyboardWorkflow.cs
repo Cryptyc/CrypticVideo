@@ -15,6 +15,7 @@ public partial class MainWindow
     private double? _keyboardMarkIn;
     private double? _keyboardMarkOut;
     private string? _keyboardMarkSequenceId;
+    private string _keyboardHoveredPanelKey = "viewer";
 
     private void StepKeyboardFrames(int frames)
     {
@@ -371,6 +372,21 @@ public partial class MainWindow
         window.Activate();
     }
 
+    private void MaximizeHoveredPanel()
+    {
+        var key = _keyboardHoveredPanelKey;
+        if (!_panels.ContainsKey(key)) key = "viewer";
+        if (!_floating.TryGetValue(key, out var window))
+        {
+            FloatPanel(key);
+            _floating.TryGetValue(key, out window);
+        }
+        if (window is null) return;
+        window.WindowState = window.WindowState == WindowState.Maximized
+            ? WindowState.Normal : WindowState.Maximized;
+        window.Activate();
+    }
+
     private bool DispatchKeyboardWorkflow(string command)
     {
         switch (command)
@@ -409,7 +425,7 @@ public partial class MainWindow
             case "WorkspaceEffects": KeyboardWorkspace("Effects"); break;
             case "FocusTimeline": Timeline.Focus(); break;
             case "FullscreenPreview": KeyboardPreviewWindow(true); break;
-            case "MaximizeViewer": KeyboardPreviewWindow(false); break;
+            case "MaximizeViewer": MaximizeHoveredPanel(); break;
             default: return false;
         }
         return true;
