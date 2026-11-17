@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 18;
+    public const int CurrentVersion = 19;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -88,6 +88,9 @@ internal static class ProjectFileService
                 AudioTracks = seq.AudioTracks.ToList(),
                 MasterAudio = seq.MasterAudio,
                 MulticamGroups = seq.MulticamGroups.ToList(),
+                ReviewComments = seq.ReviewComments.ToList(),
+                ReviewVersions = seq.ReviewVersions.ToList(),
+                ReviewSignoffs = seq.ReviewSignoffs.ToList(),
                 Clips = seq.Clips.Select(clip => CaptureClip(clip, directory)).ToList()
             }).ToList()
         };
@@ -277,6 +280,12 @@ internal static class ProjectFileService
                     MasterAudio = entry.MasterAudio
                 };
                 seq.Markers.AddRange(entry.Markers);
+                if (data.Version >= 19)
+                {
+                    seq.ReviewComments.AddRange(entry.ReviewComments);
+                    seq.ReviewVersions.AddRange(entry.ReviewVersions);
+                    seq.ReviewSignoffs.AddRange(entry.ReviewSignoffs);
+                }
                 if (data.Version >= 12)
                     seq.MulticamGroups.AddRange(entry.MulticamGroups);
                 foreach (var clip in entry.Clips)
@@ -343,7 +352,7 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or CurrentVersion))
+        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 18 or CurrentVersion))
             throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1–{CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
@@ -379,7 +388,9 @@ internal static class ProjectFileService
                         string.IsNullOrWhiteSpace(m.Name) || m.Name.Length > 128 ||
                         !ValidNonnegative(m.Time) || m.Time > 24 * 3600) ||
                     seq.Markers.Select(m => m.Id).Distinct(StringComparer.Ordinal)
-                        .Count() != seq.Markers.Count) ||
+                        .Count() != seq.Markers.Count ||
+                    (data.Version >= 19 && !ReviewRules.ValidCollection(
+                        seq.ReviewComments, seq.ReviewVersions, seq.ReviewSignoffs))) ||
                 sequenceFiles.Select(seq => seq.Id).Distinct(StringComparer.Ordinal).Count() != sequenceFiles.Count ||
                 !sequenceFiles.Any(seq => seq.Id == data.ActiveSequenceId))
                 throw new InvalidDataException("Invalid project sequence definitions.");
@@ -742,6 +753,9 @@ internal sealed class SequenceEntry
     public MasterAudioSettings MasterAudio { get; set; } = new();
     public List<ClipEntry> Clips { get; set; } = new();
     public List<MulticamGroup> MulticamGroups { get; set; } = new();
+    public List<ReviewComment> ReviewComments { get; set; } = new();
+    public List<ReviewVersion> ReviewVersions { get; set; } = new();
+    public List<ReviewSignoff> ReviewSignoffs { get; set; } = new();
 }
 
 internal sealed class MediaEntry

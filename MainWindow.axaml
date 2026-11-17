@@ -60,6 +60,7 @@
           <Menu Background="Transparent" VerticalAlignment="Center">
             <MenuItem Header="Workflow">
               <MenuItem Header="Source / Record monitor…" Click="SourceRecord_Click"/>
+              <MenuItem Header="Review &amp; Collaboration…" Click="Review_Click"/>
               <Separator/>
               <MenuItem Header="Previous empty gap" Click="PreviousGap_Click"/>
               <MenuItem Header="Next empty gap" Click="NextGap_Click"/>

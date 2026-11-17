@@ -4339,3 +4339,120 @@ preview/export render pipeline remain the source of truth.
 
 No CI, automated build checks or workflows were added. The Windows Avalonia
 build and FFmpeg output should be validated locally before merging.
+
+
+## Professional Review & Collaboration
+
+Open **Workflow → Review & Collaboration…**. All review data is stored
+per sequence inside the ordinary CrypticVideo project file, not in an
+external cloud account. The standalone review window can stay open while
+editing. Comments and signoffs participate in undo/redo, autosave, crash
+recovery and sequence switching. Project schema **v19** reads all
+previously supported versions (including v18).
+
+### Six professional improvements
+
+1. **Frame-accurate, threaded feedback.** Add comments at a sequence time
+   or range, optionally anchored to the currently selected clip, with
+   author, normal/high/blocking priority, replies, corrections, and
+   open/resolved status. Text is limited to 4,000 characters per message,
+   with 50 replies per thread. Comments are preserved if their referenced
+   source clip is later deleted.
+
+2. **Timeline review pins and navigation.** Coloured note pins appear in
+   the *lower* half of the time ruler; existing editable timeline markers
+   remain independent. Blue = normal, amber = high, red = blocking,
+   grey = resolved. Click a pin to open its thread and seek. Filter by
+   open/resolved/priority, search by author/content, or navigate between
+   open comments while editing. Pin positions are sequence timecodes;
+   moving a clip does not silently change the historical timestamp.
+
+3. **Edit versions and precise change comparisons.** Capture named
+   versions directly from the active edit. Snapshots store hashes and
+   clip placements for comparing added/removed/changed/moved/trimmed
+   clips, along with track, mixer, marker and colour state. Compare an
+   older version to the current edit or to another named version.
+   These are *lightweight edit-state snapshots*, not render or full
+   media backups; the workflow does not offer playback of historical
+   footage or rollback of an entire old edit.
+
+4. **Approval/signoff gates and audit.** Record a named **Approved** or
+   **Changes requested** decision against a specific edit version,
+   complete with date and a note. Approval requires all four checklist
+   items (picture, audio, captions, feedback) and no open *blocking*
+   comments. Newer decisions from the same reviewer supersede earlier
+   ones when evaluating current readiness, while the history remains
+   stored. If the edit fingerprint changes, earlier approvals become
+   historical and cannot represent an approval of the current timeline.
+   Reviewer names are attribution, **not authenticated identities**.
+
+5. **Portable, interactive offline review packages.** Export a ZIP with
+   review.html (open locally in a modern browser), review-feedback.json
+   and comments.csv, optionally bundling an existing MP4 export under
+   4 GiB as review.mp4. Reviewers can play the video, jump to timecodes,
+   add threads/replies, resolve/reopen, complete the checklist, sign
+   off and download an updated review-feedback.json. The HTML requires
+   no account, hosted server or network access. The video and edit
+   snapshot must represent the same cut; the editor does not
+   automatically verify an externally rendered video's timing.
+
+6. **Feedback round-trip, de-duplication and conflict protection.**
+   Choose **Import returned review-feedback.json…**. The importer
+   validates schema, sequence ID and known version ID, size and all
+   reviewer content before an atomic project edit. New thread/reply
+   IDs are added once, newer status updates are merged, and decisions
+   are recorded without deleting history. If an incoming comment tries
+   to overwrite locally authored text/anchors or reuse an approval ID
+   with different content, CrypticVideo preserves the local entry and
+   reports the conflict count. Reimporting the same unchanged JSON
+   adds no duplicates. The returned package is not a cloud-sync or
+   realtime multi-user collaboration service.
+
+### Workflow
+1. Finish a cut, then capture a named edit version in the Versions tab.
+2. Add and assign review notes using a clear reviewer name, sequence
+   timecode/range and priority.
+3. In the Offline exchange tab, optionally choose the matching MP4 and
+   save a ZIP package. Send the ZIP by your preferred means.
+4. The reviewer extracts the ZIP, opens review.html, adds feedback and
+   downloads review-feedback.json. Return this single JSON file to the
+   editor.
+5. Import feedback, resolve blocking threads, compare the current edit
+   against the reviewed version, capture a fresh version if anything
+   changed, then record a new signoff against that version.
+
+### Security and limits
+- Review JSON is constrained to 2 MiB, note count 2,000, snapshot count
+  50, approvals 400, and snapshot clip count 3,000. ZIP media is copied
+  through streaming I/O and temporary files are removed on failure.
+- The offline HTML uses escaped content, text-only browser DOM insertion
+  and a base64 data payload to avoid injecting reviewer text into scripts.
+  CSV formula-like cells are explicitly made safe as spreadsheet text.
+- A review package deliberately exposes comments and reviewer names
+  to anyone it is shared with; treat the ZIP as a shared private review
+  document. It does not contain the native project file.
+- Review status is advisory; it does not silently block ordinary export,
+  because older cuts and internal drafts may intentionally be unapproved.
+
+### Suggested Windows manual regression checks
+1. Open two sequences and confirm comments, pin colours, filters, clip
+   anchors, previous/next navigation and replies are sequence-local.
+2. Add/resolve/correct a note; undo and redo each operation; save/reopen,
+   autosave/recover and compare old v18 project compatibility.
+3. Capture v1, move/trim clips/change mixer/grade, capture v2 and compare
+   snapshots both ways. Confirm that changed edits invalidate v1
+   approvals without erasing v1's audit.
+4. Test signoff with missing checklist items, open blocking issues,
+   complete checklist, changes requested, and updated approval.
+5. Package with and without an MP4; inspect the ZIP, open review.html in
+   a local browser, create comments, replies, status changes and
+   an approval. Export feedback JSON. Ensure browser rendering is safe
+   with notes containing <, >, quotes, special characters and newlines.
+6. Import feedback twice, merge new and existing IDs, simulate a
+   conflicting text edit and verify that local authored content is
+   preserved. Test wrong-sequence and unknown-version imports, invalid
+   JSON and cancellation while copying a large MP4.
+
+No CI, build workflow or automated build check was added. Windows
+Avalonia compilation and browser/MP4 package workflows should be
+tested locally before merging.
