@@ -62,6 +62,12 @@ internal static class ProjectFileService
                 Width = m.Width,
                 Height = m.Height,
                 FramesPerSecond = m.FramesPerSecond,
+                NominalFramesPerSecond = m.NominalFramesPerSecond,
+                VideoCodec = m.VideoCodec, AudioCodec = m.AudioCodec,
+                PixelFormat = m.PixelFormat, AudioSampleRate = m.AudioSampleRate,
+                AudioChannelLayout = m.AudioChannelLayout,
+                RotationDegrees = m.RotationDegrees,
+                SourceTimecode = m.SourceTimecode,
                 ColourInfo = m.ColourInfo,
                 BinId = m.BinId, Tags = m.Tags, Rating = m.Rating,
                 Notes = m.Notes, ContentSha256 = m.ContentSha256,
@@ -227,6 +233,13 @@ internal static class ProjectFileService
                 Width = item.Width,
                 Height = item.Height,
                 FramesPerSecond = item.FramesPerSecond,
+                NominalFramesPerSecond = item.NominalFramesPerSecond,
+                VideoCodec = item.VideoCodec ?? "", AudioCodec = item.AudioCodec ?? "",
+                PixelFormat = item.PixelFormat ?? "",
+                AudioSampleRate = item.AudioSampleRate,
+                AudioChannelLayout = item.AudioChannelLayout ?? "",
+                RotationDegrees = item.RotationDegrees,
+                SourceTimecode = item.SourceTimecode ?? "",
                 ColourInfo = item.ColourInfo ?? new MediaColourInfo(),
                 BinId = item.BinId ?? "", Tags = item.Tags ?? "",
                 Rating = item.Rating, Notes = item.Notes ?? "",
@@ -412,6 +425,14 @@ internal static class ProjectFileService
                 (!item.HasAudio && !item.HasVideo) ||
                 item.Width < 0 || item.Height < 0 ||
                 !ValidNonnegative(item.FramesPerSecond) ||
+                !ValidNonnegative(item.NominalFramesPerSecond) ||
+                item.AudioSampleRate is < 0 or > 768000 ||
+                Math.Abs(item.RotationDegrees) > 3600 ||
+                (item.VideoCodec?.Length ?? 0) > 128 ||
+                (item.AudioCodec?.Length ?? 0) > 128 ||
+                (item.PixelFormat?.Length ?? 0) > 128 ||
+                (item.AudioChannelLayout?.Length ?? 0) > 128 ||
+                (item.SourceTimecode?.Length ?? 0) > 128 ||
                 !MediaColourInfo.IsValid(item.ColourInfo) ||
                 !MediaOrganization.IsValidAsset(item.BinId, item.Tags, item.Rating,
                     item.Notes, item.ContentSha256, item.FingerprintSize,
@@ -714,6 +735,14 @@ internal sealed class MediaEntry
     public int Width { get; set; }
     public int Height { get; set; }
     public double FramesPerSecond { get; set; }
+    public double NominalFramesPerSecond { get; set; }
+    public string VideoCodec { get; set; } = "";
+    public string AudioCodec { get; set; } = "";
+    public string PixelFormat { get; set; } = "";
+    public int AudioSampleRate { get; set; }
+    public string AudioChannelLayout { get; set; } = "";
+    public int RotationDegrees { get; set; }
+    public string SourceTimecode { get; set; } = "";
     public MediaColourInfo? ColourInfo { get; set; } = new();
     public string BinId { get; set; } = "";
     public string Tags { get; set; } = "";
