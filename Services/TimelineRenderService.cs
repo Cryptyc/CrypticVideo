@@ -441,14 +441,8 @@ internal static class TimelineRenderService
         if (cudaCompositing && VideoColourManagement.Hdr(working))
             throw new InvalidOperationException(
                 "10-bit HDR compositing uses the high precision software pipeline.");
-        if (includeVideo)
-        {
-        output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds}," +
-            (cudaCompositing ? "format=yuv420p,hwupload[base0];" :
-                VideoColourManagement.CompositorBase(working)));
-
-        // Input numbering skips source-free adjustment clips. The same
-        // mapping is used by nested graphs and the FFmpeg argument builder.
+        // Source-free adjustment clips never consume an FFmpeg input, but
+        // all media/video/audio tags must use the same compact numbering.
         var sourceIndices = new int[sequence.Clips.Count];
         var sourceCount = 0;
         for (var i = 0; i < sequence.Clips.Count; i++)
@@ -456,6 +450,12 @@ internal static class TimelineRenderService
             sourceIndices[i] = sourceCount;
             if (!sequence.Clips[i].IsAdjustmentLayer) sourceCount++;
         }
+        if (includeVideo)
+        {
+        output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds}," +
+            (cudaCompositing ? "format=yuv420p,hwupload[base0];" :
+                VideoColourManagement.CompositorBase(working)));
+
         // Lower video tracks behind upper tracks; adjustment clips process
         // the already composited layers *at their point in this ordering*.
         var sorted = sequence.Clips.Select((clip, index) =>
@@ -585,7 +585,8 @@ internal static class TimelineRenderService
         {
             // Linked video/audio clips contribute only the linked audio clip.
             // Every other audio-bearing source feeds its assigned track bus.
-            var audio = sequence.Clips.Select((clip, index) => (clip, index))
+            var audio = sequence.Clips.Select((clip, i) =>
+                (clip, index: sourceIndices[i]))
                 .Where(item => item.clip.HasAudio && (
                     item.clip.IsAudio ||
                     string.IsNullOrEmpty(item.clip.LinkGroupId) ||
