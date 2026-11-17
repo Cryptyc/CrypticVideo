@@ -3883,7 +3883,8 @@ rendering system or introducing a second edit model.
 
 Right-click an unlocked timeline clip and choose **Precision edit
 (roll / slip / slide / track)…**. The numeric dialog accepts whole project
-frames, so edits never accumulate fractional-frame drift.
+frames, so edits never accumulate fractional-frame drift. The dialog is also
+available through the customizable **Ctrl+Alt+Shift+T** shortcut.
 
 - **Set timeline start:** enter the exact absolute frame where the selected
   clip and its linked partners should begin.
