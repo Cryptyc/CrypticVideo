@@ -14,6 +14,20 @@ public partial class MainWindow
     private Window? _mediaIngestWindow;
     private CancellationTokenSource? _mediaIngestCancellation;
 
+    private void RefreshAfterMediaSourceSwitch()
+    {
+        // The original and the conformed source must never share decoded
+        // stills or smart-render cache tiles after a path change.
+        _timelineMediaCache.Clear();
+        _stillCache.Clear();
+        CancelRenderCachePlanning();
+        _renderCache.ResetProject();
+        _lastCachePlaybackTile = -1;
+        _sourceWindow?.Refresh();
+        Timeline.Refresh();
+        QueueStillPreview();
+    }
+
     private async void MediaIngest_Click(object? sender,RoutedEventArgs e)
     {
         if(_mediaIngestWindow is not null)
@@ -205,6 +219,8 @@ public partial class MainWindow
                 var options=new MediaConformOptions(targetFps,
                     includeVideo.IsChecked==true,includeAudio.IsChecked==true);
                 var changed=0;var skipped=0;var errors=new List<string>();
+                var ready=new List<(MediaAsset Existing, MediaAsset Probe,
+                    string Source, string Output)>();
                 for(var i=0;i<selected.Length;i++)
                 {
                     token.ThrowIfCancellationRequested();
@@ -222,11 +238,12 @@ public partial class MainWindow
                             var check=await MediaIngestService.InspectAsync(source,token);
                             if(check.Issues.Count==0){skipped++;continue;}
                         }
+                        var index=i;
                         var progressForFile=new Progress<MediaConformProgress>(p=>
                         {
-                            progress.Value=(i+p.Fraction)*100d/selected.Length;
+                            progress.Value=(index+p.Fraction)*100d/selected.Length;
                             status.Text=p.Description+
-                                $" ({i+1}/{selected.Length})";
+                                $" ({index+1}/{selected.Length})";
                         });
                         var output=await MediaIngestService.ConformAsync(current,
                             folder,options,progressForFile,token);
@@ -235,18 +252,11 @@ public partial class MainWindow
                             probed,out var reason))
                         {
                             errors.Add(current.Name+": "+reason);
+                            try { File.Delete(output); File.Delete(output+".json"); }
+                            catch(IOException) { } catch(UnauthorizedAccessException) { }
                             continue;
                         }
-                        var latest=originProject.Media.FirstOrDefault(a=>a.Id==current.Id);
-                        if(!ReferenceEquals(latest,current))
-                        {
-                            errors.Add(current.Name+": source changed while conforming.");
-                            continue;
-                        }
-                        var active=MediaIngestService.WithActivePath(current,probed,
-                            source,output);
-                        originProject.Media[originProject.Media.IndexOf(current)]=active;
-                        changed++;
+                        ready.Add((current,probed,source,output));
                     }
                     catch(OperationCanceledException){throw;}
                     catch(Exception ex)
@@ -256,10 +266,27 @@ public partial class MainWindow
                     }
                     progress.Value=(i+1)*100d/selected.Length;
                 }
-                _timelineMediaCache.Clear();
-                _stillCache.Clear();
-                Timeline.Refresh();
-                QueueStillPreview();
+                // Apply only after every source has finished. Canceling
+                // a batch never partially changes the current project.
+                token.ThrowIfCancellationRequested();
+                if(!ReferenceEquals(originProject,_project))
+                    throw new InvalidOperationException("Project changed before batch commit.");
+                foreach(var item in ready)
+                {
+                    var latest=originProject.Media.FirstOrDefault(a=>a.Id==item.Existing.Id);
+                    if(!ReferenceEquals(latest,item.Existing))
+                    {
+                        errors.Add(item.Existing.Name+": project asset changed; " +
+                            "conformed file remains on disk but wasn't activated.");
+                        continue;
+                    }
+                    if(changed==0) PausePlayback();
+                    var active=MediaIngestService.WithActivePath(item.Existing,
+                        item.Probe,item.Source,item.Output);
+                    originProject.Media[originProject.Media.IndexOf(item.Existing)]=active;
+                    changed++;
+                }
+                if(changed>0) RefreshAfterMediaSourceSwitch();
                 status.Text=$"Activated {changed} conformed editing copy/copies; " +
                     $"{skipped} skipped, {errors.Count} error(s)." +
                     (errors.Count>0?" "+errors[0]:"");
@@ -297,6 +324,7 @@ public partial class MainWindow
                         {
                             errors.Add(current.Name+": "+problem);continue;
                         }
+                        if(changed==0) PausePlayback();
                         var updated=MediaIngestService.WithActivePath(current,probe,
                             current.OriginalFilePath,current.ConformedFilePath);
                         originProject.Media[originProject.Media.IndexOf(current)]=updated;
@@ -305,11 +333,7 @@ public partial class MainWindow
                     catch(OperationCanceledException){throw;}
                     catch(Exception ex){errors.Add(current.Name+": "+ex.Message);}
                 }
-                if(changed>0)
-                {
-                    _timelineMediaCache.Clear();_stillCache.Clear();
-                    QueueStillPreview();Timeline.Refresh();
-                }
+                if(changed>0) RefreshAfterMediaSourceSwitch();
                 status.Text=$"Switched {changed} source(s) to "+
                     (conformed?"conformed copies":"original footage")+
                     (errors.Count>0?$"; {errors.Count} issue(s): {errors[0]}":".");
