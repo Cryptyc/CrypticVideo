@@ -364,7 +364,12 @@ public partial class TimelineView : Control
                                  clip.Keyframes.Count > 0 ||
                                  (transitionActive || clip.Grade is { IsNeutral: false }) ||
                                  clip.EffectStack.Any(effect => effect.Enabled) ? "  •  FX" : "";
-                        Label(context, $"{clip.Duration:0.0}s{fx}",
+                        var transitionTag =
+                            transitionActive && w > 156
+                                ? "  •  " + ProfessionalTransitionLibrary.Label(
+                                    clip.VideoTransition)
+                                : "";
+                        Label(context, $"{clip.Duration:0.0}s{fx}{transitionTag}",
                             x + 8, y + 32, 9, Brushes.White);
                     }
                 }
