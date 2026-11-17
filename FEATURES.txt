@@ -4650,3 +4650,127 @@ on tracks beneath it, instead of changing every individual source.
 
 The Windows/Avalonia build and FFmpeg integration tests must be run
 locally before merging.
+
+
+## Professional Video Transition Library
+
+**20 built-in transition choices**, including the existing None, Cross
+Dissolve and Fade Through Black plus 17 new wipe, shape and motion
+reveal effects. These are fully native timeline clip properties, not
+downloadable shaders or externally supplied FFmpeg filter scripts.
+
+### Access and workflow
+
+1. Select an unlocked video or title clip on the timeline. Open
+   **Edit → Professional Transition Library…**, click **Transitions**
+   on the timeline toolbar, or press the configurable
+   **Ctrl+Alt+Shift+W** keyboard shortcut.
+2. Search by effect name or description and filter by
+   Essentials / Directional wipes / Shape reveals / Motion.
+3. Set duration in seconds (up to 20, frame-aligned and restricted to
+   available clip length), wipe feather as a normalized 0–0.25 image
+   fraction, and easing (linear, ease in, ease out, ease in/out, hold).
+4. Choose **Apply entrance**, **Apply exit** or **Apply both edges**.
+   The library edits the selected timeline clip through the existing
+   undo/redo history; changing only one edge preserves the other.
+5. Scrub/play in the ordinary preview monitor and drag the
+   transition handles on the timeline to refine the duration.
+   The Inspector also provides the full transition dropdown,
+   wipe-feather slider, easing picker and browser shortcut.
+6. To reveal a previous or incoming shot rather than the default
+   background, overlap the clips at the cut or place them on separate
+   video tracks. The library operates on existing layer composition:
+   it does not automatically fabricate source handles, lengthen
+   imported footage, or move edit points.
+
+### 17 new professional transitions
+
+**Directional wipes**
+- Wipe → (left to right)
+- Wipe ← (right to left)
+- Wipe ↓ (top to bottom)
+- Wipe ↑ (bottom to top)
+- Diagonal wipe ↘ (top-left to bottom-right)
+- Diagonal wipe ↖ (bottom-right to top-left)
+
+**Shape reveals**
+- Circle iris (centre out)
+- Circle iris (edges in)
+- Clock sweep ↻
+
+**Motion**
+- Slide ←, Slide →, Slide ↑, Slide ↓
+- Zoom reveal in, Zoom reveal out
+- Whip pan ← and Whip pan → (accelerated directional motion)
+
+Wipes compute a time-dependent spatial alpha plane, and optional
+feathering softens the moving edge. Existing clip transparency, masks
+and keying remain multiplicative. Motion clips animate the overlaid
+picture over lower tracks; zoom reveals animate image scale.
+No third-party plugins are required. Existing video filters, colour
+grading, opacity, masks and transitions continue to work.
+
+### Rendering and compatibility
+
+- **One shared FFmpeg filter graph** is used for composite preview,
+  source seeking, bounded preview windows, proxy playback, nested
+  sequence composition and all supported export formats.
+- The transition clock tracks the clip's original local time across
+  repeated preview slices. Seeks inside a running wipe or zoom retain
+  the correct progress; nested clips use their local timelines.
+- Incoming/outgoing fade durations, style, feather and easing are
+  stored in per-clip snapshots, including undo/redo and clipboard.
+  Splitting a clip or ripple-editing across it keeps the original
+  outer transition edges rather than introducing a second wipe at
+  the new interior cut.
+- The shape wipe pipeline uses software alpha compositing. Its
+  10-bit YUV processing path preserves the HDR working pixel depth
+  for otherwise unmasked clips. Slide and zoom remain frame-based.
+- New motion/spatial transitions use the **existing software FFmpeg
+  compositor** (not CUDA overlay). Hardware video encoding is still
+  available independently; the GPU-native rendering engine is
+  unchanged.
+- Audio mixing, audio transitions, selected playback decoders and
+  previous plain Cross Dissolve / Fade Through Black semantics
+  remain intact. Directional and motion transition types apply
+  to video/title clips; adjustment layers retain their existing
+  None/Dissolve/Fade Through Black transition options.
+- Project file format is **version 21**. Existing supported project
+  files, including v20, load with their previous transitions and
+  default linear timing/zero feather. Legacy enum values are
+  retained unchanged.
+
+### Windows manual regression checklist
+
+1. Make two overlapping video clips on the same track, with and
+   without linked sound. Apply each of the 20 transition choices.
+   Check entrance, exit and both, and confirm the reveal shows the
+   underlying footage instead of a duplicated black frame.
+2. Apply the four axis-aligned wipes, two diagonals, both iris
+   directions and clock sweep at 0%, 4% and 20% feather. Confirm
+   reverse directions are visually opposite, feathering is smooth,
+   and start/end frames have complete coverage.
+3. Apply all four slides, the two zoom reveals and both whip pans.
+   Test linear, ease-in, ease-out, ease-in/out and hold curves at
+   24/30/60 FPS. Confirm no off-screen spill or frozen last frame.
+4. Seek repeatedly into the middle of a 1-second transition,
+   compare single-frame preview, continuous playback, cached preview
+   and exported MP4/ProRes frames, and test transition windows that
+   straddle playback process restarts.
+5. Test masks, colour grading, titles/captions, nested sequences,
+   video track visibility, HDR projects, hardware encoding and
+   adjustments underneath (legacy fades remain valid on the
+   adjustment layer itself).
+6. Change transition parameters, undo/redo, split in the middle,
+   copy/paste a clip, ripple-trim across a cut, save/reopen a v21
+   project and import an older v20 project. Ensure values and
+   approved previous styles are preserved.
+7. Check the transition browser on a detached timeline on a second
+   monitor, keyboard shortcuts, track locks, short clips, clips
+   with no lower layers, and cancellation during export.
+8. Build and validate with the repository's bundled Windows
+   FFmpeg 9 configuration, particularly YUV10 alpha filters.
+   The development environment's FFmpeg 7.1.5 smoke tests do not
+   replace this Windows integration verification.
+
+No automated build checks, CI or GitHub Actions workflows were added.
