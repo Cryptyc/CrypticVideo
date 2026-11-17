@@ -11,6 +11,39 @@ namespace CrypticVideo.Controls;
 /// AdvancedTimelineEdit and TimelineEditHistory operations.</summary>
 public partial class TimelineView
 {
+    public bool SnapToClipEdges { get; set; } = true;
+    public bool SnapToMarkers { get; set; } = true;
+    public bool SnapToPlayhead { get; set; } = true;
+    public int SnapStrengthPixels { get; set; } = 9;
+    private string _snapGuideLabel = "";
+
+    private double SnapWithGuide(double proposed, IEnumerable<string> excluded,
+        double? otherEdge = null, bool includePlayhead = true,
+        bool enabled = true)
+    {
+        if (Project is null) return proposed;
+        var result=TimelineEditing.SnapDetailed(Project, proposed,
+            excluded, Pps, otherEdge,
+            enabled && SnappingEnabled,
+            includePlayhead && SnapToPlayhead,
+            SnapToClipEdges, SnapToMarkers, SnapStrengthPixels);
+        _snapGuideTime=result.Target;
+        _snapGuideLabel=result.Kind;
+        return result.Time;
+    }
+
+    private void DrawSnapKind(DrawingContext context)
+    {
+        if (_snapGuideTime is not { } target ||
+            string.IsNullOrEmpty(_snapGuideLabel)) return;
+        var x=XAt(target)+7;
+        if(x<HeaderWidth || x>Bounds.Width-105) return;
+        context.FillRectangle(Brush.Parse("#F0182535"),
+            new Rect(x, RulerHeight+4, 106, 21));
+        Label(context, _snapGuideLabel, x+5, RulerHeight+7, 10,
+            _fadeHandleBrush);
+    }
+
     private Point _marqueeBegin;
     private Point _marqueeEnd;
     private bool _marqueeAdditive;
