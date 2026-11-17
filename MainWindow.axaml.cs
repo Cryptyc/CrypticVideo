@@ -1046,11 +1046,13 @@ public partial class MainWindow : Window
         Grid.SetRow(body, 1);
         stack.Children.Add(header);
         stack.Children.Add(body);
-        return new Border
+        var frame = new Border
         {
             Background = Brush.Parse("#171B24"), BorderBrush = Brush.Parse("#303848"),
             BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(7), Child = stack
         };
+        frame.PointerEntered += (_, _) => _keyboardHoveredPanelKey = key;
+        return frame;
     }
 
     private Control BuildMediaPanel() => BuildAdvancedMediaPanel();
