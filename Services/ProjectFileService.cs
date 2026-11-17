@@ -118,6 +118,7 @@ internal static class ProjectFileService
         DialogueCleanup = c.DialogueCleanup.DeepCopy(),
         CaptionWords = c.CaptionWords.ToList(),
         CaptionSpeaker = c.CaptionSpeaker, CaptionGroupId = c.CaptionGroupId,
+        CaptionPreset = c.CaptionPreset,
         RotationDegrees = c.RotationDegrees, Zoom = c.Zoom,
         PositionX = c.PositionX, PositionY = c.PositionY,
         VolumeDb = c.VolumeDb, EffectPreset = c.EffectPreset,
@@ -309,6 +310,7 @@ internal static class ProjectFileService
             DialogueCleanup = item.DialogueCleanup?.DeepCopy() ?? new(),
             CaptionSpeaker = item.CaptionSpeaker ?? "",
             CaptionGroupId = item.CaptionGroupId ?? "",
+            CaptionPreset = item.CaptionPreset,
             RotationDegrees = item.RotationDegrees,
             Zoom = item.Zoom, PositionX = item.PositionX, PositionY = item.PositionY,
             VolumeDb = item.VolumeDb, EffectPreset = item.EffectPreset,
@@ -513,6 +515,7 @@ internal static class ProjectFileService
                 !CaptionWordTiming.Valid(clip.CaptionWords, clip.Duration) ||
                 (clip.CaptionWords.Count > 0 && clip.Title?.Layout != TitleLayout.Caption) ||
                 (clip.CaptionSpeaker?.Length ?? 0) > 64 ||
+                clip.CaptionPreset is < 0 or > 5 ||
                 (clip.CaptionGroupId?.Length ?? 0) > 64 ||
                 (clip.CaptionGroupId is { Length: > 0 } &&
                     clip.Title?.Layout != TitleLayout.Caption) ||
@@ -790,6 +793,7 @@ internal sealed class ClipEntry
     public List<CaptionWordTiming> CaptionWords { get; set; } = new();
     public string CaptionSpeaker { get; set; } = "";
     public string CaptionGroupId { get; set; } = "";
+    public int CaptionPreset { get; set; }
     public double RotationDegrees { get; set; }
     public double Zoom { get; set; } = 1;
     public double PositionX { get; set; }
