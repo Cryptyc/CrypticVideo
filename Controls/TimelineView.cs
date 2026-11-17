@@ -56,7 +56,7 @@ public partial class TimelineView : Control
     private enum Gesture
     {
         None, Playhead, Move, TrimStart, TrimEnd,
-        Keyframe, TransitionIn, TransitionOut, Advanced, Marker
+        Keyframe, TransitionIn, TransitionOut, Advanced, Marker, Marquee
     }
     private Gesture _gesture;
     private Point _dragOrigin;
@@ -429,6 +429,8 @@ public partial class TimelineView : Control
             context.DrawLine(new Pen(_playhead, 2), new Point(px, 3), new Point(px, Bounds.Height));
             context.FillRectangle(_playhead, new Rect(px - 5, 0, 10, 10));
         }
+        DrawPrecisionFeedback(context);
+        DrawPrecisionReadout(context);
         // During a trim show frame-aligned source and sequence edge times
         // in a high-contrast tooltip, even when a narrow clip hides its label.
         if (_activeClip is { } trimClip &&
@@ -987,6 +989,12 @@ public partial class TimelineView : Control
         }
         else if (point.X >= HeaderWidth)
         {
+            if ((e.KeyModifiers & (KeyModifiers.Shift | KeyModifiers.Control)) != 0 &&
+                point.Y >= RulerHeight)
+            {
+                StartMarquee(e, point);
+                return;
+            }
             _selected.Clear();
             SelectedClipId = null;
             SelectionChanged?.Invoke();
@@ -1077,8 +1085,14 @@ public partial class TimelineView : Control
     protected override void OnPointerMoved(PointerEventArgs e)
     {
         base.OnPointerMoved(e);
-        if (Project is null || _gesture == Gesture.None) return;
+        if (Project is null) return;
         var point = e.GetPosition(this);
+        if (_gesture == Gesture.None)
+        {
+            UpdateHoverFeedback(point);
+            return;
+        }
+        if (MoveMarquee(point)) return;
         if (_gesture == Gesture.Playhead)
         {
             UpdatePlayhead(point.X, e.KeyModifiers);
@@ -1324,6 +1338,13 @@ public partial class TimelineView : Control
     {
         base.OnPointerReleased(e);
         if (_gesture == Gesture.None) return;
+        if (_gesture == Gesture.Marquee)
+        {
+            _marqueeEnd = e.GetPosition(this);
+            CompleteMarquee();
+            e.Pointer.Capture(null);
+            return;
+        }
         FinishGesture();
         e.Pointer.Capture(null);
     }
@@ -1331,7 +1352,8 @@ public partial class TimelineView : Control
     protected override void OnPointerCaptureLost(PointerCaptureLostEventArgs e)
     {
         base.OnPointerCaptureLost(e);
-        if (_gesture != Gesture.None) FinishGesture();
+        if (_gesture == Gesture.Marquee) CompleteMarquee();
+        else if (_gesture != Gesture.None) FinishGesture();
     }
 
     protected override void OnPointerWheelChanged(PointerWheelEventArgs e)
