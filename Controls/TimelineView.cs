@@ -406,6 +406,7 @@ public partial class TimelineView : Control
         }
 
         DrawMarkers(context, viewLeft, viewRight);
+        DrawReviewPins(context, viewLeft, viewRight);
         // Thin coloured render-status bar below the time ruler: cached,
         // rendering, queued or failed tiles. Only paint the visible viewport.
         foreach (var tile in PreviewCacheRanges)
@@ -905,7 +906,8 @@ public partial class TimelineView : Control
         if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
         Focus();
         var point = e.GetPosition(this);
-        if (TryHandleLockPress(e, point) || TryHandleMarkerPress(e, point))
+        if (TryHandleLockPress(e, point) ||
+            TryHandleReviewPress(e, point) || TryHandleMarkerPress(e, point))
             return;
         if (point.X >= 8 && point.X <= 77 &&
             point.Y >= RulerHeight &&
