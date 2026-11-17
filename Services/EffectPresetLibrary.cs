@@ -151,6 +151,9 @@ internal static class EffectPresetLibrary
                 clip.Duration) with { Id = Guid.NewGuid().ToString("N") }).ToArray();
         var masks = preset.Masks.Select(m => m.DeepCopy() with
             { Id = Guid.NewGuid().ToString("N") }).ToArray();
+        if (effects.Any(e => !StackEffectRules.IsValid(e, isAudio: false)))
+            throw new InvalidOperationException(
+                "Effect automation cannot be fitted to this clip duration.");
         clip.EffectStack.Clear();
         clip.EffectStack.AddRange(effects);
         clip.Masks.Clear();
