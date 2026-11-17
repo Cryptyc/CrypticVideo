@@ -9,8 +9,8 @@ namespace CrypticVideo.Services;
 /// to the underlying picture. No external shaders, downloaded assets,
 /// arbitrary FFmpeg scripts, or additional input streams are required.
 ///
-/// Clock expressions are clip-local and preserve the original fade phase
-/// through TimelinePreviewGraph.Slice's VideoFadeLead/VideoFadeOutAt values.
+/// Clock expressions use clip-local time and the accumulated original
+/// clip offset. Repeated preview slicing cannot reset an active transition.
 /// </summary>
 internal static class ProfessionalTransitionFilterBuilder
 {
@@ -39,9 +39,11 @@ internal static class ProfessionalTransitionFilterBuilder
         var length = incoming ? clip.VideoFadeIn : clip.VideoFadeOut;
         if (length <= 1e-6)
             return incoming ? "1" : "0";
-        var start = incoming ? 0 :
-            clip.VideoFadeOutAt ?? clip.Duration - clip.VideoFadeOut;
-        var amount = Clamp($"({localClock}+{N(clip.VideoFadeLead)}-{N(start)})/{N(length)}");
+        var originalLength = clip.TransitionFullDuration > 0
+            ? clip.TransitionFullDuration : clip.Duration;
+        var start = incoming ? 0 : originalLength - length;
+        var amount = Clamp(
+            $"({localClock}+{N(clip.MaskLocalStart)}-{N(start)})/{N(length)}");
         return Ease(amount, clip.VideoTransitionEasing);
     }
 
