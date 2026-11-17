@@ -221,7 +221,9 @@ public sealed record TitleGraphic(
     bool Italic = false,
     TitleTextAlignment Alignment = TitleTextAlignment.Center,
     double Tracking = 0,
-    IReadOnlyList<MotionShape>? Shapes = null);
+    IReadOnlyList<MotionShape>? Shapes = null,
+    int HighlightWordIndex = -1,
+    string HighlightColor = "#FFFFD45A");
 
 public enum ClipKeyframeProperty
 {
@@ -338,6 +340,19 @@ public sealed class TimelineClip
     {
         var copy = Copy(newStart, newDuration, SourceAt(skippedSeconds));
         copy.TimeRemap = TimeRemap.Slice(skippedSeconds).DeepCopy();
+        // Caption word timing is clip-relative; never keep out-of-range
+        // annotations after a timeline split or a ripple trim.
+        if (Title?.Layout == TitleLayout.Caption)
+        {
+            copy.CaptionWords.Clear();
+            copy.CaptionWords.AddRange(CaptionWords.Where(w =>
+                w.End > skippedSeconds && w.Start < skippedSeconds + newDuration)
+                .Select(w => w with
+                {
+                    Start = Math.Max(0, w.Start - skippedSeconds),
+                    End = Math.Min(newDuration, w.End - skippedSeconds)
+                }));
+        }
         return copy;
     }
 
@@ -351,6 +366,12 @@ public sealed class TimelineClip
     public string MulticamGroupId { get; set; } = "";
     public string MulticamAngleId { get; set; } = "";
     public TitleGraphic? Title { get; set; }
+    /// <summary>Subtitle word boundaries in clip-local seconds.</summary>
+    public List<CaptionWordTiming> CaptionWords { get; } = new();
+    public string CaptionSpeaker { get; set; } = "";
+    /// <summary>Adjacent highlighted-word segments are a single logical
+    /// subtitle on SRT/WebVTT/ASS delivery, not repeated captions.</summary>
+    public string CaptionGroupId { get; set; } = "";
 
     // Properties are non-destructive and belong to each timeline instance.
     // Splitting copies them into both resulting clip segments.
@@ -485,6 +506,7 @@ public sealed class TimelineClip
             LinkGroupId = LinkGroupId,
             MulticamGroupId = MulticamGroupId, MulticamAngleId = MulticamAngleId,
             Title = Title,
+            CaptionSpeaker = CaptionSpeaker, CaptionGroupId = CaptionGroupId,
             RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             DialogueCleanup = DialogueCleanup.DeepCopy(),
@@ -493,6 +515,7 @@ public sealed class TimelineClip
             AudioTransition = AudioTransition, AudioFadeIn = AudioFadeIn, AudioFadeOut = AudioFadeOut
         };
         copy.Keyframes.AddRange(Keyframes);
+        copy.CaptionWords.AddRange(CaptionWords);
         copy.Stabilization = Stabilization;
         copy.VideoKey = VideoKey;
         copy.EffectStack.AddRange(EffectStack);
