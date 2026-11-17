@@ -6,7 +6,9 @@ namespace CrypticVideo.Services;
 /// project save files and never alter timeline clips or render settings.</summary>
 internal sealed record WorkspaceLayoutPreset(
     string Name, double LeftWidth, double RightWidth, double TimelineHeight,
-    double TrackHeight, bool Swapped, string Workspace);
+    double TrackHeight, bool Swapped, string Workspace,
+    bool TimelineFloating = false, double TimelineWindowWidth = 1400,
+    double TimelineWindowHeight = 535);
 
 internal static class WorkspaceLayouts
 {
@@ -34,7 +36,11 @@ internal static class WorkspaceLayouts
         value.RightWidth is >= 150 and <= 1200 &&
         value.TimelineHeight is >= 200 and <= 850 &&
         value.TrackHeight is >= 60 and <= 120 &&
-        value.Workspace is "Editing" or "Effects" or "Color" or "Audio";
+        value.Workspace is "Editing" or "Effects" or "Color" or "Audio" &&
+        double.IsFinite(value.TimelineWindowWidth) &&
+        value.TimelineWindowWidth is >= 720 and <= 8192 &&
+        double.IsFinite(value.TimelineWindowHeight) &&
+        value.TimelineWindowHeight is >= 300 and <= 8192;
 
     internal static void Save(List<WorkspaceLayoutPreset> presets)
     {
