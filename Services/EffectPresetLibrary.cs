@@ -147,7 +147,8 @@ internal static class EffectPresetLibrary
         // Replace the entire visual stack and base look atomically; all
         // effect/mask instance identities are new, avoiding ID aliasing.
         var effects = preset.Stack.Select(e =>
-            e with { Id = Guid.NewGuid().ToString("N") }).ToArray();
+            StackEffectAutomation.FitToDuration(e,
+                clip.Duration) with { Id = Guid.NewGuid().ToString("N") }).ToArray();
         var masks = preset.Masks.Select(m => m.DeepCopy() with
             { Id = Guid.NewGuid().ToString("N") }).ToArray();
         clip.EffectStack.Clear();
