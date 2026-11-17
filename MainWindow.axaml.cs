@@ -303,8 +303,11 @@ public partial class MainWindow : Window
         Timeline.Refresh();
         UpdateInspector();
         RefreshCaptionWorkspace();
-        RefreshReviewWorkspace();
-        if (!_replayingEdit) MarkDirty();
+        if (!_replayingEdit)
+        {
+            RefreshReviewWorkspace();
+            MarkDirty();
+        }
     }
 
     private void ProjectMediaChanged(object? sender, NotifyCollectionChangedEventArgs e)
@@ -812,6 +815,7 @@ public partial class MainWindow : Window
         RebuildTrackDependentPanels();
         Timeline.Refresh();
         UpdateInspector();
+        RefreshReviewWorkspace();
         QueueStillPreview();
     }
 
