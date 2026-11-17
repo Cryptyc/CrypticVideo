@@ -20,6 +20,13 @@ public partial class MainWindow
         var root = new StackPanel { Spacing = 9 };
         _stackEffectPanel = root;
         root.Children.Add(SectionTitle("ORDERED EFFECT STACK"));
+        var presets = new Button
+        {
+            Content = "Browse / save reusable effect presets…",
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        presets.Click += EffectPresets_Click;
+        root.Children.Add(presets);
 
         root.Children.Add(new TextBlock
         {
