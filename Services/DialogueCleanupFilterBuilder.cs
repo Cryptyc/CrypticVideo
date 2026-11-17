@@ -1,0 +1,61 @@
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>
+/// Build the same clip-local FFmpeg dialogue filters in preview and export.
+/// Avoid model files and user-authored filter expressions; all settings are
+/// strongly typed and validated before producing filter syntax.
+/// </summary>
+internal static class DialogueCleanupFilterBuilder
+{
+    private static string N(double value) => ClipEffectFilterBuilder.Number(value);
+
+    /// <summary>Returns a comma-prefixed chain, or empty string.</summary>
+    public static string Audio(DialogueCleanupSettings? settings,
+        bool includeMatchGain = true)
+    {
+        if (!DialogueCleanupSettings.IsValid(settings))
+            throw new ArgumentException("Invalid dialogue cleanup settings.");
+        var s = settings ?? new DialogueCleanupSettings();
+        var filters = new List<string>();
+
+        if (s.RemoveHum)
+        {
+            // Narrow fundamental + harmonic notches. Hz-width rather than Q
+            // keeps 50/60 Hz mains rejection narrow across sampling rates.
+            for (var harmonic = 1; harmonic <= 3; harmonic++)
+                filters.Add("bandreject=f=" + (s.HumFrequencyHz * harmonic) +
+                    ":t=h:w=" + (8 + harmonic * 3));
+        }
+
+        if (s.ReduceNoise)
+        {
+            var denoise = "afftdn=nr=" + N(s.NoiseReductionDb) +
+                ":nf=-50";
+            if (s.NoiseBands is { Length: 15 } bands)
+                denoise += ":nt=c:bn='" + string.Join(" ",
+                    bands.Select(N)) + "'";
+            filters.Add(denoise);
+        }
+
+        if (s.EnhanceVoice)
+        {
+            filters.Add("highpass=f=75");
+            filters.Add("equalizer=f=2600:width_type=o:width=1:g=" +
+                N(1 + s.VoiceStrength * 3.5));
+            filters.Add("acompressor=threshold=0.09:ratio=" +
+                N(1.5 + s.VoiceStrength * 1.5) +
+                ":attack=18:release=180:makeup=1");
+        }
+
+        if (s.DeEss && s.DeEssStrength > 0)
+            filters.Add("deesser=i=" + N(s.DeEssStrength) +
+                ":m=" + N(.3 + s.DeEssStrength * .55) + ":f=0.5:s=o");
+
+        if (includeMatchGain && Math.Abs(s.LoudnessMatchGainDb) > .00001)
+            filters.Add("volume=" + N(s.LoudnessMatchGainDb) + "dB");
+
+        return filters.Count == 0 ? "" : "," + string.Join(",", filters);
+    }
+}

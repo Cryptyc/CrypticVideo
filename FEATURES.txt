@@ -4197,3 +4197,52 @@ This milestone reuses existing FFmpeg 9 lookup and optional offline
 whisper.cpp. It adds **no remote AI dependency**, downloads, CI or build
 checks. The source scan and Windows integration scenarios should be
 tested locally before merging.
+
+
+## Dialogue & Audio Cleanup
+
+Choose **Edit → Dialogue Cleanup…**, or open the Audio workspace and
+select **Open Dialogue Cleanup for selected clips…**. Select an audio clip,
+or an ordinary video clip whose embedded audio is still audible. Linked
+video/audio pairs are processed through the audio partner, preventing
+doubled playback. Locked, nested and speed-remapped clips cannot be analysed
+here. Audio clips can stay in their original tracks; no media is rewritten.
+
+The dedicated panel exposes five workflows:
+
+- **Voice enhancement:** configurable 75 Hz high-pass, speech-presence EQ
+  and gentle compression. This is conventional DSP, not an AI voice model.
+- **Hum removal:** 50 Hz or 60 Hz mains notch filtering, including the
+  second and third harmonics. 50 Hz is the UK/EU default.
+- **De-essing:** variable-strength FFmpeg deesser to reduce sibilance.
+- **Noise profiling and removal:** navigate to a noise-only section of the
+  source, enter its clip-relative offset and a 0.25–8 second sample length,
+  then choose **Learn noise profile**. FFmpeg's afftdn spectral sampler
+  captures 15 noise bands. The bands are stored with the clip and reused
+  for FFT noise reduction on playback and final export. If no profile is
+  captured, the noise reducer uses FFmpeg's general noise model. Capturing
+  speech instead of isolated noise can damage spoken content.
+- **Loudness matching:** multi-select eligible clips on the timeline,
+  choose a target LUFS (default -18) and true-peak ceiling (default -2
+  dBTP), then **Analyse & match**. Each clip is measured after its existing
+  clip volume, effect stack and dialogue cleanup, excluding any earlier
+  matching gain, using FFmpeg's loudnorm EBU R128 analysis pass. The
+  resulting adjustment is stored separately from the user's volume slider.
+  Matching uses a ±24 dB gain limit and reduces gains if a measured true
+  peak would exceed the ceiling; a ceiling constraint can mean the final
+  level is quieter than the requested LUFS. Muted/locked, unavailable,
+  silent or nonstandard sources are skipped. Measured peak is not a
+  brick-wall limiter.
+
+All processing is clip-local, non-destructive, and shared by live audio
+preview and export. Settings, including any captured noise bands and
+matching gain, survive copy, split, undo/redo and project save/load.
+The project schema has advanced to version 17, and older version 16 files
+and other supported historic formats remain readable.
+
+Suggested manual Windows validation: process a linked dialogue clip; sample
+and persist a noise-only profile; verify de-essing and both mains settings;
+compare preview against exported sound; match clips with different source
+levels, including a clipped/silent source; save/reopen; split/copy; undo/redo;
+cancel analysis mid-scan; verify peak-limited matching and no doubled audio
+after unlinking. No CI workflow or automated build was added.

@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 16;
+    public const int CurrentVersion = 17;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -115,6 +115,7 @@ internal static class ProjectFileService
         TrackIndex = c.TrackIndex, Start = c.Start, Duration = c.Duration,
         SourceIn = c.SourceIn, IsAudio = c.IsAudio,
         SuppressEmbeddedAudio = c.SuppressEmbeddedAudio,
+        DialogueCleanup = c.DialogueCleanup.DeepCopy(),
         RotationDegrees = c.RotationDegrees, Zoom = c.Zoom,
         PositionX = c.PositionX, PositionY = c.PositionY,
         VolumeDb = c.VolumeDb, EffectPreset = c.EffectPreset,
@@ -303,6 +304,7 @@ internal static class ProjectFileService
             Start = item.Start, Duration = item.Duration, SourceIn = item.SourceIn,
             IsAudio = item.IsAudio,
             SuppressEmbeddedAudio = item.SuppressEmbeddedAudio,
+            DialogueCleanup = item.DialogueCleanup?.DeepCopy() ?? new(),
             RotationDegrees = item.RotationDegrees,
             Zoom = item.Zoom, PositionX = item.PositionX, PositionY = item.PositionY,
             VolumeDb = item.VolumeDb, EffectPreset = item.EffectPreset,
@@ -334,7 +336,7 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or CurrentVersion))
+        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or CurrentVersion))
             throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1–{CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
@@ -501,6 +503,7 @@ internal static class ProjectFileService
                 !VideoStabilizationSettings.IsValid(clip.Stabilization) ||
                 !VideoKeySettings.IsValid(clip.VideoKey) ||
                 !ClipTimeRemap.IsValid(clip.TimeRemap) ||
+                !DialogueCleanupSettings.IsValid(clip.DialogueCleanup) ||
                 (clip.TimeRemap!.Enabled &&
                     (clip.Title is not null ||
                      !string.IsNullOrEmpty(clip.SourceSequenceId) ||
@@ -771,6 +774,7 @@ internal sealed class ClipEntry
     public double SourceIn { get; set; }
     public bool IsAudio { get; set; }
     public bool SuppressEmbeddedAudio { get; set; }
+    public DialogueCleanupSettings? DialogueCleanup { get; set; }
     public double RotationDegrees { get; set; }
     public double Zoom { get; set; } = 1;
     public double PositionX { get; set; }

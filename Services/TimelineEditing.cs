@@ -252,6 +252,7 @@ internal static class TimelineEditing
             SourceIn = clicked.SourceIn,
             IsAudio = true,
             TimeRemap = clicked.TimeRemap.DeepCopy(),
+            DialogueCleanup = clicked.DialogueCleanup.DeepCopy(),
             VolumeDb = clicked.VolumeDb,
             AudioTransition = clicked.AudioTransition,
             AudioFadeIn = clicked.AudioFadeIn,
@@ -376,7 +377,7 @@ internal sealed record TimelineClipState(
     string EffectStackJson, string MasksJson,
     VideoStabilizationSettings Stabilization, VideoKeySettings VideoKey,
     string MulticamGroupId, string MulticamAngleId,
-    string TimeRemapJson)
+    string TimeRemapJson, string DialogueCleanupJson)
 {
     public static TimelineClipState Capture(TimelineClip c) => new(
         c.Id, c.Name, c.MediaId, c.SourceSequenceId, c.LinkGroupId,
@@ -390,7 +391,8 @@ internal sealed record TimelineClipState(
         c.Title, JsonSerializer.Serialize(c.EffectStack),
         JsonSerializer.Serialize(c.Masks), c.Stabilization, c.VideoKey,
         c.MulticamGroupId, c.MulticamAngleId,
-        JsonSerializer.Serialize(c.TimeRemap));
+        JsonSerializer.Serialize(c.TimeRemap),
+        JsonSerializer.Serialize(c.DialogueCleanup));
 
     public TimelineClip Restore()
     {
@@ -401,6 +403,8 @@ internal sealed record TimelineClipState(
             TrackIndex = TrackIndex, Start = Start, Duration = Duration, SourceIn = SourceIn,
             IsAudio = IsAudio,
             SuppressEmbeddedAudio = SuppressEmbeddedAudio,
+            DialogueCleanup = JsonSerializer.Deserialize<DialogueCleanupSettings>(
+                DialogueCleanupJson) ?? new(),
             RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             Title = Title,

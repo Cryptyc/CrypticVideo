@@ -41,6 +41,7 @@
               <MenuItem Header="Paste overwrite" Click="PasteOverwrite_Click"/>
               <MenuItem Header="Precise trim…" Click="PreciseTrim_Click"/>
               <MenuItem Header="AI-Assisted Editing…" Click="SmartEditing_Click"/>
+      <MenuItem Header="Dialogue Cleanup…" Click="DialogueCleanup_Click"/>
               <MenuItem Header="Split at playhead" Click="Split_Click"/>
               <MenuItem Header="Delete selected" Click="Delete_Click"/>
               <MenuItem Header="Ripple delete" Click="RippleDelete_Click"/>

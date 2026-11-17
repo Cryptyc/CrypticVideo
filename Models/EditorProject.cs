@@ -157,7 +157,8 @@ public sealed record ClipEffects(
     double Opacity = 1, ColorGrade? Grade = null,
     IReadOnlyList<StackEffect>? EffectStack = null,
     IReadOnlyList<ClipMask>? Masks = null,
-    VideoKeySettings? Key = null)
+    VideoKeySettings? Key = null,
+    DialogueCleanupSettings? DialogueCleanup = null)
 {
     public bool HasVideoTransform => Math.Abs(RotationDegrees) > 0.0001 ||
                                      Math.Abs(Zoom - 1) > 0.0001 ||
@@ -358,6 +359,7 @@ public sealed class TimelineClip
     public double PositionX { get; set; }
     public double PositionY { get; set; }
     public double VolumeDb { get; set; }
+    public DialogueCleanupSettings DialogueCleanup { get; set; } = new();
     public ClipEffectPreset EffectPreset { get; set; }
     public double Opacity { get; set; } = 1;
     public ColorGrade Grade { get; set; } = new();
@@ -395,7 +397,8 @@ public sealed class TimelineClip
             EffectValue(ClipKeyframeProperty.PositionY, clipTime),
             EffectValue(ClipKeyframeProperty.VolumeDb, clipTime),
             EffectPreset, Math.Clamp(opacity, 0, 1), Grade,
-            EffectStack.ToArray(), Masks.Select(m => m.DeepCopy()).ToArray(), VideoKey);
+            EffectStack.ToArray(), Masks.Select(m => m.DeepCopy()).ToArray(),
+            VideoKey, DialogueCleanup.DeepCopy());
     }
 
     public void SetKeyframe(ClipKeyframeProperty property, double time, double value,
@@ -443,7 +446,8 @@ public sealed class TimelineClip
 
     public ClipEffects GetEffects() => new(RotationDegrees, Zoom, PositionX, PositionY,
         VolumeDb, EffectPreset, Opacity, Grade, EffectStack.ToArray(),
-        Masks.Select(m => m.DeepCopy()).ToArray(), VideoKey);
+        Masks.Select(m => m.DeepCopy()).ToArray(), VideoKey,
+        DialogueCleanup.DeepCopy());
 
     public void ResetEffects()
     {
@@ -452,6 +456,7 @@ public sealed class TimelineClip
         PositionX = 0;
         PositionY = 0;
         VolumeDb = 0;
+        DialogueCleanup = new();
         EffectPreset = ClipEffectPreset.None;
         Opacity = 1;
         Grade = new();
@@ -482,6 +487,7 @@ public sealed class TimelineClip
             Title = Title,
             RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
+            DialogueCleanup = DialogueCleanup.DeepCopy(),
             EffectPreset = EffectPreset, Opacity = Opacity, Grade = Grade,
             VideoTransition = VideoTransition, VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,
             AudioTransition = AudioTransition, AudioFadeIn = AudioFadeIn, AudioFadeOut = AudioFadeOut
