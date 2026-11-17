@@ -25,7 +25,7 @@ internal sealed partial class DeliveryWindow
                 job.Settings.Destination, new ExportQcOptions(),
                 job.Sequence.DurationSeconds,job.Settings.Width,job.Settings.Height,
                 job.Sequence.FramesPerSecond,
-                job.Sequence.Clips.Any(c=>c.HasAudio),
+                TimelineRenderService.HasAudio(job.Sequence),
                 job.Settings.Format==ProfessionalExportFormat.PngSequence,
                 progress,token);
             token.ThrowIfCancellationRequested();
