@@ -52,6 +52,10 @@ internal static class ProjectFileService
             {
                 Id = m.Id,
                 Path = MakePortablePath(directory, m.FilePath),
+                OriginalPath = string.IsNullOrWhiteSpace(m.OriginalFilePath)
+                    ? "" : MakePortablePath(directory, m.OriginalFilePath),
+                ConformedPath = string.IsNullOrWhiteSpace(m.ConformedFilePath)
+                    ? "" : MakePortablePath(directory, m.ConformedFilePath),
                 DurationSeconds = m.DurationSeconds,
                 HasVideo = m.HasVideo,
                 HasAudio = m.HasAudio,
@@ -211,6 +215,12 @@ internal static class ProjectFileService
                 Id = item.Id,
                 FilePath = Path.GetFullPath(Path.IsPathFullyQualified(item.Path)
                     ? item.Path : Path.Combine(directory, item.Path)),
+                OriginalFilePath = string.IsNullOrWhiteSpace(item.OriginalPath)
+                    ? "" : Path.GetFullPath(Path.IsPathFullyQualified(item.OriginalPath)
+                        ? item.OriginalPath : Path.Combine(directory, item.OriginalPath)),
+                ConformedFilePath = string.IsNullOrWhiteSpace(item.ConformedPath)
+                    ? "" : Path.GetFullPath(Path.IsPathFullyQualified(item.ConformedPath)
+                        ? item.ConformedPath : Path.Combine(directory, item.ConformedPath)),
                 DurationSeconds = item.DurationSeconds,
                 HasVideo = item.HasVideo,
                 HasAudio = item.HasAudio,
@@ -396,6 +406,8 @@ internal static class ProjectFileService
         {
             if (string.IsNullOrWhiteSpace(item.Id) || !ids.Add(item.Id) ||
                 string.IsNullOrWhiteSpace(item.Path) ||
+                (item.OriginalPath?.Length ?? 0) > 4096 ||
+                (item.ConformedPath?.Length ?? 0) > 4096 ||
                 !ValidPositive(item.DurationSeconds) ||
                 (!item.HasAudio && !item.HasVideo) ||
                 item.Width < 0 || item.Height < 0 ||
@@ -694,6 +706,8 @@ internal sealed class MediaEntry
 {
     public string Id { get; set; } = "";
     public string Path { get; set; } = "";
+    public string OriginalPath { get; set; } = "";
+    public string ConformedPath { get; set; } = "";
     public double DurationSeconds { get; set; }
     public bool HasVideo { get; set; }
     public bool HasAudio { get; set; }
