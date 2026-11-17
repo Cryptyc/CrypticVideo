@@ -221,6 +221,8 @@ public partial class MainWindow
                 var changed=0;var skipped=0;var errors=new List<string>();
                 var ready=new List<(MediaAsset Existing, MediaAsset Probe,
                     string Source, string Output)>();
+                try
+                {
                 for(var i=0;i<selected.Length;i++)
                 {
                     token.ThrowIfCancellationRequested();
@@ -271,6 +273,18 @@ public partial class MainWindow
                 token.ThrowIfCancellationRequested();
                 if(!ReferenceEquals(originProject,_project))
                     throw new InvalidOperationException("Project changed before batch commit.");
+                }
+                catch
+                {
+                    // Nothing has been activated yet. Remove only files
+                    // created by this canceled/failed batch, never originals.
+                    foreach(var item in ready)
+                    {
+                        try { File.Delete(item.Output); File.Delete(item.Output+".json"); }
+                        catch(IOException) { } catch(UnauthorizedAccessException) { }
+                    }
+                    throw;
+                }
                 foreach(var item in ready)
                 {
                     var latest=originProject.Media.FirstOrDefault(a=>a.Id==item.Existing.Id);
