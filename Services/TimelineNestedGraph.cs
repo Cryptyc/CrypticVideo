@@ -23,7 +23,7 @@ internal static class TimelineNestedGraph
         IReadOnlyList<PlannedClip> Clips);
 
     private static readonly Regex OutputLabels = new(
-        @"\[(base\d+|video\d+|adjOriginal\d+|adjWork\d+|audio\d+|track\d+(?:programme|send|detector|ducked)?|vout|aout)\]",
+        @"\[(base\d+|video\d+|adjOriginal\d+|adjWork\d+|fxLow\d+_\d+|fxHigh\d+_\d+|fxLowReady\d+_\d+|fxHighReady\d+_\d+|fxMixed\d+_\d+|audio\d+|track\d+(?:programme|send|detector|ducked)?|vout|aout)\]",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
     private static readonly Regex InputLabels = new(
         @"\[(?<index>\d+):(?<media>[va]):0\](?<trim>a?trim=duration=)?",
