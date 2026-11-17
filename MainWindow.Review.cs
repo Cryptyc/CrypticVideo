@@ -15,6 +15,7 @@ namespace CrypticVideo;
 public partial class MainWindow
 {
     private Window? _reviewWindow;
+    private TabControl? _reviewTabs;
     private ListBox? _reviewNoteList, _reviewVersionList;
     private ComboBox? _reviewFilter, _reviewPriority, _reviewTargetVersion,
         _reviewDecision;
@@ -75,6 +76,7 @@ public partial class MainWindow
         body.Children.Add(identity);
 
         var tabs = new TabControl { Height = 620 };
+        _reviewTabs = tabs;
         tabs.ItemsSource = new[]
         {
             new TabItem { Header = "Timecoded feedback",
@@ -99,6 +101,7 @@ public partial class MainWindow
         {
             _reviewPackageCancellation?.Cancel();
             _reviewWindow = null;
+            _reviewTabs = null;
             _reviewNoteList = _reviewVersionList = null;
             _reviewStatus = _reviewDetail = _reviewComparison =
                 _reviewApprovalStatus = null;
@@ -479,7 +482,6 @@ public partial class MainWindow
     private void RefreshReviewComments(string? selectId = null)
     {
         if (_reviewWindow is null || _reviewNoteList is null) return;
-        if (_reviewSyncing && selectId is null) return;
         var previous = selectId ?? SelectedReviewComment()?.Id;
         var filter = _reviewFilter?.SelectedIndex ?? 0;
         var search = (_reviewSearch?.Text ?? "").Trim();
@@ -531,6 +533,7 @@ public partial class MainWindow
     private void OpenReviewNote(string id)
     {
         Review_Click(null, new RoutedEventArgs());
+        if (_reviewTabs is not null) _reviewTabs.SelectedIndex = 0;
         if (_reviewFilter is not null) _reviewFilter.SelectedIndex = 0;
         RefreshReviewWorkspace(id);
         SeekToReviewNote();
