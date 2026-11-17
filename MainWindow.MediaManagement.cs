@@ -352,6 +352,13 @@ public partial class MainWindow
                 asset.IsConformed ? "CONFORMED " + asset.Kind : asset.Kind) +
             (asset.FramesPerSecond > 0 ? $" • {asset.FramesPerSecond:0.##}fps" : "") +
             (asset.Rating > 0 ? $" • {asset.Rating}/5 ★" : "") +
+            (asset.VideoCodec.Length > 0 ? "\nVideo: " + asset.VideoCodec +
+                $" • {asset.PixelFormat} • nominal {asset.NominalFramesPerSecond:0.###}fps" : "") +
+            (asset.AudioCodec.Length > 0 ? "\nAudio: " + asset.AudioCodec +
+                $" • {asset.AudioSampleRate} Hz • {asset.AudioChannelLayout}" : "") +
+            (asset.RotationDegrees != 0 ? $"\nRotation: {asset.RotationDegrees}°" : "") +
+            (asset.SourceTimecode.Length > 0 ? "\nTimecode: " + asset.SourceTimecode : "") +
+            (asset.IsConformed ? "\nOriginal: " + asset.OriginalFilePath : "") +
             (asset.Tags.Length > 0 ? "\nTags: " + asset.Tags : "") +
             (asset.Notes.Length > 0 ? "\n" + asset.Notes : "");
     }
