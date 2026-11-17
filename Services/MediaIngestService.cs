@@ -66,7 +66,8 @@ internal static class MediaIngestService
 
     private static string Tag(JsonElement element,string key)
     {
-        if (!element.TryGetProperty("tags",out var tags) ||
+        if (element.ValueKind!=JsonValueKind.Object ||
+            !element.TryGetProperty("tags",out var tags) ||
             tags.ValueKind!=JsonValueKind.Object) return "";
         foreach(var item in tags.EnumerateObject())
             if(item.Name.Equals(key,StringComparison.OrdinalIgnoreCase))
