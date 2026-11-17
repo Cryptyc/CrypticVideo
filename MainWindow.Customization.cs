@@ -305,6 +305,7 @@ public partial class MainWindow
             case "Link": LinkClips_Click(null, e); break;
             case "Unlink": UnlinkClips_Click(null, e); break;
             case "Snap": ToggleSnapping_Click(null, e); break;
+            case "ToggleTimelineWindow": ToggleTimelineWindow_Click(null, e); break;
             case "Marker": ToggleMarker_Click(null, e); break;
             case "SelectTool": SetTimelineTool(TimelineTool.Select); break;
             case "RippleTool": SetTimelineTool(TimelineTool.Ripple); break;
