@@ -77,7 +77,7 @@ internal static class ReviewPackageService
         var entry = zip.CreateEntry(name, CompressionLevel.Optimal);
         await using var stream = entry.Open();
         await using var writer = new StreamWriter(stream,
-            new UTF8Encoding(false), leaveOpen: false);
+            new UTF8Encoding(false), 1024, leaveOpen: true);
         await writer.WriteAsync(content.AsMemory(), token);
     }
 
@@ -151,7 +151,11 @@ footer{color:#aac0d8;padding:25px 0;font-size:.85rem}
 <section><h2>Version decision</h2>
 <label>Reviewer <input id="signer" placeholder="Your name" maxlength="100"></label>
 <select id="decision"><option>Approved</option><option>ChangesRequested</option></select>
-<input id="decisionNote" placeholder="Optional sign-off note" maxlength="2000">
+<input id="decisionNote" placeholder="Optional sign-off note" maxlength="2000"><br>
+<label><input type="checkbox" id="checkPicture">Picture checked</label>
+<label><input type="checkbox" id="checkAudio">Audio checked</label>
+<label><input type="checkbox" id="checkCaptions">Captions checked</label>
+<label><input type="checkbox" id="checkFeedback">Feedback resolved</label><br>
 <button id="sign">Record decision</button><div id="decisions"></div></section>
 <section><h2>Return feedback</h2>
 <p>Download the complete JSON with new comments, replies, status updates and approvals. In CrypticVideo, open Review &amp; Collaboration and choose Import feedback.</p>
@@ -208,8 +212,14 @@ $("sign").onclick=()=>{try{
  const name=$("signer").value.trim();if(!name||name.length>100)throw Error("Enter signer name.");
  const note=$("decisionNote").value.trim();if(note.length>2000)throw Error("Note too long.");
  if(payload.signoffs.length>=400)throw Error("Signoff limit reached.");
+ const checks=[$("checkPicture").checked,$("checkAudio").checked,
+  $("checkCaptions").checked,$("checkFeedback").checked];
+ if($("decision").value==="Approved"&&checks.some(x=>!x))
+  throw Error("Complete all four checklist items before approving.");
  payload.signoffs.push({id:uid(),versionId:payload.versionId,reviewer:name,
-  decision:$("decision").value,note,createdUtc:utc()});render();
+  decision:$("decision").value,note,createdUtc:utc(),
+  pictureChecked:checks[0],audioChecked:checks[1],
+  captionsChecked:checks[2],feedbackChecked:checks[3]});render();
  }catch(e){alert(e.message);}};
 $("download").onclick=()=>{
  const blob=new Blob([JSON.stringify(payload,null,2)],{type:"application/json"});
