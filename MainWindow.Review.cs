@@ -29,6 +29,8 @@ public partial class MainWindow
     private string[] _reviewCompareIds = Array.Empty<string>();
     private CancellationTokenSource? _reviewPackageCancellation;
     private bool _reviewSyncing;
+    private CheckBox? _reviewPictureChecked, _reviewAudioChecked,
+        _reviewCaptionsChecked, _reviewFeedbackChecked;
 
     private void Review_Click(object? sender, RoutedEventArgs e)
     {
@@ -299,6 +301,25 @@ public partial class MainWindow
         sign.Click += (_, _) => SignReviewVersion();
         signRow.Children.Add(sign);
         panel.Children.Add(signRow);
+        var checklist = new StackPanel { Spacing = 5 };
+        checklist.Children.Add(new TextBlock
+        {
+            Text = "Required for an approval decision:",
+            Foreground = Brush.Parse("#C4D9EE")
+        });
+        _reviewPictureChecked = new CheckBox
+        { Content = "Picture / transitions / graphics reviewed" };
+        _reviewAudioChecked = new CheckBox
+        { Content = "Audio / dialogue / loudness reviewed" };
+        _reviewCaptionsChecked = new CheckBox
+        { Content = "Captions / titles reviewed" };
+        _reviewFeedbackChecked = new CheckBox
+        { Content = "Blocking review feedback resolved" };
+        checklist.Children.Add(_reviewPictureChecked);
+        checklist.Children.Add(_reviewAudioChecked);
+        checklist.Children.Add(_reviewCaptionsChecked);
+        checklist.Children.Add(_reviewFeedbackChecked);
+        panel.Children.Add(checklist);
         _reviewApprovalStatus = new TextBlock
         {
             TextWrapping = TextWrapping.Wrap,
@@ -532,7 +553,7 @@ public partial class MainWindow
 
     private void OpenReviewNote(string id)
     {
-        Review_Click(null, new RoutedEventArgs());
+        Review_Click(null, null!);
         if (_reviewTabs is not null) _reviewTabs.SelectedIndex = 0;
         if (_reviewFilter is not null) _reviewFilter.SelectedIndex = 0;
         RefreshReviewWorkspace(id);
@@ -717,8 +738,19 @@ public partial class MainWindow
                 throw new InvalidOperationException("Approval note exceeds 2000 characters.");
             if (_project.ActiveSequence.ReviewSignoffs.Count >= ReviewRules.MaxSignoffs)
                 throw new InvalidOperationException("Sign-off history limit reached.");
+            var checks = new[]
+            {
+                _reviewPictureChecked?.IsChecked == true,
+                _reviewAudioChecked?.IsChecked == true,
+                _reviewCaptionsChecked?.IsChecked == true,
+                _reviewFeedbackChecked?.IsChecked == true
+            };
+            if (decision == ReviewDecision.Approved && checks.Any(c => !c))
+                throw new InvalidOperationException(
+                    "Complete all four quality checklist items before approving.");
             var signoff = new ReviewSignoff(Guid.NewGuid().ToString("N"),
-                version.Id, Reviewer(), decision, note, DateTimeOffset.UtcNow);
+                version.Id, Reviewer(), decision, note, DateTimeOffset.UtcNow,
+                checks[0], checks[1], checks[2], checks[3]);
             ChangeReviews(() => _project.ActiveSequence.ReviewSignoffs.Add(signoff));
             RefreshReviewWorkspace(selectedVersionId: version.Id);
             ReviewMessage($"Recorded {decision} from {signoff.Reviewer} for {version.Name}.");
