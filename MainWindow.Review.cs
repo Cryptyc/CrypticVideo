@@ -522,6 +522,7 @@ public partial class MainWindow
              c.Author.Contains(search, StringComparison.OrdinalIgnoreCase)))
             .OrderBy(c => c.Start).ThenBy(c => c.CreatedUtc)
             .ToArray();
+        var alreadySyncing = _reviewSyncing;
         _reviewSyncing = true;
         try
         {
@@ -533,7 +534,7 @@ public partial class MainWindow
             _reviewNoteList.SelectedIndex =
                 Array.IndexOf(_reviewVisibleIds, previous);
         }
-        finally { _reviewSyncing = false; }
+        finally { _reviewSyncing = alreadySyncing; }
         ShowReviewDetail();
     }
 
