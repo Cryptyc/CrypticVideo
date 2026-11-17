@@ -372,6 +372,7 @@ internal sealed record TimelineClipState(
     bool SuppressEmbeddedAudio, double RotationDegrees, double Zoom, double PositionX, double PositionY, double VolumeDb,
     ClipEffectPreset EffectPreset, double Opacity, ColorGrade Grade,
     VideoTransitionKind VideoTransition, double VideoFadeIn, double VideoFadeOut,
+    double VideoTransitionSoftness, KeyframeEasing VideoTransitionEasing,
     AudioTransitionKind AudioTransition, double AudioFadeIn, double AudioFadeOut,
     string KeyframesJson, TitleGraphic? Title,
     string EffectStackJson, string MasksJson,
@@ -389,6 +390,7 @@ internal sealed record TimelineClipState(
         c.RotationDegrees,
         c.Zoom, c.PositionX, c.PositionY, c.VolumeDb,
         c.EffectPreset, c.Opacity, c.Grade, c.VideoTransition, c.VideoFadeIn, c.VideoFadeOut,
+        c.VideoTransitionSoftness, c.VideoTransitionEasing,
         c.AudioTransition, c.AudioFadeIn, c.AudioFadeOut,
         JsonSerializer.Serialize(c.Keyframes.OrderBy(k => k.Property).ThenBy(k => k.Time)),
         c.Title, JsonSerializer.Serialize(c.EffectStack),
@@ -421,7 +423,10 @@ internal sealed record TimelineClipState(
                 ?? new ClipTimeRemap(),
             MulticamGroupId = MulticamGroupId, MulticamAngleId = MulticamAngleId,
             EffectPreset = EffectPreset, Opacity = Opacity, Grade = Grade,
-            VideoTransition = VideoTransition, VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,
+            VideoTransition = VideoTransition,
+            VideoTransitionSoftness = VideoTransitionSoftness,
+            VideoTransitionEasing = VideoTransitionEasing,
+            VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,
             AudioTransition = AudioTransition, AudioFadeIn = AudioFadeIn, AudioFadeOut = AudioFadeOut
         };
         clip.CaptionWords.AddRange(JsonSerializer.Deserialize<CaptionWordTiming[]>(
