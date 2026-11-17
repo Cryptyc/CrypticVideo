@@ -259,6 +259,8 @@ public partial class MainWindow : Window
             _mediaOperationCancellation?.Cancel();
             _mediaIngestCancellation?.Cancel();
             _mediaIngestWindow?.Close();
+            _smartEditCancellation?.Cancel();
+            _smartEditWindow?.Close();
             CancelKeyColorPicker();
             CloseMulticamMonitor();
             _mixerRefreshCancellation?.Cancel();
