@@ -35,6 +35,10 @@ internal static class ReviewPackageService
         var exchange = ReviewService.CaptureExchange(project.ActiveSequence,
             version.Id);
         var json = ReviewService.Serialize(exchange);
+        if (Encoding.UTF8.GetByteCount(json) > 2 * 1024 * 1024)
+            throw new InvalidOperationException(
+                "Review feedback is larger than the 2 MiB interchange limit. " +
+                "Archive or resolve older threads before exporting a new package.");
         var packageDirectory = Path.GetDirectoryName(Path.GetFullPath(targetZip))!;
         Directory.CreateDirectory(packageDirectory);
         var temporary = Path.Combine(packageDirectory,
