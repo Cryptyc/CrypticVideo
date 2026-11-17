@@ -338,7 +338,8 @@ internal static class MediaIngestService
             AudioSampleRate=probed.AudioSampleRate,
             AudioChannelLayout=probed.AudioChannelLayout,
             RotationDegrees=probed.RotationDegrees,
-            SourceTimecode=probed.SourceTimecode,
+            SourceTimecode=probed.SourceTimecode.Length > 0
+                ? probed.SourceTimecode : previous.SourceTimecode,
             ColourInfo=probed.ColourInfo with
                 { Override=previous.ColourInfo.Override },
             BinId=previous.BinId,Tags=previous.Tags,Rating=previous.Rating,
