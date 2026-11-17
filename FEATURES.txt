@@ -3753,3 +3753,110 @@ history entries.
 
 No CI or automated build checks were added. Build and verify manually on
 Windows before merging.
+
+## Professional Media Ingest & Conform
+
+Select one or more assets in **Media Bin** and choose **Inspect / Conform**.
+This opens the offline ingest review and transcode workspace. Existing
+media files, clip IDs and timeline edits remain intact.
+
+### Six improvements
+
+1. **Variable Frame Rate inspection and conforming.** The inspector reads
+   FFprobe's average/nominal frame rates and a bounded sample of decoded
+   video frame timestamps to identify likely VFR recordings (phone, screen
+   capture and game footage). VFR classification is **heuristic** and a
+   short sample can miss changes later in a recording. Optionally create
+   a constant-frame-rate editing copy at 24, 25, 30 or 60 fps using
+   FFmpeg's timestamp-aware `fps` filter.
+2. **Audio conforming.** Standardize imported audio to 48 kHz stereo
+   FLAC with FFmpeg asynchronous timestamp resampling. This is available
+   for audio-only files and sources containing video+audio. Changing
+   channel layout is intentional: multichannel originals are preserved
+   for later restoration.
+3. **Media metadata inspector.** Inspect video/audio codecs, container,
+   dimensions, pixel format, average and nominal frame rates, probable
+   VFR, duration, audio sample rate/layout, rotation, colour
+   primaries/transfer and embedded timecode. Basic metadata is visible
+   in Media Bin details and saved with the project for offline inspection.
+4. **Automatic compatibility checks.** Standard media import reports
+   advisories for unknown/mismatched frame rates, non-48 kHz audio,
+   rotation tags, HDR/high bit depth, advanced codecs and high frame
+   rates. Detailed analysis includes timestamp-based VFR and source
+   rotation/timecode inspection, without an online service.
+5. **Smart batch transcoding.** Choose an output folder and conform
+   selected files to lossless FFV1/FLAC MKV. **Only conform flagged
+   sources** can skip assets without detailed compatibility warnings.
+   Work runs asynchronously, reports progress and supports cancellation.
+   Temporary files are removed after failure or cancellation; completed
+   copies are validated for stream count, size, dimensions and duration
+   before activation. The original input is never overwritten.
+6. **Original/conformed switching.** Every imported asset retains the
+   same stable media ID across its original and optional conformed copy.
+   The workspace offers **Use original source** and **Use existing
+   conformed copy**, validating source stream compatibility and the
+   maximum source time required by clips in all sequences. Colours,
+   media bin organization, annotations, timeline trims and references
+   are retained. Switching invalidates preview/render caches and updates
+   the saved `.crypticvideo` file's original/conformed paths.
+
+### Media and colour safety
+
+Conformed media is optional and stored in a folder chosen by the editor,
+not in the original footage's location unless that folder is explicitly
+selected. Output files use a unique media-ID suffix and are published
+from an incomplete temporary file only after reprobing. Existing output
+names are never overwritten. Lossless FFV1 video files can be **much
+larger** than H.264 or HEVC recordings; ensure significant free space
+before transcoding. A small `.mkv.json` sidecar records the source path,
+source size/timestamp and the conversion recipe (review that original
+path before sharing the sidecar externally).
+
+For safety, the first conform implementation **does not transcode**
+HDR/PQ/HLG, high-bit-depth, rotation-tagged or multi-stream video/audio
+recordings (more than one audio or video stream). Those sources keep
+their originals and can use the existing proxy workflow. No tone
+mapping, hidden colour-space conversion or incorrect rotation metadata
+should be introduced by the conform operation. Conversion of VFR to CFR
+may duplicate or drop frames to preserve elapsed time; a matched
+source-clip duration does not guarantee bit-identical frame mapping.
+Review edits, sync and timing after conforming.
+
+The archived-project workflow packages the **currently active** media
+file and clears references to external alternative versions inside the
+portable archive. An extracted archive thus remains self-contained.
+Original project files continue to retain both paths for switching.
+
+### Windows manual verification
+
+1. Import a 48 kHz CFR clip, 44.1 kHz audio-only WAV, iPhone VFR clip
+   and screen recording. Verify import warnings, detailed stream metadata,
+   nominal/average rates and timestamp-based VFR indicators.
+2. Conform the VFR video to 30 fps, then inspect the produced MKV and
+   verify that playback, seeking and export use the editing copy.
+   Check A/V sync at the start, middle and end of long recordings.
+3. Conform the 44.1 kHz audio recording; verify 48 kHz stereo FLAC
+   playback. Check a 5.1-channel source and original channel restoration.
+4. On a project containing split, trimmed, nested and multicam clips,
+   switch media between original and conformed versions. Verify every
+   media ID/source in point and the visible edit remain unchanged.
+5. Save/reopen a project with activated conformed sources. Verify paths,
+   codec/rate metadata and bin tags/ratings/notes; remove a conformed
+   file and use the original-switch command to recover playback.
+6. Test batch selection and **Only conform flagged**, cancel partway
+   through a lengthy conversion and check no original input is changed
+   and no half-written project activation occurs.
+7. Test HDR10/HLG, 10-bit HEVC, 90-degree rotation metadata, offline
+   files, read-only output locations, insufficient disk space and an
+   existing output name. The first conform implementation must refuse
+   unsafe jobs cleanly, preserving the original.
+8. Create a consolidated project folder and ZIP with an activated
+   conformed source; extract/open it and ensure the project doesn't
+   reference external unbundled alternatives.
+9. After each switch, check still previews, timeline thumbnails,
+   proxy generation and smart preview caches for stale frames.
+10. Export the original and conformed versions and compare source
+    orientation, colour profile and audio start/stop sync.
+
+No CI workflows or build checks were added. Compile and perform these
+regressions manually on Windows before merging.

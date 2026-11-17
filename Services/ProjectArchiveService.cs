@@ -195,6 +195,14 @@ internal static class ProjectArchiveService
                     entry.Height = info.Height;
                     entry.HasVideo = info.HasVideo;
                     entry.HasAudio = info.HasAudio;
+                    entry.NominalFramesPerSecond = info.NominalFramesPerSecond;
+                    entry.VideoCodec = info.VideoCodec;
+                    entry.AudioCodec = info.AudioCodec;
+                    entry.PixelFormat = info.PixelFormat;
+                    entry.AudioSampleRate = info.AudioSampleRate;
+                    entry.AudioChannelLayout = info.AudioChannelLayout;
+                    entry.RotationDegrees = info.RotationDegrees;
+                    entry.SourceTimecode = info.SourceTimecode;
                     // Preserve the original verified Rec.709 source
                     // interpretation (including manual colour overrides).
                     // The trimmed FFV1 container may have fewer stream tags.
@@ -202,6 +210,11 @@ internal static class ProjectArchiveService
                 }
                 else await CopyFileAsync(original, output, cancellationToken);
                 entry.Path = relative;
+                // Portable archives contain the active media only. Do not
+                // retain absolute paths to external camera originals or
+                // local conformed-cache copies in the archived project.
+                entry.OriginalPath = "";
+                entry.ConformedPath = "";
                 // A newly created file cannot reuse the original fingerprint.
                 entry.ContentSha256 = "";
                 entry.FingerprintSize = 0;

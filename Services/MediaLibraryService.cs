@@ -330,6 +330,13 @@ internal static class MediaLibraryService
             HasVideo = replacement.HasVideo, HasAudio = replacement.HasAudio,
             Width = replacement.Width, Height = replacement.Height,
             FramesPerSecond = replacement.FramesPerSecond,
+            NominalFramesPerSecond = replacement.NominalFramesPerSecond,
+            VideoCodec = replacement.VideoCodec, AudioCodec = replacement.AudioCodec,
+            PixelFormat = replacement.PixelFormat,
+            AudioSampleRate = replacement.AudioSampleRate,
+            AudioChannelLayout = replacement.AudioChannelLayout,
+            RotationDegrees = replacement.RotationDegrees,
+            SourceTimecode = replacement.SourceTimecode,
             BinId = original.BinId, Tags = original.Tags, Rating = original.Rating,
             Notes = original.Notes,
             // Reprobe the source tags/bit depth; retain intentional user
