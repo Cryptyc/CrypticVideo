@@ -220,6 +220,10 @@ public partial class MainWindow : Window
         UpdateTimecode();
         UpdateInspector();
         UpdateProjectTitle();
+        // Preview/tunnel frame-step bindings before timeline children can
+        // consume arrow keys. Other editor shortcuts keep normal bubbling.
+        AddHandler(InputElement.KeyDownEvent, MainWindow_FrameStepKeyDown,
+            RoutingStrategies.Tunnel);
         KeyDown += MainWindow_KeyDown;
         Closing += MainWindow_Closing;
         try { _recoverySession = RecoveryJournal.Start(_projectPath); }
@@ -2267,8 +2271,21 @@ public partial class MainWindow : Window
             () => TimelineEditing.Delete(_project, Timeline.SelectedClipIds.ToArray()),
             "Deleted selected clips (linked clips removed together).",
             "Select one or more clips before deleting.", clearSelection: true);
-    private void StepBack_Click(object? sender, RoutedEventArgs e) => SeekTo(_project.PlayheadSeconds - 1.0 / _project.FrameRate);
-    private void StepForward_Click(object? sender, RoutedEventArgs e) => SeekTo(_project.PlayheadSeconds + 1.0 / _project.FrameRate);
+    // Step in integer frame coordinates instead of repeatedly adding a
+    // floating-point frame duration; this stays accurate during long edits.
+    private void StepFrame(int direction)
+    {
+        var fps = Math.Max(1, _project.FrameRate);
+        var current = (long)Math.Round(_project.PlayheadSeconds * fps,
+            MidpointRounding.AwayFromZero);
+        var last = Math.Max(0L, (long)Math.Ceiling(
+            _project.ActiveSequence.DurationSeconds * fps));
+        var next = Math.Clamp(current + direction, 0L, last);
+        SeekTo(next / (double)fps);
+    }
+
+    private void StepBack_Click(object? sender, RoutedEventArgs e) => StepFrame(-1);
+    private void StepForward_Click(object? sender, RoutedEventArgs e) => StepFrame(1);
     private void Play_Click(object? sender, RoutedEventArgs e)
     {
         StopReverseShuttle();
@@ -2826,6 +2843,19 @@ public partial class MainWindow : Window
                 cancellation.Dispose();
             });
         }
+    }
+
+    private void MainWindow_FrameStepKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Handled || _closing) return;
+        // Respect user-remapped shortcuts, including disabled/default-changed
+        // arrow gestures. Never steal cursor movement from editable controls.
+        var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
+        if (command is not ("StepBack" or "StepForward")) return;
+        if (e.Source is TextBox or ComboBox or Slider or NumericUpDown)
+            return;
+        StepFrame(command == "StepForward" ? 1 : -1);
+        e.Handled = true;
     }
 
     private void MainWindow_KeyDown(object? sender, KeyEventArgs e)
