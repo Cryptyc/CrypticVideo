@@ -3630,3 +3630,124 @@ Manual regression: select a timeline clip and use Left/Right repeatedly;
 verify the timecode moves by exactly one frame per press, including at
 the first and final frames. Verify the same keys still work in title and
 search text boxes, property sliders and keyboard-shortcut preferences.
+
+## Extended keyboard editing workflow
+
+CrypticVideo's **Keyboard Shortcuts** window now contains a searchable list
+of customizable bindings. Existing bindings are preserved when the new
+commands are loaded and conflicts are rejected.
+
+### 1. Advanced playhead navigation
+
+| Shortcut | Action |
+| --- | --- |
+| Shift+Left / Shift+Right | Step backward / forward five exact project frames |
+| Alt+Left / Alt+Right | Step backward / forward one second |
+| Home / End | Seek to sequence start / end |
+| Ctrl+G | Enter HH:MM:SS:FF and jump to that timecode |
+
+These use the existing seek/preview path, pause playback when stepping,
+and clamp the destination to the active sequence duration.
+
+### 2. Marks and ripple trimming
+
+| Shortcut | Action |
+| --- | --- |
+| I / O | Store In / Out on the current sequence |
+| Q / W | Ripple-remove the interval from selected clip's start / end to playhead |
+| Ctrl+Alt+J | Select clips intersecting the marked In–Out region |
+| Ctrl+Shift+J | Ripple-delete the marked In–Out region |
+
+Ripple trimming uses the timeline's existing frame-aligned
+**ripple-delete-across-all-tracks** implementation. It adjusts clips
+that overlap the removed interval, rebases source times/keyframes,
+shifts subsequent clips/markers and refuses the edit if any locked
+downstream lane would be changed. In/Out marks are editor-session state,
+specific to the current sequence, not persistent project markers.
+
+### 3. Clip manipulation
+
+| Shortcut | Action |
+| --- | --- |
+| Alt+Shift+Left / Alt+Shift+Right | Nudge selected clips one frame |
+| Shift+Up / Shift+Down | Move selected clips to an adjacent compatible track |
+| Ctrl+D | Duplicate linked selections after their occupied time range |
+| Ctrl+Alt+U | Select the uppermost clip under the playhead |
+
+Nudges and track moves affect every linked partner together and
+reject locked source/destination tracks or incompatible track kinds.
+Duplication creates fresh clip IDs and fresh link-group IDs while
+preserving effects and source references. It refuses destination
+overlaps rather than replacing existing footage.
+
+### 4. Keyframes
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+Alt+K | Add or replace active-property keyframe |
+| Ctrl+Shift+K | Remove active-property keyframe at playhead |
+| Alt+PageUp / Alt+PageDown | Previous / next keyframe of active property |
+
+Keyframes follow the inspector's selected animation property. Editing
+commands require an unlocked selection and use the existing undo/redo
+transaction, keyframe interpolation and preview update paths.
+
+### 5. Audio editing
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+Shift+M | Toggle mute on the selected audio clip's *track* |
+| Ctrl+Alt+N | Toggle master loudness normalization |
+| Ctrl+Alt+M | Add volume automation keyframe on selected audio clip |
+| Ctrl+Alt+H / Ctrl+Shift+H | Add 350 ms audio fade-in / fade-out (clamped to clip length) |
+
+Audio commands preserve other mixer settings and source clips. Track
+mute is **not** a destructive change to clip gain, and master
+normalization is the existing FFmpeg loudness-normalization setting,
+not a one-time analysis/rewrite of a selected source file.
+
+### 6. Workspace and panel control
+
+| Shortcut | Action |
+| --- | --- |
+| Ctrl+1 / 2 / 3 / 4 | Editing / Colour / Audio / Effects workspace |
+| Ctrl+Alt+L | Focus timeline |
+| F | Toggle detachable fullscreen preview |
+| Ctrl+Alt+V | Maximize / restore detached preview |
+
+The preview fullscreen window also accepts F to exit fullscreen and
+Escape to dock the preview back into the editor.
+
+All new bindings share the existing remappable shortcut dispatcher.
+Text boxes, dropdowns, sliders and numeric editors keep their own
+keyboard editing/navigation. Mutating timeline/audio actions are one
+undoable edit each; navigation/workspace changes do not create undo
+history entries.
+
+### Windows manual regression checklist
+
+1. Hold the 5-frame and 1-second keys; check exact frame boundaries and
+   no cumulative seek drift. Try Home/End on an empty/short sequence.
+2. Enter valid and invalid timecodes, including one beyond the sequence end.
+   Confirm the playhead and still preview show the intended frame.
+3. Mark In and Out, select the overlap range and ripple-delete it. Undo/redo;
+   repeat with a downstream locked track, which must reject the edit.
+4. Test Q and W on video linked to audio, overlapping footage on other
+   tracks, markers after the cut and source keyframes. Verify source
+   offsets and linked A/V stay aligned and no locked clip is modified.
+5. Nudge a linked A/V pair, move across adjacent compatible tracks,
+   duplicate at a free region, then attempt each with locked source/
+   destination and an occupied duplicate destination.
+6. Add/remove/navigate zoom and volume keyframes with animation curves;
+   test locked clips and undo/redo.
+7. Toggle track mute, master loudness normalization, volume keyframes
+   and fades. Verify playback/export, project save/reload and undo/redo.
+8. Switch all workspaces, focus the timeline, maximize and fullscreen the
+   preview and exit with F/Escape. Confirm panes dock as before.
+9. Search and customize a shortcut; restart the editor and verify it
+   still works. Attempt a conflicting binding and verify it is rejected.
+10. Press every new navigation key while typing in a title, renaming
+    a marker, or adjusting a numeric field; editing focus must win.
+
+No CI or automated build checks were added. Build and verify manually on
+Windows before merging.
