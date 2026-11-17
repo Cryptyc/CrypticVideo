@@ -204,8 +204,12 @@ internal sealed class CaptionTimingView : Control
         base.OnPointerReleased(e);
         if (_drag != 0 && _clip is not null && e.Pointer.Captured == this)
         {
+            // Releasing capture may synchronously trigger capture-lost and
+            // reset the visual handles. Preserve the intended edit first.
+            var left = _left;
+            var right = _right;
             e.Pointer.Capture(null);
-            TrimCommitted?.Invoke(_left, _right);
+            TrimCommitted?.Invoke(left, right);
         }
         _drag = 0;
     }
