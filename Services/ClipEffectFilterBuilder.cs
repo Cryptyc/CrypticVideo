@@ -70,6 +70,7 @@ internal static class ClipEffectFilterBuilder
         ClipKeyframeProperty.Zoom => values.Zoom,
         ClipKeyframeProperty.PositionX => values.PositionX,
         ClipKeyframeProperty.PositionY => values.PositionY,
+        ClipKeyframeProperty.AdjustmentStrength => values.AdjustmentStrength,
         _ => values.VolumeDb
     };
 
