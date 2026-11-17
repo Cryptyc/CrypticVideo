@@ -74,20 +74,53 @@ internal static class FfmpegMediaService
 
         bool video = false, audio = false;
         int width = 0, height = 0;
-        double fps = 0;
+        double fps = 0, nominalFps = 0;
+        string videoCodec = "", audioCodec = "", pixelFormat = "";
+        string audioLayout = "", timecode = "";
+        int audioRate = 0, rotation = 0;
         var colour = new MediaColourInfo();
         if (root.TryGetProperty("streams", out var streams))
         {
             foreach (var stream in streams.EnumerateArray())
             {
                 var type = GetString(stream, "codec_type");
-                if (type == "audio") audio = true;
+                if (type == "audio")
+                {
+                    audio = true;
+                    if (audioCodec.Length == 0)
+                    {
+                        audioCodec = GetString(stream, "codec_name");
+                        audioRate = (int)GetNumber(stream, "sample_rate");
+                        audioLayout = GetString(stream, "channel_layout");
+                    }
+                }
                 if (type != "video" || video) continue;
                 video = true;
                 width = (int)GetNumber(stream, "width");
                 height = (int)GetNumber(stream, "height");
                 var fraction = GetString(stream, "avg_frame_rate");
                 fps = ParseRate(fraction);
+                nominalFps = ParseRate(GetString(stream, "r_frame_rate"));
+                videoCodec = GetString(stream, "codec_name");
+                pixelFormat = GetString(stream, "pix_fmt");
+                if (stream.TryGetProperty("tags", out var tags) &&
+                    tags.ValueKind == JsonValueKind.Object)
+                {
+                    if (tags.TryGetProperty("timecode", out var tagTimecode))
+                        timecode = tagTimecode.ToString();
+                    if (tags.TryGetProperty("rotate", out var tagRotation) &&
+                        int.TryParse(tagRotation.ToString(), out var degrees))
+                        rotation = degrees;
+                }
+                if (stream.TryGetProperty("side_data_list", out var rotations) &&
+                    rotations.ValueKind == JsonValueKind.Array)
+                    foreach (var side in rotations.EnumerateArray())
+                    {
+                        if (!side.TryGetProperty("rotation", out var value)) continue;
+                        if (double.TryParse(value.ToString(), NumberStyles.Float,
+                            CultureInfo.InvariantCulture, out var degrees))
+                            rotation = (int)Math.Round(degrees);
+                    }
                 var transfer = GetString(stream, "color_transfer");
                 var primaries = GetString(stream, "color_primaries");
                 var sourceProfile = transfer switch
@@ -164,6 +197,11 @@ internal static class FfmpegMediaService
             Width = width,
             Height = height,
             FramesPerSecond = fps,
+            NominalFramesPerSecond = nominalFps,
+            VideoCodec = videoCodec, AudioCodec = audioCodec,
+            PixelFormat = pixelFormat, AudioSampleRate = audioRate,
+            AudioChannelLayout = audioLayout, RotationDegrees = rotation,
+            SourceTimecode = timecode,
             ColourInfo = colour
         };
     }

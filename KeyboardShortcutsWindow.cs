@@ -29,6 +29,9 @@ internal sealed class KeyboardShortcutsWindow : Window
             Foreground = Brush.Parse("#AFC0D8"),
             TextWrapping = TextWrapping.Wrap
         });
+        var search = new TextBox { Watermark = "Search shortcuts by name or key…" };
+        entries.Children.Add(search);
+        var rows = new List<(EditingShortcuts.Command Command, Grid Row)>();
         foreach (var cmd in EditingShortcuts.Commands)
         {
             var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,190") };
@@ -45,7 +48,20 @@ internal sealed class KeyboardShortcutsWindow : Window
             row.Children.Add(entry);
             fields[cmd.Id] = entry;
             entries.Children.Add(row);
+            rows.Add((cmd, row));
         }
+        search.TextChanged += (_, _) =>
+        {
+            var term = (search.Text ?? "").Trim();
+            foreach (var (command, row) in rows)
+            {
+                row.IsVisible = term.Length == 0 ||
+                    command.Label.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    command.Id.Contains(term, StringComparison.OrdinalIgnoreCase) ||
+                    (fields[command.Id].Text ?? "").Contains(
+                        term, StringComparison.OrdinalIgnoreCase);
+            }
+        };
 
         var error = new TextBlock
         {

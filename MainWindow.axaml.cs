@@ -220,6 +220,10 @@ public partial class MainWindow : Window
         UpdateTimecode();
         UpdateInspector();
         UpdateProjectTitle();
+        // Preview/tunnel frame-step bindings before timeline children can
+        // consume arrow keys. Other editor shortcuts keep normal bubbling.
+        AddHandler(InputElement.KeyDownEvent, MainWindow_FrameStepKeyDown,
+            RoutingStrategies.Tunnel);
         KeyDown += MainWindow_KeyDown;
         Closing += MainWindow_Closing;
         try { _recoverySession = RecoveryJournal.Start(_projectPath); }
@@ -253,6 +257,8 @@ public partial class MainWindow : Window
             _maskTrackingCancellation?.Cancel();
             _stabilizationCancellation?.Cancel();
             _mediaOperationCancellation?.Cancel();
+            _mediaIngestCancellation?.Cancel();
+            _mediaIngestWindow?.Close();
             _smartEditCancellation?.Cancel();
             _smartEditWindow?.Close();
             CancelKeyColorPicker();
@@ -1044,11 +1050,13 @@ public partial class MainWindow : Window
         Grid.SetRow(body, 1);
         stack.Children.Add(header);
         stack.Children.Add(body);
-        return new Border
+        var frame = new Border
         {
             Background = Brush.Parse("#171B24"), BorderBrush = Brush.Parse("#303848"),
             BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(7), Child = stack
         };
+        frame.PointerEntered += (_, _) => _keyboardHoveredPanelKey = key;
+        return frame;
     }
 
     private Control BuildMediaPanel() => BuildAdvancedMediaPanel();
@@ -2139,6 +2147,7 @@ public partial class MainWindow : Window
         try
         {
             var imported = 0;
+            var warnings = 0;
             var duplicates = 0;
             var failures = new List<string>();
             foreach (var path in incoming)
@@ -2163,6 +2172,7 @@ public partial class MainWindow : Window
                     asset.BinId = SelectedImportBinId();
                     _project.AddImportedMedia(asset);
                     imported++;
+                    warnings += MediaIngestService.QuickWarnings(asset).Count;
                 }
                 catch (Exception ex)
                 {
@@ -2172,6 +2182,8 @@ public partial class MainWindow : Window
             if (_closing) return;
             var summary = $"Imported {imported} media file(s)";
             if (duplicates > 0) summary += $"; {duplicates} already imported";
+            if (warnings > 0)
+                summary += $"; {warnings} compatibility advisory/advisories — use Inspect / Conform";
             if (failures.Count > 0) summary += $"; {failures.Count} failed — {failures[0]}";
             else summary += ". Drag an asset onto a video or audio track.";
             SetStatus(summary);
@@ -2269,8 +2281,21 @@ public partial class MainWindow : Window
             () => TimelineEditing.Delete(_project, Timeline.SelectedClipIds.ToArray()),
             "Deleted selected clips (linked clips removed together).",
             "Select one or more clips before deleting.", clearSelection: true);
-    private void StepBack_Click(object? sender, RoutedEventArgs e) => SeekTo(_project.PlayheadSeconds - 1.0 / _project.FrameRate);
-    private void StepForward_Click(object? sender, RoutedEventArgs e) => SeekTo(_project.PlayheadSeconds + 1.0 / _project.FrameRate);
+    // Step in integer frame coordinates instead of repeatedly adding a
+    // floating-point frame duration; this stays accurate during long edits.
+    private void StepFrame(int direction)
+    {
+        var fps = Math.Max(1, _project.FrameRate);
+        var current = (long)Math.Round(_project.PlayheadSeconds * fps,
+            MidpointRounding.AwayFromZero);
+        var last = Math.Max(0L, (long)Math.Ceiling(
+            _project.ActiveSequence.DurationSeconds * fps));
+        var next = Math.Clamp(current + direction, 0L, last);
+        SeekTo(next / (double)fps);
+    }
+
+    private void StepBack_Click(object? sender, RoutedEventArgs e) => StepFrame(-1);
+    private void StepForward_Click(object? sender, RoutedEventArgs e) => StepFrame(1);
     private void Play_Click(object? sender, RoutedEventArgs e)
     {
         StopReverseShuttle();
@@ -2830,11 +2855,32 @@ public partial class MainWindow : Window
         }
     }
 
+    private void MainWindow_FrameStepKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Handled || _closing) return;
+        // Respect user-remapped shortcuts, including disabled/default-changed
+        // arrow gestures. Never steal cursor movement from editable controls.
+        var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
+        if (command is not ("StepBack" or "StepForward" or
+            "StepFiveBack" or "StepFiveForward" or
+            "StepSecondBack" or "StepSecondForward" or
+            "TimelineStart" or "TimelineEnd" or
+            "NudgeLeft" or "NudgeRight" or
+            "MoveTrackUp" or "MoveTrackDown" or
+            "PreviousKeyframe" or "NextKeyframe")) return;
+        if (e.Source is TextBox or ComboBox or Slider or NumericUpDown)
+            return;
+        if (command is "StepBack" or "StepForward")
+            StepFrame(command == "StepForward" ? 1 : -1);
+        else DispatchKeyboardWorkflow(command);
+        e.Handled = true;
+    }
+
     private void MainWindow_KeyDown(object? sender, KeyEventArgs e)
     {
         // Text editors keep their character/navigation keys. Application-level
         // save/open/delivery shortcuts remain accessible while editing text.
-        var editingText = e.Source is TextBox or ComboBox or Slider;
+        var editingText = e.Source is TextBox or ComboBox or Slider or NumericUpDown;
         var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
         if (command is null) return;
         if (editingText && command is not ("Save" or "SaveAs" or "Open" or "New" or "Export"))
