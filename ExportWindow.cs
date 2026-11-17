@@ -32,6 +32,11 @@ internal sealed class ExportWindow : Window
     private IReadOnlyList<ExportEncoder> _availableEncoders = Array.Empty<ExportEncoder>();
     private bool _applyingProfile, _settingBitrate;
     private readonly ProgressBar _progressBar;
+    private readonly CheckBox _postExportQc = new()
+    {
+        Content = "Run export quality control (black frames, clipping, silence, sync and file validation)",
+        IsChecked = true
+    };
     private readonly TextBlock _progressText;
     private readonly TextBlock _estimateText;
     private readonly Button _startButton;
@@ -201,6 +206,7 @@ internal sealed class ExportWindow : Window
             TextWrapping = TextWrapping.Wrap
         };
         body.Children.Add(_estimateText);
+        body.Children.Add(_postExportQc);
         body.Children.Add(new TextBlock
         {
             Text = "Automatic mode tests the GPU at export resolution and " +
@@ -552,7 +558,8 @@ internal sealed class ExportWindow : Window
             _resolution.IsEnabled = false;
             _quality.IsEnabled = false;
             _bitrate.IsEnabled = false;
-            _cancelButton.Content = "Cancel render";
+            _cancelButton.Content = "Cancel render / quality check";
+            _postExportQc.IsEnabled = false;
             _progressText.Text = "Preparing timeline export…";
 
             _renderCancellation = new CancellationTokenSource();
@@ -578,6 +585,32 @@ internal sealed class ExportWindow : Window
                 $"({result.Encoder}, {detail}" +
                 (result.FellBack ? ", fallback used" : "") + ").";
             _finished = true;
+            if (_postExportQc.IsChecked == true)
+            {
+                try
+                {
+                    _progressText.Text += "\nRunning independent export quality check…";
+                    var qc = await ExportQualityControlService.AnalyseAsync(
+                        destination, new ExportQcOptions(), _sequence.DurationSeconds,
+                        settings.Width, settings.Height, _sequence.FramesPerSecond,
+                        _sequence.Clips.Any(c => c.HasAudio),false,null,
+                        _renderCancellation.Token);
+                    var reportFile = await ExportQualityControlService.SaveReportAsync(
+                        qc, _renderCancellation.Token);
+                    _progressText.Text += "\nQC: " + qc.Summary +
+                        "\nReport: " + reportFile +
+                        (qc.Issues.Count>0?"\nFirst finding: "+qc.Issues[0].Message:"");
+                }
+                catch (OperationCanceledException)
+                {
+                    _progressText.Text += "\nQC canceled; finished export was retained.";
+                }
+                catch (Exception ex)
+                {
+                    _progressText.Text += "\nQC failed: " + ex.Message +
+                        "\nExported video was retained.";
+                }
+            }
         }
         catch (OperationCanceledException)
         {
@@ -594,6 +627,7 @@ internal sealed class ExportWindow : Window
             _renderCancellation = null;
             _cancelButton.Content = "Close";
             _cancelButton.IsEnabled = true;
+            _postExportQc.IsEnabled = !_finished;
             if (!_finished)
             {
                 _profile.IsEnabled = true;
