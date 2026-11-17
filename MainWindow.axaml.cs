@@ -742,7 +742,14 @@ public partial class MainWindow : Window
 
     private async void MainWindow_Closing(object? sender, WindowClosingEventArgs e)
     {
-        if (_allowClose || !_dirty) return;
+        if (_allowClose || !_dirty)
+        {
+            // Mark the editor as shutting down before Avalonia closes
+            // owned floating windows, so the detached timeline's Closed
+            // handler cannot reattach controls during owner teardown.
+            _closing = true;
+            return;
+        }
         e.Cancel = true;
         if (_closeDialogActive) return;
         _closeDialogActive = true;
