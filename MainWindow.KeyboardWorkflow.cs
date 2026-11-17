@@ -14,6 +14,7 @@ public partial class MainWindow
 {
     private double? _keyboardMarkIn;
     private double? _keyboardMarkOut;
+    private string? _keyboardMarkSequenceId;
 
     private void StepKeyboardFrames(int frames)
     {
@@ -35,6 +36,12 @@ public partial class MainWindow
 
     private void SetKeyboardMark(bool markIn)
     {
+        if (_keyboardMarkSequenceId != _project.ActiveSequenceId)
+        {
+            _keyboardMarkIn = null;
+            _keyboardMarkOut = null;
+            _keyboardMarkSequenceId = _project.ActiveSequenceId;
+        }
         var time = TimelineEditing.Quantize(_project, _project.PlayheadSeconds);
         if (markIn) _keyboardMarkIn = time;
         else _keyboardMarkOut = time;
@@ -42,6 +49,49 @@ public partial class MainWindow
             $"{time:0.000}s • " +
             $"In: {_keyboardMarkIn?.ToString("0.000") ?? "—"} • " +
             $"Out: {_keyboardMarkOut?.ToString("0.000") ?? "—"}");
+    }
+
+    private bool HasValidMarkedRange(out double start, out double end)
+    {
+        start = _keyboardMarkIn ?? 0;
+        end = _keyboardMarkOut ?? 0;
+        return _keyboardMarkSequenceId == _project.ActiveSequenceId &&
+            _keyboardMarkIn.HasValue && _keyboardMarkOut.HasValue &&
+            end > start + TimelineEditing.Frame(_project) * .5;
+    }
+
+    private void SelectMarkedRange()
+    {
+        if (!HasValidMarkedRange(out var start, out var end))
+        {
+            SetStatus("Set In (I) and Out (O) on this sequence first."); return;
+        }
+        var clips = _project.Clips.Where(c =>
+            c.Start < end - 1e-7 && c.Start + c.Duration > start + 1e-7);
+        var ids = TimelineEditing.WithLinkedClips(_project,
+            clips.Select(c => c.Id)).Select(c => c.Id).ToArray();
+        Timeline.SelectClips(ids);
+        SetStatus($"Selected {ids.Length} clips intersecting the marked range.");
+    }
+
+    private void RippleDeleteMarkedRange()
+    {
+        if (!HasValidMarkedRange(out var start, out var end))
+        {
+            SetStatus("Set In (I) and Out (O) on this sequence first."); return;
+        }
+        var succeeded = false;
+        TimelineKeyboardEdit(() =>
+        {
+            succeeded = TimelineEditing.RippleDeleteRange(_project, start, end);
+            return succeeded;
+        }, "Ripple deleted the marked range.", 
+            "Ripple delete blocked by locked tracks or invalid marked interval.");
+        if (succeeded)
+        {
+            _keyboardMarkIn = null;
+            _keyboardMarkOut = null;
+        }
     }
 
     private async void GoToTimecodeKeyboard()
@@ -265,6 +315,27 @@ public partial class MainWindow
         {
             FloatPanel("viewer");
             _floating.TryGetValue("viewer", out window);
+            if (window is not null)
+            {
+                window.KeyDown += (_, e) =>
+                {
+                    if (e.Source is TextBox or ComboBox or Slider or NumericUpDown)
+                        return;
+                    var command = EditingShortcuts.Match(_editingShortcuts,
+                        e.Key, e.KeyModifiers);
+                    if (command == "FullscreenPreview")
+                    {
+                        KeyboardPreviewWindow(true);
+                        e.Handled = true;
+                    }
+                    else if (e.Key == Key.Escape)
+                    {
+                        window.WindowState = WindowState.Normal;
+                        DockPanel("viewer");
+                        e.Handled = true;
+                    }
+                };
+            }
         }
         if (window is null) return;
         var desired = fullscreen ? WindowState.FullScreen : WindowState.Maximized;
@@ -288,6 +359,8 @@ public partial class MainWindow
             case "MarkOut": SetKeyboardMark(false); break;
             case "RippleTrimStart": KeyboardRippleTrim(true); break;
             case "RippleTrimEnd": KeyboardRippleTrim(false); break;
+            case "SelectMarkedRange": SelectMarkedRange(); break;
+            case "RippleDeleteMarked": RippleDeleteMarkedRange(); break;
             case "NudgeLeft": KeyboardNudge(-1); break;
             case "NudgeRight": KeyboardNudge(1); break;
             case "MoveTrackUp": KeyboardMoveTrack(-1); break;
