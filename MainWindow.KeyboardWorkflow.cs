@@ -84,13 +84,23 @@ public partial class MainWindow
         TimelineKeyboardEdit(() =>
         {
             succeeded = TimelineEditing.RippleDeleteRange(_project, start, end);
+            if (succeeded)
+            {
+                var old = _project.PlayheadSeconds;
+                _project.PlayheadSeconds = Math.Clamp(old >= end
+                    ? old - (end - start)
+                    : Math.Min(old, start), 0,
+                    _project.ActiveSequence.DurationSeconds);
+            }
             return succeeded;
-        }, "Ripple deleted the marked range.", 
+        }, "Ripple deleted the marked range.",
             "Ripple delete blocked by locked tracks or invalid marked interval.");
         if (succeeded)
         {
             _keyboardMarkIn = null;
             _keyboardMarkOut = null;
+            UpdateTimecode();
+            Timeline.Refresh();
         }
     }
 
@@ -204,11 +214,28 @@ public partial class MainWindow
             "Duplicated selected clips with linked audio preserved.",
             "Cannot duplicate: select unlocked clips with a free destination range.");
 
-    private void KeyboardRippleTrim(bool start) =>
-        TimelineKeyboardEdit(() => KeyboardWorkflowEditing.RippleTrim(_project,
-            Timeline.SelectedClipId, start),
-            "Ripple trimmed to playhead across all tracks.",
+    private void KeyboardRippleTrim(bool start)
+    {
+        var selected = SelectedClip();
+        var clipStart = selected?.Start ?? 0;
+        var changed = false;
+        TimelineKeyboardEdit(() =>
+        {
+            changed = KeyboardWorkflowEditing.RippleTrim(_project,
+                Timeline.SelectedClipId, start);
+            if (changed)
+                _project.PlayheadSeconds = Math.Clamp(
+                    start ? clipStart : _project.PlayheadSeconds,
+                    0, _project.ActiveSequence.DurationSeconds);
+            return changed;
+        }, "Ripple trimmed to playhead across all tracks.",
             "Place playhead inside selected clip; all affected tracks must be unlocked.");
+        if (changed)
+        {
+            UpdateTimecode();
+            Timeline.Refresh();
+        }
+    }
 
     private void KeyboardKeyframe(bool add)
     {
