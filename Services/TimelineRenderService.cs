@@ -18,7 +18,8 @@ internal sealed record RenderClip(
     RenderSequence? NestedSequence = null,
     double MaskLocalStart = 0, ClipTimeRemap? Remap = null,
     MediaColourInfo? ColourInfo = null,
-    string? CaptionText = null, string CaptionGroupId = "")
+    string? CaptionText = null, string CaptionGroupId = "",
+    bool IsAdjustmentLayer = false)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
 }
@@ -128,7 +129,19 @@ internal static class TimelineRenderService
                 string source;
                 bool still;
                 bool hasAudio;
-                if (!string.IsNullOrEmpty(clip.SourceSequenceId))
+                if (clip.IsAdjustmentLayer)
+                {
+                    if (clip.IsAudio || clip.MediaId.Length != 0 ||
+                        clip.Title is not null ||
+                        !string.IsNullOrEmpty(clip.SourceSequenceId) ||
+                        clip.TimeRemap.Enabled)
+                        throw new InvalidOperationException(
+                            "Adjustment layers must be video-track, source-free effect carriers.");
+                    source = "";
+                    still = false;
+                    hasAudio = false;
+                }
+                else if (!string.IsNullOrEmpty(clip.SourceSequenceId))
                 {
                     var child = project.Sequences.FirstOrDefault(seq =>
                         seq.Id == clip.SourceSequenceId) ??
@@ -220,6 +233,7 @@ internal static class TimelineRenderService
                     CaptionText: clip.Title?.Layout == TitleLayout.Caption
                         ? clip.Title.Text : null,
                     CaptionGroupId: clip.CaptionGroupId,
+                    IsAdjustmentLayer: clip.IsAdjustmentLayer,
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
                             Detected: project.ColourSettings.WorkingSpace switch
@@ -433,21 +447,44 @@ internal static class TimelineRenderService
             (cudaCompositing ? "format=yuv420p,hwupload[base0];" :
                 VideoColourManagement.CompositorBase(working)));
 
-        // Lower video tracks behind upper video tracks. Later clips on the same
-        // track are drawn after earlier clips, matching the preview priority.
-        var sorted = sequence.Clips.Select((clip, index) => (clip, index))
+        // Input numbering skips source-free adjustment clips. The same
+        // mapping is used by nested graphs and the FFmpeg argument builder.
+        var sourceIndices = new int[sequence.Clips.Count];
+        var sourceCount = 0;
+        for (var i = 0; i < sequence.Clips.Count; i++)
+        {
+            sourceIndices[i] = sourceCount;
+            if (!sequence.Clips[i].IsAdjustmentLayer) sourceCount++;
+        }
+        // Lower video tracks behind upper tracks; adjustment clips process
+        // the already composited layers *at their point in this ordering*.
+        var sorted = sequence.Clips.Select((clip, index) =>
+            (clip, index: sourceIndices[index], originalIndex: index))
             .Where(item => !item.clip.IsAudio &&
                 (sequence.Tracks is null ||
                  item.clip.TrackIndex >= sequence.Tracks.Count ||
                  sequence.Tracks[item.clip.TrackIndex].Visible))
             .OrderByDescending(item => item.clip.TrackIndex)
+            .ThenBy(item => item.clip.IsAdjustmentLayer ? 1 : 0)
             .ThenBy(item => item.clip.Start)
-            .ThenBy(item => item.index)
+            .ThenBy(item => item.originalIndex)
             .ToArray();
 
         for (var layer = 0; layer < sorted.Length; layer++)
         {
-            var (clip, index) = sorted[layer];
+            var (clip, index, _) = sorted[layer];
+            if (clip.IsAdjustmentLayer)
+            {
+                if (cudaCompositing)
+                    throw new InvalidOperationException(
+                        "Adjustment layer compositing uses the established software FFmpeg path.");
+                var trackOpacityForLayer = sequence.Tracks is { } definitions &&
+                    clip.TrackIndex >= 0 && clip.TrackIndex < definitions.Count
+                        ? definitions[clip.TrackIndex].Opacity : 1;
+                output.Append(AdjustmentLayerFilterBuilder.Build(
+                    clip, layer, trackOpacityForLayer));
+                continue;
+            }
             var frames = clip.Keyframes;
             var angle = ClipEffectFilterBuilder.Curve(clip.Effects, frames,
                 ClipKeyframeProperty.Rotation);
