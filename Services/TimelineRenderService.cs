@@ -558,6 +558,7 @@ internal static class TimelineRenderService
                 var gain = ClipEffectFilterBuilder.VolumeExpression(clip.Effects, clip.Keyframes);
                 output.Append($"volume={gain}:eval=frame");
                 output.Append(StackEffectFilterBuilder.Audio(clip.Effects.EffectStack));
+                output.Append(DialogueCleanupFilterBuilder.Audio(clip.Effects.DialogueCleanup));
                 output.Append(",");
                 if (clip.AudioTransition != AudioTransitionKind.None)
                 {
