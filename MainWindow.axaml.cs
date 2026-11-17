@@ -1046,11 +1046,13 @@ public partial class MainWindow : Window
         Grid.SetRow(body, 1);
         stack.Children.Add(header);
         stack.Children.Add(body);
-        return new Border
+        var frame = new Border
         {
             Background = Brush.Parse("#171B24"), BorderBrush = Brush.Parse("#303848"),
             BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(7), Child = stack
         };
+        frame.PointerEntered += (_, _) => _keyboardHoveredPanelKey = key;
+        return frame;
     }
 
     private Control BuildMediaPanel() => BuildAdvancedMediaPanel();
@@ -2851,10 +2853,18 @@ public partial class MainWindow : Window
         // Respect user-remapped shortcuts, including disabled/default-changed
         // arrow gestures. Never steal cursor movement from editable controls.
         var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
-        if (command is not ("StepBack" or "StepForward")) return;
+        if (command is not ("StepBack" or "StepForward" or
+            "StepFiveBack" or "StepFiveForward" or
+            "StepSecondBack" or "StepSecondForward" or
+            "TimelineStart" or "TimelineEnd" or
+            "NudgeLeft" or "NudgeRight" or
+            "MoveTrackUp" or "MoveTrackDown" or
+            "PreviousKeyframe" or "NextKeyframe")) return;
         if (e.Source is TextBox or ComboBox or Slider or NumericUpDown)
             return;
-        StepFrame(command == "StepForward" ? 1 : -1);
+        if (command is "StepBack" or "StepForward")
+            StepFrame(command == "StepForward" ? 1 : -1);
+        else DispatchKeyboardWorkflow(command);
         e.Handled = true;
     }
 
