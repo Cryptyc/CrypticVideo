@@ -444,11 +444,16 @@ internal sealed class TimelineState
     public bool[] LockedTracks { get; }
     public TimelineMarker[] Markers { get; }
     public MulticamGroup[] MulticamGroups { get; }
+    public ReviewComment[] ReviewComments { get; }
+    public ReviewVersion[] ReviewVersions { get; }
+    public ReviewSignoff[] ReviewSignoffs { get; }
 
     private TimelineState(TimelineClipState[] clips, string[] selection,
         AudioTrackSettings[] audioTracks, TimelineTrack[] tracks,
         MasterAudioSettings masterAudio, bool[] lockedTracks,
-        TimelineMarker[] markers, MulticamGroup[] multicamGroups)
+        TimelineMarker[] markers, MulticamGroup[] multicamGroups,
+        ReviewComment[] reviewComments, ReviewVersion[] reviewVersions,
+        ReviewSignoff[] reviewSignoffs)
     {
         Clips = clips;
         Selection = selection;
@@ -458,6 +463,9 @@ internal sealed class TimelineState
         LockedTracks = lockedTracks;
         Markers = markers;
         MulticamGroups = multicamGroups;
+        ReviewComments = reviewComments;
+        ReviewVersions = reviewVersions;
+        ReviewSignoffs = reviewSignoffs;
     }
 
     public static TimelineState Capture(EditorProject project, IEnumerable<string> selection) =>
@@ -465,7 +473,10 @@ internal sealed class TimelineState
             selection.ToArray(), project.AudioTracks.ToArray(),
             project.Tracks.ToArray(), project.MasterAudio,
             project.LockedTracks.ToArray(), project.Markers.ToArray(),
-            project.MulticamGroups.ToArray());
+            project.MulticamGroups.ToArray(),
+            project.ActiveSequence.ReviewComments.ToArray(),
+            project.ActiveSequence.ReviewVersions.ToArray(),
+            project.ActiveSequence.ReviewSignoffs.ToArray());
 
     public bool SameClips(TimelineState other) =>
         Clips.SequenceEqual(other.Clips) &&
@@ -474,7 +485,10 @@ internal sealed class TimelineState
         MasterAudio == other.MasterAudio &&
         LockedTracks.SequenceEqual(other.LockedTracks) &&
         Markers.SequenceEqual(other.Markers) &&
-        MulticamGroups.SequenceEqual(other.MulticamGroups);
+        MulticamGroups.SequenceEqual(other.MulticamGroups) &&
+        ReviewComments.SequenceEqual(other.ReviewComments) &&
+        ReviewVersions.SequenceEqual(other.ReviewVersions) &&
+        ReviewSignoffs.SequenceEqual(other.ReviewSignoffs);
 
     public void Restore(EditorProject project)
     {
@@ -491,6 +505,12 @@ internal sealed class TimelineState
         project.Markers.AddRange(Markers);
         project.MulticamGroups.Clear();
         project.MulticamGroups.AddRange(MulticamGroups);
+        project.ActiveSequence.ReviewComments.Clear();
+        project.ActiveSequence.ReviewComments.AddRange(ReviewComments);
+        project.ActiveSequence.ReviewVersions.Clear();
+        project.ActiveSequence.ReviewVersions.AddRange(ReviewVersions);
+        project.ActiveSequence.ReviewSignoffs.Clear();
+        project.ActiveSequence.ReviewSignoffs.AddRange(ReviewSignoffs);
     }
 }
 
