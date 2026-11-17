@@ -22,6 +22,7 @@ public partial class MainWindow
             SetStatus("Select a clip to use Precision Editing."); return;
         }
         var project=_project;
+        var sequenceId=project.ActiveSequenceId;
         var clipId=clip.Id;
         var dialog=new Window
         {
@@ -126,7 +127,7 @@ public partial class MainWindow
             {
                 var active=project.Clips.FirstOrDefault(c=>c.Id==clipId);
                 if(!ReferenceEquals(_project,project) || active is null ||
-                   project.ActiveSequenceId!=_precisionSequence)
+                   project.ActiveSequenceId!=sequenceId)
                 {
                     status.Text="Source sequence changed. Reopen Precision Editing.";
                     return;
@@ -179,10 +180,6 @@ public partial class MainWindow
             }
         };
         dialog.Content=root;
-        var sequenceId=project.ActiveSequenceId;
-        _precisionSequence=sequenceId;
         await dialog.ShowDialog(this);
     }
-
-    private string? _precisionSequence;
 }
