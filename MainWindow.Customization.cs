@@ -125,11 +125,20 @@ public partial class MainWindow
         return new WorkspaceLayoutPreset(name,
             Math.Clamp(WorkspaceGrid.ColumnDefinitions[0].ActualWidth, 150, 1200),
             Math.Clamp(WorkspaceGrid.ColumnDefinitions[4].ActualWidth, 150, 1200),
-            Math.Clamp(root.RowDefinitions[4].ActualHeight, 200, 850),
+            _timelineWindow is null
+                ? Math.Clamp(root.RowDefinitions[4].ActualHeight, 200, 850)
+                : Math.Clamp(_timelineDockHeight.Value, 200, 850),
             Timeline.TrackHeightPixels, _swapped,
             _audioWorkspaceVisible ? "Audio" :
             _colourWorkspaceVisible ? "Color" :
-            _effectsBrowserVisible ? "Effects" : "Editing");
+            _effectsBrowserVisible ? "Effects" : "Editing",
+            _timelineWindow is not null,
+            _timelineWindow is { WindowState: WindowState.Normal } floating
+                ? Math.Clamp(floating.Bounds.Width, 720, 8192)
+                : _timelineFloatWidth,
+            _timelineWindow is { WindowState: WindowState.Normal } detached
+                ? Math.Clamp(detached.Bounds.Height, 300, 8192)
+                : _timelineFloatHeight);
     }
 
     private void ApplyWorkspaceLayout(WorkspaceLayoutPreset preset)
@@ -137,13 +146,16 @@ public partial class MainWindow
         if (!WorkspaceLayouts.Valid(preset)) return;
         // A preset restores the docked arrangement; existing floating
         // windows must be closed first to avoid one control having two hosts.
+        DockTimeline();
         foreach (var floating in _floating.Values.ToArray()) floating.Close();
         WorkspaceGrid.ColumnDefinitions[0].Width =
             new GridLength(preset.LeftWidth);
         WorkspaceGrid.ColumnDefinitions[4].Width =
             new GridLength(preset.RightWidth);
-        ((Grid)Content!).RowDefinitions[4].Height =
-            new GridLength(preset.TimelineHeight);
+        _timelineDockHeight = new GridLength(preset.TimelineHeight);
+        EditorRootGrid.RowDefinitions[4].Height = _timelineDockHeight;
+        _timelineFloatWidth = preset.TimelineWindowWidth;
+        _timelineFloatHeight = preset.TimelineWindowHeight;
         _swapped = preset.Swapped;
         if (TrackHeightPicker is not null)
         {
@@ -160,6 +172,7 @@ public partial class MainWindow
         UpdateEffectsWorkspaceButtons();
         Timeline.Refresh();
         UpdateTimelineViewport();
+        if (preset.TimelineFloating) DetachTimeline();
         if (_colourWorkspaceVisible && !_playingRequested) QueueStillPreview();
         SetStatus($"Applied workspace layout: {preset.Name}.");
     }
