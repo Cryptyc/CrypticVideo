@@ -109,6 +109,8 @@ internal static class GraphicOverlayService
             !double.IsFinite(title.ShadowBlur) ||
             !Enum.IsDefined(title.Layout) ||
             !Enum.IsDefined(title.Alignment) ||
+            title.HighlightWordIndex is < -1 or > 200 ||
+            !IsColor(title.HighlightColor) ||
             !double.IsFinite(title.Tracking) || title.Tracking is < -5 or > 30)
             throw new InvalidDataException("Invalid title typography or layout.");
 
@@ -231,6 +233,7 @@ internal static class GraphicOverlayService
             shadowPaint.MaskFilter = SKMaskFilter.CreateBlur(
                 SKBlurStyle.Normal, (float)title.ShadowBlur);
 
+        var wordCounter = 0;
         for (var i = 0; i < lines.Length; i++)
         {
             var y = baseline + i * lineHeight;
@@ -240,7 +243,27 @@ internal static class GraphicOverlayService
                     y + (float)title.ShadowY, shadowPaint, (float)title.Tracking);
             if (title.OutlineWidth > 0)
                 DrawTrackedText(canvas, lines[i], x, y, outlinePaint, (float)title.Tracking);
-            DrawTrackedText(canvas, lines[i], x, y, textPaint, (float)title.Tracking);
+            if (title.Layout == TitleLayout.Caption && title.HighlightWordIndex >= 0)
+            {
+                // The highlighted karaoke segment is a normal title PNG:
+                // playback, GPU/CPU compositing and export all see exactly
+                // the same frame. Tracking and centring match the base text.
+                using var activePaint = textPaint.Clone();
+                activePaint.Color = Color(title.HighlightColor);
+                foreach (var part in System.Text.RegularExpressions.Regex.Matches(
+                    lines[i], @"\S+|\s+").Cast<System.Text.RegularExpressions.Match>())
+                {
+                    var partText = part.Value;
+                    var space = string.IsNullOrWhiteSpace(partText);
+                    var chosen = !space && wordCounter == title.HighlightWordIndex;
+                    DrawTrackedText(canvas, partText, x, y,
+                        chosen ? activePaint : textPaint, (float)title.Tracking);
+                    if (!space) wordCounter++;
+                    x += MeasuredTextWidth(textPaint, partText, (float)title.Tracking)
+                        + (float)title.Tracking;
+                }
+            }
+            else DrawTrackedText(canvas, lines[i], x, y, textPaint, (float)title.Tracking);
         }
     }
 

@@ -61,7 +61,8 @@ internal sealed partial class DeliveryWindow : Window
     };
     private readonly Button _recheck = new() { Content = "QC selected export" };
     private readonly Button _report = new() { Content = "View QC report" };
-    private readonly TextBox _subtitleFile = new() { Watermark = "Optional SRT sidecar to embed" };
+    private readonly TextBox _subtitleFile = new() { Watermark = "Optional external SRT to embed" };
+    private readonly ComboBox _captionDelivery = new();
     private readonly TextBlock _formatHint = new()
     {
         TextWrapping = TextWrapping.Wrap,
@@ -134,6 +135,13 @@ internal sealed partial class DeliveryWindow : Window
             "Standard", "High quality", "10-bit / maximum quality"
         };
         _masterProfile.SelectedIndex = 1;
+        _captionDelivery.ItemsSource = new[]
+        {
+            "Burn subtitles into picture", "Embed current captions (MP4)",
+            "Create SRT sidecar"
+        };
+        _captionDelivery.SelectedIndex = 0;
+        _captionDelivery.SelectionChanged += (_, _) => UpdateProfessionalOptions();
         _professionalFormat.SelectionChanged += (_, _) => UpdateProfessionalOptions();
         _codec.SelectionChanged += (_, _) => UpdateProfessionalOptions();
         _colour.SelectionChanged += (_, _) => UpdateProfessionalOptions();
@@ -177,6 +185,11 @@ internal sealed partial class DeliveryWindow : Window
             Orientation = Orientation.Horizontal, Spacing = 10
         };
         professionalRow.Children.Add(_twoPass);
+        professionalRow.Children.Add(new TextBlock
+        {
+            Text = "Subtitle delivery", VerticalAlignment = VerticalAlignment.Center
+        });
+        professionalRow.Children.Add(_captionDelivery);
         var chooseSubtitle = new Button { Content = "Choose SRT…" };
         chooseSubtitle.Click += async (_, _) =>
         {
@@ -408,10 +421,30 @@ internal sealed partial class DeliveryWindow : Window
                 ? (ExportVideoCodec)Math.Clamp(_codec.SelectedIndex, 0, 1)
                 : ExportVideoCodec.Hevc;
             var subtitleFile = (_subtitleFile.Text ?? "").Trim();
+            var delivery = (SubtitleDeliveryMode)Math.Clamp(
+                _captionDelivery.SelectedIndex, 0, 2);
+            var projectCues = CaptionDeliveryService.SnapshotCues(sequence);
+            if (delivery != SubtitleDeliveryMode.BurnIn &&
+                projectCues.Count == 0)
+                throw new InvalidOperationException(
+                    "Create captions in the subtitle workspace before embedding or writing a sidecar.");
+            if (delivery == SubtitleDeliveryMode.EmbedMovText &&
+                format != ProfessionalExportFormat.Mp4)
+                throw new InvalidOperationException(
+                    "Selectable subtitle streams require MP4 output.");
+            if (delivery == SubtitleDeliveryMode.SidecarSrt &&
+                format == ProfessionalExportFormat.PngSequence)
+                throw new InvalidOperationException(
+                    "SRT sidecars require a video output.");
+            if (delivery == SubtitleDeliveryMode.SidecarSrt &&
+                File.Exists(Path.ChangeExtension(output, ".srt")))
+                throw new IOException(
+                    "An SRT sidecar already exists beside this output. Choose a different name.");
             // Each queued delivery owns its own subtitle payload. Editing
             // the source SRT after queuing cannot change a running job.
             string? subtitleText = null;
-            if (format != ProfessionalExportFormat.PngSequence &&
+            if (delivery == SubtitleDeliveryMode.BurnIn &&
+                format != ProfessionalExportFormat.PngSequence &&
                 subtitleFile.Length != 0)
             {
                 if (!File.Exists(subtitleFile) ||
@@ -427,9 +460,14 @@ internal sealed partial class DeliveryWindow : Window
                 MasterProfile: (ProfessionalMasterProfile)Math.Clamp(
                     _masterProfile.SelectedIndex, 0, 2),
                 TwoPass: _twoPass.IsChecked == true,
-                SubtitleFile: format == ProfessionalExportFormat.PngSequence ||
-                    subtitleFile.Length == 0 ? null : subtitleFile,
-                SubtitleSrtText: subtitleText);
+                SubtitleFile: delivery == SubtitleDeliveryMode.BurnIn &&
+                    format != ProfessionalExportFormat.PngSequence &&
+                    subtitleFile.Length > 0 ? subtitleFile : null,
+                SubtitleSrtText: delivery == SubtitleDeliveryMode.EmbedMovText
+                    ? CaptionService.WriteSrt(projectCues) : subtitleText,
+                CaptionDelivery: delivery,
+                CaptionSidecarText: delivery == SubtitleDeliveryMode.SidecarSrt
+                    ? CaptionService.WriteSrt(projectCues) : null);
             TimelineRenderService.ValidateSettings(sequence, settings);
             var missing = TimelineNestedGraph.LeafInputs(sequence)
                 .Where(c => !string.IsNullOrWhiteSpace(c.SourcePath) &&
@@ -462,8 +500,16 @@ internal sealed partial class DeliveryWindow : Window
     {
         var format = SelectedProfessionalFormat();
         var mp4 = format == ProfessionalExportFormat.Mp4;
+        if (_captionDelivery.SelectedIndex == 1 && !mp4)
+            _captionDelivery.SelectedIndex = 0;
+        if (_captionDelivery.SelectedIndex == 2 &&
+            format == ProfessionalExportFormat.PngSequence)
+            _captionDelivery.SelectedIndex = 0;
+        _captionDelivery.IsEnabled =
+            format != ProfessionalExportFormat.PngSequence;
         if (_mode.SelectedIndex == 1 &&
-            (!mp4 || !string.IsNullOrWhiteSpace(_subtitleFile.Text)))
+            (!mp4 || _captionDelivery.SelectedIndex == 1 ||
+             !string.IsNullOrWhiteSpace(_subtitleFile.Text)))
             _mode.SelectedIndex = 2;
         _videoBitrate.IsEnabled = mp4;
         _audioBitrate.IsEnabled = format != ProfessionalExportFormat.PngSequence;
@@ -474,7 +520,9 @@ internal sealed partial class DeliveryWindow : Window
         _twoPass.IsEnabled = mp4 && _codec.SelectedIndex == 0 &&
             _colour.SelectedIndex == 0 && _mode.SelectedIndex != 1;
         if (!_twoPass.IsEnabled) _twoPass.IsChecked = false;
-        _subtitleFile.IsEnabled = format != ProfessionalExportFormat.PngSequence;
+        _subtitleFile.IsEnabled =
+            format != ProfessionalExportFormat.PngSequence &&
+            _captionDelivery.SelectedIndex == 0;
         if (format != ProfessionalExportFormat.Mp4 && _colour.SelectedIndex != 0)
             _colour.SelectedIndex = 0;
         _colour.IsEnabled = mp4;
@@ -494,7 +542,8 @@ internal sealed partial class DeliveryWindow : Window
                 "destination folder will never be overwritten.",
             _ => "MP4 offers normal hardware/software H.264/HEVC, " +
                 "optional two-pass x264, and selectable mov_text subtitles. " +
-                "Embedding an SRT does not remove any burned-in caption graphics."
+                "Choose Burn-in, selectable MP4 subtitles, or an SRT sidecar. " +
+                "Selectable/sidecar exports omit burned-in caption graphics."
         };
     }
 
@@ -624,6 +673,8 @@ internal sealed partial class DeliveryWindow : Window
                     var result = await TimelineRenderService.RenderAsync(job.Sequence,
                         job.Settings, progress, job.Cancellation.Token,
                         background: true);
+                    if (job.Settings.CaptionDelivery == SubtitleDeliveryMode.SidecarSrt)
+                        await WriteSubtitleSidecarAsync(job.Settings, job.Cancellation.Token);
                     job.Fraction = 1;
                     job.State = "Completed";
                     job.Detail = $"Encoder: {result.Encoder}" +
@@ -659,6 +710,27 @@ internal sealed partial class DeliveryWindow : Window
         {
             _workerRunning = false;
             RefreshQueue(); // Re-enable manual QC when the delivery queue is idle.
+        }
+    }
+
+    private static async Task WriteSubtitleSidecarAsync(
+        ExportSettings settings, CancellationToken token)
+    {
+        var target = Path.ChangeExtension(settings.Destination, ".srt");
+        if (string.IsNullOrWhiteSpace(settings.CaptionSidecarText))
+            throw new InvalidOperationException("No SRT captions were captured for sidecar export.");
+        var temporary = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            await File.WriteAllTextAsync(temporary,
+                settings.CaptionSidecarText, System.Text.Encoding.UTF8, token);
+            token.ThrowIfCancellationRequested();
+            // Never silently overwrite a pre-existing subtitle deliverable.
+            File.Move(temporary, target, overwrite: false);
+        }
+        finally
+        {
+            if (File.Exists(temporary)) File.Delete(temporary);
         }
     }
 

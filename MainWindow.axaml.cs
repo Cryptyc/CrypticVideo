@@ -1430,6 +1430,12 @@ public partial class MainWindow : Window
         }
         BeginEffectEdit();
         clip.Title = updated;
+        if (updated.Layout != TitleLayout.Caption)
+        {
+            clip.CaptionWords.Clear();
+            clip.CaptionGroupId = "";
+            clip.Title = clip.Title with { HighlightWordIndex = -1 };
+        }
         MarkDirty();
         _stillCache.Clear();
         QueueEffectRefresh(clip);

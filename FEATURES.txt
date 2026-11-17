@@ -4246,3 +4246,96 @@ compare preview against exported sound; match clips with different source
 levels, including a clipped/silent source; save/reopen; split/copy; undo/redo;
 cancel analysis mid-scan; verify peak-limited matching and no doubled audio
 after unlinking. No CI workflow or automated build was added.
+
+
+## Advanced Subtitle Editing (priority 4)
+
+Open **Edit → Captions & Transcription…**. The existing CC title track,
+timeline editor, local whisper.cpp transcription and common FFmpeg
+preview/export render pipeline remain the source of truth.
+
+### 1. Visual subtitle timing and waveform
+- The **Timing + words** tab displays a clip-relative view of the decoded
+  PCM audio waveform from the same memory-bounded cache as the main timeline.
+  The waveform is not an artificial representation.
+- Drag the gold edges of the selected caption to trim it. Times snap to
+  frames, nearby clip boundaries and the playhead. Click the ruler to seek.
+  Split at playhead and merge with next caption are undoable operations.
+- Existing CC title clips are still editable on the main video timeline.
+
+### 2. Word timings and spoken-word highlighting
+- Select a caption and choose **Estimate word timings** for frame-spaced
+  initial word boundaries. Select a word to adjust its text and start/end
+  in clip-relative seconds; the timing view and live word label track playback.
+- Whisper.cpp's existing SRT output provides **cue-level timestamps**, not
+  verified word alignment. Estimated boundaries require manual checking
+  against the decoded waveform. Imported ASS karaoke \k timings are retained
+  when valid.
+- **Generate word-highlight clips** converts a timed caption into a run of
+  consecutive normal title clips, each highlighting the currently spoken word.
+  Because they use the standard title rasterizer, highlights appear in both
+  preview and exported video. Undo returns to the single editable cue.
+  The operation preflights the 180-caption / 256-FFmpeg-input limits.
+- Exports of SRT, VTT and ASS fold adjacent animation segments into a single
+  logical subtitle rather than repeating an entire caption for each word.
+
+### 3. Reusable subtitle looks and speaker appearance
+- Six looks: Classic, High Contrast, Neon, Documentary, Social and Broadcast.
+- Custom font family, size, text/panel/outline colours, outline thickness,
+  alignment and speaker identity. Colour fields accept #RRGGBB or #AARRGGBB.
+- Optional short entrance/exit fades use the existing video transition
+  engine, and therefore participate in normal preview and export.
+- Speaker identifiers are written to VTT speaker tags and ASS Name fields
+  when supported by the chosen output format.
+
+### 4. Quality control
+- The **Quality control** tab checks caption overlaps, content that runs
+  beyond the programme, excessively long lines (>42), more than two lines,
+  high reading speed (>20 visible characters per second), very short/long
+  durations, missing text and invalid word ranges.
+- Click an issue to jump to its owning caption. Word-highlight animation
+  pieces count as one logical cue for the quality report.
+
+### 5. Batch editing and undo/redo
+- Target the active subtitle or captions multi-selected on the main
+  timeline; alternatively select **all subtitles** in the batch tab.
+- Shift timings, case-insensitive find/replace, apply a look, reflow text
+  into two lines, and merge a selected adjacent pair.
+- Each operation is an existing timeline undo/redo step. Word metadata,
+  speaker information, styles and generated graphic segments are saved
+  with project format v18; previously supported project versions remain
+  readable. Older projects default to empty word metadata.
+
+### 6. Professional file/delivery formats
+- **Import/export:** SubRip .srt, WebVTT .vtt, Advanced SubStation Alpha
+  .ass/.ssa. ASS imports support common font/colour/alignment style fields
+  and karaoke timing tags; unsupported ASS effects and positioning are
+  intentionally not executed. SRT/VTT are primarily text/time interchange.
+- In **Delivery** choose among burned-in subtitle graphics, selectable
+  MP4 mov_text subtitle track from the queued sequence, or an adjacent
+  .srt sidecar. For selectable or sidecar delivery, the queued export omits
+  the CC caption picture overlays so captions are not doubled.
+- Queued exports own immutable subtitle snapshots and do not chase live
+  edits. Sidecars are written only after a successful video render, and an
+  existing sidecar file is never silently overwritten.
+- Legacy optional external SRT embedding remains available when selecting
+  the normal burn-in workflow. PNG image sequences retain burn-in only.
+
+### Suggested Windows manual regression checks
+1. Import 2-line SRT, WebVTT with speaker tags and ASS karaoke/styling;
+   adjust timing and inspect project save/load.
+2. Use a recorded audio clip's waveform, drag caption boundaries, split,
+   merge and undo/redo.
+3. Edit individual words, preview the active word, generate highlighted
+   segments and compare preview with an exported MP4; verify logical
+   SRT/VTT/ASS export collapses the fragments.
+4. Test all six typography presets, speaker colours and fade transitions;
+   batch text replacement, style, timing and line reflow.
+5. Run QC with overlapping, short, fast and overlong captions, then seek to
+   every reported issue. Test locked CC tracks and missing audio.
+6. Queue burn-in, selectable mov_text and sidecar exports; verify the latter
+   two do not duplicate caption graphics, and verify queue snapshot
+   isolation, sidecar collision protection and cancellation.
+
+No CI, automated build checks or workflows were added. The Windows Avalonia
+build and FFmpeg output should be validated locally before merging.

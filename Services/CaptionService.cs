@@ -10,7 +10,9 @@ namespace CrypticVideo.Services;
 /// video track; nested sequences, preview, export, undo and project storage
 /// therefore use exactly the existing timeline infrastructure.
 /// </summary>
-internal sealed record CaptionCue(double Start, double End, string Text);
+internal sealed record CaptionCue(double Start, double End, string Text,
+    IReadOnlyList<CaptionWordTiming>? Words = null,
+    string? Speaker = null, TitleGraphic? Graphic = null);
 
 internal static class CaptionService
 {
@@ -30,7 +32,10 @@ internal static class CaptionService
         return ApplyStyle(graphic, style);
     }
 
-    internal enum CaptionStyle { Classic, HighContrast, Neon }
+    internal enum CaptionStyle
+    {
+        Classic, HighContrast, Neon, Documentary, Social, Broadcast
+    }
 
     internal static TitleGraphic ApplyStyle(TitleGraphic graphic, CaptionStyle style) =>
         style switch
@@ -47,6 +52,27 @@ internal static class CaptionService
                 OutlineWidth = 4, PanelColor = "#D0111837",
                 ShadowColor = "#B000E5FF", ShadowBlur = 7
             },
+            CaptionStyle.Documentary => graphic with
+            {
+                FontFamily = "Arial", FontSize = 45, Bold = false,
+                Color = "#FFFFFFFF", OutlineWidth = 2,
+                OutlineColor = "#FF000000", PanelColor = "#850C1524",
+                ShadowColor = "#80000000", ShadowBlur = 1
+            },
+            CaptionStyle.Social => graphic with
+            {
+                FontFamily = "Arial", FontSize = 67, Bold = true,
+                Color = "#FFFFFF72", OutlineWidth = 5,
+                OutlineColor = "#FF111111", PanelColor = "#00000000",
+                ShadowColor = "#FF000000", ShadowBlur = 3
+            },
+            CaptionStyle.Broadcast => graphic with
+            {
+                FontFamily = "Arial", FontSize = 50, Bold = true,
+                Color = "#FFFFFFFF", OutlineWidth = 4,
+                OutlineColor = "#FF152333", PanelColor = "#CF101A30",
+                ShadowColor = "#00000000", ShadowBlur = 0
+            },
             _ => graphic with
             {
                 Color = "#FFFFFFFF", OutlineWidth = 3,
@@ -61,6 +87,54 @@ internal static class CaptionService
     internal static TimelineClip[] Captions(EditorSequence sequence) =>
         sequence.Clips.Where(IsCaption).OrderBy(c => c.Start)
             .ThenBy(c => c.Id, StringComparer.Ordinal).ToArray();
+
+    /// <summary>Logical subtitle cues. Karaoke-highlight slices are folded
+    /// back into one cue on SRT/VTT/ASS export, so selecting a karaoke
+    /// animation does not multiply the subtitle text in delivery.</summary>
+    internal static IReadOnlyList<CaptionCue> LogicalCues(EditorSequence sequence)
+    {
+        var sorted = Captions(sequence);
+        var results = new List<CaptionCue>();
+        for (var i = 0; i < sorted.Length;)
+        {
+            var clip = sorted[i];
+            var group = clip.CaptionGroupId;
+            var finish = i + 1;
+            if (group.Length > 0)
+                while (finish < sorted.Length &&
+                    sorted[finish].CaptionGroupId == group &&
+                    sorted[finish].Title?.Text == clip.Title?.Text &&
+                    sorted[finish].Start >= sorted[finish - 1].Start +
+                        sorted[finish - 1].Duration - .04 &&
+                    sorted[finish].Start <= sorted[finish - 1].Start +
+                        sorted[finish - 1].Duration + .04)
+                    finish++;
+
+            if (finish > i + 1)
+            {
+                var fragments = sorted[i..finish];
+                var text = clip.Title!.Text;
+                var tokens = System.Text.RegularExpressions.Regex.Matches(
+                    text, @"\S+").Select(m => m.Value).ToArray();
+                var words = fragments
+                    .Where(part => part.Title is { HighlightWordIndex: >= 0 } &&
+                        part.Title.HighlightWordIndex < tokens.Length)
+                    .Select(part => new CaptionWordTiming(
+                        tokens[part.Title!.HighlightWordIndex],
+                        part.Start - clip.Start,
+                        part.Start + part.Duration - clip.Start)).ToArray();
+                results.Add(new CaptionCue(clip.Start,
+                    fragments[^1].Start + fragments[^1].Duration,
+                    text, words, clip.CaptionSpeaker, clip.Title));
+            }
+            else
+                results.Add(new CaptionCue(clip.Start,
+                    clip.Start + clip.Duration, clip.Title!.Text,
+                    clip.CaptionWords.ToArray(), clip.CaptionSpeaker, clip.Title));
+            i = finish;
+        }
+        return results;
+    }
 
     internal static IReadOnlyList<CaptionCue> ParseSrt(string source)
     {
@@ -177,10 +251,17 @@ internal static class CaptionService
             if (end <= start) end = start + 1.0 / fps;
             if (end > 24 * 3600)
                 throw new InvalidDataException("Caption extends beyond 24 hours.");
-            var graphic = DefaultGraphic(cue.Text, style);
+            var graphic = cue.Graphic is { Layout: TitleLayout.Caption } supplied
+                ? supplied with { Text = cue.Text } : DefaultGraphic(cue.Text, style);
             GraphicOverlayService.Validate(graphic);
             var clip = project.AddTitle(graphic, index, start);
             clip.Duration = end - start;
+            clip.CaptionPreset = (int)style;
+            clip.CaptionSpeaker = (cue.Speaker ?? "").Trim()[..Math.Min(
+                (cue.Speaker ?? "").Trim().Length, 64)];
+            if (cue.Words is { Count: > 0 } words &&
+                CaptionWordTiming.Valid(words, clip.Duration))
+                clip.CaptionWords.AddRange(words);
             added.Add(clip);
         }
         return added;
