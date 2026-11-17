@@ -256,6 +256,7 @@ internal static class CaptionService
             GraphicOverlayService.Validate(graphic);
             var clip = project.AddTitle(graphic, index, start);
             clip.Duration = end - start;
+            clip.CaptionPreset = (int)style;
             clip.CaptionSpeaker = (cue.Speaker ?? "").Trim()[..Math.Min(
                 (cue.Speaker ?? "").Trim().Length, 64)];
             if (cue.Words is { Count: > 0 } words &&
