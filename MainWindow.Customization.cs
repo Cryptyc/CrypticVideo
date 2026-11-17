@@ -213,6 +213,7 @@ public partial class MainWindow
 
     private void DispatchShortcut(string command, RoutedEventArgs e)
     {
+        if (DispatchKeyboardWorkflow(command)) return;
         switch (command)
         {
             case "Save": SaveProject_Click(null, e); break;
