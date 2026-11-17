@@ -19,7 +19,7 @@ public partial class MainWindow
     private ListBox? _reviewNoteList, _reviewVersionList;
     private ComboBox? _reviewFilter, _reviewPriority, _reviewTargetVersion,
         _reviewDecision;
-    private TextBox? _reviewSearch, _reviewAuthor, _reviewMessage, _reviewStart,
+    private TextBox? _reviewSearch, _reviewAuthor, _reviewMessage, _reviewEditText, _reviewStart,
         _reviewEnd, _reviewReply, _reviewVersionName, _reviewDecisionNote,
         _reviewPackageVideo;
     private TextBlock? _reviewStatus, _reviewDetail, _reviewComparison,
@@ -143,7 +143,12 @@ public partial class MainWindow
             TextWrapping = TextWrapping.Wrap, MinHeight = 47,
             Foreground = Brush.Parse("#D1DFF2")
         };
-        panel.Children.Add(_reviewDetail);
+        panel.Children.Add(new ScrollViewer
+        {
+            Content = _reviewDetail, Height = 112,
+            VerticalScrollBarVisibility =
+                Avalonia.Controls.Primitives.ScrollBarVisibility.Auto
+        });
         var actions = new StackPanel
         {
             Orientation = Orientation.Horizontal, Spacing = 7
@@ -154,6 +159,20 @@ public partial class MainWindow
         resolve.Click += (_, _) => ToggleReviewResolved();
         actions.Children.Add(go); actions.Children.Add(resolve);
         panel.Children.Add(actions);
+        var editRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 8
+        };
+        _reviewEditText = new TextBox
+        {
+            Width = 485, MaxLength = 4000,
+            Watermark = "Edit selected comment text"
+        };
+        editRow.Children.Add(_reviewEditText);
+        var edit = new Button { Content = "Update comment" };
+        edit.Click += (_, _) => EditReviewComment();
+        editRow.Children.Add(edit);
+        panel.Children.Add(editRow);
 
         var replyRow = new StackPanel
         {
@@ -549,7 +568,13 @@ public partial class MainWindow
               $"Replies: {c.Replies?.Count ?? 0} · " +
               $"Updated: {c.UpdatedUtc:yyyy-MM-dd HH:mm} UTC" +
               (c.ClipId.Length > 0 && !_project.Clips.Any(clip =>
-                  clip.Id == c.ClipId) ? "\nSource clip removed; timeline time retained." : "");
+                  clip.Id == c.ClipId) ? "\nSource clip removed; timeline time retained." : "") +
+              "\n" + string.Join("\n",
+                  (c.Replies ?? Array.Empty<ReviewReply>())
+                  .OrderBy(r => r.CreatedUtc)
+                  .Select(r => $"{r.Author}: {r.Text}"));
+        if (_reviewEditText is not null && !_reviewEditText.IsFocused)
+            _reviewEditText.Text = c?.Text ?? "";
     }
 
     private void OpenReviewNote(string id)
@@ -617,6 +642,26 @@ public partial class MainWindow
             ReviewMessage("Added timecoded review comment.");
         }
         catch (Exception ex) { ReviewMessage("Cannot add comment: " + ex.Message); }
+    }
+
+    private void EditReviewComment()
+    {
+        try
+        {
+            var note = SelectedReviewComment() ??
+                throw new InvalidOperationException("Select a review comment.");
+            var text = (_reviewEditText?.Text ?? "").Trim();
+            if (text.Length is < 1 or > 4000)
+                throw new ArgumentException("Enter 1–4000 characters.");
+            if (text == note.Text) return;
+            var index = _project.ActiveSequence.ReviewComments.IndexOf(note);
+            var updated = note with { Text = text,
+                UpdatedUtc = DateTimeOffset.UtcNow };
+            ChangeReviews(() => _project.ActiveSequence.ReviewComments[index] = updated);
+            RefreshReviewWorkspace(note.Id);
+            ReviewMessage("Review note updated. You can undo this change.");
+        }
+        catch (Exception ex) { ReviewMessage("Cannot edit comment: " + ex.Message); }
     }
 
     private void AddReviewReply()
