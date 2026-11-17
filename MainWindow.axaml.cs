@@ -257,6 +257,8 @@ public partial class MainWindow : Window
             _maskTrackingCancellation?.Cancel();
             _stabilizationCancellation?.Cancel();
             _mediaOperationCancellation?.Cancel();
+            _mediaIngestCancellation?.Cancel();
+            _mediaIngestWindow?.Close();
             CancelKeyColorPicker();
             CloseMulticamMonitor();
             _mixerRefreshCancellation?.Cancel();
@@ -2143,6 +2145,7 @@ public partial class MainWindow : Window
         try
         {
             var imported = 0;
+            var warnings = 0;
             var duplicates = 0;
             var failures = new List<string>();
             foreach (var path in incoming)
@@ -2167,6 +2170,7 @@ public partial class MainWindow : Window
                     asset.BinId = SelectedImportBinId();
                     _project.AddImportedMedia(asset);
                     imported++;
+                    warnings += MediaIngestService.QuickWarnings(asset).Count;
                 }
                 catch (Exception ex)
                 {
@@ -2176,6 +2180,8 @@ public partial class MainWindow : Window
             if (_closing) return;
             var summary = $"Imported {imported} media file(s)";
             if (duplicates > 0) summary += $"; {duplicates} already imported";
+            if (warnings > 0)
+                summary += $"; {warnings} compatibility advisory/advisories — use Inspect / Conform";
             if (failures.Count > 0) summary += $"; {failures.Count} failed — {failures[0]}";
             else summary += ". Drag an asset onto a video or audio track.";
             SetStatus(summary);
