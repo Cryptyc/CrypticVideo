@@ -64,6 +64,8 @@ internal static class EditingShortcuts
         new Command("MarkOut", "Mark Out point", "O"),
         new Command("RippleTrimStart", "Ripple trim start to playhead", "Q"),
         new Command("RippleTrimEnd", "Ripple trim end to playhead", "W"),
+        new Command("SelectMarkedRange", "Select clips within In/Out points", "Ctrl+Alt+J"),
+        new Command("RippleDeleteMarked", "Ripple delete In/Out range", "Ctrl+Shift+J"),
         // Clip manipulation
         new Command("NudgeLeft", "Nudge clip one frame left", "Alt+Shift+Left"),
         new Command("NudgeRight", "Nudge clip one frame right", "Alt+Shift+Right"),
