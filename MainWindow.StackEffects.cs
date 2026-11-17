@@ -408,9 +408,19 @@ public partial class MainWindow
         var clip = SelectedClip();
         if (clip is null || _project.LockedTracks[clip.TrackIndex]) return;
         BeginEdit();
-        var changed = mutate(clip);
-        CommitEdit(); // Refreshes stack list and selection-dependent controls.
-        if (changed) QueueEffectRefresh(clip);
+        try
+        {
+            var changed = mutate(clip);
+            CommitEdit(); // Refreshes stack list and selection-dependent controls.
+            if (changed) QueueEffectRefresh(clip);
+        }
+        catch (InvalidOperationException ex)
+        {
+            // Limit errors must not unwind a pointer/slider event with a
+            // pending undo transaction still open.
+            CommitEdit();
+            SetStatus("Cannot edit effect animation: " + ex.Message);
+        }
     }
 
     private void ChangeStack(string id, Func<StackEffect, StackEffect> change) =>
@@ -431,7 +441,13 @@ public partial class MainWindow
         if (clip is null || _project.LockedTracks[clip.TrackIndex]) return;
         var i = clip.EffectStack.FindIndex(item => item.Id == id);
         if (i < 0) return;
-        var updated = change(clip.EffectStack[i]);
+        StackEffect updated;
+        try { updated = change(clip.EffectStack[i]); }
+        catch (InvalidOperationException ex)
+        {
+            SetStatus("Cannot edit effect animation: " + ex.Message);
+            return;
+        }
         if (updated == clip.EffectStack[i]) return;
         BeginEffectEdit();
         clip.EffectStack[i] = updated;
