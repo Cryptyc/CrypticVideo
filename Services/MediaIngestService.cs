@@ -107,17 +107,15 @@ internal static class MediaIngestService
         if (!File.Exists(path)) throw new FileNotFoundException("Media is offline.",path);
         var args=new[]
         {
-            "-v","error","-select_streams","v:0,a:0",
+            "-v","error",
             "-read_intervals","%+8","-show_streams","-show_format",
             "-show_frames","-show_entries",
             "stream=index,codec_type,codec_name,pix_fmt,width,height,avg_frame_rate,r_frame_rate,sample_rate,channel_layout,color_primaries,color_transfer:stream_tags=rotate,timecode:stream_side_data=rotation:format=format_name,duration:format_tags=timecode:frame=media_type,best_effort_timestamp_time",
             "-of","json",path
         };
-        // ffprobe does not accept multiple stream specifiers in one
-        // -select_streams expression. Inspect all streams, sampling only
-        // video-frame timestamps for the VFR heuristic below.
-        var fixedArgs=args.Where((_,i)=>i is not 2 and not 3).ToArray();
-        var text=await RunProbeAsync(fixedArgs,token);
+        // Inspect stream metadata together with a bounded 8-second
+        // timestamp sample; only video frames feed the VFR heuristic.
+        var text=await RunProbeAsync(args,token);
         using var json=JsonDocument.Parse(text);
         var root=json.RootElement;
         var format=root.TryGetProperty("format",out var f)?f:default;
@@ -205,9 +203,15 @@ internal static class MediaIngestService
         if(original.IsStillImage)
             throw new InvalidOperationException("Still images don't need frame-rate conforming.");
         if(original.ColourInfo.Profile is VideoColourSpace.Rec2020Pq or
-           VideoColourSpace.Rec2020Hlg || original.ColourInfo.BitDepth>8)
+           VideoColourSpace.Rec2020Hlg ||
+           original.ColourInfo.Detected is SourceColourOverride.Rec2020Pq or
+               SourceColourOverride.Rec2020Hlg ||
+           original.ColourInfo.BitDepth>8)
             throw new InvalidOperationException(
                 "HDR/high-bit-depth footage is preserved; use original or proxy editing.");
+        if(original.RotationDegrees%360!=0)
+            throw new InvalidOperationException(
+                "Rotation-tagged sources are kept original to avoid changing orientation in existing edits.");
         if(original.HasVideo && !options.ConformVideo)
             throw new InvalidOperationException(
                 "Video sources require video conforming to retain their picture.");
