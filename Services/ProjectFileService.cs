@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 17;
+    public const int CurrentVersion = 18;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -116,6 +116,8 @@ internal static class ProjectFileService
         SourceIn = c.SourceIn, IsAudio = c.IsAudio,
         SuppressEmbeddedAudio = c.SuppressEmbeddedAudio,
         DialogueCleanup = c.DialogueCleanup.DeepCopy(),
+        CaptionWords = c.CaptionWords.ToList(),
+        CaptionSpeaker = c.CaptionSpeaker, CaptionGroupId = c.CaptionGroupId,
         RotationDegrees = c.RotationDegrees, Zoom = c.Zoom,
         PositionX = c.PositionX, PositionY = c.PositionY,
         VolumeDb = c.VolumeDb, EffectPreset = c.EffectPreset,
@@ -305,6 +307,8 @@ internal static class ProjectFileService
             IsAudio = item.IsAudio,
             SuppressEmbeddedAudio = item.SuppressEmbeddedAudio,
             DialogueCleanup = item.DialogueCleanup?.DeepCopy() ?? new(),
+            CaptionSpeaker = item.CaptionSpeaker ?? "",
+            CaptionGroupId = item.CaptionGroupId ?? "",
             RotationDegrees = item.RotationDegrees,
             Zoom = item.Zoom, PositionX = item.PositionX, PositionY = item.PositionY,
             VolumeDb = item.VolumeDb, EffectPreset = item.EffectPreset,
@@ -318,6 +322,7 @@ internal static class ProjectFileService
             AudioFadeIn = item.AudioFadeIn, AudioFadeOut = item.AudioFadeOut,
             Title = item.Title
         };
+        clip.CaptionWords.AddRange(item.CaptionWords ?? new List<CaptionWordTiming>());
         clip.Keyframes.AddRange((item.Keyframes ?? new()).Select(k =>
             new ClipKeyframe(k.Property, k.Time, k.Value, k.Easing)));
         clip.Masks.AddRange(item.Masks ?? new List<ClipMask>());
@@ -336,7 +341,7 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or CurrentVersion))
+        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or CurrentVersion))
             throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1–{CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
@@ -504,6 +509,13 @@ internal static class ProjectFileService
                 !VideoKeySettings.IsValid(clip.VideoKey) ||
                 !ClipTimeRemap.IsValid(clip.TimeRemap) ||
                 !DialogueCleanupSettings.IsValid(clip.DialogueCleanup) ||
+                clip.CaptionWords is null ||
+                !CaptionWordTiming.Valid(clip.CaptionWords, clip.Duration) ||
+                (clip.CaptionWords.Count > 0 && clip.Title?.Layout != TitleLayout.Caption) ||
+                (clip.CaptionSpeaker?.Length ?? 0) > 64 ||
+                (clip.CaptionGroupId?.Length ?? 0) > 64 ||
+                (clip.CaptionGroupId is { Length: > 0 } &&
+                    clip.Title?.Layout != TitleLayout.Caption) ||
                 (clip.TimeRemap!.Enabled &&
                     (clip.Title is not null ||
                      !string.IsNullOrEmpty(clip.SourceSequenceId) ||
@@ -775,6 +787,9 @@ internal sealed class ClipEntry
     public bool IsAudio { get; set; }
     public bool SuppressEmbeddedAudio { get; set; }
     public DialogueCleanupSettings? DialogueCleanup { get; set; }
+    public List<CaptionWordTiming> CaptionWords { get; set; } = new();
+    public string CaptionSpeaker { get; set; } = "";
+    public string CaptionGroupId { get; set; } = "";
     public double RotationDegrees { get; set; }
     public double Zoom { get; set; } = 1;
     public double PositionX { get; set; }
