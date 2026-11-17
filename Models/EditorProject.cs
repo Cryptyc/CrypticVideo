@@ -372,6 +372,7 @@ public sealed class TimelineClip
     /// <summary>Adjacent highlighted-word segments are a single logical
     /// subtitle on SRT/WebVTT/ASS delivery, not repeated captions.</summary>
     public string CaptionGroupId { get; set; } = "";
+    public int CaptionPreset { get; set; }
 
     // Properties are non-destructive and belong to each timeline instance.
     // Splitting copies them into both resulting clip segments.
@@ -507,6 +508,7 @@ public sealed class TimelineClip
             MulticamGroupId = MulticamGroupId, MulticamAngleId = MulticamAngleId,
             Title = Title,
             CaptionSpeaker = CaptionSpeaker, CaptionGroupId = CaptionGroupId,
+            CaptionPreset = CaptionPreset,
             RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             DialogueCleanup = DialogueCleanup.DeepCopy(),
