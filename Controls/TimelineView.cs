@@ -430,6 +430,7 @@ public partial class TimelineView : Control
             context.FillRectangle(_playhead, new Rect(px - 5, 0, 10, 10));
         }
         DrawPrecisionFeedback(context);
+        DrawSnapKind(context);
         DrawPrecisionReadout(context);
         // During a trim show frame-aligned source and sequence edge times
         // in a high-contrast tooltip, even when a narrow clip hides its label.
@@ -1034,6 +1035,12 @@ public partial class TimelineView : Control
             var writable = !Linked(clip).Any(c => Project.LockedTracks[c.TrackIndex]);
             Add("Split at playhead", "Split", writable);
             Add("Precise trim…", "PreciseTrim", writable);
+            Add("Precision edit (roll / slip / slide / track)…",
+                "PrecisionEdit", writable);
+            Add("Select all clips on this track",
+                $"SelectTrack:{clip.TrackIndex}");
+            Add("Select clips to the right on track",
+                $"SelectRight:{clip.Id}");
             Add("Zoom to selection", "ZoomSelection");
             Add("Copy selected clips", "Copy");
             Add("Delete selected clips", "Delete", writable);
@@ -1043,6 +1050,7 @@ public partial class TimelineView : Control
         }
         else if (row >= 0 && position.X < HeaderWidth)
         {
+            Add("Select all clips on this track", $"SelectTrack:{row}");
             Add("Manage tracks…", "ManageTracks");
             Add("Add video track", "AddVideoTrack");
             Add("Add audio track", "AddAudioTrack");
@@ -1060,6 +1068,14 @@ public partial class TimelineView : Control
             Add("Add marker at playhead", "Marker");
             Add("Select all clips", "SelectAll");
         }
+        Add(SnapToClipEdges ? "✓ Snap to clip edges" : "Snap to clip edges",
+            "SnapClipEdges");
+        Add(SnapToMarkers ? "✓ Snap to markers" : "Snap to markers",
+            "SnapMarkers");
+        Add(SnapToPlayhead ? "✓ Snap to playhead" : "Snap to playhead",
+            "SnapPlayhead");
+        Add("Increase snap strength", "SnapStronger");
+        Add("Decrease snap strength", "SnapWeaker");
         Add("Increase track height", "LargerTracks");
         Add("Decrease track height", "SmallerTracks");
         Add("Reset track height", "ResetTracks");
@@ -1076,7 +1092,8 @@ public partial class TimelineView : Control
         var snapped = TimelineEditing.Snap(Project, candidate,
             Array.Empty<string>(), Pps, enabled:
                 SnappingEnabled && (modifiers & KeyModifiers.Shift) == 0,
-            includePlayhead: false);
+            includePlayhead: false, snapClips: SnapToClipEdges,
+            snapMarkers: SnapToMarkers, thresholdPixels: SnapStrengthPixels);
         Project.PlayheadSeconds = TimelineEditing.Quantize(Project, snapped);
         PlayheadChanged?.Invoke();
         InvalidateVisual();
@@ -1163,9 +1180,8 @@ public partial class TimelineView : Control
         {
             var minStart = _original.Values.Min(c => c.Start);
             var proposed = Math.Max(active.Start - minStart, active.Start + delta);
-            var aligned = TimelineEditing.Snap(Project, proposed, excluded, Pps,
-                proposed + active.Duration, snap);
-            if (Math.Abs(aligned - proposed) > 0.00001) _snapGuideTime = aligned;
+            var aligned = SnapWithGuide(proposed, excluded,
+                proposed + active.Duration, enabled: snap);
             var offset = TimelineEditing.Quantize(Project,
                 Math.Max(active.Start - minStart, aligned)) - active.Start;
             var targetTrack = (int)((point.Y - RulerHeight) / TrackHeight);
@@ -1229,9 +1245,8 @@ public partial class TimelineView : Control
                     });
                 var upper = _original.Values.Min(c => c.Duration - frame);
                 var proposed = active.Start + Math.Clamp(delta, lower, upper);
-                var aligned = TimelineEditing.Snap(Project, proposed, excluded, Pps,
+                var aligned = SnapWithGuide(proposed, excluded,
                     enabled: snap);
-                if (Math.Abs(aligned - proposed) > 0.00001) _snapGuideTime = aligned;
                 adjusted = Math.Clamp(TimelineEditing.Quantize(Project, aligned) -
                     active.Start, lower, upper);
                 foreach (var clip in Project.Clips.Where(c => _original.ContainsKey(c.Id)))
@@ -1275,9 +1290,8 @@ public partial class TimelineView : Control
                 if (!double.IsFinite(upper)) upper = 3600;
                 upper = Math.Max(lower, upper);
                 var proposed = active.Start + active.Duration + Math.Clamp(delta, lower, upper);
-                var aligned = TimelineEditing.Snap(Project, proposed, excluded, Pps,
+                var aligned = SnapWithGuide(proposed, excluded,
                     enabled: snap);
-                if (Math.Abs(aligned - proposed) > 0.00001) _snapGuideTime = aligned;
                 adjusted = Math.Clamp(TimelineEditing.Quantize(Project, aligned -
                     (active.Start + active.Duration)), lower, upper);
                 foreach (var clip in Project.Clips.Where(c => _original.ContainsKey(c.Id)))
@@ -1325,6 +1339,7 @@ public partial class TimelineView : Control
         _advancedEdit = null;
         _dragMarkerId = null;
         _snapGuideTime = null;
+        _snapGuideLabel = "";
         _editChanged = false;
         if (changed) ClipMoved?.Invoke();
         // Even an unmodified click closes the gesture transaction opened
