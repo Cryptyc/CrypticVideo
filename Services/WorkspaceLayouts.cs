@@ -6,9 +6,15 @@ namespace CrypticVideo.Services;
 /// project save files and never alter timeline clips or render settings.</summary>
 internal sealed record WorkspaceLayoutPreset(
     string Name, double LeftWidth, double RightWidth, double TimelineHeight,
-    double TrackHeight, bool Swapped, string Workspace,
-    bool TimelineFloating = false, double TimelineWindowWidth = 1400,
-    double TimelineWindowHeight = 535);
+    double TrackHeight, bool Swapped, string Workspace)
+{
+    // Init property defaults preserve older user-saved layout JSON that
+    // predates floating timelines (System.Text.Json versions differ in how
+    // missing optional positional constructor arguments are handled).
+    public bool TimelineFloating { get; init; }
+    public double TimelineWindowWidth { get; init; } = 1400;
+    public double TimelineWindowHeight { get; init; } = 535;
+}
 
 internal static class WorkspaceLayouts
 {
