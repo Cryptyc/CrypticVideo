@@ -252,6 +252,7 @@ internal static class TimelineEditing
             SourceIn = clicked.SourceIn,
             IsAudio = true,
             TimeRemap = clicked.TimeRemap.DeepCopy(),
+            DialogueCleanup = clicked.DialogueCleanup.DeepCopy(),
             VolumeDb = clicked.VolumeDb,
             AudioTransition = clicked.AudioTransition,
             AudioFadeIn = clicked.AudioFadeIn,
