@@ -2862,7 +2862,7 @@ public partial class MainWindow : Window
     {
         // Text editors keep their character/navigation keys. Application-level
         // save/open/delivery shortcuts remain accessible while editing text.
-        var editingText = e.Source is TextBox or ComboBox or Slider;
+        var editingText = e.Source is TextBox or ComboBox or Slider or NumericUpDown;
         var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
         if (command is null) return;
         if (editingText && command is not ("Save" or "SaveAs" or "Open" or "New" or "Export"))
