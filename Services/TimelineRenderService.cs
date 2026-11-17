@@ -19,7 +19,9 @@ internal sealed record RenderClip(
     double MaskLocalStart = 0, ClipTimeRemap? Remap = null,
     MediaColourInfo? ColourInfo = null,
     string? CaptionText = null, string CaptionGroupId = "",
-    bool IsAdjustmentLayer = false)
+    bool IsAdjustmentLayer = false,
+    double VideoTransitionSoftness = 0,
+    KeyframeEasing VideoTransitionEasing = KeyframeEasing.Linear)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
 }
@@ -234,6 +236,8 @@ internal static class TimelineRenderService
                         ? clip.Title.Text : null,
                     CaptionGroupId: clip.CaptionGroupId,
                     IsAdjustmentLayer: clip.IsAdjustmentLayer,
+                    VideoTransitionSoftness: clip.VideoTransitionSoftness,
+                    VideoTransitionEasing: clip.VideoTransitionEasing,
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
                             Detected: project.ColourSettings.WorkingSpace switch
