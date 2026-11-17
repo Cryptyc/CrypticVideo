@@ -163,7 +163,9 @@ internal static class ReviewService
             .Select(g => g.OrderByDescending(s => s.CreatedUtc).First())
             .ToArray();
         return mostRecent.Length > 0 &&
-            mostRecent.All(s => s.Decision == ReviewDecision.Approved);
+            mostRecent.All(s => s.Decision == ReviewDecision.Approved &&
+                s.PictureChecked && s.AudioChecked &&
+                s.CaptionsChecked && s.FeedbackChecked);
     }
 
     public static ReviewExchange CaptureExchange(EditorSequence sequence,
