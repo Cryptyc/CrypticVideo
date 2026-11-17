@@ -3813,7 +3813,8 @@ source size/timestamp and the conversion recipe (review that original
 path before sharing the sidecar externally).
 
 For safety, the first conform implementation **does not transcode**
-HDR/PQ/HLG, high-bit-depth or rotation-tagged video. Those sources keep
+HDR/PQ/HLG, high-bit-depth, rotation-tagged or multi-stream video/audio
+recordings (more than one audio or video stream). Those sources keep
 their originals and can use the existing proxy workflow. No tone
 mapping, hidden colour-space conversion or incorrect rotation metadata
 should be introduced by the conform operation. Conversion of VFR to CFR
