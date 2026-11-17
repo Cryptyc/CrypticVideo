@@ -44,6 +44,7 @@
       <MenuItem Header="Dialogue Cleanup…" Click="DialogueCleanup_Click"/>
               <MenuItem Header="Add Adjustment Layer…" Click="AddAdjustmentLayer_Click"/>
               <MenuItem Header="Effect Presets…" Click="EffectPresets_Click"/>
+              <MenuItem Header="Professional Transition Library…" Click="OpenTransitionLibrary_Click"/>
               <MenuItem Header="Split at playhead" Click="Split_Click"/>
               <MenuItem Header="Delete selected" Click="Delete_Click"/>
               <MenuItem Header="Ripple delete" Click="RippleDelete_Click"/>
@@ -219,6 +220,8 @@
                     ToolTip.Tip="Create an adjustment layer on a video track above selected footage"/>
             <Button Content="Presets" Click="EffectPresets_Click"
                     ToolTip.Tip="Save, search, import, export or apply reusable effect recipes"/>
+            <Button Content="Transitions" Click="OpenTransitionLibrary_Click"
+                    ToolTip.Tip="Browse wipes, slides, zoom and whip-pan transitions"/>
             <Button Content="Split" Click="Split_Click"/>
             <Button Content="Ripple" Click="RippleDelete_Click"/>
             <Button Content="Marker" Click="ToggleMarker_Click"/>
