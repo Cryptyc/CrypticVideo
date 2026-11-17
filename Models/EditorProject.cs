@@ -434,8 +434,7 @@ public sealed class TimelineClip
     {
         var opacity = Opacity;
         if (VideoTransition is VideoTransitionKind.Dissolve or
-            VideoTransitionKind.FadeThroughBlack or
-            VideoTransitionKind.ZoomIn or VideoTransitionKind.ZoomOut)
+            VideoTransitionKind.FadeThroughBlack)
         {
             if (VideoFadeIn > 0)
                 opacity *= Math.Clamp(clipTime / VideoFadeIn, 0, 1);
