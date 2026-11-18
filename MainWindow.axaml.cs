@@ -1287,6 +1287,7 @@ public partial class MainWindow : Window
         _stillCache.Clear();
         _viewerDisplayedFrameValid = false;
         SetViewerPreviewFeedback("Refreshing clip effects…");
+        UpdateViewerToolButtons();
 
         _effectRefreshCancellation?.Cancel();
         var cancellation = new CancellationTokenSource();
@@ -1844,6 +1845,13 @@ public partial class MainWindow : Window
         string? fallbackReason)
     {
         if (_closing || generation != _activePlaybackGeneration) return;
+        SetViewerPreviewFeedback(backend switch
+        {
+            VideoDecodeBackend.CachedPreview => "Playing · cached preview",
+            VideoDecodeBackend.CudaCompositing => "Playing · CUDA",
+            VideoDecodeBackend.Direct3D11 => "Playing · D3D11",
+            _ => "Playing · software FFmpeg"
+        });
         if (backend == VideoDecodeBackend.CachedPreview)
         {
             _previewBackendLabel = "Composite • lossless render cache • audio-synced 30 FPS";
@@ -1905,6 +1913,7 @@ public partial class MainWindow : Window
             return;
         }
         PausePlayback();
+        SetViewerPreviewFeedback("Playback failed · see status bar");
         DiagnosticsLog.Write("Preview playback failure: " + error);
         SetStatus($"Preview error: {error}");
     }
@@ -1992,6 +2001,7 @@ public partial class MainWindow : Window
             _seekCancellation?.Cancel();
             _seekBurstActive = false;
             if (_viewerImage is not null) _viewerImage.IsVisible = false;
+            SetViewerPreviewFeedback("No clips to preview");
             if (_previewPlaceholder is not null)
             {
                 _previewPlaceholder.Text = "EMPTY TIMELINE";
@@ -2071,6 +2081,7 @@ public partial class MainWindow : Window
                 _previewPlaceholder.IsVisible = true;
                 _previewPlaceholder.Text = "SOURCE OFFLINE OR UNAVAILABLE";
             }
+            SetViewerPreviewFeedback("Preview unavailable · see status bar");
             SetStatus($"Cannot preview timeline: {ex.Message}");
         }
     }
@@ -2118,8 +2129,11 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() =>
             {
                 if (!_closing && !token.IsCancellationRequested)
+                {
                     DiagnosticsLog.Write("Composite still preview failed", ex);
+                    SetViewerPreviewFeedback("Preview failed · see status bar");
                     SetStatus($"Composite still preview failed: {ex.Message}");
+                }
             });
         }
         finally
