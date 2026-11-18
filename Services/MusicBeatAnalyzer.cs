@@ -273,61 +273,44 @@ internal static class MusicBeatAnalyzer
         {
             token.ThrowIfCancellationRequested();
             var end = Math.Min(duration, start + windowDuration);
-            var local = onsets.Where(o => o.Time >= start && o.Time < end).ToArray();
+            var local = onsets.Where(o => o.Time >= start && o.Time < end)
+                .ToArray();
             if (local.Length < 6) continue;
-            var bins = Math.Max(1, (int)Math.Ceiling((end - start) / SecondsPerHop));
-            var strengths = new double[bins];
-            foreach (var point in local)
+
+            // A coarse integer-hop autocorrelation is insufficient: 120 BPM
+            // pulses at 0.500 s correlate even more strongly 1.000 s apart
+            // than at the nearest 16-hop (0.512 s) lag, making 60 BPM win.
+            // Evaluate onset phase coherence in continuous time instead;
+            // this distinguishes half-time aliases while staying precise
+            // across long songs and repeated cuts.
+            var strengthSum = Math.Max(.001, local.Sum(o => o.Strength));
+            var bestBpm = 0.0;
+            var bestCoherence = 0.0;
+            for (var bpm = 60.0; bpm <= 180.001; bpm += .2)
             {
-                var index = (int)((point.Time - start) / SecondsPerHop);
-                if (index >= 0 && index < bins)
-                    strengths[index] = Math.Max(strengths[index], point.Strength);
-            }
-            var best = 0.0;
-            var bestLag = -1;
-            var strengthsSquared = strengths.Sum(v => v * v);
-            for (var lag = (int)Math.Floor(60 / (180 * SecondsPerHop));
-                 lag <= (int)Math.Ceiling(60 / (60 * SecondsPerHop)); lag++)
-            {
-                var match = 0.0;
-                for (var i = lag; i < bins; i++)
-                    match += strengths[i] * strengths[i - lag];
-                // Lower/higher half-tempo ambiguity is unavoidable in
-                // rhythmic material; prefer the best self-consistent pulse.
-                var score = match / Math.Max(.0001, strengthsSquared);
-                if (score > best) { best = score; bestLag = lag; }
-            }
-            if (bestLag < 0 || best < .055) continue;
-            var coarseBpm = Math.Clamp(60 / (bestLag * SecondsPerHop), 60, 180);
-            // An FFT hop is 32 ms, and rounding a 120 BPM period to 16
-            // hops gives 117.19 BPM: after a long montage that drifts
-            // seconds away from real music. Refine BPM at 0.1 precision
-            // using continuous onset phase coherence over the whole window.
-            var refinedBpm = coarseBpm;
-            var bestPhaseStrength = -1.0;
-            var mass = Math.Max(.001, local.Sum(o => o.Strength));
-            var low = Math.Max(60, coarseBpm - 9);
-            var high = Math.Min(180, coarseBpm + 9);
-            for (var candidate = low; candidate <= high; candidate += .1)
-            {
-                var r = 0.0;
-                var im = 0.0;
-                var angularFrequency = 2 * Math.PI * candidate / 60;
+                var real = 0.0;
+                var imaginary = 0.0;
+                var angular = 2 * Math.PI * bpm / 60;
                 foreach (var onset in local)
                 {
-                    var angle = (onset.Time - start) * angularFrequency;
-                    r += onset.Strength * Math.Cos(angle);
-                    im += onset.Strength * Math.Sin(angle);
+                    var angle = (onset.Time - start) * angular;
+                    real += onset.Strength * Math.Cos(angle);
+                    imaginary += onset.Strength * Math.Sin(angle);
                 }
-                var coherence = Math.Sqrt(r * r + im * im) / mass;
-                if (coherence > bestPhaseStrength)
+                var coherence = Math.Sqrt(real * real +
+                    imaginary * imaginary) / strengthSum;
+                if (coherence > bestCoherence)
                 {
-                    bestPhaseStrength = coherence;
-                    refinedBpm = candidate;
+                    bestCoherence = coherence;
+                    bestBpm = bpm;
                 }
             }
-            windows.Add(new TempoWindow(start, Math.Round(refinedBpm, 2),
-                Math.Clamp(Math.Max(best * 1.6, bestPhaseStrength * .7), 0, 1)));
+
+            // Uniform/noisy audio can give a weak accidental maximum after
+            // hundreds of candidate BPMs. Don't invent a confident tempo.
+            if (bestBpm < 60 || bestCoherence < .27) continue;
+            windows.Add(new TempoWindow(start, Math.Round(bestBpm, 2),
+                Math.Clamp((bestCoherence - .2) / .8, 0, 1)));
         }
         return windows;
     }
