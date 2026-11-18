@@ -69,6 +69,9 @@ public partial class MainWindow
                 SetStatus(Timeline.SnapToMarkers ?
                     "Marker snapping enabled." : "Marker snapping disabled.");
                 break;
+            case "SnapBeats":
+                ToggleBeatSnap();
+                break;
             case "SnapPlayhead":
                 Timeline.SnapToPlayhead = !Timeline.SnapToPlayhead;
                 SetStatus(Timeline.SnapToPlayhead ?
