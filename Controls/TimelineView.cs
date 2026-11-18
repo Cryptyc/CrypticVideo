@@ -50,6 +50,14 @@ public partial class TimelineView : Control
     private readonly IBrush _cacheRendering = Brush.Parse("#E0B95D");
     private readonly IBrush _cacheQueued = Brush.Parse("#526680");
     private readonly IBrush _cacheFailed = Brush.Parse("#BE6874");
+    // Reused on every redraw instead of being parsed or created per track, clip and keyframe.
+    private readonly IBrush _evenTrack = Brush.Parse("#191D27");
+    private readonly IBrush _adjustmentClip = Brush.Parse("#725194");
+    private readonly IBrush _nestedClip = Brush.Parse("#465A82");
+    private readonly IPen _borderPen;
+    private readonly IPen _selectedClipPen;
+    private readonly IPen _fadeLinePen;
+    private readonly IPen _effectDropPen;
     private double _viewportLeft;
     private double _viewportWidth = 1200;
     private const double TrimHandlePixels = 10;
@@ -111,6 +119,12 @@ public partial class TimelineView : Control
     {
         ClipToBounds = true;
         Focusable = true;
+        _borderPen = new Pen(_border);
+        _selectedClipPen = new Pen(_selectionBrush, 2);
+        _fadeLinePen = new Pen(_fadeHandleBrush, 1.2);
+        _effectDropPen = new Pen(_fadeHandleBrush, 3);
+        _topLayer = new TopLayer(this);
+        VisualChildren.Add(_topLayer);
         MinHeight = RulerHeight + TrackHeight * TrackCount;
         DragDrop.SetAllowDrop(this, true);
         DragDrop.AddDragOverHandler(this, TimelineDragOver);
@@ -189,9 +203,9 @@ public partial class TimelineView : Control
         for (var i = 0; i < TrackCount; i++)
         {
             var y = RulerHeight + i * TrackHeight;
-            context.FillRectangle(i % 2 == 0 ? Brush.Parse("#191D27") : _bg, new Rect(0, y, Bounds.Width, TrackHeight));
+            context.FillRectangle(i % 2 == 0 ? _evenTrack : _bg, new Rect(0, y, Bounds.Width, TrackHeight));
             context.FillRectangle(_header, new Rect(0, y, HeaderWidth - 1, TrackHeight - 1));
-            context.DrawLine(new Pen(_border), new Point(0, y + TrackHeight), new Point(Bounds.Width, y + TrackHeight));
+            context.DrawLine(_borderPen, new Point(0, y + TrackHeight), new Point(Bounds.Width, y + TrackHeight));
             var definition = Project.Tracks[i];
             var name = definition.Name;
             Label(context, name.Length > 18 ? name[..17] + "…" : name,
@@ -216,6 +230,9 @@ public partial class TimelineView : Control
 
         using (context.PushClip(new Rect(HeaderWidth, RulerHeight, Math.Max(0, Bounds.Width - HeaderWidth), TrackHeight * TrackCount)))
         {
+            // One lookup table per redraw, instead of searching the media list for every clip.
+            var mediaById = new Dictionary<string, MediaAsset>(StringComparer.Ordinal);
+            foreach (var media in Project.Media) mediaById.TryAdd(media.Id, media);
             foreach (var clip in Project.Clips)
             {
                 var x = XAt(clip.Start);
@@ -226,11 +243,12 @@ public partial class TimelineView : Control
                 var rect = new Rect(x, y, w, TrackHeight - 14);
                 var nested = !string.IsNullOrEmpty(clip.SourceSequenceId);
                 context.DrawRectangle(clip.IsAdjustmentLayer ?
-                        Brush.Parse("#725194") : nested ? Brush.Parse("#465A82") :
+                        _adjustmentClip : nested ? _nestedClip :
                         clip.IsAudio ? _green : _blue,
-                    _selected.Contains(clip.Id) ? new Pen(_selectionBrush, 2) : new Pen(_border), rect, 5, 5);
+                    _selected.Contains(clip.Id) ? _selectedClipPen : _borderPen, rect, 5, 5);
 
-                var asset = Project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
+                var asset = clip.MediaId is { } mediaId &&
+                    mediaById.TryGetValue(mediaId, out var found) ? found : null;
                 // Filmstrips and waveforms are clipped to their owning clip.
                 // The bitmap cache only receives source-time chunks that
                 // intersect the horizontal ScrollViewer viewport.
@@ -275,7 +293,7 @@ public partial class TimelineView : Control
                         var incomingWidth = Math.Min(w, fadeIn * Pps);
                         context.FillRectangle(_fadeBrush,
                             new Rect(x, y + 22, incomingWidth, TrackHeight - 36));
-                        context.DrawLine(new Pen(_fadeHandleBrush, 1.2),
+                        context.DrawLine(_fadeLinePen,
                             new Point(x, y + TrackHeight - 16),
                             new Point(x + incomingWidth, y + 22));
                     }
@@ -285,7 +303,7 @@ public partial class TimelineView : Control
                         context.FillRectangle(_fadeBrush,
                             new Rect(x + w - outgoingWidth, y + 22,
                                 outgoingWidth, TrackHeight - 36));
-                        context.DrawLine(new Pen(_fadeHandleBrush, 1.2),
+                        context.DrawLine(_fadeLinePen,
                             new Point(x + w - outgoingWidth, y + 22),
                             new Point(x + w, y + TrackHeight - 16));
                     }
@@ -299,9 +317,7 @@ public partial class TimelineView : Control
                     var keyframeX = XAt(clip.Start + keyframe.Time);
                     if (keyframeX < viewLeft || keyframeX > viewRight) continue;
                     var markerY = y + TrackHeight - 25;
-                    var diamond = Geometry.Parse(FormattableString.Invariant(
-                        $"M {keyframeX:0.###},{markerY - 5:0.###} L {keyframeX + 5:0.###},{markerY:0.###} L {keyframeX:0.###},{markerY + 5:0.###} L {keyframeX - 5:0.###},{markerY:0.###} Z"));
-                    context.DrawGeometry(_keyframeBrush, new Pen(_border, 1), diamond);
+                    context.DrawGeometry(_keyframeBrush, _borderPen, KeyframeDiamond(keyframeX, markerY));
                 }
 
                 if (_selected.Contains(clip.Id) && w >= 28)
@@ -378,8 +394,7 @@ public partial class TimelineView : Control
                 {
                     // The target is the *clip*, not an empty track/timestamp.
                     // Outline it without covering its image or title.
-                    context.DrawRectangle(null, new Pen(_fadeHandleBrush, 3),
-                        rect, 5, 5);
+                    context.DrawRectangle(null, _effectDropPen, rect, 5, 5);
                 }
             }
         }
@@ -426,40 +441,6 @@ public partial class TimelineView : Control
             context.FillRectangle(brush,
                 new Rect(x0, RulerHeight - 5, Math.Max(1, x1 - x0), 4));
         }
-        var px = XAt(Project.PlayheadSeconds);
-        if (px >= HeaderWidth && px <= Bounds.Width)
-        {
-            context.DrawLine(new Pen(_playhead, 2), new Point(px, 3), new Point(px, Bounds.Height));
-            context.FillRectangle(_playhead, new Rect(px - 5, 0, 10, 10));
-        }
-        DrawPrecisionFeedback(context);
-        DrawSnapKind(context);
-        DrawPrecisionReadout(context);
-        // During a trim show frame-aligned source and sequence edge times
-        // in a high-contrast tooltip, even when a narrow clip hides its label.
-        if (_activeClip is { } trimClip &&
-            _gesture is Gesture.TrimStart or Gesture.TrimEnd)
-        {
-            var edge = _gesture == Gesture.TrimStart
-                ? trimClip.Start : trimClip.Start + trimClip.Duration;
-            var text = _gesture == Gesture.TrimStart ? "TRIM IN" : "TRIM OUT";
-            var x = Math.Clamp(XAt(edge) + 10,
-                HeaderWidth + 6, Math.Max(HeaderWidth + 6, Bounds.Width - 280));
-            var y = Math.Clamp(RulerHeight + trimClip.TrackIndex * TrackHeight - 31,
-                RulerHeight + 3, Math.Max(RulerHeight + 3, Bounds.Height - 53));
-            context.FillRectangle(Brush.Parse("#ED0F1725"), new Rect(x, y, 268, 45));
-            context.DrawRectangle(null, new Pen(_blueTop, 1),
-                new Rect(x, y, 268, 45));
-            Label(context, $"{text}  {edge:0.000}s  •  {trimClip.Duration:0.000}s",
-                x + 8, y + 4, 12, Brushes.White);
-            var sourceEdge = _gesture == Gesture.TrimStart
-                ? trimClip.SourceIn : trimClip.SourceAt(trimClip.Duration);
-            Label(context, $"SOURCE {sourceEdge:0.000}s  ·  {Project.FrameRate:0.###} fps",
-                x + 8, y + 24, 10, _fadeHandleBrush);
-        }
-        context.FillRectangle(_header, new Rect(0, 0, HeaderWidth - 1, RulerHeight));
-        Label(context, "TRACKS", 14, 9, 11, _muted);
-        context.DrawLine(new Pen(_border), new Point(HeaderWidth - 1, 0), new Point(HeaderWidth - 1, Bounds.Height));
     }
 
     private void DrawFirstThumbnail(DrawingContext context, TimelineClip clip,
@@ -1163,7 +1144,7 @@ public partial class TimelineView : Control
             snapMarkers: SnapToMarkers, thresholdPixels: SnapStrengthPixels);
         Project.PlayheadSeconds = TimelineEditing.Quantize(Project, snapped);
         PlayheadChanged?.Invoke();
-        InvalidateVisual();
+        ShowPlayhead();
     }
 
     protected override void OnPointerMoved(PointerEventArgs e)

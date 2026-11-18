@@ -1896,22 +1896,21 @@ public partial class MainWindow : Window
             // returns them to ArrayPool<byte>.
             if (frameNumber % 6 == 0)
             {
-                var copy = new byte[FfmpegMediaService.FrameByteCount];
+                var copy = _stillCache.RentBuffer();
                 Buffer.BlockCopy(frame.Pixels, 0, copy, 0, copy.Length);
                 _stillCache.Store(_revision, frameNumber,
                     _proxies.Revision, copy);
             }
 
-            // Timeline.Refresh invalidates a much larger visual tree
-            // than the preview bitmap. Update it around ten times per
-            // second instead of thirty; the image still displays at
-            // native preview cadence. Pause commits the final position.
+            // The playhead has its own layer, so it follows every frame
+            // without redrawing the clips. The timecode and cache
+            // scheduling update around ten times per second.
+            Timeline.ShowPlayhead();
             if (_lastPlaybackUiFrame < 0 ||
                 Math.Abs(frameNumber - _lastPlaybackUiFrame) >= 3)
             {
                 _lastPlaybackUiFrame = frameNumber;
                 UpdateTimecode();
-                Timeline.Refresh();
                 OnRenderCachePlaybackFrame(frame.TimelineTime);
             }
         }

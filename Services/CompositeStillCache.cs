@@ -25,9 +25,30 @@ internal sealed class CompositeStillCache
     {
         while (_frames.Count > _capacity)
         {
-            var oldest = _frames.MinBy(pair => pair.Value.Access).Key;
-            _frames.Remove(oldest);
+            var oldest = _frames.MinBy(pair => pair.Value.Access);
+            _frames.Remove(oldest.Key);
+            Recycle(oldest.Value.Pixels);
         }
+    }
+
+    // Frames dropped from the cache, kept for the next playback frame to
+    // reuse. Each is a ~2 MiB large-object allocation; making a new one for
+    // every cached playback frame churned the heap and forced full GCs.
+    private readonly Stack<byte[]> _spare = new();
+    private const int MaxSpare = 3;
+
+    /// <summary>
+    /// A frame-sized buffer to fill and <see cref="Store"/>: one the cache
+    /// dropped, or a new one. Pixels returned by <see cref="TryGet"/> must not
+    /// be held after the cache next changes, because dropped frames are reused.
+    /// </summary>
+    public byte[] RentBuffer() =>
+        _spare.Count > 0 ? _spare.Pop() : new byte[FfmpegMediaService.FrameByteCount];
+
+    private void Recycle(byte[] pixels)
+    {
+        if (_spare.Count < MaxSpare && pixels.Length == FfmpegMediaService.FrameByteCount)
+            _spare.Push(pixels);
     }
     private readonly record struct Key(long ProjectRevision, int Frame, int ProxyRevision);
     private readonly Dictionary<Key, (byte[] Pixels, long Access)> _frames = new();
@@ -51,12 +72,15 @@ internal sealed class CompositeStillCache
     {
         if (pixels.Length != FfmpegMediaService.FrameByteCount) return;
         var key = new Key(projectRevision, frame, proxyRevision);
+        if (_frames.TryGetValue(key, out var replaced) && !ReferenceEquals(replaced.Pixels, pixels))
+            Recycle(replaced.Pixels);
         _frames[key] = (pixels, ++_access);
         Trim();
     }
 
     public void Clear()
     {
+        foreach (var entry in _frames.Values) Recycle(entry.Pixels);
         _frames.Clear();
         _access = 0;
     }

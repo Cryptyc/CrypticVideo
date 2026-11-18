@@ -629,6 +629,22 @@ frame that arrives on time; heavy timeline ruler/timecode redraw work
 is capped at approximately **10 updates/second** rather than 30.
 Pausing commits the exact final playhead time.
 
+Later the playhead moved to **its own layer above the timeline**, together
+with what must stay drawn on top of it (trim and move readouts, snap
+labels and the corner header). Playback and scrubbing now repaint only that
+layer, so the playhead follows every displayed frame instead of jumping
+three frames at a time, and the clips, filmstrips and waveforms are not
+redrawn during playback at all. Previously the whole timeline was redrawn
+every third frame: on a timeline of about 400 clips that took about 45 ms
+in a headless test (longer than a 30 fps frame), against about 10 ms to
+repaint the playhead, most of which was the test renderer repainting the
+whole window. The timecode and cache scheduling still update about ten times
+per second. Full redraws also no longer parse colours, create pens or search
+the media list for every clip, or format and parse text for every keyframe
+marker. The cached playback frames reuse buffers the cache has dropped, rather
+than allocating a new 2 MiB frame each time: playback allocates about 34 KiB
+per frame instead of about 430 KiB.
+
 All still-cache keys include project revision, video frame and proxy
 revision, and warmed frames are discarded after seek cancellation,
 project edits, active-sequence changes or proxy switches. The FFmpeg

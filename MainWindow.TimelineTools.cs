@@ -157,7 +157,7 @@ public partial class MainWindow
         _project.PlayheadSeconds = Math.Max(0,
             _project.PlayheadSeconds - _reverseTimer.Interval.TotalSeconds);
         UpdateTimecode();
-        Timeline.Refresh();
+        Timeline.ShowPlayhead();
         UpdateInspector();
         QueueStillPreview();
         if (_project.PlayheadSeconds <= 0) StopReverseShuttle();
