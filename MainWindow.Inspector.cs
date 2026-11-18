@@ -48,7 +48,7 @@ public partial class MainWindow : IClipEditHost
             _inspector.ShowSelection(clip, asset);
             _inspector.Sync(clip);
             var values = clip is null ? null : clip.GetEffectsAt(ClipRelativeTime(clip));
-            _adjustmentStrengthSlider?.Show(values?.AdjustmentStrength ?? 1);
+            _adjustmentStrengthSlider?.Show(values?.AdjustmentStrength ?? 1, clip?.Id);
             SyncColorWorkspaceControls(clip);
             SyncProfessionalTransitionSettings(clip);
             _audioWorkspaceMix?.Sync();
