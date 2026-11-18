@@ -462,6 +462,7 @@ internal sealed class TimelineState
     public MasterAudioSettings MasterAudio { get; }
     public bool[] LockedTracks { get; }
     public TimelineMarker[] Markers { get; }
+    public MusicBeatGrid? BeatGrid { get; }
     public MulticamGroup[] MulticamGroups { get; }
     public ReviewComment[] ReviewComments { get; }
     public ReviewVersion[] ReviewVersions { get; }
@@ -471,7 +472,7 @@ internal sealed class TimelineState
     private TimelineState(TimelineClipState[] clips, string[] selection,
         AudioTrackSettings[] audioTracks, TimelineTrack[] tracks,
         MasterAudioSettings masterAudio, bool[] lockedTracks,
-        TimelineMarker[] markers, MulticamGroup[] multicamGroups,
+        TimelineMarker[] markers, MusicBeatGrid? beatGrid, MulticamGroup[] multicamGroups,
         ReviewComment[] reviewComments, ReviewVersion[] reviewVersions,
         ReviewSignoff[] reviewSignoffs, SequenceSettings settings)
     {
@@ -483,6 +484,7 @@ internal sealed class TimelineState
         MasterAudio = masterAudio;
         LockedTracks = lockedTracks;
         Markers = markers;
+        BeatGrid = beatGrid;
         MulticamGroups = multicamGroups;
         ReviewComments = reviewComments;
         ReviewVersions = reviewVersions;
@@ -494,7 +496,7 @@ internal sealed class TimelineState
             selection.ToArray(), project.AudioTracks.ToArray(),
             project.Tracks.ToArray(), project.MasterAudio,
             project.LockedTracks.ToArray(), project.Markers.ToArray(),
-            project.MulticamGroups.ToArray(),
+            project.ActiveSequence.BeatGrid, project.MulticamGroups.ToArray(),
             project.ActiveSequence.ReviewComments.ToArray(),
             project.ActiveSequence.ReviewVersions.ToArray(),
             project.ActiveSequence.ReviewSignoffs.ToArray(),
@@ -507,6 +509,7 @@ internal sealed class TimelineState
         MasterAudio == other.MasterAudio &&
         LockedTracks.SequenceEqual(other.LockedTracks) &&
         Markers.SequenceEqual(other.Markers) &&
+        BeatGrid == other.BeatGrid &&
         MulticamGroups.SequenceEqual(other.MulticamGroups) &&
         ReviewComments.SequenceEqual(other.ReviewComments) &&
         ReviewVersions.SequenceEqual(other.ReviewVersions) &&
@@ -527,6 +530,7 @@ internal sealed class TimelineState
         foreach (var clip in Clips) project.Clips.Add(clip.Restore());
         project.Markers.Clear();
         project.Markers.AddRange(Markers);
+        project.ActiveSequence.BeatGrid = BeatGrid;
         project.MulticamGroups.Clear();
         project.MulticamGroups.AddRange(MulticamGroups);
         project.ActiveSequence.ReviewComments.Clear();
