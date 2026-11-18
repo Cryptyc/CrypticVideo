@@ -39,6 +39,10 @@ public partial class MainWindow
         _maskOverlay.Show(mask, ClipRelativeTime(clip),
             !_project.LockedTracks[clip.TrackIndex] &&
             _maskTrackingCancellation is null && mask is not null);
+        // Transform mode and key-colour sampling own the viewer pointer.
+        _maskOverlay.IsHitTestVisible =
+            _maskOverlay.Editable && !_viewerTransformEnabled &&
+            _keyColorPicker?.Active != true;
     }
 
     private void ConfigureMaskOverlay()
