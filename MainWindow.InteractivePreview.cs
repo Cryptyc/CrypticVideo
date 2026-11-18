@@ -346,9 +346,12 @@ public partial class MainWindow
     {
         _viewerDisplayedFrame = SequenceTimecode.FrameAt(
             frameTime, _project.SequenceSettings.FrameRate);
+        var captureAvailabilityChanged =
+            _viewerDisplayedFrameValid != currentRevision;
         _viewerDisplayedFrameValid = currentRevision;
         RefreshViewerComparisonValidity();
-        UpdateViewerToolButtons();
+        if (captureAvailabilityChanged)
+            UpdateViewerToolButtons();
         if (currentRevision)
         {
             var clip = SelectedClip();
@@ -414,9 +417,10 @@ public partial class MainWindow
         if (_viewerComparison?.HasSnapshot != true) return;
         var frame = SequenceTimecode.FrameAt(
             _project.PlayheadSeconds, _project.SequenceSettings.FrameRate);
-        if (_viewerSnapshotFrame != frame ||
-            _viewerSnapshotSequenceId != _project.ActiveSequenceId ||
-            _viewerSnapshotClipId != SelectedClip()?.Id)
+        if ((_viewerSnapshotFrame != frame ||
+             _viewerSnapshotSequenceId != _project.ActiveSequenceId ||
+             _viewerSnapshotClipId != SelectedClip()?.Id) &&
+            _viewerComparison.Mode != ViewerComparisonMode.After)
         {
             _viewerComparison.Mode = ViewerComparisonMode.After;
             UpdateViewerToolButtons();
