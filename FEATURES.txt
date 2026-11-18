@@ -5425,3 +5425,64 @@ field above its existing Show selector.
    verify both search fields and Clear actions remain accessible.
 
 No CI or build checks are added.
+
+
+## Rotation/Zoom Neutral Reset Reliability
+
+A transform change to the neutral value (Rotation 0 degrees or Zoom 1x)
+must be just as reliable as changing to a non-neutral value. Explicit
+number entry and Reset are applied as commands to the selected clip,
+rather than depending on the cached numeric TextBox/Slider value.
+
+- An explicit numeric commit always reaches the selected clip, including
+  180 -> 0 degrees and 2x -> 1x. The input value is validated/clamped,
+  then the display is refreshed; the model write and preview refresh
+  never depend on whether the Slider.Value property emitted an event.
+- Escape-free Enter-to-commit and focus-loss-to-commit are distinct. A
+  focus loss immediately after Enter is not a second edit; a new value
+  typed afterward is accepted even if it previously appeared in the UI.
+  A focused, partially typed value survives same-clip inspector refresh,
+  but is discarded on clip switch.
+- Reset explicitly writes the property's neutral value, including on a
+  clip with transform keyframes at the current playhead. Undo state
+  remains managed by the existing edit history.
+- Every effect change cancels any in-flight still preview decode, clears
+  stale composite still frames, then starts the usual short debounced
+  refresh. This prevents previous filter graphs from winning a race when
+  the reset removes the FFmpeg rotation/zoom filter altogether.
+- Playback frames are only stored in the still-frame cache when their
+  captured compositor graph revision matches the current project
+  revision. Previously, if the user edited a clip while playing,
+  buffered 180-degree playback frames could be stored under the *new*
+  project revision and replayed after resetting to 0 degrees.
+  Multicam video-graph replacements remain playable; they simply do
+  not populate an incorrectly revision-tagged still cache.
+- This change does not alter saved projects, render/encode filters,
+  effects semantics, or keyboard shortcuts. No new CI/build jobs.
+
+### Windows-specific regression checks (important)
+
+1. With playback stopped, set Rotation 0 -> 180 -> 0 -> 90 -> 0.
+   After each change confirm the numeric field, selected clip property
+   and visible frame agree. Repeat for Zoom 1x -> 2x -> 1x.
+2. Repeat both sequences while playing, then pause and step back/forward
+   a few frames. The preview must not jump to the *previous* rotation
+   because a frame from the old playback generation was cached under
+   the new edit revision.
+3. Apply a value via typed input and Enter, then type a previous value
+   and Enter. Click away after Enter and confirm only one user edit
+   occurred; Reset should also work twice in succession.
+4. Use the slider, numeric entry, and Reset interchangeably. Check
+   that moving the slider to an old value is never interpreted as an
+   inspector refresh rather than a user command.
+5. Add Rotation and Zoom animation keyframes, then reset at an existing
+   keyframe and an interpolated time. Confirm other keyframes survive,
+   edits are undoable, and preview/export reflect the correct values.
+6. Switch between clips with different rotation settings while a
+   numeric text box is focused, and verify the first clip's unfinished
+   input cannot affect the second clip.
+7. Enable Background Preview Cache, test neutral resets during playback
+   and while paused; verify that both preview and exported video agree.
+
+Compilation and interactive tests must be run on Windows with the
+Avalonia editor and the bundled FFmpeg version.
