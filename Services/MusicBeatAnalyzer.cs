@@ -298,8 +298,36 @@ internal static class MusicBeatAnalyzer
                 if (score > best) { best = score; bestLag = lag; }
             }
             if (bestLag < 0 || best < .055) continue;
-            var bpm = Math.Clamp(60 / (bestLag * SecondsPerHop), 60, 180);
-            windows.Add(new TempoWindow(start, bpm, Math.Clamp(best * 1.6, 0, 1)));
+            var coarseBpm = Math.Clamp(60 / (bestLag * SecondsPerHop), 60, 180);
+            // An FFT hop is 32 ms, and rounding a 120 BPM period to 16
+            // hops gives 117.19 BPM: after a long montage that drifts
+            // seconds away from real music. Refine BPM at 0.1 precision
+            // using continuous onset phase coherence over the whole window.
+            var refinedBpm = coarseBpm;
+            var bestPhaseStrength = -1.0;
+            var mass = Math.Max(.001, local.Sum(o => o.Strength));
+            var low = Math.Max(60, coarseBpm - 9);
+            var high = Math.Min(180, coarseBpm + 9);
+            for (var candidate = low; candidate <= high; candidate += .1)
+            {
+                var r = 0.0;
+                var im = 0.0;
+                var angularFrequency = 2 * Math.PI * candidate / 60;
+                foreach (var onset in local)
+                {
+                    var angle = (onset.Time - start) * angularFrequency;
+                    r += onset.Strength * Math.Cos(angle);
+                    im += onset.Strength * Math.Sin(angle);
+                }
+                var coherence = Math.Sqrt(r * r + im * im) / mass;
+                if (coherence > bestPhaseStrength)
+                {
+                    bestPhaseStrength = coherence;
+                    refinedBpm = candidate;
+                }
+            }
+            windows.Add(new TempoWindow(start, Math.Round(refinedBpm, 2),
+                Math.Clamp(Math.Max(best * 1.6, bestPhaseStrength * .7), 0, 1)));
         }
         return windows;
     }
