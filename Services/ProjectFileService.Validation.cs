@@ -187,6 +187,9 @@ internal static partial class ProjectFileService
         if (TrackLayoutProblem(version, seq.Tracks, seq.LockedTracks, seq.AudioTracks,
                 seq.MasterAudio) is { } layout) return layout;
         if (MarkerProblem(seq.Markers) is { } markers) return markers;
+        if (version >= 23 && seq.BeatGrid is { } beatGrid &&
+            !MusicBeatGrid.IsValid(beatGrid))
+            return "its analysed music beat grid is invalid";
         if (version >= 19 && !ReviewRules.ValidCollection(
                 seq.ReviewComments, seq.ReviewVersions, seq.ReviewSignoffs))
             return "its review comments, versions or sign-offs are invalid";
