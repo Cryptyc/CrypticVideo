@@ -25,6 +25,7 @@ internal sealed class EffectStackPanel : UserControl
     private readonly TextBlock _stackCount, _addDescription;
     private readonly Dictionary<string, bool> _expandedRows = new(StringComparer.Ordinal);
     private TimelineEffectDefinition[] _choices = Array.Empty<TimelineEffectDefinition>();
+    private string _searchQuery = "";
 
     /// <param name="openPresets">Opens the effect preset browser.</param>
     /// <param name="applyEffect">Applies a catalogue effect to a clip as one undo step.</param>
@@ -102,6 +103,36 @@ internal sealed class EffectStackPanel : UserControl
     }
 
     /// <summary>
+    /// Search the available catalogue and the already-applied stack by effect
+    /// name. Only the visible controls are filtered, never clip.EffectStack.
+    /// </summary>
+    public bool HasNameMatch(TimelineClip? clip, string query)
+    {
+        if (clip is null || clip.Title is not null) return false;
+        if (string.IsNullOrWhiteSpace(query)) return true;
+        return clip.EffectStack.Any(effect => EffectName(effect)
+                .Contains(query, StringComparison.OrdinalIgnoreCase)) ||
+            TimelineEffectsCatalog.All.Any(effect =>
+                effect.CreatesStackInstance && effect.CanApply(clip) &&
+                effect.Name.Contains(query, StringComparison.OrdinalIgnoreCase));
+    }
+
+    /// <summary>Refresh the filter as the user types. Do not edit the clip
+    /// or touch its undo stack, keyframes or selection.</summary>
+    public void SetSearchQuery(string? query)
+    {
+        var next = (query ?? "").Trim();
+        if (string.Equals(_searchQuery, next, StringComparison.Ordinal)) return;
+        _searchQuery = next;
+        Sync(_host.SelectedClip);
+    }
+
+    private static string EffectName(StackEffect effect) =>
+        StackEffectRules.Label(effect.Kind) +
+        (effect.Kind == StackEffectKind.ColourLook && effect.Grade is { } grade
+            ? " " + grade.Look : "");
+
+    /// <summary>
     /// Rebuild the add list and one row per effect for the selection. Call
     /// while the host is syncing. The chosen filter in the add list survives
     /// when it still applies to the new selection.
@@ -112,8 +143,16 @@ internal sealed class EffectStackPanel : UserControl
         if (clip is null || clip.Title is not null) return;
 
         var editable = !_host.Project.LockedTracks[clip.TrackIndex];
-        _stackCount.Text = clip.EffectStack.Count == 1
-            ? "1 FILTER" : $"{clip.EffectStack.Count} FILTERS";
+        var filteredStack = clip.EffectStack
+            .Select((effect, position) => (Effect: effect, Position: position))
+            .Where(item => _searchQuery.Length == 0 ||
+                EffectName(item.Effect).Contains(_searchQuery,
+                    StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        _stackCount.Text = _searchQuery.Length == 0
+            ? clip.EffectStack.Count == 1
+                ? "1 FILTER" : $"{clip.EffectStack.Count} FILTERS"
+            : $"{filteredStack.Length} / {clip.EffectStack.Count} FILTERS";
         // Keep descriptions legible when the track is locked. Disable
         // individual inputs instead of dimming the whole panel.
         var selected = _addPicker.SelectedIndex >= 0 &&
@@ -121,7 +160,9 @@ internal sealed class EffectStackPanel : UserControl
             ? _choices[_addPicker.SelectedIndex].Id : null;
 
         _choices = TimelineEffectsCatalog.All.Where(effect =>
-            effect.CreatesStackInstance && effect.CanApply(clip)).ToArray();
+            effect.CreatesStackInstance && effect.CanApply(clip) &&
+            (_searchQuery.Length == 0 || effect.Name.Contains(_searchQuery,
+                StringComparison.OrdinalIgnoreCase))).ToArray();
         _addPicker.ItemsSource = _choices.Select(effect =>
             effect.Name + " · " + effect.Category).ToArray();
         var index = Array.FindIndex(_choices, effect => effect.Id == selected);
@@ -132,16 +173,21 @@ internal sealed class EffectStackPanel : UserControl
         UpdateAddDescription();
         _rows.Children.Clear();
 
-        if (clip.EffectStack.Count == 0)
+        if (filteredStack.Length == 0)
         {
             _rows.Children.Add(EditorTheme.Card(EditorTheme.Help(
-                "No filters on this clip yet. Select an effect above and " +
-                "choose Add filter, or drag one from the Effects Browser.")));
+                clip.EffectStack.Count == 0
+                    ? "No filters on this clip yet. Choose a matching effect " +
+                      "above, or drag one from the Effects Browser."
+                    : $"No applied filters match \"{_searchQuery}\". " +
+                      "The search only changes what is displayed.")));
             return;
         }
 
-        for (var n = 0; n < clip.EffectStack.Count; n++)
-            _rows.Children.Add(BuildRow(clip.EffectStack[n], n,
+        // Preserve the original positions so move up/down still operate on
+        // the real effect order even when intermediate rows are hidden.
+        foreach (var item in filteredStack)
+            _rows.Children.Add(BuildRow(item.Effect, item.Position,
                 clip.EffectStack.Count, editable));
     }
 
@@ -151,7 +197,9 @@ internal sealed class EffectStackPanel : UserControl
         _addDescription.Text = index >= 0 && index < _choices.Length
             ? _choices[index].Description
             : _host.SelectedClip is not null
-                ? "No more compatible filters can be added to this clip."
+                ? _searchQuery.Length > 0
+                    ? $"No available effects match \"{_searchQuery}\"."
+                    : "No more compatible filters can be added to this clip."
                 : "Select a timeline clip to add or inspect effects.";
     }
 
