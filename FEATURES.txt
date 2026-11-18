@@ -1019,6 +1019,33 @@ When a referenced media file has moved, it stays in the Media Bin marked
 click **Relink**, and pick the source at its new location. The replacement is
 ffprobe-checked for stream compatibility and duration before accepting it.
 
+### Damaged projects still open
+
+One bad value no longer stops a whole project from opening. While a project,
+an autosave or a recovery copy is read, CrypticVideo repairs what it can and
+leaves out only the items it cannot use:
+
+- **Out-of-range values are brought back into range**: clip volume, opacity,
+  zoom, position and rotation, fade lengths, mixer strips and the master bus,
+  the sequence canvas size and frame rate, timeline zoom and playhead.
+- **Damaged settings are reset**: an unreadable keying, stabilisation, time
+  remap, dialogue cleanup or colour grade goes back to its default, and one a
+  clip cannot use (keying on a title, say) is turned off.
+- **Single bad items are left out**: an invalid keyframe, mask, effect,
+  marker, review comment or multicam group; a media item with no duration;
+  a clip whose media item or nested sequence is gone, or that sits on the
+  wrong kind of track. Repeated IDs get new ones instead.
+
+A dialog then lists what changed, naming each item ("Clip “Music” in
+“Sequence 01”: …"); the full list goes to the diagnostics log. The project
+is marked as changed, but **the file on disk is untouched until you save**,
+so Save As keeps the original.
+
+Damage that leaves nothing sensible to open is still refused, and the
+message now says what is wrong instead of a generic "invalid project": a
+newer or unknown project format, a sequence without tracks, a project with
+no sequences, or a file that is not a project at all.
+
 ### Manual save/load regression checks
 
 1. Import two videos and one audio file. Add them to several timeline tracks.
@@ -1035,7 +1062,11 @@ ffprobe-checked for stream compatibility and duration before accepting it.
    or reopen the saved project and choose Recover. Verify the newer edit.
 7. Test Open/New/Close with unsaved changes, and choose Save, Discard and Cancel.
 8. Attempt to open malformed JSON or an unsupported version: the current
-   project should remain untouched.
+   project should remain untouched, and the message names the problem.
+   Then edit a saved project in a text editor (set a clip's "volumeDb" to
+   40 and another clip's "mediaId" to "gone") and open it: the repair dialog
+   names both clips, the volume is 12 dB, the second clip is gone and the
+   title shows an asterisk. Close without saving; the file is unchanged.
 9. Simulate a failed save (e.g. read-only folder); the previous project file
    should remain readable.
 

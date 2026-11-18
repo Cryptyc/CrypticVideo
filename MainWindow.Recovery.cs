@@ -91,9 +91,11 @@ public partial class MainWindow
                 ApplyProject(loaded, session.ProjectPath, document.MediaInspectorSwapped,
                     document.LeftDockWidth, document.RightDockWidth, true);
                 RefreshRecoveryJournal();
+                var repaired = await ReportLoadRepairsAsync(document, recovery.Value.Path);
                 var warnings = ProjectIntegrityService.Check(loaded);
                 SetStatus("Restored session: " + label + " • " +
                     ProjectIntegrityService.Summarize(warnings) +
+                    (repaired ? " • " + RepairSummary(document) : "") +
                     ". Save to keep recovered changes.");
                 RecoveryJournal.Dismiss(session);
                 var missing = loaded.Media.Where(m => m.IsMissing).ToArray();
@@ -215,7 +217,9 @@ public partial class MainWindow
                 finally { _saveGate.Release(); }
             }
             finally { _importGate.Release(); }
+            var repaired = await ReportLoadRepairsAsync(doc, path);
             SetStatus("Recovered selected snapshot: " + path +
+                (repaired ? " (" + RepairSummary(doc) + ")" : "") +
                 ". Save to keep these changes.");
         }
         catch (Exception ex)

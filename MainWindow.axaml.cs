@@ -502,13 +502,17 @@ public partial class MainWindow : Window
             }
             finally { _importGate.Release(); }
 
+            var repaired = await ReportLoadRepairsAsync(data, readPath);
             var missing = loaded.Media.Where(m => m.IsMissing).ToArray();
             if (missing.Length > 0)
                 await ShowMissingMediaWarningAsync(missing);
             var integrity = ProjectIntegrityService.Check(loaded);
             DiagnosticsLog.Write("Opened project integrity: " +
                 ProjectIntegrityService.Summarize(integrity));
-            SetStatus(recovered
+            if (repaired)
+                SetStatus($"Opened {loaded.ProjectName}: {RepairSummary(data)} while opening. " +
+                    "Save to keep the repairs, or Save As to keep the original file.");
+            else SetStatus(recovered
                 ? $"Recovered autosave for {loaded.ProjectName}. Save to keep the recovered changes."
                 : missing.Length > 0
                     ? $"Opened {loaded.ProjectName}: {missing.Length} source(s) missing. Use Find missing for a folder, or Relink an individual file."
@@ -600,9 +604,11 @@ public partial class MainWindow : Window
             ApplyProject(loaded, null, data.MediaInspectorSwapped,
                 data.LeftDockWidth, data.RightDockWidth, isRecovery: true);
             RefreshRecoveryJournal();
+            var repaired = await ReportLoadRepairsAsync(data, path);
             var missing = loaded.Media.Where(m => m.IsMissing).ToArray();
             if (missing.Length > 0) await ShowMissingMediaWarningAsync(missing);
-            SetStatus("Recovered an unsaved project. Use Save As to keep it permanently.");
+            SetStatus("Recovered an unsaved project" + (repaired ? $" ({RepairSummary(data)})" : "") +
+                ". Use Save As to keep it permanently.");
         }
         catch (Exception ex)
         {
