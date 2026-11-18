@@ -266,6 +266,7 @@ public partial class MainWindow : Window
             _stillCache.Clear();
             _timelineMediaCache.Dispose();
             _previewBitmap?.Dispose();
+            _viewerComparison?.Dispose();
         };
     }
 
@@ -786,6 +787,7 @@ public partial class MainWindow : Window
         if (_effectHistoryTimer.IsEnabled) CommitEdit();
         if (SelectedClip() is { IsAudio: true } && _inspector is not null)
             _inspector.Keyframes.ActiveProperty = ClipKeyframeProperty.VolumeDb;
+        OnViewerSelectionChanged();
         UpdateInspector();
     }
 
@@ -1169,7 +1171,7 @@ public partial class MainWindow : Window
 
     private Control BuildViewerPanel()
     {
-        var root = new Grid { RowDefinitions = new RowDefinitions("*,56,44") };
+        var root = new Grid { RowDefinitions = new RowDefinitions("*,44,56,44") };
         _previewBitmap = new WriteableBitmap(
             new PixelSize(FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight),
             new Vector(96, 96), PixelFormats.Bgra8888, AlphaFormat.Opaque);
@@ -1186,6 +1188,11 @@ public partial class MainWindow : Window
         var previewSurface = new Grid { Background = Brush.Parse("#080A0E") };
         previewSurface.Children.Add(_viewerImage);
         previewSurface.Children.Add(_previewPlaceholder);
+        _viewerComparison = new ViewerComparisonOverlay { IsHitTestVisible = false };
+        previewSurface.Children.Add(_viewerComparison);
+        _viewerTransform = new ViewerTransformOverlay { IsHitTestVisible = false };
+        ConfigureViewerTransform();
+        previewSurface.Children.Add(_viewerTransform);
         _maskOverlay = new MaskOverlay();
         ConfigureMaskOverlay();
         previewSurface.Children.Add(_maskOverlay);
@@ -1197,6 +1204,7 @@ public partial class MainWindow : Window
             Background = Brush.Parse("#080A0E"), Margin = new Thickness(12, 12, 12, 0),
             CornerRadius = new CornerRadius(5), ClipToBounds = true, Child = previewSurface
         };
+        var viewerTools = BuildViewerInteractionToolbar();
         var transport = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto,Auto,*"), Margin = new Thickness(12, 9) };
         var back = new Button { Content = "◀", Classes = { "ghost" } }; back.Click += StepBack_Click;
         var play = new Button { Content = "▶", Classes = { "ghost" } }; play.Click += Play_Click;
@@ -1252,8 +1260,13 @@ public partial class MainWindow : Window
         _viewerTimecode = new TextBlock { FontFamily = new FontFamily("Consolas"), FontSize = 13, Foreground = Brush.Parse("#DCE4F2"), Margin = new Thickness(20, 11) };
         _viewerDetail = new TextBlock { Text = "Live composite • dynamic video + audio tracks • 30 FPS", FontSize = 11, Foreground = Brush.Parse("#A6B8D0"), Margin = new Thickness(20, 11) };
         Grid.SetColumn(_viewerDetail, 1); footer.Children.Add(_viewerTimecode); footer.Children.Add(_viewerDetail);
-        Grid.SetRow(transport, 1); Grid.SetRow(footer, 2);
-        root.Children.Add(preview); root.Children.Add(transport); root.Children.Add(footer);
+        Grid.SetRow(viewerTools, 1);
+        Grid.SetRow(transport, 2);
+        Grid.SetRow(footer, 3);
+        root.Children.Add(preview);
+        root.Children.Add(viewerTools);
+        root.Children.Add(transport);
+        root.Children.Add(footer);
         return PanelFrame("viewer", root);
     }
 
@@ -1272,6 +1285,8 @@ public partial class MainWindow : Window
         _seekCancellation?.Cancel();
         _seekBurstActive = false;
         _stillCache.Clear();
+        _viewerDisplayedFrameValid = false;
+        SetViewerPreviewFeedback("Refreshing clip effects…");
 
         _effectRefreshCancellation?.Cancel();
         var cancellation = new CancellationTokenSource();
@@ -1627,7 +1642,7 @@ public partial class MainWindow : Window
 
     private RenderSequence CapturePreviewSequence()
     {
-        var source = TimelineRenderService.Capture(_project);
+        var source = ApplyViewerEffectBypass(TimelineRenderService.Capture(_project));
         if (_proxyMode == ProxyMode.Off) return source;
         var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var media in _project.Media)
@@ -1919,6 +1934,8 @@ public partial class MainWindow : Window
         _viewerImage.IsVisible = true;
         if (_previewPlaceholder is not null) _previewPlaceholder.IsVisible = false;
         _viewerImage.InvalidateVisual();
+        OnViewerFramePresented(frame.TimelineTime,
+            frame.Generation < 0 || _activePlaybackRevision == _revision);
         // Sampling the already-composited display frame avoids spawning
         // an additional FFmpeg decoder for histogram/waveform/vectorscope.
         UpdateVideoScopes(frame);
@@ -1966,6 +1983,7 @@ public partial class MainWindow : Window
     {
         if (_playingRequested || _closing) return;
         RequestRenderCacheSchedule();
+        SetViewerPreviewFeedback("Resolving preview frame…");
         _stillCache.SetCapacity(AdaptivePreviewPolicy.StillCacheFrames());
         if (_project.Clips.Count == 0)
         {
