@@ -53,6 +53,7 @@ public partial class MainWindow : IClipEditHost
             SyncProfessionalTransitionSettings(clip);
             _audioWorkspaceMix?.Sync();
             SyncAudioWorkspaceControls();
+            UpdateViewerTransformOverlay();
         }
         finally { _updatingEffects = false; }
     }
