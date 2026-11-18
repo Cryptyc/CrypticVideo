@@ -1,13 +1,18 @@
 #requires -version 5.1
 <#
 .SYNOPSIS
-    Fetch and package the pinned LGPL-only Windows x64 FFmpeg executables.
+    Fetch and package the pinned GPL Windows x64 FFmpeg executables.
 .DESCRIPTION
     Called by MSBuild after Build/Publish. The pinned upstream archive is cached
     outside version control and verified against its published SHA-256. Only the
     ffmpeg.exe and ffprobe.exe executables are copied to the application, plus
     the upstream license texts, build notices, and license information shipped
     in the binary archive. End users do not need an FFmpeg installation.
+
+    The build is gyan.dev's static "full" build: FFmpeg configured with
+    --enable-gpl --enable-version3, so it includes GPL libraries such as
+    libvidstab (video stabilisation), libx264 and libx265. Its GitHub release
+    is versioned and permanent, unlike rolling nightly builds.
 #>
 [CmdletBinding()]
 param(
@@ -32,10 +37,10 @@ function Get-Sha256Hex([string] $filePath) {
     }
 }
 
-$releaseTag = 'autobuild-2026-11-04-12-51'
-$archiveName = 'ffmpeg-n9.0.2-47-gb204e94e90-win64-lgpl-9.0.zip'
-$expectedHash = 'b0c31bfb357a54131eba431fc2e313157109e457e82d89c9117915892252909c'
-$downloadUrl = "https://github.com/BtbN/FFmpeg-Builds/releases/download/$releaseTag/$archiveName"
+$releaseTag = '9.0.2'
+$archiveName = 'ffmpeg-9.0.2-full_build.zip'
+$expectedHash = '759d0a9831c436a0eb331ad36f236c06cb04aaa0005da46571f0e9d3d9206f6b'
+$downloadUrl = "https://github.com/GyanD/codexffmpeg/releases/download/$releaseTag/$archiveName"
 $version = "$releaseTag / $archiveName / sha256:$expectedHash"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
@@ -70,7 +75,7 @@ if (Test-Path $archivePath) {
 if (-not (Test-Path $archivePath)) {
     $tempArchive = "$archivePath.$([Guid]::NewGuid().ToString('N')).download"
     try {
-        Write-Host "Downloading pinned LGPL FFmpeg $releaseTag (~161 MB, one-time for each build cache)."
+        Write-Host "Downloading pinned GPL FFmpeg $releaseTag (~258 MB, one-time for each build cache)."
         Invoke-WebRequest -Uri $downloadUrl -OutFile $tempArchive -UseBasicParsing
         $actualHash = Get-Sha256Hex $tempArchive
         if ($actualHash -ne $expectedHash) {

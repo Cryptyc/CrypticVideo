@@ -2195,7 +2195,8 @@ enabled clip first. Preparing is a user-initiated operation rather than
 a background task that unexpectedly transcodes hours of media.
 
 The selected FFmpeg executable must include the `vidstabdetect` and
-`vidstabtransform` filters (libvidstab). A missing filter or failed
+`vidstabtransform` filters (libvidstab). The bundled GPL build does; a
+custom FFmpeg set with `CRYPTICVIDEO_FFMPEG_DIR` may not. A missing filter or failed
 analysis is shown as an actionable FFmpeg error; no partial intermediate
 is treated as complete. **Cancel** stops FFmpeg and removes temporary
 files; switching/closing the project cancels active processing.
@@ -5068,3 +5069,30 @@ Custom presets saved with Match sequence keep following the sequence.
 5. Open Delivery with the vertical sequence active. Match sequence is
    selected; queue a job and confirm a 1080 x 1920 output at the sequence's
    frame rate. Switch the active sequence to 1080p and queue again.
+
+## Bundled FFmpeg is the GPL build
+
+The build now bundles gyan.dev's static FFmpeg 9.0.2 "full" build instead
+of the LGPL-only build. It is configured with `--enable-gpl
+--enable-version3`, so it includes the GPL libraries the editor already
+supports but could not use before:
+
+- **Video stabilisation works out of the box.** The LGPL build had no
+  libvidstab, so **Analyse & prepare** always failed with "No such filter:
+  'vidstabdetect'".
+- **x264 and x265 export.** Export lists the encoders FFmpeg actually has,
+  so H.264 (x264), HEVC (x265) and two-pass x264 now appear without any
+  setting. OpenH264 is not in this build; x264 replaces it.
+
+The pinned archive is on a permanent, versioned GitHub release
+(`GyanD/codexffmpeg` tag `9.0.2`) and is checked against its SHA-256. The
+previous pin pointed at a nightly BtbN release that had already been
+deleted, so a clean checkout could no longer download FFmpeg; only
+existing build caches still worked. The download is about 258 MB once per
+build cache (`obj/ffmpeg-cache`).
+
+**Licence:** the bundled `ffmpeg.exe` and `ffprobe.exe` are now GPL v3 or
+later. CrypticVideo runs them as separate processes and does not link
+FFmpeg. The GPL v2 and v3 texts are added to `third_party/ffmpeg/licenses`,
+and `third_party/ffmpeg/NOTICE.md` describes the build and what
+redistribution requires (offering the corresponding source).
