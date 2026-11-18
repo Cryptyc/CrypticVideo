@@ -4859,6 +4859,14 @@ Landscape footage added to a vertical or square sequence defaults to
 **Fit**. Canvas fit is saved in the project (older projects open as Fit),
 is undoable, and preview, background cache and export all honour it.
 
+Wipe, iris and clock transitions run across the part of the clip that is
+on screen. On a Fill clip, or one zoomed or panned past the frame edge, a
+left wipe sweeps the visible frame from edge to edge over its whole
+duration rather than spending most of it on cropped-off picture. Clips that
+sit fully inside the frame (Fit, picture-in-picture) wipe exactly as
+before. The visible area is taken from the clip's position at the middle
+of each transition.
+
 **Auto-reframe on subject.** Select a video clip and click **Auto-reframe
 on subject** under Canvas fit. CrypticVideo switches the clip to Fill and
 writes Position keyframes that keep the subject centred:

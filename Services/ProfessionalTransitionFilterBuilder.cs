@@ -58,28 +58,57 @@ internal static class ProfessionalTransitionFilterBuilder
         return $"if(lte({progress}\\,0)\\,0\\,if(gte({progress}\\,1)\\,1\\,{gradient}))";
     }
 
-    private static string Coordinate(VideoTransitionKind kind) => kind switch
+    /// <summary>Wipe shape in normalised coordinates <paramref name="u"/>/<paramref name="v"/>
+    /// (0-1 across the visible picture).</summary>
+    private static string Coordinate(VideoTransitionKind kind, string u, string v) => kind switch
     {
-        VideoTransitionKind.WipeLeft => "X/W",
-        VideoTransitionKind.WipeRight => "(1-X/W)",
-        VideoTransitionKind.WipeUp => "Y/H",
-        VideoTransitionKind.WipeDown => "(1-Y/H)",
-        VideoTransitionKind.WipeDiagonal => "((X/W+Y/H)/2)",
+        VideoTransitionKind.WipeLeft => u,
+        VideoTransitionKind.WipeRight => $"(1-{u})",
+        VideoTransitionKind.WipeUp => v,
+        VideoTransitionKind.WipeDown => $"(1-{v})",
+        VideoTransitionKind.WipeDiagonal => $"(({u}+{v})/2)",
         VideoTransitionKind.WipeDiagonalReverse =>
-            "(1-(X/W+Y/H)/2)",
+            $"(1-({u}+{v})/2)",
         VideoTransitionKind.IrisOpen =>
-            "(sqrt(pow(X/W-.5\\,2)+pow(Y/H-.5\\,2))*1.41421356237)",
+            $"(sqrt(pow({u}-.5\\,2)+pow({v}-.5\\,2))*1.41421356237)",
         VideoTransitionKind.IrisClose =>
-            "(1-sqrt(pow(X/W-.5\\,2)+pow(Y/H-.5\\,2))*1.41421356237)",
+            $"(1-sqrt(pow({u}-.5\\,2)+pow({v}-.5\\,2))*1.41421356237)",
         VideoTransitionKind.Clockwise =>
-            "(mod(atan2(Y/H-.5\\,X/W-.5)+6.28318530718\\,6.28318530718)/6.28318530718)",
+            $"(mod(atan2({v}-.5\\,{u}-.5)+6.28318530718\\,6.28318530718)/6.28318530718)",
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
+
+    /// <summary>
+    /// Normalise one geq axis over the part of the clip inside the canvas.
+    /// A clip wholly inside the canvas gives plain X/W (or Y/H). A Fill or
+    /// zoomed clip that overflows the canvas wipes across what is visible,
+    /// instead of spending most of the transition on cropped-off picture.
+    /// </summary>
+    private static string VisibleAxis(string pixel, string size, int canvas, double offset)
+    {
+        var left = $"(({canvas}-{size})/2+{N(offset)})";
+        var first = $"max(0\\,-{left})";
+        var last = $"min({size}\\,{canvas}-{left})";
+        return $"(({pixel}-{first})/max(1\\,{last}-{first}))";
+    }
+
+    /// <summary>Clip position (canvas pixels) at the middle of a transition.
+    /// Constant per transition: per-pixel keyframe curves would make geq far slower.</summary>
+    private static (double X, double Y) PositionAt(RenderClip clip, double originalTime,
+        double positionScale)
+    {
+        var local = originalTime - clip.MaskLocalStart;
+        return (ClipKeyframeMath.Evaluate(clip.Effects, clip.Keyframes,
+                    ClipKeyframeProperty.PositionX, local) * positionScale,
+                ClipKeyframeMath.Evaluate(clip.Effects, clip.Keyframes,
+                    ClipKeyframeProperty.PositionY, local) * positionScale);
+    }
 
     /// <summary>Additional clip-local filters applied after ordinary
     /// effects/transforms and before overlay PTS offset. Separate YUV/HDR
     /// and GBR/SDR paths preserve 10-bit working colour where possible.</summary>
-    public static string VideoAlpha(RenderClip clip, bool hdr)
+    public static string VideoAlpha(RenderClip clip, bool hdr,
+        int canvasWidth = 0, int canvasHeight = 0, double positionScale = 1)
     {
         if (!ProfessionalTransitionLibrary.IsWipe(clip.VideoTransition))
             return "";
@@ -89,9 +118,19 @@ internal static class ProfessionalTransitionFilterBuilder
 
         var incoming = Progress(clip, true, "T");
         var outgoing = Progress(clip, false, "T");
-        var coordinate = Coordinate(clip.VideoTransition);
-        var mask = $"({Reveal(coordinate, incoming, clip.VideoTransitionSoftness)})*" +
-                   $"({Reveal(coordinate, $"(1-({outgoing}))", clip.VideoTransitionSoftness)})";
+        var originalLength = clip.TransitionFullDuration > 0
+            ? clip.TransitionFullDuration : clip.Duration;
+        string CoordinateAt(double originalTime)
+        {
+            if (canvasWidth <= 0 || canvasHeight <= 0)
+                return Coordinate(clip.VideoTransition, "X/W", "Y/H");
+            var (x, y) = PositionAt(clip, originalTime, positionScale);
+            return Coordinate(clip.VideoTransition,
+                VisibleAxis("X", "W", canvasWidth, x),
+                VisibleAxis("Y", "H", canvasHeight, y));
+        }
+        var mask = $"({Reveal(CoordinateAt(clip.VideoFadeIn / 2), incoming, clip.VideoTransitionSoftness)})*" +
+                   $"({Reveal(CoordinateAt(originalLength - clip.VideoFadeOut / 2), $"(1-({outgoing}))", clip.VideoTransitionSoftness)})";
 
         // Existing clip masks and keys multiply with the transition alpha,
         // never replace it. YUV planar geq retains 10-bit PQ/HLG precision

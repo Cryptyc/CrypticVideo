@@ -581,7 +581,8 @@ internal static class TimelineRenderService
             var fadeOut = Math.Max(0, clip.VideoFadeOut);
             if (ProfessionalTransitionLibrary.IsProfessional(clip.VideoTransition))
                 output.Append(ProfessionalTransitionFilterBuilder.VideoAlpha(
-                    clip, VideoColourManagement.Hdr(working)));
+                    clip, VideoColourManagement.Hdr(working),
+                    canvasWidth, canvasHeight, scale));
             else if (clip.VideoTransition != VideoTransitionKind.None)
             {
                 // Preview windows cut into transition intervals. At most 3s
