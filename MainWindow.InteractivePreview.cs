@@ -318,6 +318,7 @@ public partial class MainWindow
             _maskOverlay.IsHitTestVisible =
                 !_viewerTransformEnabled && _keyColorPicker?.Active != true &&
                 _maskOverlay.Editable;
+        RefreshViewerComparisonValidity();
     }
 
     private void OnViewerSelectionChanged()
@@ -363,6 +364,11 @@ public partial class MainWindow
 
     private void CaptureViewerSnapshot()
     {
+        if (SelectedClip() is null)
+        {
+            SetStatus("Select a clip before capturing a comparison reference.");
+            return;
+        }
         if (_viewerComparison is null || _previewBitmap is null ||
             !_viewerDisplayedFrameValid || _viewerImage?.IsVisible != true)
         {
@@ -470,7 +476,8 @@ public partial class MainWindow
         _stillCache.Clear();
         _viewerDisplayedFrameValid = false;
         SetViewerPreviewFeedback("Refreshing composite…");
-        QueueStillPreview();
+        if (_playingRequested) PlayCurrentSegment();
+        else QueueStillPreview();
     }
 
     /// <summary>
