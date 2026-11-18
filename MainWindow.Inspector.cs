@@ -21,7 +21,6 @@ public partial class MainWindow : IClipEditHost
         // Feature sections first: the inspector lays them out among its own.
         var sections = new InspectorSections(
             Masks: BuildMaskPanel(),
-            Keying: BuildKeyingPanel(),
             AutoReframe: BuildAutoReframeButton(),
             ColorGrade: BuildColorGradePanel(),
             AdjustmentStrength: BuildAdjustmentStrengthPanel(),
@@ -52,7 +51,6 @@ public partial class MainWindow : IClipEditHost
             SyncColorGradeControls(clip);
             SyncColorWorkspaceControls(clip);
             SyncMaskPanel(clip);
-            SyncKeyingPanel(clip, asset);
             SyncProfessionalTransitionSettings(clip);
             SyncAudioMixerControls();
             SyncAudioWorkspaceControls();

@@ -60,6 +60,14 @@ internal interface IClipEditHost
 
     void CancelStabilization();
 
+    /// <summary>True while the viewer eyedropper waits for a click to sample a key colour.</summary>
+    bool IsPickingKeyColor { get; }
+
+    /// <summary>Arm the viewer eyedropper for the selected clip, or disarm it.</summary>
+    void ToggleKeyColorPicker();
+
+    void CancelKeyColorPicker();
+
     /// <summary>The animated property shown in the inspector changed; the timeline shows the same lane.</summary>
     void KeyframePropertyChanged(ClipKeyframeProperty property);
 }

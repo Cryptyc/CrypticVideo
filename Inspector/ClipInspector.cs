@@ -14,7 +14,6 @@ namespace CrypticVideo.Inspector;
 /// </summary>
 internal sealed record InspectorSections(
     Control Masks,
-    Control Keying,
     Control AutoReframe,
     Control ColorGrade,
     Control AdjustmentStrength,
@@ -26,7 +25,7 @@ internal sealed record InspectorSections(
 
 /// <summary>
 /// The CLIP PROPERTIES column: the selection summary, title editor, effect
-/// stack, stabilisation, time remapping, transform, base effects,
+/// stack, keying, stabilisation, time remapping, transform, base effects,
 /// transitions, audio levels and keyframes, with the feature sections from
 /// <see cref="InspectorSections"/> in between. It reads the
 /// selected clip through <see cref="IClipEditHost"/> and sends every change
@@ -47,6 +46,7 @@ internal sealed class ClipInspector : UserControl
 
     public KeyframePanel Keyframes { get; }
     public StabilizationPanel Stabilization { get; }
+    public KeyingPanel Keying { get; }
 
     public ClipInspector(IClipEditHost host, InspectorSections sections)
     {
@@ -86,7 +86,8 @@ internal sealed class ClipInspector : UserControl
         _effectStack = new EffectStackPanel(host, sections.OpenEffectPresets, sections.ApplyEffect);
         body.Children.Add(_effectStack);
         body.Children.Add(sections.Masks);
-        body.Children.Add(sections.Keying);
+        Keying = new KeyingPanel(host);
+        body.Children.Add(Keying);
         Stabilization = new StabilizationPanel(host);
         body.Children.Add(Stabilization);
         _timeRemap = new TimeRemapPanel(host);
@@ -200,6 +201,7 @@ internal sealed class ClipInspector : UserControl
     {
         _title.Sync(clip?.Title);
         _effectStack.Sync(clip);
+        Keying.Sync(clip);
         Stabilization.Sync(clip);
         _timeRemap.Sync(clip);
         var values = clip?.GetEffectsAt(clip is null ? 0 : EffectSlider.ClipTime(_host.Project, clip));
