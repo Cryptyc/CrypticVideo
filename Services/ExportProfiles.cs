@@ -40,6 +40,21 @@ internal static class ExportProfiles
         new ExportResolution(1080, 1080, "Square 1080 × 1080 · 1:1")
     };
 
+    /// <summary>Resolution placeholder resolved to the sequence canvas when a job is queued.</summary>
+    public static readonly ExportResolution MatchSequence = new(0, 0, "Match sequence");
+
+    /// <summary>Follows the active sequence's resolution and frame rate.</summary>
+    public static readonly ExportProfile MatchSequenceProfile = new("sequence", "Match sequence",
+        "The active sequence's resolution and frame rate; bitrate scales with its pixel rate.",
+        0, 0, 10000, 192, ExportVideoCodec.H264);
+
+    /// <summary>H.264 bitrate for a canvas: about 0.16 bits per pixel, so 1080p30 is 10 Mbps.</summary>
+    public static int SuggestedBitrateKbps(SequenceSettings settings)
+    {
+        var kbps = settings.Width * (double)settings.Height * settings.FrameRate.Value * .16 / 1000;
+        return (int)Math.Clamp(Math.Round(kbps / 500) * 500, 2000, 120000);
+    }
+
     public static readonly IReadOnlyList<ExportProfile> BuiltIn = new[]
     {
         new ExportProfile("review", "Quick review · 720p",

@@ -42,7 +42,12 @@ internal sealed partial class DeliveryWindow : Window
     private readonly List<DeliveryJob> _jobs = new();
     private readonly List<string> _log = new();
     private readonly ComboBox _preset = new();
-    private readonly List<ExportProfile> _profiles = ExportProfiles.BuiltIn.ToList();
+    private readonly List<ExportProfile> _profiles =
+        ExportProfiles.BuiltIn.Prepend(ExportProfiles.MatchSequenceProfile).ToList();
+    /// <summary>"Match sequence" first, then the fixed delivery sizes.</summary>
+    private static readonly IReadOnlyList<ExportResolution> Resolutions =
+        ExportProfiles.Resolutions.Prepend(ExportProfiles.MatchSequence).ToArray();
+    private readonly Func<SequenceSettings> _sequenceSettings;
     private readonly List<ExportProfile> _userProfiles = new();
     private readonly ComboBox _resolution = new();
     private readonly ComboBox _codec = new();
@@ -92,9 +97,10 @@ internal sealed partial class DeliveryWindow : Window
         "CrypticVideo", "delivery-history.json");
 
     public DeliveryWindow(Func<(RenderSequence Sequence, string Name)> snapshot,
-        ExportEncodingPreference defaultEncoding)
+        Func<SequenceSettings> sequenceSettings, ExportEncodingPreference defaultEncoding)
     {
         _snapshot = snapshot;
+        _sequenceSettings = sequenceSettings;
         _encodingPreference = defaultEncoding;
         Title = "Delivery — CrypticVideo";
         Width = 900;
@@ -105,9 +111,11 @@ internal sealed partial class DeliveryWindow : Window
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
 
         LoadUserPresets();
+        // Non-16:9 sequences start on Match sequence; 16:9 keeps Web / YouTube.
+        var initialProfile = Math.Abs(sequenceSettings().AspectRatio - 16 / 9.0) > .01 ? 0 : 2;
         _preset.ItemsSource = _profiles;
-        _preset.SelectedIndex = 1;
-        _resolution.ItemsSource = ExportProfiles.Resolutions;
+        _preset.SelectedIndex = initialProfile;
+        _resolution.ItemsSource = Resolutions;
         _codec.ItemsSource = new[] { "H.264 / AVC", "H.265 / HEVC" };
         _audioBitrate.ItemsSource = new[] { "128 kbps AAC", "192 kbps AAC",
             "256 kbps AAC", "320 kbps AAC" };
@@ -115,7 +123,7 @@ internal sealed partial class DeliveryWindow : Window
         {
             if (_preset.SelectedItem is ExportProfile profile) ApplyPreset(profile);
         };
-        ApplyPreset(_profiles[1]);
+        ApplyPreset(_profiles[initialProfile]);
         _mode.ItemsSource = new[] { "Automatic (GPU then software)", "GPU only",
             "Software only" };
         _mode.SelectedIndex = defaultEncoding == ExportEncodingPreference.SoftwareOnly
@@ -385,9 +393,12 @@ internal sealed partial class DeliveryWindow : Window
             var (sequence, name) = _snapshot();
             if (sequence.DurationSeconds <= 0)
                 throw new InvalidOperationException("The active sequence is empty.");
-            var profile = _preset.SelectedItem as ExportProfile ?? _profiles[1];
-            var resolution = ExportProfiles.Resolutions[Math.Clamp(
-                _resolution.SelectedIndex, 0, ExportProfiles.Resolutions.Count - 1)];
+            var profile = _preset.SelectedItem as ExportProfile ?? _profiles[2];
+            var resolution = Resolutions[Math.Clamp(
+                _resolution.SelectedIndex, 0, Resolutions.Count - 1)];
+            if (resolution == ExportProfiles.MatchSequence)
+                resolution = new ExportResolution(sequence.Settings.Width,
+                    sequence.Settings.Height, sequence.Settings.Summary);
             var bitrate = ParseVideoBitrate();
             var format = SelectedProfessionalFormat();
             var extension = ProfessionalRenderService.Extension(format);
@@ -549,10 +560,13 @@ internal sealed partial class DeliveryWindow : Window
 
     private void ApplyPreset(ExportProfile profile)
     {
-        _resolution.SelectedIndex = ExportProfiles.Resolutions.ToList().FindIndex(
+        _resolution.SelectedIndex = Resolutions.ToList().FindIndex(
             r => r.Width == profile.Width && r.Height == profile.Height);
         _codec.SelectedIndex = (int)profile.Codec;
-        _videoBitrate.Text = (profile.VideoBitrateKbps / 1000.0)
+        var bitrate = profile == ExportProfiles.MatchSequenceProfile
+            ? ExportProfiles.SuggestedBitrateKbps(_sequenceSettings())
+            : profile.VideoBitrateKbps;
+        _videoBitrate.Text = (bitrate / 1000.0)
             .ToString("0.###", CultureInfo.CurrentCulture);
         _audioBitrate.SelectedIndex = profile.AudioBitrateKbps switch
         {
@@ -588,8 +602,8 @@ internal sealed partial class DeliveryWindow : Window
             var label = _presetName.Text?.Trim() ?? "";
             if (label.Length is < 1 or > 50)
                 throw new ArgumentException("Enter a preset name (1–50 characters).");
-            var resolution = ExportProfiles.Resolutions[Math.Clamp(
-                _resolution.SelectedIndex, 0, ExportProfiles.Resolutions.Count - 1)];
+            var resolution = Resolutions[Math.Clamp(
+                _resolution.SelectedIndex, 0, Resolutions.Count - 1)];
             var profile = new ExportProfile(Guid.NewGuid().ToString("N"), label,
                 "User-defined delivery settings.", resolution.Width,
                 resolution.Height, ParseVideoBitrate(), SelectedAudioBitrate(),
@@ -620,8 +634,7 @@ internal sealed partial class DeliveryWindow : Window
             foreach (var p in items.Take(30))
             {
                 if (p is null || string.IsNullOrWhiteSpace(p.Label) ||
-                    !ExportProfiles.Resolutions.Any(r =>
-                        r.Width == p.Width && r.Height == p.Height) ||
+                    !Resolutions.Any(r => r.Width == p.Width && r.Height == p.Height) ||
                     p.VideoBitrateKbps is < 500 or > 120000 ||
                     p.AudioBitrateKbps is < 64 or > 320 ||
                     !Enum.IsDefined(p.Codec) ||

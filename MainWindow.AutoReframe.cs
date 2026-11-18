@@ -122,7 +122,7 @@ public partial class MainWindow
             BeginEdit();
             clip.Fit = CanvasFit.Fill;
             var keys = WriteReframeKeys(clip, subjectAt, sourceWidth * fillScale,
-                sourceHeight * fillScale, spaceWidth, spaceHeight);
+                sourceHeight * fillScale, spaceWidth, spaceHeight, _project.FrameRate);
             CommitEdit();
             QueueEffectRefresh(clip);
             SetStatus($"Reframed {clip.Name} on {source} with {keys} position keys" +
@@ -206,8 +206,8 @@ public partial class MainWindow
     /// it to Position keys that keep the subject centred without exposing the
     /// canvas edges. Axes without pan room are left untouched.
     /// </summary>
-    private int WriteReframeKeys(TimelineClip clip, Func<double, (double X, double Y)> subjectAt,
-        double fillWidth, double fillHeight, double spaceWidth, double spaceHeight)
+    private static int WriteReframeKeys(TimelineClip clip, Func<double, (double X, double Y)> subjectAt,
+        double fillWidth, double fillHeight, double spaceWidth, double spaceHeight, double frameRate)
     {
         var duration = clip.Duration;
         var count = Math.Max(2, (int)Math.Ceiling(duration / ReframeSampleSeconds) + 1);
@@ -243,7 +243,7 @@ public partial class MainWindow
             (panX && k.Property == ClipKeyframeProperty.PositionX) ||
             (panY && k.Property == ClipKeyframeProperty.PositionY));
         var keys = MaskMotionTracker.Simplify(samples, ReframeKeyLimit)
-            .DistinctBy(p => (long)Math.Round(p.Time * _project.FrameRate)).ToArray();
+            .DistinctBy(p => (long)Math.Round(p.Time * frameRate)).ToArray();
         if (panX) clip.PositionX = keys[0].X * spaceWidth;
         if (panY) clip.PositionY = keys[0].Y * spaceHeight;
         foreach (var key in keys)

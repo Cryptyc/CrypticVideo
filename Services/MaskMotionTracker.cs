@@ -104,6 +104,11 @@ internal static class MaskMotionTracker
         // displaced by up to one sample, but coordinates must not jump.
         var currentX = Math.Clamp((int)Math.Round(anchor.X * FrameWidth), 15, FrameWidth - 16);
         var currentY = Math.Clamp((int)Math.Round(anchor.Y * FrameHeight), 12, FrameHeight - 13);
+        // Sub-pixel position. The template is cut at the rounded position,
+        // but motion accumulates fractionally; otherwise slow movement
+        // (around a pixel per sample) is systematically under-tracked.
+        double startX = currentX, startY = currentY;
+        double positionX = currentX, positionY = currentY;
         var points = new List<MaskTrackPoint> {
             new(playhead, anchor.X, anchor.Y)
         };
@@ -127,6 +132,20 @@ internal static class MaskMotionTracker
             token.ThrowIfCancellationRequested();
             var nextIndex = index + delta;
             var next = frames[nextIndex];
+            var template = previous;
+            var originX = currentX;
+            var originY = currentY;
+            int Difference(int nx, int ny)
+            {
+                if (nx < 15 || nx >= FrameWidth - 15 || ny < 12 || ny >= FrameHeight - 12)
+                    return int.MaxValue;
+                var sum = 0;
+                for (var sy = -10; sy <= 10; sy += 2)
+                for (var sx = -14; sx <= 14; sx += 2)
+                    sum += Math.Abs(template[(originY + sy) * FrameWidth + originX + sx] -
+                        next[(ny + sy) * FrameWidth + nx + sx]);
+                return sum;
+            }
             var best = double.PositiveInfinity;
             var bx = currentX;
             var by = currentY;
@@ -137,14 +156,8 @@ internal static class MaskMotionTracker
             {
                 var nx = currentX + dx;
                 var ny = currentY + dy;
-                if (nx < 15 || nx >= FrameWidth - 15 ||
-                    ny < 12 || ny >= FrameHeight - 12) continue;
-                var difference = 0;
-                for (var sy = -10; sy <= 10; sy += 2)
-                for (var sx = -14; sx <= 14; sx += 2)
-                    difference += Math.Abs(previous[(currentY + sy) * FrameWidth + currentX + sx] -
-                        next[(ny + sy) * FrameWidth + nx + sx]);
-                if (difference >= best) continue;
+                var difference = Difference(nx, ny);
+                if (difference == int.MaxValue || difference >= best) continue;
                 best = difference;
                 bx = nx; by = ny;
             }
@@ -152,22 +165,33 @@ internal static class MaskMotionTracker
             // generating wildly incorrect tracking coordinates.
             if (best / 165.0 > 43)
                 break;
-            currentX = bx;
-            currentY = by;
+            positionX += bx - currentX + SubPixel(Difference(bx - 1, by), best, Difference(bx + 1, by));
+            positionY += by - currentY + SubPixel(Difference(bx, by - 1), best, Difference(bx, by + 1));
+            currentX = Math.Clamp((int)Math.Round(positionX), 15, FrameWidth - 16);
+            currentY = Math.Clamp((int)Math.Round(positionY), 12, FrameHeight - 13);
             index = nextIndex;
             var t = Math.Min(from + index / (double)SamplesPerSecond, playhead);
             if (!backwards) t = Math.Max(from + index / (double)SamplesPerSecond, playhead);
             points.Add(new MaskTrackPoint(t,
-                Math.Clamp(anchor.X + (currentX - Math.Clamp((int)Math.Round(anchor.X * FrameWidth),
-                    15, FrameWidth - 16)) / (double)FrameWidth, 0, 1),
-                Math.Clamp(anchor.Y + (currentY - Math.Clamp((int)Math.Round(anchor.Y * FrameHeight),
-                    12, FrameHeight - 13)) / (double)FrameHeight, 0, 1)));
+                Math.Clamp(anchor.X + (positionX - startX) / FrameWidth, 0, 1),
+                Math.Clamp(anchor.Y + (positionY - startY) / FrameHeight, 0, 1)));
             previous = next;
         }
         if (points.Count < 2)
             throw new InvalidOperationException(
                 "Tracking lost the selected detail immediately. Move the mask over a textured subject.");
         return Simplify(points, 120);
+    }
+
+    /// <summary>
+    /// Equiangular line fit of the SAD minimum and its two neighbours; the
+    /// standard sub-pixel estimator for absolute-difference costs.
+    /// </summary>
+    private static double SubPixel(int before, double centre, int after)
+    {
+        if (before == int.MaxValue || after == int.MaxValue) return 0;
+        var rise = Math.Max(before, after) - centre;
+        return rise <= 0 ? 0 : Math.Clamp((before - after) / (2 * rise), -.5, .5);
     }
 
     /// <summary>Bound the complexity of serialized tracks and FFmpeg expressions.</summary>

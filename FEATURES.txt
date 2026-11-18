@@ -4671,8 +4671,8 @@ header shows the active settings, for example `1080 × 1920 · 29.97 fps DF`.
   new frame grid in a single undoable edit. Adjacent clips stay touching and
   source in-points are unchanged. Settings are part of the undo history.
 - **Canvas:** preview, background render cache and export composite on a
-  canvas with the sequence aspect ratio. Clips are fitted (centred) inside
-  it as before; use Zoom/Position to fill or reframe. The 16:9 viewer shows
+  canvas with the sequence aspect ratio. Each clip is sized to it by its
+  **Canvas fit** (Fit, Fill or Stretch; see below). The 16:9 viewer shows
   other aspect ratios with black bars, and the mask overlay, key-colour
   picker and colour scopes use only the canvas area.
 - **Titles** rasterize at the sequence aspect ratio with the short side at
@@ -4832,3 +4832,76 @@ grading, opacity, masks and transitions continue to work.
    replace this Windows integration verification.
 
 No automated build checks, CI or GitHub Actions workflows were added.
+
+## Sequence follow-ups: frame-level zoom, canvas fit, auto-reframe, Match sequence delivery
+
+**Timeline zoom for high frame rates.** Zoom ranges from 8 to 2000 pixels
+per second (33 px per frame at 60 fps). Mouse-wheel zoom keeps the time
+under the pointer fixed; the toolbar buttons and keys keep the playhead
+fixed (or the viewport centre when the playhead is off screen). Each step
+is 1.25x. Commands (rebindable in Keyboard Shortcuts): **Zoom in** (`+`),
+**Zoom out** (`-`) and **Zoom to frames** (`Ctrl+Alt+Z`, 24 px per frame).
+Close in, the ruler switches to frame ticks with timecode labels in the
+sequence's own timebase, drop-frame included. Very long timelines are
+limited so the control stays within its maximum width.
+
+**Canvas fit (per clip).** The VIDEO TRANSFORM section of the inspector has
+a **Canvas fit** picker:
+
+- **Fit** shows the whole picture, with bars where the shapes differ. This
+  is how every clip rendered before and stays the default for 16:9 work.
+- **Fill** covers the canvas and crops the overflow. Position X/Y pans the
+  crop, and Zoom applies on top of it.
+- **Stretch** distorts the picture to exactly the canvas size.
+
+Landscape footage added to a vertical or square sequence defaults to
+**Fill**. Stills, graphics, audio and every other combination default to
+**Fit**. Canvas fit is saved in the project (older projects open as Fit),
+is undoable, and preview, background cache and export all honour it.
+
+**Auto-reframe on subject.** Select a video clip and click **Auto-reframe
+on subject** under Canvas fit. CrypticVideo switches the clip to Fill and
+writes Position keyframes that keep the subject centred:
+
+- To choose the subject, add a mask over it first (Masks panel). If that
+  mask already has a track, the track is reused. Otherwise the local motion
+  tracker follows it forward and backward from the playhead, in passes of
+  up to 20 seconds, so longer clips are covered. Without a mask, the frame
+  centre at the playhead is tracked.
+- The path is smoothed (a 1.2-second moving average) so it moves like a
+  camera operator, not a jittery lock. It is then reduced to at most 120
+  keys, which you can edit afterwards.
+- Positions are clamped so the canvas edges never show. Near the edges of
+  the source the subject is held as close to centre as possible.
+- Only axes with room to pan get keys. For example, landscape-in-vertical
+  pans horizontally only.
+- Click the button again to cancel. Ctrl+Z undoes the whole reframe.
+
+The tracker now measures sub-pixel motion, which also makes mask tracking
+more accurate for slow movement. Clip rotation is not compensated. If the
+subject's own texture changes heavily (screens, flicker, spinning objects),
+the track can lag; re-track from a later playhead or adjust keys by hand.
+
+**Match sequence delivery preset.** The Delivery workspace has a **Match
+sequence** preset and resolution entry. It resolves to the active
+sequence's size and frame rate when a job is queued. Its bitrate scales
+with the pixel rate (about 10 Mbps for 1080p30, 20 Mbps for 1080p60).
+Delivery first opens on Match sequence when the active sequence is not 16:9.
+Custom presets saved with Match sequence keep following the sequence.
+
+### Sequence follow-ups manual regression checklist (Windows)
+
+1. In a 60 fps sequence, press `Ctrl+Alt+Z`: the ruler shows frame ticks
+   and timecode labels. Wheel-zoom over a clip edge and check that the edge
+   stays under the pointer. Press `+`/`-` with the playhead on screen and
+   check that it stays put.
+2. Create a 1080 x 1920 sequence and add 16:9 footage. The inspector reads
+   **Fill**, the viewer has no bars, and dragging Position X pans the crop.
+   Switch to Fit and Stretch, then undo/redo. Save, reopen and export.
+3. Add a logo PNG to the vertical sequence: it stays **Fit**.
+4. Draw a mask over a moving person and click **Auto-reframe on subject**.
+   Play it back: the person stays near centre with no black edges. Undo
+   and redo, and try Cancel on a clip longer than 20 seconds.
+5. Open Delivery with the vertical sequence active. Match sequence is
+   selected; queue a job and confirm a 1080 x 1920 output at the sequence's
+   frame rate. Switch the active sequence to 1080p and queue again.

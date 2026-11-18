@@ -2404,7 +2404,7 @@ public partial class MainWindow : Window
         _deliveryWindow ??= new DeliveryWindow(
             () => (TimelineRenderService.Capture(_project,
                 requirePreparedStabilization: true), _project.ProjectName),
-            _editorSettings.ExportEncoding);
+            () => _project.SequenceSettings, _editorSettings.ExportEncoding);
         if (!_deliveryWindow.IsVisible) _deliveryWindow.Show(this);
         _deliveryWindow.Activate();
         SetStatus("Delivery workspace opened. Queue exports and keep editing.");
