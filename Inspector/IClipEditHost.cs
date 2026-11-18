@@ -68,6 +68,14 @@ internal interface IClipEditHost
 
     void CancelKeyColorPicker();
 
+    /// <summary>
+    /// Change one track's mixer strip as part of a coalesced undo step. Every
+    /// console showing the mix is updated, and playback picks it up.
+    /// </summary>
+    void ChangeTrackMix(int track, Func<AudioTrackSettings, AudioTrackSettings> edit);
+
+    void ChangeMasterMix(Func<MasterAudioSettings, MasterAudioSettings> edit);
+
     /// <summary>The animated property shown in the inspector changed; the timeline shows the same lane.</summary>
     void KeyframePropertyChanged(ClipKeyframeProperty property);
 }

@@ -24,7 +24,6 @@ public partial class MainWindow : IClipEditHost
             AutoReframe: BuildAutoReframeButton(),
             AdjustmentStrength: BuildAdjustmentStrengthPanel(),
             TransitionSettings: BuildProfessionalTransitionSettings(),
-            AudioMixer: BuildAudioMixerPanel(),
             ApplyVideoTransition: SelectTransitionInInspector,
             OpenEffectPresets: () => EffectPresets_Click(null, new RoutedEventArgs()),
             ApplyEffect: ApplyTimelineEffect);
@@ -50,7 +49,7 @@ public partial class MainWindow : IClipEditHost
             SyncColorWorkspaceControls(clip);
             SyncMaskPanel(clip);
             SyncProfessionalTransitionSettings(clip);
-            SyncAudioMixerControls();
+            _audioWorkspaceMix?.Sync();
             SyncAudioWorkspaceControls();
         }
         finally { _updatingEffects = false; }

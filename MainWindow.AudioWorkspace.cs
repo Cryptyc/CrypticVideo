@@ -4,6 +4,7 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using CrypticVideo.Controls;
+using CrypticVideo.Inspector;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
@@ -118,9 +119,9 @@ public partial class MainWindow
             Orientation = Orientation.Horizontal, Spacing = 5,
             Children =
             {
-                TrackSwitch(track, "M", s => s.Mute,
+                WorkspaceMix.TrackSwitch(track, "M", s => s.Mute,
                     (s, v) => s with { Mute = v }),
-                TrackSwitch(track, "S", s => s.Solo,
+                WorkspaceMix.TrackSwitch(track, "S", s => s.Solo,
                     (s, v) => s with { Solo = v })
             }
         };
@@ -195,9 +196,9 @@ public partial class MainWindow
             TextAlignment = TextAlignment.Center,
             Foreground = Brush.Parse("#D4E9FE")
         });
-        body.Children.Add(MasterSlider("Gain", -24, 12, "dB",
+        body.Children.Add(WorkspaceMix.MasterSlider("Gain", -24, 12, "dB",
             s => s.GainDb, (s, v) => s with { GainDb = v }));
-        body.Children.Add(MasterSwitch("Limiter",
+        body.Children.Add(WorkspaceMix.MasterSwitch("Limiter",
             s => s.LimiterEnabled,
             (s, v) => s with { LimiterEnabled = v }));
         body.Children.Add(new TextBlock
@@ -205,9 +206,9 @@ public partial class MainWindow
             Text = "Post-master peak", FontSize = 10,
             Foreground = Brush.Parse("#B8CCE5")
         });
-        body.Children.Add(MeterRow("L", out _audioWorkspacePeakLeft,
+        body.Children.Add(MixerControls.MeterRow("L", out _audioWorkspacePeakLeft,
             out _audioMeterLeft));
-        body.Children.Add(MeterRow("R", out _audioWorkspacePeakRight,
+        body.Children.Add(MixerControls.MeterRow("R", out _audioWorkspacePeakRight,
             out _audioMeterRight));
         return new Border
         {
@@ -311,18 +312,18 @@ public partial class MainWindow
 
         body.Children.Add(SectionTitle("DIALOGUE → MUSIC DUCKING"));
         var musicTrack = _project.FirstAudioTrack;
-        body.Children.Add(TrackSwitch(musicTrack, "Duck against another audio track",
+        body.Children.Add(WorkspaceMix.TrackSwitch(musicTrack, "Duck against another audio track",
             s => s.DuckingEnabled, (s, enabled) => s with
             {
                 DuckingEnabled = enabled
             }));
-        body.Children.Add(TrackSlider(musicTrack, "Threshold", -60, -6, "dB",
+        body.Children.Add(WorkspaceMix.TrackSlider(musicTrack, "Threshold", -60, -6, "dB",
             s => s.DuckThresholdDb, (s, v) => s with { DuckThresholdDb = v }));
-        body.Children.Add(TrackSlider(musicTrack, "Ratio", 1, 20, ":1",
+        body.Children.Add(WorkspaceMix.TrackSlider(musicTrack, "Ratio", 1, 20, ":1",
             s => s.DuckRatio, (s, v) => s with { DuckRatio = v }));
-        body.Children.Add(TrackSlider(musicTrack, "Attack", 1, 1000, "ms",
+        body.Children.Add(WorkspaceMix.TrackSlider(musicTrack, "Attack", 1, 1000, "ms",
             s => s.DuckAttackMs, (s, v) => s with { DuckAttackMs = v }));
-        body.Children.Add(TrackSlider(musicTrack, "Release", 20, 3000, "ms",
+        body.Children.Add(WorkspaceMix.TrackSlider(musicTrack, "Release", 20, 3000, "ms",
             s => s.DuckReleaseMs, (s, v) => s with { DuckReleaseMs = v }));
         body.Children.Add(new TextBlock
         {
@@ -334,14 +335,14 @@ public partial class MainWindow
         });
 
         body.Children.Add(SectionTitle("MASTER LOUDNESS NORMALIZATION"));
-        body.Children.Add(MasterSwitch("Enable EBU R128 normalization",
+        body.Children.Add(WorkspaceMix.MasterSwitch("Enable EBU R128 normalization",
             s => s.LoudnessNormalizeEnabled, (s, enabled) => s with
             {
                 LoudnessNormalizeEnabled = enabled
             }));
-        body.Children.Add(MasterSlider("Target", -30, -8, "LUFS",
+        body.Children.Add(WorkspaceMix.MasterSlider("Target", -30, -8, "LUFS",
             s => s.TargetLufs, (s, v) => s with { TargetLufs = v }));
-        body.Children.Add(MasterSlider("True peak", -9, -.1, "dBTP",
+        body.Children.Add(WorkspaceMix.MasterSlider("True peak", -9, -.1, "dBTP",
             s => s.TruePeakDb, (s, v) => s with { TruePeakDb = v }));
         body.Children.Add(new TextBlock
         {

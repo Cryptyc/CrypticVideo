@@ -3620,19 +3620,25 @@ It is now a set of controls in `Inspector/`:
 - `ColorGradePanel` owns primary colour correction: the look preset,
   enable and reset, and the exposure, contrast, saturation, vibrance,
   gamma, temperature, tint, shadows and highlights sliders.
+- `AudioMixerPanel` owns the inspector's mixer: a strip per track and the
+  master bus with its output meters. Its switches and sliders come from
+  `MixerControls`, which the audio workspace's console uses too; each
+  console has its own set, rebuilt with it when tracks change. Every mix
+  change, including the timeline's mute and solo, still goes through one
+  path in the editor (`MainWindow.AudioMix.cs`) so all of them agree.
 - `IClipEditHost` is all the inspector needs from the editor: the selected
   clip, the undo calls (begin, coalesce, commit), preview refresh, status,
-  seeking, pausing playback, the stabilisation job and the key colour
-  eyedropper.
+  seeking, pausing playback, the stabilisation job, the key colour
+  eyedropper and changes to the mix.
 
-Feature sections built elsewhere (masks, the audio mixer) are passed in and
-keep their own code; the next step is to move them behind the same
-interface one at a time. The title editor, effect stack, time remapping,
-stabilisation, keying and colour grading have moved so far:
+Masks are the last feature section built elsewhere and passed in. The
+title editor, effect stack, time remapping, stabilisation, keying, colour
+grading and audio mixer have moved:
 `MainWindow.MotionGraphics.cs`, `MainWindow.StackEffects.cs`,
 `MainWindow.TimeRemapping.cs` and `MainWindow.ColorGrading.cs` are gone,
-`MainWindow.Stabilization.cs` holds only the preparation job, and
-`MainWindow.Keying.cs` only the eyedropper. `MainWindow.axaml.cs` is about 650 lines shorter,
+`MainWindow.Stabilization.cs` holds only the preparation job,
+`MainWindow.Keying.cs` only the eyedropper, and the old `AudioMixerPanel.cs`
+partial is now `MainWindow.AudioMix.cs` with only the shared mix changes. `MainWindow.axaml.cs` is about 650 lines shorter,
 and 36 of the inspector's control fields are gone from the main window.
 
 Nothing changes for users. Verified with a throwaway headless harness that
@@ -3670,7 +3676,18 @@ eyedropper, a real sample from the source frame, cancelling the eyedropper
 when the selection changes, locked tracks, and hiding the section for audio
 and titles. For colour grading it covers the look presets, every slider
 (and switching the look to Custom), enable, a look keeping the grade
-disabled, reset and its undo, locked tracks, and hiding for audio.
+disabled, reset and its undo, locked tracks, and hiding for audio. For the
+mixer it covers every track and master control, the inspector and the audio
+console showing each other's changes, a fader shifting an automated lane's
+envelope, undo, exclusive ducking, the ducking switch only on audio tracks,
+adding and undoing a track, and the output meters.
+
+Fixed while moving the mixer: undoing **Add audio track** (or any edit that
+removes a track) could empty the timeline. Undo restores the shorter track
+list first, then the clips; each restored clip refreshed the inspector,
+whose mixer still had a slider for the removed track. Reading that track
+threw, which stopped the undo halfway with no clips restored. Mixer strips
+for a track that no longer exists now wait for the rebuild that follows.
 
 ## Project Consolidation & Archiving
 

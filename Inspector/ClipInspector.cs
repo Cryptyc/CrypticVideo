@@ -17,7 +17,6 @@ internal sealed record InspectorSections(
     Control AutoReframe,
     Control AdjustmentStrength,
     Control TransitionSettings,
-    Control AudioMixer,
     Action<TimelineClip, int> ApplyVideoTransition,
     Action OpenEffectPresets,
     Func<TimelineClip, TimelineEffectDefinition, bool> ApplyEffect);
@@ -25,8 +24,8 @@ internal sealed record InspectorSections(
 /// <summary>
 /// The CLIP PROPERTIES column: the selection summary, title editor, effect
 /// stack, keying, stabilisation, time remapping, transform, base effects,
-/// colour grading, transitions, audio levels and keyframes, with the feature
-/// sections from <see cref="InspectorSections"/> in between. It reads the
+/// colour grading, transitions, audio levels, the audio mixer and keyframes,
+/// with the feature sections from <see cref="InspectorSections"/> in between. It reads the
 /// selected clip through <see cref="IClipEditHost"/> and sends every change
 /// back through it, so edits are undoable like any other.
 /// </summary>
@@ -47,6 +46,7 @@ internal sealed class ClipInspector : UserControl
     public KeyframePanel Keyframes { get; }
     public StabilizationPanel Stabilization { get; }
     public KeyingPanel Keying { get; }
+    public AudioMixerPanel AudioMixer { get; }
 
     public ClipInspector(IClipEditHost host, InspectorSections sections)
     {
@@ -145,7 +145,8 @@ internal sealed class ClipInspector : UserControl
         _audioSection.Children.Add(_audioFadeOut = Slider("Audio fade out", 0, 3, 0, "s",
             (c, v) => SetAudioFade(c, false, v)));
         body.Children.Add(_audioSection);
-        body.Children.Add(sections.AudioMixer);
+        AudioMixer = new AudioMixerPanel(host);
+        body.Children.Add(AudioMixer);
 
         Keyframes = new KeyframePanel(host);
         body.Children.Add(Keyframes);
@@ -206,6 +207,7 @@ internal sealed class ClipInspector : UserControl
         Stabilization.Sync(clip);
         _timeRemap.Sync(clip);
         _colorGrade.Sync(clip);
+        AudioMixer.Sync();
         var values = clip?.GetEffectsAt(clip is null ? 0 : EffectSlider.ClipTime(_host.Project, clip));
         _rotation.Show(values?.RotationDegrees ?? 0);
         _zoom.Show(values?.Zoom ?? 1);

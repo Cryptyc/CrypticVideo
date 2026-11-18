@@ -17,7 +17,7 @@ public partial class MainWindow
     private void RebuildTrackDependentPanels()
     {
         if (_panels.Count == 0) return;
-        _audioMixerSync.Clear();
+        _audioWorkspaceMix = null;
         _audioChannelStrips.Clear();
         _selectedAudioTrack = Math.Clamp(_selectedAudioTrack,
             0, _project.Tracks.Count - 1);
