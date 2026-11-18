@@ -5172,3 +5172,80 @@ later. CrypticVideo runs them as separate processes and does not link
 FFmpeg. The GPL v2 and v3 texts are added to `third_party/ffmpeg/licenses`,
 and `third_party/ffmpeg/NOTICE.md` describes the build and what
 redistribution requires (offering the corresponding source).
+
+
+## Unified Editor UI & Clip Effects Readability
+
+The editor uses a cohesive high-contrast, dark navy/slate visual system
+for Fluent UI controls and code-created workspaces. Shared design
+tokens live in `Controls/EditorTheme.cs`, with matching global control
+defaults in `App.axaml`. The same surfaces, text hierarchy, accent
+colour and focus borders are used throughout docked and detached panels.
+
+### Clip Effects inspector
+- The docked right-hand editor column starts at 360px instead of
+  290px. Detached Clip Effects windows open at 560px wide and 740px
+  high, with enough minimum width for labels and numeric inputs.
+- A persistent header with a labelled Reset all action sits above the
+  scrolling properties. Reset all still uses the existing undo system.
+- A readable selection card shows clip name, media/clip type, track,
+  position, duration and locked/read-only vs editable status.
+- A **Show** selector switches between All sections, Effects & looks,
+  Motion & transforms, Audio and Keyframes. This only filters what is
+  visible; it does not change underlying model settings.
+- Effects, colour controls, transitions, transforms, masks, keying,
+  stabilisation, speed, audio and animation live in consistent
+  collapsible cards. The effect stack starts open; less frequently
+  used sections start collapsed. Expanded state survives selection
+  refresh because section instances are not recreated.
+- Long labels wrap rather than disappearing into cramped single lines.
+  Numeric entries, units, reset actions and slider controls use
+  consistent sizing and greater contrast.
+
+### Effect stack and browser
+- The effect stack shows a visible filter count, an Add filter action,
+  the selected effect's description, and a clearer empty state.
+- Each effect has a readable two-line header with a visible
+  Enabled/Bypassed switch and separate move, duplicate and remove
+  controls. The parameters themselves expand/collapse independently.
+- Effect parameter expansion is remembered by stable effect instance
+  ID when the stack refreshes. A first newly added effect is opened
+  by default; bypassing, reordering and duplicating work unchanged.
+- The Effects Browser uses matching descriptive cards, category
+  labels, and a visible Drag indicator; double-click-to-add remains.
+- Preset and professional transition library windows use the same
+  surface colours and text contrast as the main editor.
+
+### Visual system and compatibility
+- Buttons, list items, text and numeric fields, ComboBoxes, checkboxes,
+  sliders, tab headers and focus/disabled states share high-contrast
+  styling. Keyboard focus and disabled state remain distinguishable.
+- Editor panel headers now have consistent backgrounds and explicit
+  Detach actions; the timeline and workspace chrome use compatible
+  surfaces and typography.
+- No rendering, effect computation, video data, undo history,
+  serialization, playback, or export algorithms were altered.
+  Existing project files and workspace layouts remain compatible.
+- No CI/workflows or automated build checks are added.
+
+### Suggested Windows UI regression checks
+1. Dock and detach Clip Effects on a 1080p screen and smaller window.
+   Check readable long clip names, disabled/locked indicators, scroll
+   behaviour, and that input fields do not overlap Reset or the cards.
+2. Switch between All, Effects, Motion, Audio and Keyframes on an
+   ordinary video, linked video/audio pair, audio-only clip,
+   adjustment layer and title. Make sure only applicable sections
+   appear and that applying effects still uses the original undo/redo.
+3. Add 6+ effects, expand and collapse their parameter sections,
+   reorder/bypass/remove/duplicate filters and change the selected
+   clip. Confirm expansion preferences survive a normal refresh and
+   no slider resets are written during UI synchronization.
+4. Open the Effects Browser, drag filters to a clip and double-click
+   an effect. Verify search/category cards, text contrast and previews.
+5. Check preset/transition dialogs and detached Viewer/Media/Audio
+   panels for matching colours and no unreadable disabled controls.
+6. Open a project with many masks, keyframes, and effects, then
+   resize the application. Inspect headers, clipping, focus states,
+   scrolling and status text at common Windows display scales.
+7. Verify project saving/loading, playback, preview and FFmpeg export
+   remain unchanged. No automated build was run as part of this PR.
