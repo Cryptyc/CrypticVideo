@@ -16,7 +16,7 @@ internal static class TimeRemapFilterBuilder
 {
     private static string N(double v) => v.ToString("0.######", CultureInfo.InvariantCulture);
 
-    public static (double Seek, double Length) InputSpan(RenderClip clip, int fps)
+    public static (double Seek, double Length) InputSpan(RenderClip clip, double fps)
     {
         if (clip.IsStillImage || !clip.TimeRemap.Enabled)
             return (clip.SourceIn, clip.Duration);
@@ -28,16 +28,19 @@ internal static class TimeRemapFilterBuilder
         return (seek, Math.Max(.1, max - seek + pad));
     }
 
-    public static string Video(RenderClip clip, int fps)
+    public static string Video(RenderClip clip, SequenceFrameRate frameRate)
     {
         var duration = N(clip.Duration);
-        var rate = Math.Max(1, fps);
+        // FFmpeg receives the exact rational rate (e.g. 30000/1001); the
+        // decimal value is only used for frame-length arithmetic.
+        var rate = frameRate.Ffmpeg;
+        var fpsValue = Math.Max(1, frameRate.Value);
         if (!clip.TimeRemap.Enabled)
             return $"trim=duration={duration},setpts=PTS-STARTPTS,fps={rate},";
         var timeMap = clip.TimeRemap;
         var (minimum, maximum) = timeMap.SourceRange(
             clip.SourceIn, clip.Duration);
-        var (seek, _) = InputSpan(clip, rate);
+        var (seek, _) = InputSpan(clip, fpsValue);
         var start = Math.Max(0, minimum - seek);
         if (timeMap.Freeze)
         {
@@ -49,17 +52,17 @@ internal static class TimeRemapFilterBuilder
             // two-frame jump before the held image.
             return $"trim=start={N(start)},select=eq(n\\,0),setpts=PTS-STARTPTS," +
                 $"tpad=stop_mode=clone:" +
-                $"stop_duration={N(clip.Duration + 2.0 / rate)}," +
+                $"stop_duration={N(clip.Duration + 2.0 / fpsValue)}," +
                 $"fps={rate},trim=duration={duration},setpts=PTS-STARTPTS,";
         }
 
         var travel = maximum - minimum;
-        var sourcePad = 2.0 / rate;
+        var sourcePad = 2.0 / fpsValue;
         var filter = new StringBuilder();
         // Reverse must start on the LAST frame within the selected range,
         // not a decoder padding frame just beyond its upper boundary.
         var selectedSpan = timeMap.Reverse
-            ? Math.Max(1.0 / rate, travel) : travel + sourcePad;
+            ? Math.Max(1.0 / fpsValue, travel) : travel + sourcePad;
         filter.Append($"trim=start={N(start)}:duration={N(selectedSpan)},");
         if (timeMap.Reverse)
             filter.Append("setpts=PTS-STARTPTS,reverse,setpts=PTS-STARTPTS,");
@@ -124,7 +127,7 @@ internal static class TimeRemapFilterBuilder
         return Branch(0, times.Length - 1);
     }
 
-    public static string Audio(RenderClip clip, int fps)
+    public static string Audio(RenderClip clip, double fps)
     {
         if (!clip.TimeRemap.Enabled)
             return $"atrim=duration={N(clip.Duration)},asetpts=PTS-STARTPTS,";

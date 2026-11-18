@@ -203,7 +203,7 @@ internal static class TimelinePreviewGraph
             });
         }
 
-        return new RenderSequence(clips, duration, sequence.FramesPerSecond,
+        return new RenderSequence(clips, duration, sequence.Settings,
             sequence.AudioTracks, sequence.MasterAudio,
             sequence.AudioAutomationStart + start, sequence.Tracks,
             sequence.ColourSettings);

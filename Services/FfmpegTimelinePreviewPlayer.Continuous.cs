@@ -26,7 +26,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     private async Task PlayContinuouslyAsync(RenderSequence sequence, double start,
         PreviewDecodeMode mode, int generation, CancellationToken token)
     {
-        var origin = Math.Round(start * Fps) / Fps;
+        var origin = Math.Round(start * sequence.FramesPerSecond) / sequence.FramesPerSecond;
         Channel<PreviewFrame> NewVideoQueue() =>
             Channel.CreateBounded<PreviewFrame>(
                 new BoundedChannelOptions(AdaptivePreviewPolicy.VideoQueueFrames())
@@ -287,7 +287,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         {
             var position = start;
             while (!token.IsCancellationRequested &&
-                   position < sequence.DurationSeconds - .25 / Fps)
+                   position < sequence.DurationSeconds - .25 / sequence.FramesPerSecond)
             {
                 // Cached tiles are frame-accurate, lossless FFV1. Prefer
                 // them to rebuilding FFmpeg's full multi-input effect graph.
@@ -298,13 +298,13 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 {
                     var frames = Math.Min(segment.FrameCount - frameOffset,
                         Math.Max(1, (int)Math.Ceiling(
-                            (sequence.DurationSeconds - position) * Fps - .0001)));
+                            (sequence.DurationSeconds - position) * sequence.FramesPerSecond - .0001)));
                     var played = await ProduceCachedFramesAsync(cache,
                         segment, frameOffset, position, frames, generation,
                         writer, token);
                     if (played > 0)
-                        position = Math.Round((position + played / (double)Fps)
-                            * Fps) / Fps;
+                        position = Math.Round((position + played / (double)sequence.FramesPerSecond)
+                            * sequence.FramesPerSecond) / sequence.FramesPerSecond;
                     if (played == frames) continue;
                     // Any usable prefix was already sent to the audio-clock
                     // queue; pick up at exactly the next uncached frame.
@@ -318,7 +318,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 var window = TimelinePreviewGraph.Slice(sequence, position,
                     windowSeconds);
                 var expectedFrames = Math.Max(1,
-                    (int)Math.Ceiling(window.DurationSeconds * Fps - .0001));
+                    (int)Math.Ceiling(window.DurationSeconds * sequence.FramesPerSecond - .0001));
                 var frameIndex = 0;
                 var cuda = mode == PreviewDecodeMode.Auto &&
                     GpuCompositingSupport.CanTry(window);
@@ -345,8 +345,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     {
                         var attempt = currentIndex == 0 ? window :
                             TimelinePreviewGraph.Slice(window,
-                                currentIndex / (double)Fps,
-                                window.DurationSeconds - currentIndex / (double)Fps);
+                                currentIndex / (double)sequence.FramesPerSecond,
+                                window.DurationSeconds - currentIndex / (double)sequence.FramesPerSecond);
                         // Build a stream-specific graph before assigning
                         // FFmpeg input indices. Audio-only sources never
                         // start decoders in the video worker.
@@ -403,7 +403,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                 }
                                 await writer.WriteAsync(new PreviewFrame(
                                     generation, pixels,
-                                    position + frameIndex / (double)Fps), token);
+                                    position + frameIndex / (double)sequence.FramesPerSecond), token);
                                 queued = true;
                                 frameIndex++;
                             }
@@ -457,7 +457,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         Delete(script);
                     }
                 }
-                position = Math.Round((position + window.DurationSeconds) * Fps) / Fps;
+                position = Math.Round((position + window.DurationSeconds) * sequence.FramesPerSecond) / sequence.FramesPerSecond;
             }
             writer.TryComplete();
         }
@@ -487,7 +487,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             var primeBytes = (int)(bytesPerSecond * AudioPrimeSeconds);
             var maxBufferedBytes = (int)(bytesPerSecond * AudioLookAheadSeconds);
             while (!token.IsCancellationRequested &&
-                   position < sequence.DurationSeconds - .25 / Fps)
+                   position < sequence.DurationSeconds - .25 / sequence.FramesPerSecond)
             {
                 var window = TimelinePreviewGraph.Slice(sequence, position);
                 var end = position + window.DurationSeconds;
@@ -565,7 +565,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     stderr = null;
                     script = null;
                 }
-                position = Math.Round(end * Fps) / Fps;
+                position = Math.Round(end * sequence.FramesPerSecond) / sequence.FramesPerSecond;
             }
             primed.TrySetResult(pcm.BufferedBytes > 0);
         }

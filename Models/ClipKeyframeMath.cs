@@ -50,7 +50,7 @@ internal static class ClipKeyframeMath
     public static IReadOnlyList<ClipKeyframe> CropAndRebase(
         ClipEffects initial, IEnumerable<ClipKeyframe> original,
         ClipKeyframeProperty property, double from, double to,
-        int frameRate = 30)
+        double frameRate = 30)
     {
         var points = original.Where(k => k.Property == property)
             .OrderBy(k => k.Time).ToArray();

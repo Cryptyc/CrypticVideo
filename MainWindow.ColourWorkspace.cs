@@ -501,8 +501,20 @@ public partial class MainWindow
                 return;
         }
         _lastScopeFrame = current;
-        _videoScopes.Update(ColorScopeAnalyzer.Analyze(frame.Pixels,
-            FfmpegMediaService.PreviewWidth,
-            FfmpegMediaService.PreviewHeight));
+        // Analyse only the sequence canvas, not letterbox/pillarbox bars.
+        const int frameWidth = FfmpegMediaService.PreviewWidth;
+        const int frameHeight = FfmpegMediaService.PreviewHeight;
+        var (width, height) = _project.SequenceSettings.FitWithin(frameWidth, frameHeight);
+        var pixels = frame.Pixels;
+        if (width != frameWidth || height != frameHeight)
+        {
+            var left = (frameWidth - width) / 2;
+            var top = (frameHeight - height) / 2;
+            pixels = new byte[width * height * 4];
+            for (var row = 0; row < height; row++)
+                Buffer.BlockCopy(frame.Pixels, ((top + row) * frameWidth + left) * 4,
+                    pixels, row * width * 4, width * 4);
+        }
+        _videoScopes.Update(ColorScopeAnalyzer.Analyze(pixels, width, height));
     }
 }

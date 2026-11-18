@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal static class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 20;
+    public const int CurrentVersion = 21;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -82,6 +82,7 @@ internal static class ProjectFileService
                 Id = seq.Id, Name = seq.Name,
                 PlayheadSeconds = seq.PlayheadSeconds,
                 ZoomPixelsPerSecond = seq.ZoomPixelsPerSecond,
+                Settings = seq.Settings,
                 LockedTracks = seq.LockedTracks.ToArray(),
                 Tracks = seq.Tracks.ToList(),
                 Markers = seq.Markers.ToList(),
@@ -275,6 +276,9 @@ internal static class ProjectFileService
                     Id = entry.Id, Name = entry.Name,
                     PlayheadSeconds = entry.PlayheadSeconds,
                     ZoomPixelsPerSecond = entry.ZoomPixelsPerSecond,
+                    // Every project before v21 used a fixed 1920x1080 30 fps canvas.
+                    Settings = data.Version >= 21 && entry.Settings is not null
+                        ? entry.Settings : SequenceSettings.Default,
                     LockedTracks = entry.LockedTracks.ToArray(),
                     AudioTracks = entry.AudioTracks.ToArray(),
                     Tracks = data.Version >= 10
@@ -356,7 +360,7 @@ internal static class ProjectFileService
 
     private static void Validate(ProjectFile data)
     {
-        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 18 or 19 or CurrentVersion))
+        if (data.Version is not (1 or 2 or 3 or 4 or 5 or 6 or 7 or 8 or 9 or 10 or 11 or 12 or 13 or 14 or 15 or 16 or 17 or 18 or 19 or 20 or CurrentVersion))
             throw new InvalidDataException($"Unsupported project version {data.Version}; expected 1–{CurrentVersion}.");
         if (data.Media is null || data.Clips is null)
             throw new InvalidDataException("Project media or timeline data is missing.");
@@ -378,6 +382,7 @@ internal static class ProjectFileService
                              StringComparer.Ordinal).Count() != seq.MulticamGroups.Count)) ||
                     !ValidNonnegative(seq.PlayheadSeconds) ||
                     !InRange(seq.ZoomPixelsPerSecond, 8, 100) ||
+                    (data.Version >= 21 && !SequenceSettings.IsValid(seq.Settings)) ||
                     seq.LockedTracks is null || seq.AudioTracks is null ||
                     (data.Version < 10
                         ? seq.LockedTracks.Length != 5 || seq.AudioTracks.Count != 5
@@ -642,7 +647,8 @@ internal static class ProjectFileService
                     !double.IsFinite(keyframe.Time) ||
                     keyframe.Time < 0 || keyframe.Time > clip.Duration + 1e-6 ||
                     !double.IsFinite(keyframe.Value) || !permitted ||
-                    !unique.Add((keyframe.Property, (long)Math.Round(keyframe.Time * 30))))
+                    // 240 buckets/s separates distinct frames at every supported rate (≤60 fps).
+                    !unique.Add((keyframe.Property, (long)Math.Round(keyframe.Time * 240))))
                     throw new InvalidDataException("Invalid or duplicate clip keyframe.");
             }
         }
@@ -769,6 +775,7 @@ internal sealed class SequenceEntry
     public string Name { get; set; } = "";
     public double PlayheadSeconds { get; set; }
     public double ZoomPixelsPerSecond { get; set; } = 24;
+    public SequenceSettings? Settings { get; set; }
     public bool[] LockedTracks { get; set; } = new bool[5];
     public List<TimelineTrack> Tracks { get; set; } = TimelineTrack.Defaults();
     public List<TimelineMarker> Markers { get; set; } = new();

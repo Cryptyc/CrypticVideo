@@ -12,7 +12,7 @@ internal static class CaptionAdvancedService
         bool IsError = false);
 
     public static IReadOnlyList<CaptionWordTiming> EstimateWords(
-        string captionText, double duration, int fps)
+        string captionText, double duration, double fps)
     {
         var tokens = Regex.Matches(captionText, @"\S+")
             .Select(m => m.Value).ToArray();

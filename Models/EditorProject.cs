@@ -447,7 +447,7 @@ public sealed class TimelineClip
     /// <summary>Moves one point without crossing another keyframe of the
     /// same property; preserves outgoing easing and the other properties.</summary>
     public ClipKeyframe MoveKeyframe(ClipKeyframe point, double newTime, double newValue,
-        int framesPerSecond = 30)
+        double framesPerSecond = 30)
     {
         if (!Keyframes.Contains(point)) return point;
         var neighbours = Keyframes.Where(k => k.Property == point.Property &&
@@ -609,6 +609,8 @@ public sealed class EditorSequence
     public List<MulticamGroup> MulticamGroups { get; } = new();
     public double PlayheadSeconds { get; set; }
     public double ZoomPixelsPerSecond { get; set; } = 24;
+    /// <summary>Canvas resolution and timebase (project format v21).</summary>
+    public SequenceSettings Settings { get; set; } = SequenceSettings.Default;
     public List<TimelineTrack> Tracks { get; set; } = TimelineTrack.Defaults();
     public int VideoTrackCount => Tracks.Count(t => t.Kind == TimelineTrackKind.Video);
     public bool[] LockedTracks { get; set; } = new bool[5];
@@ -644,14 +646,17 @@ public sealed class EditorProject
         _activeSequenceId = first.Id;
     }
 
-    public EditorSequence CreateSequence(string name)
+    public EditorSequence CreateSequence(string name, SequenceSettings? settings = null)
     {
         if (Sequences.Count >= 128)
             throw new InvalidOperationException("A project supports at most 128 sequences.");
         name = name.Trim();
         if (name.Length is < 1 or > 128)
             throw new ArgumentException("Sequence names must be 1–128 characters.", nameof(name));
-        var sequence = new EditorSequence { Name = name };
+        settings ??= ActiveSequence.Settings;
+        if (!SequenceSettings.IsValid(settings))
+            throw new ArgumentException("Invalid sequence resolution or frame rate.", nameof(settings));
+        var sequence = new EditorSequence { Name = name, Settings = settings };
         Sequences.Add(sequence);
         return sequence;
     }
@@ -766,7 +771,13 @@ public sealed class EditorProject
         get => ActiveSequence.ZoomPixelsPerSecond;
         set => ActiveSequence.ZoomPixelsPerSecond = value;
     }
-    public int FrameRate => 30;
+    /// <summary>Active sequence frame rate in frames per second (may be fractional).</summary>
+    public double FrameRate => ActiveSequence.Settings.FrameRate.Value;
+    public SequenceSettings SequenceSettings
+    {
+        get => ActiveSequence.Settings;
+        set => ActiveSequence.Settings = value;
+    }
     public string ProjectName { get; set; } = "Untitled Project";
     public ColourManagementSettings ColourSettings { get; set; } = new();
     public bool[] LockedTracks
