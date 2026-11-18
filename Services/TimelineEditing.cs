@@ -284,15 +284,16 @@ internal static class TimelineEditing
         IEnumerable<string> excludedIds, double pixelsPerSecond, double? otherEdge = null,
         bool enabled = true, bool includePlayhead = true,
         bool snapClips = true, bool snapMarkers = true,
-        int thresholdPixels = 9)
+        int thresholdPixels = 9, bool snapBeats = false)
         => SnapDetailed(project, proposed, excludedIds, pixelsPerSecond, otherEdge,
-            enabled, includePlayhead, snapClips, snapMarkers, thresholdPixels).Time;
+            enabled, includePlayhead, snapClips, snapMarkers, thresholdPixels,
+            snapBeats).Time;
 
     public static (double Time, double? Target, string Kind) SnapDetailed(
         EditorProject project, double proposed, IEnumerable<string> excludedIds,
         double pixelsPerSecond, double? otherEdge = null, bool enabled = true,
         bool includePlayhead = true, bool snapClips = true,
-        bool snapMarkers = true, int thresholdPixels = 9)
+        bool snapMarkers = true, int thresholdPixels = 9, bool snapBeats = false)
     {
         if (!enabled) return (proposed, null, "");
         var excluded = excludedIds.ToHashSet(StringComparer.Ordinal);
@@ -309,6 +310,12 @@ internal static class TimelineEditing
         if (includePlayhead) anchors.Add((project.PlayheadSeconds, "Playhead"));
         if (snapMarkers)
             anchors.AddRange(project.Markers.Select(m => (m.Time, "Marker")));
+        if (snapBeats)
+            foreach (var (time, beat) in MusicBeatGridTools.Beats(project))
+                if (Math.Abs(time - proposed) <= threshold ||
+                    (otherEdge is { } far &&
+                     Math.Abs(time - far) <= threshold))
+                    anchors.Add((time, beat.Downbeat ? "Downbeat" : "Beat"));
         if (snapClips)
             foreach (var clip in project.Clips)
             {
