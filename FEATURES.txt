@@ -5774,7 +5774,7 @@ allows timeline selections while it remains open.
 2. Choose **Analyse music / refresh beat markers**. The existing bundled
    FFmpeg executable decodes mono PCM at 8 kHz (first 10 minutes maximum).
    The analysis uses Hann-window FFT spectral flux with transient detection,
-   tempo autocorrelation, sub-hop tempo refinement and repeated onset phase
+   continuous-time BPM pulse coherence and repeated onset phase
    fitting to estimate musical pulses.
 3. Beat guide lines appear on the timeline. **Gold** ticks mark estimated
    downbeats (accent-based groups of four); thinner **teal** ticks mark other
