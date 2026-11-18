@@ -17,10 +17,17 @@ public partial class MainWindow
 {
     private sealed record SequenceSettingsResult(string Name, SequenceSettings Settings);
 
-    private void UpdateSequenceSettingsLabel()
+    /// <summary>Toolbar summary and viewer overlays for the active canvas.</summary>
+    private void UpdateSequenceSettingsDisplay()
     {
-        if (SequenceSettingsLabel is null) return;
         var settings = _project.SequenceSettings;
+        if (_maskOverlay is not null)
+        {
+            _maskOverlay.CanvasAspect = settings.AspectRatio;
+            _maskOverlay.InvalidateVisual();
+        }
+        if (_keyColorPicker is not null) _keyColorPicker.CanvasAspect = settings.AspectRatio;
+        if (SequenceSettingsLabel is null) return;
         SequenceSettingsLabel.Text = $"{settings.Width} × {settings.Height}   ·   " +
             settings.FrameRate.Label + (settings.UsesDropFrame ? " DF" : "");
     }
@@ -96,7 +103,7 @@ public partial class MainWindow
         _stillCache.Clear();
         _lastScopeFrame = -1;
         _videoScopes?.Reset();
-        UpdateSequenceSettingsLabel();
+        UpdateSequenceSettingsDisplay();
         Timeline.Refresh();
         UpdateTimecode();
         UpdateInspector();

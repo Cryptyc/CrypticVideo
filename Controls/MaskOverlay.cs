@@ -20,6 +20,8 @@ public sealed class MaskOverlay : Control
     private double _initialX, _initialY, _initialWidth, _initialHeight;
 
     public ClipMask? Mask { get; private set; }
+    /// <summary>Width/height of the active sequence canvas.</summary>
+    public double CanvasAspect { get; set; } = ViewerCanvas.FrameAspect;
     public double ClipTime { get; private set; }
     public bool Editable { get; private set; }
     public event Action? EditStarted;
@@ -37,13 +39,7 @@ public sealed class MaskOverlay : Control
         InvalidateVisual();
     }
 
-    private Rect ImageArea()
-    {
-        var width = Math.Min(Bounds.Width, Bounds.Height * 16.0 / 9);
-        var height = width * 9 / 16;
-        return new Rect((Bounds.Width - width) / 2,
-            (Bounds.Height - height) / 2, width, height);
-    }
+    private Rect ImageArea() => ViewerCanvas.Area(Bounds.Size, CanvasAspect);
 
     private Rect MaskArea(Rect frame, double x, double y, double width, double height) =>
         new(frame.X + (x - width / 2) * frame.Width,

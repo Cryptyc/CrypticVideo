@@ -1883,7 +1883,7 @@ not sample-accurate synchronized editing playback.
   fallback for video-only playback. Audio/video synchronisation is still
   subject to device-driver latency and FFmpeg decode stalls.
 - D3D11VA hardware decoding is optional. Software filters, GPU-to-CPU frame
-  transfers, fixed 30fps preview cadence and basic wall-clock/PCM playback
+  transfers, sequence-rate preview cadence and basic wall-clock/PCM playback
   do **not** guarantee frame-perfect A/V sync or low-latency 4K scrubbing.
 - The media importer requires a usable finite duration and local files.
 - Scrubbing starts a new short-lived FFmpeg process after a debounce; a long-
@@ -4650,3 +4650,61 @@ on tracks beneath it, instead of changing every individual source.
 
 The Windows/Avalonia build and FFmpeg integration tests must be run
 locally before merging.
+
+## Sequence Settings: resolution, aspect ratio and frame rate (project format v21)
+
+Every sequence now has its own canvas and timebase. Click **Settings…**
+beside the sequence picker (or **+ New** for a new sequence). The timeline
+header shows the active settings, for example `1080 × 1920 · 29.97 fps DF`.
+
+- **Resolution:** presets for 720p, 1080p, UHD 4K, DCI 4K, vertical 9:16,
+  portrait 4:5, square 1:1 and 4:3, or a custom even size from 128 to 8192
+  pixels. **Match source media** uses the selected Media Bin video (or the
+  first video clip in the sequence), correcting phone rotation metadata.
+- **Frame rate:** 23.976, 24, 25, 29.97, 30, 50, 59.94 and 60 fps. NTSC
+  rates are stored exactly (24000/1001, 30000/1001, 60000/1001) and passed
+  to FFmpeg as rationals, so long timelines do not drift.
+- **Drop-frame timecode:** available for 29.97 and 59.94. The viewer and
+  timeline show `HH:MM:SS;FF`, and **Go to timecode** accepts it (labels that
+  drop-frame skips, such as `00:01:00;00`, are rejected).
+- **Changing frame rate** snaps clip edges, markers and the playhead to the
+  new frame grid in a single undoable edit. Adjacent clips stay touching and
+  source in-points are unchanged. Settings are part of the undo history.
+- **Canvas:** preview, background render cache and export composite on a
+  canvas with the sequence aspect ratio. Clips are fitted (centred) inside
+  it as before; use Zoom/Position to fill or reframe. The 16:9 viewer shows
+  other aspect ratios with black bars, and the mask overlay, key-colour
+  picker and colour scopes use only the canvas area.
+- **Titles** rasterize at the sequence aspect ratio with the short side at
+  1080 px, so font sizes keep their meaning; top, lower-third, caption and
+  centred layouts anchor to the real canvas edges. 16:9 titles are unchanged.
+- **Nested sequences** render on their own canvas and frame rate and are
+  fitted into the parent like any other source.
+- **Export** offers `Sequence · W × H` when the sequence size is not a
+  standard preset, and defaults to it when the sequence is not 16:9.
+  Exporting to a different aspect ratio letterboxes or pillarboxes the whole
+  canvas. Output frame rate always follows the sequence.
+
+Projects from v1–v20 open as 1920 × 1080 at 30 fps, matching their original
+fixed timeline. New sequences inherit the active sequence's settings, and
+AI-assisted rough-cut sequences inherit their source sequence's settings.
+The live preview still decodes into a 960 × 540 frame buffer.
+
+### Sequence settings manual regression checklist (Windows)
+
+1. Open a v20 project: the header reads `1920 × 1080 · 30 fps`, and preview,
+   timecode and export match the previous build. Save it as v21 and reopen.
+2. Create a 1080 × 1920, 29.97 fps drop-frame sequence. Step across the
+   one-minute mark: the timecode jumps from `00:00:59;29` to `00:01:00;02`.
+   Go to `00:10:00;00` and confirm `00:01:00;00` is rejected.
+3. Add 16:9 footage, a lower-third title and a caption. Verify pillarboxing
+   in the viewer, that titles sit at the bottom of the vertical canvas, and
+   that the masks overlay and key-colour picker line up with the canvas.
+4. Export with the default `Sequence` resolution and with 1080p. Check the
+   output with ffprobe: 1080×1920 at 30000/1001, then 1920×1080 pillarboxed.
+5. Change a populated 30 fps sequence to 25 fps, then undo/redo. Confirm
+   clips stay adjacent, markers move to whole frames and nothing overlaps.
+6. Nest a square 25 fps sequence in a 1080p 24 fps parent; preview, scrub
+   and export it. Repeat with the background render cache enabled.
+7. Play 23.976, 50 and 59.94 fps sequences with audio for 60+ seconds and
+   compare A/V sync and frame stepping with the exported file.

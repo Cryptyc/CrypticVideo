@@ -46,8 +46,8 @@ internal sealed class ExportWindow : Window
     private bool _finished;
     public string? ExportedPath { get; private set; }
 
-    private static readonly IReadOnlyList<ExportResolution> Resolutions =
-        ExportProfiles.Resolutions;
+    // Standard presets plus the sequence's own canvas when it is not a preset.
+    private readonly IReadOnlyList<ExportResolution> Resolutions;
     private static readonly int[] AudioBitrates = { 128, 192, 256, 320 };
     private static readonly string[] Modes =
     {
@@ -68,6 +68,12 @@ internal sealed class ExportWindow : Window
     {
         _sequence = sequence;
         _projectName = projectName;
+        var canvas = sequence.Settings;
+        Resolutions = ExportProfiles.Resolutions.Any(r =>
+                r.Width == canvas.Width && r.Height == canvas.Height)
+            ? ExportProfiles.Resolutions
+            : ExportProfiles.Resolutions.Prepend(new ExportResolution(canvas.Width,
+                canvas.Height, $"Sequence · {canvas.Width} × {canvas.Height}")).ToArray();
         Title = "Export Video — CrypticVideo";
         Width = 620;
         Height = 740;
@@ -319,6 +325,12 @@ internal sealed class ExportWindow : Window
             _renderCancellation?.Cancel();
         };
         ApplyProfile(ExportProfiles.BuiltIn[1]);
+        // A non-16:9 sequence (vertical, square, 4:3...) defaults to its own
+        // canvas rather than a letterboxed 1080p frame.
+        var chosen = Resolutions[Math.Clamp(_resolution.SelectedIndex, 0, Resolutions.Count - 1)];
+        if (Math.Abs(chosen.Width / (double)chosen.Height - canvas.AspectRatio) > .001)
+            _resolution.SelectedIndex = Resolutions.ToList().FindIndex(r =>
+                r.Width == canvas.Width && r.Height == canvas.Height);
         UpdateColourOutputHint();
     }
 
