@@ -127,6 +127,7 @@ internal sealed class EffectSlider : UserControl
             else
                 ValueChanged?.Invoke(clamped); // Explicit same-value commit.
             _entry.Text = Format(_slider.Value);
+            _lastSubmittedText = _entry.Text;
         }
         void CommitEntry()
         {
