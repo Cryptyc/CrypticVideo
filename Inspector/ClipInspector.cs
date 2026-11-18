@@ -339,12 +339,12 @@ internal sealed class ClipInspector : UserControl
         _colorGrade.Sync(clip);
         AudioMixer.Sync();
         var values = clip?.GetEffectsAt(clip is null ? 0 : EffectSlider.ClipTime(_host.Project, clip));
-        _rotation.Show(values?.RotationDegrees ?? 0);
-        _zoom.Show(values?.Zoom ?? 1);
-        _positionX.Show(values?.PositionX ?? 0);
-        _positionY.Show(values?.PositionY ?? 0);
-        _volume.Show(values?.VolumeDb ?? 0);
-        _opacity.Show(clip?.Opacity ?? 1);
+        _rotation.Show(values?.RotationDegrees ?? 0, clip?.Id);
+        _zoom.Show(values?.Zoom ?? 1, clip?.Id);
+        _positionX.Show(values?.PositionX ?? 0, clip?.Id);
+        _positionY.Show(values?.PositionY ?? 0, clip?.Id);
+        _volume.Show(values?.VolumeDb ?? 0, clip?.Id);
+        _opacity.Show(clip?.Opacity ?? 1, clip?.Id);
         // Draggable transition handles can exceed the old fixed 3-second
         // preset range, so the property sliders must show their real value.
         var maxFade = Math.Max(3, clip?.Duration ?? 3);
@@ -352,10 +352,10 @@ internal sealed class ClipInspector : UserControl
         _videoFadeOut.Maximum = maxFade;
         _audioFadeIn.Maximum = maxFade;
         _audioFadeOut.Maximum = maxFade;
-        _videoFadeIn.Show(clip?.VideoFadeIn ?? 0);
-        _videoFadeOut.Show(clip?.VideoFadeOut ?? 0);
-        _audioFadeIn.Show(clip?.AudioFadeIn ?? 0);
-        _audioFadeOut.Show(clip?.AudioFadeOut ?? 0);
+        _videoFadeIn.Show(clip?.VideoFadeIn ?? 0, clip?.Id);
+        _videoFadeOut.Show(clip?.VideoFadeOut ?? 0, clip?.Id);
+        _audioFadeIn.Show(clip?.AudioFadeIn ?? 0, clip?.Id);
+        _audioFadeOut.Show(clip?.AudioFadeOut ?? 0, clip?.Id);
         _effectPreset.SelectedIndex = (int)(clip?.EffectPreset ?? ClipEffectPreset.None);
         _canvasFit.SelectedIndex = (int)(clip?.Fit ?? CanvasFit.Fit);
         _videoTransition.SelectedIndex = (int)(clip?.VideoTransition ?? VideoTransitionKind.None);
