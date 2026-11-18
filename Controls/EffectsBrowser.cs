@@ -25,7 +25,7 @@ internal sealed class EffectsBrowser : UserControl
     {
         var search = new TextBox
         {
-            Watermark = "Find effects or transitions…",
+            Watermark = "Search effects by name or category…",
             Margin = new Thickness(11, 10, 11, 5),
             FontSize = 12
         };
@@ -36,8 +36,8 @@ internal sealed class EffectsBrowser : UserControl
             Text = "Drag effects onto a clip, or double-click to add. " +
                    "Drop again to stack multiple independent instances.",
             TextWrapping = TextWrapping.Wrap,
-            Foreground = Brush.Parse("#94A5BE"),
-            FontSize = 11,
+            Foreground = EditorTheme.Secondary,
+            FontSize = 11, LineHeight = 16,
             Margin = new Thickness(12, 5)
         };
 
@@ -54,7 +54,7 @@ internal sealed class EffectsBrowser : UserControl
                    "or reorder each instance in Clip Properties.",
             TextWrapping = TextWrapping.Wrap,
             FontSize = 10,
-            Foreground = Brush.Parse("#A4B7D0"),
+            Foreground = EditorTheme.Secondary,
             Margin = new Thickness(12, 6, 12, 11)
         };
 
@@ -89,20 +89,15 @@ internal sealed class EffectsBrowser : UserControl
             {
                 Text = "No matching effects.",
                 Margin = new Thickness(8),
-                Foreground = Brush.Parse("#AFC2D8")
+                Foreground = EditorTheme.Secondary
             });
             return;
         }
         foreach (var category in matches.GroupBy(effect => effect.Category))
         {
-            _items.Children.Add(new TextBlock
-            {
-                Text = category.Key,
-                FontSize = 10,
-                FontWeight = FontWeight.Bold,
-                Foreground = Brush.Parse("#8CA7D7"),
-                Margin = new Thickness(6, 11, 6, 1)
-            });
+            var categoryTitle = EditorTheme.SectionLabel(category.Key);
+            categoryTitle.Margin = new Thickness(6, 12, 6, 2);
+            _items.Children.Add(categoryTitle);
             foreach (var effect in category)
                 _items.Children.Add(CreateItem(effect));
         }
@@ -112,29 +107,30 @@ internal sealed class EffectsBrowser : UserControl
     {
         var title = new TextBlock
         {
-            Text = "✥  " + effect.Name,
-            Foreground = Brush.Parse("#DCE4F2"),
-            FontSize = 12,
-            FontWeight = FontWeight.SemiBold
-        };
-        var description = new TextBlock
-        {
-            Text = effect.Description,
-            FontSize = 10,
-            Foreground = Brush.Parse("#A9BCD6"),
+            Text = effect.Name,
+            Foreground = EditorTheme.Text,
+            FontSize = 13,
+            FontWeight = FontWeight.SemiBold,
             TextWrapping = TextWrapping.Wrap
         };
-        var row = new Border
+        var description = EditorTheme.Help(effect.Description);
+        var heading = new Grid
         {
-            Background = Brush.Parse("#252F41"),
-            BorderBrush = Brush.Parse("#40506A"),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(5),
-            Padding = new Thickness(10, 8),
-            Margin = new Thickness(2, 1),
-            Child = new StackPanel { Spacing = 4, Children = { title, description } },
-            Cursor = new Cursor(StandardCursorType.Hand)
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            ColumnSpacing = 8
         };
+        heading.Children.Add(title);
+        var hint = EditorTheme.Badge("DRAG", emphasized: false);
+        Grid.SetColumn(hint, 1);
+        heading.Children.Add(hint);
+        var itemContent = new StackPanel
+        {
+            Spacing = 6,
+            Children = { heading, description }
+        };
+        var row = EditorTheme.Card(itemContent);
+        row.Margin = new Thickness(2, 2);
+        row.Cursor = new Cursor(StandardCursorType.Hand);
         ToolTip.SetTip(row, $"Drag {effect.Name} onto a compatible unlocked timeline clip.");
         row.PointerPressed += (_, e) =>
         {

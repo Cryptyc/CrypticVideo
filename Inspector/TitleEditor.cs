@@ -4,6 +4,7 @@ using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using CrypticVideo.Models;
+using CrypticVideo.Controls;
 using CrypticVideo.Services;
 
 namespace CrypticVideo.Inspector;
@@ -117,8 +118,8 @@ internal sealed class TitleEditor : UserControl
             Text = "Use #RRGGBB or #AARRGGBB hex colours. Position, zoom, " +
                    "rotation, opacity and video fades below animate this title " +
                    "using the standard keyframe graph.",
-            TextWrapping = TextWrapping.Wrap, FontSize = 10,
-            Foreground = Brush.Parse("#A9BBD4")
+            TextWrapping = TextWrapping.Wrap, FontSize = 11,
+            Foreground = EditorTheme.Secondary
         });
         Content = panel;
     }

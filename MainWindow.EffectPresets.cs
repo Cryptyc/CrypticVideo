@@ -5,6 +5,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using CrypticVideo.Models;
+using CrypticVideo.Controls;
 using CrypticVideo.Services;
 
 namespace CrypticVideo;
@@ -36,22 +37,22 @@ public partial class MainWindow
         {
             Title = "Effect Presets — CrypticVideo",
             Width = 795, Height = 725, MinWidth = 620, MinHeight = 480,
-            Background = Brush.Parse("#171E2C"),
+            Background = EditorTheme.Canvas,
             WindowStartupLocation = WindowStartupLocation.CenterOwner
         };
         _effectPresetsWindow = window;
-        var root = new StackPanel { Spacing = 11, Margin = new Thickness(17) };
+        var root = new StackPanel { Spacing = 13, Margin = new Thickness(19) };
         root.Children.Add(new TextBlock
         {
             Text = "REUSABLE EFFECT PRESETS", FontWeight = FontWeight.Bold,
-            FontSize = 19, Foreground = Brush.Parse("#E7EDFA")
+            FontSize = 19, Foreground = EditorTheme.Text
         });
         root.Children.Add(new TextBlock
         {
             Text = "Save the current clip's base grade, ordered video filter stack, " +
                 "opacity and visual masks. Apply that look to any video clip or " +
                 "adjustment layer without changing its timeline position.",
-            Foreground = Brush.Parse("#B8CAE0"), TextWrapping = TextWrapping.Wrap
+            Foreground = EditorTheme.Secondary, TextWrapping = TextWrapping.Wrap
         });
         var filters = new StackPanel
         {
@@ -75,7 +76,7 @@ public partial class MainWindow
         _effectPresetDetails = new TextBlock
         {
             TextWrapping = TextWrapping.Wrap, MinHeight = 55,
-            Foreground = Brush.Parse("#D0DDF0")
+            Foreground = EditorTheme.Text
         };
         root.Children.Add(_effectPresetDetails);
 
@@ -130,12 +131,12 @@ public partial class MainWindow
                 "ordered video effects, masks and opacity, but preserves its " +
                 "source footage, position, trim and existing keyframes. " +
                 "Mask tracking must fit the destination duration.",
-            Foreground = Brush.Parse("#B2C6DE"),
+            Foreground = EditorTheme.Secondary,
             TextWrapping = TextWrapping.Wrap, FontSize = 11
         });
         _effectPresetFeedback = new TextBlock
         {
-            Foreground = Brush.Parse("#AEE4DC"),
+            Foreground = EditorTheme.Positive,
             TextWrapping = TextWrapping.Wrap, MinHeight = 35
         };
         root.Children.Add(_effectPresetFeedback);

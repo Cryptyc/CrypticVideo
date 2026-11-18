@@ -7,7 +7,7 @@
         WindowStartupLocation="CenterScreen">
   <Grid x:Name="EditorRootGrid" RowDefinitions="48,48,*,5,390,27">
     <!-- Application toolbar -->
-    <Border Grid.Row="0" Background="#171B24" BorderBrush="#2C3240" BorderThickness="0,0,0,1">
+    <Border Grid.Row="0" Background="#192331" BorderBrush="#465C78" BorderThickness="0,0,0,1">
       <Grid ColumnDefinitions="Auto,*,Auto" Margin="17,0">
         <StackPanel Orientation="Horizontal" Spacing="14" VerticalAlignment="Center">
           <Border Background="#4C6EF5" Width="27" Height="24" CornerRadius="6"><TextBlock Text="CV" FontWeight="Bold" FontSize="12" HorizontalAlignment="Center" VerticalAlignment="Center" Foreground="White"/></Border>
@@ -102,7 +102,7 @@
           <Button Classes="ghost" Content="View" Click="ViewMenu_Click"/>
           <Button Classes="ghost" Content="Help" Click="Help_Click"/>
         </StackPanel>
-        <TextBlock x:Name="ProjectTitleLabel" Grid.Column="1" Text="Untitled Project" Foreground="#9DA8BA" FontSize="12" VerticalAlignment="Center" HorizontalAlignment="Center"/>
+        <TextBlock x:Name="ProjectTitleLabel" Grid.Column="1" Text="Untitled Project" Foreground="#C0CEE2" FontSize="13" VerticalAlignment="Center" HorizontalAlignment="Center"/>
         <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
           <Border Background="#253A33" CornerRadius="5" Padding="9,4"><TextBlock Text="●  FFMPEG PREVIEW" Foreground="#73CCA6" FontSize="10" FontWeight="Bold"/></Border>
           <Button Content="Save" Click="SaveProject_Click"/>
@@ -113,10 +113,10 @@
     </Border>
 
     <!-- Workspace toolbar -->
-    <Border Grid.Row="1" Background="#131720" BorderBrush="#292F3B" BorderThickness="0,0,0,1">
+    <Border Grid.Row="1" Background="#111722" BorderBrush="#465C78" BorderThickness="0,0,0,1">
       <Grid ColumnDefinitions="*,Auto" Margin="16,0">
         <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
-          <TextBlock Text="WORKSPACE" VerticalAlignment="Center" Foreground="#A6B8D0" FontSize="10" FontWeight="Bold" Margin="0,0,12,0"/>
+          <TextBlock Text="WORKSPACE" VerticalAlignment="Center" Foreground="#C0CEE2" FontSize="11" FontWeight="Bold" Margin="0,0,12,0"/>
           <Button x:Name="EditingWorkspaceButton" Content="Editing"
                   Classes="ghost" FontWeight="SemiBold" FontSize="12"
                   Click="EditingWorkspace_Click"/>
@@ -136,7 +136,7 @@
                   FontSize="12" Click="Export_Click"
                   ToolTip.Tip="Open the background export queue (Ctrl+E)"/>
           <Border Background="#40506B" Width="1" Height="24" Margin="6,0"/>
-          <TextBlock Text="SEQUENCE" FontSize="10" FontWeight="Bold"
+          <TextBlock Text="SEQUENCE" FontSize="11" FontWeight="Bold"
                      Foreground="#ABC0E0" VerticalAlignment="Center"/>
           <ComboBox x:Name="SequencePicker" Width="156" FontSize="11"
                     ToolTip.Tip="Switch the active timeline"
@@ -149,7 +149,7 @@
                   ToolTip.Tip="Insert another sequence as a clip at the playhead"/>
         </StackPanel>
         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
-          <TextBlock Text="LAYOUT" Foreground="#A6B8D0" VerticalAlignment="Center" FontSize="10" Margin="0,0,7,0"/>
+          <TextBlock Text="LAYOUT" Foreground="#C0CEE2" VerticalAlignment="Center" FontSize="11" Margin="0,0,7,0"/>
           <Button Content="Layouts…" Click="WorkspaceLayouts_Click"
                   ToolTip.Tip="Save and restore your preferred panel and timeline arrangement"/>
           <Button Content="Media ↔ Inspector" Click="Swap_Click"/>
@@ -161,7 +161,7 @@
     </Border>
 
     <!-- Dockable editor panels: each header can float; splitters resize docks -->
-    <Grid Grid.Row="2" x:Name="WorkspaceGrid" ColumnDefinitions="310,5,*,5,290" Margin="7,7,7,0">
+    <Grid Grid.Row="2" x:Name="WorkspaceGrid" ColumnDefinitions="310,5,*,5,360" Margin="7,7,7,0">
       <ContentControl x:Name="LeftDock" Grid.Column="0"/>
       <GridSplitter Grid.Column="1" ResizeDirection="Columns"/>
       <ContentControl x:Name="CenterDock" Grid.Column="2"/>
@@ -172,15 +172,15 @@
 
     <!-- This single named timeline panel moves between the dock and its own window. -->
     <ContentControl x:Name="TimelineDockHost" Grid.Row="4">
-    <Border x:Name="TimelinePanel" Margin="7,0,7,6" Background="#171B24" BorderBrush="#303848" BorderThickness="1" CornerRadius="7">
+    <Border x:Name="TimelinePanel" Margin="7,0,7,6" Background="#192331" BorderBrush="#465C78" BorderThickness="1" CornerRadius="7">
       <Grid RowDefinitions="44,43,*">
         <!-- Detached windows may be narrower than the editing toolbar.
              Scroll its controls instead of clipping Split/Undo/Redo. -->
         <ScrollViewer Grid.Row="0" HorizontalScrollBarVisibility="Auto"
                       VerticalScrollBarVisibility="Disabled">
-        <Grid MinWidth="1420" ColumnDefinitions="*,Auto" Background="#1E2430">
+        <Grid MinWidth="1420" ColumnDefinitions="*,Auto" Background="#243245">
           <StackPanel Orientation="Horizontal" Spacing="12" VerticalAlignment="Center" Margin="14,0">
-            <TextBlock Text="TIMELINE" FontSize="11" FontWeight="Bold" Foreground="#DCE4F2"/>
+            <TextBlock Text="TIMELINE" FontSize="12" FontWeight="Bold" Foreground="#DCE4F2"/>
             <ComboBox x:Name="TimelineToolPicker" Width="118" SelectedIndex="0"
                       ToolTip.Tip="Editing tool; shortcuts can be customised in Options" SelectionChanged="TimelineToolChanged">
               <ComboBoxItem Content="Select"/>
@@ -191,9 +191,9 @@
             </ComboBox>
             <Border Background="#2B3444" CornerRadius="3" Padding="7,4"><TextBlock x:Name="ActiveSequenceTitle" Text="Sequence 01"
                           FontSize="11" Foreground="#CFDAEC"/></Border>
-            <TextBlock x:Name="SequenceSettingsLabel" Text="1920 × 1080   ·   30 fps" FontSize="10" Foreground="#A7B9D2" VerticalAlignment="Center"
+            <TextBlock x:Name="SequenceSettingsLabel" Text="1920 × 1080   ·   30 fps" FontSize="10" Foreground="#C0CEE2" VerticalAlignment="Center"
                        ToolTip.Tip="Active sequence resolution and frame rate (Sequence → Settings…)"/>
-            <TextBlock Text="TRACK SIZE" FontSize="10" Foreground="#A7B9D2" VerticalAlignment="Center"/>
+            <TextBlock Text="TRACK SIZE" FontSize="10" Foreground="#C0CEE2" VerticalAlignment="Center"/>
             <ComboBox x:Name="TrackHeightPicker" Width="96" SelectedIndex="1"
                       ToolTip.Tip="Change timeline track height without changing clip content"
                       SelectionChanged="TrackHeightPicker_SelectionChanged">
@@ -238,7 +238,7 @@
             <Button x:Name="TimelinePlayButton" Grid.Column="1" Classes="ghost" Content="▶" Click="Play_Click"/>
             <Button Grid.Column="2" Classes="ghost" Content="▶|" Click="StepForward_Click"/>
             <TextBlock Grid.Column="3" x:Name="TimelineTimecode" Text="00:00:06:00" FontFamily="Consolas" FontSize="13" Foreground="#E0E8F7" VerticalAlignment="Center" Margin="16,0,0,0"/>
-            <TextBlock Grid.Column="5" Text="KEYBOARD SHORTCUTS: OPTIONS → KEYBOARD SHORTCUTS" VerticalAlignment="Center" FontSize="10" Foreground="#A3B5CF"/>
+            <TextBlock Grid.Column="5" Text="KEYBOARD SHORTCUTS: OPTIONS → KEYBOARD SHORTCUTS" VerticalAlignment="Center" FontSize="11" Foreground="#C0CEE2"/>
           </Grid>
         </Border>
         <ScrollViewer x:Name="TimelineScroll" Grid.Row="2" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto">
@@ -249,10 +249,10 @@
     </ContentControl>
 
     <!-- Status -->
-    <Border Grid.Row="5" Background="#171B24" BorderBrush="#303848" BorderThickness="0,1,0,0">
+    <Border Grid.Row="5" Background="#192331" BorderBrush="#465C78" BorderThickness="0,1,0,0">
       <Grid ColumnDefinitions="*,Auto" Margin="12,0">
-        <TextBlock x:Name="StatusText" Text="Ready  •  File → Open/Save Project, or drag media from Explorer into the Media Bin." Foreground="#B9C7DA" FontSize="10" VerticalAlignment="Center"/>
-        <TextBlock Grid.Column="1" Text="CRYPTICVIDEO  0.25.0  •  WINDOWS" FontSize="10" Foreground="#A6B8D0" VerticalAlignment="Center"/>
+        <TextBlock x:Name="StatusText" Text="Ready  •  File → Open/Save Project, or drag media from Explorer into the Media Bin." Foreground="#C0CEE2" FontSize="11" VerticalAlignment="Center"/>
+        <TextBlock Grid.Column="1" Text="CRYPTICVIDEO  0.25.0  •  WINDOWS" FontSize="10" Foreground="#C0CEE2" VerticalAlignment="Center"/>
       </Grid>
     </Border>
   </Grid>

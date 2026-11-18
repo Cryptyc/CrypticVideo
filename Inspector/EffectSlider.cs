@@ -5,6 +5,7 @@ using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using CrypticVideo.Models;
+using CrypticVideo.Controls;
 using CrypticVideo.Services;
 
 namespace CrypticVideo.Inspector;
@@ -43,14 +44,15 @@ internal sealed class EffectSlider : UserControl
         DefaultValue = defaultValue;
         var layout = new Grid
         {
-            ColumnDefinitions = new ColumnDefinitions("*,82,Auto"),
+            ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"),
             RowDefinitions = new RowDefinitions("Auto,Auto"),
-            RowSpacing = 5,
-            ColumnSpacing = 7
+            RowSpacing = 7,
+            ColumnSpacing = 8
         };
         layout.Children.Add(new TextBlock
         {
-            Text = title, FontSize = 12, Foreground = Brush.Parse("#DCE4F2"),
+            Text = title, FontSize = 12, FontWeight = FontWeight.Medium,
+            Foreground = EditorTheme.Text, TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center
         });
 
@@ -66,22 +68,23 @@ internal sealed class EffectSlider : UserControl
                 title == "Volume" ? 0.5 : 1,
             LargeChange = grading ? 0.2 : title == "Zoom" ? 0.25 :
                 title == "Volume" ? 3 : 10,
-            HorizontalAlignment = HorizontalAlignment.Stretch, Margin = new Thickness(0, 1)
+            HorizontalAlignment = HorizontalAlignment.Stretch, MinHeight = 28,
+            Margin = new Thickness(0, 2)
         };
         _entry = new TextBox
         {
-            Text = Format(defaultValue), Width = 66, FontSize = 11,
+            Text = Format(defaultValue), Width = 70, FontSize = 12,
             HorizontalContentAlignment = HorizontalAlignment.Right,
             Padding = new Thickness(5, 3)
         };
         var unitLabel = new TextBlock
         {
-            Text = unit, FontSize = 10, Foreground = Brush.Parse("#A8B8CF"),
+            Text = unit, FontSize = 11, Foreground = EditorTheme.Secondary,
             VerticalAlignment = VerticalAlignment.Center
         };
         var reset = new Button
         {
-            Content = "↺", Classes = { "ghost" }, Padding = new Thickness(4, 2)
+            Content = "Reset", Classes = { "ghost" }, Padding = new Thickness(7, 4)
         };
         ToolTip.SetTip(reset, $"Reset {title}");
         reset.Click += (_, _) => _slider.Value = defaultValue;

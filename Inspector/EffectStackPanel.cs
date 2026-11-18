@@ -4,6 +4,7 @@ using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
 using CrypticVideo.Models;
+using CrypticVideo.Controls;
 using CrypticVideo.Services;
 
 namespace CrypticVideo.Inspector;
@@ -21,6 +22,8 @@ internal sealed class EffectStackPanel : UserControl
     private readonly StackPanel _rows;
     private readonly ComboBox _addPicker;
     private readonly Button _addButton;
+    private readonly TextBlock _stackCount, _addDescription;
+    private readonly Dictionary<string, bool> _expandedRows = new(StringComparer.Ordinal);
     private TimelineEffectDefinition[] _choices = Array.Empty<TimelineEffectDefinition>();
 
     /// <param name="openPresets">Opens the effect preset browser.</param>
@@ -30,30 +33,42 @@ internal sealed class EffectStackPanel : UserControl
     {
         _host = host;
         _applyEffect = applyEffect;
-        var root = new StackPanel { Spacing = 9 };
-        root.Children.Add(InspectorUi.SectionTitle("ORDERED EFFECT STACK"));
+        var root = new StackPanel { Spacing = 10 };
+        var heading = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,Auto")
+        };
+        heading.Children.Add(EditorTheme.SectionLabel("ORDERED FILTERS"));
+        _stackCount = new TextBlock
+        {
+            Text = "0 FILTERS", FontSize = 10,
+            FontWeight = FontWeight.SemiBold, Foreground = EditorTheme.Secondary,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        Grid.SetColumn(_stackCount, 1);
+        heading.Children.Add(_stackCount);
+        root.Children.Add(heading);
         var presets = new Button
         {
-            Content = "Browse / save reusable effect presets…",
+            Content = "Browse / save effect presets…", Classes = { "ghost" },
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
         presets.Click += (_, _) => openPresets();
         root.Children.Add(presets);
 
-        root.Children.Add(new TextBlock
-        {
-            Text = "Top to bottom = processing order. Add the same effect " +
-                   "more than once; each instance has independent settings.",
-            FontSize = 10, Foreground = Brush.Parse("#ACBED5"),
-            TextWrapping = TextWrapping.Wrap
-        });
+        root.Children.Add(EditorTheme.Help(
+            "Effects run top to bottom. Reorder, duplicate or bypass filters " +
+            "without changing the original footage."));
 
         _addPicker = new ComboBox
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             MinWidth = 110
         };
-        _addButton = new Button { Content = "+ Add", MinWidth = 70 };
+        _addButton = new Button
+        {
+            Content = "+ Add filter", Classes = { "accent" }, MinWidth = 94
+        };
         ToolTip.SetTip(_addPicker, "Select a filter to add to this clip");
         ToolTip.SetTip(_addButton, "Add the selected filter after the last effect");
         _addButton.Click += (_, _) =>
@@ -65,21 +80,24 @@ internal sealed class EffectStackPanel : UserControl
                 return;
             _applyEffect(clip, _choices[_addPicker.SelectedIndex]);
         };
-        var addRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        root.Children.Add(InspectorUi.SectionTitle("ADD A FILTER"));
+        var addRow = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 7
+        };
         addRow.Children.Add(_addPicker);
         Grid.SetColumn(_addButton, 1);
         addRow.Children.Add(_addButton);
         root.Children.Add(addRow);
-        _rows = new StackPanel { Spacing = 7 };
+        _addDescription = EditorTheme.Help("Choose a video or audio effect to see what it does.");
+        root.Children.Add(_addDescription);
+        _addPicker.SelectionChanged += (_, _) => UpdateAddDescription();
+        _rows = new StackPanel { Spacing = 9 };
         root.Children.Add(_rows);
 
-        root.Children.Add(new TextBlock
-        {
-            Text = "Existing base Style and Colour Grade controls run before this stack. " +
-                   "Transitions and opacity are applied afterwards.",
-            FontSize = 10, Foreground = Brush.Parse("#A1B4CF"),
-            TextWrapping = TextWrapping.Wrap
-        });
+        root.Children.Add(EditorTheme.Help(
+            "Base look and colour grade run first. Transitions and opacity " +
+            "are processed after the ordered effect stack."));
         Content = root;
     }
 
@@ -94,6 +112,8 @@ internal sealed class EffectStackPanel : UserControl
         if (clip is null || clip.Title is not null) return;
 
         var editable = !_host.Project.LockedTracks[clip.TrackIndex];
+        _stackCount.Text = clip.EffectStack.Count == 1
+            ? "1 FILTER" : $"{clip.EffectStack.Count} FILTERS";
         // Keep descriptions legible when the track is locked. Disable
         // individual inputs instead of dimming the whole panel.
         var selected = _addPicker.SelectedIndex >= 0 &&
@@ -109,22 +129,30 @@ internal sealed class EffectStackPanel : UserControl
             _choices.Length > 0 ? 0 : -1;
         _addPicker.IsEnabled = editable && _choices.Length > 0;
         _addButton.IsEnabled = editable && _choices.Length > 0;
+        UpdateAddDescription();
         _rows.Children.Clear();
 
         if (clip.EffectStack.Count == 0)
         {
-            _rows.Children.Add(new TextBlock
-            {
-                Text = "No stacked effects yet. Drag one from Effects, or select one above.",
-                Foreground = Brush.Parse("#B8C9E0"),
-                FontSize = 11, TextWrapping = TextWrapping.Wrap
-            });
+            _rows.Children.Add(EditorTheme.Card(EditorTheme.Help(
+                "No filters on this clip yet. Select an effect above and " +
+                "choose Add filter, or drag one from the Effects Browser.")));
             return;
         }
 
         for (var n = 0; n < clip.EffectStack.Count; n++)
             _rows.Children.Add(BuildRow(clip.EffectStack[n], n,
                 clip.EffectStack.Count, editable));
+    }
+
+    private void UpdateAddDescription()
+    {
+        var index = _addPicker.SelectedIndex;
+        _addDescription.Text = index >= 0 && index < _choices.Length
+            ? _choices[index].Description
+            : _host.SelectedClip is not null
+                ? "No more compatible filters can be added to this clip."
+                : "Select a timeline clip to add or inspect effects.";
     }
 
     private double PlayheadInSelection() =>
@@ -140,37 +168,47 @@ internal sealed class EffectStackPanel : UserControl
 
         var heading = new TextBlock
         {
-            Text = $"{position + 1}.  {name}",
-            Foreground = Brush.Parse("#E7F0FC"),
-            FontSize = 11, FontWeight = FontWeight.SemiBold,
+            Text = $"{position + 1:00}  {name}",
+            Foreground = EditorTheme.Text,
+            FontSize = 12, FontWeight = FontWeight.SemiBold,
             VerticalAlignment = VerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis
+            TextWrapping = TextWrapping.Wrap
         };
         var enabled = new CheckBox
         {
-            Content = "On", IsChecked = effect.Enabled,
-            IsEnabled = editable, VerticalAlignment = VerticalAlignment.Center
+            Content = effect.Enabled ? "Enabled" : "Bypassed",
+            IsChecked = effect.Enabled,
+            IsEnabled = editable,
+            FontSize = 11,
+            VerticalAlignment = VerticalAlignment.Center
         };
         enabled.IsCheckedChanged += (_, _) =>
             Change(id, e => e with { Enabled = enabled.IsChecked == true });
 
-        var up = new Button { Content = "↑", Padding = new Thickness(6, 2),
+        var up = new Button { Content = "↑", Classes = { "ghost" },
+            Padding = new Thickness(9, 4),
             IsEnabled = editable && position > 0 };
-        var down = new Button { Content = "↓", Padding = new Thickness(6, 2),
+        var down = new Button { Content = "↓", Classes = { "ghost" },
+            Padding = new Thickness(9, 4),
             IsEnabled = editable && position < count - 1 };
         var duplicate = new Button
         {
-            Content = "⧉", Padding = new Thickness(6, 2),
+            Content = "Duplicate", Classes = { "ghost" },
+            Padding = new Thickness(9, 4),
             IsEnabled = editable && count < StackEffectRules.MaxPerClip
         };
-        var remove = new Button { Content = "×", Padding = new Thickness(6, 2),
-            IsEnabled = editable };
+        var remove = new Button
+        {
+            Content = "Remove", Classes = { "ghost" },
+            Padding = new Thickness(9, 4),
+            IsEnabled = editable
+        };
 
-        ToolTip.SetTip(enabled, "Bypass this effect instance");
-        ToolTip.SetTip(up, "Move effect up");
-        ToolTip.SetTip(down, "Move effect down");
-        ToolTip.SetTip(duplicate, "Duplicate as an independent effect instance");
-        ToolTip.SetTip(remove, "Remove this effect instance");
+        ToolTip.SetTip(enabled, "Bypass this effect without deleting its settings");
+        ToolTip.SetTip(up, "Move effect earlier in processing order");
+        ToolTip.SetTip(down, "Move effect later in processing order");
+        ToolTip.SetTip(duplicate, "Create an independent copy of this filter");
+        ToolTip.SetTip(remove, "Remove this effect from the clip");
         up.Click += (_, _) => Mutate(c =>
         {
             var i = c.EffectStack.FindIndex(item => item.Id == id);
@@ -198,19 +236,29 @@ internal sealed class EffectStackPanel : UserControl
         remove.Click += (_, _) => Mutate(c =>
             c.EffectStack.RemoveAll(item => item.Id == id) > 0);
 
+        // A two-line header keeps captions and actions legible even in
+        // a docked inspector. The actions remain visible while parameters
+        // are collapsed, so users can bypass/reorder without scrolling.
         var headingRow = new Grid
         {
-            ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto,Auto,Auto,Auto"),
+            RowDefinitions = new RowDefinitions("Auto,Auto"),
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            RowSpacing = 7
         };
         headingRow.Children.Add(heading);
-        foreach (var (control, col) in new (Control, int)[]
+        Grid.SetColumn(enabled, 1);
+        headingRow.Children.Add(enabled);
+        var toolbar = new StackPanel
         {
-            (enabled, 1), (up, 2), (down, 3), (duplicate, 4), (remove, 5)
-        })
-        {
-            Grid.SetColumn(control, col);
-            headingRow.Children.Add(control);
-        }
+            Orientation = Orientation.Horizontal, Spacing = 5
+        };
+        toolbar.Children.Add(up);
+        toolbar.Children.Add(down);
+        toolbar.Children.Add(duplicate);
+        toolbar.Children.Add(remove);
+        Grid.SetRow(toolbar, 1);
+        Grid.SetColumnSpan(toolbar, 2);
+        headingRow.Children.Add(toolbar);
 
         var slider = new Slider
         {
@@ -224,10 +272,15 @@ internal sealed class EffectStackPanel : UserControl
         {
             Text = DisplayValue(slider.Value, range.Unit),
             Width = 78, TextAlignment = TextAlignment.Right,
-            Foreground = Brush.Parse("#D2E1F6"),
-            FontSize = 11, VerticalAlignment = VerticalAlignment.Center
+            Foreground = EditorTheme.Text,
+            FontSize = 12, FontWeight = FontWeight.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
         };
-        var sliderRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        var sliderRow = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            ColumnSpacing = 9
+        };
         sliderRow.Children.Add(slider);
         Grid.SetColumn(value, 1);
         sliderRow.Children.Add(value);
@@ -250,8 +303,9 @@ internal sealed class EffectStackPanel : UserControl
             });
         };
 
-        var controls = new StackPanel { Spacing = 5,
-            Children = { headingRow, sliderRow } };
+        var controls = new StackPanel { Spacing = 8 };
+        controls.Children.Add(InspectorUi.SectionTitle("AMOUNT"));
+        controls.Children.Add(sliderRow);
 
         // Each video stack filter can have its own amount envelope. The
         // inspector's keyframe section still edits clip transform/strength
@@ -263,15 +317,26 @@ internal sealed class EffectStackPanel : UserControl
             effect.Grade is { } colour)
             controls.Children.Add(LookDetails(id, editable, colour));
 
-        return new Border
+        var keyCount = effect.AmountKeys?.Count ?? 0;
+        var details = new Expander
         {
-            Background = Brush.Parse("#243043"),
-            BorderBrush = Brush.Parse("#50647F"),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(5),
-            Padding = new Thickness(7),
-            Child = controls
+            Header = keyCount == 0 ? "Edit parameters" :
+                $"Edit parameters  ·  {keyCount} keyframe(s)",
+            Content = controls,
+            IsExpanded = _expandedRows.TryGetValue(id, out var expanded)
+                ? expanded : position == 0
         };
+        details.PropertyChanged += (_, e) =>
+        {
+            if (e.Property == Expander.IsExpandedProperty)
+                _expandedRows[id] = details.IsExpanded;
+        };
+
+        var card = new StackPanel { Spacing = 8 };
+        card.Children.Add(headingRow);
+        card.Children.Add(details);
+        return EditorTheme.Card(card, emphasized: effect.Enabled);
+
     }
 
     private void AddAmountKeyControls(StackPanel controls, StackEffect effect, bool editable)

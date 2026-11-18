@@ -2,6 +2,7 @@
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              x:Class="CrypticVideo.App"
              RequestedThemeVariant="Dark">
+  <!-- The same palette is exposed to code-created controls by EditorTheme. -->
   <Application.Styles>
     <!-- The editor uses dark surfaces even when Windows is in light mode.
          Force Fluent's matching dark templates: otherwise ComboBox text,
@@ -11,7 +12,8 @@
     <!-- All popups and dynamically created dialogs inherit these styles. -->
     <Style Selector="Window">
       <Setter Property="Background" Value="#111722"/>
-      <Setter Property="Foreground" Value="#EAF0FA"/>
+      <Setter Property="Foreground" Value="#F0F5FF"/>
+      <!-- Avalonia.Fonts.Inter is bundled, so all editor windows use the same font. -->
       <Setter Property="FontFamily" Value="Inter"/>
     </Style>
     <!-- TextBlock foreground is inherited from the active control/window.
@@ -21,9 +23,9 @@
     <!-- Contrast is carried by BOTH the caption and the control boundary.
          Disabled controls stay legible but visibly less prominent. -->
     <Style Selector="Button">
-      <Setter Property="Background" Value="#2C384B"/>
+      <Setter Property="Background" Value="#2B3B51"/>
       <Setter Property="Foreground" Value="#F0F5FF"/>
-      <Setter Property="BorderBrush" Value="#566B89"/>
+      <Setter Property="BorderBrush" Value="#536C8B"/>
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="CornerRadius" Value="5"/>
       <Setter Property="Padding" Value="11,6"/>
@@ -31,7 +33,7 @@
       <Setter Property="FontWeight" Value="SemiBold"/>
     </Style>
     <Style Selector="Button:pointerover">
-      <Setter Property="Background" Value="#3C506D"/>
+      <Setter Property="Background" Value="#3B5170"/>
       <Setter Property="BorderBrush" Value="#91B6E7"/>
       <Setter Property="Foreground" Value="#FFFFFF"/>
     </Style>
@@ -40,7 +42,7 @@
       <Setter Property="BorderBrush" Value="#A7C9F4"/>
     </Style>
     <Style Selector="Button:focus-visible">
-      <Setter Property="BorderBrush" Value="#A8D4FF"/>
+      <Setter Property="BorderBrush" Value="#A6CBFF"/>
       <Setter Property="BorderThickness" Value="2"/>
     </Style>
     <Style Selector="Button:disabled">
@@ -88,19 +90,19 @@
     <!-- Fluent's native dark ComboBox + editable text, including dropdown
          entries, keyboard focus and disabled property selectors. -->
     <Style Selector="ComboBox">
-      <Setter Property="Background" Value="#253247"/>
+      <Setter Property="Background" Value="#243245"/>
       <Setter Property="Foreground" Value="#F0F5FF"/>
-      <Setter Property="BorderBrush" Value="#536985"/>
+      <Setter Property="BorderBrush" Value="#536C8B"/>
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="Padding" Value="9,6"/>
       <Setter Property="FontSize" Value="12"/>
     </Style>
     <Style Selector="ComboBox:pointerover">
-      <Setter Property="Background" Value="#30415B"/>
+      <Setter Property="Background" Value="#354A67"/>
       <Setter Property="BorderBrush" Value="#8CB2E3"/>
     </Style>
     <Style Selector="ComboBox:focus-visible">
-      <Setter Property="BorderBrush" Value="#A8D4FF"/>
+      <Setter Property="BorderBrush" Value="#A6CBFF"/>
       <Setter Property="BorderThickness" Value="2"/>
     </Style>
     <Style Selector="ComboBox:disabled">
@@ -129,18 +131,19 @@
     </Style>
 
     <Style Selector="TextBox">
-      <Setter Property="Background" Value="#222D40"/>
+      <Setter Property="MinHeight" Value="29"/>
+      <Setter Property="Background" Value="#243245"/>
       <Setter Property="Foreground" Value="#EFF5FF"/>
-      <Setter Property="BorderBrush" Value="#526986"/>
+      <Setter Property="BorderBrush" Value="#536C8B"/>
       <Setter Property="BorderThickness" Value="1"/>
       <Setter Property="CornerRadius" Value="5"/>
       <Setter Property="FontSize" Value="12"/>
     </Style>
     <Style Selector="TextBox:pointerover">
-      <Setter Property="BorderBrush" Value="#7B9DC9"/>
+      <Setter Property="BorderBrush" Value="#95BAFF"/>
     </Style>
     <Style Selector="TextBox:focus">
-      <Setter Property="BorderBrush" Value="#A8D4FF"/>
+      <Setter Property="BorderBrush" Value="#A6CBFF"/>
       <Setter Property="BorderThickness" Value="2"/>
     </Style>
     <Style Selector="TextBox:disabled">
@@ -158,8 +161,26 @@
       <Setter Property="Foreground" Value="#B8C7DC"/>
       <Setter Property="Opacity" Value="0.86"/>
     </Style>
+    <Style Selector="Slider">
+      <Setter Property="MinHeight" Value="24"/>
+    </Style>
     <Style Selector="Slider:disabled">
       <Setter Property="Opacity" Value="0.78"/>
+    </Style>
+    <Style Selector="Expander">
+      <Setter Property="Foreground" Value="#F0F5FF"/>
+      <Setter Property="FontSize" Value="12"/>
+    </Style>
+    <Style Selector="RadioButton">
+      <Setter Property="Foreground" Value="#E7EFFC"/>
+      <Setter Property="FontSize" Value="12"/>
+    </Style>
+    <Style Selector="TabItem">
+      <Setter Property="Foreground" Value="#C0CEE2"/>
+      <Setter Property="Padding" Value="12,8"/>
+    </Style>
+    <Style Selector="TabItem:selected">
+      <Setter Property="Foreground" Value="#FFFFFF"/>
     </Style>
 
     <!-- Make menu and selectable rows readable outside the primary window,
@@ -180,7 +201,8 @@
       <Setter Property="BorderThickness" Value="0"/>
     </Style>
     <Style Selector="ListBoxItem">
-      <Setter Property="Foreground" Value="#E4EDFC"/>
+      <Setter Property="Foreground" Value="#F0F5FF"/>
+      <Setter Property="Padding" Value="10,8"/>
     </Style>
     <Style Selector="ListBoxItem:pointerover">
       <Setter Property="Background" Value="#2D425E"/>
@@ -196,7 +218,7 @@
       <Setter Property="BorderThickness" Value="1"/>
     </Style>
     <Style Selector="GridSplitter">
-      <Setter Property="Background" Value="#35445B"/>
+      <Setter Property="Background" Value="#465C78"/>
     </Style>
   </Application.Styles>
 </Application>

@@ -1023,7 +1023,8 @@ public partial class MainWindow : Window
         restore.Click += (_, _) => DockPanel(key);
         return new Border
         {
-            Background = Brush.Parse("#171B24"), BorderBrush = Brush.Parse("#303848"), BorderThickness = new Thickness(1),
+            Background = EditorTheme.Canvas, BorderBrush = EditorTheme.Border,
+            BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(7), Child = new StackPanel
             {
                 HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
@@ -1053,8 +1054,11 @@ public partial class MainWindow : Window
         host.Content = MakePlaceholder(key);
         var floating = new Window
         {
-            Title = $"CrypticVideo — {DisplayName(key)}", Width = key == "viewer" ? 760 : 440, Height = 550,
-            MinWidth = 280, MinHeight = 240, Background = Brush.Parse("#0E1015"),
+            Title = $"CrypticVideo — {DisplayName(key)}",
+            Width = key == "viewer" ? 760 : key == "inspector" ? 560 : 440,
+            Height = key == "inspector" ? 740 : 550,
+            MinWidth = key == "inspector" ? 405 : 280,
+            MinHeight = 280, Background = EditorTheme.Canvas,
             Content = _panels[key]
         };
         _floating[key] = floating;
@@ -1076,26 +1080,36 @@ public partial class MainWindow : Window
 
     private Border PanelFrame(string key, Control body)
     {
-        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), Height = 43, Background = Brush.Parse("#202632") };
+        var header = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            Height = 44, Background = EditorTheme.Panel
+        };
         var name = new TextBlock
         {
             Text = DisplayName(key).ToUpperInvariant(), FontWeight = FontWeight.SemiBold,
-            FontSize = 11, Foreground = Brush.Parse("#DCE4F2"), Margin = new Thickness(14, 0),
+            FontSize = 12, Foreground = EditorTheme.Text, Margin = new Thickness(14, 0),
             VerticalAlignment = VerticalAlignment.Center
         };
-        var floatButton = new Button { Content = "↗", Classes = { "ghost" } };
+        var floatButton = new Button
+        {
+            Content = "↗ Detach", Classes = { "ghost" },
+            Margin = new Thickness(0, 5, 9, 5)
+        };
+        ToolTip.SetTip(floatButton, $"Detach {DisplayName(key)} to a separate window");
         floatButton.Click += (_, _) => FloatPanel(key);
-        Grid.SetColumn(floatButton, 2);
+        Grid.SetColumn(floatButton, 1);
         header.Children.Add(name);
         header.Children.Add(floatButton);
-        var stack = new Grid { RowDefinitions = new RowDefinitions("43,*") };
+        var stack = new Grid { RowDefinitions = new RowDefinitions("44,*") };
         Grid.SetRow(body, 1);
         stack.Children.Add(header);
         stack.Children.Add(body);
         var frame = new Border
         {
-            Background = Brush.Parse("#171B24"), BorderBrush = Brush.Parse("#303848"),
-            BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(7), Child = stack
+            Background = EditorTheme.Canvas, BorderBrush = EditorTheme.Border,
+            BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8),
+            Child = stack
         };
         frame.PointerEntered += (_, _) => _keyboardHoveredPanelKey = key;
         return frame;
@@ -1473,7 +1487,7 @@ public partial class MainWindow : Window
         _timelineDockHeight = new GridLength(390);
         EditorRootGrid.RowDefinitions[4].Height = _timelineDockHeight;
         WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(310);
-        WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(290);
+        WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(360);
         DockAll(); MarkDirty(); SetStatus("Workspace layout reset.");
     }
     private void Demo_Click(object? sender, RoutedEventArgs e)

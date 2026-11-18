@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using CrypticVideo.Models;
+using CrypticVideo.Controls;
 
 namespace CrypticVideo.Inspector;
 
@@ -22,7 +23,9 @@ internal sealed class ColorGradePanel : UserControl
     {
         _host = host;
         var panel = new StackPanel { Spacing = 8 };
-        panel.Children.Add(InspectorUi.SectionTitle("COLOUR CORRECTION & GRADING"));
+        panel.Children.Add(InspectorUi.SectionTitle("PRIMARY COLOUR CONTROLS"));
+        panel.Children.Add(EditorTheme.Help(
+            "Adjust the base image before stacked filters and transitions."));
 
         var presetRow = new Grid
         {
@@ -77,7 +80,8 @@ internal sealed class ColorGradePanel : UserControl
         };
         actions.Children.Add(_enabled);
 
-        var reset = new Button { Content = "Reset grade", Padding = new Thickness(7, 3) };
+        var reset = new Button { Content = "Reset grade", Classes = { "ghost" },
+            Padding = new Thickness(9, 5) };
         reset.Click += (_, _) => Change(_ => new ColorGrade());
         actions.Children.Add(reset);
         panel.Children.Add(actions);

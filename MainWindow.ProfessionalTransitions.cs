@@ -6,6 +6,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using CrypticVideo.Inspector;
 using CrypticVideo.Models;
+using CrypticVideo.Controls;
 using CrypticVideo.Services;
 
 namespace CrypticVideo;
@@ -44,16 +45,16 @@ public partial class MainWindow
             Width = 860, Height = 745,
             MinWidth = 650, MinHeight = 515,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            Background = Brush.Parse("#172131")
+            Background = EditorTheme.Canvas
         };
         _transitionLibraryWindow = window;
 
-        var root = new StackPanel { Margin = new Thickness(18), Spacing = 11 };
+        var root = new StackPanel { Margin = new Thickness(19), Spacing = 13 };
         root.Children.Add(new TextBlock
         {
             Text = "PROFESSIONAL TRANSITION LIBRARY",
             FontWeight = FontWeight.Bold,
-            FontSize = 20, Foreground = Brush.Parse("#EAF2FF")
+            FontSize = 20, Foreground = EditorTheme.Text
         });
         root.Children.Add(new TextBlock
         {
@@ -62,7 +63,7 @@ public partial class MainWindow
                 "outgoing edge or both. The normal timeline fade handles still " +
                 "control the transition duration.",
             TextWrapping = TextWrapping.Wrap,
-            Foreground = Brush.Parse("#C1D3E9")
+            Foreground = EditorTheme.Secondary
         });
 
         var filters = new StackPanel
@@ -94,7 +95,7 @@ public partial class MainWindow
         root.Children.Add(_transitionLibraryList);
         _transitionDescription = new TextBlock
         {
-            Foreground = Brush.Parse("#E4ECFB"),
+            Foreground = EditorTheme.Text,
             TextWrapping = TextWrapping.Wrap, MinHeight = 53
         };
         root.Children.Add(_transitionDescription);
@@ -106,7 +107,7 @@ public partial class MainWindow
         settings.Children.Add(new TextBlock
         {
             Text = "Duration (s)",
-            Foreground = Brush.Parse("#D8E5FA"),
+            Foreground = EditorTheme.Secondary,
             VerticalAlignment = VerticalAlignment.Center
         });
         _transitionDuration = new TextBox
@@ -117,7 +118,7 @@ public partial class MainWindow
         settings.Children.Add(new TextBlock
         {
             Text = "Feather (0–25%)",
-            Foreground = Brush.Parse("#D8E5FA"),
+            Foreground = EditorTheme.Secondary,
             VerticalAlignment = VerticalAlignment.Center
         });
         _transitionLibrarySoftness = new TextBox
@@ -168,12 +169,12 @@ public partial class MainWindow
                 "Without underlying footage, a reveal shows the background. " +
                 "A transition does not automatically extend source media.",
             TextWrapping = TextWrapping.Wrap,
-            Foreground = Brush.Parse("#B5C8DF"), FontSize = 11
+            Foreground = EditorTheme.Secondary, FontSize = 11
         });
         _transitionFeedback = new TextBlock
         {
             TextWrapping = TextWrapping.Wrap, MinHeight = 30,
-            Foreground = Brush.Parse("#AEE1DB")
+            Foreground = EditorTheme.Positive
         };
         root.Children.Add(_transitionFeedback);
 
