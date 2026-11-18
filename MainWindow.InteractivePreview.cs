@@ -225,13 +225,7 @@ public partial class MainWindow
     {
         if (!_viewerTransformEnabled)
         {
-            var clip = SelectedClip();
-            if (clip is null || clip.IsAudio || clip.IsAdjustmentLayer ||
-                _project.LockedTracks[clip.TrackIndex])
-            {
-                SetStatus("Select an unlocked video or title clip to edit its transform.");
-                return;
-            }
+            if (!CanEditViewerTransform(SelectedClip())) return;
             if (_keyColorPicker?.Active == true) CancelKeyColorPicker();
         }
         _viewerTransformEnabled = !_viewerTransformEnabled;
