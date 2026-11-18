@@ -51,19 +51,43 @@ internal static class FfmpegMediaService
             "or set CRYPTICVIDEO_FFMPEG_DIR to the directory containing ffmpeg.exe and ffprobe.exe.");
     }
 
+    /// <summary>
+    /// How long reading a file's streams may take. ffprobe reads only the
+    /// headers, normally well under a second; it can hang on a network share
+    /// that has gone away or a drive that stopped responding. Import holds
+    /// the import lock while probing, and opening a project waits for that
+    /// lock, so a probe that never returned blocked both until a restart.
+    /// </summary>
+    internal static TimeSpan ProbeTimeout { get; set; } = TimeSpan.FromSeconds(60);
+
     public static async Task<MediaAsset> ProbeAsync(string path, CancellationToken cancellationToken = default)
     {
         var info = NewProcess(FindTool("ffprobe"));
         foreach (var argument in new[] { "-v", "error", "-show_format", "-show_streams", "-of", "json", path })
             info.ArgumentList.Add(argument);
 
-        // Cancelling an import now stops ffprobe instead of leaving it running.
-        using var child = ChildProcess.Start(info, "ffprobe", cancellationToken);
+        // Cancelling an import, or running out of time, stops ffprobe
+        // instead of leaving it running.
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        limit.CancelAfter(ProbeTimeout);
+        var token = limit.Token;
+        using var child = ChildProcess.Start(info, "ffprobe", token);
         var process = child.Process;
-        var stdout = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        await process.WaitForExitAsync(cancellationToken);
-        var json = await stdout;
-        var error = await child.Errors;
+        string json, error;
+        try
+        {
+            var stdout = process.StandardOutput.ReadToEndAsync(token);
+            await process.WaitForExitAsync(token);
+            json = await stdout;
+            error = await child.Errors.WaitAsync(token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new InvalidOperationException(
+                $"Reading {Path.GetFileName(path)} took longer than {ProbeTimeout.TotalSeconds:0} seconds, so it was stopped. " +
+                "If the file is on a network or removable drive, check that the drive is connected and try again.",
+                new TimeoutException());
+        }
         if (process.ExitCode != 0)
             throw new InvalidOperationException($"ffprobe failed for {Path.GetFileName(path)}: {error.Trim()}");
 

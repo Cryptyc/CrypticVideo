@@ -1045,6 +1045,15 @@ file), each autosave held the UI thread for 290–580 ms with single stalls of
 after starting), and the save finishes in about half the time. Ctrl+S went
 from 180–390 ms to under 30 ms.
 
+Reading a media file's details (ffprobe) is now limited to 60 seconds. It
+normally takes well under a second, but it could hang for good on a network
+share that had gone away or a drive that stopped responding. Import holds
+the import lock while it reads, and opening a project waits for that lock,
+so one stuck file blocked further imports and Open Project until the editor
+was restarted. Now the stuck ffprobe is stopped, that file is reported as
+failed with a message naming it and suggesting checking the drive, and the
+remaining files import as usual. Cancelling still counts as cancelling.
+
 When a referenced media file has moved, it stays in the Media Bin marked
 **MISSING**. Existing clips and effects are kept. Select the missing entry,
 click **Relink**, and pick the source at its new location. The replacement is
@@ -1106,6 +1115,10 @@ no sequences, or a file that is not a project at all.
     .crypticvideo in a text editor so it is invalid JSON, save from the
     editor, and check that MyEdit.crypticvideo.recovery1 is still the last
     good version.
+11. Import a file from a network share, then disconnect the share (or pull
+    the USB drive) and import another file from it. Within about a minute
+    the import reports that file as failed and names it; Open Project and
+    further imports still work without restarting.
 
 ## Editable text, titles and graphics (0.12)
 
