@@ -89,6 +89,9 @@ public partial class MainWindow : Window
     private int _seekBurstProxyRevision = -1;
     private int _lastPlaybackUiFrame = -1;
     private int _activePlaybackGeneration = -1;
+    // A playback generation renders an immutable clip/effect graph. Its
+    // frames must never be cached under a newer project revision.
+    private long _activePlaybackRevision = -1;
     private bool _playingRequested;
     private bool _closing;
 
@@ -1260,6 +1263,16 @@ public partial class MainWindow : Window
     private void QueueEffectRefresh(TimelineClip changedClip)
     {
         Timeline.Refresh();
+
+        // Replacing a rotation/zoom filter changes the whole composite.
+        // Do not let frames decoded under the previous effect graph remain
+        // eligible while the 160 ms preview debounce is running. In
+        // particular, going from 180° to the neutral 0° removes FFmpeg's
+        // rotate filter completely, so the old graph must not win the seek.
+        _seekCancellation?.Cancel();
+        _seekBurstActive = false;
+        _stillCache.Clear();
+
         _effectRefreshCancellation?.Cancel();
         var cancellation = new CancellationTokenSource();
         _effectRefreshCancellation = cancellation;
@@ -1578,6 +1591,7 @@ public partial class MainWindow : Window
         var wasPlaying = _playingRequested;
         _playingRequested = false;
         _activePlaybackGeneration = -1;
+        _activePlaybackRevision = -1;
         _compositePlayer.Stop();
         ResetAudioMeters();
         ResetAudioWorkspaceTelemetry();
@@ -1735,8 +1749,13 @@ public partial class MainWindow : Window
                 return;
             }
             _lastPlaybackUiFrame = -1;
+            // Capture the revision of the graph passed to the compositor.
+            // Editing during playback can bump _revision before the old
+            // decoder has emitted its last few buffered frames.
+            var graphRevision = _revision;
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
                 _project.PlayheadSeconds, _decodeMode);
+            _activePlaybackRevision = graphRevision;
             _previewBackendLabel = "Buffering composite preview • continuous audio clock";
             if (_viewerDetail is not null)
                 _viewerDetail.Text = _previewBackendLabel;
@@ -1914,11 +1933,18 @@ public partial class MainWindow : Window
             // pausing, stepping back or scrubbing nearby is instant.
             // Pooled decoder frames MUST be copied before FrameReady
             // returns them to ArrayPool<byte>.
-            if (frameNumber % 6 == 0)
+            if (frameNumber % 6 == 0 &&
+                _activePlaybackRevision == _revision)
             {
+                // Previous compositor generations can still have buffered
+                // frames when an effect changes, especially while the
+                // 160ms effect-preview debounce is pending. Caching those
+                // pixels using the *current* revision makes a reset to 0°
+                // appear ineffective: the still preview retrieves 180°
+                // pixels from a supposedly fresh revision.
                 var copy = _stillCache.RentBuffer();
                 Buffer.BlockCopy(frame.Pixels, 0, copy, 0, copy.Length);
-                _stillCache.Store(_revision, frameNumber,
+                _stillCache.Store(_activePlaybackRevision, frameNumber,
                     _proxies.Revision, copy);
             }
 

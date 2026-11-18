@@ -22,8 +22,9 @@ internal sealed class EffectSlider : UserControl
     // In particular, rebuilding a selected clip's current rotation/zoom
     // should not generate another keyframe or undo transaction.
     private bool _showingModelValue;
+    private bool _settingReadout;
+    private bool _entryEdited;
     private string? _boundClipId;
-    private string? _lastSubmittedText;
 
     /// <summary>Raised only for user edits (pointer, keyboard, text or Reset).
     /// Programmatic <see cref="Show"/> updates are deliberately silent.</summary>
@@ -107,53 +108,58 @@ internal sealed class EffectSlider : UserControl
         layout.Children.Add(reset);
         layout.Children.Add(_slider);
 
+        _entry.TextChanged += (_, _) =>
+        {
+            // Only typing is considered an uncommitted edit. Updating the
+            // readout from a user drag or the selected clip is not typing.
+            if (!_settingReadout) _entryEdited = true;
+        };
         _slider.ValueChanged += (_, _) =>
         {
             if (_showingModelValue) return;
-            _entry.Text = Format(_slider.Value);
+            SetReadout(_slider.Value);
             ValueChanged?.Invoke(_slider.Value);
         };
 
-        // Text input can contain a number identical to the currently
-        // displayed slider position even when the underlying clip model
-        // changed (for example after an undo or keyframe operation).
-        // An explicit text commit or Reset must still reach the editor.
+        // A user-specified value is a command to the clip model, not merely
+        // an attempt to change Slider.Value. The Slider may already display
+        // the target while the underlying clip has a different value (e.g.
+        // after undo/redo, keyframe evaluation or an in-flight refresh).
         void CommitUserValue(double requested)
         {
+            if (!double.IsFinite(requested)) return;
             var clamped = Math.Clamp(requested, _slider.Minimum, _slider.Maximum);
-            if (!double.IsFinite(clamped)) return;
-            if (Math.Abs(_slider.Value - clamped) > 1e-9)
-                _slider.Value = clamped; // ValueChanged forwards the edit.
-            else
-                ValueChanged?.Invoke(clamped); // Explicit same-value commit.
-            _entry.Text = Format(_slider.Value);
-            _lastSubmittedText = _entry.Text;
+            _showingModelValue = true;
+            try { _slider.Value = clamped; }
+            finally { _showingModelValue = false; }
+            SetReadout(clamped);
+            ValueChanged?.Invoke(clamped);
         }
-        void CommitEntry()
+
+        void CommitEntry(bool explicitEnter)
         {
-            var text = _entry.Text;
-            if (!double.TryParse(text, NumberStyles.Float,
+            // Losing focus after pressing Enter must never submit twice.
+            // Enter itself is always an explicit command, including when
+            // the text happens to match the already-visible slider value.
+            if (!explicitEnter && !_entryEdited)
+            {
+                SetReadout(_slider.Value);
+                return;
+            }
+            if (!double.TryParse(_entry.Text, NumberStyles.Float,
                     CultureInfo.CurrentCulture, out var value) ||
                 !double.IsFinite(value))
             {
-                _entry.Text = Format(_slider.Value);
-                _lastSubmittedText = _entry.Text;
+                SetReadout(_slider.Value);
                 return;
             }
-            value = Math.Clamp(value, _slider.Minimum, _slider.Maximum);
-            // Enter followed by focus loss is one edit. But if the model
-            // changed while the user was typing (e.g. an undo), explicitly
-            // writing the old text must still update that new value.
-            if (!string.Equals(text, _lastSubmittedText, StringComparison.Ordinal) ||
-                Math.Abs(value - _slider.Value) > 1e-9)
-                CommitUserValue(value);
-            _lastSubmittedText = _entry.Text;
+            CommitUserValue(value);
         }
-        _entry.LostFocus += (_, _) => CommitEntry();
+        _entry.LostFocus += (_, _) => CommitEntry(explicitEnter: false);
         _entry.KeyDown += (_, e) =>
         {
             if (e.Key != Key.Enter) return;
-            CommitEntry();
+            CommitEntry(explicitEnter: true);
             e.Handled = true;
         };
 
@@ -172,16 +178,21 @@ internal sealed class EffectSlider : UserControl
         try
         {
             _slider.Value = Math.Clamp(value, _slider.Minimum, _slider.Maximum);
-            // Keep partially typed numbers while refreshing the same clip.
-            // When selecting *another* clip, discard the previous edit
-            // instead of allowing LostFocus to write it into the new clip.
-            if (switchedClip || !_entry.IsFocused)
-            {
-                _entry.Text = Format(_slider.Value);
-                _lastSubmittedText = _entry.Text;
-            }
+            // Preserve an uncommitted number while this same clip refreshes.
+            // On selection change, immediately discard the old clip's text
+            // so LostFocus cannot submit it to a different timeline clip.
+            if (switchedClip || !_entry.IsFocused || !_entryEdited)
+                SetReadout(_slider.Value);
         }
         finally { _showingModelValue = false; }
+    }
+
+    private void SetReadout(double value)
+    {
+        _settingReadout = true;
+        try { _entry.Text = Format(value); }
+        finally { _settingReadout = false; }
+        _entryEdited = false;
     }
 
     public static string Format(double number) =>
@@ -203,9 +214,16 @@ internal sealed class EffectSlider : UserControl
             var clip = host.SelectedClip;
             if (clip is null ||
                 host.Project.LockedTracks[clip.TrackIndex]) return;
-            host.BeginEffectEdit();
-            var animated = property is { } p && clip.Keyframes.Any(k => k.Property == p);
+            var animated = property is { } p &&
+                clip.Keyframes.Any(k => k.Property == p);
             var time = ClipTime(host.Project, clip);
+
+            // Always deliver explicit user commands to the clip, including
+            // Reset at a value the model already holds. A second Reset must
+            // be able to invalidate an out-of-date preview, not be dropped
+            // by a model/slider equality check. Undo snapshots already
+            // discard unchanged states.
+            host.BeginEffectEdit();
             if (animated && property is { } key)
                 clip.SetKeyframe(key, time, value);
             else
