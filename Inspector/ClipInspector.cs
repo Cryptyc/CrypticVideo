@@ -43,6 +43,12 @@ internal sealed class ClipInspector : UserControl
         _transformCard, _maskCard, _keyingCard, _stabilizationCard, _timeRemapCard,
         _audioCard, _mixerCard, _keyframesCard;
     private readonly ComboBox _sectionFilter;
+    private readonly TextBox _effectSearch;
+    private readonly Button _clearEffectSearch;
+    private readonly TextBlock _searchStatus;
+    // Remember the user's expander choices while temporary search results
+    // are expanded, then restore them when the query is cleared.
+    private readonly Dictionary<Expander, bool> _expansionBeforeSearch = new();
     private readonly TextBlock _summaryDetails, _selectionState;
     private TimelineClip? _currentClip;
     private MediaAsset? _currentAsset;
@@ -109,6 +115,38 @@ internal sealed class ClipInspector : UserControl
         selection.Children.Add(_summaryDetails);
         selection.Children.Add(_selectionState);
         body.Children.Add(EditorTheme.Card(selection, emphasized: true));
+
+        var searchRow = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            ColumnSpacing = 7
+        };
+        _effectSearch = new TextBox
+        {
+            Watermark = "Search effects or settings by name…",
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            FontSize = 12
+        };
+        ToolTip.SetTip(_effectSearch,
+            "Filter clip effects, transforms, masks, transitions and audio controls by name");
+        _clearEffectSearch = new Button
+        {
+            Content = "Clear", Classes = { "ghost" },
+            IsEnabled = false
+        };
+        _clearEffectSearch.Click += (_, _) =>
+        {
+            _effectSearch.Text = "";
+            _effectSearch.Focus();
+        };
+        searchRow.Children.Add(_effectSearch);
+        Grid.SetColumn(_clearEffectSearch, 1);
+        searchRow.Children.Add(_clearEffectSearch);
+        body.Children.Add(EditorTheme.SectionLabel("FIND AN EFFECT"));
+        body.Children.Add(searchRow);
+        _searchStatus = EditorTheme.Help("");
+        _searchStatus.IsVisible = false;
+        body.Children.Add(_searchStatus);
 
         // Section navigation avoids a dense, unbroken list of controls.
         // This changes only which already-created controls are visible;
@@ -252,6 +290,8 @@ internal sealed class ClipInspector : UserControl
 
         _sectionFilter.SelectionChanged += (_, _) =>
             UpdateSectionVisibility(_currentClip, _currentAsset);
+        _effectSearch.TextChanged += (_, _) =>
+            UpdateSectionVisibility(_currentClip, _currentAsset);
     }
 
     /// <summary>
@@ -298,10 +338,20 @@ internal sealed class ClipInspector : UserControl
         UpdateSectionVisibility(clip, asset);
     }
 
+    /// <summary>Search both settings names and individual applied effect
+    /// instances. This is a view-only filter and never changes timeline
+    /// properties, effect ordering, selection, or undo history.</summary>
     private void UpdateSectionVisibility(TimelineClip? clip, MediaAsset? asset)
     {
+        var query = (_effectSearch.Text ?? "").Trim();
+        var searching = query.Length > 0;
+        _clearEffectSearch.IsEnabled = searching;
+        _effectStack.SetSearchQuery(query);
+
+        // Search is global even if the Show selector was set to Audio,
+        // Keyframes, or Motion beforehand; clearing the query restores it.
         var mode = _sectionFilter.SelectedIndex;
-        var all = mode <= 0;
+        var all = searching || mode <= 0;
         var effects = all || mode == 1;
         var motion = all || mode == 2;
         var audio = all || mode == 3;
@@ -311,21 +361,80 @@ internal sealed class ClipInspector : UserControl
             (clip.IsAudio || (asset?.HasAudio ?? false));
         var sourceClip = clip is not null && !clip.IsAdjustmentLayer &&
             clip.Title is null && !string.IsNullOrEmpty(clip.MediaId);
+        bool Match(params string[] names) =>
+            !searching || names.Any(name =>
+                name.Contains(query, StringComparison.OrdinalIgnoreCase));
 
-        _titleCard.IsVisible = motion && clip?.Title is not null;
+        _titleCard.IsVisible = motion && clip?.Title is not null &&
+            Match("Title", "Text", "Graphic", "Font", "Shadow", "Panel", "Animation");
         _effectsCard.IsVisible = effects && clip is not null &&
-            clip.Title is null;
-        _lookCard.IsVisible = effects && videoClip;
-        _transitionCard.IsVisible = effects && videoClip;
+            clip.Title is null &&
+            (Match("Effects", "Effect stack", "Filter", "Preset", "Stack") ||
+             _effectStack.HasNameMatch(clip, query));
+        _lookCard.IsVisible = effects && videoClip &&
+            Match("Colour", "Color", "Appearance", "Look", "Grade", "Grading",
+                "Exposure", "Contrast", "Saturation", "Vibrance", "Gamma",
+                "Temperature", "Tint", "Shadows", "Highlights", "Opacity",
+                "Adjustment strength");
+        _transitionCard.IsVisible = effects && videoClip &&
+            (Match("Transition", "Dissolve", "Video fade", "Feather", "Wipe",
+                "Slide", "Zoom reveal", "Whip", "Iris", "Clock") ||
+             ProfessionalTransitionLibrary.All.Any(d =>
+                 d.Name.Contains(query, StringComparison.OrdinalIgnoreCase)));
         _transformCard.IsVisible = motion && videoClip &&
-            clip?.IsAdjustmentLayer != true;
-        _maskCard.IsVisible = effects && videoClip;
-        _keyingCard.IsVisible = effects && sourceClip && videoClip;
-        _stabilizationCard.IsVisible = motion && sourceClip && videoClip;
-        _timeRemapCard.IsVisible = motion && sourceClip;
-        _audioCard.IsVisible = audio && sound;
-        _mixerCard.IsVisible = audio;
-        _keyframesCard.IsVisible = animation;
+            clip?.IsAdjustmentLayer != true &&
+            Match("Transform", "Framing", "Canvas fit", "Rotation", "Rotate",
+                "Zoom", "Position", "Reframe", "Scale");
+        _maskCard.IsVisible = effects && videoClip &&
+            Match("Mask", "Tracking", "Rotoscope", "Feather");
+        _keyingCard.IsVisible = effects && sourceClip && videoClip &&
+            Match("Keying", "Matte", "Chroma", "Luma", "Green screen");
+        _stabilizationCard.IsVisible = motion && sourceClip && videoClip &&
+            Match("Stabilisation", "Stabilization", "Smooth", "Camera shake");
+        _timeRemapCard.IsVisible = motion && sourceClip &&
+            Match("Speed", "Time", "Remap", "Retime", "Reverse", "Freeze");
+        _audioCard.IsVisible = audio && sound &&
+            Match("Audio", "Volume", "Level", "Gain", "Fade", "Crossfade");
+        _mixerCard.IsVisible = audio && (!searching || clip is not null) &&
+            Match("Audio mixer", "Mix", "Ducking", "Loudness", "Pan");
+        _keyframesCard.IsVisible = animation &&
+            (!searching || clip is not null) &&
+            Match("Keyframe", "Animation", "Easing", "Interpolation");
+
+        var cards = new[]
+        {
+            _titleCard, _effectsCard, _lookCard, _transitionCard,
+            _transformCard, _maskCard, _keyingCard, _stabilizationCard,
+            _timeRemapCard, _audioCard, _mixerCard, _keyframesCard
+        };
+        if (searching)
+        {
+            foreach (var card in cards)
+            {
+                if (card.Child is not Expander panel) continue;
+                if (!_expansionBeforeSearch.ContainsKey(panel))
+                    _expansionBeforeSearch[panel] = panel.IsExpanded;
+                if (card.IsVisible) panel.IsExpanded = true;
+            }
+        }
+        else if (_expansionBeforeSearch.Count > 0)
+        {
+            foreach (var (panel, wasExpanded) in _expansionBeforeSearch)
+                panel.IsExpanded = wasExpanded;
+            _expansionBeforeSearch.Clear();
+        }
+
+        _searchStatus.IsVisible = searching;
+        if (searching)
+        {
+            var count = cards.Count(card => card.IsVisible);
+            _searchStatus.Text = clip is null
+                ? "Select a timeline clip to search its effects."
+                : count == 0
+                    ? $"No effects or settings match \"{query}\" on this clip."
+                    : $"{count} matching section{(count == 1 ? "" : "s")}. " +
+                      "Clear the search to return to your previous view.";
+        }
     }
 
     /// <summary>Copy the clip's values into the controls. Call while the host is syncing.</summary>
