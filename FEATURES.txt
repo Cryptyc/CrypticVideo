@@ -5531,3 +5531,88 @@ with a blend mode shows the **FX** badge on the timeline.
 6. Save, reopen, and open a project saved by an earlier build.
 7. Switch the sequence to an HDR working space and confirm the note
    appears and the clip renders as Normal.
+
+
+## Professional Interactive Preview Editing & Effects Comparison
+
+The Preview Monitor has a scrollable tool row with **Transform**,
+**+ Transform keys**, **Reset transform**, **Guides**, **Snap**, **Capture A**,
+**Compare**, a split wipe slider, **Bypass FX**, and **Clear A**. These
+tools share the existing editor styling, selection and undo architecture.
+
+### Directly manipulate video in the preview
+
+- Enable **Transform** with an unlocked video/title clip under the playhead.
+  Drag *inside the outline* to move it, a corner to resize uniformly
+  (Zoom 0.25–4×), or the round handle above to rotate (−180° to +180°).
+  The outline, handles and guides never appear in exports.
+- Coordinates respect sequence aspect ratio, source image dimensions
+  and rotation metadata, and Fit/Fill/Stretch framing. Viewer movement
+  writes the same clip-space X/Y values as Clip Effects numeric controls.
+- Snap attracts the clip centre to the canvas centre and rotation to
+  nearby 15° intervals. Hold **Shift** while dragging to bypass snap.
+- **Guides** displays a rule-of-thirds grid and safe inset on the
+  active canvas. These are crop/composition *guides*, not destructive
+  crop handles. Clip Effects supports framing and mask-based crops.
+- **+ Transform keys** creates Rotation, Zoom, Position X and Position
+  Y keyframes at the playhead in one undo operation. When any of these
+  properties is already animated, a viewer drag writes its value at
+  the playhead; otherwise it edits its static property.
+- **Reset transform** sets rotation 0°, zoom 1× and position (0,0)
+  with one undo step. Animated properties receive a key at the
+  playhead rather than losing their animation.
+- Each pointer drag is one undo step; track locks, selection, inspector
+  values, keyframe curves, preview and export continue to agree.
+  Transform mode takes precedence over mask handles. Key-colour
+  sampling temporarily takes precedence over transforms.
+
+### Effects comparison, bypass and render feedback
+
+- **Capture A** freezes the current composited 960×540 preview. Playback
+  stops first for a frame-accurate reference. After adjusting effects,
+  compare the saved A with live B using **Compare: Split**. The wipe
+  slider adjusts the dividing line; Compare cycles B → Split → A → B.
+  Clear A discards the reference.
+- Reference frames are restricted to their selected clip, sequence
+  and exact timeline frame. Navigating to another frame hides A
+  rather than comparing unrelated images. Switching clips clears it.
+- **Bypass FX** previews a *neutralised immutable copy* of the selected
+  clip: style, colour grade, stack, opacity, transforms, masks, keying,
+  blend and transform keyframes are bypassed. Audio and transition timing
+  are preserved. Export, saved projects, original media and undo history
+  never inherit preview-only bypass.
+- The Preview Monitor shows the render refresh/ready state and current
+  clip rotation and zoom. Existing FFmpeg preview, proxy and background
+  cache fingerprinting continue to provide the actual B picture.
+- The viewer handles and numeric inspector controls both use the same
+  ClipTransformEditing.Set model/keyframe/clamping path.
+
+### Windows validation checklist (manual, no CI)
+
+1. Select an unlocked 16:9 video under the playhead; drag the centre,
+   corner resize handles and rotation handle. Test 0°→180°→0°,
+   1×→2×→1×, then Reset, undo/redo and export. Numeric fields and
+   rendered image must match after every step.
+2. Add transform keys; seek to other frames and drag all handle types.
+   Verify only the intended keyframe/property changes, easing survives,
+   and project save/reload/exports preserve results.
+3. Test vertical/square sequences, portrait smartphone videos with
+   rotation metadata, still images and Fit/Fill/Stretch framing.
+   Verify the outline follows the actual image centre and extent.
+4. Test centre/angle snapping and hold Shift to bypass. Toggle guides
+   and ensure no guides/handles appear in final exports.
+5. Lock a clip's track and test no edits. Test audio and adjustment
+   selections, masks, chroma-key eyedropper and transform mode toggles.
+6. Capture A, change grade/rotation, compare B/Split/A and move the
+   divider. Seek away and switch clips to verify stale comparison
+   frames never appear on unrelated content.
+7. Toggle preview-only FX bypass on a graded, masked, transformed clip.
+   Test live preview while bypassed and a real export; only the
+   preview should be neutral. Restore normal preview and confirm all
+   original settings remain intact.
+8. Enable proxies and background render cache, seek and edit repeatedly
+   while playing/paused. Check stale frames and effects do not leak
+   between renders. Test the detached viewer and display scaling.
+
+No changes to the GPU-native rendering engine, project file schema,
+CI, GitHub Actions or automated build checks.
