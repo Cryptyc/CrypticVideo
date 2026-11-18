@@ -27,6 +27,7 @@ public partial class MainWindow
             _maskOverlay.InvalidateVisual();
         }
         if (_keyColorPicker is not null) _keyColorPicker.CanvasAspect = settings.AspectRatio;
+        UpdateViewerTransformOverlay();
         if (SequenceSettingsLabel is null) return;
         SequenceSettingsLabel.Text = $"{settings.Width} × {settings.Height}   ·   " +
             settings.FrameRate.Label + (settings.UsesDropFrame ? " DF" : "");
