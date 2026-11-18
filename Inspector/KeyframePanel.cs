@@ -4,6 +4,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using CrypticVideo.Controls;
 using CrypticVideo.Models;
+using CrypticVideo.Controls;
 using CrypticVideo.Services;
 
 namespace CrypticVideo.Inspector;
@@ -78,7 +79,7 @@ internal sealed class KeyframePanel : UserControl
         panel.Children.Add(new TextBlock
         {
             Text = "Interpolation leaving the keyframe at the playhead",
-            FontSize = 10, Foreground = Brush.Parse("#9DAEC7")
+            FontSize = 11, Foreground = EditorTheme.Secondary
         });
         _easingPicker = new ComboBox
         {
