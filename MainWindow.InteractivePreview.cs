@@ -349,7 +349,7 @@ public partial class MainWindow
         var captureAvailabilityChanged =
             _viewerDisplayedFrameValid != currentRevision;
         _viewerDisplayedFrameValid = currentRevision;
-        RefreshViewerComparisonValidity();
+        RefreshViewerComparisonValidity(_viewerDisplayedFrame);
         if (captureAvailabilityChanged)
             UpdateViewerToolButtons();
         if (currentRevision)
@@ -361,7 +361,8 @@ public partial class MainWindow
             SetViewerPreviewFeedback(values is null
                 ? $"{render} · composite"
                 : $"{render} · R {values.RotationDegrees:0.#}° " +
-                  $"Z {values.Zoom:0.##}×");
+                  $"Z {values.Zoom:0.##}× · " +
+                  $"{clip!.EffectStack.Count(effect => effect.Enabled)} FX");
         }
     }
 
@@ -412,10 +413,10 @@ public partial class MainWindow
         UpdateViewerToolButtons();
     }
 
-    private void RefreshViewerComparisonValidity()
+    private void RefreshViewerComparisonValidity(long? displayedFrame = null)
     {
         if (_viewerComparison?.HasSnapshot != true) return;
-        var frame = SequenceTimecode.FrameAt(
+        var frame = displayedFrame ?? SequenceTimecode.FrameAt(
             _project.PlayheadSeconds, _project.SequenceSettings.FrameRate);
         if ((_viewerSnapshotFrame != frame ||
              _viewerSnapshotSequenceId != _project.ActiveSequenceId ||
