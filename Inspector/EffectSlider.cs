@@ -18,8 +18,13 @@ internal sealed class EffectSlider : UserControl
 {
     private readonly Slider _slider;
     private readonly TextBox _entry;
+    // Inspector refreshes must never be interpreted as new user edits.
+    // In particular, rebuilding a selected clip's current rotation/zoom
+    // should not generate another keyframe or undo transaction.
+    private bool _showingModelValue;
 
-    /// <summary>Raised for every value change, including <see cref="Show"/>.</summary>
+    /// <summary>Raised only for user edits (pointer, keyboard, text or Reset).
+    /// Programmatic <see cref="Show"/> updates are deliberately silent.</summary>
     public event Action<double>? ValueChanged;
 
     public string Title { get; }
@@ -87,7 +92,7 @@ internal sealed class EffectSlider : UserControl
             Content = "Reset", Classes = { "ghost" }, Padding = new Thickness(7, 4)
         };
         ToolTip.SetTip(reset, $"Reset {title}");
-        reset.Click += (_, _) => _slider.Value = defaultValue;
+        reset.Click += (_, _) => CommitUserValue(defaultValue);
 
         var right = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3 };
         right.Children.Add(_entry);
@@ -102,16 +107,43 @@ internal sealed class EffectSlider : UserControl
 
         _slider.ValueChanged += (_, _) =>
         {
+            if (_showingModelValue) return;
             _entry.Text = Format(_slider.Value);
             ValueChanged?.Invoke(_slider.Value);
         };
 
+        // Text input can contain a number identical to the currently
+        // displayed slider position even when the underlying clip model
+        // changed (for example after an undo or keyframe operation).
+        // An explicit text commit or Reset must still reach the editor.
+        void CommitUserValue(double requested)
+        {
+            var clamped = Math.Clamp(requested, _slider.Minimum, _slider.Maximum);
+            if (!double.IsFinite(clamped)) return;
+            if (Math.Abs(_slider.Value - clamped) > 1e-9)
+                _slider.Value = clamped; // ValueChanged forwards the edit.
+            else
+                ValueChanged?.Invoke(clamped); // Explicit same-value commit.
+            _entry.Text = Format(_slider.Value);
+        }
+        string? lastEntryCommit = null;
+        _entry.TextChanged += (_, _) =>
+        {
+            if (!string.Equals(_entry.Text, lastEntryCommit, StringComparison.Ordinal))
+                lastEntryCommit = null;
+        };
         void CommitEntry()
         {
-            if (double.TryParse(_entry.Text, NumberStyles.Float, CultureInfo.CurrentCulture,
+            var text = _entry.Text;
+            // Pressing Enter followed by LostFocus must not create two
+            // undo/refresh events for the same user input.
+            if (lastEntryCommit is not null && lastEntryCommit == text) return;
+            if (double.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture,
                 out var value) && double.IsFinite(value))
-                _slider.Value = Math.Clamp(value, minimum, maximum);
-            _entry.Text = Format(_slider.Value);
+                CommitUserValue(value);
+            else
+                _entry.Text = Format(_slider.Value);
+            lastEntryCommit = _entry.Text;
         }
         _entry.LostFocus += (_, _) => CommitEntry();
         _entry.KeyDown += (_, e) =>
@@ -124,14 +156,22 @@ internal sealed class EffectSlider : UserControl
         Content = layout;
     }
 
-    /// <summary>
-    /// Display a model value. The number box is rewritten even when the
-    /// value is unchanged, so text typed but not committed is discarded.
-    /// </summary>
+    /// <summary>Synchronise the numeric control from the clip model without
+    /// invoking ValueChanged and accidentally writing the value back. This
+    /// is used after undo/redo, seeking, switching clips and edit commits.</summary>
     public void Show(double value)
     {
-        _slider.Value = value;
-        _entry.Text = Format(value);
+        if (!double.IsFinite(value)) return;
+        _showingModelValue = true;
+        try
+        {
+            _slider.Value = Math.Clamp(value, _slider.Minimum, _slider.Maximum);
+            // Leave an in-progress typed number alone until Enter/LostFocus
+            // so a preview update cannot erase it halfway through typing.
+            if (!_entry.IsFocused)
+                _entry.Text = Format(_slider.Value);
+        }
+        finally { _showingModelValue = false; }
     }
 
     public static string Format(double number) =>
@@ -151,7 +191,8 @@ internal sealed class EffectSlider : UserControl
         {
             if (host.IsSyncing) return;
             var clip = host.SelectedClip;
-            if (clip is null) return;
+            if (clip is null ||
+                host.Project.LockedTracks[clip.TrackIndex]) return;
             host.BeginEffectEdit();
             var animated = property is { } p && clip.Keyframes.Any(k => k.Property == p);
             var time = ClipTime(host.Project, clip);
