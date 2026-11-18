@@ -152,7 +152,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         catch (ObjectDisposedException) { }
         FfmpegMediaService.Kill(video);
         FfmpegMediaService.Kill(audio);
-        try { output?.Stop(); } catch (Exception) { }
+        try { output?.Stop(); } catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline audio device stop", ex); }
     }
 
     private bool RememberVideo(Process process, int generation)

@@ -37,6 +37,6 @@ internal static class ProxyPreferences
         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
         var json = JsonSerializer.Serialize(new { mode = mode.ToString() },
             new JsonSerializerOptions { WriteIndented = true });
-        File.WriteAllText(file, json);
+        AtomicFile.WriteAllText(file, json);
     }
 }

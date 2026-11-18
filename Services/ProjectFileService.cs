@@ -162,7 +162,7 @@ internal static class ProjectFileService
         try
         {
             var json = JsonSerializer.Serialize(project, JsonOptions);
-            await File.WriteAllTextAsync(temporary, json, token);
+            await AtomicFile.WriteFlushedAsync(temporary, json, token);
             token.ThrowIfCancellationRequested();
             // Rotate only fully readable project snapshots. A failed save
             // never changes the previous target, nor its recovery versions.

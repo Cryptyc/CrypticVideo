@@ -54,18 +54,7 @@ internal static class RecoveryJournal
     {
         lock (Gate)
         {
-            Directory.CreateDirectory(Folder);
-            var target = SessionFile(entry.Id);
-            var temp = target + ".tmp";
-            try
-            {
-                File.WriteAllText(temp, JsonSerializer.Serialize(entry, Json));
-                File.Move(temp, target, true);
-            }
-            finally
-            {
-                if (File.Exists(temp)) File.Delete(temp);
-            }
+            AtomicFile.WriteAllText(SessionFile(entry.Id), JsonSerializer.Serialize(entry, Json));
         }
     }
 
@@ -198,6 +187,35 @@ internal static class DiagnosticsLog
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "CrypticVideo", "Diagnostics");
     internal static string LogFile => Path.Combine(Folder, "editor.log");
+
+    private static readonly Dictionary<string, (DateTime Last, int Suppressed)> Ignored = new();
+    private static readonly TimeSpan IgnoredWindow = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// Record an error that is deliberately not shown or rethrown (cleanup,
+    /// best-effort background work), so silent failures stay diagnosable.
+    /// Throttled per context: the first occurrence is logged with its stack,
+    /// then at most once a minute with a count of the ones skipped.
+    /// </summary>
+    internal static void LogIgnored(string context, Exception error)
+    {
+        if (error is OperationCanceledException) return;
+        int skipped;
+        lock (Ignored)
+        {
+            var now = DateTime.UtcNow;
+            if (Ignored.TryGetValue(context, out var entry) && now - entry.Last < IgnoredWindow)
+            {
+                Ignored[context] = (entry.Last, entry.Suppressed + 1);
+                return;
+            }
+            skipped = entry.Suppressed;
+            if (Ignored.Count > 500) Ignored.Clear();
+            Ignored[context] = (now, 0);
+        }
+        Write(skipped > 0 ? $"Ignored: {context} (+{skipped} similar in the last minute)"
+            : $"Ignored: {context}", error, includeStack: skipped == 0);
+    }
 
     internal static void Write(string context, Exception? error = null,
         bool includeStack = false)

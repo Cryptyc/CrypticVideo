@@ -34,13 +34,10 @@ internal static class PreviewEngine2Settings
     internal static void Save(PreviewResolutionMode mode)
     {
         if (!Enum.IsDefined(mode)) throw new ArgumentOutOfRangeException(nameof(mode));
-        Directory.CreateDirectory(Path.GetDirectoryName(PathName)!);
-        var temp = PathName + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(new
+        AtomicFile.WriteAllText(PathName, JsonSerializer.Serialize(new
         {
             resolutionMode = mode.ToString()
         }, new JsonSerializerOptions { WriteIndented = true }));
-        File.Move(temp, PathName, true);
     }
 }
 

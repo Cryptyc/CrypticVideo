@@ -422,7 +422,7 @@ internal sealed class ProxyMediaService : IDisposable
     private void Notify(ProxyUpdate status)
     {
         try { Changed?.Invoke(status); }
-        catch (Exception) { /* UI notifications must never crash the worker. */ }
+        catch (Exception ex) { DiagnosticsLog.LogIgnored("Proxy status notification", ex); /* UI notifications must never crash the worker. */ }
     }
 
     public void Dispose()

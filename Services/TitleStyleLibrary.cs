@@ -51,21 +51,15 @@ internal static class TitleStyleLibrary
                 "Maximum 30 saved title styles.");
             styles.Add(entry);
         }
-        Directory.CreateDirectory(Path.GetDirectoryName(PathName)!);
-        var temp = PathName + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(styles,
+        AtomicFile.WriteAllText(PathName, JsonSerializer.Serialize(styles,
             new JsonSerializerOptions { WriteIndented = true }));
-        File.Move(temp, PathName, true);
     }
 
     internal static void Delete(string name)
     {
         var styles = Load().Where(s => !string.Equals(s.Name, name,
             StringComparison.OrdinalIgnoreCase)).ToList();
-        Directory.CreateDirectory(Path.GetDirectoryName(PathName)!);
-        var temp = PathName + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(styles,
+        AtomicFile.WriteAllText(PathName, JsonSerializer.Serialize(styles,
             new JsonSerializerOptions { WriteIndented = true }));
-        File.Move(temp, PathName, true);
     }
 }

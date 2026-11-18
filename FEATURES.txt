@@ -3548,6 +3548,43 @@ Manual check: start a long export or proxy build, then end CrypticVideo
 from Task Manager. Within a second or two no ffmpeg.exe remains in the
 Details tab.
 
+### Settings survive crashes and power cuts
+
+Preferences, shortcuts, workspace layouts, effect and title presets,
+delivery presets and history, the recovery journal and exported subtitle
+files are now written safely. The new contents go to a temporary file in
+the same folder, are flushed to disk, and then replace the old file in one
+step. A crash, kill or power cut mid-save leaves the previous file intact.
+Previously these files were truncated first and could be left empty, which
+reset the setting.
+
+- Project saves already used a temporary file. That file is now also
+  flushed to disk before it replaces the project, so a power cut right
+  after saving cannot leave an empty project file.
+- If another program briefly holds the file (a virus scanner, a backup
+  tool), the save retries for up to about 0.3 seconds before failing.
+- Two editor instances saving the same setting at once each write their own
+  temporary file. The file always ends up as one complete version, never
+  a mix; if the replace still fails, that save reports an error.
+
+### Silent failures are logged
+
+Background work that deliberately carries on after an error (preview cache
+planning, stopping an audio device that has disappeared, preview decoder
+shutdown, proxy status updates, effect drag and drop) used to discard the
+error. Each now writes a line to `editor.log`, named by what failed, with
+its stack the first time. A failure that repeats is logged at most once a
+minute per source, with a count of the ones skipped. Cancellation is not
+logged. The editor behaves exactly as before; only the log is new.
+
+There is no reliable way to trigger these by hand. Verified with a
+throwaway harness: interrupted, cancelled and blocked writes keep the old
+file and leave no temporary files, concurrent writers never produce a
+partial file, project saves still rotate their recovery copies, and the log
+throttling behaves as described. In normal use, check that settings and
+presets still save and reload, and that no `*.tmp` files collect in
+`%LOCALAPPDATA%\CrypticVideo` or beside saved projects.
+
 ## Project Consolidation & Archiving
 
 Choose **File → Collect Project Files & Archive…** to create a portable copy of

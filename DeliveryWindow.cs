@@ -615,8 +615,7 @@ internal sealed partial class DeliveryWindow : Window
                 throw new InvalidOperationException("Maximum 30 custom presets.");
             _userProfiles.Add(profile);
             _profiles.Add(profile);
-            Directory.CreateDirectory(Path.GetDirectoryName(PresetsPath)!);
-            File.WriteAllText(PresetsPath, JsonSerializer.Serialize(_userProfiles));
+            AtomicFile.WriteAllText(PresetsPath, JsonSerializer.Serialize(_userProfiles));
             _preset.ItemsSource = _profiles.ToArray();
             _preset.SelectedIndex = _profiles.Count - 1;
             _status.Text = $"Saved reusable preset: {label}.";
@@ -755,8 +754,7 @@ internal sealed partial class DeliveryWindow : Window
         _history.Text = string.Join("\n", _log.Take(5));
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(HistoryPath)!);
-            File.WriteAllText(HistoryPath, JsonSerializer.Serialize(_log));
+            AtomicFile.WriteAllText(HistoryPath, JsonSerializer.Serialize(_log));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }

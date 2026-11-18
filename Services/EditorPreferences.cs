@@ -79,8 +79,7 @@ internal static class EditorPreferences
     public static void Save(EditorSettings settings)
     {
         var path = FilePath;
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        File.WriteAllText(path, JsonSerializer.Serialize(new
+        AtomicFile.WriteAllText(path, JsonSerializer.Serialize(new
         {
             timelineThumbnails = settings.Thumbnails.ToString(),
             exportEncoding = settings.ExportEncoding.ToString(),

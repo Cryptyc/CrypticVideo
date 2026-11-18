@@ -57,7 +57,7 @@ public partial class MainWindow
                 {
                     try { _renderCache.Schedule(snapshot, playhead, cancellation.Token); }
                     catch (OperationCanceledException) { }
-                    catch (Exception) { }
+                    catch (Exception ex) { DiagnosticsLog.LogIgnored("Background cache scheduling", ex); }
                     finally
                     {
                         lock (_cachePlanningGate)
@@ -69,10 +69,11 @@ public partial class MainWindow
                     }
                 });
             }
-            catch (Exception)
+            catch (Exception ex)
             {
                 // A temporarily invalid edit or missing source is diagnosed
                 // by the foreground preview, not by low-priority caching.
+                DiagnosticsLog.LogIgnored("Background cache planning", ex);
             }
         };
     }

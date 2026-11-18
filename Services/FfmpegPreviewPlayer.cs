@@ -86,7 +86,8 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
         try { cancellation?.Cancel(); } catch (ObjectDisposedException) { }
         FfmpegMediaService.Kill(video);
         FfmpegMediaService.Kill(audio);
-        try { output?.Stop(); } catch (Exception) { /* Device might have gone away. */ }
+        // The audio device might have gone away.
+        try { output?.Stop(); } catch (Exception ex) { DiagnosticsLog.LogIgnored("Preview audio device stop", ex); }
         // The asynchronous decoder task owns the cancellation and process
         // lifetime. Do not dispose them while that task can still be running.
     }

@@ -228,8 +228,7 @@ internal static class EditingShortcuts
     {
         if (!Validate(bindings, out var problem))
             throw new ArgumentException(problem);
-        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-        File.WriteAllText(FilePath, JsonSerializer.Serialize(bindings,
+        AtomicFile.WriteAllText(FilePath, JsonSerializer.Serialize(bindings,
             new JsonSerializerOptions { WriteIndented = true }));
     }
 

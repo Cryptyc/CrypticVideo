@@ -430,7 +430,8 @@ public partial class MainWindow
             if (Path.GetExtension(path).Length == 0) path += ".srt";
             var format = CaptionFormatService.FromPath(path);
             var output = CaptionFormatService.Write(cues, format);
-            await File.WriteAllTextAsync(path, output, System.Text.Encoding.UTF8);
+            // Replacing an existing subtitle file must never leave it half-written.
+            await AtomicFile.WriteAllTextAsync(path, output, encoding: System.Text.Encoding.UTF8);
             CaptionMessage($"Exported {cues.Count} {format} subtitles to {path}.");
         }
         catch (Exception ex) { CaptionMessage("Subtitle export failed: " + ex.Message); }

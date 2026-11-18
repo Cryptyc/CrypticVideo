@@ -52,10 +52,7 @@ internal static class WorkspaceLayouts
     {
         if (presets.Count > 20 || presets.Any(p => !Valid(p)))
             throw new ArgumentException("Invalid workspace preset.");
-        Directory.CreateDirectory(Path.GetDirectoryName(PathName)!);
-        var temp = PathName + ".tmp";
-        File.WriteAllText(temp, JsonSerializer.Serialize(presets,
+        AtomicFile.WriteAllText(PathName, JsonSerializer.Serialize(presets,
             new JsonSerializerOptions { WriteIndented = true }));
-        File.Move(temp, PathName, true);
     }
 }

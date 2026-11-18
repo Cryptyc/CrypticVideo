@@ -53,6 +53,6 @@ internal static class PlaybackPreferences
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         var json = JsonSerializer.Serialize(new { decodeMode = mode.ToString() },
             new JsonSerializerOptions { WriteIndented = true });
-        File.WriteAllText(path, json);
+        AtomicFile.WriteAllText(path, json);
     }
 }

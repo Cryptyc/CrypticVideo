@@ -105,14 +105,7 @@ internal static class EffectPresetLibrary
         var json = JsonSerializer.Serialize(library, Json);
         if (System.Text.Encoding.UTF8.GetByteCount(json) > MaxBytes)
             throw new InvalidDataException("Preset library exceeds 1 MiB.");
-        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
-        var temp = FilePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            File.WriteAllText(temp, json);
-            File.Move(temp, FilePath, overwrite: true);
-        }
-        finally { if (File.Exists(temp)) File.Delete(temp); }
+        AtomicFile.WriteAllText(FilePath, json);
     }
 
     public static VideoEffectPreset Capture(TimelineClip clip,
@@ -188,6 +181,6 @@ internal static class EffectPresetLibrary
     {
         if (!Valid(preset))
             throw new InvalidDataException("Cannot export invalid effect preset.");
-        File.WriteAllText(path, JsonSerializer.Serialize(preset, Json));
+        AtomicFile.WriteAllText(path, JsonSerializer.Serialize(preset, Json));
     }
 }

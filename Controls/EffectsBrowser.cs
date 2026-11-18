@@ -163,10 +163,11 @@ internal sealed class EffectsBrowser : UserControl
             {
                 await DragDrop.DoDragDropAsync(start, data, DragDropEffects.Copy);
             }
-            catch (Exception)
+            catch (Exception ex)
             {
                 // A canceled drag must never modify the selected clip.
                 // The user can double-click instead.
+                DiagnosticsLog.LogIgnored("Effect drag", ex);
             }
         };
         row.PointerReleased += (_, _) => ResetDrag();

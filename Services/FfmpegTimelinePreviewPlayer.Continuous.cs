@@ -136,7 +136,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                             {
                                 PlaybackFailed?.Invoke(generation,
                                     "Audio preview: " + ex.Message);
-                                try { output?.Stop(); } catch (Exception) { }
+                                try { output?.Stop(); } catch (Exception stopError) { DiagnosticsLog.LogIgnored("Timeline audio device stop after start failure", stopError); }
                                 output?.Dispose();
                                 output = null;
                                 audioClock = null;
@@ -204,7 +204,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
               if (request is null) break;
               try { await videoWorker; }
               catch (OperationCanceledException) { }
-              catch (Exception) { }
+              catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline video producer (angle switch)", ex); }
               videoCancellation.Dispose();
               channel = NewVideoQueue();
               videoCancellation = CancellationTokenSource.CreateLinkedTokenSource(
@@ -253,16 +253,16 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             // writing PCM or touching a process after the output is disposed.
             try { await videoWorker; }
             catch (OperationCanceledException) { }
-            catch (Exception) { }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline video producer", ex); }
             videoCancellation.Dispose();
             try { await audioWorker; }
             catch (OperationCanceledException) { }
-            catch (Exception) { }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline audio producer", ex); }
 
             while (channel.Reader.TryRead(out var frame))
                 ArrayPool<byte>.Shared.Return(frame.Pixels);
 
-            try { output?.Stop(); } catch (Exception) { }
+            try { output?.Stop(); } catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline audio device stop", ex); }
             output?.Dispose();
             lock (_gate)
             {
