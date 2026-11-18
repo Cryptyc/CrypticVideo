@@ -1094,8 +1094,10 @@ public partial class TimelineView : Control
             Add("Zoom to selection", "ZoomSelection");
             Add("Copy selected clips", "Copy");
             Add("Copy attributes from this clip", "CopyAttributes");
-            Add("Paste attributes to selected clips…", "PasteAttributes", writable);
-            Add("Batch edit effects on selected clips…", "BatchEffects", writable);
+            // These batch tools skip locked destinations individually, so do
+            // not disable them merely because the clicked clip is locked.
+            Add("Paste attributes to selected clips…", "PasteAttributes");
+            Add("Batch edit effects on selected clips…", "BatchEffects");
             Add("Delete selected clips", "Delete", writable);
             Add("Ripple delete", "RippleDelete", writable);
             Add("Link selected clips", "Link", writable);
