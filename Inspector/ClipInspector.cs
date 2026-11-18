@@ -13,7 +13,6 @@ namespace CrypticVideo.Inspector;
 /// out in its column. Each owner keeps building and syncing its own section.
 /// </summary>
 internal sealed record InspectorSections(
-    Control TitleEditor,
     Control EffectStack,
     Control Masks,
     Control Keying,
@@ -27,8 +26,8 @@ internal sealed record InspectorSections(
     Action<TimelineClip, int> ApplyVideoTransition);
 
 /// <summary>
-/// The CLIP PROPERTIES column: the selection summary, transform, base
-/// effects, transitions, audio levels and keyframes, with the feature
+/// The CLIP PROPERTIES column: the selection summary, title editor,
+/// transform, base effects, transitions, audio levels and keyframes, with the feature
 /// sections from <see cref="InspectorSections"/> in between. It reads the
 /// selected clip through <see cref="IClipEditHost"/> and sends every change
 /// back through it, so edits are undoable like any other.
@@ -37,6 +36,7 @@ internal sealed class ClipInspector : UserControl
 {
     private readonly IClipEditHost _host;
     private readonly TextBlock _summary;
+    private readonly TitleEditor _title;
     private readonly Button _resetAll;
     private readonly StackPanel _videoSection, _transformSection, _audioSection;
     private readonly ComboBox _canvasFit, _effectPreset, _videoTransition, _audioTransition;
@@ -76,7 +76,8 @@ internal sealed class ClipInspector : UserControl
             TextWrapping = TextWrapping.Wrap, LineHeight = 17
         };
         body.Children.Add(_summary);
-        body.Children.Add(sections.TitleEditor);
+        _title = new TitleEditor(host);
+        body.Children.Add(_title);
         // Visible for both video and audio clips; all effects are
         // independently reorderable and maintain stable per-instance IDs.
         body.Children.Add(sections.EffectStack);
@@ -175,11 +176,13 @@ internal sealed class ClipInspector : UserControl
             : $"SOURCE  {clip.Name}\nTRACK  {project.Tracks[clip.TrackIndex].Name}\n" +
               $"START  {clip.Start:0.000}s   LENGTH  {clip.Duration:0.000}s";
 
+        _title.IsVisible = clip?.Title is not null;
         _videoSection.IsVisible = clip is { IsAudio: false };
         _transformSection.IsVisible = clip?.IsAdjustmentLayer != true;
         _audioSection.IsVisible = clip is not null &&
             (clip.IsAudio || (asset?.HasAudio ?? false));
         var unlocked = clip is not null && !project.LockedTracks[clip.TrackIndex];
+        _title.IsEnabled = unlocked;
         _videoSection.IsEnabled = unlocked;
         _audioSection.IsEnabled = unlocked;
         _resetAll.IsEnabled = unlocked;
@@ -189,6 +192,7 @@ internal sealed class ClipInspector : UserControl
     /// <summary>Copy the clip's values into the controls. Call while the host is syncing.</summary>
     public void Sync(TimelineClip? clip)
     {
+        _title.Sync(clip?.Title);
         var values = clip?.GetEffectsAt(clip is null ? 0 : EffectSlider.ClipTime(_host.Project, clip));
         _rotation.Show(values?.RotationDegrees ?? 0);
         _zoom.Show(values?.Zoom ?? 1);

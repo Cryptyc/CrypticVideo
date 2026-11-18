@@ -1,50 +1,58 @@
 using Avalonia;
 using Avalonia.Controls;
-using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
-namespace CrypticVideo;
+namespace CrypticVideo.Inspector;
 
-public partial class MainWindow
+/// <summary>
+/// Motion graphics tools inside the title editor: italic, alignment and
+/// letter spacing; built-in design templates; saved title styles; and up to
+/// 24 shape layers painted behind the text.
+/// </summary>
+internal sealed class TitleMotionPanel : UserControl
 {
-    private CheckBox? _motionItalic;
-    private ComboBox? _motionAlignment;
-    private Slider? _motionTracking;
-    private StackPanel? _motionShapeEditors;
-    private ComboBox? _motionSavedStyles;
-    private TextBox? _motionStyleName;
-    private bool _motionStylesLoaded;
+    private readonly IClipEditHost _host;
+    private readonly TitleEditor _editor;
+    private readonly CheckBox _italic;
+    private readonly ComboBox _alignment;
+    private readonly Slider _tracking;
+    private readonly StackPanel _shapeEditors;
+    private readonly ComboBox _savedStyles;
+    private readonly TextBox _styleName;
+    private bool _stylesLoaded;
     private TitleGraphic? _displayedShapesTitle;
 
-    private Control BuildMotionGraphicsPanel()
+    public TitleMotionPanel(IClipEditHost host, TitleEditor editor)
     {
+        _host = host;
+        _editor = editor;
         var panel = new StackPanel { Spacing = 8 };
-        panel.Children.Add(SectionTitle("ADVANCED TYPOGRAPHY"));
-        _motionItalic = new CheckBox { Content = "Italic text" };
-        _motionItalic.IsCheckedChanged += (_, _) =>
-            EditTitle(t => t with { Italic = _motionItalic.IsChecked == true });
-        panel.Children.Add(_motionItalic);
-        _motionAlignment = new ComboBox
+        panel.Children.Add(InspectorUi.SectionTitle("ADVANCED TYPOGRAPHY"));
+        _italic = new CheckBox { Content = "Italic text" };
+        _italic.IsCheckedChanged += (_, _) =>
+            Edit(t => t with { Italic = _italic.IsChecked == true });
+        panel.Children.Add(_italic);
+        _alignment = new ComboBox
         {
             ItemsSource = new[] { "Centered", "Left aligned", "Right aligned" },
             SelectedIndex = 0
         };
-        _motionAlignment.SelectionChanged += (_, _) =>
+        _alignment.SelectionChanged += (_, _) =>
         {
-            if (_motionAlignment.SelectedIndex >= 0)
-                EditTitle(t => t with
+            if (_alignment.SelectedIndex >= 0)
+                Edit(t => t with
                 {
-                    Alignment = (TitleTextAlignment)_motionAlignment.SelectedIndex
+                    Alignment = (TitleTextAlignment)_alignment.SelectedIndex
                 });
         };
-        panel.Children.Add(_motionAlignment);
-        panel.Children.Add(TitleNumber("Letter spacing (px)", -5, 30, 0,
-            (t, v) => t with { Tracking = v }, out _motionTracking));
+        panel.Children.Add(_alignment);
+        panel.Children.Add(editor.Number("Letter spacing (px)", -5, 30, 0,
+            (t, v) => t with { Tracking = v }, out _tracking));
 
-        panel.Children.Add(SectionTitle("DESIGN TEMPLATES"));
+        panel.Children.Add(InspectorUi.SectionTitle("DESIGN TEMPLATES"));
         var builtIns = new StackPanel
         {
             Orientation = Orientation.Horizontal, Spacing = 5
@@ -56,62 +64,60 @@ public partial class MainWindow
         })
         {
             var button = new Button { Content = label, Padding = new Thickness(7, 5) };
-            button.Click += (_, _) => ApplyTitleDesign(id);
+            button.Click += (_, _) => ApplyDesign(id);
             builtIns.Children.Add(button);
         }
         panel.Children.Add(builtIns);
-        _motionSavedStyles = new ComboBox
+        _savedStyles = new ComboBox
         {
             HorizontalAlignment = HorizontalAlignment.Stretch,
             PlaceholderText = "Select a saved title style"
         };
-        panel.Children.Add(_motionSavedStyles);
-        _motionStyleName = new TextBox { Watermark = "Custom title style name (max 48)" };
-        panel.Children.Add(_motionStyleName);
+        panel.Children.Add(_savedStyles);
+        _styleName = new TextBox { Watermark = "Custom title style name (max 48)" };
+        panel.Children.Add(_styleName);
         var stylesRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
         var save = new Button { Content = "Save style" };
         save.Click += (_, _) =>
         {
-            var clip = SelectedClip();
-            if (clip?.Title is not { } title) return;
+            if (_host.SelectedClip?.Title is not { } title) return;
             try
             {
-                TitleStyleLibrary.Save(_motionStyleName?.Text ?? "", title);
-                _motionStylesLoaded = false;
-                RefreshSavedTitleStyles();
-                SetStatus("Saved reusable title style.");
+                TitleStyleLibrary.Save(_styleName.Text ?? "", title);
+                _stylesLoaded = false;
+                RefreshSavedStyles();
+                _host.SetStatus("Saved reusable title style.");
             }
-            catch (Exception ex) { SetStatus($"Cannot save style: {ex.Message}"); }
+            catch (Exception ex) { _host.SetStatus($"Cannot save style: {ex.Message}"); }
         };
         var apply = new Button { Content = "Apply style" };
         apply.Click += (_, _) =>
         {
-            if (_motionSavedStyles?.SelectedItem is not SavedTitleStyle style) return;
-            var clip = SelectedClip();
-            if (clip?.Title is not { } current) return;
+            if (_savedStyles.SelectedItem is not SavedTitleStyle style) return;
+            if (_host.SelectedClip?.Title is not { } current) return;
             // Preserve the title's actual wording; templates store its look.
-            EditTitle(_ => style.Graphic with { Text = current.Text });
-            UpdateInspector();
+            Edit(_ => style.Graphic with { Text = current.Text });
+            _host.RefreshInspector();
         };
         var delete = new Button { Content = "Delete style" };
         delete.Click += (_, _) =>
         {
-            if (_motionSavedStyles?.SelectedItem is not SavedTitleStyle style) return;
+            if (_savedStyles.SelectedItem is not SavedTitleStyle style) return;
             try
             {
                 TitleStyleLibrary.Delete(style.Name);
-                _motionStylesLoaded = false;
-                RefreshSavedTitleStyles();
-                SetStatus($"Deleted title style: {style.Name}.");
+                _stylesLoaded = false;
+                RefreshSavedStyles();
+                _host.SetStatus($"Deleted title style: {style.Name}.");
             }
-            catch (Exception ex) { SetStatus(ex.Message); }
+            catch (Exception ex) { _host.SetStatus(ex.Message); }
         };
         stylesRow.Children.Add(save);
         stylesRow.Children.Add(apply);
         stylesRow.Children.Add(delete);
         panel.Children.Add(stylesRow);
 
-        panel.Children.Add(SectionTitle("SHAPE LAYERS"));
+        panel.Children.Add(InspectorUi.SectionTitle("SHAPE LAYERS"));
         var addRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
         foreach (var (name, kind) in new[]
         {
@@ -121,29 +127,12 @@ public partial class MainWindow
         })
         {
             var button = new Button { Content = name, Padding = new Thickness(6, 5) };
-            button.Click += (_, _) =>
-            {
-                var title = SelectedClip()?.Title;
-                if (title is null || (title.Shapes?.Count ?? 0) >= 24)
-                {
-                    SetStatus("Select a title with fewer than 24 shapes."); return;
-                }
-                var shapes = title.Shapes?.ToList() ?? new();
-                shapes.Add(new MotionShape(Kind: kind,
-                    X: 960, Y: title.Layout == TitleLayout.LowerThird ? 840 : 540,
-                    Width: kind == MotionShapeKind.Line ? 440 : 380,
-                    Height: kind == MotionShapeKind.Ellipse ? 180 : 100,
-                    Fill: kind == MotionShapeKind.Ellipse ? "#885C36FF" : "#8849C9FF",
-                    Stroke: "#FFFFFFFF", StrokeWidth:
-                    kind == MotionShapeKind.Line ? 7 : 0));
-                EditTitle(t => t with { Shapes = shapes.ToArray() });
-                RefreshShapeEditors(SelectedClip()?.Title);
-            };
+            button.Click += (_, _) => AddShape(kind);
             addRow.Children.Add(button);
         }
         panel.Children.Add(addRow);
-        _motionShapeEditors = new StackPanel { Spacing = 8 };
-        panel.Children.Add(_motionShapeEditors);
+        _shapeEditors = new StackPanel { Spacing = 8 };
+        panel.Children.Add(_shapeEditors);
         panel.Children.Add(new TextBlock
         {
             Text = "Shapes are painted behind text and follow the title clip's " +
@@ -152,33 +141,53 @@ public partial class MainWindow
             TextWrapping = TextWrapping.Wrap, FontSize = 10,
             Foreground = Brush.Parse("#A9BBD4")
         });
-        return panel;
+        Content = panel;
     }
 
-    private void RefreshMotionGraphicsPanel(TitleGraphic? title)
+    /// <summary>Copy a title's motion settings into the controls. Call while the host is syncing.</summary>
+    public void Sync(TitleGraphic? title)
     {
-        if (_motionItalic is not null) _motionItalic.IsChecked = title?.Italic ?? false;
-        if (_motionAlignment is not null)
-            _motionAlignment.SelectedIndex = (int)(title?.Alignment ??
-                TitleTextAlignment.Center);
-        if (_motionTracking is not null) _motionTracking.Value = title?.Tracking ?? 0;
+        _italic.IsChecked = title?.Italic ?? false;
+        _alignment.SelectedIndex = (int)(title?.Alignment ?? TitleTextAlignment.Center);
+        _tracking.Value = title?.Tracking ?? 0;
         RefreshShapeEditors(title);
-        RefreshSavedTitleStyles();
+        RefreshSavedStyles();
     }
 
-    private void RefreshSavedTitleStyles()
+    private void Edit(Func<TitleGraphic, TitleGraphic> update) => _editor.Edit(update);
+
+    private void RefreshSavedStyles()
     {
-        if (_motionSavedStyles is null || _motionStylesLoaded) return;
-        _motionStylesLoaded = true;
-        var previous = (_motionSavedStyles.SelectedItem as SavedTitleStyle)?.Name;
+        if (_stylesLoaded) return;
+        _stylesLoaded = true;
+        var previous = (_savedStyles.SelectedItem as SavedTitleStyle)?.Name;
         var styles = TitleStyleLibrary.Load();
-        _motionSavedStyles.ItemsSource = styles;
-        _motionSavedStyles.SelectedItem = styles.FirstOrDefault(s => s.Name == previous);
+        _savedStyles.ItemsSource = styles;
+        _savedStyles.SelectedItem = styles.FirstOrDefault(s => s.Name == previous);
     }
 
-    private void EditMotionShape(int index, Func<MotionShape, MotionShape> edit)
+    private void AddShape(MotionShapeKind kind)
     {
-        EditTitle(title =>
+        var title = _host.SelectedClip?.Title;
+        if (title is null || (title.Shapes?.Count ?? 0) >= 24)
+        {
+            _host.SetStatus("Select a title with fewer than 24 shapes."); return;
+        }
+        var shapes = title.Shapes?.ToList() ?? new();
+        shapes.Add(new MotionShape(Kind: kind,
+            X: 960, Y: title.Layout == TitleLayout.LowerThird ? 840 : 540,
+            Width: kind == MotionShapeKind.Line ? 440 : 380,
+            Height: kind == MotionShapeKind.Ellipse ? 180 : 100,
+            Fill: kind == MotionShapeKind.Ellipse ? "#885C36FF" : "#8849C9FF",
+            Stroke: "#FFFFFFFF", StrokeWidth:
+            kind == MotionShapeKind.Line ? 7 : 0));
+        Edit(t => t with { Shapes = shapes.ToArray() });
+        RefreshShapeEditors(_host.SelectedClip?.Title);
+    }
+
+    private void EditShape(int index, Func<MotionShape, MotionShape> edit)
+    {
+        Edit(title =>
         {
             var shapes = title.Shapes?.ToArray() ?? Array.Empty<MotionShape>();
             if (index < 0 || index >= shapes.Length) return title;
@@ -198,7 +207,7 @@ public partial class MainWindow
         var slider = new Slider { Minimum = min, Maximum = max, Value = current,
             SmallChange = 1, LargeChange = 10 };
         slider.ValueChanged += (_, _) =>
-            EditMotionShape(index, shape => update(shape, Math.Round(slider.Value, 1)));
+            EditShape(index, shape => update(shape, Math.Round(slider.Value, 1)));
         Grid.SetColumn(slider, 1);
         row.Children.Add(slider);
         return row;
@@ -218,27 +227,27 @@ public partial class MainWindow
             var value = (field.Text ?? "").Trim();
             if (!GraphicOverlayService.IsColor(value))
             {
-                SetStatus("Shape colour must be #RRGGBB or #AARRGGBB.");
+                _host.SetStatus("Shape colour must be #RRGGBB or #AARRGGBB.");
                 field.Text = current;
                 return;
             }
-            EditMotionShape(index, shape => update(shape, value.ToUpperInvariant()));
+            EditShape(index, shape => update(shape, value.ToUpperInvariant()));
         };
         Grid.SetColumn(field, 1);
         row.Children.Add(field);
         return row;
     }
 
+    /// <summary>Rebuilt only when the title record changes, so focus survives syncs.</summary>
     private void RefreshShapeEditors(TitleGraphic? title)
     {
-        if (_motionShapeEditors is null ||
-            ReferenceEquals(title, _displayedShapesTitle)) return;
+        if (ReferenceEquals(title, _displayedShapesTitle)) return;
         _displayedShapesTitle = title;
-        _motionShapeEditors.Children.Clear();
+        _shapeEditors.Children.Clear();
         var shapes = title?.Shapes ?? Array.Empty<MotionShape>();
         if (shapes.Count == 0)
         {
-            _motionShapeEditors.Children.Add(new TextBlock
+            _shapeEditors.Children.Add(new TextBlock
             {
                 Text = "No shapes. Add a rectangle, ellipse, or line.",
                 FontSize = 11, Foreground = Brush.Parse("#A5B7D0")
@@ -268,11 +277,11 @@ public partial class MainWindow
             Command("↓", 2, () => MoveShape(i, 1));
             Command("×", 3, () =>
             {
-                EditTitle(t => t with
+                Edit(t => t with
                 {
                     Shapes = t.Shapes?.Where((_, j) => j != i).ToArray()
                 });
-                RefreshShapeEditors(SelectedClip()?.Title);
+                RefreshShapeEditors(_host.SelectedClip?.Title);
             });
             block.Children.Add(row);
             block.Children.Add(ShapeValue("X", i, -1920, 3840, shape.X,
@@ -293,7 +302,7 @@ public partial class MainWindow
                 (s, v) => s with { Fill = v }));
             block.Children.Add(ShapeColor("Outline", i, shape.Stroke,
                 (s, v) => s with { Stroke = v }));
-            _motionShapeEditors.Children.Add(new Border
+            _shapeEditors.Children.Add(new Border
             {
                 BorderBrush = Brush.Parse("#394458"), BorderThickness = new Thickness(1),
                 CornerRadius = new CornerRadius(5), Child = block
@@ -303,19 +312,19 @@ public partial class MainWindow
 
     private void MoveShape(int index, int direction)
     {
-        var title = SelectedClip()?.Title;
+        var title = _host.SelectedClip?.Title;
         if (title?.Shapes is not { } shapes) return;
         var other = index + direction;
         if (other < 0 || other >= shapes.Count) return;
         var reordered = shapes.ToArray();
         (reordered[index], reordered[other]) = (reordered[other], reordered[index]);
-        EditTitle(t => t with { Shapes = reordered });
-        RefreshShapeEditors(SelectedClip()?.Title);
+        Edit(t => t with { Shapes = reordered });
+        RefreshShapeEditors(_host.SelectedClip?.Title);
     }
 
-    private void ApplyTitleDesign(string id)
+    private void ApplyDesign(string id)
     {
-        var clip = SelectedClip();
+        var clip = _host.SelectedClip;
         if (clip?.Title is not { } original) return;
         TitleGraphic template = id switch
         {
@@ -362,8 +371,8 @@ public partial class MainWindow
                 }
             }
         };
-        EditTitle(_ => template);
-        UpdateInspector();
-        SetStatus($"Applied {id} graphic template to {clip.Name}.");
+        Edit(_ => template);
+        _host.RefreshInspector();
+        _host.SetStatus($"Applied {id} graphic template to {clip.Name}.");
     }
 }

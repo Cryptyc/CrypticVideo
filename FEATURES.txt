@@ -3597,14 +3597,19 @@ It is now a set of controls in `Inspector/`:
 - `EffectSlider` is the labelled slider, number box and reset button used
   throughout the inspector, including colour grading, wipe feather and
   adjustment strength.
+- `TitleEditor` and `TitleMotionPanel` own the title section: text,
+  layout, font, colours, shadow and panel, one-click animations,
+  typography, design templates, saved styles and shape layers.
 - `IClipEditHost` is all the inspector needs from the editor: the selected
   clip, the undo calls (begin, coalesce, commit), preview refresh, status
   and seeking.
 
-Feature sections built elsewhere (title editor, effect stack, masks, keying,
+Feature sections built elsewhere (effect stack, masks, keying,
 stabilisation, time remapping, grading, the audio mixer) are passed in and
 keep their own code; the next step is to move them behind the same
-interface one at a time. `MainWindow.axaml.cs` is about 650 lines shorter,
+interface one at a time. The title editor was the first to move:
+`MainWindow.MotionGraphics.cs` is gone and the main window no longer holds
+any title controls. `MainWindow.axaml.cs` is about 650 lines shorter,
 and 36 of the inspector's control fields are gone from the main window.
 
 Nothing changes for users. Verified with a throwaway headless harness that
@@ -3614,6 +3619,16 @@ before and after, and the rendered inspector was pixel-identical. Slider and
 typed edits, per-slider reset, pickers, linked volume, keyframe add/remove/
 jump (buttons and shortcuts), easing, the timeline's keyframe diamonds,
 title editing, Reset all and undo all behave as before.
+
+Fixed while moving the title editor: after undo or redo, a title's shape
+layer editors could be blank (or, after reselecting the title, list the
+shapes in a stale order) even though the shapes were still there. The
+editor remembered which shapes it had drawn in a field that outlived the
+inspector when undo rebuilt it. Undo, redo and track changes now always
+show the title's current shapes. The harness covers every title control:
+layout, font, size, colours (including rejected input), weight, italic,
+alignment, letter spacing, animations, templates, adding, editing, moving
+and deleting shapes, and undo.
 
 ## Project Consolidation & Archiving
 
