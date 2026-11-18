@@ -349,8 +349,11 @@ public partial class MainWindow
         if (currentRevision)
         {
             var clip = SelectedClip();
-            var values = clip is null ? null :
-                clip.GetEffectsAt(ClipRelativeTime(clip));
+            var localTime = clip is null ? 0 :
+                Math.Clamp(SequenceTimecode.SnapSeconds(
+                    Math.Max(0, frameTime - clip.Start),
+                    _project.SequenceSettings.FrameRate), 0, clip.Duration);
+            var values = clip?.GetEffectsAt(localTime);
             var render = _viewerBypassEffects ? "BYPASSED (viewer)" : "Rendered";
             SetViewerPreviewFeedback(values is null
                 ? $"{render} · composite"
