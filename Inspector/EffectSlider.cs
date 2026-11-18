@@ -44,7 +44,7 @@ internal sealed class EffectSlider : UserControl
         DefaultValue = defaultValue;
         var layout = new Grid
         {
-            ColumnDefinitions = new ColumnDefinitions("*,91,Auto"),
+            ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"),
             RowDefinitions = new RowDefinitions("Auto,Auto"),
             RowSpacing = 7,
             ColumnSpacing = 8
