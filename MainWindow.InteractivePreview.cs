@@ -54,9 +54,17 @@ public partial class MainWindow
         }
 
         _viewerTransformButton = Tool("Transform: Off",
-            "Drag inside the clip to move it, the corner handles to zoom, " +
-            "or the round handle to rotate. Changes support undo and keyframes.",
+            "Drag inside the clip to move it, corner handles to zoom, or the " +
+            "round handle to rotate. Shift bypasses snapping.",
             ToggleViewerTransform);
+        Tool("+ Transform keys",
+            "Create Rotation, Zoom, Position X and Position Y keyframes at " +
+            "the playhead; handles then edit the keyed values.",
+            AddViewerTransformKeys);
+        Tool("Reset transform",
+            "Reset selected clip rotation, zoom and position at the playhead " +
+            "in one undo step, preserving animated keys.",
+            ResetViewerTransform);
         _viewerGuidesButton = Tool("Guides: Off",
             "Show a rule-of-thirds crop/composition grid (not exported).",
             () =>
@@ -231,6 +239,53 @@ public partial class MainWindow
         UpdateViewerToolButtons();
     }
 
+    private void AddViewerTransformKeys()
+    {
+        var clip = SelectedClip();
+        if (!CanEditViewerTransform(clip)) return;
+        var time = ClipRelativeTime(clip!);
+        BeginEdit();
+        foreach (var property in new[]
+        {
+            ClipKeyframeProperty.Rotation, ClipKeyframeProperty.Zoom,
+            ClipKeyframeProperty.PositionX, ClipKeyframeProperty.PositionY
+        })
+            clip!.SetKeyframe(property, time, clip.EffectValue(property, time));
+        CommitEdit();
+        QueueEffectRefresh(clip!);
+        UpdateInspector();
+        SetStatus("Added rotation, zoom and position keyframes at the playhead.");
+    }
+
+    private void ResetViewerTransform()
+    {
+        var clip = SelectedClip();
+        if (!CanEditViewerTransform(clip)) return;
+        var time = ClipRelativeTime(clip!);
+        BeginEdit();
+        ClipTransformEditing.Set(clip!, ClipKeyframeProperty.Rotation, time, 0);
+        ClipTransformEditing.Set(clip!, ClipKeyframeProperty.Zoom, time, 1);
+        ClipTransformEditing.Set(clip!, ClipKeyframeProperty.PositionX, time, 0);
+        ClipTransformEditing.Set(clip!, ClipKeyframeProperty.PositionY, time, 0);
+        CommitEdit();
+        QueueEffectRefresh(clip!);
+        UpdateInspector();
+        SetStatus("Reset selected clip transform at playhead (undoable).");
+    }
+
+    private bool CanEditViewerTransform(TimelineClip? clip)
+    {
+        if (clip is not { IsAudio: false, IsAdjustmentLayer: false } ||
+            _project.LockedTracks[clip.TrackIndex] ||
+            _project.PlayheadSeconds < clip.Start ||
+            _project.PlayheadSeconds >= clip.Start + clip.Duration)
+        {
+            SetStatus("Place the playhead inside an unlocked video/title clip.");
+            return false;
+        }
+        return true;
+    }
+
     private void UpdateViewerTransformOverlay()
     {
         if (_viewerTransform is null) return;
@@ -294,8 +349,16 @@ public partial class MainWindow
         RefreshViewerComparisonValidity();
         UpdateViewerToolButtons();
         if (currentRevision)
-            SetViewerPreviewFeedback(_viewerBypassEffects
-                ? "Ready · FX bypass (viewer only)" : "Ready · composite preview");
+        {
+            var clip = SelectedClip();
+            var values = clip is null ? null :
+                clip.GetEffectsAt(ClipRelativeTime(clip));
+            var render = _viewerBypassEffects ? "BYPASSED (viewer)" : "Rendered";
+            SetViewerPreviewFeedback(values is null
+                ? $"{render} · composite"
+                : $"{render} · R {values.RotationDegrees:0.#}° " +
+                  $"Z {values.Zoom:0.##}×");
+        }
     }
 
     private void CaptureViewerSnapshot()
