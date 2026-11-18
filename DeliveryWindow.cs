@@ -358,7 +358,7 @@ internal sealed partial class DeliveryWindow : Window
         _progress.Value = (job?.Fraction ?? 0) * 100;
         _selectedDetail.Text = job is null ? "Select a render to inspect its output and progress." :
             $"{job.State} • {job.Name} • {job.Settings.Width}×{job.Settings.Height} • " +
-            $"{job.Sequence.FramesPerSecond} fps • {job.Settings.Format} • " +
+            $"{job.Sequence.FrameRate.Label} • {job.Settings.Format} • " +
             $"{job.Settings.OutputColour}\n{job.Settings.Destination}\n{job.Detail}" +
             (job.QcReport is null ? "" :
                 $"\nQC: {job.QcReport.Summary}" +

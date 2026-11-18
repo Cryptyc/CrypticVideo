@@ -26,7 +26,7 @@ internal static class SmartEditingService
         @"pts_time:(?<t>\d+(?:\.\d+)?)",
         RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
-    private static double Q(double value, int fps) =>
+    private static double Q(double value, double fps) =>
         Math.Round(value * fps, MidpointRounding.AwayFromZero) / fps;
     private static string N(double value) =>
         value.ToString("0.######", CultureInfo.InvariantCulture);
@@ -45,7 +45,7 @@ internal static class SmartEditingService
     }
 
     internal static IReadOnlyList<SmartEditRange> Merge(
-        IEnumerable<SmartEditRange> selected, double duration, int fps,
+        IEnumerable<SmartEditRange> selected, double duration, double fps,
         double handles = 0, double joinGap = 0)
     {
         if (fps < 1 || fps > 240 || !double.IsFinite(duration) || duration <= 0 ||
@@ -86,7 +86,7 @@ internal static class SmartEditingService
 
     internal static async Task<IReadOnlyList<SmartEditRange>> DetectSilenceAsync(
         TimelineClip clip, MediaAsset media, double noiseDb,
-        double minimumSilence, double padding, int fps,
+        double minimumSilence, double padding, double fps,
         CancellationToken token)
     {
         CheckSource(media, clip, true);
@@ -130,7 +130,7 @@ internal static class SmartEditingService
     }
 
     internal static async Task<IReadOnlyList<SmartEditRange>> DetectScenesAsync(
-        TimelineClip clip, MediaAsset media, double threshold, int fps,
+        TimelineClip clip, MediaAsset media, double threshold, double fps,
         CancellationToken token)
     {
         CheckSource(media, clip, false);
@@ -257,7 +257,7 @@ internal static class SmartEditingService
             }
             position+=range.Duration;
         }
-        var result=project.CreateSequence(name);
+        var result=project.CreateSequence(name, source.Settings);
         // New sequences have default lanes; copy source lane names/settings
         // so overlay/audio track indices remain valid.
         result.Tracks=source.Tracks.ToList();

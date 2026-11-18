@@ -19,7 +19,7 @@ internal sealed class SpeedRampCurveEditor : Control
     private SpeedRampPoint? _drag;
 
     public TimelineClip? EditedClip { get; set; }
-    public int FrameRate { get; set; } = 30;
+    public double FrameRate { get; set; } = 30;
     public double PlayheadTime { get; set; }
     public double SourceDurationSeconds { get; set; } = double.PositiveInfinity;
     public event Action? EditStarting;

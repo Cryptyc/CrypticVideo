@@ -91,7 +91,7 @@ internal sealed class ExportWindow : Window
         body.Children.Add(new TextBlock
         {
             Text = $"Complete timeline • {sequence.Clips.Count} clips • " +
-                   $"{durationText} • {sequence.FramesPerSecond} fps",
+                   $"{durationText} • {sequence.FrameRate.Label}",
             Foreground = Brush.Parse("#B2C2D8"), FontSize = 11
         });
 
@@ -458,7 +458,7 @@ internal sealed class ExportWindow : Window
         var resolution = Resolutions[Math.Clamp(_resolution.SelectedIndex, 0,
             Resolutions.Count - 1)];
         _estimateText.Text = $"Estimated file size: ~{estimatedMB:0} MB " +
-            $"• {resolution.Width}×{resolution.Height} • {_sequence.FramesPerSecond} fps" +
+            $"• {resolution.Width}×{resolution.Height} • {_sequence.FrameRate.Label}" +
             (OutputColour() == VideoColourSpace.Rec709
                 ? " • SDR 8-bit" : " • HDR 10-bit") +
             (audioKbps > 0 ? $" • {audioKbps} kbps AAC" : " • no audio") +

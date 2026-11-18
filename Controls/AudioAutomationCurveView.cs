@@ -28,7 +28,7 @@ internal sealed class AudioAutomationCurveView : Control
 
     public void SetCurve(IReadOnlyList<AudioAutomationPoint>? points,
         double duration, double minimum, double maximum, double defaultValue,
-        int framesPerSecond)
+        double framesPerSecond)
     {
         _points = points?.ToArray() ?? Array.Empty<AudioAutomationPoint>();
         _duration = Math.Max(1, duration);

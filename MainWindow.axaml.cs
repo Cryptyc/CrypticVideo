@@ -818,6 +818,7 @@ public partial class MainWindow : Window
     private void ApplyHistoryState(TimelineState state)
     {
         PausePlayback();
+        var settingsBefore = _project.SequenceSettings;
         _replayingEdit = true;
         try
         {
@@ -825,6 +826,7 @@ public partial class MainWindow : Window
             Timeline.SelectClips(state.Selection);
         }
         finally { _replayingEdit = false; }
+        if (settingsBefore != _project.SequenceSettings) OnSequenceSettingsChanged();
         MarkDirty();
         RebuildTrackDependentPanels();
         Timeline.Refresh();
@@ -2153,8 +2155,7 @@ public partial class MainWindow : Window
 
     private void UpdateTimecode()
     {
-        var frame = (int)Math.Round(_project.PlayheadSeconds * _project.FrameRate);
-        var tc = $"{frame / (3600 * 30):00}:{frame / (60 * 30) % 60:00}:{frame / 30 % 60:00}:{frame % 30:00}";
+        var tc = SequenceTimecode.Format(_project.PlayheadSeconds, _project.SequenceSettings);
         TimelineTimecode.Text = tc;
         if (_viewerTimecode is not null) _viewerTimecode.Text = tc;
     }

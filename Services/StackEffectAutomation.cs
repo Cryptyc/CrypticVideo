@@ -32,7 +32,7 @@ internal static class StackEffectAutomation
     }
 
     public static IReadOnlyList<StackAmountKeyframe> Set(
-        StackEffect effect, double time, double amount, int fps)
+        StackEffect effect, double time, double amount, double fps)
     {
         var range = StackEffectRules.Range(effect.Kind);
         if (!double.IsFinite(time) || time < 0 || time > 24 * 3600 ||
@@ -52,7 +52,7 @@ internal static class StackEffectAutomation
     }
 
     public static IReadOnlyList<StackAmountKeyframe> RemoveAt(
-        StackEffect effect, double time, int fps)
+        StackEffect effect, double time, double fps)
     {
         return (effect.AmountKeys ?? Array.Empty<StackAmountKeyframe>())
             .Where(k => Math.Abs(k.Time - time) > 0.5 / Math.Max(1, fps))
@@ -87,7 +87,7 @@ internal static class StackEffectAutomation
     }
 
     public static StackEffect Rebase(StackEffect effect, double from,
-        double duration, int fps = 30)
+        double duration, double fps = 30)
     {
         var keys = effect.AmountKeys;
         if (keys is not { Count: > 0 }) return effect;

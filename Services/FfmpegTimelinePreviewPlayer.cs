@@ -15,7 +15,6 @@ namespace CrypticVideo.Services;
 /// </summary>
 internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
 {
-    private const int Fps = FfmpegMediaService.PreviewFps;
     private const int FrameBytes = FfmpegMediaService.FrameByteCount;
     private const int SampleRate = 48000;
     private const int Channels = 2;
@@ -106,9 +105,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         lock (_gate)
         {
             if (!_playing || _cancel is null ||
-                at >= sequence.DurationSeconds - 1.0 / Fps) return false;
+                at >= sequence.DurationSeconds - 1.0 / sequence.FramesPerSecond) return false;
             _videoSwitch = new VideoSwitchRequest(sequence,
-                Math.Round(at * Fps) / Fps);
+                Math.Round(at * sequence.FramesPerSecond) / sequence.FramesPerSecond);
             video = _videoCancellation;
             process = _video;
         }
@@ -232,8 +231,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 info.ArgumentList.Add("-loop");
                 info.ArgumentList.Add("1");
                 info.ArgumentList.Add("-framerate");
-                info.ArgumentList.Add(slice.FramesPerSecond.ToString(
-                    CultureInfo.InvariantCulture));
+                info.ArgumentList.Add(slice.FrameRate.Ffmpeg);
             }
             var (seek, span) = TimeRemapFilterBuilder.InputSpan(
                 clip, slice.FramesPerSecond);
@@ -281,7 +279,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     /// This bypasses the original clips, transforms and filter graph entirely.
     /// </summary>
     private static Process StartCachedProcess(string path,
-        int seekFrame, int fps, int maxFrames)
+        int seekFrame, double fps, int maxFrames)
     {
         var info = new ProcessStartInfo
         {
@@ -327,7 +325,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                         BackendChanged?.Invoke(generation,
                             VideoDecodeBackend.CachedPreview, null);
                     await writer.WriteAsync(new PreviewFrame(
-                        generation, pixels, position + decoded / (double)Fps), token);
+                        generation, pixels, position + decoded / segment.Fps), token);
                     queued = true;
                     decoded++;
                 }
@@ -442,9 +440,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
 
         var frameWindow = TimelinePreviewGraph.ForVideo(
             TimelinePreviewGraph.Slice(sequence, position,
-                requestedFrames / (double)Fps));
+                requestedFrames / (double)sequence.FramesPerSecond));
         var count = Math.Min(requestedFrames, Math.Max(1,
-            (int)Math.Ceiling(frameWindow.DurationSeconds * Fps - .0001)));
+            (int)Math.Ceiling(frameWindow.DurationSeconds * sequence.FramesPerSecond - .0001)));
 
         if (cache is not null && cache.TryGet(sequence, position,
                 out var segment, out var offset) &&

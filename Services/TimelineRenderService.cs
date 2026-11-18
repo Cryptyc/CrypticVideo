@@ -29,13 +29,18 @@ internal sealed record RenderClip(
 /// while a user trims or moves clips during the export process.
 /// </summary>
 internal sealed record RenderSequence(IReadOnlyList<RenderClip> Clips,
-    double DurationSeconds, int FramesPerSecond,
+    double DurationSeconds, SequenceSettings Settings,
     IReadOnlyList<AudioTrackSettings>? AudioTracks = null,
     MasterAudioSettings? MasterAudio = null,
     // Preview windows shift t=0; automation stays in absolute sequence time.
     double AudioAutomationStart = 0,
     IReadOnlyList<TimelineTrack>? Tracks = null,
-    ColourManagementSettings? ColourSettings = null);
+    ColourManagementSettings? ColourSettings = null)
+{
+    public SequenceFrameRate FrameRate => Settings.FrameRate;
+    /// <summary>Decimal rate for arithmetic; pass <see cref="FrameRate"/> to FFmpeg.</summary>
+    public double FramesPerSecond => Settings.FrameRate.Value;
+}
 
 internal sealed record ExportEncoder(string Name, string Label)
 {
@@ -250,7 +255,7 @@ internal static class TimelineRenderService
             if (!double.IsFinite(duration) || duration <= 0 || duration > 24 * 3600)
                 throw new InvalidOperationException(
                     "Timeline duration must be between 0 and 24 hours.");
-            var render = new RenderSequence(clips.ToArray(), duration, project.FrameRate,
+            var render = new RenderSequence(clips.ToArray(), duration, sequence.Settings,
                 sequence.AudioTracks.ToArray(), sequence.MasterAudio,
                 Tracks: sequence.Tracks.ToArray(),
                 ColourSettings: project.ColourSettings);
@@ -452,7 +457,7 @@ internal static class TimelineRenderService
         }
         if (includeVideo)
         {
-        output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds}," +
+        output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FrameRate.Ffmpeg}:d={seconds}," +
             (cudaCompositing ? "format=yuv420p,hwupload[base0];" :
                 VideoColourManagement.CompositorBase(working)));
 
@@ -502,7 +507,7 @@ internal static class TimelineRenderService
             output.Append($"[{index}:v:0]");
             if (hardwareVideo) output.Append("hwdownload,format=nv12|p010le,");
             output.Append(TimeRemapFilterBuilder.Video(clip,
-                sequence.FramesPerSecond));
+                sequence.FrameRate));
             output.Append(VideoColourManagement.Input(clip, colour));
             output.Append($"scale={settings.Width}:{settings.Height}:force_original_aspect_ratio=decrease,setsar=1,format=" +
                 VideoColourManagement.ClipFormat(working));
@@ -868,7 +873,7 @@ internal static class TimelineRenderService
                 if (clip.IsStillImage)
                 {
                     foreach (var arg in new[] { "-loop", "1", "-framerate",
-                        sequence.FramesPerSecond.ToString(CultureInfo.InvariantCulture),
+                        sequence.FrameRate.Ffmpeg,
                         "-t", Number(clip.Duration), "-i", clip.SourcePath })
                         info.ArgumentList.Add(arg);
                 }
@@ -897,7 +902,7 @@ internal static class TimelineRenderService
                 "-b:v", settings.VideoBitrateKbps.ToString(CultureInfo.InvariantCulture) + "k",
                 "-pix_fmt", settings.OutputColour == VideoColourSpace.Rec709
                     ? "yuv420p" : "yuv420p10le",
-                "-r", sequence.FramesPerSecond.ToString(),
+                "-r", sequence.FrameRate.Ffmpeg,
                 // A two-second GOP permits reasonable seeking and upload playback.
                 "-g", (sequence.FramesPerSecond * 2).ToString(CultureInfo.InvariantCulture),
                 "-t", Number(sequence.DurationSeconds) })

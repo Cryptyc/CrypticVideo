@@ -90,7 +90,7 @@ internal static class ExportQualityControlService
 
     public static async Task<ExportQcReport> AnalyseAsync(string exportedFile,
         ExportQcOptions options, double expectedDuration, int expectedWidth,
-        int expectedHeight, int expectedFps, bool expectAudio,
+        int expectedHeight, double expectedFps, bool expectAudio,
         bool imageSequence, IProgress<string>? progress, CancellationToken token)
     {
         options.Validate();
@@ -243,12 +243,12 @@ internal static class ExportQualityControlService
 
     private static async Task<IReadOnlyList<string>> ScanAsync(string path,
         bool video,bool audio,ExportQcOptions options,CancellationToken token,
-        bool imageSequence=false,int imageFps=30)
+        bool imageSequence=false,double imageFps=30)
     {
         var args=new List<string>{"-hide_banner","-nostdin","-loglevel","info",
             "-xerror","-err_detect","explode"};
         if(imageSequence)
-            args.AddRange(new[]{"-framerate",imageFps.ToString(
+            args.AddRange(new[]{"-framerate",imageFps.ToString("0.##########",
                 CultureInfo.InvariantCulture),"-start_number","1"});
         args.AddRange(new[]{"-i",path});
         if(video)
@@ -330,7 +330,7 @@ internal static class ExportQualityControlService
     }
 
     private static async Task<ExportQcReport> InspectImageSequenceAsync(
-        string destination,double duration,int width,int height,int fps,
+        string destination,double duration,int width,int height,double fps,
         ExportQcOptions options,CancellationToken token)
     {
         var dir=Path.Combine(Path.GetDirectoryName(Path.GetFullPath(destination))!,
