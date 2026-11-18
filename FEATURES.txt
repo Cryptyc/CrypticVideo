@@ -5758,3 +5758,122 @@ right-click menu on a footage clip, and the configurable
    the corrections survive persistence and undo history remains coherent.
 
 No new CI, automated build checks or GPU-native renderer changes.
+
+
+## Music Beat Detection & Beat-Synchronised Editing
+
+Open **Edit > Music Beats & Montage…**, **Audio Workspace >
+Detect music beats / build beat montage…**, right-click timeline footage/music,
+or use the configurable **Ctrl+Alt+Shift+M** shortcut. The modeless window
+allows timeline selections while it remains open.
+
+### Analyse music and inspect the beat grid
+
+1. Place an imported music track in an audio lane (usually A2), select it,
+   then open the Music Beats window and select the audio source.
+2. Choose **Analyse music / refresh beat markers**. The existing bundled
+   FFmpeg executable decodes mono PCM at 8 kHz (first 10 minutes maximum).
+   The analysis uses Hann-window FFT spectral flux with transient detection,
+   tempo autocorrelation, sub-hop tempo refinement and repeated onset phase
+   fitting to estimate musical pulses.
+3. Beat guide lines appear on the timeline. **Gold** ticks mark estimated
+   downbeats (accent-based groups of four); thinner **teal** ticks mark other
+   beats. Tempo regions have distinct annotated **BPM** labels.
+4. Each analysed sequence stores its own beat grid. It is linked to the
+   **music clip**, so moving that clip moves the guide lines as well.
+   Changing the music trim, duration or speed invalidates the grid; reanalyse
+   before editing. Clearing/replacing a grid is fully undoable.
+5. Quiet/unrhythmic audio may be rejected if insufficient reliable onsets
+   are found. A detected tempo is an estimate, not a manually verified
+   musical transcription. BPM changes are approximate 12–24s windows;
+   the displayed downbeats assume four-beat groupings.
+
+### Snap to beat
+
+Use **Beat snapping: ON/OFF** in the Music Beats window, the timeline
+right-click context menu, **Edit > Snap to music beats**, or configurable
+**Ctrl+Alt+Shift+B**. With global magnetic snapping on, moving and trimming
+clips (including precision edits) and dragging the playhead snap to nearby
+beat and downbeat guides using the normal pixel magnet threshold.
+Hold **Shift** during drag to bypass snapping. Existing clip-edge, marker
+and playhead snapping remain independently configurable.
+
+### Automatic montage cuts
+
+**Create montage from selected footage**:
+- Select one or more source video clips in the timeline; keep the Music Beats
+  window open. Choose an unlocked, **empty** video destination track.
+- Set shot pacing to 1, 2, 4 or 8 beats/shot; choose 4–24 shots. Place the
+  playhead before the desired first cut (4/8-beat pacing prefers a downbeat).
+- Choose optional 100/200/350 ms **beat-aligned cross-dissolves**: an
+  incoming shot overlaps the previous one before the beat and reaches
+  full opacity precisely at that beat.
+- The editor plans shots first and refuses collisions, too-short footage,
+  locked destinations or insufficient future beats. It then inserts fresh
+  silent video clip instances with existing source trims, effects and
+  keyframes preserved. Original video/music clips and linked audio are
+  untouched; an entire montage is **one undo/redo step**.
+- At the same source trim length, footage may repeat if the user requests
+  more shots than unique material available; review and adjust shot order.
+
+**Split selected existing video clips on every beat**:
+- Splits footage at all interior beat points (up to 256 per action), together
+  with any linked audio companions. Existing clip placement and soundtrack
+  remain aligned. Disallows locked tracks and splitting the analysed music
+  source. Every split in the batch is **one undo/redo step**.
+- This is useful for quickly creating a beat-cut edit from a long video clip
+  without inserting or replacing any other tracks.
+
+### Optional music ducking
+
+Use **Enable / disable music ducking** on the analysed music clip. It toggles
+the same existing audio mixer `DuckingEnabled` setting and FFmpeg
+sidechain compressor used during playback and export. Another audible
+audio lane supplies the detector signal; threshold, ratio and attack/release
+can be tuned in the Audio mixer. Music ducking is independent of beat
+detection and does not change the beat grid or clip content.
+
+### Project format and safety
+
+- Sequence-local beat grids are serialised in project format **v23**;
+  older projects load without a grid. Existing project repair/validation
+  checks bounded beat counts, offsets and BPM values and removes corrupted
+  grids rather than breaking an entire project.
+- Undo/redo captures and restores beat grids, shot montage changes, clip
+  splits and the optional mixer ducking toggle. Re-analysis completes
+  before writing to the project; changing the project/sequence while
+  decoding prevents stale analysis from being committed.
+- No source audio/video is modified. FFT and beat detection use the
+  CPU/software decoder; no GPU-native renderer changes or extra dependencies.
+- Tempo/downbeat detection is approximate, especially for syncopated, loose,
+  non-4/4 or gradually tempo-ramping music. Audition cuts and transitions
+  in the preview before export.
+
+### Manual Windows validation (no CI/build checks)
+
+1. Import a fixed 120 BPM 4/4 drum loop, place on A2 and analyse. Check
+   beat spacing, gold downbeats and a labelled BPM region; move the clip
+   5s and confirm guide ticks shift without reanalysis.
+2. Analyse audio with a deliberate 100→140 BPM change and check that tempo
+   regions and beat spacing update; test tempo refinement on 117, 120 and
+   128 BPM against a long track to detect drift.
+3. Split a video clip at detected beats, including one with linked audio;
+   ensure all cuts align to music, and one Undo/Redo restores the full edit.
+4. Build an 8-shot 4-beat montage on an empty V3 track with 200 ms dissolves,
+   confirm the incoming fades finish on beats, no embedded duplicate
+   soundtrack plays and all original selected clips remain unchanged.
+5. Attempt montage insertion over occupied or locked tracks, with very
+   short source clips or too few remaining beats. Confirm that no partial
+   clips are created.
+6. Verify snap to beat on move, trim, advanced edits and playhead drag;
+   Shift bypass, global snapping off, and the independent beat toggle.
+7. Enable ducking on A2 with dialogue on A1. Compare the preview and
+   exported soundtrack, then disable and undo the changes.
+8. Save, reopen and change sequences; ensure grids stay sequence-local.
+   Test Undo/Redo, changed music trims (stale grid hidden), missing media,
+   malformed saved beat data (repair), silence, cancelling analysis, and
+   switching projects while analysis is running.
+9. Check projects created before v23 still open normally and that audio
+   and video exports remain byte-compatible except for intentional edits.
+
+No added CI, automated build checks or GPU-native rendering work.
