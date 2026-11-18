@@ -4,7 +4,6 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using CrypticVideo.Controls;
 using CrypticVideo.Models;
-using CrypticVideo.Controls;
 using CrypticVideo.Services;
 
 namespace CrypticVideo.Inspector;

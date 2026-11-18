@@ -11,16 +11,29 @@ namespace CrypticVideo.Services;
 /// Memory-bounded preview cache. Only chunks requested by the visible
 /// timeline are decoded. At most two FFmpeg processes run concurrently.
 /// Every Avalonia bitmap is created/disposed on the UI thread.
+/// <para>
+/// The timeline calls <see cref="BeginFrame"/> before each repaint. What that
+/// repaint uses is never evicted: evicting a thumbnail that is still on
+/// screen makes the next repaint decode it again, which evicts another, and
+/// with more than <see cref="MaxFinishedEntries"/> on screen that loop never
+/// ended. Instead one repaint may use at most <see cref="MaxFrameBitmaps"/>
+/// bitmaps; past that, further thumbnails are simply not drawn.
+/// </para>
 /// </summary>
 internal sealed class TimelineMediaCache : IDisposable
 {
     private const int MaxFinishedEntries = 64;
     private const int MaxPendingEntries = 64;
 
+    /// <summary>Bitmaps one repaint may use: 1024 thumbnails are about 59 MB.</summary>
+    internal const int MaxFrameBitmaps = 1024;
+
     private readonly SemaphoreSlim _decoders = new(2, 2);
     private readonly Dictionary<ChunkKey, CacheEntry> _cache = new();
     private CancellationTokenSource _cancellation = new();
     private long _access;
+    private long _frame;
+    private int _frameBitmaps;
     private int _generation;
     private bool _disposed;
 
@@ -31,6 +44,7 @@ internal sealed class TimelineMediaCache : IDisposable
     private sealed class CacheEntry
     {
         public long LastUsed;
+        public long LastFrame = -1;
         public bool Finished;
         public WriteableBitmap[]? Frames;
         public float[]? Peaks;
@@ -45,6 +59,13 @@ internal sealed class TimelineMediaCache : IDisposable
 
     /// <summary>Raised on Avalonia's UI thread after a chunk finishes.</summary>
     public event Action? Updated;
+
+    /// <summary>Start a timeline repaint; what it requests stays cached until a later one stops using it.</summary>
+    public void BeginFrame()
+    {
+        _frame++;
+        _frameBitmaps = 0;
+    }
 
     public IReadOnlyList<WriteableBitmap>? GetVideo(MediaAsset media, int chunk,
         string? proxyVideoPath = null)
@@ -92,19 +113,30 @@ internal sealed class TimelineMediaCache : IDisposable
         if (_cache.TryGetValue(key, out var entry))
         {
             entry.LastUsed = ++_access;
+            if (entry.LastFrame != _frame)
+            {
+                entry.LastFrame = _frame;
+                _frameBitmaps += Bitmaps(key);
+            }
             return entry;
         }
 
-        if (_cache.Values.Count(value => !value.Finished) >= MaxPendingEntries)
+        if (_frameBitmaps + Bitmaps(key) > MaxFrameBitmaps ||
+            _cache.Values.Count(value => !value.Finished) >= MaxPendingEntries)
             return null;
 
-        entry = new CacheEntry { LastUsed = ++_access };
+        entry = new CacheEntry { LastUsed = ++_access, LastFrame = _frame };
+        _frameBitmaps += Bitmaps(key);
         _cache.Add(key, entry);
         var generation = _generation;
         var token = _cancellation.Token;
         _ = Task.Run(() => DecodeAsync(key, generation, token));
         return entry;
     }
+
+    private static int Bitmaps(ChunkKey key) =>
+        !key.IsVideo ? 0 :
+        key.SingleFrameMilliseconds >= 0 ? 1 : TimelineMediaDecoder.ThumbnailsPerChunk;
 
     private async Task DecodeAsync(ChunkKey key, int generation, CancellationToken token)
     {
@@ -210,9 +242,12 @@ internal sealed class TimelineMediaCache : IDisposable
     {
         // Prefer retaining recently drawn chunks; do not evict in-flight jobs
         // or create a stream of re-decodes while the user scrolls/zooms.
+        // Never evict what the latest repaint drew: it would be decoded again
+        // straight away. Only chunks that have gone off screen are dropped.
         var done = _cache.Where(pair => pair.Value.Finished).ToArray();
         if (done.Length <= MaxFinishedEntries) return;
-        foreach (var pair in done.OrderBy(pair => pair.Value.LastUsed)
+        foreach (var pair in done.Where(pair => pair.Value.LastFrame != _frame)
+                     .OrderBy(pair => pair.Value.LastUsed)
                      .Take(done.Length - MaxFinishedEntries))
         {
             _cache.Remove(pair.Key);
@@ -232,6 +267,7 @@ internal sealed class TimelineMediaCache : IDisposable
         foreach (var entry in _cache.Values) entry.Dispose();
         _cache.Clear();
         _access = 0;
+        _frameBitmaps = 0;
         Updated?.Invoke();
     }
 

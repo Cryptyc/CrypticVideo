@@ -195,6 +195,7 @@ public partial class TimelineView : Control
         base.Render(context);
         context.FillRectangle(_bg, new Rect(Bounds.Size));
         if (Project is null) return;
+        MediaCache?.BeginFrame();
         context.FillRectangle(_header, new Rect(0, 0, Bounds.Width, RulerHeight));
         var viewLeft = Math.Max(HeaderWidth, _viewportLeft);
         var viewRight = Math.Min(Bounds.Width, _viewportLeft + _viewportWidth + 100);

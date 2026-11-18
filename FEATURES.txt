@@ -645,6 +645,21 @@ marker. The cached playback frames reuse buffers the cache has dropped, rather
 than allocating a new 2 MiB frame each time: playback allocates about 34 KiB
 per frame instead of about 430 KiB.
 
+**Timeline thumbnails no longer decode in an endless loop.** The thumbnail
+cache kept at most 64 finished thumbnails and dropped the oldest. With more
+than 64 on screen (a long edit with many cuts zoomed out to fit, or one
+retimed clip, whose filmstrip samples up to 64 frames), it dropped
+thumbnails that were still visible, the next repaint decoded them again,
+and that never stopped. In a headless test with 120 one-second clips on
+screen, FFmpeg kept decoding about 23 thumbnails a second, with two decoders
+always busy and a full timeline redraw after each, even with nothing
+happening. Now the timeline marks what each repaint uses, and only
+thumbnails that have gone off screen are dropped: the same view decodes each
+thumbnail once (121 decodes) and then nothing. One repaint may use at most
+1024 thumbnail bitmaps (about 59 MB); past that, further thumbnails are
+simply not drawn rather than displacing visible ones. The rendered timeline
+is pixel-identical to before.
+
 All still-cache keys include project revision, video frame and proxy
 revision, and warmed frames are discarded after seek cancellation,
 project edits, active-sequence changes or proxy switches. The FFmpeg
@@ -683,6 +698,10 @@ FFmpeg 9 command-line mode.
 10. Check black gaps, audio-only projects and nested cuts. Confirm
     final MP4 export quality/length is unchanged; GPU decoding Auto/Off,
     proxies and Windows audio device fallbacks still work.
+11. Cut a long clip into more than 100 short pieces and zoom out until all
+    of them are on screen. Once every thumbnail has appeared, Task Manager
+    should show no ffmpeg.exe running and the editor near idle. Scroll
+    away and back: thumbnails reappear, and memory does not keep growing.
 
 Performance gains depend on media codecs, drive speed, source resolution,
 effects and hardware; this is an architectural improvement, **not a
