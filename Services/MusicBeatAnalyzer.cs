@@ -5,9 +5,9 @@ namespace CrypticVideo.Services;
 
 /// <summary>
 /// Music-beat analysis from actual decoded PCM. 8 kHz mono analysis and a
-/// 512-point Hann FFT produce spectral-flux onset candidates. Windowed onset
-/// autocorrelation estimates changing tempo; phase matching fits pulse grids
-/// to the onsets. Downbeats are approximate accented groups of four.
+/// 512-point Hann FFT produce spectral-flux onset candidates. Windowed
+/// continuous-time pulse coherence estimates changing tempo and musical
+/// phases. Beat grids then fit the detected onset positions. Downbeats are approximate accented groups of four.
 /// No network service, ML model, or source-media modifications are involved.
 /// </summary>
 internal static class MusicBeatAnalyzer
