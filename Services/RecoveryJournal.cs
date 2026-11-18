@@ -124,8 +124,11 @@ internal static class RecoveryJournal
         try
         {
             // Only preserve valid old files, not corrupt bytes that would
-            // crowd out the last usable recovery version.
-            await ProjectFileService.ReadAsync(path, token);
+            // crowd out the last usable recovery version. A file this process
+            // saved and nothing has touched since is valid already: reading
+            // and checking a large project again took longer than saving it.
+            if (!ProjectFileService.IsUnchangedSinceSaved(path))
+                await ProjectFileService.ReadAsync(path, token);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
             or InvalidDataException or JsonException) { return; }

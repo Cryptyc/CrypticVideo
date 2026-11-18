@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using CrypticVideo.Models;
 
@@ -149,8 +150,34 @@ internal static partial class ProjectFileService
         }).ToList()
     };
 
-    public static async Task SaveAsync(ProjectFile project, string path,
-        CancellationToken token = default)
+    /// <summary>
+    /// Size and write time of each project file this process saved, by full
+    /// path. While a file still matches, it is known to be a complete, valid
+    /// project, so rotating it into a backup need not read and check it again.
+    /// </summary>
+    private static readonly ConcurrentDictionary<string, (long Length, DateTime WrittenUtc)> Saved =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>Whether <paramref name="path"/> is unchanged since this process saved it.</summary>
+    internal static bool IsUnchangedSinceSaved(string path)
+    {
+        var target = Path.GetFullPath(path);
+        if (!Saved.TryGetValue(target, out var saved)) return false;
+        var info = new FileInfo(target);
+        return info.Exists && info.Length == saved.Length && info.LastWriteTimeUtc == saved.WrittenUtc;
+    }
+
+    /// <summary>
+    /// Write a captured project to disk. <see cref="Capture"/> copies the
+    /// editor's state into records the editor never changes, so the slow part
+    /// (serialising, writing and flushing, rotating backups) runs on a worker
+    /// thread and the editor stays responsive while a large project saves.
+    /// </summary>
+    public static Task SaveAsync(ProjectFile project, string path,
+        CancellationToken token = default) =>
+        Task.Run(() => WriteAsync(project, path, token), token);
+
+    private static async Task WriteAsync(ProjectFile project, string path, CancellationToken token)
     {
         var target = Path.GetFullPath(path);
         var directory = Path.GetDirectoryName(target)!;
@@ -179,6 +206,8 @@ internal static partial class ProjectFileService
             }
             token.ThrowIfCancellationRequested();
             File.Move(temporary, target, overwrite: true);
+            var written = new FileInfo(target);
+            Saved[target] = (written.Length, written.LastWriteTimeUtc);
         }
         finally
         {

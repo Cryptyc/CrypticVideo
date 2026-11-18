@@ -1033,6 +1033,18 @@ On reopening a project, the app offers recovery when the autosave is newer;
 on startup it offers to recover an unsaved project. Explicit Save clears stale
 recovery files.
 
+Saving no longer pauses the editor. The project is copied on the UI thread
+(a few milliseconds), then serialised, written, flushed to disk and rotated
+into backups on a worker thread. Rotating a backup used to read and check
+the previous file again first; a file the editor saved itself and nothing
+has changed since (same size and write time) is now trusted, while a file
+changed outside the editor is still checked, so a damaged file never
+replaces a good backup. On a headless test project of 2,400 clips (a 9 MB
+file), each autosave held the UI thread for 290–580 ms with single stalls of
+200–300 ms; it now holds it for about 10 ms (up to 70 ms on the first save
+after starting), and the save finishes in about half the time. Ctrl+S went
+from 180–390 ms to under 30 ms.
+
 When a referenced media file has moved, it stays in the Media Bin marked
 **MISSING**. Existing clips and effects are kept. Select the missing entry,
 click **Relink**, and pick the source at its new location. The replacement is
@@ -1088,6 +1100,12 @@ no sequences, or a file that is not a project at all.
    title shows an asterisk. Close without saving; the file is unchanged.
 9. Simulate a failed save (e.g. read-only folder); the previous project file
    should remain readable.
+10. On a large project (thousands of clips), keep dragging a clip or
+    scrubbing while an autosave happens (every 45 seconds) and while
+    pressing Ctrl+S: the editor should not pause. Then edit the saved
+    .crypticvideo in a text editor so it is invalid JSON, save from the
+    editor, and check that MyEdit.crypticvideo.recovery1 is still the last
+    good version.
 
 ## Editable text, titles and graphics (0.12)
 
