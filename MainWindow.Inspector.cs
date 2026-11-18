@@ -9,7 +9,7 @@ namespace CrypticVideo;
 /// Hosts the clip inspector (<see cref="ClipInspector"/>). The inspector
 /// owns its own controls; the editor supplies the selection and routes its
 /// edits into undo history and preview refresh. Feature sections built in
-/// other partials (masks, keying, grading...) are passed in
+/// other partials (auto reframe, adjustment strength, transition settings) are passed in
 /// and keep syncing themselves from <see cref="UpdateInspector"/>.
 /// </summary>
 public partial class MainWindow : IClipEditHost
@@ -20,7 +20,6 @@ public partial class MainWindow : IClipEditHost
     {
         // Feature sections first: the inspector lays them out among its own.
         var sections = new InspectorSections(
-            Masks: BuildMaskPanel(),
             AutoReframe: BuildAutoReframeButton(),
             AdjustmentStrength: BuildAdjustmentStrengthPanel(),
             TransitionSettings: BuildProfessionalTransitionSettings(),
@@ -47,7 +46,6 @@ public partial class MainWindow : IClipEditHost
             var values = clip is null ? null : clip.GetEffectsAt(ClipRelativeTime(clip));
             _adjustmentStrengthSlider?.Show(values?.AdjustmentStrength ?? 1);
             SyncColorWorkspaceControls(clip);
-            SyncMaskPanel(clip);
             SyncProfessionalTransitionSettings(clip);
             _audioWorkspaceMix?.Sync();
             SyncAudioWorkspaceControls();

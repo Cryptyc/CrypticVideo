@@ -76,6 +76,26 @@ internal interface IClipEditHost
 
     void ChangeMasterMix(Func<MasterAudioSettings, MasterAudioSettings> edit);
 
+    /// <summary>
+    /// The mask, polygon vertex and tracking target being worked on. The
+    /// editor owns it because the viewer's mask overlay shares it.
+    /// </summary>
+    MaskSelection MaskSelection { get; }
+
+    /// <summary>True while a motion-tracking pass runs; the masks cannot be edited meanwhile.</summary>
+    bool IsTrackingMask { get; }
+
+    /// <summary>
+    /// Track the selected clip's active mask from the playhead in the
+    /// background. The editor owns the job, so it keeps running if the inspector is rebuilt.
+    /// </summary>
+    Task TrackMaskAsync(bool backwards);
+
+    void CancelMaskTracking();
+
+    /// <summary>Show the active mask of the selected clip in the viewer overlay.</summary>
+    void RefreshMaskOverlay();
+
     /// <summary>The animated property shown in the inspector changed; the timeline shows the same lane.</summary>
     void KeyframePropertyChanged(ClipKeyframeProperty property);
 }

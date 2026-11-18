@@ -13,7 +13,6 @@ namespace CrypticVideo.Inspector;
 /// out in its column. Each owner keeps building and syncing its own section.
 /// </summary>
 internal sealed record InspectorSections(
-    Control Masks,
     Control AutoReframe,
     Control AdjustmentStrength,
     Control TransitionSettings,
@@ -23,7 +22,7 @@ internal sealed record InspectorSections(
 
 /// <summary>
 /// The CLIP PROPERTIES column: the selection summary, title editor, effect
-/// stack, keying, stabilisation, time remapping, transform, base effects,
+/// stack, masks, keying, stabilisation, time remapping, transform, base effects,
 /// colour grading, transitions, audio levels, the audio mixer and keyframes,
 /// with the feature sections from <see cref="InspectorSections"/> in between. It reads the
 /// selected clip through <see cref="IClipEditHost"/> and sends every change
@@ -45,6 +44,7 @@ internal sealed class ClipInspector : UserControl
 
     public KeyframePanel Keyframes { get; }
     public StabilizationPanel Stabilization { get; }
+    public MaskPanel Masks { get; }
     public KeyingPanel Keying { get; }
     public AudioMixerPanel AudioMixer { get; }
 
@@ -85,7 +85,8 @@ internal sealed class ClipInspector : UserControl
         // independently reorderable and maintain stable per-instance IDs.
         _effectStack = new EffectStackPanel(host, sections.OpenEffectPresets, sections.ApplyEffect);
         body.Children.Add(_effectStack);
-        body.Children.Add(sections.Masks);
+        Masks = new MaskPanel(host);
+        body.Children.Add(Masks);
         Keying = new KeyingPanel(host);
         body.Children.Add(Keying);
         Stabilization = new StabilizationPanel(host);
@@ -231,6 +232,7 @@ internal sealed class ClipInspector : UserControl
         _videoTransition.SelectedIndex = (int)(clip?.VideoTransition ?? VideoTransitionKind.None);
         _audioTransition.SelectedIndex = (int)(clip?.AudioTransition ?? AudioTransitionKind.None);
         Keyframes.Sync(clip);
+        Masks.Sync(clip);
     }
 
     private void ResetAll()
