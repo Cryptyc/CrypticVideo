@@ -32,16 +32,20 @@ public partial class MainWindow : IClipEditHost
 
     private void UpdateInspector()
     {
-        if (_inspector is null) return;
-        var clip = SelectedClip();
-        var asset = clip is null ? null : _project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
-        if (_adjustmentStrengthPanel is not null)
-            _adjustmentStrengthPanel.IsVisible = clip?.IsAdjustmentLayer == true;
-        _inspector.ShowSelection(clip, asset);
-
+        // Selection changes and setting combo boxes can trigger their own
+        // Avalonia change events. Guard the *entire* model-to-view update,
+        // not just Sync(), to prevent a refresh from writing transform
+        // values back into the clip or restarting the edit history.
+        if (_inspector is null || _updatingEffects) return;
         _updatingEffects = true;
         try
         {
+            var clip = SelectedClip();
+            var asset = clip is null ? null :
+                _project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
+            if (_adjustmentStrengthPanel is not null)
+                _adjustmentStrengthPanel.IsVisible = clip?.IsAdjustmentLayer == true;
+            _inspector.ShowSelection(clip, asset);
             _inspector.Sync(clip);
             var values = clip is null ? null : clip.GetEffectsAt(ClipRelativeTime(clip));
             _adjustmentStrengthSlider?.Show(values?.AdjustmentStrength ?? 1);
