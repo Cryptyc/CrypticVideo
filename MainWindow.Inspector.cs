@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using Avalonia.Interactivity;
 using CrypticVideo.Inspector;
 using CrypticVideo.Models;
 
@@ -8,7 +9,7 @@ namespace CrypticVideo;
 /// Hosts the clip inspector (<see cref="ClipInspector"/>). The inspector
 /// owns its own controls; the editor supplies the selection and routes its
 /// edits into undo history and preview refresh. Feature sections built in
-/// other partials (effect stack, masks, keying, grading...) are passed in
+/// other partials (masks, keying, grading...) are passed in
 /// and keep syncing themselves from <see cref="UpdateInspector"/>.
 /// </summary>
 public partial class MainWindow : IClipEditHost
@@ -19,7 +20,6 @@ public partial class MainWindow : IClipEditHost
     {
         // Feature sections first: the inspector lays them out among its own.
         var sections = new InspectorSections(
-            EffectStack: BuildStackEffectsPanel(),
             Masks: BuildMaskPanel(),
             Keying: BuildKeyingPanel(),
             Stabilization: BuildStabilizationPanel(),
@@ -29,7 +29,9 @@ public partial class MainWindow : IClipEditHost
             AdjustmentStrength: BuildAdjustmentStrengthPanel(),
             TransitionSettings: BuildProfessionalTransitionSettings(),
             AudioMixer: BuildAudioMixerPanel(),
-            ApplyVideoTransition: SelectTransitionInInspector);
+            ApplyVideoTransition: SelectTransitionInInspector,
+            OpenEffectPresets: () => EffectPresets_Click(null, new RoutedEventArgs()),
+            ApplyEffect: ApplyTimelineEffect);
         _inspector = new ClipInspector(this, sections);
         return PanelFrame("inspector", _inspector);
     }
@@ -51,7 +53,6 @@ public partial class MainWindow : IClipEditHost
             _adjustmentStrengthSlider?.Show(values?.AdjustmentStrength ?? 1);
             SyncColorGradeControls(clip);
             SyncColorWorkspaceControls(clip);
-            SyncStackEffects(clip);
             SyncMaskPanel(clip);
             SyncKeyingPanel(clip, asset);
             SyncStabilizationPanel(clip, asset);

@@ -13,7 +13,6 @@ namespace CrypticVideo.Inspector;
 /// out in its column. Each owner keeps building and syncing its own section.
 /// </summary>
 internal sealed record InspectorSections(
-    Control EffectStack,
     Control Masks,
     Control Keying,
     Control Stabilization,
@@ -23,11 +22,13 @@ internal sealed record InspectorSections(
     Control AdjustmentStrength,
     Control TransitionSettings,
     Control AudioMixer,
-    Action<TimelineClip, int> ApplyVideoTransition);
+    Action<TimelineClip, int> ApplyVideoTransition,
+    Action OpenEffectPresets,
+    Func<TimelineClip, TimelineEffectDefinition, bool> ApplyEffect);
 
 /// <summary>
-/// The CLIP PROPERTIES column: the selection summary, title editor,
-/// transform, base effects, transitions, audio levels and keyframes, with the feature
+/// The CLIP PROPERTIES column: the selection summary, title editor, effect
+/// stack, transform, base effects, transitions, audio levels and keyframes, with the feature
 /// sections from <see cref="InspectorSections"/> in between. It reads the
 /// selected clip through <see cref="IClipEditHost"/> and sends every change
 /// back through it, so edits are undoable like any other.
@@ -37,6 +38,7 @@ internal sealed class ClipInspector : UserControl
     private readonly IClipEditHost _host;
     private readonly TextBlock _summary;
     private readonly TitleEditor _title;
+    private readonly EffectStackPanel _effectStack;
     private readonly Button _resetAll;
     private readonly StackPanel _videoSection, _transformSection, _audioSection;
     private readonly ComboBox _canvasFit, _effectPreset, _videoTransition, _audioTransition;
@@ -80,7 +82,8 @@ internal sealed class ClipInspector : UserControl
         body.Children.Add(_title);
         // Visible for both video and audio clips; all effects are
         // independently reorderable and maintain stable per-instance IDs.
-        body.Children.Add(sections.EffectStack);
+        _effectStack = new EffectStackPanel(host, sections.OpenEffectPresets, sections.ApplyEffect);
+        body.Children.Add(_effectStack);
         body.Children.Add(sections.Masks);
         body.Children.Add(sections.Keying);
         body.Children.Add(sections.Stabilization);
@@ -193,6 +196,7 @@ internal sealed class ClipInspector : UserControl
     public void Sync(TimelineClip? clip)
     {
         _title.Sync(clip?.Title);
+        _effectStack.Sync(clip);
         var values = clip?.GetEffectsAt(clip is null ? 0 : EffectSlider.ClipTime(_host.Project, clip));
         _rotation.Show(values?.RotationDegrees ?? 0);
         _zoom.Show(values?.Zoom ?? 1);
