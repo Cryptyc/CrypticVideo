@@ -3707,6 +3707,14 @@ whose mixer still had a slider for the removed track. Reading that track
 threw, which stopped the undo halfway with no clips restored. Mixer strips
 for a track that no longer exists now wait for the rebuild that follows.
 
+Undo and redo also refresh the editor once instead of once per clip.
+Restoring a step puts every clip back one at a time, and each one used to
+redraw the timeline, re-sync the whole inspector and rebuild the caption
+list, so undo slowed down as timelines grew, and every half-restored step
+was shown to panels still built for the old track list. The views now
+refresh once the restore has finished and the panels match. A failed paste
+or insert that rolls the timeline back works the same way.
+
 ## Project Consolidation & Archiving
 
 Choose **File → Collect Project Files & Archive…** to create a portable copy of

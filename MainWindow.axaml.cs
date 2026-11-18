@@ -285,14 +285,36 @@ public partial class MainWindow : Window
 
     private void ProjectClipsChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        // A restore replaces every clip one at a time; the views are
+        // refreshed once it has finished (see RestoreTimelineState).
+        if (_replayingEdit) return;
+        RefreshClipViews();
+        RefreshReviewWorkspace();
+        MarkDirty();
+    }
+
+    private void RefreshClipViews()
+    {
         Timeline.Refresh();
         UpdateInspector();
         RefreshCaptionWorkspace();
-        if (!_replayingEdit)
+    }
+
+    /// <summary>
+    /// Put a captured timeline state back without refreshing the views for
+    /// each clip it restores. Halfway through, the project has only some of
+    /// its clips, and panels can still be built for the old track list, so
+    /// callers refresh once afterwards.
+    /// </summary>
+    private void RestoreTimelineState(TimelineState state, bool restoreSelection = false)
+    {
+        _replayingEdit = true;
+        try
         {
-            RefreshReviewWorkspace();
-            MarkDirty();
+            state.Restore(_project);
+            if (restoreSelection) Timeline.SelectClips(state.Selection);
         }
+        finally { _replayingEdit = false; }
     }
 
     private void ProjectMediaChanged(object? sender, NotifyCollectionChangedEventArgs e)
@@ -747,6 +769,9 @@ public partial class MainWindow : Window
     // undo is in-memory and intentionally resets when Open/New is used.
     private void OnTimelineSelectionChanged()
     {
+        // Undo restores the selection with the clips; the inspector is
+        // refreshed once the restore has finished and its panels match.
+        if (_replayingEdit) return;
         // Flush the previous clip's slider transaction before switching the
         // inspector to another selection; each clip keeps its own undo step.
         if (_effectHistoryTimer.IsEnabled) CommitEdit();
@@ -796,18 +821,11 @@ public partial class MainWindow : Window
     {
         PausePlayback();
         var settingsBefore = _project.SequenceSettings;
-        _replayingEdit = true;
-        try
-        {
-            state.Restore(_project);
-            Timeline.SelectClips(state.Selection);
-        }
-        finally { _replayingEdit = false; }
+        RestoreTimelineState(state, restoreSelection: true);
         if (settingsBefore != _project.SequenceSettings) OnSequenceSettingsChanged();
         MarkDirty();
         RebuildTrackDependentPanels();
-        Timeline.Refresh();
-        UpdateInspector();
+        RefreshClipViews();
         RefreshReviewWorkspace();
         QueueStillPreview();
     }

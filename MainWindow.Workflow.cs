@@ -56,10 +56,8 @@ public partial class MainWindow
             if (_pendingEdit is { } before)
             {
                 _pendingEdit = null;
-                _replayingEdit = true;
-                try { before.Restore(_project); }
-                finally { _replayingEdit = false; }
-                Timeline.Refresh();
+                RestoreTimelineState(before);
+                RefreshClipViews();
             }
             throw;
         }
@@ -100,11 +98,9 @@ public partial class MainWindow
             if (_pendingEdit is { } before)
             {
                 _pendingEdit = null;
-                _replayingEdit = true;
-                try { before.Restore(_project); }
-                finally { _replayingEdit = false; }
+                RestoreTimelineState(before);
             }
-            Timeline.Refresh();
+            RefreshClipViews();
             SetStatus("Paste failed: " + ex.Message);
         }
     }
