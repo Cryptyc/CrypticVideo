@@ -19,7 +19,10 @@ internal sealed record RenderClip(
     double MaskLocalStart = 0, ClipTimeRemap? Remap = null,
     MediaColourInfo? ColourInfo = null,
     string? CaptionText = null, string CaptionGroupId = "",
-    bool IsAdjustmentLayer = false)
+    bool IsAdjustmentLayer = false,
+    double VideoTransitionSoftness = 0,
+    KeyframeEasing VideoTransitionEasing = KeyframeEasing.Linear,
+    double TransitionFullDuration = 0)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
 }
@@ -239,6 +242,9 @@ internal static class TimelineRenderService
                         ? clip.Title.Text : null,
                     CaptionGroupId: clip.CaptionGroupId,
                     IsAdjustmentLayer: clip.IsAdjustmentLayer,
+                    VideoTransitionSoftness: clip.VideoTransitionSoftness,
+                    VideoTransitionEasing: clip.VideoTransitionEasing,
+                    TransitionFullDuration: clip.Duration,
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
                             Detected: project.ColourSettings.WorkingSpace switch
@@ -448,6 +454,11 @@ internal static class TimelineRenderService
         if (cudaCompositing && VideoColourManagement.Hdr(working))
             throw new InvalidOperationException(
                 "10-bit HDR compositing uses the high precision software pipeline.");
+        if (cudaCompositing && sequence.Clips.Any(c =>
+            ProfessionalTransitionLibrary.IsProfessional(c.VideoTransition)))
+            throw new InvalidOperationException(
+                "Advanced spatial and motion transitions use the existing " +
+                "software compositor; the encoder may still use GPU acceleration.");
         // Source-free adjustment clips never consume an FFmpeg input, but
         // all media/video/audio tags must use the same compact numbering.
         var sourceIndices = new int[sequence.Clips.Count];
@@ -556,6 +567,7 @@ internal static class TimelineRenderService
                 ClipEffectFilterBuilder.Animated(frames, ClipKeyframeProperty.Zoom))
                 output.Append($",scale=w=trunc(iw*({zoom})):h=trunc(ih*({zoom})):eval=frame");
 
+            output.Append(ProfessionalTransitionFilterBuilder.Zoom(clip));
             var trackOpacity = sequence.Tracks is { } tracks &&
                 clip.TrackIndex >= 0 && clip.TrackIndex < tracks.Count
                     ? tracks[clip.TrackIndex].Opacity : 1;
@@ -565,7 +577,10 @@ internal static class TimelineRenderService
 
             var fadeIn = Math.Max(0, clip.VideoFadeIn);
             var fadeOut = Math.Max(0, clip.VideoFadeOut);
-            if (clip.VideoTransition != VideoTransitionKind.None)
+            if (ProfessionalTransitionLibrary.IsProfessional(clip.VideoTransition))
+                output.Append(ProfessionalTransitionFilterBuilder.VideoAlpha(
+                    clip, VideoColourManagement.Hdr(working)));
+            else if (clip.VideoTransition != VideoTransitionKind.None)
             {
                 // Preview windows cut into transition intervals. At most 3s
                 // of cloned pre-roll retains the correct fade phase on seek.
@@ -583,10 +598,11 @@ internal static class TimelineRenderService
             if (cudaCompositing)
                 output.Append(",format=yuva420p,hwupload");
             output.Append($",setpts=PTS+{Number(clip.Start)}/TB[video{layer}];");
+            var motion = ProfessionalTransitionFilterBuilder.MotionOffset(clip);
             output.Append($"[base{layer}][video{layer}]" +
                 (cudaCompositing ? "overlay_cuda=" : "overlay="));
-            output.Append($"x=(W-w)/2+(({x})*{Number(scale)}):");
-            output.Append($"y=(H-h)/2+(({y})*{Number(scale)}):");
+            output.Append($"x=(W-w)/2+(({x})*{Number(scale)})+({motion.X}):");
+            output.Append($"y=(H-h)/2+(({y})*{Number(scale)})+({motion.Y}):");
             output.Append(VideoColourManagement.OverlayOptions(working, cudaCompositing) +
                 $"[base{layer + 1}];");
         }

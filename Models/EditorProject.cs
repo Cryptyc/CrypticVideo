@@ -240,7 +240,24 @@ public enum VideoTransitionKind
 {
     None,
     Dissolve,
-    FadeThroughBlack
+    FadeThroughBlack,
+    WipeLeft,
+    WipeRight,
+    WipeUp,
+    WipeDown,
+    WipeDiagonal,
+    WipeDiagonalReverse,
+    IrisOpen,
+    IrisClose,
+    Clockwise,
+    SlideLeft,
+    SlideRight,
+    SlideUp,
+    SlideDown,
+    ZoomIn,
+    ZoomOut,
+    WhipLeft,
+    WhipRight
 }
 
 /// <summary>
@@ -398,6 +415,10 @@ public sealed class TimelineClip
     public VideoKeySettings VideoKey { get; set; } = new();
     public List<ClipMask> Masks { get; } = new();
     public VideoTransitionKind VideoTransition { get; set; }
+    /// <summary>Softness as a fraction of the picture span for wipes.
+    /// Existing projects default to a sharp edge and linear timing.</summary>
+    public double VideoTransitionSoftness { get; set; }
+    public KeyframeEasing VideoTransitionEasing { get; set; } = KeyframeEasing.Linear;
     public double VideoFadeIn { get; set; }
     public double VideoFadeOut { get; set; }
     public AudioTransitionKind AudioTransition { get; set; }
@@ -412,7 +433,8 @@ public sealed class TimelineClip
     public ClipEffects GetEffectsAt(double clipTime)
     {
         var opacity = Opacity;
-        if (VideoTransition != VideoTransitionKind.None)
+        if (VideoTransition is VideoTransitionKind.Dissolve or
+            VideoTransitionKind.FadeThroughBlack)
         {
             if (VideoFadeIn > 0)
                 opacity *= Math.Clamp(clipTime / VideoFadeIn, 0, 1);
@@ -496,6 +518,8 @@ public sealed class TimelineClip
         VideoKey = new VideoKeySettings();
         Masks.Clear();
         VideoTransition = VideoTransitionKind.None;
+        VideoTransitionSoftness = 0;
+        VideoTransitionEasing = KeyframeEasing.Linear;
         VideoFadeIn = VideoFadeOut = 0;
         AudioTransition = AudioTransitionKind.None;
         AudioFadeIn = AudioFadeOut = 0;
@@ -524,7 +548,10 @@ public sealed class TimelineClip
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             DialogueCleanup = DialogueCleanup.DeepCopy(),
             EffectPreset = EffectPreset, Opacity = Opacity, Grade = Grade,
-            VideoTransition = VideoTransition, VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,
+            VideoTransition = VideoTransition,
+            VideoTransitionSoftness = VideoTransitionSoftness,
+            VideoTransitionEasing = VideoTransitionEasing,
+            VideoFadeIn = VideoFadeIn, VideoFadeOut = VideoFadeOut,
             AudioTransition = AudioTransition, AudioFadeIn = AudioFadeIn, AudioFadeOut = AudioFadeOut
         };
         copy.Keyframes.AddRange(Keyframes);
@@ -1001,7 +1028,10 @@ public sealed class EditorProject
         var right = clip.CopyTrimmed(time, clip.Duration - offset, offset);
         right.KeepKeyframesInRange(offset, clip.Duration);
         clip.KeepKeyframesInRange(0, offset);
+        ProfessionalTransitionLibrary.PreserveOuterEdgesAfterSplit(clip, right);
+        right.ClampTransitionsToDuration(right.Duration);
         clip.Duration = offset;
+        clip.ClampTransitionsToDuration(clip.Duration);
         Clips.Add(right);
         return true;
     }

@@ -275,6 +275,7 @@ public partial class MainWindow : Window
             // application teardown.
             _timelineWindow?.Close();
             _effectPresetsWindow?.Close();
+        _transitionLibraryWindow?.Close();
         _deliveryWindow?.CloseForOwner();
             _deliveryWindow = null;
             _compositePlayer.Dispose();
@@ -1311,9 +1312,10 @@ public partial class MainWindow : Window
             (c, v) => c.Opacity = v, out _opacitySlider, out _opacityValue));
         _videoEffectsSection.Children.Add(SectionTitle("VIDEO TRANSITIONS"));
         _videoTransitionPicker = BuildEffectPicker("Transition",
-            new[] { "None", "Cross dissolve", "Fade through black" },
-            (clip, index) => clip.VideoTransition = (VideoTransitionKind)index);
+            ProfessionalTransitionLibrary.All.Select(d => d.Name).ToArray(),
+            SelectTransitionInInspector);
         _videoEffectsSection.Children.Add(_videoTransitionPicker);
+        _videoEffectsSection.Children.Add(BuildProfessionalTransitionSettings());
         _videoEffectsSection.Children.Add(BuildEffectControl("Video fade in", 0, 3, 0, "s",
             (c, v) => SetVideoFade(c, true, v), out _videoFadeInSlider, out _videoFadeInValue));
         _videoEffectsSection.Children.Add(BuildEffectControl("Video fade out", 0, 3, 0, "s",
@@ -1892,7 +1894,7 @@ public partial class MainWindow : Window
         // must not jump directly between extremes on these sliders.
         var grading = title is "Exposure" or "Contrast" or "Saturation" or
             "Vibrance" or "Gamma" or "Temperature" or "Tint" or
-            "Shadows" or "Highlights";
+            "Shadows" or "Highlights" or "Wipe feather";
         var control = new Slider
         {
             Minimum = minimum, Maximum = maximum, Value = defaultValue,
@@ -2094,6 +2096,7 @@ public partial class MainWindow : Window
             SyncTimeRemapPanel(clip);
             if (_videoTransitionPicker is not null)
                 _videoTransitionPicker.SelectedIndex = (int)(clip?.VideoTransition ?? VideoTransitionKind.None);
+            SyncProfessionalTransitionSettings(clip);
             if (_audioTransitionPicker is not null)
                 _audioTransitionPicker.SelectedIndex = (int)(clip?.AudioTransition ?? AudioTransitionKind.None);
             RefreshKeyframeList(clip);

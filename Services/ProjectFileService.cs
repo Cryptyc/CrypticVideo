@@ -137,6 +137,8 @@ internal static class ProjectFileService
             Grade = PortableGrade(effect.Grade, directory)
         }).ToList(),
         VideoTransition = c.VideoTransition,
+        VideoTransitionSoftness = c.VideoTransitionSoftness,
+        VideoTransitionEasing = c.VideoTransitionEasing,
         VideoFadeIn = c.VideoFadeIn, VideoFadeOut = c.VideoFadeOut,
         AudioTransition = c.AudioTransition,
         AudioFadeIn = c.AudioFadeIn, AudioFadeOut = c.AudioFadeOut,
@@ -336,6 +338,8 @@ internal static class ProjectFileService
             VideoKey = item.VideoKey ?? new VideoKeySettings(),
             TimeRemap = (item.TimeRemap ?? new ClipTimeRemap()).DeepCopy(),
             VideoTransition = item.VideoTransition,
+            VideoTransitionSoftness = item.VideoTransitionSoftness,
+            VideoTransitionEasing = item.VideoTransitionEasing,
             VideoFadeIn = item.VideoFadeIn, VideoFadeOut = item.VideoFadeOut,
             AudioTransition = item.AudioTransition,
             AudioFadeIn = item.AudioFadeIn, AudioFadeOut = item.AudioFadeOut,
@@ -579,6 +583,13 @@ internal static class ProjectFileService
                 (clip.Grade is not null && !ColorGrade.IsValid(clip.Grade)) ||
                 (clip.IsAudio && clip.Grade is { IsNeutral: false }) ||
                 !Enum.IsDefined(clip.VideoTransition) ||
+                !Enum.IsDefined(clip.VideoTransitionEasing) ||
+                !double.IsFinite(clip.VideoTransitionSoftness) ||
+                clip.VideoTransitionSoftness is < 0 or > .25 ||
+                (clip.IsAdjustmentLayer && !ProfessionalTransitionLibrary
+                    .AllowedOnAdjustmentLayer(clip.VideoTransition)) ||
+                (clip.IsAudio && ProfessionalTransitionLibrary.IsProfessional(
+                    clip.VideoTransition)) ||
                 !Enum.IsDefined(clip.AudioTransition) ||
                 !double.IsFinite(clip.Opacity) || clip.Opacity is < 0 or > 1 ||
                 !ValidNonnegative(clip.VideoFadeIn) || !ValidNonnegative(clip.VideoFadeOut) ||
@@ -855,6 +866,9 @@ internal sealed class ClipEntry
     public List<StackEffect> EffectStack { get; set; } = new();
     public List<ClipMask> Masks { get; set; } = new();
     public VideoTransitionKind VideoTransition { get; set; }
+    public double VideoTransitionSoftness { get; set; }
+    public KeyframeEasing VideoTransitionEasing { get; set; } =
+        KeyframeEasing.Linear;
     public double VideoFadeIn { get; set; }
     public double VideoFadeOut { get; set; }
     public AudioTransitionKind AudioTransition { get; set; }

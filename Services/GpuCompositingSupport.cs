@@ -27,7 +27,8 @@ internal static class GpuCompositingSupport
         // Keep them on the proven software path until hardware frame mapping
         // across nested filter graphs has been separately validated.
         !ContainsNested(sequence) &&
-        !sequence.Clips.Any(clip => clip.IsAdjustmentLayer);
+        !sequence.Clips.Any(clip => clip.IsAdjustmentLayer ||
+            ProfessionalTransitionLibrary.IsProfessional(clip.VideoTransition));
 
     private static bool ContainsNested(RenderSequence sequence) =>
         sequence.Clips.Any(c => c.NestedSequence is not null);
