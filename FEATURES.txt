@@ -3607,15 +3607,21 @@ It is now a set of controls in `Inspector/`:
   constant speed, reverse, freeze, the speed curve and its points, fit to
   source, and frame and audio handling, always applied to linked clips
   together.
+- `StabilizationPanel` owns the video stabilisation settings and shows
+  whether the stabilised footage is ready. The preparation job stays in the
+  editor, so it keeps running (and keeps showing progress) when undo
+  rebuilds the inspector, and it is still cancelled when the project
+  changes or the editor closes.
 - `IClipEditHost` is all the inspector needs from the editor: the selected
   clip, the undo calls (begin, coalesce, commit), preview refresh, status,
-  seeking and pausing playback.
+  seeking, pausing playback and the stabilisation job.
 
-Feature sections built elsewhere (masks, keying, stabilisation, grading,
-the audio mixer) are passed in and keep their own code; the next step is to
-move them behind the same interface one at a time. The title editor, effect
-stack and time remapping have moved so far: `MainWindow.MotionGraphics.cs`,
-`MainWindow.StackEffects.cs` and `MainWindow.TimeRemapping.cs` are gone. `MainWindow.axaml.cs` is about 650 lines shorter,
+Feature sections built elsewhere (masks, keying, grading, the audio mixer)
+are passed in and keep their own code; the next step is to move them behind
+the same interface one at a time. The title editor, effect stack, time
+remapping and stabilisation have moved so far: `MainWindow.MotionGraphics.cs`,
+`MainWindow.StackEffects.cs` and `MainWindow.TimeRemapping.cs` are gone, and
+`MainWindow.Stabilization.cs` holds only the preparation job. `MainWindow.axaml.cs` is about 650 lines shorter,
 and 36 of the inspector's control fields are gone from the main window.
 
 Nothing changes for users. Verified with a throwaway headless harness that
@@ -3642,7 +3648,11 @@ remapping it covers the speed presets and slider on a linked pair, the
 interpolation, frame and audio pickers, adding and removing speed points,
 fit to source, reverse, freeze, turning remapping off, an out-of-range
 curve drag being rolled back, a valid drag being copied to the linked clip,
-undo, locked tracks and hiding the section for titles.
+undo, locked tracks and hiding the section for titles. For stabilisation it
+covers turning it on and off, the smoothing, sensitivity and zoom sliders,
+edge handling, undo, the analysing and "another clip" states, a rebuilt
+inspector during a job, Cancel, a real Analyse run ending and freeing the
+section, locked tracks, and hiding the section for audio and titles.
 
 ## Project Consolidation & Archiving
 

@@ -22,7 +22,6 @@ public partial class MainWindow : IClipEditHost
         var sections = new InspectorSections(
             Masks: BuildMaskPanel(),
             Keying: BuildKeyingPanel(),
-            Stabilization: BuildStabilizationPanel(),
             AutoReframe: BuildAutoReframeButton(),
             ColorGrade: BuildColorGradePanel(),
             AdjustmentStrength: BuildAdjustmentStrengthPanel(),
@@ -54,7 +53,6 @@ public partial class MainWindow : IClipEditHost
             SyncColorWorkspaceControls(clip);
             SyncMaskPanel(clip);
             SyncKeyingPanel(clip, asset);
-            SyncStabilizationPanel(clip, asset);
             SyncProfessionalTransitionSettings(clip);
             SyncAudioMixerControls();
             SyncAudioWorkspaceControls();

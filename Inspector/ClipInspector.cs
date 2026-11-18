@@ -15,7 +15,6 @@ namespace CrypticVideo.Inspector;
 internal sealed record InspectorSections(
     Control Masks,
     Control Keying,
-    Control Stabilization,
     Control AutoReframe,
     Control ColorGrade,
     Control AdjustmentStrength,
@@ -27,9 +26,9 @@ internal sealed record InspectorSections(
 
 /// <summary>
 /// The CLIP PROPERTIES column: the selection summary, title editor, effect
-/// stack, time remapping, transform, base effects, transitions, audio levels
-/// and keyframes, with the feature
-/// sections from <see cref="InspectorSections"/> in between. It reads the
+/// stack, stabilisation, time remapping, transform, base effects,
+/// transitions, audio levels and keyframes, with the feature sections from
+/// <see cref="InspectorSections"/> in between. It reads the
 /// selected clip through <see cref="IClipEditHost"/> and sends every change
 /// back through it, so edits are undoable like any other.
 /// </summary>
@@ -47,6 +46,7 @@ internal sealed class ClipInspector : UserControl
         _videoFadeIn, _videoFadeOut, _volume, _audioFadeIn, _audioFadeOut;
 
     public KeyframePanel Keyframes { get; }
+    public StabilizationPanel Stabilization { get; }
 
     public ClipInspector(IClipEditHost host, InspectorSections sections)
     {
@@ -87,7 +87,8 @@ internal sealed class ClipInspector : UserControl
         body.Children.Add(_effectStack);
         body.Children.Add(sections.Masks);
         body.Children.Add(sections.Keying);
-        body.Children.Add(sections.Stabilization);
+        Stabilization = new StabilizationPanel(host);
+        body.Children.Add(Stabilization);
         _timeRemap = new TimeRemapPanel(host);
         body.Children.Add(_timeRemap);
 
@@ -199,6 +200,7 @@ internal sealed class ClipInspector : UserControl
     {
         _title.Sync(clip?.Title);
         _effectStack.Sync(clip);
+        Stabilization.Sync(clip);
         _timeRemap.Sync(clip);
         var values = clip?.GetEffectsAt(clip is null ? 0 : EffectSlider.ClipTime(_host.Project, clip));
         _rotation.Show(values?.RotationDegrees ?? 0);

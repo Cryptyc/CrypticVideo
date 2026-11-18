@@ -49,6 +49,17 @@ internal interface IClipEditHost
     /// </summary>
     void RefreshStill(bool dropCachedStills, bool stopSeekBurst);
 
+    /// <summary>The clip whose stabilised footage is being prepared, or null when none is.</summary>
+    string? StabilizingClipId { get; }
+
+    /// <summary>
+    /// Prepare stabilised footage for the selected clip in the background.
+    /// The editor owns the job, so it keeps running if the inspector is rebuilt.
+    /// </summary>
+    Task PrepareStabilizationAsync();
+
+    void CancelStabilization();
+
     /// <summary>The animated property shown in the inspector changed; the timeline shows the same lane.</summary>
     void KeyframePropertyChanged(ClipKeyframeProperty property);
 }
