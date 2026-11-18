@@ -5317,3 +5317,46 @@ colour and focus borders are used throughout docked and detached panels.
    scrolling and status text at common Windows display scales.
 7. Verify project saving/loading, playback, preview and FFmpeg export
    remain unchanged. No automated build was run as part of this PR.
+
+
+## Reliable repeated clip transform editing
+
+Clip Effects rotation, zoom and other numeric inspector controls now distinguish
+the editor updating their display from an actual user adjustment.
+
+- Selecting another clip, scrubbing to a keyframe, committing a drag and
+  undoing/redoing changes refresh the slider and numeric value without
+  generating an unintended new edit.
+- Typing a value and pressing Enter or leaving the field commits the value
+  explicitly, even if it matches the slider's previously displayed number.
+  Enter followed by focus loss does not create a second edit.
+- Each slider's Reset action commits the neutral value explicitly rather
+  than relying on Avalonia to emit a slider value-change notification.
+  This also resets a keyframed rotation/zoom at the playhead.
+- An inspector refresh does not discard a partially typed number while
+  its field has focus. Numeric edits continue to use the normal clip
+  undo/redo, selected-track locking and preview invalidation workflow.
+- The whole inspector selection/sync phase is protected against feedback
+  events from programmatically updated controls. No render graph, FFmpeg,
+  clip file format or saved project structure is changed.
+
+### Manual Windows regression cases
+
+1. On one non-keyframed video clip, change Rotation 0 → 45 → −30 → 45 → 0
+   and Zoom 1 → 2 → 1.25 → 2 → 1. Check the numeric readout and actual
+   preview after *every* step, including reversing a previous change.
+2. Repeat using both dragging the sliders and typing numbers in the fields.
+   Hit Enter, then click elsewhere; verify there is no second undo step.
+3. Use Reset on the Rotation and Zoom controls, both after changing the
+   value and when the displayed slider already shows its default.
+4. Add Rotation and Zoom keyframes, seek between them and change both at
+   an existing key and at an interpolated time. Confirm explicit Reset
+   sets the value at the playhead without replacing unrelated keys.
+5. Switch rapidly between clips with different transforms while a numeric
+   field is focused. Confirm the display follows the selection and no
+   other clip is unexpectedly modified.
+6. Verify undo/redo of consecutive slider and numeric edits, locked tracks,
+   saved project reload and exported preview still match the final values.
+
+As with other Windows-only UI fixes, these checks should be run locally
+in the Avalonia application before merging the PR.
