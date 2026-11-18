@@ -683,6 +683,8 @@ public sealed class EditorSequence
     public int VideoTrackCount => Tracks.Count(t => t.Kind == TimelineTrackKind.Video);
     public bool[] LockedTracks { get; set; } = new bool[5];
     public List<TimelineMarker> Markers { get; } = new();
+    /// <summary>Analysed music grid, anchored to one audio clip in this sequence.</summary>
+    public MusicBeatGrid? BeatGrid { get; set; }
     public List<ReviewComment> ReviewComments { get; } = new();
     public List<ReviewVersion> ReviewVersions { get; } = new();
     public List<ReviewSignoff> ReviewSignoffs { get; } = new();
