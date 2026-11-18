@@ -123,11 +123,19 @@ public partial class MainWindow
                     var target = project.Clips.FirstOrDefault(c => c.Id == id);
                     if (target is null) { incompatible++; continue; }
                     if (project.LockedTracks[target.TrackIndex]) { locked++; continue; }
-                    if ((ClipAttributeEditing.Compatible(clipboard, target) & groups) ==
-                        ClipAttributeKinds.None) { incompatible++; continue; }
+                    var perTargetGroups = groups;
+                    // Keying is supported only for moving video footage,
+                    // never a still image or missing/offline video asset.
+                    if (perTargetGroups.HasFlag(ClipAttributeKinds.Keying) &&
+                        project.Media.FirstOrDefault(m => m.Id == target.MediaId)
+                            is not { HasVideo: true, IsStillImage: false })
+                        perTargetGroups &= ~ClipAttributeKinds.Keying;
+                    if ((ClipAttributeEditing.Compatible(clipboard, target) &
+                        perTargetGroups) == ClipAttributeKinds.None)
+                    { incompatible++; continue; }
                     try
                     {
-                        if (ClipAttributeEditing.Paste(clipboard, target, groups))
+                        if (ClipAttributeEditing.Paste(clipboard, target, perTargetGroups))
                             changed++;
                     }
                     catch (InvalidOperationException)
