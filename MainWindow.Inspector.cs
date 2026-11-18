@@ -22,7 +22,6 @@ public partial class MainWindow : IClipEditHost
         var sections = new InspectorSections(
             Masks: BuildMaskPanel(),
             AutoReframe: BuildAutoReframeButton(),
-            ColorGrade: BuildColorGradePanel(),
             AdjustmentStrength: BuildAdjustmentStrengthPanel(),
             TransitionSettings: BuildProfessionalTransitionSettings(),
             AudioMixer: BuildAudioMixerPanel(),
@@ -48,7 +47,6 @@ public partial class MainWindow : IClipEditHost
             _inspector.Sync(clip);
             var values = clip is null ? null : clip.GetEffectsAt(ClipRelativeTime(clip));
             _adjustmentStrengthSlider?.Show(values?.AdjustmentStrength ?? 1);
-            SyncColorGradeControls(clip);
             SyncColorWorkspaceControls(clip);
             SyncMaskPanel(clip);
             SyncProfessionalTransitionSettings(clip);

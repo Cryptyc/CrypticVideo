@@ -15,7 +15,6 @@ namespace CrypticVideo.Inspector;
 internal sealed record InspectorSections(
     Control Masks,
     Control AutoReframe,
-    Control ColorGrade,
     Control AdjustmentStrength,
     Control TransitionSettings,
     Control AudioMixer,
@@ -26,8 +25,8 @@ internal sealed record InspectorSections(
 /// <summary>
 /// The CLIP PROPERTIES column: the selection summary, title editor, effect
 /// stack, keying, stabilisation, time remapping, transform, base effects,
-/// transitions, audio levels and keyframes, with the feature sections from
-/// <see cref="InspectorSections"/> in between. It reads the
+/// colour grading, transitions, audio levels and keyframes, with the feature
+/// sections from <see cref="InspectorSections"/> in between. It reads the
 /// selected clip through <see cref="IClipEditHost"/> and sends every change
 /// back through it, so edits are undoable like any other.
 /// </summary>
@@ -38,6 +37,7 @@ internal sealed class ClipInspector : UserControl
     private readonly TitleEditor _title;
     private readonly EffectStackPanel _effectStack;
     private readonly TimeRemapPanel _timeRemap;
+    private readonly ColorGradePanel _colorGrade;
     private readonly Button _resetAll;
     private readonly StackPanel _videoSection, _transformSection, _audioSection;
     private readonly ComboBox _canvasFit, _effectPreset, _videoTransition, _audioTransition;
@@ -114,7 +114,8 @@ internal sealed class ClipInspector : UserControl
         _effectPreset = Picker("Base style", Enum.GetNames<ClipEffectPreset>(),
             (clip, index) => clip.EffectPreset = (ClipEffectPreset)index);
         _videoSection.Children.Add(_effectPreset);
-        _videoSection.Children.Add(sections.ColorGrade);
+        _colorGrade = new ColorGradePanel(host);
+        _videoSection.Children.Add(_colorGrade);
         _videoSection.Children.Add(sections.AdjustmentStrength);
         _videoSection.Children.Add(_opacity = Slider("Opacity", 0, 1, 1, "×",
             (c, v) => c.Opacity = v));
@@ -204,6 +205,7 @@ internal sealed class ClipInspector : UserControl
         Keying.Sync(clip);
         Stabilization.Sync(clip);
         _timeRemap.Sync(clip);
+        _colorGrade.Sync(clip);
         var values = clip?.GetEffectsAt(clip is null ? 0 : EffectSlider.ClipTime(_host.Project, clip));
         _rotation.Show(values?.RotationDegrees ?? 0);
         _zoom.Show(values?.Zoom ?? 1);

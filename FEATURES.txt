@@ -3617,18 +3617,22 @@ It is now a set of controls in `Inspector/`:
   similarity, blend, despill, luma range and matte feather. The viewer
   eyedropper stays in the editor, which owns the preview surface; the
   panel arms it and receives the sampled colour.
+- `ColorGradePanel` owns primary colour correction: the look preset,
+  enable and reset, and the exposure, contrast, saturation, vibrance,
+  gamma, temperature, tint, shadows and highlights sliders.
 - `IClipEditHost` is all the inspector needs from the editor: the selected
   clip, the undo calls (begin, coalesce, commit), preview refresh, status,
   seeking, pausing playback, the stabilisation job and the key colour
   eyedropper.
 
-Feature sections built elsewhere (masks, grading, the audio mixer) are
-passed in and keep their own code; the next step is to move them behind the
-same interface one at a time. The title editor, effect stack, time
-remapping, stabilisation and keying have moved so far:
-`MainWindow.MotionGraphics.cs`, `MainWindow.StackEffects.cs` and
-`MainWindow.TimeRemapping.cs` are gone, `MainWindow.Stabilization.cs` holds
-only the preparation job, and `MainWindow.Keying.cs` only the eyedropper. `MainWindow.axaml.cs` is about 650 lines shorter,
+Feature sections built elsewhere (masks, the audio mixer) are passed in and
+keep their own code; the next step is to move them behind the same
+interface one at a time. The title editor, effect stack, time remapping,
+stabilisation, keying and colour grading have moved so far:
+`MainWindow.MotionGraphics.cs`, `MainWindow.StackEffects.cs`,
+`MainWindow.TimeRemapping.cs` and `MainWindow.ColorGrading.cs` are gone,
+`MainWindow.Stabilization.cs` holds only the preparation job, and
+`MainWindow.Keying.cs` only the eyedropper. `MainWindow.axaml.cs` is about 650 lines shorter,
 and 36 of the inspector's control fields are gone from the main window.
 
 Nothing changes for users. Verified with a throwaway headless harness that
@@ -3664,7 +3668,9 @@ covers each mode and which controls it shows, every slider, setting a
 colour (and refusing an invalid one), undo, arming and cancelling the
 eyedropper, a real sample from the source frame, cancelling the eyedropper
 when the selection changes, locked tracks, and hiding the section for audio
-and titles.
+and titles. For colour grading it covers the look presets, every slider
+(and switching the look to Custom), enable, a look keeping the grade
+disabled, reset and its undo, locked tracks, and hiding for audio.
 
 ## Project Consolidation & Archiving
 
