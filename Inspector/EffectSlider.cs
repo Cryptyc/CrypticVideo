@@ -224,7 +224,11 @@ internal sealed class EffectSlider : UserControl
             // by a model/slider equality check. Undo snapshots already
             // discard unchanged states.
             host.BeginEffectEdit();
-            if (animated && property is { } key)
+            if (property is ClipKeyframeProperty.Rotation or
+                ClipKeyframeProperty.Zoom or ClipKeyframeProperty.PositionX or
+                ClipKeyframeProperty.PositionY)
+                ClipTransformEditing.Set(clip, property.Value, time, value);
+            else if (animated && property is { } key)
                 clip.SetKeyframe(key, time, value);
             else
                 write(clip, value);
