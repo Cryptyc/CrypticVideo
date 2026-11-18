@@ -15,6 +15,7 @@ namespace CrypticVideo.Controls;
 internal sealed class EffectsBrowser : UserControl
 {
     private readonly StackPanel _items = new() { Spacing = 8 };
+    private readonly TextBlock _matchCount = EditorTheme.Help("");
     private PointerPressedEventArgs? _dragPress;
     private TimelineEffectDefinition? _dragEffect;
     private Point _dragOrigin;
@@ -25,11 +26,46 @@ internal sealed class EffectsBrowser : UserControl
     {
         var search = new TextBox
         {
-            Watermark = "Search effects by name or category…",
-            Margin = new Thickness(11, 10, 11, 5),
-            FontSize = 12
+            Watermark = "Filter effects by name…",
+            FontSize = 12,
+            HorizontalAlignment = HorizontalAlignment.Stretch
         };
-        search.TextChanged += (_, _) => Populate(search.Text ?? "");
+        var clear = new Button
+        {
+            Content = "Clear", Classes = { "ghost" }, IsEnabled = false
+        };
+        clear.Click += (_, _) =>
+        {
+            search.Text = "";
+            search.Focus();
+        };
+        search.TextChanged += (_, _) =>
+        {
+            clear.IsEnabled = !string.IsNullOrWhiteSpace(search.Text);
+            Populate(search.Text ?? "");
+        };
+        search.KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Escape) return;
+            search.Text = "";
+            e.Handled = true;
+        };
+        var searchLine = new Grid
+        {
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            ColumnSpacing = 7
+        };
+        searchLine.Children.Add(search);
+        Grid.SetColumn(clear, 1);
+        searchLine.Children.Add(clear);
+        var searchHeader = new StackPanel
+        {
+            Spacing = 7, Margin = new Thickness(11, 10, 11, 4)
+        };
+        searchHeader.Children.Add(EditorTheme.SectionLabel("SEARCH EFFECTS"));
+        searchHeader.Children.Add(searchLine);
+        _matchCount.Margin = new Thickness(12, 0, 12, 1);
+        _matchCount.FontSize = 11;
 
         var help = new TextBlock
         {
@@ -60,14 +96,16 @@ internal sealed class EffectsBrowser : UserControl
 
         var root = new Grid
         {
-            RowDefinitions = new RowDefinitions("Auto,Auto,*,Auto")
+            RowDefinitions = new RowDefinitions("Auto,Auto,Auto,*,Auto")
         };
-        Grid.SetRow(search, 0);
+        Grid.SetRow(searchHeader, 0);
         Grid.SetRow(help, 1);
-        Grid.SetRow(scroller, 2);
-        Grid.SetRow(foot, 3);
-        root.Children.Add(search);
+        Grid.SetRow(_matchCount, 2);
+        Grid.SetRow(scroller, 3);
+        Grid.SetRow(foot, 4);
+        root.Children.Add(searchHeader);
         root.Children.Add(help);
+        root.Children.Add(_matchCount);
         root.Children.Add(scroller);
         root.Children.Add(foot);
         Content = root;
@@ -79,10 +117,12 @@ internal sealed class EffectsBrowser : UserControl
     {
         ResetDrag();
         _items.Children.Clear();
+        var query = filter.Trim();
         var matches = TimelineEffectsCatalog.All.Where(effect =>
-            effect.Name.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
-            effect.Category.Contains(filter, StringComparison.OrdinalIgnoreCase) ||
-            effect.Description.Contains(filter, StringComparison.OrdinalIgnoreCase)).ToArray();
+            effect.Name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+            effect.Category.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+            effect.Description.Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
+        _matchCount.Text = $"{matches.Length} matching effect{(matches.Length == 1 ? "" : "s")}";
         if (matches.Length == 0)
         {
             _items.Children.Add(new TextBlock
