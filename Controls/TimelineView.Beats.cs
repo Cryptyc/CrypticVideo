@@ -45,7 +45,7 @@ public partial class TimelineView
                 context.DrawLine(new Pen(_beatRegionBrush, 1.3),
                     new Point(x, RulerHeight - 17), new Point(x, RulerHeight));
                 Label(context, $"♩ {tempo.Bpm:0.#} BPM", x + 5,
-                    RulerHeight - 29, 10, _beatRegionBrush);
+                    RulerHeight - 17, 9, _beatRegionBrush);
             }
         }
     }
