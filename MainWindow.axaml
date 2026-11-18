@@ -45,6 +45,7 @@
               <MenuItem Header="Paste overwrite" Click="PasteOverwrite_Click"/>
               <MenuItem Header="Precise trim…" Click="PreciseTrim_Click"/>
               <MenuItem Header="AI-Assisted Editing…" Click="SmartEditing_Click"/>
+              <MenuItem Header="Music Beats &amp; Montage…" Click="MusicEditing_Click"/>
       <MenuItem Header="Dialogue Cleanup…" Click="DialogueCleanup_Click"/>
               <MenuItem Header="Add Adjustment Layer…" Click="AddAdjustmentLayer_Click"/>
               <MenuItem Header="Effect Presets…" Click="EffectPresets_Click"/>
@@ -63,6 +64,7 @@
               <MenuItem Header="Link selected" Click="LinkClips_Click"/>
               <MenuItem Header="Unlink" Click="UnlinkClips_Click"/>
               <MenuItem Header="Toggle magnetic snapping" Click="ToggleSnapping_Click"/>
+              <MenuItem Header="Snap to music beats" Click="ToggleBeatSnap_Click"/>
             </MenuItem>
           </Menu>
           <Menu Background="Transparent" VerticalAlignment="Center">
