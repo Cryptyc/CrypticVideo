@@ -44,13 +44,16 @@ internal static class AutomaticColourMatcher
     /// masks, transforms and transitions are intentionally excluded from
     /// statistics, avoiding contamination by black canvas pixels.
     /// </summary>
-    private static ClipEffects Appearance(TimelineClip clip) => new(
+    private static ClipEffects Appearance(TimelineClip clip, double localTime) => new(
         EffectPreset: clip.EffectPreset,
         Grade: clip.Grade,
         EffectStack: clip.EffectStack
             .Where(e => !StackEffectRules.IsAudio(e.Kind))
-            .Select(e => e with { AmountKeys = e.AmountKeys?.ToArray() })
-            .ToArray());
+            .Select(e => e with
+            {
+                Amount = StackEffectAutomation.Evaluate(e, localTime),
+                AmountKeys = Array.Empty<StackAmountKeyframe>()
+            }).ToArray());
 
     public static async Task<ColourMatchStatistics> SampleAsync(
         TimelineClip clip, MediaAsset asset, CancellationToken token)
@@ -62,7 +65,6 @@ internal static class AutomaticColourMatcher
         var positions = asset.IsStillImage ? new[] { 0.0 } :
             new[] { 0.20, 0.50, 0.80 };
         var frames = new List<byte[]>(positions.Length);
-        var effects = Appearance(clip);
         foreach (var fraction in positions)
         {
             token.ThrowIfCancellationRequested();
@@ -70,11 +72,21 @@ internal static class AutomaticColourMatcher
                 Math.Max(0, clip.Duration - 0.5 / FfmpegMediaService.PreviewFps));
             var seek = asset.IsStillImage ? 0 :
                 Math.Max(0, clip.SourceAt(local));
+            var effects = Appearance(clip, local);
             using var frameTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             frameTimeout.CancelAfter(TimeSpan.FromSeconds(25));
-            var frame = await FfmpegMediaService.DecodeStillAsync(
-                asset.FilePath, seek, frameTimeout.Token, effects,
-                PreviewDecodeMode.Software);
+            byte[]? frame;
+            try
+            {
+                frame = await FfmpegMediaService.DecodeStillAsync(
+                    asset.FilePath, seek, frameTimeout.Token, effects,
+                    PreviewDecodeMode.Software);
+            }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                throw new TimeoutException(
+                    "A source frame took too long to decode for colour matching.");
+            }
             token.ThrowIfCancellationRequested();
             if (frame is null)
                 throw new InvalidOperationException("No image frame was available at the chosen source time.");
