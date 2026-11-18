@@ -248,6 +248,8 @@ public partial class MainWindow
             "Select one or more original video clips in the timeline to use " +
             "as shot sources. New silent video-only snippets are assembled " +
             "on a free video track at musical cut points. Originals and music stay intact."));
+        var videoTrackIds = project.Tracks.Take(project.VideoTrackCount)
+            .Select(t => t.Id).ToArray();
         var trackPicker = new ComboBox
         {
             ItemsSource = project.Tracks.Take(project.VideoTrackCount)
@@ -295,6 +297,13 @@ public partial class MainWindow
         {
             if (!Current()) { ShowGridStatus(); return; }
             var ids = Timeline.SelectedClipIds.ToArray();
+            if (trackPicker.SelectedIndex < 0 ||
+                trackPicker.SelectedIndex >= project.VideoTrackCount ||
+                project.Tracks[trackPicker.SelectedIndex].Id !=
+                    videoTrackIds[trackPicker.SelectedIndex])
+            {
+                info.Text = "Video tracks changed. Reopen Music Editing."; return;
+            }
             var beatsPer = new[] { 1, 2, 4, 8 }[Math.Max(0, beatsPerShot.SelectedIndex)];
             var count = new[] { 4, 8, 12, 16, 24 }[Math.Max(0, shotCount.SelectedIndex)];
             var seconds = dissolve.IsChecked == true
@@ -307,8 +316,17 @@ public partial class MainWindow
                 BeginEdit();
                 try
                 {
-                    foreach (var snippet in plan.Shots)
-                        project.Clips.Add(snippet);
+                    // Batch insertion is a single transaction. Suppress
+                    // hundreds of intermediate collection refreshes while
+                    // the timeline would otherwise show incomplete edits.
+                    var wasReplaying = _replayingEdit;
+                    _replayingEdit = true;
+                    try
+                    {
+                        foreach (var snippet in plan.Shots)
+                            project.Clips.Add(snippet);
+                    }
+                    finally { _replayingEdit = wasReplaying; }
                     CommitEdit();
                 }
                 catch
@@ -340,8 +358,15 @@ public partial class MainWindow
             BeginEdit();
             try
             {
-                var cuts = BeatMontageEditor.CutSelection(
-                    project, Timeline.SelectedClipIds.ToArray());
+                int cuts;
+                var wasReplaying = _replayingEdit;
+                _replayingEdit = true;
+                try
+                {
+                    cuts = BeatMontageEditor.CutSelection(
+                        project, Timeline.SelectedClipIds.ToArray());
+                }
+                finally { _replayingEdit = wasReplaying; }
                 CommitEdit();
                 RefreshAfterBatchAttributes();
                 info.Text = $"Split footage at {cuts} beat point(s), including linked " +
