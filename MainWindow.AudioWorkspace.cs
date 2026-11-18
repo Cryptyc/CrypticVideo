@@ -86,6 +86,9 @@ public partial class MainWindow
         var cleanup = new Button { Content = "Open Dialogue Cleanup for selected clips…" };
         cleanup.Click += DialogueCleanup_Click;
         stack.Children.Add(cleanup);
+        var beats = new Button { Content = "Detect music beats / build beat montage…" };
+        beats.Click += MusicEditing_Click;
+        stack.Children.Add(beats);
         var scroll = new ScrollViewer
         {
             Content = stack,
