@@ -52,7 +52,11 @@ internal static class ClipAttributeEditing
         if (!clip.IsAdjustmentLayer)
             common |= ClipAttributeKinds.Transform;
         if (clip.Title is null)
+        {
             common |= ClipAttributeKinds.Colour | ClipAttributeKinds.VideoFilters;
+            if (!clip.IsAdjustmentLayer)
+                common |= ClipAttributeKinds.Audio; // Embedded soundtrack properties.
+        }
         if (clip.Title is null && !clip.IsAdjustmentLayer &&
             clip.SourceSequenceId is null &&
             !string.IsNullOrWhiteSpace(clip.MediaId))
@@ -64,7 +68,7 @@ internal static class ClipAttributeEditing
         ClipAttributeSnapshot snapshot, TimelineClip target) =>
         snapshot.Values.IsAudio == target.IsAudio
             ? Available(snapshot.Values) & Available(target)
-            : ClipAttributeKinds.None;
+            : Available(snapshot.Values) & Available(target) & ClipAttributeKinds.Audio;
 
     /// <summary>Applies selected compatible groups; returns false when none are
     /// applicable. Masks are validated before anything in the clip changes.</summary>
