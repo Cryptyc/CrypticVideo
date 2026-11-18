@@ -23,7 +23,6 @@ public partial class MainWindow : IClipEditHost
             Masks: BuildMaskPanel(),
             Keying: BuildKeyingPanel(),
             Stabilization: BuildStabilizationPanel(),
-            TimeRemap: BuildTimeRemapPanel(),
             AutoReframe: BuildAutoReframeButton(),
             ColorGrade: BuildColorGradePanel(),
             AdjustmentStrength: BuildAdjustmentStrengthPanel(),
@@ -56,7 +55,6 @@ public partial class MainWindow : IClipEditHost
             SyncMaskPanel(clip);
             SyncKeyingPanel(clip, asset);
             SyncStabilizationPanel(clip, asset);
-            SyncTimeRemapPanel(clip);
             SyncProfessionalTransitionSettings(clip);
             SyncAudioMixerControls();
             SyncAudioWorkspaceControls();
@@ -88,6 +86,19 @@ public partial class MainWindow : IClipEditHost
     void IClipEditHost.RefreshInspector() => UpdateInspector();
     void IClipEditHost.SetStatus(string message) => SetStatus(message);
     void IClipEditHost.SeekTo(double seconds) => SeekTo(seconds);
+    void IClipEditHost.PausePlayback() => PausePlayback();
+
+    void IClipEditHost.RefreshStill(bool dropCachedStills, bool stopSeekBurst)
+    {
+        if (stopSeekBurst)
+        {
+            _seekCancellation?.Cancel();
+            _seekBurstActive = false;
+        }
+        if (dropCachedStills) _stillCache.Clear();
+        Timeline.Refresh();
+        QueueStillPreview();
+    }
 
     void IClipEditHost.ClipChanged(TimelineClip clip)
     {

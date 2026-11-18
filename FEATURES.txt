@@ -3603,15 +3603,19 @@ It is now a set of controls in `Inspector/`:
 - `EffectStackPanel` owns the ordered effect stack: adding filters,
   bypass, reorder, duplicate and remove, amount sliders and amount keys,
   and colour look parameters.
+- `TimeRemapPanel` owns time remapping and speed ramping: speed presets,
+  constant speed, reverse, freeze, the speed curve and its points, fit to
+  source, and frame and audio handling, always applied to linked clips
+  together.
 - `IClipEditHost` is all the inspector needs from the editor: the selected
-  clip, the undo calls (begin, coalesce, commit), preview refresh, status
-  and seeking.
+  clip, the undo calls (begin, coalesce, commit), preview refresh, status,
+  seeking and pausing playback.
 
-Feature sections built elsewhere (masks, keying, stabilisation, time
-remapping, grading, the audio mixer) are passed in and keep their own code;
-the next step is to move them behind the same interface one at a time. The
-title editor and effect stack have moved so far:
-`MainWindow.MotionGraphics.cs` and `MainWindow.StackEffects.cs` are gone. `MainWindow.axaml.cs` is about 650 lines shorter,
+Feature sections built elsewhere (masks, keying, stabilisation, grading,
+the audio mixer) are passed in and keep their own code; the next step is to
+move them behind the same interface one at a time. The title editor, effect
+stack and time remapping have moved so far: `MainWindow.MotionGraphics.cs`,
+`MainWindow.StackEffects.cs` and `MainWindow.TimeRemapping.cs` are gone. `MainWindow.axaml.cs` is about 650 lines shorter,
 and 36 of the inspector's control fields are gone from the main window.
 
 Nothing changes for users. Verified with a throwaway headless harness that
@@ -3633,7 +3637,12 @@ alignment, letter spacing, animations, templates, adding, editing, moving
 and deleting shapes, and undo. For the effect stack it covers the filter
 list for video and audio clips, adding, reordering, bypass, duplicate,
 remove, amount sliders, setting and removing amount keys, colour look
-parameters, locked tracks, undo and the preset browser button.
+parameters, locked tracks, undo and the preset browser button. For time
+remapping it covers the speed presets and slider on a linked pair, the
+interpolation, frame and audio pickers, adding and removing speed points,
+fit to source, reverse, freeze, turning remapping off, an out-of-range
+curve drag being rolled back, a valid drag being copied to the linked clip,
+undo, locked tracks and hiding the section for titles.
 
 ## Project Consolidation & Archiving
 

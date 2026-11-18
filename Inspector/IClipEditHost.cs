@@ -39,6 +39,15 @@ internal interface IClipEditHost
 
     void SetStatus(string message);
     void SeekTo(double seconds);
+    void PausePlayback();
+
+    /// <summary>
+    /// A clip's timing changed: redraw the timeline and the preview frame.
+    /// <paramref name="dropCachedStills"/> when the same revision now shows
+    /// different frames; <paramref name="stopSeekBurst"/> when a seek in
+    /// flight would otherwise paint a stale frame.
+    /// </summary>
+    void RefreshStill(bool dropCachedStills, bool stopSeekBurst);
 
     /// <summary>The animated property shown in the inspector changed; the timeline shows the same lane.</summary>
     void KeyframePropertyChanged(ClipKeyframeProperty property);

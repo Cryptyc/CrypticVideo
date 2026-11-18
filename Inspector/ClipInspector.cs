@@ -16,7 +16,6 @@ internal sealed record InspectorSections(
     Control Masks,
     Control Keying,
     Control Stabilization,
-    Control TimeRemap,
     Control AutoReframe,
     Control ColorGrade,
     Control AdjustmentStrength,
@@ -28,7 +27,8 @@ internal sealed record InspectorSections(
 
 /// <summary>
 /// The CLIP PROPERTIES column: the selection summary, title editor, effect
-/// stack, transform, base effects, transitions, audio levels and keyframes, with the feature
+/// stack, time remapping, transform, base effects, transitions, audio levels
+/// and keyframes, with the feature
 /// sections from <see cref="InspectorSections"/> in between. It reads the
 /// selected clip through <see cref="IClipEditHost"/> and sends every change
 /// back through it, so edits are undoable like any other.
@@ -39,6 +39,7 @@ internal sealed class ClipInspector : UserControl
     private readonly TextBlock _summary;
     private readonly TitleEditor _title;
     private readonly EffectStackPanel _effectStack;
+    private readonly TimeRemapPanel _timeRemap;
     private readonly Button _resetAll;
     private readonly StackPanel _videoSection, _transformSection, _audioSection;
     private readonly ComboBox _canvasFit, _effectPreset, _videoTransition, _audioTransition;
@@ -87,7 +88,8 @@ internal sealed class ClipInspector : UserControl
         body.Children.Add(sections.Masks);
         body.Children.Add(sections.Keying);
         body.Children.Add(sections.Stabilization);
-        body.Children.Add(sections.TimeRemap);
+        _timeRemap = new TimeRemapPanel(host);
+        body.Children.Add(_timeRemap);
 
         _videoSection = new StackPanel { Spacing = 10 };
         _transformSection = new StackPanel { Spacing = 10 };
@@ -197,6 +199,7 @@ internal sealed class ClipInspector : UserControl
     {
         _title.Sync(clip?.Title);
         _effectStack.Sync(clip);
+        _timeRemap.Sync(clip);
         var values = clip?.GetEffectsAt(clip is null ? 0 : EffectSlider.ClipTime(_host.Project, clip));
         _rotation.Show(values?.RotationDegrees ?? 0);
         _zoom.Show(values?.Zoom ?? 1);
