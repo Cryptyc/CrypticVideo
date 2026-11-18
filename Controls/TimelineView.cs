@@ -229,7 +229,6 @@ public partial class TimelineView : Control
             DrawTrackLock(context, i, y);
         }
 
-        DrawBeatGrid(context, viewLeft, viewRight);
         using (context.PushClip(new Rect(HeaderWidth, RulerHeight, Math.Max(0, Bounds.Width - HeaderWidth), TrackHeight * TrackCount)))
         {
             // One lookup table per redraw, instead of searching the media list for every clip.
@@ -401,6 +400,10 @@ public partial class TimelineView : Control
                 }
             }
         }
+
+        // Overlay beat guides on the rendered clips as well as in the ruler.
+        // Painting before the opaque clip cards would hide edit cut points.
+        DrawBeatGrid(context, viewLeft, viewRight);
 
         // Outline the destination without obscuring clips already on the track.
         if (_dropTrack >= 0)
