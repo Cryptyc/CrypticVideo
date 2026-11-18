@@ -229,6 +229,7 @@ public partial class TimelineView : Control
             DrawTrackLock(context, i, y);
         }
 
+        DrawBeatGrid(context, viewLeft, viewRight);
         using (context.PushClip(new Rect(HeaderWidth, RulerHeight, Math.Max(0, Bounds.Width - HeaderWidth), TrackHeight * TrackCount)))
         {
             // One lookup table per redraw, instead of searching the media list for every clip.
@@ -1135,6 +1136,8 @@ public partial class TimelineView : Control
             "SnapClipEdges");
         Add(SnapToMarkers ? "✓ Snap to markers" : "Snap to markers",
             "SnapMarkers");
+        Add(SnapToBeats ? "✓ Snap to music beats" : "Snap to music beats",
+            "SnapBeats");
         Add(SnapToPlayhead ? "✓ Snap to playhead" : "Snap to playhead",
             "SnapPlayhead");
         Add("Increase snap strength", "SnapStronger");
@@ -1156,7 +1159,8 @@ public partial class TimelineView : Control
             Array.Empty<string>(), Pps, enabled:
                 SnappingEnabled && (modifiers & KeyModifiers.Shift) == 0,
             includePlayhead: false, snapClips: SnapToClipEdges,
-            snapMarkers: SnapToMarkers, thresholdPixels: SnapStrengthPixels);
+            snapMarkers: SnapToMarkers, thresholdPixels: SnapStrengthPixels,
+            snapBeats: SnapToBeats);
         Project.PlayheadSeconds = TimelineEditing.Quantize(Project, snapped);
         PlayheadChanged?.Invoke();
         ShowPlayhead();
