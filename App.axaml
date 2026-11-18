@@ -13,8 +13,8 @@
     <Style Selector="Window">
       <Setter Property="Background" Value="#111722"/>
       <Setter Property="Foreground" Value="#F0F5FF"/>
-      <!-- Windows-native font avoids inconsistent fallback when Inter is unavailable. -->
-      <Setter Property="FontFamily" Value="Segoe UI"/>
+      <!-- Avalonia.Fonts.Inter is bundled, so all editor windows use the same font. -->
+      <Setter Property="FontFamily" Value="Inter"/>
     </Style>
     <!-- TextBlock foreground is inherited from the active control/window.
          Avoid a blanket TextBlock setter that would override Button/Menu
