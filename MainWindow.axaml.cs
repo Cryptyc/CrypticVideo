@@ -67,7 +67,7 @@ public partial class MainWindow : Window
         _audioFadeInSlider, _audioFadeOutSlider;
     private TextBox? _opacityValue, _videoFadeInValue, _videoFadeOutValue,
         _audioFadeInValue, _audioFadeOutValue;
-    private ComboBox? _effectPresetPicker, _videoTransitionPicker,
+    private ComboBox? _effectPresetPicker, _canvasFitPicker, _videoTransitionPicker,
         _audioTransitionPicker, _keyframePropertyPicker;
     private TextBlock? _keyframeListText;
     private ComboBox? _keyframeEasingPicker;
@@ -1294,6 +1294,11 @@ public partial class MainWindow : Window
         _videoEffectsSection = new StackPanel { Spacing = 10 };
         _videoTransformSection = new StackPanel { Spacing = 10 };
         _videoTransformSection.Children.Add(SectionTitle("VIDEO TRANSFORM"));
+        _canvasFitPicker = BuildEffectPicker("Canvas fit: how the clip is sized to the sequence frame",
+            new[] { "Fit (whole picture)", "Fill (crop to canvas)", "Stretch" },
+            (clip, index) => clip.Fit = (CanvasFit)index);
+        _videoTransformSection.Children.Add(_canvasFitPicker);
+        _videoTransformSection.Children.Add(BuildAutoReframeButton());
         _videoTransformSection.Children.Add(BuildEffectControl("Rotation", -180, 180, 0, "°",
             (c, v) => c.RotationDegrees = v, out _rotationSlider, out _rotationValue));
         _videoTransformSection.Children.Add(BuildEffectControl("Zoom", 0.25, 4, 1, "×",
@@ -2088,6 +2093,8 @@ public partial class MainWindow : Window
             SetEffectValue(_audioFadeOutSlider, _audioFadeOutValue, clip?.AudioFadeOut ?? 0);
             if (_effectPresetPicker is not null)
                 _effectPresetPicker.SelectedIndex = (int)(clip?.EffectPreset ?? ClipEffectPreset.None);
+            if (_canvasFitPicker is not null)
+                _canvasFitPicker.SelectedIndex = (int)(clip?.Fit ?? CanvasFit.Fit);
             SyncColorGradeControls(clip);
             SyncColorWorkspaceControls(clip);
             SyncStackEffects(clip);

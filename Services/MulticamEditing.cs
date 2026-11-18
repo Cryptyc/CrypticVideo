@@ -57,7 +57,8 @@ internal static class MulticamEditing
             Name = name + " · " + media[primary.MediaId].Name,
             TrackIndex = videoTrack, Start = time, Duration = duration,
             SourceIn = primary.OffsetSeconds,
-            MulticamGroupId = group.Id, MulticamAngleId = primary.Id
+            MulticamGroupId = group.Id, MulticamAngleId = primary.Id,
+            Fit = EditorProject.DefaultCanvasFit(media[primary.MediaId], project.SequenceSettings)
         };
         project.MulticamGroups.Add(group);
         project.Clips.Add(video);

@@ -15,7 +15,7 @@ internal static class MaskMotionTracker
     private const int FrameWidth = 256;
     private const int FrameHeight = 144;
     private const int SamplesPerSecond = 8;
-    private const double MaxPassSeconds = 20;
+    public const double MaxPassSeconds = 20;
 
     public static async Task<MaskTrackPoint[]> TrackAsync(
         string path, double sourceIn, double duration, double playhead,

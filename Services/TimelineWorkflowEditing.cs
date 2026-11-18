@@ -168,7 +168,9 @@ internal static class TimelineWorkflowEditing
             {
                 Name = media.Name, MediaId = media.Id, TrackIndex = lane,
                 Start = at, SourceIn = placement.SourceIn, Duration = length,
-                IsAudio = isAudio, LinkGroupId = linkedId
+                IsAudio = isAudio, LinkGroupId = linkedId,
+                Fit = isAudio ? CanvasFit.Fit
+                    : EditorProject.DefaultCanvasFit(media, project.SequenceSettings)
             };
             project.Clips.Add(clip);
             return clip;

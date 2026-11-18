@@ -22,7 +22,8 @@ internal sealed record RenderClip(
     bool IsAdjustmentLayer = false,
     double VideoTransitionSoftness = 0,
     KeyframeEasing VideoTransitionEasing = KeyframeEasing.Linear,
-    double TransitionFullDuration = 0)
+    double TransitionFullDuration = 0,
+    CanvasFit Fit = CanvasFit.Fit)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
 }
@@ -245,6 +246,7 @@ internal static class TimelineRenderService
                     VideoTransitionSoftness: clip.VideoTransitionSoftness,
                     VideoTransitionEasing: clip.VideoTransitionEasing,
                     TransitionFullDuration: clip.Duration,
+                    Fit: clip.Fit,
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
                             Detected: project.ColourSettings.WorkingSpace switch
@@ -531,7 +533,7 @@ internal static class TimelineRenderService
             output.Append(TimeRemapFilterBuilder.Video(clip,
                 sequence.FrameRate));
             output.Append(VideoColourManagement.Input(clip, colour));
-            output.Append($"scale={canvasWidth}:{canvasHeight}:force_original_aspect_ratio=decrease,setsar=1,format=" +
+            output.Append(CanvasScale(clip.Fit, canvasWidth, canvasHeight) + ",setsar=1,format=" +
                 VideoColourManagement.ClipFormat(working));
             var effectsMasks = clip.Effects.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
@@ -735,6 +737,17 @@ internal static class TimelineRenderService
         }
         return output.ToString().TrimEnd(';');
     }
+
+    /// <summary>
+    /// Size a clip to the canvas. Fill keeps the oversized picture (no crop)
+    /// so Position X/Y can pan it; the canvas-sized base clips the overflow.
+    /// </summary>
+    internal static string CanvasScale(CanvasFit fit, int canvasWidth, int canvasHeight) => fit switch
+    {
+        CanvasFit.Fill => $"scale={canvasWidth}:{canvasHeight}:force_original_aspect_ratio=increase:force_divisible_by=2",
+        CanvasFit.Stretch => $"scale={canvasWidth}:{canvasHeight}",
+        _ => $"scale={canvasWidth}:{canvasHeight}:force_original_aspect_ratio=decrease"
+    };
 
     public static bool HasAudio(RenderSequence sequence) => sequence.Clips.Any(clip =>
         clip.HasAudio && (clip.IsAudio ||

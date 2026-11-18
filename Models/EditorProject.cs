@@ -173,6 +173,17 @@ public sealed record ClipEffects(
                                       Key is { Mode: not VideoKeyMode.Off };
 }
 
+/// <summary>How a video clip is sized to the sequence canvas before transforms.</summary>
+public enum CanvasFit
+{
+    /// <summary>Whole picture visible; bars where the shapes differ (historic behaviour).</summary>
+    Fit,
+    /// <summary>Cover the canvas, cropping the overflow; Position X/Y pans the crop.</summary>
+    Fill,
+    /// <summary>Distort to exactly the canvas size.</summary>
+    Stretch
+}
+
 public enum ClipEffectPreset
 {
     None,
@@ -404,6 +415,8 @@ public sealed class TimelineClip
     public double Zoom { get; set; } = 1;
     public double PositionX { get; set; }
     public double PositionY { get; set; }
+    /// <summary>Canvas framing; Zoom and Position apply on top of it.</summary>
+    public CanvasFit Fit { get; set; }
     public double VolumeDb { get; set; }
     public DialogueCleanupSettings DialogueCleanup { get; set; } = new();
     public ClipEffectPreset EffectPreset { get; set; }
@@ -546,6 +559,7 @@ public sealed class TimelineClip
             CaptionPreset = CaptionPreset,
             RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
+            Fit = Fit,
             DialogueCleanup = DialogueCleanup.DeepCopy(),
             EffectPreset = EffectPreset, Opacity = Opacity, Grade = Grade,
             VideoTransition = VideoTransition,
@@ -942,10 +956,26 @@ public sealed class EditorProject
             TrackIndex = track,
             Start = placement,
             Duration = asset.IsStillImage ? 5 : asset.DurationSeconds,
-            IsAudio = audioTrack
+            IsAudio = audioTrack,
+            Fit = audioTrack ? CanvasFit.Fit : DefaultCanvasFit(asset, SequenceSettings)
         };
         Clips.Add(clip);
         return clip;
+    }
+
+    /// <summary>
+    /// Vertical and square deliverables usually want landscape footage to
+    /// fill the frame; every other combination keeps the whole picture.
+    /// Stills (logos, graphics) always fit so they are never cropped.
+    /// </summary>
+    public static CanvasFit DefaultCanvasFit(MediaAsset asset, SequenceSettings canvas)
+    {
+        if (!asset.HasVideo || asset.IsStillImage || asset.Width <= 0 || asset.Height <= 0)
+            return CanvasFit.Fit;
+        var rotated = Math.Abs(asset.RotationDegrees) % 180 == 90;
+        var aspect = rotated ? asset.Height / (double)asset.Width : asset.Width / (double)asset.Height;
+        return canvas.AspectRatio <= 1.001 && aspect > canvas.AspectRatio * 1.01
+            ? CanvasFit.Fill : CanvasFit.Fit;
     }
 
     /// <summary>

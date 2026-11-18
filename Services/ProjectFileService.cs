@@ -126,7 +126,7 @@ internal static class ProjectFileService
         CaptionSpeaker = c.CaptionSpeaker, CaptionGroupId = c.CaptionGroupId,
         CaptionPreset = c.CaptionPreset,
         RotationDegrees = c.RotationDegrees, Zoom = c.Zoom,
-        PositionX = c.PositionX, PositionY = c.PositionY,
+        PositionX = c.PositionX, PositionY = c.PositionY, Fit = c.Fit,
         VolumeDb = c.VolumeDb, EffectPreset = c.EffectPreset,
         Stabilization = c.Stabilization, VideoKey = c.VideoKey,
         TimeRemap = c.TimeRemap.DeepCopy(),
@@ -332,6 +332,7 @@ internal static class ProjectFileService
             CaptionPreset = item.CaptionPreset,
             RotationDegrees = item.RotationDegrees,
             Zoom = item.Zoom, PositionX = item.PositionX, PositionY = item.PositionY,
+            Fit = item.Fit,
             VolumeDb = item.VolumeDb, EffectPreset = item.EffectPreset,
             Opacity = item.Opacity, Grade = AbsoluteGrade(item.Grade, directory) ?? new ColorGrade(),
             Stabilization = item.Stabilization ?? new VideoStabilizationSettings(),
@@ -542,6 +543,7 @@ internal static class ProjectFileService
                 (!clip.IsAdjustmentLayer && clip.AdjustmentStrength != 1) ||
                 !double.IsFinite(clip.RotationDegrees) || Math.Abs(clip.RotationDegrees) > 180 ||
                 !double.IsFinite(clip.Zoom) || clip.Zoom < 0.25 || clip.Zoom > 4 ||
+                !Enum.IsDefined(clip.Fit) || (clip.IsAudio && clip.Fit != CanvasFit.Fit) ||
                 !double.IsFinite(clip.PositionX) || Math.Abs(clip.PositionX) > 960 ||
                 !double.IsFinite(clip.PositionY) || Math.Abs(clip.PositionY) > 540 ||
                 !double.IsFinite(clip.VolumeDb) || clip.VolumeDb < -60 || clip.VolumeDb > 12 ||
@@ -854,6 +856,8 @@ internal sealed class ClipEntry
     public int CaptionPreset { get; set; }
     public double RotationDegrees { get; set; }
     public double Zoom { get; set; } = 1;
+    /// <summary>v21+. Absent in older files, which always fitted.</summary>
+    public CanvasFit Fit { get; set; }
     public double PositionX { get; set; }
     public double PositionY { get; set; }
     public double VolumeDb { get; set; }
