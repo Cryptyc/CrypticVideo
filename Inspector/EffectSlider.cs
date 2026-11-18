@@ -218,24 +218,11 @@ internal sealed class EffectSlider : UserControl
                 clip.Keyframes.Any(k => k.Property == p);
             var time = ClipTime(host.Project, clip);
 
-            // Ignore a genuine no-op based on the *model*, never based on
-            // a cached TextBox string or Slider.Value. Explicitly resetting
-            // a keyframed property at an interpolated time is not a no-op:
-            // it creates a key at the playhead as intended.
-            if (property is { } currentProperty &&
-                (title != "Volume" || string.IsNullOrEmpty(clip.LinkGroupId)))
-            {
-                var existing = animated
-                    ? clip.Keyframes.FirstOrDefault(k =>
-                        k.Property == currentProperty &&
-                        Math.Abs(k.Time - time) < 1.0 / 60)
-                    : null;
-                if (animated
-                    ? existing is not null && Math.Abs(existing.Value - value) < 1e-9
-                    : Math.Abs(clip.EffectValue(currentProperty, time) - value) < 1e-9)
-                    return;
-            }
-
+            // Always deliver explicit user commands to the clip, including
+            // Reset at a value the model already holds. A second Reset must
+            // be able to invalidate an out-of-date preview, not be dropped
+            // by a model/slider equality check. Undo snapshots already
+            // discard unchanged states.
             host.BeginEffectEdit();
             if (animated && property is { } key)
                 clip.SetKeyframe(key, time, value);
