@@ -5209,7 +5209,7 @@ colour and focus borders are used throughout docked and detached panels.
   Enabled/Bypassed switch and separate move, duplicate and remove
   controls. The parameters themselves expand/collapse independently.
 - Effect parameter expansion is remembered by stable effect instance
-  ID when the stack refreshes. A first newly added effect is opened
+  ID when the stack refreshes. The first filter starts expanded
   by default; bypassing, reordering and duplicating work unchanged.
 - The Effects Browser uses matching descriptive cards, category
   labels, and a visible Drag indicator; double-click-to-add remains.
