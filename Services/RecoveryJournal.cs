@@ -199,7 +199,8 @@ internal static class DiagnosticsLog
         "CrypticVideo", "Diagnostics");
     internal static string LogFile => Path.Combine(Folder, "editor.log");
 
-    internal static void Write(string context, Exception? error = null)
+    internal static void Write(string context, Exception? error = null,
+        bool includeStack = false)
     {
         try
         {
@@ -213,12 +214,30 @@ internal static class DiagnosticsLog
                 var detail = error is null ? "" :
                     " • " + error.GetType().Name + ": " +
                     error.Message.Replace('\r', ' ').Replace('\n', ' ');
+                var stack = includeStack && error is not null ? StackText(error) : "";
                 File.AppendAllText(LogFile,
-                    $"{DateTimeOffset.UtcNow:O} • {context}{detail}\n");
+                    $"{DateTimeOffset.UtcNow:O} • {context}{detail}\n{stack}");
             }
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+    }
+
+    /// <summary>Indented stack and inner exceptions, bounded so one failure cannot flood the log.</summary>
+    private static string StackText(Exception error)
+    {
+        var builder = new StringBuilder();
+        var current = error;
+        for (var depth = 0; current is not null && depth < 4; depth++, current = current.InnerException)
+        {
+            if (depth > 0)
+                builder.Append("    inner ").Append(current.GetType().Name).Append(": ")
+                    .Append(current.Message.Replace('\r', ' ').Replace('\n', ' ')).Append('\n');
+            foreach (var line in (current.StackTrace ?? "").Split('\n').Take(40))
+                if (line.Trim().Length > 0)
+                    builder.Append("    ").Append(line.Trim()).Append('\n');
+        }
+        return builder.Length > 8000 ? builder.ToString(0, 8000) + "    ...\n" : builder.ToString();
     }
 
     internal static string Report(string? path, string? recoveryPath,

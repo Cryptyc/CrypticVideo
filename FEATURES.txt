@@ -3499,6 +3499,33 @@ saves, 45-second dirty-project autosave and media-relink tools.
 No CI or build checks have been added; please compile and run the manual
 recovery scenarios on Windows before merging.
 
+### Failed actions no longer close the editor
+
+If a button, menu command, dialog or background timer on the UI thread
+fails, CrypticVideo keeps running. The status bar names what failed and
+why, for example `Open project failed: The disk is full. CrypticVideo is
+still running; details are in the diagnostics log.` Any half-finished edit
+is closed as its own undo step, so Ctrl+Z can revert it.
+
+- The diagnostics log (`%LOCALAPPDATA%\CrypticVideo\Diagnostics\editor.log`,
+  included in Export Diagnostics) now records the stack trace for these
+  failures and for crashes. A failure that repeats, such as one in a timer,
+  is logged once per 30 seconds.
+- Cancelling an operation is not treated as a failure.
+- Fatal runtime errors (out of memory, stack exhaustion, access violations)
+  are logged and still close the editor; recovery autosave handles them.
+- New async handlers can name their action explicitly with
+  `UiErrorGuard.RunAsync("Export", ExportAsync)`.
+
+Actions such as Open, Save and Import already handle expected errors (a
+locked or corrupt file) themselves. This guard catches the unexpected ones,
+so there is no dependable way to trigger it by hand. It was verified on a
+headless Avalonia dispatcher: failures in async handlers, async lambdas and
+posted jobs are caught and named, the editor keeps processing input,
+cancellation is silent, and fatal errors still propagate. In normal use,
+check that the editor starts, saves and closes as before, and that
+`editor.log` stays free of unexpected entries.
+
 ## Project Consolidation & Archiving
 
 Choose **File → Collect Project Files & Archive…** to create a portable copy of

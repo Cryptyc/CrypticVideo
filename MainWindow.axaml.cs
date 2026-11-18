@@ -119,6 +119,7 @@ public partial class MainWindow : Window
     public MainWindow()
     {
         InitializeComponent();
+        UiErrorGuard.Reported += OnUiActionFailed;
         _editorSettings = EditorPreferences.Load();
         Timeline.ThumbnailMode = _editorSettings.Thumbnails;
         InitializeRenderCache();
@@ -2172,6 +2173,27 @@ public partial class MainWindow : Window
     }
 
     private void SetStatus(string message) => StatusText.Text = message;
+
+    /// <summary>
+    /// A UI action failed but the editor kept running (see UiErrorGuard).
+    /// Close any half-finished edit first: otherwise its partial change would
+    /// be folded into the next, unrelated undo step instead of its own.
+    /// </summary>
+    private void OnUiActionFailed(string action, Exception error)
+    {
+        if (_closing) return;
+        if (_pendingEdit is not null)
+        {
+            try { CommitEdit(); }
+            catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
+            {
+                _pendingEdit = null;
+                DiagnosticsLog.Write("Could not close the edit of a failed action", ex,
+                    includeStack: true);
+            }
+        }
+        SetStatus(UiErrorGuard.Describe(action, error));
+    }
 
 
     private static readonly HashSet<string> AcceptedMediaExtensions =

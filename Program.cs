@@ -11,12 +11,12 @@ internal static class Program
         AppDomain.CurrentDomain.UnhandledException += (_, eventArgs) =>
         {
             DiagnosticsLog.Write("Unhandled application exception",
-                eventArgs.ExceptionObject as Exception);
+                eventArgs.ExceptionObject as Exception, includeStack: true);
         };
         TaskScheduler.UnobservedTaskException += (_, eventArgs) =>
         {
             DiagnosticsLog.Write("Unobserved background task failure",
-                eventArgs.Exception);
+                eventArgs.Exception, includeStack: true);
             // Do not silently suppress this error; the handler is for
             // diagnostics and does not change task-failure semantics.
         };
@@ -26,7 +26,7 @@ internal static class Program
         }
         catch (Exception ex)
         {
-            DiagnosticsLog.Write("Fatal editor startup/shutdown error", ex);
+            DiagnosticsLog.Write("Fatal editor startup/shutdown error", ex, includeStack: true);
             throw;
         }
     }
