@@ -53,6 +53,7 @@ public partial class MainWindow
             case "Paste": PasteClips_Click(null, new RoutedEventArgs()); break;
             case "CopyAttributes": CopyAttributes_Click(null, new RoutedEventArgs()); break;
             case "MatchColours": MatchColours_Click(null, new RoutedEventArgs()); break;
+            case "MusicEditing": MusicEditing_Click(null, new RoutedEventArgs()); break;
             case "PasteAttributes": PasteAttributes_Click(null, new RoutedEventArgs()); break;
             case "BatchEffects": BatchEffects_Click(null, new RoutedEventArgs()); break;
             case "PasteInsert": PasteInsert_Click(null, new RoutedEventArgs()); break;
@@ -300,6 +301,8 @@ public partial class MainWindow
             case "Paste": PasteClips_Click(null, e); break;
             case "CopyAttributes": CopyAttributes_Click(null, e); break;
             case "MatchColours": MatchColours_Click(null, e); break;
+            case "MusicEditing": MusicEditing_Click(null, e); break;
+            case "SnapBeats": ToggleBeatSnap(); break;
             case "PasteAttributes": PasteAttributes_Click(null, e); break;
             case "BatchEffects": BatchEffects_Click(null, e); break;
             case "PasteInsert": PasteInsert_Click(null, e); break;
