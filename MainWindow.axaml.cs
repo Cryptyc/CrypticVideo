@@ -1481,7 +1481,7 @@ public partial class MainWindow : Window
         _timelineDockHeight = new GridLength(390);
         EditorRootGrid.RowDefinitions[4].Height = _timelineDockHeight;
         WorkspaceGrid.ColumnDefinitions[0].Width = new GridLength(310);
-        WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(290);
+        WorkspaceGrid.ColumnDefinitions[4].Width = new GridLength(360);
         DockAll(); MarkDirty(); SetStatus("Workspace layout reset.");
     }
     private void Demo_Click(object? sender, RoutedEventArgs e)
