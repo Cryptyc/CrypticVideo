@@ -183,22 +183,8 @@ public partial class MainWindow
                   _project.PlayheadSeconds < clip.Start + clip.Duration))
                 return;
             var localTime = ClipRelativeTime(clip);
-            void Apply(ClipKeyframeProperty property, double value)
-            {
-                value = ClipKeyframeMath.ClampValue(property, value);
-                if (clip.Keyframes.Any(key => key.Property == property))
-                {
-                    clip.SetKeyframe(property, localTime, value);
-                    return;
-                }
-                switch (property)
-                {
-                    case ClipKeyframeProperty.Rotation: clip.RotationDegrees = value; break;
-                    case ClipKeyframeProperty.Zoom: clip.Zoom = value; break;
-                    case ClipKeyframeProperty.PositionX: clip.PositionX = value; break;
-                    case ClipKeyframeProperty.PositionY: clip.PositionY = value; break;
-                }
-            }
+            void Apply(ClipKeyframeProperty property, double value) =>
+                ClipTransformEditing.Set(clip, property, localTime, value);
             switch (action)
             {
                 case ViewerTransformAction.Move:
@@ -320,6 +306,9 @@ public partial class MainWindow
             SetStatus("Wait for the current preview frame before capturing A.");
             return;
         }
+        // Stop the picture/audio clock first so A and B refer to one
+        // exact timeline frame rather than two moving moments.
+        PausePlayback();
         var width = FfmpegMediaService.PreviewWidth;
         var height = FfmpegMediaService.PreviewHeight;
         var buffer = new byte[width * height * 4];
