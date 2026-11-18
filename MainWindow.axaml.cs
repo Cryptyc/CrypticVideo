@@ -1260,6 +1260,16 @@ public partial class MainWindow : Window
     private void QueueEffectRefresh(TimelineClip changedClip)
     {
         Timeline.Refresh();
+
+        // Replacing a rotation/zoom filter changes the whole composite.
+        // Do not let frames decoded under the previous effect graph remain
+        // eligible while the 160 ms preview debounce is running. In
+        // particular, going from 180° to the neutral 0° removes FFmpeg's
+        // rotate filter completely, so the old graph must not win the seek.
+        _seekCancellation?.Cancel();
+        _seekBurstActive = false;
+        _stillCache.Clear();
+
         _effectRefreshCancellation?.Cancel();
         var cancellation = new CancellationTokenSource();
         _effectRefreshCancellation = cancellation;
