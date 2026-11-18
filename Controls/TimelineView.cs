@@ -89,7 +89,8 @@ public partial class TimelineView : Control
     public event Action? PlayheadChanged;
     public event Action? ClipMoved;
     public event Action<TimelineClip>? AnimationDragChanged;
-    public event Action? ZoomChanged;
+    /// <summary>Zoom changed by the wheel: (anchor time, anchor x inside the viewport).</summary>
+    public event Action<double, double>? ZoomChanged;
     public event Action? EditStarting;
     public event Action? EditCompleted;
     public event Action? MediaDropStarting;
@@ -149,6 +150,7 @@ public partial class TimelineView : Control
     private double Pps => Project?.ZoomPixelsPerSecond ?? 24;
     private double TimeAt(double x) => Math.Max(0, (x - HeaderWidth) / Pps);
     private double XAt(double seconds) => HeaderWidth + seconds * Pps;
+    public double XForTime(double seconds) => XAt(seconds);
 
     public void SetViewport(double horizontalOffset, double viewportWidth)
     {
@@ -170,7 +172,7 @@ public partial class TimelineView : Control
             Project.Markers.Select(m => m.Time).DefaultIfEmpty(0).Max());
         // Extend the scrollable timeline beyond 75 seconds and beyond the
         // last clip, without asking Render to decode offscreen content.
-        Width = Math.Min(3_000_000, Math.Max(1800,
+        Width = Math.Min(TimelineZoom.MaxTimelineWidth, Math.Max(1800,
             HeaderWidth + Math.Max(75, last + 15) * Pps + 80));
     }
 
@@ -182,16 +184,7 @@ public partial class TimelineView : Control
         context.FillRectangle(_header, new Rect(0, 0, Bounds.Width, RulerHeight));
         var viewLeft = Math.Max(HeaderWidth, _viewportLeft);
         var viewRight = Math.Min(Bounds.Width, _viewportLeft + _viewportWidth + 100);
-        double step = Pps >= 30 ? 2 : Pps >= 14 ? 5 : 10;
-        var firstTime = Math.Max(0, Math.Floor(TimeAt(viewLeft) / step) * step);
-        var lastTime = TimeAt(viewRight);
-        for (double t = firstTime; t <= lastTime + step; t += step)
-        {
-            var x = XAt(t);
-            context.DrawLine(new Pen(_border, 1), new Point(x, RulerHeight), new Point(x, Bounds.Height));
-            context.DrawLine(new Pen(_muted, 1), new Point(x, 24), new Point(x, RulerHeight));
-            Label(context, TimeSpan.FromSeconds(t).ToString(@"mm\:ss"), x + 5, 6, 11, _muted);
-        }
+        DrawRuler(context, viewLeft, viewRight);
 
         for (var i = 0; i < TrackCount; i++)
         {
@@ -604,6 +597,64 @@ public partial class TimelineView : Control
             var height = amplitude * availableHeight;
             context.DrawLine(pen, new Point(x, center - height),
                 new Point(x, center + height));
+        }
+    }
+
+    private static readonly double[] RulerSecondSteps =
+        { 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 1800, 3600 };
+    private static readonly int[] RulerFrameSteps = { 1, 2, 5, 10 };
+
+    /// <summary>
+    /// Ruler labels adapt to the zoom: whole seconds when zoomed out, and
+    /// sequence timecode on frame boundaries (with per-frame ticks) when a
+    /// second is wider than the viewport can label comfortably.
+    /// </summary>
+    private void DrawRuler(DrawingContext context, double viewLeft, double viewRight)
+    {
+        var settings = Project!.SequenceSettings;
+        var frame = 1.0 / Math.Max(1, settings.FrameRate.Value);
+        var step = RulerSecondSteps[^1];
+        var frameLabels = false;
+        foreach (var frames in RulerFrameSteps)
+            if (frames * frame < 1 && frames * frame * Pps >= 95)
+            {
+                step = frames * frame;
+                frameLabels = true;
+                break;
+            }
+        if (!frameLabels)
+            step = RulerSecondSteps.FirstOrDefault(s => s * Pps >= 60, RulerSecondSteps[^1]);
+
+        var lastTime = TimeAt(viewRight);
+        if (frameLabels && frame * Pps >= 6)
+        {
+            var minorPen = new Pen(_muted, 1);
+            for (var k = (long)Math.Floor(TimeAt(viewLeft) / frame); k * frame <= lastTime; k++)
+            {
+                var x = XAt(k * frame);
+                context.DrawLine(minorPen, new Point(x, 29), new Point(x, RulerHeight));
+            }
+        }
+        var gridPen = new Pen(_border, 1);
+        var tickPen = new Pen(_muted, 1);
+        for (var k = (long)Math.Max(0, Math.Floor(TimeAt(viewLeft) / step)); ; k++)
+        {
+            var t = k * step;
+            if (t > lastTime + step) break;
+            var x = XAt(t);
+            context.DrawLine(gridPen, new Point(x, RulerHeight), new Point(x, Bounds.Height));
+            context.DrawLine(tickPen, new Point(x, 24), new Point(x, RulerHeight));
+            string text;
+            if (frameLabels)
+            {
+                text = SequenceTimecode.Format(t, settings);
+                if (text.StartsWith("00:", StringComparison.Ordinal)) text = text[3..];
+            }
+            else
+                text = t >= 3600
+                    ? TimeSpan.FromSeconds(t).ToString(@"h\:mm\:ss", CultureInfo.InvariantCulture)
+                    : TimeSpan.FromSeconds(t).ToString(@"mm\:ss", CultureInfo.InvariantCulture);
+            Label(context, text, x + 5, 6, 11, _muted);
         }
     }
 
@@ -1391,9 +1442,16 @@ public partial class TimelineView : Control
     {
         base.OnPointerWheelChanged(e);
         if (Project is null) return;
-        Project.ZoomPixelsPerSecond = Math.Clamp(Project.ZoomPixelsPerSecond + Math.Sign(e.Delta.Y) * 4, 8, 100);
+        // Keep the time under the pointer fixed while zooming.
+        var pointerX = e.GetPosition(this).X;
+        var anchor = TimeAt(Math.Max(HeaderWidth, pointerX));
+        var content = Math.Max(
+            Project.Clips.Select(c => c.Start + c.Duration).DefaultIfEmpty(0).Max(),
+            Project.Markers.Select(m => m.Time).DefaultIfEmpty(0).Max());
+        Project.ZoomPixelsPerSecond = TimelineZoom.Step(Project.ZoomPixelsPerSecond,
+            Math.Sign(e.Delta.Y), content);
         UpdateExtent();
-        ZoomChanged?.Invoke();
+        ZoomChanged?.Invoke(anchor, pointerX - _viewportLeft);
         InvalidateVisual();
         e.Handled = true;
     }

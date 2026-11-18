@@ -385,7 +385,7 @@ internal static class ProjectFileService
                          seq.MulticamGroups.Select(g => g.Id).Distinct(
                              StringComparer.Ordinal).Count() != seq.MulticamGroups.Count)) ||
                     !ValidNonnegative(seq.PlayheadSeconds) ||
-                    !InRange(seq.ZoomPixelsPerSecond, 8, 100) ||
+                    !TimelineZoom.IsValid(seq.ZoomPixelsPerSecond) ||
                     (data.Version >= 21 && !SequenceSettings.IsValid(seq.Settings)) ||
                     seq.LockedTracks is null || seq.AudioTracks is null ||
                     (data.Version < 10
@@ -417,8 +417,8 @@ internal static class ProjectFileService
             throw new InvalidDataException("Invalid project name.");
         if (!ColourManagementSettings.IsValid(data.ColourSettings))
             throw new InvalidDataException("Invalid HDR or colour management settings.");
-        if (!ValidNonnegative(data.PlayheadSeconds) || !double.IsFinite(data.ZoomPixelsPerSecond) ||
-            data.ZoomPixelsPerSecond < 8 || data.ZoomPixelsPerSecond > 100)
+        if (!ValidNonnegative(data.PlayheadSeconds) ||
+            !TimelineZoom.IsValid(data.ZoomPixelsPerSecond))
             throw new InvalidDataException("Invalid project playhead or timeline zoom.");
         if (!double.IsFinite(data.LeftDockWidth) || !double.IsFinite(data.RightDockWidth) ||
             data.LeftDockWidth < 150 || data.RightDockWidth < 150 ||

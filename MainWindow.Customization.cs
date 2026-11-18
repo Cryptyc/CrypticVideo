@@ -84,6 +84,9 @@ public partial class MainWindow
             case "RemoveGap": RemoveGap_Click(null, new RoutedEventArgs()); break;
             case "ZoomSelection": ZoomToSelection_Click(null, new RoutedEventArgs()); break;
             case "ZoomFit": ZoomToFit_Click(null, new RoutedEventArgs()); break;
+            case "ZoomIn": StepTimelineZoom(1); break;
+            case "ZoomOut": StepTimelineZoom(-1); break;
+            case "ZoomFrames": ZoomToFrames(); break;
             case "Delete": Delete_Click(null, new RoutedEventArgs()); break;
             case "RippleDelete": RippleDelete_Click(null, new RoutedEventArgs()); break;
             case "Link": LinkClips_Click(null, new RoutedEventArgs()); break;
@@ -299,6 +302,9 @@ public partial class MainWindow
             case "RemoveGap": RemoveGap_Click(null, e); break;
             case "ZoomFit": ZoomToFit_Click(null, e); break;
             case "ZoomSelection": ZoomToSelection_Click(null, e); break;
+            case "ZoomIn": StepTimelineZoom(1); break;
+            case "ZoomOut": StepTimelineZoom(-1); break;
+            case "ZoomFrames": ZoomToFrames(); break;
             case "SelectAll": SelectAllClips_Click(null, e); break;
             case "Split": Split_Click(null, e); break;
             case "Delete": Delete_Click(null, e); break;

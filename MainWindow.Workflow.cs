@@ -184,7 +184,7 @@ public partial class MainWindow
             SetStatus("There is no timeline content to fit."); return;
         }
         var width = Math.Max(320, TimelineScroll.Viewport.Width - 175);
-        _project.ZoomPixelsPerSecond = Math.Clamp(width / duration, 8, 100);
+        _project.ZoomPixelsPerSecond = TimelineZoom.Clamp(width / duration, TimelineContentSeconds());
         Timeline.Refresh();
         TimelineScroll.Offset = new Vector(0, TimelineScroll.Offset.Y);
         UpdateTimelineViewport();
@@ -204,9 +204,10 @@ public partial class MainWindow
         var from = selection.Min(c => c.Start);
         var to = selection.Max(c => c.Start + c.Duration);
         var width = Math.Max(320, TimelineScroll.Viewport.Width - 175);
-        _project.ZoomPixelsPerSecond = Math.Clamp(width /
-            Math.Max(1 / _project.FrameRate, (to - from) * 1.1), 8, 100);
+        _project.ZoomPixelsPerSecond = TimelineZoom.Clamp(width /
+            Math.Max(1 / _project.FrameRate, (to - from) * 1.1), TimelineContentSeconds());
         Timeline.Refresh();
+        TimelineScroll.UpdateLayout();
         TimelineScroll.Offset = new Vector(Math.Max(0,
             from * _project.ZoomPixelsPerSecond - 32), TimelineScroll.Offset.Y);
         UpdateTimelineViewport();

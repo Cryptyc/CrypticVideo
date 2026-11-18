@@ -174,7 +174,8 @@ public partial class MainWindow : Window
             QueueEffectRefresh(clip);
         };
         Timeline.MediaDropStarting += BeginEdit;
-        Timeline.ZoomChanged += MarkDirty;
+        Timeline.ZoomChanged += (anchor, offset) => ApplyTimelineZoom(
+            _project.ZoomPixelsPerSecond, anchor, offset);
         DragDrop.SetAllowDrop(this, true);
         DragDrop.AddDragOverHandler(this, ExplorerDragOver);
         DragDrop.AddDragLeaveHandler(this, (_, _) => SetExplorerDropHighlight(false));
@@ -2349,8 +2350,8 @@ public partial class MainWindow : Window
         _project.Clips.Add(new TimelineClip { Name = "DEMO • Voiceover", TrackIndex = 4, Start = 3, Duration = 14, IsAudio = true });
         SetStatus("Loaded illustration-only demo clips. They are not linked to actual media.");
     }
-    private void ZoomIn_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Min(100, _project.ZoomPixelsPerSecond + 5); Timeline.Refresh(); MarkDirty(); }
-    private void ZoomOut_Click(object? sender, RoutedEventArgs e) { _project.ZoomPixelsPerSecond = Math.Max(8, _project.ZoomPixelsPerSecond - 5); Timeline.Refresh(); MarkDirty(); }
+    private void ZoomIn_Click(object? sender, RoutedEventArgs e) => StepTimelineZoom(1);
+    private void ZoomOut_Click(object? sender, RoutedEventArgs e) => StepTimelineZoom(-1);
     private void Split_Click(object? sender, RoutedEventArgs e) =>
         ExecuteTimelineCommand(
             () => TimelineEditing.Split(_project, Timeline.SelectedClipIds.ToArray(), _project.PlayheadSeconds),
