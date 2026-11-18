@@ -51,6 +51,9 @@ public partial class MainWindow
             case "Split": Split_Click(null, new RoutedEventArgs()); break;
             case "Copy": CopyClips_Click(null, new RoutedEventArgs()); break;
             case "Paste": PasteClips_Click(null, new RoutedEventArgs()); break;
+            case "CopyAttributes": CopyAttributes_Click(null, new RoutedEventArgs()); break;
+            case "PasteAttributes": PasteAttributes_Click(null, new RoutedEventArgs()); break;
+            case "BatchEffects": BatchEffects_Click(null, new RoutedEventArgs()); break;
             case "PasteInsert": PasteInsert_Click(null, new RoutedEventArgs()); break;
             case "PasteOverwrite": PasteOverwrite_Click(null, new RoutedEventArgs()); break;
             case "PreciseTrim": PreciseTrim_Click(null, new RoutedEventArgs()); break;
@@ -291,6 +294,9 @@ public partial class MainWindow
             case "Redo": Redo_Click(null, e); break;
             case "Copy": CopyClips_Click(null, e); break;
             case "Paste": PasteClips_Click(null, e); break;
+            case "CopyAttributes": CopyAttributes_Click(null, e); break;
+            case "PasteAttributes": PasteAttributes_Click(null, e); break;
+            case "BatchEffects": BatchEffects_Click(null, e); break;
             case "PasteInsert": PasteInsert_Click(null, e); break;
             case "PasteOverwrite": PasteOverwrite_Click(null, e); break;
             case "SourceRecord": SourceRecord_Click(null, e); break;

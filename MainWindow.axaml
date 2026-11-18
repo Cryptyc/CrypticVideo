@@ -37,6 +37,10 @@
               <MenuItem Header="Select all clips" Click="SelectAllClips_Click"/>
               <MenuItem Header="Copy clips" Click="CopyClips_Click"/>
               <MenuItem Header="Paste clips" Click="PasteClips_Click"/>
+              <Separator/>
+              <MenuItem Header="Copy attributes" Click="CopyAttributes_Click"/>
+              <MenuItem Header="Paste attributes…" Click="PasteAttributes_Click"/>
+              <MenuItem Header="Batch effect editing…" Click="BatchEffects_Click"/>
               <MenuItem Header="Paste insert (ripple)" Click="PasteInsert_Click"/>
               <MenuItem Header="Paste overwrite" Click="PasteOverwrite_Click"/>
               <MenuItem Header="Precise trim…" Click="PreciseTrim_Click"/>

@@ -5616,3 +5616,63 @@ tools share the existing editor styling, selection and undo architecture.
 
 No changes to the GPU-native rendering engine, project file schema,
 CI, GitHub Actions or automated build checks.
+
+
+## Copy/Paste Attributes & Batch Effect Editing
+
+Use **Edit > Copy attributes** (Ctrl+Shift+C) on the primary selected clip,
+then select one or more destination clips and choose **Paste attributes…**
+(Ctrl+Shift+V). The paste dialog offers independent checkboxes for transform
+and motion keys, base colour, ordered video filter stack and animation,
+opacity/blend/adjustment strength, masks and tracking/roto keys, keying, audio
+level/dialogue cleanup/volume keys, ordered audio filter stack, and transitions.
+
+- Attributes paste **replaces only the checked groups**; it does not move or
+  duplicate clips, change trims, source media, sequence references, track,
+  link group, captions or title text. Normal Ctrl+C/V continues to copy and
+  paste complete timeline clips.
+- Video and audio attributes only transfer to compatible clip types; footage
+  keying is not pasted onto still images. Locked and incompatible destinations
+  are skipped and reported. Unsupported groups are disabled in the dialog.
+- Each destination gets fresh filter and mask IDs. Motion, stacked-filter
+  animation, tracking points, and rotoscope keys scale to the destination's
+  duration. A destination with invalid mask/automation data is skipped.
+- Each paste across multiple clips becomes **one undo/redo step**, and the
+  inspector and composite preview refresh immediately after editing.
+- Attributes remain available in the clipboard when switching sequences;
+  they contain no media link or source-file reference.
+
+Use **Edit > Batch effect editing…** (Ctrl+Alt+B) to edit selected clips:
+add an independent filter instance, replace all filters of one kind with
+a single new instance, set a fixed amount (clearing that effect's amount
+animation), enable all matching instances, disable them, or remove them.
+Both video and audio filter kinds are supported; the compatible selected
+clips on unlocked tracks are updated in one undo transaction. The dialog
+reports skipped/unchanged clips and the 32-filter-per-clip limit.
+
+Right-click a selected timeline clip for the same commands. Right-clicking
+an already selected clip now preserves the rest of a multi-selection while
+making that clip primary. Right-clicking an unselected clip still selects its
+linked group as before.
+
+### Manual Windows checklist (no CI)
+
+1. Copy rotation/zoom/position from clip A, multi-select clips B/C, paste
+   only Transform; verify footage, timeline positions, original colour and
+   original video filter stacks stay unchanged.
+2. Paste all video groups including two repeated Blur filters and animated
+   amount keys onto clips of different lengths. Change the first pasted
+   instance and verify the others and source stay independent.
+3. Paste masks with track/roto keyframes to shorter/longer footage. Confirm
+   geometry and keys remain valid, and unsupported clip types are skipped.
+4. Multi-select video and audio clips, including a locked track. Paste video
+   attributes and then batch-add an audio filter; verify only compatible
+   unlocked clips change and the dialog reports the skips.
+5. Batch set a fixed amount, enable, disable, remove and replace a kind
+   with multiple instances, and attempt adding to a 32-filter clip.
+6. Undo and redo each multi-clip operation once; inspect all clips, preview,
+   rendered exports and save/reopen state. Confirm Ctrl+C/V still edits
+   whole clips and Ctrl+Shift+C/V only transfers attributes.
+
+No changes to project-file format, GPU-native rendering architecture,
+GitHub Actions, CI or automated build checks.
