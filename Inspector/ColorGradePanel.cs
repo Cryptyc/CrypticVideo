@@ -126,7 +126,7 @@ internal sealed class ColorGradePanel : UserControl
         _look.SelectedIndex = (int)grade.Look;
         _enabled.IsChecked = grade.Enabled;
         foreach (var (slider, read) in _sliders)
-            slider.Show(read(grade));
+            slider.Show(read(grade), clip?.Id);
     }
 
     /// <summary>Replace the selected video clip's grade as one undo step, if it changes.</summary>
