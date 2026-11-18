@@ -22,6 +22,8 @@ internal sealed class EffectSlider : UserControl
     // In particular, rebuilding a selected clip's current rotation/zoom
     // should not generate another keyframe or undo transaction.
     private bool _showingModelValue;
+    private string? _boundClipId;
+    private string? _lastSubmittedText;
 
     /// <summary>Raised only for user edits (pointer, keyboard, text or Reset).
     /// Programmatic <see cref="Show"/> updates are deliberately silent.</summary>
@@ -126,24 +128,25 @@ internal sealed class EffectSlider : UserControl
                 ValueChanged?.Invoke(clamped); // Explicit same-value commit.
             _entry.Text = Format(_slider.Value);
         }
-        string? lastEntryCommit = null;
-        _entry.TextChanged += (_, _) =>
-        {
-            if (!string.Equals(_entry.Text, lastEntryCommit, StringComparison.Ordinal))
-                lastEntryCommit = null;
-        };
         void CommitEntry()
         {
             var text = _entry.Text;
-            // Pressing Enter followed by LostFocus must not create two
-            // undo/refresh events for the same user input.
-            if (lastEntryCommit is not null && lastEntryCommit == text) return;
-            if (double.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture,
-                out var value) && double.IsFinite(value))
-                CommitUserValue(value);
-            else
+            if (!double.TryParse(text, NumberStyles.Float,
+                    CultureInfo.CurrentCulture, out var value) ||
+                !double.IsFinite(value))
+            {
                 _entry.Text = Format(_slider.Value);
-            lastEntryCommit = _entry.Text;
+                _lastSubmittedText = _entry.Text;
+                return;
+            }
+            value = Math.Clamp(value, _slider.Minimum, _slider.Maximum);
+            // Enter followed by focus loss is one edit. But if the model
+            // changed while the user was typing (e.g. an undo), explicitly
+            // writing the old text must still update that new value.
+            if (!string.Equals(text, _lastSubmittedText, StringComparison.Ordinal) ||
+                Math.Abs(value - _slider.Value) > 1e-9)
+                CommitUserValue(value);
+            _lastSubmittedText = _entry.Text;
         }
         _entry.LostFocus += (_, _) => CommitEntry();
         _entry.KeyDown += (_, e) =>
@@ -159,17 +162,23 @@ internal sealed class EffectSlider : UserControl
     /// <summary>Synchronise the numeric control from the clip model without
     /// invoking ValueChanged and accidentally writing the value back. This
     /// is used after undo/redo, seeking, switching clips and edit commits.</summary>
-    public void Show(double value)
+    public void Show(double value, string? clipId = null)
     {
         if (!double.IsFinite(value)) return;
+        var switchedClip = clipId != _boundClipId;
+        _boundClipId = clipId;
         _showingModelValue = true;
         try
         {
             _slider.Value = Math.Clamp(value, _slider.Minimum, _slider.Maximum);
-            // Leave an in-progress typed number alone until Enter/LostFocus
-            // so a preview update cannot erase it halfway through typing.
-            if (!_entry.IsFocused)
+            // Keep partially typed numbers while refreshing the same clip.
+            // When selecting *another* clip, discard the previous edit
+            // instead of allowing LostFocus to write it into the new clip.
+            if (switchedClip || !_entry.IsFocused)
+            {
                 _entry.Text = Format(_slider.Value);
+                _lastSubmittedText = _entry.Text;
+            }
         }
         finally { _showingModelValue = false; }
     }
