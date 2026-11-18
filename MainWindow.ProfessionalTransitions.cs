@@ -394,6 +394,6 @@ public partial class MainWindow
         if (_transitionInspectorEasing is not null)
             _transitionInspectorEasing.SelectedIndex =
                 (int)(clip?.VideoTransitionEasing ?? KeyframeEasing.Linear);
-        _transitionFeatherSlider?.Show(clip?.VideoTransitionSoftness ?? 0);
+        _transitionFeatherSlider?.Show(clip?.VideoTransitionSoftness ?? 0, clip?.Id);
     }
 }
