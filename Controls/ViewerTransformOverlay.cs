@@ -122,7 +122,9 @@ internal sealed class ViewerTransformOverlay : Control
                 context.DrawLine(guide, new Point(frame.X, y),
                     new Point(frame.Right, y));
             }
-            context.DrawRectangle(null, guide, frame.Deflate(5));
+            context.DrawRectangle(null, guide, new Rect(frame.X + 5,
+                frame.Y + 5, Math.Max(1, frame.Width - 10),
+                Math.Max(1, frame.Height - 10)));
         }
         if (!_editable) return;
         var corners = Corners();
