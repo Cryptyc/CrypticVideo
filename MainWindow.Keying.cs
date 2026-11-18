@@ -36,6 +36,8 @@ public partial class MainWindow
         _keyPickSequenceId = _project.ActiveSequenceId;
         _keyColorPicker.Active = true;
         if (_maskOverlay is not null) _maskOverlay.IsHitTestVisible = false;
+        if (_viewerTransform is not null)
+            _viewerTransform.IsHitTestVisible = false;
         _inspector?.Keying.ShowPicking(true);
         SetStatus("Click the green/blue backdrop in the viewer to sample its colour.");
     }
@@ -44,7 +46,9 @@ public partial class MainWindow
     {
         if (_keyColorPicker is not null) _keyColorPicker.Active = false;
         if (_maskOverlay is not null)
-            _maskOverlay.IsHitTestVisible = _maskOverlay.Editable;
+            _maskOverlay.IsHitTestVisible =
+                _maskOverlay.Editable && !_viewerTransformEnabled;
+        UpdateViewerTransformOverlay();
         _inspector?.Keying.ShowPicking(false);
         _keyPickClipId = null;
         _keyPickSequenceId = null;
