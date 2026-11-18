@@ -1099,6 +1099,10 @@ public partial class TimelineView : Control
             // not disable them merely because the clicked clip is locked.
             Add("Paste attributes to selected clips…", "PasteAttributes");
             Add("Batch edit effects on selected clips…", "BatchEffects");
+            if (clip.IsAudio)
+                Add("Analyse music beats / beat montage…", "MusicEditing");
+            else if (!clip.IsAdjustmentLayer)
+                Add("Create montage or cut on beats…", "MusicEditing");
             if (!clip.IsAudio && clip.Title is null &&
                 !clip.IsAdjustmentLayer && !string.IsNullOrEmpty(clip.MediaId))
                 Add("Automatic colour match…", "MatchColours");
@@ -1130,6 +1134,7 @@ public partial class TimelineView : Control
             Add("Previous empty gap", "PreviousGap");
             Add("Zoom to fit", "ZoomFit");
             Add("Add marker at playhead", "Marker");
+            Add("Music beats / montage…", "MusicEditing");
             Add("Select all clips", "SelectAll");
         }
         Add(SnapToClipEdges ? "✓ Snap to clip edges" : "Snap to clip edges",
