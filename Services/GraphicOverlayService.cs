@@ -7,8 +7,10 @@ using SkiaSharp;
 namespace CrypticVideo.Services;
 
 /// <summary>
-/// Rasterizes editable titles to transparent 1920x1080 PNGs for the shared
-/// FFmpeg overlay engine. The clip, not this disposable cache, is the source
+/// Rasterizes editable titles to transparent PNGs for the shared FFmpeg
+/// overlay engine. The raster matches the sequence aspect ratio with its
+/// short side at 1080 px (1920x1080 for 16:9, 1080x1920 for 9:16), so font
+/// sizes keep their meaning and layouts anchor to the real canvas edges. The clip, not this disposable cache, is the source
 /// of truth. Skia is already used by Avalonia's rendering backend.
 /// </summary>
 internal static class GraphicOverlayService
@@ -28,10 +30,24 @@ internal static class GraphicOverlayService
     public static bool IsImageFile(string path) =>
         ImageExtensions.Contains(Path.GetExtension(path));
 
-    public static string GetOrCreateTitle(TitleGraphic title)
+    /// <summary>Title raster size for a sequence canvas (short side 1080 px).</summary>
+    public static (int Width, int Height) TitleCanvas(SequenceSettings? settings)
+    {
+        if (settings is null) return (CanvasWidth, CanvasHeight);
+        var aspect = settings.AspectRatio;
+        return aspect >= 1
+            ? ((int)Math.Round(CanvasHeight * aspect / 2) * 2, CanvasHeight)
+            : (CanvasHeight, (int)Math.Round(CanvasHeight / aspect / 2) * 2);
+    }
+
+    public static string GetOrCreateTitle(TitleGraphic title, SequenceSettings? settings = null)
     {
         Validate(title);
-        var recipe = "titles-1920x1080-v2|" + JsonSerializer.Serialize(title);
+        var (width, height) = TitleCanvas(settings);
+        // Keep historic cache keys for the original 16:9 raster.
+        var recipe = (width == CanvasWidth && height == CanvasHeight
+            ? "titles-1920x1080-v2|" : $"titles-{width}x{height}-v2|") +
+            JsonSerializer.Serialize(title);
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(recipe)))
             .ToLowerInvariant();
         var path = Path.Combine(CacheDirectory, key + ".png");
@@ -43,11 +59,11 @@ internal static class GraphicOverlayService
         try
         {
             using (var surface = SKSurface.Create(new SKImageInfo(
-                       CanvasWidth, CanvasHeight, SKColorType.Rgba8888, SKAlphaType.Premul)))
+                       width, height, SKColorType.Rgba8888, SKAlphaType.Premul)))
             {
                 if (surface is null)
                     throw new InvalidOperationException("Could not allocate transparent title artwork.");
-                PaintTitle(surface.Canvas, title);
+                PaintTitle(surface.Canvas, title, width, height);
                 using var image = surface.Snapshot();
                 using var data = image.Encode(SKEncodedImageFormat.Png, 100) ??
                     throw new InvalidOperationException("Could not encode title artwork.");
@@ -153,9 +169,12 @@ internal static class GraphicOverlayService
         return SKColor.Parse(hex);
     }
 
-    private static void PaintTitle(SKCanvas canvas, TitleGraphic title)
+    private static void PaintTitle(SKCanvas canvas, TitleGraphic title,
+        int canvasWidth, int canvasHeight)
     {
         canvas.Clear(SKColors.Transparent);
+        // Layout constants were authored for 1920x1080. Vertical anchors are
+        // measured from the nearest edge; shapes keep their offset from centre.
         using var face = SKTypeface.FromFamilyName(title.FontFamily,
             new SKFontStyle(title.Bold ? SKFontStyleWeight.Bold : SKFontStyleWeight.Normal,
                 SKFontStyleWidth.Normal,
@@ -171,19 +190,23 @@ internal static class GraphicOverlayService
 
         // Shapes are part of the same raster source as text: transforms,
         // keyframes, opacity, masks and export all use existing clip effects.
+        canvas.Save();
+        canvas.Translate((canvasWidth - CanvasWidth) / 2f, (canvasHeight - CanvasHeight) / 2f);
         foreach (var shape in title.Shapes ?? Array.Empty<MotionShape>())
             PaintShape(canvas, shape);
+        canvas.Restore();
 
-        var lines = Wrap(title.Text, textPaint, 1640, (float)title.Tracking);
+        float bottomInset = canvasHeight - CanvasHeight;
+        var lines = Wrap(title.Text, textPaint, canvasWidth - 280, (float)title.Tracking);
         var lineHeight = (float)title.FontSize * 1.22f;
         var total = lines.Length * lineHeight;
         var baseline = title.Layout switch
         {
             TitleLayout.Top => 160f,
-            TitleLayout.LowerThird => 812f,
+            TitleLayout.LowerThird => 812f + bottomInset,
             TitleLayout.Caption => Math.Max(150f,
-                972f - (lines.Length - 1) * lineHeight),
-            _ => 540f - total / 2 + (float)title.FontSize
+                972f + bottomInset - (lines.Length - 1) * lineHeight),
+            _ => canvasHeight / 2f - total / 2 + (float)title.FontSize
         };
         float TextX(string line)
         {
@@ -191,8 +214,8 @@ internal static class GraphicOverlayService
             return title.Alignment switch
             {
                 TitleTextAlignment.Left => 160,
-                TitleTextAlignment.Right => CanvasWidth - 160 - width,
-                _ => (CanvasWidth - width) / 2
+                TitleTextAlignment.Right => canvasWidth - 160 - width,
+                _ => (canvasWidth - width) / 2
             };
         }
 
@@ -206,19 +229,19 @@ internal static class GraphicOverlayService
                 Color = Color(title.PanelColor),
                 IsAntialias = true
             };
-            canvas.DrawRoundRect(new SKRect(105, top, CanvasWidth - 105,
-                Math.Min(CanvasHeight - 35, bottom)), 16, 16, panel);
+            canvas.DrawRoundRect(new SKRect(105, top, canvasWidth - 105,
+                Math.Min(canvasHeight - 35, bottom)), 16, 16, panel);
         }
         if (title.Layout == TitleLayout.LowerThird)
         {
             var top = baseline - (float)title.FontSize - 28;
             var bottom = baseline + (lines.Length - 1) * lineHeight + 44;
             using var panel = new SKPaint { Color = Color(title.PanelColor), IsAntialias = true };
-            canvas.DrawRoundRect(new SKRect(130, top, CanvasWidth - 130,
-                Math.Min(1040, bottom)), 22, 22, panel);
+            canvas.DrawRoundRect(new SKRect(130, top, canvasWidth - 130,
+                Math.Min(canvasHeight - 40, bottom)), 22, 22, panel);
             using var accent = new SKPaint { Color = Color(title.Color), IsAntialias = true };
             canvas.DrawRect(new SKRect(130, top, 144,
-                Math.Min(1040, bottom)), accent);
+                Math.Min(canvasHeight - 40, bottom)), accent);
         }
 
         using var shadowPaint = textPaint.Clone();

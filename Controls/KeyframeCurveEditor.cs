@@ -25,7 +25,7 @@ internal sealed class KeyframeCurveEditor : Control
 
     public TimelineClip? EditedClip { get; set; }
     public ClipKeyframeProperty Property { get; set; }
-    public int FrameRate { get; set; } = 30;
+    public double FrameRate { get; set; } = 30;
     public double PlayheadTime { get; set; }
     public event Action? EditStarting;
     public event Action? Edited;

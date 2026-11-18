@@ -143,6 +143,8 @@
                     SelectionChanged="SequencePicker_SelectionChanged"/>
           <Button Content="+ New" Classes="ghost" Click="NewSequence_Click"/>
           <Button Content="Rename" Classes="ghost" Click="RenameSequence_Click"/>
+          <Button Content="Settings…" Classes="ghost" Click="SequenceSettings_Click"
+                  ToolTip.Tip="Resolution, aspect ratio and frame rate of the active sequence"/>
           <Button Content="Nest…" Classes="ghost" Click="NestSequence_Click"
                   ToolTip.Tip="Insert another sequence as a clip at the playhead"/>
         </StackPanel>
@@ -189,7 +191,8 @@
             </ComboBox>
             <Border Background="#2B3444" CornerRadius="3" Padding="7,4"><TextBlock x:Name="ActiveSequenceTitle" Text="Sequence 01"
                           FontSize="11" Foreground="#CFDAEC"/></Border>
-            <TextBlock Text="1920 × 1080   ·   30 FPS" FontSize="10" Foreground="#A7B9D2" VerticalAlignment="Center"/>
+            <TextBlock x:Name="SequenceSettingsLabel" Text="1920 × 1080   ·   30 fps" FontSize="10" Foreground="#A7B9D2" VerticalAlignment="Center"
+                       ToolTip.Tip="Active sequence resolution and frame rate (Sequence → Settings…)"/>
             <TextBlock Text="TRACK SIZE" FontSize="10" Foreground="#A7B9D2" VerticalAlignment="Center"/>
             <ComboBox x:Name="TrackHeightPicker" Width="96" SelectedIndex="1"
                       ToolTip.Tip="Change timeline track height without changing clip content"

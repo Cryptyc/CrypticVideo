@@ -462,14 +462,16 @@ internal sealed class TimelineState
     public ReviewComment[] ReviewComments { get; }
     public ReviewVersion[] ReviewVersions { get; }
     public ReviewSignoff[] ReviewSignoffs { get; }
+    public SequenceSettings Settings { get; }
 
     private TimelineState(TimelineClipState[] clips, string[] selection,
         AudioTrackSettings[] audioTracks, TimelineTrack[] tracks,
         MasterAudioSettings masterAudio, bool[] lockedTracks,
         TimelineMarker[] markers, MulticamGroup[] multicamGroups,
         ReviewComment[] reviewComments, ReviewVersion[] reviewVersions,
-        ReviewSignoff[] reviewSignoffs)
+        ReviewSignoff[] reviewSignoffs, SequenceSettings settings)
     {
+        Settings = settings;
         Clips = clips;
         Selection = selection;
         AudioTracks = audioTracks;
@@ -491,7 +493,8 @@ internal sealed class TimelineState
             project.MulticamGroups.ToArray(),
             project.ActiveSequence.ReviewComments.ToArray(),
             project.ActiveSequence.ReviewVersions.ToArray(),
-            project.ActiveSequence.ReviewSignoffs.ToArray());
+            project.ActiveSequence.ReviewSignoffs.ToArray(),
+            project.ActiveSequence.Settings);
 
     public bool SameClips(TimelineState other) =>
         Clips.SequenceEqual(other.Clips) &&
@@ -503,7 +506,8 @@ internal sealed class TimelineState
         MulticamGroups.SequenceEqual(other.MulticamGroups) &&
         ReviewComments.SequenceEqual(other.ReviewComments) &&
         ReviewVersions.SequenceEqual(other.ReviewVersions) &&
-        ReviewSignoffs.SequenceEqual(other.ReviewSignoffs);
+        ReviewSignoffs.SequenceEqual(other.ReviewSignoffs) &&
+        Settings == other.Settings;
 
     public void Restore(EditorProject project)
     {
@@ -511,6 +515,7 @@ internal sealed class TimelineState
         // Undoing a deletion may reintroduce clips on indices that did not
         // exist in the current (smaller) track layout.
         project.ActiveSequence.Tracks = Tracks.ToList();
+        project.ActiveSequence.Settings = Settings;
         project.AudioTracks = AudioTracks.ToArray();
         project.MasterAudio = MasterAudio;
         project.LockedTracks = LockedTracks.ToArray();

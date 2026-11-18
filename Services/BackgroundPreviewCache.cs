@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
@@ -26,9 +27,10 @@ internal sealed class BackgroundPreviewCache : IDisposable
     private const int MaxAheadSegments = 7;
     private const string FingerprintVersion = "cv-composite-bgra-ffv1-v1";
 
-    internal sealed record Segment(int StartFrame, int FrameCount, int Fps,
+    internal sealed record Segment(int StartFrame, int FrameCount, SequenceFrameRate Rate,
         string Key, string FilePath, RenderSequence Slice, string Graph)
     {
+        public double Fps => Rate.Value;
         public double Start => StartFrame / (double)Fps;
         public double End => (StartFrame + FrameCount) / (double)Fps;
     }
@@ -284,7 +286,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         var graph = TimelinePreviewGraph.VideoFilter(slice);
 
         var fingerprint = new StringBuilder(graph.Length + 512);
-        fingerprint.Append(FingerprintVersion).Append('\n').Append(fps)
+        fingerprint.Append(FingerprintVersion).Append('\n').Append(sequence.FrameRate.Ffmpeg)
             .Append('\n').Append(graph);
         foreach (var clip in TimelineNestedGraph.LeafInputs(slice))
         {
@@ -302,7 +304,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         }
         var hash = Convert.ToHexString(SHA256.HashData(
             Encoding.UTF8.GetBytes(fingerprint.ToString()))).ToLowerInvariant();
-        return new Segment(start, count, fps, hash,
+        return new Segment(start, count, sequence.FrameRate, hash,
             Path.Combine(_folder, hash + ".mkv"), slice, graph);
     }
 
@@ -424,7 +426,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     info.ArgumentList.Add("-loop");
                     info.ArgumentList.Add("1");
                     info.ArgumentList.Add("-framerate");
-                    info.ArgumentList.Add(segment.Fps.ToString(CultureInfo.InvariantCulture));
+                    info.ArgumentList.Add(segment.Rate.Ffmpeg);
                 }
                 var (seek, span) = TimeRemapFilterBuilder.InputSpan(
                     clip, segment.Fps);

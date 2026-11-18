@@ -113,7 +113,7 @@ internal static class TimelineNestedGraph
             : settings;
         var local = TimelineRenderService.BuildPlainFilterGraph(sequence,
             localSettings, includeVideo, includeAudio, padAudio, hardwareVideo,
-            cudaCompositing);
+            cudaCompositing, letterbox: node.Prefix.Length == 0);
         // All internally-generated graph labels are private to this
         // sequence, except the root [vout] / [aout] pads used by callers.
         if (node.Prefix.Length > 0)

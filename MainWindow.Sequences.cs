@@ -31,7 +31,8 @@ public partial class MainWindow
             SequencePicker.ItemsSource = _project.Sequences.ToArray();
             SequencePicker.SelectedItem = _project.ActiveSequence;
             ActiveSequenceTitle.Text = _project.ActiveSequence.Name;
-        UpdateTimelineWindowTitle();
+            UpdateSequenceSettingsDisplay();
+            UpdateTimelineWindowTitle();
         }
         finally { _updatingSequencePicker = false; }
     }
@@ -99,11 +100,13 @@ public partial class MainWindow
     private async void NewSequence_Click(object? sender, RoutedEventArgs e)
     {
         var proposed = $"Sequence {_project.Sequences.Count + 1:00}";
-        var name = await PromptSequenceNameAsync("New sequence", proposed);
-        if (name is null) return;
+        // New sequences start from the active sequence's canvas and timebase.
+        var result = await PromptSequenceSettingsAsync("New sequence", proposed,
+            _project.SequenceSettings, hasClips: false);
+        if (result is null) return;
         try
         {
-            var created = _project.CreateSequence(name);
+            var created = _project.CreateSequence(result.Name, result.Settings);
             MarkDirty();
             SwitchToSequence(created.Id);
         }

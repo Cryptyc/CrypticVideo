@@ -32,13 +32,18 @@ internal sealed record RenderClip(
 /// while a user trims or moves clips during the export process.
 /// </summary>
 internal sealed record RenderSequence(IReadOnlyList<RenderClip> Clips,
-    double DurationSeconds, int FramesPerSecond,
+    double DurationSeconds, SequenceSettings Settings,
     IReadOnlyList<AudioTrackSettings>? AudioTracks = null,
     MasterAudioSettings? MasterAudio = null,
     // Preview windows shift t=0; automation stays in absolute sequence time.
     double AudioAutomationStart = 0,
     IReadOnlyList<TimelineTrack>? Tracks = null,
-    ColourManagementSettings? ColourSettings = null);
+    ColourManagementSettings? ColourSettings = null)
+{
+    public SequenceFrameRate FrameRate => Settings.FrameRate;
+    /// <summary>Decimal rate for arithmetic; pass <see cref="FrameRate"/> to FFmpeg.</summary>
+    public double FramesPerSecond => Settings.FrameRate.Value;
+}
 
 internal sealed record ExportEncoder(string Name, string Label)
 {
@@ -174,7 +179,7 @@ internal static class TimelineRenderService
                     if (clip.TimeRemap.Enabled)
                         throw new InvalidOperationException(
                             "Time remapping requires moving footage, not a title.");
-                    source = GraphicOverlayService.GetOrCreateTitle(title);
+                    source = GraphicOverlayService.GetOrCreateTitle(title, sequence.Settings);
                     still = true;
                     hasAudio = false;
                 }
@@ -256,7 +261,7 @@ internal static class TimelineRenderService
             if (!double.IsFinite(duration) || duration <= 0 || duration > 24 * 3600)
                 throw new InvalidOperationException(
                     "Timeline duration must be between 0 and 24 hours.");
-            var render = new RenderSequence(clips.ToArray(), duration, project.FrameRate,
+            var render = new RenderSequence(clips.ToArray(), duration, sequence.Settings,
                 sequence.AudioTracks.ToArray(), sequence.MasterAudio,
                 Tracks: sequence.Tracks.ToArray(),
                 ColourSettings: project.ColourSettings);
@@ -320,7 +325,9 @@ internal static class TimelineRenderService
     public static void ValidateSettings(RenderSequence sequence, ExportSettings settings)
     {
         if (!ExportProfiles.Resolutions.Any(r =>
-                r.Width == settings.Width && r.Height == settings.Height))
+                r.Width == settings.Width && r.Height == settings.Height) &&
+            !(settings.Width == sequence.Settings.Width &&
+              settings.Height == sequence.Settings.Height))
             throw new ArgumentException("Choose a supported export resolution.");
         if (settings.VideoBitrateKbps is < 500 or > 120000 ||
             settings.AudioBitrateKbps is < 64 or > 320)
@@ -436,7 +443,7 @@ internal static class TimelineRenderService
     internal static string BuildPlainFilterGraph(RenderSequence sequence, ExportSettings settings,
         bool includeVideo = true, bool includeAudio = true,
         bool padAudio = false, bool hardwareVideo = false,
-        bool cudaCompositing = false)
+        bool cudaCompositing = false, bool letterbox = true)
     {
         if (hardwareVideo && cudaCompositing)
             throw new ArgumentException("D3D11 hardware frames cannot be passed to CUDA compositing.");
@@ -461,9 +468,18 @@ internal static class TimelineRenderService
             sourceIndices[i] = sourceCount;
             if (!sequence.Clips[i].IsAdjustmentLayer) sourceCount++;
         }
+        // Composite on the sequence canvas: its aspect ratio, fitted inside
+        // the requested output box. The root graph letterboxes/pillarboxes
+        // the canvas to the output size; nested sequences hand their bare
+        // canvas to the parent, which fits it like any other source.
+        var (canvasWidth, canvasHeight) = sequence.Settings.FitWithin(
+            settings.Width, settings.Height);
+        // Position X/Y are stored in preview-canvas pixels (960 wide for 16:9).
+        var positionSpace = sequence.Settings.FitWithin(
+            FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight);
         if (includeVideo)
         {
-        output.Append($"color=c=black:s={settings.Width}x{settings.Height}:r={sequence.FramesPerSecond}:d={seconds}," +
+        output.Append($"color=c=black:s={canvasWidth}x{canvasHeight}:r={sequence.FrameRate.Ffmpeg}:d={seconds}," +
             (cudaCompositing ? "format=yuv420p,hwupload[base0];" :
                 VideoColourManagement.CompositorBase(working)));
 
@@ -501,7 +517,7 @@ internal static class TimelineRenderService
                 ClipKeyframeProperty.Rotation);
             var zoom = ClipEffectFilterBuilder.Curve(clip.Effects, frames,
                 ClipKeyframeProperty.Zoom);
-            var scale = settings.Width / (double)FfmpegMediaService.PreviewWidth;
+            var scale = canvasWidth / (double)positionSpace.Width;
             // Overlay evaluates x/y against the sequence clock, unlike
             // rotate/scale which run before the clip's PTS shift.
             var clipClock = $"(t-{Number(clip.Start)})";
@@ -513,9 +529,9 @@ internal static class TimelineRenderService
             output.Append($"[{index}:v:0]");
             if (hardwareVideo) output.Append("hwdownload,format=nv12|p010le,");
             output.Append(TimeRemapFilterBuilder.Video(clip,
-                sequence.FramesPerSecond));
+                sequence.FrameRate));
             output.Append(VideoColourManagement.Input(clip, colour));
-            output.Append($"scale={settings.Width}:{settings.Height}:force_original_aspect_ratio=decrease,setsar=1,format=" +
+            output.Append($"scale={canvasWidth}:{canvasHeight}:force_original_aspect_ratio=decrease,setsar=1,format=" +
                 VideoColourManagement.ClipFormat(working));
             var effectsMasks = clip.Effects.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
@@ -594,6 +610,8 @@ internal static class TimelineRenderService
             VideoColourSpace.Rec709 : settings.OutputColour;
         output.Append($"[base{sorted.Length}]");
         if (cudaCompositing) output.Append("hwdownload,format=yuv420p,");
+        if (letterbox && (canvasWidth != settings.Width || canvasHeight != settings.Height))
+            output.Append($"pad={settings.Width}:{settings.Height}:(ow-iw)/2:(oh-ih)/2:color=black,");
         output.Append(VideoColourManagement.Final(working, outputProfile, colour));
         }
 
@@ -884,7 +902,7 @@ internal static class TimelineRenderService
                 if (clip.IsStillImage)
                 {
                     foreach (var arg in new[] { "-loop", "1", "-framerate",
-                        sequence.FramesPerSecond.ToString(CultureInfo.InvariantCulture),
+                        sequence.FrameRate.Ffmpeg,
                         "-t", Number(clip.Duration), "-i", clip.SourcePath })
                         info.ArgumentList.Add(arg);
                 }
@@ -913,7 +931,7 @@ internal static class TimelineRenderService
                 "-b:v", settings.VideoBitrateKbps.ToString(CultureInfo.InvariantCulture) + "k",
                 "-pix_fmt", settings.OutputColour == VideoColourSpace.Rec709
                     ? "yuv420p" : "yuv420p10le",
-                "-r", sequence.FramesPerSecond.ToString(),
+                "-r", sequence.FrameRate.Ffmpeg,
                 // A two-second GOP permits reasonable seeking and upload playback.
                 "-g", (sequence.FramesPerSecond * 2).ToString(CultureInfo.InvariantCulture),
                 "-t", Number(sequence.DurationSeconds) })

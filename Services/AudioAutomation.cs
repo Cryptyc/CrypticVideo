@@ -10,7 +10,8 @@ internal static class AudioAutomation
 {
     public const int MaxPoints = 256;
     public const double MaxTime = 24 * 3600;
-    public const double Tolerance = .5 / 30;
+    // Half a frame at the fastest supported sequence rate (60 fps).
+    public const double Tolerance = .5 / 60;
 
     public static bool Valid(IReadOnlyList<AudioAutomationPoint>? points,
         double minimum, double maximum)

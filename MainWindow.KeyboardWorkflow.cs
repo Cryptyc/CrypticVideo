@@ -115,11 +115,8 @@ public partial class MainWindow
         var entry = new TextBox
         {
             Watermark = "HH:MM:SS:FF",
-            Text = $"{(int)(_project.PlayheadSeconds / 3600):00}:" +
-                $"{(int)(_project.PlayheadSeconds / 60) % 60:00}:" +
-                $"{(int)_project.PlayheadSeconds % 60:00}:" +
-                $"{(int)Math.Round(_project.PlayheadSeconds *
-                    _project.FrameRate) % _project.FrameRate:00}"
+            Text = SequenceTimecode.Format(_project.PlayheadSeconds,
+                _project.SequenceSettings)
         };
         var message = new TextBlock
         {
@@ -142,25 +139,14 @@ public partial class MainWindow
         cancel.Click += (_, _) => dialog.Close((double?)null);
         void Submit()
         {
-            var parts = (entry.Text ?? "").Split(':');
-            var valid = parts.Length == 4 && parts.All(part =>
-                int.TryParse(part, NumberStyles.None,
-                    CultureInfo.InvariantCulture, out _));
-            if (valid)
+            var settings = _project.SequenceSettings;
+            if (SequenceTimecode.TryParseFrame(entry.Text ?? "", settings, out var frame))
             {
-                var fields = parts.Select(int.Parse).ToArray();
-                valid = fields[0] <= 23 && fields[1] < 60 &&
-                    fields[2] < 60 && fields[3] < _project.FrameRate;
-                if (valid)
-                {
-                    var frames = ((long)fields[0] * 3600 +
-                        fields[1] * 60 + fields[2]) * _project.FrameRate +
-                        fields[3];
-                    dialog.Close((double?)(frames / (double)_project.FrameRate));
-                    return;
-                }
+                dialog.Close((double?)SequenceTimecode.SecondsAt(frame, settings.FrameRate));
+                return;
             }
-            message.Text = "Invalid timecode. Use HH:MM:SS:FF within the project frame rate.";
+            message.Text = "Invalid timecode. Use HH:MM:SS:FF within the sequence frame rate" +
+                (settings.UsesDropFrame ? " (drop-frame skips ;00 and ;01 on most minutes)." : ".");
         }
         go.Click += (_, _) => Submit();
         entry.KeyDown += (_, e) =>
@@ -403,8 +389,8 @@ public partial class MainWindow
         {
             case "StepFiveBack": StepKeyboardFrames(-5); break;
             case "StepFiveForward": StepKeyboardFrames(5); break;
-            case "StepSecondBack": StepKeyboardFrames(-_project.FrameRate); break;
-            case "StepSecondForward": StepKeyboardFrames(_project.FrameRate); break;
+            case "StepSecondBack": StepKeyboardFrames(-_project.SequenceSettings.FrameRate.TimecodeBase); break;
+            case "StepSecondForward": StepKeyboardFrames(_project.SequenceSettings.FrameRate.TimecodeBase); break;
             case "TimelineStart": JumpTimelineBoundary(false); break;
             case "TimelineEnd": JumpTimelineBoundary(true); break;
             case "GoTimecode": GoToTimecodeKeyboard(); break;

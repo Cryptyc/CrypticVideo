@@ -18,6 +18,8 @@ public sealed class KeyColorPickerOverlay : Control
     }
 
     public KeyColorPickerOverlay() { IsHitTestVisible = false; }
+    /// <summary>Width/height of the active sequence canvas.</summary>
+    public double CanvasAspect { get; set; } = ViewerCanvas.FrameAspect;
 
     public override void Render(DrawingContext context)
     {
@@ -33,11 +35,9 @@ public sealed class KeyColorPickerOverlay : Control
         if (!Active ||
             !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
         var point = e.GetPosition(this);
-        var width = Math.Min(Bounds.Width, Bounds.Height * 16.0 / 9);
-        var height = width * 9.0 / 16;
+        var area = ViewerCanvas.Area(Bounds.Size, CanvasAspect);
+        var (left, top, width, height) = (area.X, area.Y, area.Width, area.Height);
         if (width < 1 || height < 1) return;
-        var left = (Bounds.Width - width) / 2;
-        var top = (Bounds.Height - height) / 2;
         if (point.X < left || point.X > left + width ||
             point.Y < top || point.Y > top + height) return;
         Active = false;

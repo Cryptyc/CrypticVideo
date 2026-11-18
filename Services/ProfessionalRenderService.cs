@@ -252,7 +252,7 @@ internal static class ProfessionalRenderService
         {
             if (clip.IsStillImage)
                 Add("-loop", "1", "-framerate",
-                    sequence.FramesPerSecond.ToString(CultureInfo.InvariantCulture),
+                    sequence.FrameRate.Ffmpeg,
                     "-t", Number(clip.Duration), "-i", clip.SourcePath);
             else
             {
@@ -274,7 +274,7 @@ internal static class ProfessionalRenderService
                 "-metadata:s:s:0", "language=und");
 
         Add("-c:v", encoder, "-pix_fmt", VideoFormat(settings),
-            "-r", sequence.FramesPerSecond.ToString(CultureInfo.InvariantCulture),
+            "-r", sequence.FrameRate.Ffmpeg,
             "-t", Number(sequence.DurationSeconds));
         if (settings.Format == ProfessionalExportFormat.MovProRes)
         {

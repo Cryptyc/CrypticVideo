@@ -601,13 +601,16 @@ public partial class MainWindow
             ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY);
         target.PositionX = baseX;
         target.PositionY = baseY;
+        // Position keys are in preview-canvas pixels of the sequence aspect.
+        var (spaceWidth, spaceHeight) = _project.SequenceSettings.FitWithin(
+            FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight);
         foreach (var time in times)
         {
             var motion = mask.CenterAt(time - source.Start);
-            var x = pinToSubject ? (motion.X - .5) * FfmpegMediaService.PreviewWidth :
-                baseX + (motion.X - initial.X) * FfmpegMediaService.PreviewWidth;
-            var y = pinToSubject ? (motion.Y - .5) * FfmpegMediaService.PreviewHeight :
-                baseY + (motion.Y - initial.Y) * FfmpegMediaService.PreviewHeight;
+            var x = pinToSubject ? (motion.X - .5) * spaceWidth :
+                baseX + (motion.X - initial.X) * spaceWidth;
+            var y = pinToSubject ? (motion.Y - .5) * spaceHeight :
+                baseY + (motion.Y - initial.Y) * spaceHeight;
             target.SetKeyframe(ClipKeyframeProperty.PositionX,
                 time - target.Start, x);
             target.SetKeyframe(ClipKeyframeProperty.PositionY,
