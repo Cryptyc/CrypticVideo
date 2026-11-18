@@ -65,10 +65,18 @@ internal static class ClipAttributeEditing
     }
 
     public static ClipAttributeKinds Compatible(
-        ClipAttributeSnapshot snapshot, TimelineClip target) =>
-        snapshot.Values.IsAudio == target.IsAudio
-            ? Available(snapshot.Values) & Available(target)
-            : Available(snapshot.Values) & Available(target) & ClipAttributeKinds.Audio;
+        ClipAttributeSnapshot snapshot, TimelineClip target)
+    {
+        var source = snapshot.Values;
+        var common = Available(source) & Available(target);
+        if (source.IsAudio != target.IsAudio)
+            common &= ClipAttributeKinds.Audio;
+        // Adjustment layers permit only a restricted transition subset.
+        if (target.IsAdjustmentLayer &&
+            !ProfessionalTransitionLibrary.AllowedOnAdjustmentLayer(source.VideoTransition))
+            common &= ~ClipAttributeKinds.Transitions;
+        return common;
+    }
 
     /// <summary>Applies selected compatible groups; returns false when none are
     /// applicable. Masks are validated before anything in the clip changes.</summary>
@@ -80,6 +88,41 @@ internal static class ClipAttributeEditing
         if (groups == ClipAttributeKinds.None) return false;
         var ratio = source.Duration > 0 ? target.Duration / source.Duration : 1;
         var video = !target.IsAudio;
+
+        // Build a validated, complete replacement BEFORE changing any
+        // properties. Very short destinations may put multiple source keys
+        // into the same 1/240-second project-validation slot.
+        var selectedKeys = new HashSet<ClipKeyframeProperty>();
+        if (groups.HasFlag(ClipAttributeKinds.Transform))
+        {
+            selectedKeys.UnionWith(new[]
+            {
+                ClipKeyframeProperty.Rotation, ClipKeyframeProperty.Zoom,
+                ClipKeyframeProperty.PositionX, ClipKeyframeProperty.PositionY
+            });
+        }
+        if (groups.HasFlag(ClipAttributeKinds.Audio))
+            selectedKeys.Add(ClipKeyframeProperty.VolumeDb);
+        if (groups.HasFlag(ClipAttributeKinds.Composite) &&
+            source.IsAdjustmentLayer && target.IsAdjustmentLayer)
+            selectedKeys.Add(ClipKeyframeProperty.AdjustmentStrength);
+
+        ClipKeyframe[]? keys = null;
+        if (selectedKeys.Count > 0)
+        {
+            var preserved = target.Keyframes.Where(k =>
+                !selectedKeys.Contains(k.Property));
+            var copied = source.Keyframes.Where(k =>
+                    selectedKeys.Contains(k.Property))
+                .Select(k => k with { Time =
+                    Math.Clamp(k.Time * ratio, 0, target.Duration) })
+                .GroupBy(k => (k.Property, Slot: (long)Math.Round(k.Time * 240)))
+                .Select(g => g.Last());
+            keys = preserved.Concat(copied).OrderBy(k => k.Time).ToArray();
+            if (keys.Length > 2048)
+                throw new InvalidOperationException(
+                    "The destination would exceed the project keyframe limit.");
+        }
 
         ClipMask[]? masks = null;
         if (groups.HasFlag(ClipAttributeKinds.Masks))
@@ -115,7 +158,9 @@ internal static class ClipAttributeEditing
                         Time = Math.Clamp(key.Time * ratio, 0, target.Duration)
                     }).ToArray()
                 }).ToArray();
-            if (effects.Length > StackEffectRules.MaxPerClip ||
+            if (effects.Length + target.EffectStack.Count(effect =>
+                    StackEffectRules.IsAudio(effect.Kind) == video) >
+                    StackEffectRules.MaxPerClip ||
                 effects.Any(effect => !StackEffectRules.IsValid(effect, !video)))
                 throw new InvalidOperationException(
                     "The copied effect automation cannot fit the destination clip.");
@@ -128,10 +173,6 @@ internal static class ClipAttributeEditing
             target.PositionX = source.PositionX;
             target.PositionY = source.PositionY;
             target.Fit = source.Fit;
-            ReplaceKeys(source, target, ratio, property =>
-                property is ClipKeyframeProperty.Rotation or
-                    ClipKeyframeProperty.Zoom or ClipKeyframeProperty.PositionX or
-                    ClipKeyframeProperty.PositionY);
         }
         if (groups.HasFlag(ClipAttributeKinds.Colour))
         {
@@ -141,20 +182,15 @@ internal static class ClipAttributeEditing
         if (groups.HasFlag(ClipAttributeKinds.Composite))
         {
             target.Opacity = source.Opacity;
-            target.BlendMode = source.BlendMode;
+            target.BlendMode = target.IsAdjustmentLayer
+                ? ClipBlendMode.Normal : source.BlendMode;
             if (source.IsAdjustmentLayer && target.IsAdjustmentLayer)
-            {
                 target.AdjustmentStrength = source.AdjustmentStrength;
-                ReplaceKeys(source, target, ratio,
-                    property => property == ClipKeyframeProperty.AdjustmentStrength);
-            }
         }
         if (groups.HasFlag(ClipAttributeKinds.Audio))
         {
             target.VolumeDb = source.VolumeDb;
             target.DialogueCleanup = source.DialogueCleanup.DeepCopy();
-            ReplaceKeys(source, target, ratio,
-                property => property == ClipKeyframeProperty.VolumeDb);
         }
         if (effects is not null)
         {
@@ -188,19 +224,12 @@ internal static class ClipAttributeEditing
             }
             target.ClampTransitionsToDuration(target.Duration);
         }
+        if (keys is not null)
+        {
+            target.Keyframes.Clear();
+            target.Keyframes.AddRange(keys);
+        }
         return true;
-    }
-
-    private static void ReplaceKeys(TimelineClip from, TimelineClip to,
-        double ratio, Func<ClipKeyframeProperty, bool> selected)
-    {
-        to.Keyframes.RemoveAll(key => selected(key.Property));
-        to.Keyframes.AddRange(from.Keyframes.Where(key => selected(key.Property))
-            .Select(key => key with
-            {
-                Time = Math.Clamp(key.Time * ratio, 0, to.Duration)
-            }));
-        to.Keyframes.Sort((a, b) => a.Time.CompareTo(b.Time));
     }
 
     public static bool CanBatch(TimelineClip clip, StackEffectKind kind) =>
