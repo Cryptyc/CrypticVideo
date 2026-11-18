@@ -195,7 +195,7 @@ internal static class MusicBeatAnalyzer
         {
             var a = windows[i];
             var b = windows[i + 1];
-            if (Math.Abs(a.Bpm - currentBpm) < 8 ||
+            if (Math.Abs(a.Bpm - currentBpm) < 6 ||
                 Math.Abs(a.Bpm - b.Bpm) > 6 ||
                 a.Start - changes[^1].Offset < 12) continue;
             var time = Math.Clamp(a.Start + 6, 0, duration - .001);
