@@ -47,53 +47,37 @@ internal static class MaskMotionTracker
             "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1" })
             info.ArgumentList.Add(arg);
 
-        using var process = Process.Start(info) ??
-            throw new InvalidOperationException("Could not start FFmpeg for motion tracking.");
-        using var registration = cancellationToken.Register(() =>
-        {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { }
-        });
-        var errors = process.StandardError.ReadToEndAsync(cancellationToken);
+        using var child = ChildProcess.Start(info, "FFmpeg for motion tracking",
+            cancellationToken);
+        var process = child.Process;
         var frames = new List<byte[]>();
-        try
+        while (frames.Count < (int)Math.Ceiling((to - from) * SamplesPerSecond) + 1)
         {
-            while (frames.Count < (int)Math.Ceiling((to - from) * SamplesPerSecond) + 1)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var frame = new byte[FrameWidth * FrameHeight];
-                var read = 0;
-                while (read < frame.Length)
-                {
-                    var count = await process.StandardOutput.BaseStream.ReadAsync(
-                        frame.AsMemory(read), cancellationToken);
-                    if (count == 0) break;
-                    read += count;
-                }
-                if (read < frame.Length) break;
-                frames.Add(frame);
-            }
-            // A short read can precede a normal end of process.
-            await process.WaitForExitAsync(cancellationToken);
-            if (process.ExitCode != 0)
-                throw new InvalidOperationException("FFmpeg tracking decode failed: " +
-                    (await errors).Trim());
             cancellationToken.ThrowIfCancellationRequested();
-            if (frames.Count < 2)
-                throw new InvalidOperationException("There are not enough video frames to track.");
-
-            var anchor = mask.CenterAt(playhead);
-            return await Task.Run(() => Analyze(frames, from, playhead, anchor,
-                backwards, cancellationToken), cancellationToken);
-        }
-        finally
-        {
-            if (!process.HasExited)
+            var frame = new byte[FrameWidth * FrameHeight];
+            var read = 0;
+            while (read < frame.Length)
             {
-                try { process.Kill(entireProcessTree: true); }
-                catch (InvalidOperationException) { }
+                var count = await process.StandardOutput.BaseStream.ReadAsync(
+                    frame.AsMemory(read), cancellationToken);
+                if (count == 0) break;
+                read += count;
             }
+            if (read < frame.Length) break;
+            frames.Add(frame);
         }
+        // A short read can precede a normal end of process.
+        await process.WaitForExitAsync(cancellationToken);
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException(ChildProcess.Failure(
+                "FFmpeg tracking decode failed", await child.Errors));
+        cancellationToken.ThrowIfCancellationRequested();
+        if (frames.Count < 2)
+            throw new InvalidOperationException("There are not enough video frames to track.");
+
+        var anchor = mask.CenterAt(playhead);
+        return await Task.Run(() => Analyze(frames, from, playhead, anchor,
+            backwards, cancellationToken), cancellationToken);
     }
 
     private static MaskTrackPoint[] Analyze(IReadOnlyList<byte[]> frames,

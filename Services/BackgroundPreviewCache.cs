@@ -400,7 +400,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         var temp = Path.Combine(_folder,
             segment.Key + "." + Guid.NewGuid().ToString("N") + ".partial.mkv");
         string? script = null;
-        Process? process = null;
+        ChildProcess? child = null;
         try
         {
             script = Path.Combine(Path.GetTempPath(),
@@ -450,15 +450,13 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 info.ArgumentList.Add(arg);
 
             token.ThrowIfCancellationRequested();
-            process = Process.Start(info) ??
-                throw new InvalidOperationException("Could not start preview cache FFmpeg.");
+            child = ChildProcess.Start(info, "preview cache FFmpeg", token);
+            var process = child.Process;
             try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
             catch (Exception ex) when (ex is InvalidOperationException or
                 System.ComponentModel.Win32Exception) { }
-            using var canceled = token.Register(() => FfmpegMediaService.Kill(process));
-            var errors = process.StandardError.ReadToEndAsync(token);
             await process.WaitForExitAsync(token);
-            var message = await errors;
+            var message = await child.Errors;
             token.ThrowIfCancellationRequested();
             if (process.ExitCode != 0 || !File.Exists(temp) ||
                 new FileInfo(temp).Length <= 1024)
@@ -476,8 +474,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         }
         finally
         {
-            FfmpegMediaService.Kill(process);
-            process?.Dispose();
+            child?.Dispose();
             TryDelete(temp);
             if (script is not null) TryDelete(script);
         }

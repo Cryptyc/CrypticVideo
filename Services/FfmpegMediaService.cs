@@ -57,12 +57,13 @@ internal static class FfmpegMediaService
         foreach (var argument in new[] { "-v", "error", "-show_format", "-show_streams", "-of", "json", path })
             info.ArgumentList.Add(argument);
 
-        using var process = Process.Start(info) ?? throw new InvalidOperationException("Could not start ffprobe.");
+        // Cancelling an import now stops ffprobe instead of leaving it running.
+        using var child = ChildProcess.Start(info, "ffprobe", cancellationToken);
+        var process = child.Process;
         var stdout = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stderr = process.StandardError.ReadToEndAsync(cancellationToken);
         await process.WaitForExitAsync(cancellationToken);
         var json = await stdout;
-        var error = await stderr;
+        var error = await child.Errors;
         if (process.ExitCode != 0)
             throw new InvalidOperationException($"ffprobe failed for {Path.GetFileName(path)}: {error.Trim()}");
 
@@ -367,7 +368,7 @@ internal static class FfmpegMediaService
             info.ArgumentList.Add(Format(durationSeconds));
         }
         info.ArgumentList.Add("pipe:1");
-        return Process.Start(info) ?? throw new InvalidOperationException("Could not start FFmpeg video decoder.");
+        return ChildProcess.StartTracked(info, "FFmpeg video decoder");
     }
 
     public static Process StartAudio(string path, double seekSeconds, double durationSeconds,
@@ -404,7 +405,7 @@ internal static class FfmpegMediaService
         foreach (var arg in new[] { "-ar", "48000", "-ac", "2",
             "-acodec", "pcm_s16le", "-t", Format(durationSeconds), "-f", "s16le", "pipe:1" })
             info.ArgumentList.Add(arg);
-        return Process.Start(info) ?? throw new InvalidOperationException("Could not start FFmpeg audio decoder.");
+        return ChildProcess.StartTracked(info, "FFmpeg audio decoder");
     }
 
     public static async Task<byte[]?> DecodeStillAsync(string path, double seconds,
@@ -436,7 +437,7 @@ internal static class FfmpegMediaService
     {
         using var process = StartVideo(path, seconds, 0, singleFrame: true,
             effects: effects, backend: backend);
-        var stderr = process.StandardError.ReadToEndAsync();
+        var stderr = ChildProcess.ReadTailAsync(process.StandardError, ChildProcess.ErrorTailChars);
         byte[]? pixels = new byte[FrameByteCount];
         try
         {
@@ -456,14 +457,7 @@ internal static class FfmpegMediaService
         }
     }
 
-    public static void Kill(Process? process)
-    {
-        if (process is null) return;
-        try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-        catch (ObjectDisposedException) { }
-        catch (InvalidOperationException) { }
-        catch (System.ComponentModel.Win32Exception) { }
-    }
+    public static void Kill(Process? process) => ChildProcess.Kill(process);
 
     private static string Signed(double value) => value.ToString("0.######", CultureInfo.InvariantCulture);
     private static string Format(double value) => Math.Max(0, value).ToString("0.######", CultureInfo.InvariantCulture);

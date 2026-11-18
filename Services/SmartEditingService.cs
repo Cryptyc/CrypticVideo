@@ -180,13 +180,9 @@ internal static class SmartEditingService
             "-ss",N(clip.SourceIn),"-t",N(clip.Duration),"-i",path})
             info.ArgumentList.Add(arg);
         foreach(var arg in filters)info.ArgumentList.Add(arg);
-        using var process=Process.Start(info) ??
-            throw new InvalidOperationException("FFmpeg analysis could not start.");
-        using var kill=token.Register(()=>
-        {
-            try { if(!process.HasExited)process.Kill(entireProcessTree:true); }
-            catch(InvalidOperationException){} catch(System.ComponentModel.Win32Exception){}
-        });
+        // Standard error carries the analysis output; it is read line by line below.
+        using var child=ChildProcess.Start(info,"FFmpeg analysis",token,drainErrors:false);
+        var process=child.Process;
         // Stream diagnostics; never buffer unbounded logs when a long
         // recording has thousands of scene cuts.
         var sb=new StringBuilder();

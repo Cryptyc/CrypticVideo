@@ -109,12 +109,11 @@ internal static class MulticamSyncService
             "format_tags=timecode:stream_tags=timecode",
             "-of", "json", source.FilePath
         }) info.ArgumentList.Add(arg);
-        using var process = Process.Start(info) ??
-            throw new InvalidOperationException("Could not read media timecodes.");
-        using var cancel = token.Register(() => FfmpegMediaService.Kill(process));
+        using var child = ChildProcess.Start(info, "ffprobe to read media timecodes", token);
+        var process = child.Process;
         try
         {
-            var errors = process.StandardError.ReadToEndAsync(token);
+            var errors = child.Errors;
             var output = await process.StandardOutput.ReadToEndAsync(token);
             await process.WaitForExitAsync(token);
             if (process.ExitCode != 0)
@@ -146,7 +145,7 @@ internal static class MulticamSyncService
                     "Choose audio waveform or manual synchronisation.");
             return ParseTimecode(code, source.FramesPerSecond);
         }
-        finally { FfmpegMediaService.Kill(process); }
+        finally { child.Dispose(); }
     }
 
     internal static double ParseTimecode(string value, double fps)
@@ -192,12 +191,12 @@ internal static class MulticamSyncService
             "-ac", "1", "-ar", AudioRate.ToString(CultureInfo.InvariantCulture),
             "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1"
         }) info.ArgumentList.Add(arg);
-        using var process = Process.Start(info) ??
-            throw new InvalidOperationException("Unable to decode synchronisation audio.");
-        using var canceled = token.Register(() => FfmpegMediaService.Kill(process));
+        using var child = ChildProcess.Start(info, "FFmpeg to decode synchronisation audio",
+            token);
+        var process = child.Process;
         try
         {
-            var errors = process.StandardError.ReadToEndAsync(token);
+            var errors = child.Errors;
             using var raw = new MemoryStream();
             await process.StandardOutput.BaseStream.CopyToAsync(raw, token);
             await process.WaitForExitAsync(token);
@@ -223,7 +222,7 @@ internal static class MulticamSyncService
             }
             return output;
         }
-        finally { FfmpegMediaService.Kill(process); }
+        finally { child.Dispose(); }
     }
 
     /// <summary>Relative shift in 50ms bins and correlation coefficient.

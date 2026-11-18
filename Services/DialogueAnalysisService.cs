@@ -31,20 +31,14 @@ internal static class DialogueAnalysisService
         };
         foreach (var arg in arguments) info.ArgumentList.Add(arg);
 
-        using var process = new Process { StartInfo = info };
-        if (!process.Start())
-            throw new InvalidOperationException("Could not start FFmpeg dialogue analysis.");
-        using var registration = token.Register(() =>
-        {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { }
-        });
-        // Drain both redirected streams while FFmpeg is running to avoid
-        // blocking if it writes more than a pipe buffer of diagnostics.
-        var error = process.StandardError.ReadToEndAsync(token);
+        // The analysis results are FFmpeg's log on standard error: keep all of it.
+        using var child = ChildProcess.Start(info, "FFmpeg dialogue analysis", token,
+            errorLimit: int.MaxValue);
+        var process = child.Process;
+        // Drain standard output too, so a full pipe cannot block FFmpeg.
         var output = process.StandardOutput.ReadToEndAsync(token);
         await process.WaitForExitAsync(token);
-        var log = await error;
+        var log = await child.Errors;
         await output;
         token.ThrowIfCancellationRequested();
         if (process.ExitCode != 0)

@@ -269,9 +269,9 @@ internal static class ExportQualityControlService
             RedirectStandardError=true,RedirectStandardOutput=false
         };
         foreach(var a in args) info.ArgumentList.Add(a);
-        using var process=Process.Start(info) ??
-            throw new InvalidOperationException("Cannot start FFmpeg verification.");
-        using var registration=token.Register(()=>FfmpegMediaService.Kill(process));
+        // Standard error carries the detector output; it is read line by line below.
+        using var child=ChildProcess.Start(info,"FFmpeg verification",token,drainErrors:false);
+        var process=child.Process;
         var lines=new List<string>();
         var tail=new Queue<string>();
         while(await process.StandardError.ReadLineAsync(token) is { } line)
@@ -305,14 +305,12 @@ internal static class ExportQualityControlService
             "format=duration,size,format_name:stream=index,codec_type,codec_name,width,height,start_time,duration",
             "-show_format","-show_streams","-of","json",path})
             psi.ArgumentList.Add(a);
-        using var process=Process.Start(psi) ??
-            throw new IOException("Cannot start ffprobe verification.");
-        using var registration=token.Register(()=>FfmpegMediaService.Kill(process));
+        using var child=ChildProcess.Start(psi,"ffprobe verification",token);
+        var process=child.Process;
         var stdout=process.StandardOutput.ReadToEndAsync(token);
-        var stderr=process.StandardError.ReadToEndAsync(token);
         await process.WaitForExitAsync(token);
         var result=await stdout;
-        var problems=await stderr;
+        var problems=await child.Errors;
         token.ThrowIfCancellationRequested();
         if(process.ExitCode!=0 || result.Length>2_000_000)
             throw new InvalidDataException("ffprobe could not read delivery container: "+

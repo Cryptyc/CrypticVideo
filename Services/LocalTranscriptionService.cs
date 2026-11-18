@@ -78,20 +78,12 @@ internal static class LocalTranscriptionService
             RedirectStandardOutput = true
         };
         foreach (var arg in args) info.ArgumentList.Add(arg);
-        using var process = Process.Start(info) ??
-            throw new InvalidOperationException("Could not start " +
-                Path.GetFileName(executable));
-        using var registration = token.Register(() =>
-        {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { }
-            catch (System.ComponentModel.Win32Exception) { }
-        });
-        var errorTask = process.StandardError.ReadToEndAsync();
+        using var child = ChildProcess.Start(info, Path.GetFileName(executable), token);
+        var process = child.Process;
         // Keep stdout drained to prevent a full pipe blocking the process.
         var outputTask = process.StandardOutput.ReadToEndAsync();
         await process.WaitForExitAsync(token);
-        var error = await errorTask;
+        var error = await child.Errors;
         await outputTask;
         token.ThrowIfCancellationRequested();
         if (process.ExitCode != 0)

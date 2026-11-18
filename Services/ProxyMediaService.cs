@@ -240,7 +240,7 @@ internal sealed class ProxyMediaService : IDisposable
         var staging = Path.Combine(CacheDirectory,
             "." + job.Key + "-" + Guid.NewGuid().ToString("N") + ".tmp.mp4");
 
-        Process? process = null;
+        ChildProcess? child = null;
         try
         {
             if (job.PortableSource is { } portable && IsReady(portable))
@@ -303,16 +303,15 @@ internal sealed class ProxyMediaService : IDisposable
             })
                 start.ArgumentList.Add(arg);
 
-            process = Process.Start(start) ??
-                throw new InvalidOperationException("Could not launch FFmpeg proxy encoder.");
+            child = ChildProcess.Start(start, "the FFmpeg proxy encoder", token);
+            var process = child.Process;
             try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
             catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
             {
                 // Keep going if Windows refuses to lower process priority.
             }
             Notify(new ProxyUpdate(job.Name, ProxyState.Building));
-            using var registration = token.Register(() => FfmpegMediaService.Kill(process));
-            var errors = ReadErrorsAsync(process.StandardError);
+            var errors = child.Errors;
             var progress = ReadProgressAsync(process.StandardOutput, job, token);
 
             await process.WaitForExitAsync(token);
@@ -335,8 +334,7 @@ internal sealed class ProxyMediaService : IDisposable
         }
         finally
         {
-            FfmpegMediaService.Kill(process);
-            process?.Dispose();
+            child?.Dispose();
             TryDelete(staging);
         }
     }
@@ -354,18 +352,6 @@ internal sealed class ProxyMediaService : IDisposable
                 ? Math.Clamp(time.TotalSeconds / job.Duration, 0, .99) : 0;
             Notify(new ProxyUpdate(job.Name, ProxyState.Building, percent));
         }
-    }
-
-    private static async Task<string> ReadErrorsAsync(StreamReader stream)
-    {
-        var tail = new Queue<string>();
-        string? line;
-        while ((line = await stream.ReadLineAsync()) is not null)
-        {
-            if (tail.Count == 12) tail.Dequeue();
-            tail.Enqueue(line);
-        }
-        return string.Join(Environment.NewLine, tail);
     }
 
     private static string? Fingerprint(string source)

@@ -278,14 +278,8 @@ internal static class MediaIngestService
                 RedirectStandardOutput=true,RedirectStandardError=true
             };
             foreach(var arg in args)psi.ArgumentList.Add(arg);
-            using var process=Process.Start(psi) ??
-                throw new IOException("Unable to start FFmpeg for conforming.");
-            using var reg=token.Register(()=>
-            {
-                try{if(!process.HasExited)process.Kill(entireProcessTree:true);}
-                catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
-            });
-            var errors=process.StandardError.ReadToEndAsync(token);
+            using var child=ChildProcess.Start(psi,"FFmpeg for conforming",token);
+            var process=child.Process;
             while(await process.StandardOutput.ReadLineAsync(token) is { } line)
             {
                 if(!line.StartsWith("out_time_us=",StringComparison.Ordinal))continue;
@@ -296,7 +290,7 @@ internal static class MediaIngestService
                     "Conforming "+original.Name));
             }
             await process.WaitForExitAsync(token);
-            var error=await errors;
+            var error=await child.Errors;
             token.ThrowIfCancellationRequested();
             if(process.ExitCode!=0)
                 throw new InvalidDataException("FFmpeg conform failed: "+
@@ -402,18 +396,12 @@ internal static class MediaIngestService
             RedirectStandardOutput=true,RedirectStandardError=true
         };
         foreach(var arg in args)psi.ArgumentList.Add(arg);
-        using var process=Process.Start(psi) ??
-            throw new IOException("Failed to start ffprobe.");
-        using var reg=token.Register(()=>
-        {
-            try{if(!process.HasExited)process.Kill(entireProcessTree:true);}
-            catch(InvalidOperationException){}catch(System.ComponentModel.Win32Exception){}
-        });
+        using var child=ChildProcess.Start(psi,"ffprobe",token);
+        var process=child.Process;
         var stdout=process.StandardOutput.ReadToEndAsync(token);
-        var stderr=process.StandardError.ReadToEndAsync(token);
         await process.WaitForExitAsync(token);
         var value=await stdout;
-        var errors=await stderr;
+        var errors=await child.Errors;
         token.ThrowIfCancellationRequested();
         if(process.ExitCode!=0)
             throw new IOException("ffprobe inspection failed: "+

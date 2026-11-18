@@ -190,40 +190,34 @@ internal static class VideoStabilizationService
         };
         foreach (var argument in arguments)
             info.ArgumentList.Add(argument);
-        using var process = Process.Start(info) ??
-            throw new InvalidOperationException("Unable to launch FFmpeg for stabilisation.");
+        using var child = ChildProcess.Start(info, "FFmpeg for stabilisation", token);
+        var process = child.Process;
         try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
         catch (Exception ex) when (ex is InvalidOperationException
             or Win32Exception) { }
-        using var cancellation = token.Register(() =>
-            FfmpegMediaService.Kill(process));
-        try
+        var errorTask = child.Errors;
+        while (await process.StandardOutput.ReadLineAsync(token) is { } line)
         {
-            var errorTask = process.StandardError.ReadToEndAsync(token);
-            while (await process.StandardOutput.ReadLineAsync(token) is { } line)
+            if (line.StartsWith("out_time_us=", StringComparison.Ordinal) &&
+                long.TryParse(line.AsSpan("out_time_us=".Length),
+                    NumberStyles.Integer, CultureInfo.InvariantCulture,
+                    out var microseconds) && durationSeconds > .01)
             {
-                if (line.StartsWith("out_time_us=", StringComparison.Ordinal) &&
-                    long.TryParse(line.AsSpan("out_time_us=".Length),
-                        NumberStyles.Integer, CultureInfo.InvariantCulture,
-                        out var microseconds) && durationSeconds > .01)
-                {
-                    var portion = Math.Clamp(
-                        microseconds / (durationSeconds * 1_000_000), 0, 1);
-                    progress?.Report(new StabilizationProgress(
-                        Math.Min(.999, start + share * portion),
-                        start < .1 ? "Analysing motion…" :
-                            "Applying smoothed motion and cropping…"));
-                }
+                var portion = Math.Clamp(
+                    microseconds / (durationSeconds * 1_000_000), 0, 1);
+                progress?.Report(new StabilizationProgress(
+                    Math.Min(.999, start + share * portion),
+                    start < .1 ? "Analysing motion…" :
+                        "Applying smoothed motion and cropping…"));
             }
-            await process.WaitForExitAsync(token);
-            var errors = await errorTask;
-            token.ThrowIfCancellationRequested();
-            if (process.ExitCode != 0)
-                throw new InvalidOperationException(
-                    "FFmpeg stabilisation failed: " +
-                    (errors.Length > 1200 ? errors[^1200..] : errors).Trim());
         }
-        finally { FfmpegMediaService.Kill(process); }
+        await process.WaitForExitAsync(token);
+        var errors = await errorTask;
+        token.ThrowIfCancellationRequested();
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException(
+                "FFmpeg stabilisation failed: " +
+                (errors.Length > 1200 ? errors[^1200..] : errors).Trim());
     }
 
     private static void Prune(string keep)

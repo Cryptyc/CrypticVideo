@@ -78,14 +78,12 @@ internal static class ProfessionalRenderService
         };
         info.ArgumentList.Add("-hide_banner");
         info.ArgumentList.Add("-encoders");
-        using var process = Process.Start(info) ??
-            throw new InvalidOperationException("Could not start FFmpeg encoder discovery.");
-        using var registration = token.Register(() => FfmpegMediaService.Kill(process));
+        using var child = ChildProcess.Start(info, "FFmpeg encoder discovery", token);
+        var process = child.Process;
         var standard = process.StandardOutput.ReadToEndAsync(token);
-        var error = process.StandardError.ReadToEndAsync(token);
         await process.WaitForExitAsync(token);
         var listing = await standard;
-        var detail = await error;
+        var detail = await child.Errors;
         if (process.ExitCode != 0)
             throw new InvalidOperationException("Cannot query FFmpeg encoders: " + detail);
         if (!listing.Split('\n').Any(line =>
@@ -165,16 +163,15 @@ internal static class ProfessionalRenderService
                     firstPass ? "Analysing video (pass 1 of 2)…" :
                     $"Encoding {Label(settings.Format)}" +
                     (settings.TwoPass ? " (pass 2 of 2)…" : "…")));
-                using var process = Process.Start(info) ??
-                    throw new InvalidOperationException("Cannot launch FFmpeg renderer.");
+                using var child = ChildProcess.Start(info, "the FFmpeg renderer", token);
+                var process = child.Process;
                 if (background)
                 {
                     try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
                     catch (Exception ex) when (ex is InvalidOperationException or
                         System.ComponentModel.Win32Exception or PlatformNotSupportedException) { }
                 }
-                using var registration = token.Register(() => FfmpegMediaService.Kill(process));
-                var errors = DrainErrorsAsync(process.StandardError);
+                var errors = child.Errors;
                 var updates = ReadProgressAsync(process.StandardOutput,
                     sequence.DurationSeconds, progress, pass, totalPasses);
                 try
@@ -344,18 +341,6 @@ internal static class ProfessionalRenderService
             Add("-y", output);
         }
         return info;
-    }
-
-    private static async Task<string> DrainErrorsAsync(StreamReader reader)
-    {
-        var lines = new Queue<string>();
-        string? line;
-        while ((line = await reader.ReadLineAsync()) is not null)
-        {
-            if (lines.Count >= 32) lines.Dequeue();
-            lines.Enqueue(line);
-        }
-        return string.Join(Environment.NewLine, lines);
     }
 
     private static async Task ReadProgressAsync(StreamReader reader,

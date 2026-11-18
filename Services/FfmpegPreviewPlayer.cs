@@ -150,7 +150,8 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
                         source, remaining, singleFrame: false,
                         effects: effects, backend: backend, animation: attemptAnimation);
                     if (!SetVideo(process, generation)) return;
-                    errors = process.StandardError.ReadToEndAsync();
+                    errors = ChildProcess.ReadTailAsync(process.StandardError,
+                        ChildProcess.ErrorTailChars);
 
                     while (!token.IsCancellationRequested)
                     {
@@ -287,7 +288,8 @@ internal sealed class FfmpegPreviewPlayer : IDisposable
         {
             process = FfmpegMediaService.StartAudio(path, sourcePosition, length,
                 volumeDb, animation);
-            _ = process.StandardError.ReadToEndAsync();
+            // Drain errors so a full pipe cannot stall audio; failures are not shown here.
+            _ = ChildProcess.ReadTailAsync(process.StandardError, ChildProcess.ErrorTailChars);
             output = new WaveOutEvent { DesiredLatency = 120, NumberOfBuffers = 3 };
             var format = new WaveFormat(48000, 16, 2);
             var buffer = new BufferedWaveProvider(format)

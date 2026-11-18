@@ -269,8 +269,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             }) info.ArgumentList.Add(arg);
         }
 
-        return Process.Start(info) ??
-            throw new InvalidOperationException("Could not launch FFmpeg timeline compositor.");
+        return ChildProcess.StartTracked(info, "the FFmpeg timeline compositor");
     }
 
     /// <summary>
@@ -294,8 +293,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             maxFrames.ToString(CultureInfo.InvariantCulture),
             "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1" })
             info.ArgumentList.Add(arg);
-        return Process.Start(info) ??
-            throw new InvalidOperationException("Could not decode cached preview frames.");
+        return ChildProcess.StartTracked(info, "the cached preview decoder");
     }
 
     private async Task<int> ProduceCachedFramesAsync(

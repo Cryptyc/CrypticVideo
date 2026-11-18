@@ -447,12 +447,10 @@ internal static class ProjectArchiveService
             RedirectStandardError = true
         };
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
-        using var process = Process.Start(info) ??
-            throw new IOException("Failed to start FFmpeg for project consolidation.");
-        using var registration = token.Register(() => FfmpegMediaService.Kill(process));
-        var stderr = process.StandardError.ReadToEndAsync(token);
+        using var child = ChildProcess.Start(info, "FFmpeg for project consolidation", token);
+        var process = child.Process;
         await process.WaitForExitAsync(token);
-        var errors = await stderr;
+        var errors = await child.Errors;
         token.ThrowIfCancellationRequested();
         if (process.ExitCode != 0)
             throw new InvalidDataException("FFmpeg consolidation failed: " +

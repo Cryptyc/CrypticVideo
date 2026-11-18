@@ -129,7 +129,7 @@ internal static class ExportProfiles
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(15));
         var token = timeout.Token;
-        Process? process = null;
+        ChildProcess? child = null;
         try
         {
             var info = new ProcessStartInfo
@@ -149,12 +149,10 @@ internal static class ExportProfiles
                 "-f", "null", "-"
             })
                 info.ArgumentList.Add(arg);
-            process = Process.Start(info) ??
-                throw new InvalidOperationException("FFmpeg encoder probe could not start.");
-            using var kill = token.Register(() => FfmpegMediaService.Kill(process));
-            var errors = process.StandardError.ReadToEndAsync(token);
+            child = ChildProcess.Start(info, "FFmpeg encoder probe", token);
+            var process = child.Process;
             await process.WaitForExitAsync(token);
-            var detail = (await errors).Trim();
+            var detail = (await child.Errors).Trim();
             return process.ExitCode == 0
                 ? (true, "")
                 : (false, string.IsNullOrWhiteSpace(detail)
@@ -171,8 +169,7 @@ internal static class ExportProfiles
         }
         finally
         {
-            FfmpegMediaService.Kill(process);
-            process?.Dispose();
+            child?.Dispose();
         }
     }
 }

@@ -54,24 +54,16 @@ internal static class TimelineMediaDecoder
         })
             info.ArgumentList.Add(arg);
 
-        using var process = Process.Start(info) ??
-            throw new InvalidOperationException("FFmpeg thumbnail decoder failed to start.");
-        using var cancel = token.Register(() => FfmpegMediaService.Kill(process));
-        var errors = process.StandardError.ReadToEndAsync();
-        try
-        {
-            var frame = new byte[ThumbnailFrameBytes];
-            await process.StandardOutput.BaseStream.ReadExactlyAsync(frame, token);
-            await process.WaitForExitAsync(token);
-            if (process.ExitCode != 0)
-                throw new InvalidOperationException(
-                    $"FFmpeg thumbnail decode failed: {(await errors).Trim()}");
-            return frame;
-        }
-        finally
-        {
-            FfmpegMediaService.Kill(process);
-        }
+        using var child = ChildProcess.Start(info, "the FFmpeg thumbnail decoder", token);
+        var process = child.Process;
+        var errors = child.Errors;
+        var frame = new byte[ThumbnailFrameBytes];
+        await process.StandardOutput.BaseStream.ReadExactlyAsync(frame, token);
+        await process.WaitForExitAsync(token);
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException(
+                $"FFmpeg thumbnail decode failed: {(await errors).Trim()}");
+        return frame;
     }
 
     public static async Task<byte[][]> ReadVideoChunkAsync(
@@ -103,33 +95,26 @@ internal static class TimelineMediaDecoder
         })
             info.ArgumentList.Add(arg);
 
-        using var process = Process.Start(info) ??
-            throw new InvalidOperationException("FFmpeg thumbnail decoder failed to start.");
-        var errors = process.StandardError.ReadToEndAsync();
-        try
+        using var child = ChildProcess.Start(info, "the FFmpeg thumbnail decoder", token);
+        var process = child.Process;
+        var errors = child.Errors;
+        var frames = new List<byte[]>(ThumbnailsPerChunk);
+        while (frames.Count < ThumbnailsPerChunk)
         {
-            var frames = new List<byte[]>(ThumbnailsPerChunk);
-            while (frames.Count < ThumbnailsPerChunk)
+            var pixels = new byte[ThumbnailFrameBytes];
+            try
             {
-                var pixels = new byte[ThumbnailFrameBytes];
-                try
-                {
-                    await process.StandardOutput.BaseStream.ReadExactlyAsync(pixels, token);
-                    frames.Add(pixels);
-                }
-                catch (EndOfStreamException) { break; } // Short source near end.
+                await process.StandardOutput.BaseStream.ReadExactlyAsync(pixels, token);
+                frames.Add(pixels);
             }
+            catch (EndOfStreamException) { break; } // Short source near end.
+        }
 
-            await process.WaitForExitAsync(token);
-            if (process.ExitCode != 0)
-                throw new InvalidOperationException(
-                    $"FFmpeg thumbnail decode failed: {(await errors).Trim()}");
-            return frames.ToArray();
-        }
-        finally
-        {
-            FfmpegMediaService.Kill(process);
-        }
+        await process.WaitForExitAsync(token);
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException(
+                $"FFmpeg thumbnail decode failed: {(await errors).Trim()}");
+        return frames.ToArray();
     }
 
     public static async Task<float[]> ReadAudioChunkAsync(
@@ -147,59 +132,52 @@ internal static class TimelineMediaDecoder
         })
             info.ArgumentList.Add(arg);
 
-        using var process = Process.Start(info) ??
-            throw new InvalidOperationException("FFmpeg waveform decoder failed to start.");
-        var errors = process.StandardError.ReadToEndAsync();
-        try
+        using var child = ChildProcess.Start(info, "the FFmpeg waveform decoder", token);
+        var process = child.Process;
+        var errors = child.Errors;
+        var peaks = new float[PeaksPerChunk];
+        var pcm = new byte[16384];
+        var bucket = 0;
+        var samplesInBucket = 0;
+        var maximum = 0;
+        var haveByte = false;
+        byte low = 0;
+
+        // Drain stdout through EOF even after collecting the expected
+        // number of peaks, otherwise FFmpeg could block on a full pipe
+        // when a codec emits trailing/padded PCM.
+        while (true)
         {
-            var peaks = new float[PeaksPerChunk];
-            var pcm = new byte[16384];
-            var bucket = 0;
-            var samplesInBucket = 0;
-            var maximum = 0;
-            var haveByte = false;
-            byte low = 0;
-
-            // Drain stdout through EOF even after collecting the expected
-            // number of peaks, otherwise FFmpeg could block on a full pipe
-            // when a codec emits trailing/padded PCM.
-            while (true)
+            var count = await process.StandardOutput.BaseStream.ReadAsync(pcm, token);
+            if (count == 0) break;
+            for (var i = 0; i < count && bucket < peaks.Length; i++)
             {
-                var count = await process.StandardOutput.BaseStream.ReadAsync(pcm, token);
-                if (count == 0) break;
-                for (var i = 0; i < count && bucket < peaks.Length; i++)
+                if (!haveByte)
                 {
-                    if (!haveByte)
-                    {
-                        low = pcm[i];
-                        haveByte = true;
-                        continue;
-                    }
+                    low = pcm[i];
+                    haveByte = true;
+                    continue;
+                }
 
-                    var sample = unchecked((short)(low | (pcm[i] << 8)));
-                    var amplitude = Math.Abs((int)sample);
-                    haveByte = false;
-                    if (amplitude > maximum) maximum = amplitude;
-                    if (++samplesInBucket == SamplesPerPeak)
-                    {
-                        peaks[bucket++] = Math.Min(1f, maximum / 32768f);
-                        maximum = samplesInBucket = 0;
-                    }
+                var sample = unchecked((short)(low | (pcm[i] << 8)));
+                var amplitude = Math.Abs((int)sample);
+                haveByte = false;
+                if (amplitude > maximum) maximum = amplitude;
+                if (++samplesInBucket == SamplesPerPeak)
+                {
+                    peaks[bucket++] = Math.Min(1f, maximum / 32768f);
+                    maximum = samplesInBucket = 0;
                 }
             }
+        }
 
-            if (bucket < peaks.Length && samplesInBucket > 0)
-                peaks[bucket] = Math.Min(1f, maximum / 32768f);
-            await process.WaitForExitAsync(token);
-            if (process.ExitCode != 0)
-                throw new InvalidOperationException(
-                    $"FFmpeg waveform decode failed: {(await errors).Trim()}");
-            return peaks;
-        }
-        finally
-        {
-            FfmpegMediaService.Kill(process);
-        }
+        if (bucket < peaks.Length && samplesInBucket > 0)
+            peaks[bucket] = Math.Min(1f, maximum / 32768f);
+        await process.WaitForExitAsync(token);
+        if (process.ExitCode != 0)
+            throw new InvalidOperationException(
+                $"FFmpeg waveform decode failed: {(await errors).Trim()}");
+        return peaks;
     }
 
     private static ProcessStartInfo NewStartInfo() => new()

@@ -3526,6 +3526,28 @@ cancellation is silent, and fatal errors still propagate. In normal use,
 check that the editor starts, saves and closes as before, and that
 `editor.log` stays free of unexpected entries.
 
+### FFmpeg never outlives the editor
+
+Every FFmpeg and ffprobe the editor starts (export, proxies, preview,
+background cache, thumbnails, waveforms, tracking, stabilisation, analysis,
+ingest, archiving, transcription) now goes through one runner,
+`Services/ChildProcess.cs`:
+
+- Each process joins a Windows job object that closes with the editor. If
+  CrypticVideo crashes, is killed in Task Manager or exits normally, Windows
+  ends any FFmpeg still running. Leftover ffmpeg.exe processes no longer
+  keep using CPU or hold cache, proxy or export files locked.
+- Cancelling an operation stops its FFmpeg. Cancelling a media import
+  previously stopped waiting for ffprobe but left it running.
+- FFmpeg's error output is always read while it runs, so a chatty process
+  cannot stall, and only the last 32 KB is kept for error messages. Analysis
+  steps that parse FFmpeg's log (dialogue cleanup) keep all of it.
+- Error messages quote FFmpeg's own last lines, as before.
+
+Manual check: start a long export or proxy build, then end CrypticVideo
+from Task Manager. Within a second or two no ffmpeg.exe remains in the
+Details tab.
+
 ## Project Consolidation & Archiving
 
 Choose **File → Collect Project Files & Archive…** to create a portable copy of
