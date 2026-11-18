@@ -148,6 +148,12 @@ internal static partial class ProjectFileService
         (seq.LockedTracks, seq.AudioTracks, seq.MasterAudio) = RepairTrackLayout(version,
             seq.Tracks, seq.LockedTracks, seq.AudioTracks, seq.MasterAudio, Note);
         seq.Markers = RepairMarkers(seq.Markers, Note);
+        if (version >= 23 && seq.BeatGrid is { } beatGrid &&
+            !MusicBeatGrid.IsValid(beatGrid))
+        {
+            seq.BeatGrid = null;
+            Note("its invalid music beat analysis was removed; the audio clip can be analysed again");
+        }
         if (version >= 19) RepairReview(seq, Note);
         if (version >= 12) RepairMulticam(seq, media, Note);
     }
