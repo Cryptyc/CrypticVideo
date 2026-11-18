@@ -21,6 +21,9 @@ public partial class MainWindow
     private CancellationTokenSource? _beatAnalysisCancellation;
     private Button? _beatSnapButton;
 
+    private void ToggleBeatSnap_Click(object? sender, RoutedEventArgs e) =>
+        ToggleBeatSnap();
+
     private void ToggleBeatSnap()
     {
         Timeline.SnapToBeats = !Timeline.SnapToBeats;
