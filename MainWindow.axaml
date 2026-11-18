@@ -48,6 +48,7 @@
       <MenuItem Header="Dialogue Cleanup…" Click="DialogueCleanup_Click"/>
               <MenuItem Header="Add Adjustment Layer…" Click="AddAdjustmentLayer_Click"/>
               <MenuItem Header="Effect Presets…" Click="EffectPresets_Click"/>
+              <MenuItem Header="Automatic Colour Match…" Click="MatchColours_Click"/>
               <MenuItem Header="Professional Transition Library…" Click="OpenTransitionLibrary_Click"/>
               <MenuItem Header="Split at playhead" Click="Split_Click"/>
               <MenuItem Header="Delete selected" Click="Delete_Click"/>

@@ -20,6 +20,7 @@ internal static class EditingShortcuts
         new Command("Copy", "Copy clips", "Ctrl+C"),
         new Command("Paste", "Paste clips", "Ctrl+V"),
         new Command("CopyAttributes", "Copy clip attributes", "Ctrl+Shift+C"),
+        new Command("MatchColours", "Automatically match clip colours", "Ctrl+Alt+Shift+C"),
         new Command("PasteAttributes", "Paste selected clip attributes", "Ctrl+Shift+V"),
         new Command("BatchEffects", "Batch edit effects on selected clips", "Ctrl+Alt+B"),
         new Command("SourceRecord", "Open Source / Record monitor", "Ctrl+Alt+I"),

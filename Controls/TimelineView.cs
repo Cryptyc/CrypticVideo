@@ -1098,6 +1098,9 @@ public partial class TimelineView : Control
             // not disable them merely because the clicked clip is locked.
             Add("Paste attributes to selected clips…", "PasteAttributes");
             Add("Batch edit effects on selected clips…", "BatchEffects");
+            if (!clip.IsAudio && clip.Title is null &&
+                !clip.IsAdjustmentLayer && !string.IsNullOrEmpty(clip.MediaId))
+                Add("Automatic colour match…", "MatchColours");
             Add("Delete selected clips", "Delete", writable);
             Add("Ripple delete", "RippleDelete", writable);
             Add("Link selected clips", "Link", writable);

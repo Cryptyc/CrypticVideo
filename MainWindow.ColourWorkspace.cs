@@ -55,6 +55,17 @@ public partial class MainWindow
             Foreground = Brush.Parse("#B5C7DF"), FontSize = 11
         };
         body.Children.Add(_workspaceGradeHint);
+        var autoMatch = new Button
+        {
+            Content = "Match colours to reference clip…",
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        ToolTip.SetTip(autoMatch,
+            "Analyse several frames from two or more Rec.709 clips, then " +
+            "match exposure, contrast, saturation and white balance. " +
+            "Selected clips are updated together in one undo step.");
+        autoMatch.Click += MatchColours_Click;
+        body.Children.Add(autoMatch);
         body.Children.Add(BuildHdrColourPanel());
 
         var look = new ComboBox { ItemsSource = Enum.GetNames<ColorLook>(), MinWidth = 128 };

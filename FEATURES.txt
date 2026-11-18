@@ -5676,3 +5676,85 @@ linked group as before.
 
 No changes to project-file format, GPU-native rendering architecture,
 GitHub Actions, CI or automated build checks.
+
+
+## Automatic Colour Matching Between Clips
+
+The Colour workspace now has **Match colours to reference clip…**.
+It is also available from **Edit > Automatic Colour Match…**, the timeline
+right-click menu on a footage clip, and the configurable
+**Ctrl+Alt+Shift+C** shortcut.
+
+### Workflow
+
+1. Select one or more video/still-image clips to change. When selecting
+   several clips, the primary selected clip is suggested as the reference
+   (and will not itself be changed).
+2. Open **Match colours to reference clip…**, choose a reference footage
+   clip from the current sequence, then pick which components to match:
+   **exposure**, **contrast**, **saturation**, **temperature/tint**.
+3. Adjust the strength slider (75% by default) and choose
+   **Analyse and match**. Progress shows the reference and each target.
+4. All successful target grades are committed as **one undo/redo step**.
+   Use Ctrl+Z to revert the whole operation. For A/B comparison,
+   capture A in the viewer before matching and use Compare after.
+
+### How the match works
+
+- Decodes three spread-out frames from reference and target (one frame for
+  still images) using the existing bundled FFmpeg software decoder.
+  Samples are taken from each clip's retimed source position.
+- Analyses the picture area, excluding letterbox/pillarbox bars and a small
+  border. A robust luma histogram (10th/50th/90th percentiles), image
+  chroma and neutral-pixel red/blue and green casts estimate modest
+  exposure, contrast, saturation, temperature and tint changes.
+- Samples **existing** base-grade and stack-filter appearance; amount
+  animation is evaluated at each sampled clip time.
+- Edits only the target's **non-destructive ColorGrade primary controls**.
+  Curves, wheels, LUTs, existing stacked filters, titles, keyframes,
+  masks, clip in/out, source media, soundtrack and clip positions are
+  preserved. Matching never writes into original source files.
+- Uses bounded changes, a strength slider and enabled-component switches
+  to avoid extreme automatic corrections. Rejects nearly uniform or
+  unusable frames rather than guessing. Samples have bounded decode time.
+- Runs cancellably; analysis completes before any edits are committed.
+  A project/sequence/revision change invalidates results. Incompatible,
+  offline and locked clips are skipped and reported individually.
+
+### Scope and limitations
+
+- **Rec.709 SDR only**. HDR/PQ/HLG sources and HDR project working
+  spaces are deliberately not treated as SDR colour data. They require
+  a colour-managed HDR matching implementation.
+- This is a statistical starting point, not a shot-for-shot calibrated
+  colour transform. Different scene contents and lighting may need a
+  manual adjustment after matching.
+- Only direct media footage and imported stills are sampled. Titles,
+  adjustment layers, audio and nested-sequence composites cannot be
+  colour-match targets/references.
+- Existing FFmpeg preview/export grading paths render the same updated
+  ColorGrade values; project file format is unchanged.
+
+### Manual Windows validation checklist (no CI)
+
+1. Create two SDR video clips with noticeably different brightness
+   and colour temperature; select the target, choose the reference and
+   apply 75% match. Check inspector primary sliders and viewer output.
+2. Select three targets on unlocked tracks and one on a locked track;
+   ensure only compatible unlocked clips change. Undo and redo **once**.
+3. Test reference-first multi-selection and single-target selection,
+   changing the reference dropdown. The reference clip must never change.
+4. Repeat with a 9:16 source, a still image and a time-remapped clip.
+   Ensure samples exclude letterbox bars and remain valid.
+5. Add colour curves, wheels and a .cube LUT to the target, plus stacked
+   animated filters; match and confirm those settings remain intact.
+6. Cancel midway through a many-clip batch; confirm none of the targets
+   changed. Edit the sequence while analysis is running; results must be
+   discarded rather than applying to stale clips.
+7. Try a missing media file, a black/uniform source, an HDR-tagged
+   source, an HDR working space, a title, and a nested sequence.
+   The UI must skip/reject them without changing project data.
+8. Save, reopen, export and compare reference/target frames. Validate
+   the corrections survive persistence and undo history remains coherent.
+
+No new CI, automated build checks or GPU-native renderer changes.
