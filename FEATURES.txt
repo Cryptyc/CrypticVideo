@@ -5373,3 +5373,55 @@ the editor updating their display from an actual user adjustment.
 
 As with other Windows-only UI fixes, these checks should be run locally
 in the Avalonia application before merging the PR.
+
+
+## Search effects by name (Effects Browser and Clip Effects)
+
+The main **Effects Browser** displays a prominent search field with a
+matching-result count and Clear action. Typing filters effects instantly
+by case-insensitive name (also matching their category/description);
+Escape or Clear returns the full catalogue. Drag-to-timeline and
+double-click-to-add still work on the filtered cards.
+
+The **Clip Effects** inspector also has a **Find an effect** search
+field above its existing Show selector.
+
+- Entering a name such as `Blur`, `Rotation`, `Zoom`, `Exposure`,
+  `Mask`, or `Transition` shows relevant sections and applied
+  effects on the selected clip.
+- Matching sections expand automatically so settings are visible.
+  Clearing the search restores the prior collapsed/expanded states
+  and the previous Show filter.
+- Within the Effect Stack, search filters existing effect instances
+  by their name *and* limits the Add filter dropdown to matching
+  compatible effects. A numeric match count distinguishes displayed
+  from total stack instances.
+- Search is case-insensitive, trims outer whitespace, reports empty
+  results, and remains usable across clip-selection changes.
+- Filtering changes only on-screen controls; it does not reorder,
+  disable, remove, or modify effect values, keyframes, undo history,
+  project files, rendering or audio. The existing drag and edit
+  actions operate on the original effect IDs and positions.
+
+### Windows search regression checklist
+
+1. Search for `blur` in Effects Browser and confirm only matching
+   names/categories/descriptions appear; Clear and Escape restore
+   the catalogue, and drag/double-click still apply effects.
+2. Add Blur, Contrast and Saturation to a clip. Search `contrast`
+   in Clip Effects; only matching effect rows appear, with their
+   original numbering. Change/bypass one, then clear the search
+   and verify the whole stack and processing order are unchanged.
+3. Search `rotation`, `zoom`, `opacity`, `mask`, `title`,
+   `volume`, `keyframe` and a nonsense term across compatible
+   video, audio, title and adjustment-layer selections.
+4. While Show is set to Audio, search `zoom`. The transform
+   section should appear; clearing returns to Audio. Check
+   previously collapsed sections return to their prior state.
+5. Switch between clips with different effects while filtering,
+   then undo/redo edits. Confirm the search remains a view-only
+   filter and causes no unexpected edits or lost keyframes.
+6. Test on a narrow dock and detached Clip Effects window and
+   verify both search fields and Clear actions remain accessible.
+
+No CI or build checks are added.
