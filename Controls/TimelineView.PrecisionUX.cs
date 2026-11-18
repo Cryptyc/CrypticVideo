@@ -13,6 +13,7 @@ public partial class TimelineView
 {
     public bool SnapToClipEdges { get; set; } = true;
     public bool SnapToMarkers { get; set; } = true;
+    public bool SnapToBeats { get; set; } = true;
     public bool SnapToPlayhead { get; set; } = true;
     public int SnapStrengthPixels { get; set; } = 9;
     private string _snapGuideLabel = "";
@@ -26,7 +27,7 @@ public partial class TimelineView
             excluded, Pps, otherEdge,
             enabled && SnappingEnabled,
             includePlayhead && SnapToPlayhead,
-            SnapToClipEdges, SnapToMarkers, SnapStrengthPixels);
+            SnapToClipEdges, SnapToMarkers, SnapStrengthPixels, SnapToBeats);
         _snapGuideTime=result.Target;
         _snapGuideLabel=result.Kind;
         return result.Time;
