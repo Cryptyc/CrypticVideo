@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using CrypticVideo.Inspector;
 using CrypticVideo.Models;
 
 namespace CrypticVideo;
@@ -11,7 +12,7 @@ namespace CrypticVideo;
 /// </summary>
 public partial class MainWindow
 {
-    private readonly Dictionary<string, (Slider Slider, TextBox Entry)> _gradeControls = new();
+    private readonly Dictionary<string, EffectSlider> _gradeControls = new();
     private ComboBox? _colorLookPicker;
     private CheckBox? _colorGradeEnabled;
 
@@ -125,14 +126,15 @@ public partial class MainWindow
         double maximum, double neutral, string unit,
         Func<ColorGrade, double, ColorGrade> update)
     {
-        panel.Children.Add(BuildEffectControl(label, minimum, maximum, neutral, unit,
+        var slider = BuildEffectControl(label, minimum, maximum, neutral, unit,
             (clip, value) =>
             {
                 // The record is immutable; changing one control doesn't
                 // discard other values or modify linked audio clips.
                 clip.Grade = update(clip.Grade, value) with { Look = ColorLook.Custom };
-            }, out var slider, out var entry));
-        _gradeControls.Add(label, (slider, entry));
+            });
+        panel.Children.Add(slider);
+        _gradeControls.Add(label, slider);
     }
 
     private void SyncColorGradeControls(TimelineClip? clip)
@@ -144,7 +146,7 @@ public partial class MainWindow
             _colorLookPicker.SelectedIndex = (int)grade.Look;
         if (_colorGradeEnabled is not null)
             _colorGradeEnabled.IsChecked = grade.Enabled;
-        foreach (var (name, controls) in _gradeControls)
+        foreach (var (name, slider) in _gradeControls)
         {
             var value = name switch
             {
@@ -159,7 +161,7 @@ public partial class MainWindow
                 "Highlights" => grade.Highlights,
                 _ => 0
             };
-            SetEffectValue(controls.Slider, controls.Entry, value);
+            slider.Show(value);
         }
     }
 }

@@ -1,0 +1,45 @@
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Inspector;
+
+/// <summary>
+/// What the clip inspector needs from the editor. The inspector reads the
+/// selected clip and project, and makes every change through these calls so
+/// edits land in the editor's undo history and refresh the preview, exactly
+/// as edits made anywhere else do.
+/// </summary>
+internal interface IClipEditHost
+{
+    EditorProject Project { get; }
+    TimelineClip? SelectedClip { get; }
+
+    /// <summary>
+    /// True while the editor copies model values into the controls. Control
+    /// changes during that time are not user edits and must be ignored.
+    /// </summary>
+    bool IsSyncing { get; }
+
+    /// <summary>Start one undo step (pickers, buttons).</summary>
+    void BeginEdit();
+
+    /// <summary>Start or extend an undo step that coalesces a slider drag.</summary>
+    void BeginEffectEdit();
+
+    void CommitEdit();
+    void MarkDirty();
+
+    /// <summary>A clip's effect values changed: redraw graphs and refresh the preview.</summary>
+    void ClipChanged(TimelineClip clip);
+
+    /// <summary>A drag in progress changed a clip without a new revision: drop cached stills too.</summary>
+    void ClipChangedLive(TimelineClip clip);
+
+    /// <summary>Re-read every inspector section from the model.</summary>
+    void RefreshInspector();
+
+    void SetStatus(string message);
+    void SeekTo(double seconds);
+
+    /// <summary>The animated property shown in the inspector changed; the timeline shows the same lane.</summary>
+    void KeyframePropertyChanged(ClipKeyframeProperty property);
+}

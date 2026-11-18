@@ -1,0 +1,262 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Layout;
+using Avalonia.Media;
+using CrypticVideo.Controls;
+using CrypticVideo.Models;
+using CrypticVideo.Services;
+
+namespace CrypticVideo.Inspector;
+
+/// <summary>
+/// The inspector's ANIMATION KEYFRAMES section: which property is animated,
+/// add/remove/jump at the playhead, the curve graph, easing for the key at
+/// the playhead and a list of keys.
+/// </summary>
+internal sealed class KeyframePanel : UserControl
+{
+    private static readonly string[] PropertyNames =
+    {
+        "Rotation", "Zoom", "Position X", "Position Y",
+        "Volume", "Adjustment strength"
+    };
+
+    private readonly IClipEditHost _host;
+    private readonly ComboBox _propertyPicker;
+    private readonly Button _previous, _add, _remove, _next;
+    private readonly KeyframeCurveEditor _curve;
+    private readonly ComboBox _easingPicker;
+    private readonly TextBlock _list;
+    private bool _syncingEasing;
+
+    public KeyframePanel(IClipEditHost host)
+    {
+        _host = host;
+        _curve = new KeyframeCurveEditor();
+        var panel = new StackPanel { Spacing = 7 };
+        panel.Children.Add(InspectorUi.SectionTitle("ANIMATION KEYFRAMES"));
+        _propertyPicker = new ComboBox
+        {
+            ItemsSource = PropertyNames,
+            SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        _propertyPicker.SelectionChanged += (_, _) =>
+        {
+            var clip = _host.SelectedClip;
+            RefreshList(clip);
+            RefreshEasing(clip);
+            _curve.Property = ActiveProperty;
+            _curve.InvalidateVisual();
+            _host.KeyframePropertyChanged(ActiveProperty);
+        };
+        panel.Children.Add(_propertyPicker);
+
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
+        _previous = new Button { Content = "◀", Padding = new Thickness(9, 4) };
+        _previous.Click += (_, _) => Jump(-1);
+        _add = new Button { Content = "◆ Add / replace", Padding = new Thickness(7, 4) };
+        _add.Click += (_, _) => AddAtPlayhead();
+        _remove = new Button { Content = "Remove", Padding = new Thickness(7, 4) };
+        _remove.Click += (_, _) => RemoveAtPlayhead();
+        _next = new Button { Content = "▶", Padding = new Thickness(9, 4) };
+        _next.Click += (_, _) => Jump(1);
+        buttons.Children.Add(_previous);
+        buttons.Children.Add(_add);
+        buttons.Children.Add(_remove);
+        buttons.Children.Add(_next);
+        panel.Children.Add(buttons);
+
+        _curve.EditStarting += _host.BeginEdit;
+        _curve.Edited += () =>
+        {
+            if (_host.SelectedClip is { } clip) _host.ClipChangedLive(clip);
+        };
+        _curve.EditCompleted += _host.CommitEdit;
+        _curve.SeekRequested += _host.SeekTo;
+        panel.Children.Add(_curve);
+
+        panel.Children.Add(new TextBlock
+        {
+            Text = "Interpolation leaving the keyframe at the playhead",
+            FontSize = 10, Foreground = Brush.Parse("#9DAEC7")
+        });
+        _easingPicker = new ComboBox
+        {
+            ItemsSource = new[] { "Linear", "Ease in", "Ease out", "Ease in + out", "Hold" },
+            SelectedIndex = 0, IsEnabled = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        _easingPicker.SelectionChanged += (_, _) => ApplyEasing();
+        panel.Children.Add(_easingPicker);
+
+        _list = new TextBlock
+        {
+            TextWrapping = TextWrapping.Wrap, FontSize = 10,
+            Foreground = Brush.Parse("#9DAEC7")
+        };
+        panel.Children.Add(_list);
+        Content = panel;
+    }
+
+    /// <summary>The property the buttons, graph, list and timeline lane work on.</summary>
+    public ClipKeyframeProperty ActiveProperty
+    {
+        get => (ClipKeyframeProperty)Math.Clamp(_propertyPicker.SelectedIndex, 0, PropertyNames.Length - 1);
+        set => _propertyPicker.SelectedIndex = (int)value;
+    }
+
+    /// <summary>
+    /// Enable controls for the selection. Adjustment layers only animate
+    /// Adjustment strength, so the property follows the kind of clip; that
+    /// change is a real property switch and updates the timeline lane.
+    /// The heading, graph and help stay readable with nothing selected.
+    /// </summary>
+    public void ShowSelection(TimelineClip? clip, bool unlocked)
+    {
+        _propertyPicker.IsEnabled = clip is not null;
+        if (clip?.IsAdjustmentLayer == true && ActiveProperty != ClipKeyframeProperty.AdjustmentStrength)
+            ActiveProperty = ClipKeyframeProperty.AdjustmentStrength;
+        else if (clip?.IsAdjustmentLayer != true && ActiveProperty == ClipKeyframeProperty.AdjustmentStrength)
+            ActiveProperty = ClipKeyframeProperty.Rotation;
+        _previous.IsEnabled = clip is not null;
+        _next.IsEnabled = clip is not null;
+        _add.IsEnabled = unlocked;
+        _remove.IsEnabled = unlocked;
+        _curve.IsEnabled = clip is null || unlocked;
+    }
+
+    /// <summary>Re-read keys, easing and the graph from the model.</summary>
+    public void Sync(TimelineClip? clip)
+    {
+        RefreshList(clip);
+        RefreshEasing(clip);
+        _curve.EditedClip = clip;
+        _curve.Property = ActiveProperty;
+        _curve.PlayheadTime = _host.Project.PlayheadSeconds;
+        _curve.FrameRate = _host.Project.FrameRate;
+        _curve.InvalidateVisual();
+    }
+
+    public void InvalidateCurve() => _curve.InvalidateVisual();
+
+    public void AddAtPlayhead()
+    {
+        var project = _host.Project;
+        var clip = _host.SelectedClip;
+        if (clip is null || project.PlayheadSeconds < clip.Start ||
+            project.PlayheadSeconds > clip.Start + clip.Duration)
+        {
+            _host.SetStatus("Select a clip and move the playhead inside it to add a keyframe.");
+            return;
+        }
+        var property = ActiveProperty;
+        if (clip.IsAdjustmentLayer !=
+            (property == ClipKeyframeProperty.AdjustmentStrength))
+        {
+            _host.SetStatus("Adjustment layers animate Adjustment strength. " +
+                "Other clips use the ordinary transform or audio keyframes.");
+            return;
+        }
+        var time = EffectSlider.ClipTime(project, clip);
+        var value = clip.EffectValue(property, time);
+        _host.BeginEdit();
+        foreach (var item in WithLinkedVolume(clip, property))
+            item.SetKeyframe(property, time, value);
+        _host.CommitEdit();
+        _host.ClipChanged(clip);
+        _host.SetStatus($"Added {property} keyframe at {time:0.00}s in {clip.Name}.");
+    }
+
+    public void RemoveAtPlayhead()
+    {
+        var clip = _host.SelectedClip;
+        if (clip is null) return;
+        var property = ActiveProperty;
+        var time = EffectSlider.ClipTime(_host.Project, clip);
+        _host.BeginEdit();
+        var changed = false;
+        foreach (var item in WithLinkedVolume(clip, property))
+            changed |= item.RemoveKeyframe(property, time);
+        _host.CommitEdit();
+        if (changed) _host.ClipChanged(clip);
+        _host.SetStatus(changed ? "Keyframe removed." : "No keyframe at this playhead position.");
+    }
+
+    public void Jump(int direction)
+    {
+        var clip = _host.SelectedClip;
+        if (clip is null) return;
+        var property = ActiveProperty;
+        var time = EffectSlider.ClipTime(_host.Project, clip);
+        var frames = clip.Keyframes.Where(k => k.Property == property)
+            .OrderBy(k => k.Time).ToArray();
+        var target = direction < 0
+            ? frames.LastOrDefault(k => k.Time < time - .015)
+            : frames.FirstOrDefault(k => k.Time > time + .015);
+        if (target is not null) _host.SeekTo(clip.Start + target.Time);
+    }
+
+    /// <summary>Volume keys apply to linked audio/video partners together.</summary>
+    private IEnumerable<TimelineClip> WithLinkedVolume(TimelineClip clip, ClipKeyframeProperty property) =>
+        property == ClipKeyframeProperty.VolumeDb && !string.IsNullOrEmpty(clip.LinkGroupId)
+            ? TimelineEditing.WithLinkedClips(_host.Project, new[] { clip.Id })
+            : new[] { clip };
+
+    private ClipKeyframe? KeyAtPlayhead(TimelineClip? clip)
+    {
+        var project = _host.Project;
+        if (clip is null || project.PlayheadSeconds < clip.Start ||
+            project.PlayheadSeconds > clip.Start + clip.Duration) return null;
+        var time = EffectSlider.ClipTime(project, clip);
+        var tolerance = 0.5 / project.FrameRate + 1e-6;
+        var property = ActiveProperty;
+        return clip.Keyframes.FirstOrDefault(k =>
+            k.Property == property && Math.Abs(k.Time - time) <= tolerance);
+    }
+
+    private void ApplyEasing()
+    {
+        if (_syncingEasing || _host.IsSyncing || _easingPicker.SelectedIndex < 0) return;
+        var clip = _host.SelectedClip;
+        var keyframe = KeyAtPlayhead(clip);
+        if (clip is null || keyframe is null) return;
+        var easing = (KeyframeEasing)_easingPicker.SelectedIndex;
+        if (keyframe.Easing == easing) return;
+        _host.BeginEdit();
+        clip.Keyframes.Remove(keyframe);
+        clip.Keyframes.Add(keyframe with { Easing = easing });
+        _host.CommitEdit();
+        _host.ClipChanged(clip);
+    }
+
+    private void RefreshEasing(TimelineClip? clip)
+    {
+        var keyframe = KeyAtPlayhead(clip);
+        _syncingEasing = true;
+        try
+        {
+            _easingPicker.IsEnabled = keyframe is not null &&
+                clip is not null && !_host.Project.LockedTracks[clip.TrackIndex];
+            _easingPicker.SelectedIndex = (int)(keyframe?.Easing ?? KeyframeEasing.Linear);
+        }
+        finally { _syncingEasing = false; }
+    }
+
+    private void RefreshList(TimelineClip? clip)
+    {
+        if (clip is null)
+        {
+            _list.Text = "Select a timeline clip to edit animation.";
+            return;
+        }
+        var property = ActiveProperty;
+        var frames = clip.Keyframes.Where(k => k.Property == property)
+            .OrderBy(k => k.Time).ToArray();
+        _list.Text = frames.Length == 0
+            ? $"No {property} keyframes. Add ◆ at the playhead to animate."
+            : $"{frames.Length} {property} keyframes (clip-relative):\n" +
+              string.Join("\n", frames.Take(12).Select(k =>
+                  $"◆ {k.Time:0.00}s  →  {k.Value:0.##}  ·  {k.Easing}")) +
+              (frames.Length > 12 ? $"\n… and {frames.Length - 12} more" : "");
+    }
+}

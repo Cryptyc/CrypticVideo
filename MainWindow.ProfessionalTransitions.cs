@@ -4,6 +4,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
+using CrypticVideo.Inspector;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
@@ -23,8 +24,7 @@ public partial class MainWindow
     private ComboBox? _transitionCategory, _transitionLibraryEasing,
         _transitionInspectorEasing;
     private StackPanel? _transitionInspectorFeatherPanel;
-    private Slider? _transitionFeatherSlider;
-    private TextBox? _transitionFeatherValue;
+    private EffectSlider? _transitionFeatherSlider;
     private TextBlock? _transitionDescription, _transitionFeedback;
     private VideoTransitionKind[] _visibleTransitionKinds = Array.Empty<VideoTransitionKind>();
     private bool _transitionBrowserSyncing;
@@ -336,9 +336,8 @@ public partial class MainWindow
 
         _transitionInspectorFeatherPanel = new StackPanel { Spacing = 4 };
         _transitionInspectorFeatherPanel.Children.Add(
-            BuildEffectControl("Wipe feather", 0, .25, 0.04, "×",
-                (clip, value) => clip.VideoTransitionSoftness = value,
-                out _transitionFeatherSlider, out _transitionFeatherValue));
+            _transitionFeatherSlider = BuildEffectControl("Wipe feather", 0, .25, 0.04, "×",
+                (clip, value) => clip.VideoTransitionSoftness = value));
         panel.Children.Add(_transitionInspectorFeatherPanel);
 
         var easingRow = new Grid
@@ -394,8 +393,6 @@ public partial class MainWindow
         if (_transitionInspectorEasing is not null)
             _transitionInspectorEasing.SelectedIndex =
                 (int)(clip?.VideoTransitionEasing ?? KeyframeEasing.Linear);
-        if (_transitionFeatherSlider is not null && _transitionFeatherValue is not null)
-            SetEffectValue(_transitionFeatherSlider,
-                _transitionFeatherValue, clip?.VideoTransitionSoftness ?? 0);
+        _transitionFeatherSlider?.Show(clip?.VideoTransitionSoftness ?? 0);
     }
 }

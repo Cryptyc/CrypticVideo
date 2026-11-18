@@ -3585,6 +3585,36 @@ throttling behaves as described. In normal use, check that settings and
 presets still save and reload, and that no `*.tmp` files collect in
 `%LOCALAPPDATA%\CrypticVideo` or beside saved projects.
 
+### Clip inspector is its own component
+
+The CLIP PROPERTIES panel no longer lives inside the main window's code.
+It is now a set of controls in `Inspector/`:
+
+- `ClipInspector` lays out the panel and owns the transform, base effects,
+  transitions, audio levels and Reset all controls.
+- `KeyframePanel` owns the animation keyframe section: property, add,
+  remove and jump buttons, the curve graph, easing and the key list.
+- `EffectSlider` is the labelled slider, number box and reset button used
+  throughout the inspector, including colour grading, wipe feather and
+  adjustment strength.
+- `IClipEditHost` is all the inspector needs from the editor: the selected
+  clip, the undo calls (begin, coalesce, commit), preview refresh, status
+  and seeking.
+
+Feature sections built elsewhere (title editor, effect stack, masks, keying,
+stabilisation, time remapping, grading, the audio mixer) are passed in and
+keep their own code; the next step is to move them behind the same
+interface one at a time. `MainWindow.axaml.cs` is about 650 lines shorter,
+and 36 of the inspector's control fields are gone from the main window.
+
+Nothing changes for users. Verified with a throwaway headless harness that
+drives the real main window: across 16 selection and editing states, every
+inspector control showed identical values, visibility and enabled state
+before and after, and the rendered inspector was pixel-identical. Slider and
+typed edits, per-slider reset, pickers, linked volume, keyframe add/remove/
+jump (buttons and shortcuts), easing, the timeline's keyframe diamonds,
+title editing, Reset all and undo all behave as before.
+
 ## Project Consolidation & Archiving
 
 Choose **File → Collect Project Files & Archive…** to create a portable copy of

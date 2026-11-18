@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
+using CrypticVideo.Inspector;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
@@ -10,9 +11,8 @@ namespace CrypticVideo;
 
 public partial class MainWindow
 {
-    private StackPanel? _adjustmentStrengthPanel, _videoTransformSection;
-    private Slider? _adjustmentStrengthSlider;
-    private TextBox? _adjustmentStrengthValue;
+    private StackPanel? _adjustmentStrengthPanel;
+    private EffectSlider? _adjustmentStrengthSlider;
 
     private void AddAdjustmentLayer_Click(object? sender, RoutedEventArgs e)
     {
@@ -64,10 +64,9 @@ public partial class MainWindow
             Foreground = Brush.Parse("#C3B2E9"), FontSize = 11,
             TextWrapping = TextWrapping.Wrap
         });
-        panel.Children.Add(BuildEffectControl(
+        panel.Children.Add(_adjustmentStrengthSlider = BuildEffectControl(
             "Adjustment strength", 0, 1, 1, "×",
-            (clip, value) => clip.AdjustmentStrength = value,
-            out _adjustmentStrengthSlider, out _adjustmentStrengthValue));
+            (clip, value) => clip.AdjustmentStrength = value));
         return panel;
     }
 }
