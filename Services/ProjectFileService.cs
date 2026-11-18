@@ -12,7 +12,7 @@ namespace CrypticVideo.Services;
 internal static partial class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 22;
+    public const int CurrentVersion = 23;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -87,6 +87,7 @@ internal static partial class ProjectFileService
                 LockedTracks = seq.LockedTracks.ToArray(),
                 Tracks = seq.Tracks.ToList(),
                 Markers = seq.Markers.ToList(),
+                BeatGrid = seq.BeatGrid,
                 AudioTracks = seq.AudioTracks.ToList(),
                 MasterAudio = seq.MasterAudio,
                 MulticamGroups = seq.MulticamGroups.ToList(),
@@ -319,6 +320,7 @@ internal static partial class ProjectFileService
                     MasterAudio = entry.MasterAudio
                 };
                 seq.Markers.AddRange(entry.Markers);
+                if (data.Version >= 23) seq.BeatGrid = entry.BeatGrid;
                 if (data.Version >= 19)
                 {
                     seq.ReviewComments.AddRange(entry.ReviewComments);
@@ -438,6 +440,7 @@ internal sealed class SequenceEntry
     public bool[] LockedTracks { get; set; } = new bool[5];
     public List<TimelineTrack> Tracks { get; set; } = TimelineTrack.Defaults();
     public List<TimelineMarker> Markers { get; set; } = new();
+    public MusicBeatGrid? BeatGrid { get; set; }
     public List<AudioTrackSettings> AudioTracks { get; set; } =
         Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToList();
     public MasterAudioSettings MasterAudio { get; set; } = new();
