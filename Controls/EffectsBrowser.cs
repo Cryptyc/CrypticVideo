@@ -107,29 +107,30 @@ internal sealed class EffectsBrowser : UserControl
     {
         var title = new TextBlock
         {
-            Text = "✥  " + effect.Name,
-            Foreground = Brush.Parse("#DCE4F2"),
-            FontSize = 12,
-            FontWeight = FontWeight.SemiBold
-        };
-        var description = new TextBlock
-        {
-            Text = effect.Description,
-            FontSize = 10,
-            Foreground = Brush.Parse("#A9BCD6"),
+            Text = effect.Name,
+            Foreground = EditorTheme.Text,
+            FontSize = 13,
+            FontWeight = FontWeight.SemiBold,
             TextWrapping = TextWrapping.Wrap
         };
-        var row = new Border
+        var description = EditorTheme.Help(effect.Description);
+        var heading = new Grid
         {
-            Background = Brush.Parse("#252F41"),
-            BorderBrush = Brush.Parse("#40506A"),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(5),
-            Padding = new Thickness(10, 8),
-            Margin = new Thickness(2, 1),
-            Child = new StackPanel { Spacing = 4, Children = { title, description } },
-            Cursor = new Cursor(StandardCursorType.Hand)
+            ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+            ColumnSpacing = 8
         };
+        heading.Children.Add(title);
+        var hint = EditorTheme.Badge("DRAG", emphasized: false);
+        Grid.SetColumn(hint, 1);
+        heading.Children.Add(hint);
+        var itemContent = new StackPanel
+        {
+            Spacing = 6,
+            Children = { heading, description }
+        };
+        var row = EditorTheme.Card(itemContent);
+        row.Margin = new Thickness(2, 2);
+        row.Cursor = new Cursor(StandardCursorType.Hand);
         ToolTip.SetTip(row, $"Drag {effect.Name} onto a compatible unlocked timeline clip.");
         row.PointerPressed += (_, e) =>
         {
