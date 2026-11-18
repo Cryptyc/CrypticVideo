@@ -323,7 +323,7 @@ public partial class MainWindow
         _stillCache.Clear();
         _viewerDisplayedFrameValid = false;
         UpdateViewerTransformOverlay();
-        RefreshMaskOverlay();
+        UpdateMaskOverlay();
         QueueStillPreview();
     }
 
