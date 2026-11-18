@@ -1076,7 +1076,12 @@ public partial class TimelineView : Control
         }
         if (clip is not null)
         {
-            SelectClips(Linked(clip).Select(c => c.Id), clip.Id);
+            // Keep an existing multi-selection when opening its context menu.
+            // Right-clicking an unselected clip still selects its link group.
+            if (_selected.Contains(clip.Id))
+                SelectClips(_selected.ToArray(), clip.Id);
+            else
+                SelectClips(Linked(clip).Select(c => c.Id), clip.Id);
             var writable = !Linked(clip).Any(c => Project.LockedTracks[c.TrackIndex]);
             Add("Split at playhead", "Split", writable);
             Add("Precise trim…", "PreciseTrim", writable);
@@ -1088,6 +1093,9 @@ public partial class TimelineView : Control
                 $"SelectRight:{clip.Id}");
             Add("Zoom to selection", "ZoomSelection");
             Add("Copy selected clips", "Copy");
+            Add("Copy attributes from this clip", "CopyAttributes");
+            Add("Paste attributes to selected clips…", "PasteAttributes", writable);
+            Add("Batch edit effects on selected clips…", "BatchEffects", writable);
             Add("Delete selected clips", "Delete", writable);
             Add("Ripple delete", "RippleDelete", writable);
             Add("Link selected clips", "Link", writable);
