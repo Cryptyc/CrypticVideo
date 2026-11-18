@@ -5486,3 +5486,48 @@ rather than depending on the cached numeric TextBox/Slider value.
 
 Compilation and interactive tests must be run on Windows with the
 Avalonia editor and the bundled FFmpeg version.
+
+## Blend modes
+
+A video clip can mix with the layers below it instead of covering
+them. In Clip Effects, under **Video**, **Blend mode** offers Normal,
+Multiply, Screen, Overlay, Soft light, Hard light, Add, Subtract,
+Difference, Lighten, Darken, Colour dodge and Colour burn. A clip
+with a blend mode shows the **FX** badge on the timeline.
+
+- The blend applies only where the clip is visible. Opacity, masks,
+  keys, crop, fades and transitions decide where and how strongly
+  it mixes, as they do for Normal; position, zoom and rotation are
+  kept. Areas the clip does not cover are untouched.
+- Preview, export, professional render and nested sequences all use
+  the same graph, so the viewer matches the file.
+- The formulas follow the usual definitions, checked against
+  rendered pixels: for example a 50% grey under orange gives
+  Multiply 100,50,25 and Screen 228,178,153.
+- Audio clips and adjustment layers have no blend mode.
+- A timeline with a blended clip composites in software; the CUDA
+  compositor is not tried for it.
+- HDR working spaces composite in 10-bit YUV, where these formulas
+  do not hold, so there a blended clip is laid over as Normal. The
+  inspector says so under the picker. The mode is kept and applies
+  again if the sequence goes back to SDR.
+- Changing the mode is one undo step. Copy, paste, split and
+  duplicate keep it; Reset effects returns it to Normal.
+- Projects save as **format 22**. Older files open with every clip
+  Normal. A damaged or disallowed value is repaired to Normal and
+  listed in the load report.
+
+### Windows blend mode checklist
+
+1. Put footage on V1 and a bright graphic or footage on V2. Try each
+   mode on the V2 clip and confirm the viewer changes at once.
+2. Set Multiply, lower opacity to 50% and add a mask: the blend
+   fades and stays inside the mask.
+3. Move and zoom the V2 clip so it covers part of the frame: only
+   the covered area changes.
+4. Export H.264 and compare a frame with the viewer.
+5. Undo and redo the mode change; switch between clips and check
+   the picker follows the selection.
+6. Save, reopen, and open a project saved by an earlier build.
+7. Switch the sequence to an HDR working space and confirm the note
+   appears and the clip renders as Normal.

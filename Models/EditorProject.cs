@@ -173,6 +173,29 @@ public sealed record ClipEffects(
                                       Key is { Mode: not VideoKeyMode.Off };
 }
 
+/// <summary>
+/// How a video clip combines with the layers below it. Normal lays it over
+/// them; the others mix its colours with theirs (Multiply darkens, Screen
+/// lightens, Overlay adds contrast, and so on). Opacity, masks, keys and
+/// fades still decide where and how strongly it applies.
+/// </summary>
+public enum ClipBlendMode
+{
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    SoftLight,
+    HardLight,
+    Add,
+    Subtract,
+    Difference,
+    Lighten,
+    Darken,
+    ColorDodge,
+    ColorBurn
+}
+
 /// <summary>How a video clip is sized to the sequence canvas before transforms.</summary>
 public enum CanvasFit
 {
@@ -421,6 +444,8 @@ public sealed class TimelineClip
     public DialogueCleanupSettings DialogueCleanup { get; set; } = new();
     public ClipEffectPreset EffectPreset { get; set; }
     public double Opacity { get; set; } = 1;
+    /// <summary>How this clip mixes with the layers below it.</summary>
+    public ClipBlendMode BlendMode { get; set; }
     public ColorGrade Grade { get; set; } = new();
     /// <summary>Non-destructive ordered filters, including multiple instances of a kind.</summary>
     public List<StackEffect> EffectStack { get; } = new();
@@ -525,6 +550,7 @@ public sealed class TimelineClip
         AdjustmentStrength = 1;
         EffectPreset = ClipEffectPreset.None;
         Opacity = 1;
+        BlendMode = ClipBlendMode.Normal;
         Grade = new();
         EffectStack.Clear();
         Stabilization = new VideoStabilizationSettings();
@@ -562,6 +588,7 @@ public sealed class TimelineClip
             Fit = Fit,
             DialogueCleanup = DialogueCleanup.DeepCopy(),
             EffectPreset = EffectPreset, Opacity = Opacity, Grade = Grade,
+            BlendMode = BlendMode,
             VideoTransition = VideoTransition,
             VideoTransitionSoftness = VideoTransitionSoftness,
             VideoTransitionEasing = VideoTransitionEasing,

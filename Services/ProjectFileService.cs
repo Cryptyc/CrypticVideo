@@ -12,7 +12,7 @@ namespace CrypticVideo.Services;
 internal static partial class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 21;
+    public const int CurrentVersion = 22;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -131,7 +131,7 @@ internal static partial class ProjectFileService
         VolumeDb = c.VolumeDb, EffectPreset = c.EffectPreset,
         Stabilization = c.Stabilization, VideoKey = c.VideoKey,
         TimeRemap = c.TimeRemap.DeepCopy(),
-        Opacity = c.Opacity, Grade = PortableGrade(c.Grade, directory),
+        Opacity = c.Opacity, BlendMode = c.BlendMode, Grade = PortableGrade(c.Grade, directory),
         Masks = c.Masks.Select(mask => mask.DeepCopy()).ToList(),
         EffectStack = c.EffectStack.Select(effect => effect with
         {
@@ -365,7 +365,8 @@ internal static partial class ProjectFileService
             Zoom = item.Zoom, PositionX = item.PositionX, PositionY = item.PositionY,
             Fit = item.Fit,
             VolumeDb = item.VolumeDb, EffectPreset = item.EffectPreset,
-            Opacity = item.Opacity, Grade = AbsoluteGrade(item.Grade, directory) ?? new ColorGrade(),
+            Opacity = item.Opacity, BlendMode = item.BlendMode,
+            Grade = AbsoluteGrade(item.Grade, directory) ?? new ColorGrade(),
             Stabilization = item.Stabilization ?? new VideoStabilizationSettings(),
             VideoKey = item.VideoKey ?? new VideoKeySettings(),
             TimeRemap = (item.TimeRemap ?? new ClipTimeRemap()).DeepCopy(),
@@ -511,6 +512,8 @@ internal sealed class ClipEntry
     public VideoKeySettings? VideoKey { get; set; } = new();
     public ClipTimeRemap? TimeRemap { get; set; } = new();
     public double Opacity { get; set; } = 1;
+    /// <summary>Format 22. Missing in older files, which means Normal.</summary>
+    public ClipBlendMode BlendMode { get; set; }
     public ColorGrade? Grade { get; set; }
     public List<StackEffect> EffectStack { get; set; } = new();
     public List<ClipMask> Masks { get; set; } = new();

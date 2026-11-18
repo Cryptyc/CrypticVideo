@@ -424,6 +424,9 @@ internal static partial class ProjectFileService
             return "it is an audio clip with a video transition";
         if (!Enum.IsDefined(clip.AudioTransition)) return "its audio transition is invalid";
         if (!double.IsFinite(clip.Opacity) || clip.Opacity is < 0 or > 1) return "its opacity is out of range";
+        if (!Enum.IsDefined(clip.BlendMode)) return "its blend mode is invalid";
+        if (clip.BlendMode != ClipBlendMode.Normal && (clip.IsAudio || clip.IsAdjustmentLayer))
+            return "it is an audio clip or adjustment layer with a blend mode";
         if (!ValidNonnegative(clip.VideoFadeIn) || !ValidNonnegative(clip.VideoFadeOut) ||
             !ValidNonnegative(clip.AudioFadeIn) || !ValidNonnegative(clip.AudioFadeOut))
             return "a fade length is invalid";

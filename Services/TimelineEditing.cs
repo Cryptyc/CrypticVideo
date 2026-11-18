@@ -389,7 +389,8 @@ internal sealed record TimelineClipState(
     string TimeRemapJson, string DialogueCleanupJson,
     string CaptionWordsJson, string CaptionSpeaker, string CaptionGroupId,
     int CaptionPreset,
-    bool IsAdjustmentLayer, double AdjustmentStrength, CanvasFit Fit)
+    bool IsAdjustmentLayer, double AdjustmentStrength, CanvasFit Fit,
+    ClipBlendMode BlendMode)
 {
     public static TimelineClipState Capture(TimelineClip c) => new(
         c.Id, c.Name, c.MediaId, c.SourceSequenceId, c.LinkGroupId,
@@ -407,7 +408,8 @@ internal sealed record TimelineClipState(
         JsonSerializer.Serialize(c.TimeRemap),
         JsonSerializer.Serialize(c.DialogueCleanup),
         JsonSerializer.Serialize(c.CaptionWords), c.CaptionSpeaker, c.CaptionGroupId,
-        c.CaptionPreset, c.IsAdjustmentLayer, c.AdjustmentStrength, c.Fit);
+        c.CaptionPreset, c.IsAdjustmentLayer, c.AdjustmentStrength, c.Fit,
+        c.BlendMode);
 
     public TimelineClip Restore()
     {
@@ -432,6 +434,7 @@ internal sealed record TimelineClipState(
                 ?? new ClipTimeRemap(),
             MulticamGroupId = MulticamGroupId, MulticamAngleId = MulticamAngleId,
             EffectPreset = EffectPreset, Opacity = Opacity, Grade = Grade,
+            BlendMode = BlendMode,
             VideoTransition = VideoTransition,
             VideoTransitionSoftness = VideoTransitionSoftness,
             VideoTransitionEasing = VideoTransitionEasing,

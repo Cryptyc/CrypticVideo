@@ -52,7 +52,10 @@ internal sealed class ClipInspector : UserControl
     private readonly TextBlock _summaryDetails, _selectionState;
     private TimelineClip? _currentClip;
     private MediaAsset? _currentAsset;
-    private readonly ComboBox _canvasFit, _effectPreset, _videoTransition, _audioTransition;
+    private readonly ComboBox _canvasFit, _effectPreset, _videoTransition, _audioTransition,
+        _blendMode;
+    private readonly StackPanel _blendSection;
+    private readonly TextBlock _blendNote;
     private readonly EffectSlider _rotation, _zoom, _positionX, _positionY, _opacity,
         _videoFadeIn, _videoFadeOut, _volume, _audioFadeIn, _audioFadeOut;
 
@@ -198,8 +201,22 @@ internal sealed class ClipInspector : UserControl
         _videoSection.Children.Add(sections.AdjustmentStrength);
         _videoSection.Children.Add(_opacity = Slider("Opacity", 0, 1, 1, "×",
             (c, v) => c.Opacity = v));
+        _blendMode = Picker("Blend mode: how this clip mixes with the layers below it",
+            BlendFilterBuilder.Names, (clip, index) => clip.BlendMode = (ClipBlendMode)index);
+        _blendNote = new TextBlock
+        {
+            Text = "This sequence uses an HDR working space, where blend modes are not " +
+                "available yet: the clip is laid over the layers below as Normal.",
+            FontSize = 11, Foreground = EditorTheme.Secondary,
+            TextWrapping = TextWrapping.Wrap, IsVisible = false
+        };
+        _blendSection = new StackPanel { Spacing = 6 };
+        _blendSection.Children.Add(InspectorUi.SectionTitle("BLEND MODE"));
+        _blendSection.Children.Add(_blendMode);
+        _blendSection.Children.Add(_blendNote);
+        _videoSection.Children.Add(_blendSection);
         _lookCard = InspectorUi.SectionCard("Colour & appearance",
-            "Base look, grading, opacity and layer strength", _videoSection);
+            "Base look, grading, opacity, blend mode and layer strength", _videoSection);
         body.Children.Add(_lookCard);
 
         _transitionSection = new StackPanel { Spacing = 10 };
@@ -375,7 +392,7 @@ internal sealed class ClipInspector : UserControl
             Match("Colour", "Color", "Appearance", "Look", "Grade", "Grading",
                 "Exposure", "Contrast", "Saturation", "Vibrance", "Gamma",
                 "Temperature", "Tint", "Shadows", "Highlights", "Opacity",
-                "Adjustment strength");
+                "Adjustment strength", "Blend", "Multiply", "Screen", "Overlay");
         _transitionCard.IsVisible = effects && videoClip &&
             (Match("Transition", "Dissolve", "Video fade", "Feather", "Wipe",
                 "Slide", "Zoom reveal", "Whip", "Iris", "Clock") ||
@@ -466,6 +483,11 @@ internal sealed class ClipInspector : UserControl
         _audioFadeIn.Show(clip?.AudioFadeIn ?? 0, clip?.Id);
         _audioFadeOut.Show(clip?.AudioFadeOut ?? 0, clip?.Id);
         _effectPreset.SelectedIndex = (int)(clip?.EffectPreset ?? ClipEffectPreset.None);
+        _blendMode.SelectedIndex = (int)(clip?.BlendMode ?? ClipBlendMode.Normal);
+        // Adjustment layers process the composite below; they have no blend of their own.
+        _blendSection.IsVisible = clip is { IsAudio: false, IsAdjustmentLayer: false };
+        _blendNote.IsVisible = clip?.BlendMode is not (null or ClipBlendMode.Normal) &&
+            VideoColourManagement.Hdr(_host.Project.ColourSettings.WorkingSpace);
         _canvasFit.SelectedIndex = (int)(clip?.Fit ?? CanvasFit.Fit);
         _videoTransition.SelectedIndex = (int)(clip?.VideoTransition ?? VideoTransitionKind.None);
         _audioTransition.SelectedIndex = (int)(clip?.AudioTransition ?? AudioTransitionKind.None);

@@ -23,7 +23,8 @@ internal sealed record RenderClip(
     double VideoTransitionSoftness = 0,
     KeyframeEasing VideoTransitionEasing = KeyframeEasing.Linear,
     double TransitionFullDuration = 0,
-    CanvasFit Fit = CanvasFit.Fit)
+    CanvasFit Fit = CanvasFit.Fit,
+    ClipBlendMode BlendMode = ClipBlendMode.Normal)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
 }
@@ -247,6 +248,8 @@ internal static class TimelineRenderService
                     VideoTransitionEasing: clip.VideoTransitionEasing,
                     TransitionFullDuration: clip.Duration,
                     Fit: clip.Fit,
+                    BlendMode: clip.IsAudio || clip.IsAdjustmentLayer
+                        ? ClipBlendMode.Normal : clip.BlendMode,
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
                             Detected: project.ColourSettings.WorkingSpace switch
@@ -460,6 +463,9 @@ internal static class TimelineRenderService
             throw new InvalidOperationException(
                 "Advanced spatial and motion transitions use the existing " +
                 "software compositor; the encoder may still use GPU acceleration.");
+        if (cudaCompositing && sequence.Clips.Any(c => c.BlendMode != ClipBlendMode.Normal))
+            throw new InvalidOperationException(
+                "Blend modes use the software compositor; the encoder may still use GPU acceleration.");
         // Source-free adjustment clips never consume an FFmpeg input, but
         // all media/video/audio tags must use the same compact numbering.
         var sourceIndices = new int[sequence.Clips.Count];
@@ -601,10 +607,20 @@ internal static class TimelineRenderService
                 output.Append(",format=yuva420p,hwupload");
             output.Append($",setpts=PTS+{Number(clip.Start)}/TB[video{layer}];");
             var motion = ProfessionalTransitionFilterBuilder.MotionOffset(clip);
+            var placeX = $"x=(W-w)/2+(({x})*{Number(scale)})+({motion.X}):";
+            var placeY = $"y=(H-h)/2+(({y})*{Number(scale)})+({motion.Y}):";
+            if (BlendFilterBuilder.Applies(clip.BlendMode, working, cudaCompositing))
+            {
+                output.Append(BlendFilterBuilder.Composite(clip.BlendMode, layer,
+                    placeX + placeY, canvasWidth, canvasHeight,
+                    sequence.FrameRate.Ffmpeg, seconds,
+                    VideoColourManagement.OverlayOptions(working, cudaCompositing)));
+                continue;
+            }
             output.Append($"[base{layer}][video{layer}]" +
                 (cudaCompositing ? "overlay_cuda=" : "overlay="));
-            output.Append($"x=(W-w)/2+(({x})*{Number(scale)})+({motion.X}):");
-            output.Append($"y=(H-h)/2+(({y})*{Number(scale)})+({motion.Y}):");
+            output.Append(placeX);
+            output.Append(placeY);
             output.Append(VideoColourManagement.OverlayOptions(working, cudaCompositing) +
                 $"[base{layer + 1}];");
         }

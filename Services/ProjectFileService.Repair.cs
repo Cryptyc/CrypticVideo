@@ -436,6 +436,12 @@ internal static partial class ProjectFileService
         clip.PositionY = Fixed(clip.PositionY, -540, 540, 0, "position");
         clip.VolumeDb = Fixed(clip.VolumeDb, -60, 12, 0, "volume");
         clip.Opacity = Fixed(clip.Opacity, 0, 1, 1, "opacity");
+        if (!Enum.IsDefined(clip.BlendMode) ||
+            (clip.BlendMode != ClipBlendMode.Normal && (clip.IsAudio || clip.IsAdjustmentLayer)))
+        {
+            clip.BlendMode = ClipBlendMode.Normal;
+            Fix("blend mode");
+        }
         if (!Enum.IsDefined(clip.Fit) || (clip.IsAudio && clip.Fit != CanvasFit.Fit)) { clip.Fit = CanvasFit.Fit; Fix("canvas fit"); }
         if ((clip.LinkGroupId?.Length ?? 0) > 128) { clip.LinkGroupId = ""; Fix("link to other clips"); }
         if (!Enum.IsDefined(clip.EffectPreset)) { clip.EffectPreset = ClipEffectPreset.None; Fix("effect preset"); }
