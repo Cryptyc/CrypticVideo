@@ -54,7 +54,6 @@ public partial class MainWindow
             UpdateNativeGpuButton();
             if (!_closing)
             {
-                RendererProfiler.Fallback();
                 SetStatus(message + " Existing FFmpeg preview restored.");
                 DiagnosticsLog.Write("Persistent native GPU video: " + message);
             }
