@@ -72,6 +72,7 @@ internal sealed class ChildProcess : IDisposable
         var process = Process.Start(info) ??
             throw new InvalidOperationException($"Could not start {description}.");
         ProcessJob.Assign(process);
+        RendererProfiler.Register(process);
         return process;
     }
 
@@ -116,6 +117,7 @@ internal sealed class ChildProcess : IDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _registration.Dispose();
         Kill(Process);
+        RendererProfiler.Finished(Process);
         Process.Dispose();
     }
 
