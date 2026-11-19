@@ -273,6 +273,8 @@ public partial class MainWindow : Window
                 _ = _d3dInteropPreview.StopAsync();
             if (_nativeGpuSurface is not null)
                 _ = _nativeGpuSurface.StopAsync();
+            if (_gpuCompositeSurface is not null)
+                _ = _gpuCompositeSurface.StopAsync();
             _motionTemplateWindow?.Close();
             _effectPresetsWindow?.Close();
         _transitionLibraryWindow?.Close();
@@ -566,6 +568,7 @@ public partial class MainWindow : Window
             // Native hardware resources are tied to the previous project's
             // single-source video. Hide/release them before project swap.
             _ = StopNativeGpuVideoAsync();
+            _ = StopGpuCompositingAsync();
             PausePlayback();
             _seekCancellation?.Cancel();
             _effectRefreshCancellation?.Cancel();
@@ -1277,6 +1280,7 @@ public partial class MainWindow : Window
         previewSettings.Children.Add(_gpuDecodeButton);
         InitializeD3D11Interop(previewSurface, previewSettings);
         InitializeNativeGpuVideo(previewSurface, previewSettings);
+        InitializeGpuCompositing(previewSurface, previewSettings);
         previewSettings.Children.Add(_proxyButton);
         previewSettings.Children.Add(_rebuildProxyButton);
         previewSettings.Children.Add(_renderCacheButton);
@@ -1975,6 +1979,7 @@ public partial class MainWindow : Window
         // The optional native decoder follows this existing audio-master
         // presentation time, without changing FFmpeg fallback frame timing.
         ScheduleNativeGpuVideo(frame);
+        ScheduleGpuCompositing(frame);
         OnViewerFramePresented(frame.TimelineTime,
             frame.Generation < 0 || _activePlaybackRevision == _revision);
         // Sampling the already-composited display frame avoids spawning
