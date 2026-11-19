@@ -440,6 +440,28 @@ internal static class TimelineRenderService
         bool padAudio = false, bool hardwareVideo = false,
         bool cudaCompositing = false)
     {
+        // One backend-independent planning/validation stage for the preview,
+        // background-cache, benchmark, MP4 and professional export paths.
+        // FFmpeg remains the production backend for Phase 2: it serialises
+        // the same established filters, preserving existing image/audio
+        // output, while the typed DAG is available to future native engines.
+        var request = RenderGraphRequest.From(settings,
+            includeVideo, includeAudio, padAudio);
+        var plan = RenderExecutionGraphBuilder.Build(sequence, request);
+        return FfmpegRenderGraphBackend.Instance.Compile(
+            plan, settings, hardwareVideo, cudaCompositing);
+    }
+
+    /// <summary>
+    /// Retained reference serializer for parity diagnostics. It is not used
+    /// for normal graph execution. Keep in sync with existing builders until
+    /// a second native backend can execute typed nodes directly.
+    /// </summary>
+    internal static string BuildLegacyFilterGraph(RenderSequence sequence,
+        ExportSettings settings, bool includeVideo = true,
+        bool includeAudio = true, bool padAudio = false,
+        bool hardwareVideo = false, bool cudaCompositing = false)
+    {
         if (sequence.Clips.Any(c => c.NestedSequence is not null))
             return TimelineNestedGraph.Build(sequence, settings, includeVideo,
                 includeAudio, padAudio, hardwareVideo, cudaCompositing);
