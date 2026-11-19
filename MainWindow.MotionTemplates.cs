@@ -238,6 +238,15 @@ public partial class MainWindow
         Grid.SetColumn(track, 1);
         trackLine.Children.Add(track);
         detailPanel.Children.Add(trackLine);
+        detailPanel.Children.Add(new TextBlock
+        {
+            Text = "Duration and track apply when inserting a new title. " +
+                "Applying to a selected title retains that clip's length, " +
+                "its other effects and source position. Edit detailed shape " +
+                "layers, typography or keyframes in the clip inspector.",
+            FontSize = 10, TextWrapping = TextWrapping.Wrap,
+            Foreground = EditorTheme.Secondary
+        });
 
         var previewButton = new Button
         {
@@ -723,7 +732,9 @@ public partial class MainWindow
         remove.Click += (_, _) =>
         {
             var template = SelectedTemplate();
-            if (template is null || template.Id.StartsWith("builtin-", StringComparison.Ordinal))
+            if (template is null ||
+                template.Id.StartsWith("builtin-", StringComparison.Ordinal) ||
+                template.Id.StartsWith("style-", StringComparison.Ordinal))
                 return;
             try
             {
