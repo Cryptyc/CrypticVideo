@@ -344,6 +344,78 @@ class Compositor {
     std::array<FinalTexture, kPoolSize> _outputs;
     std::wstring _lastError;
 
+    // Existing Skia title/shape renderer writes a deterministic, transparent
+    // PNG. WIC decodes it once into a GPU texture; clip motion, opacity,
+    // masks and transitions are thereafter entirely HLSL/D3D11 operations.
+    // For clarity this is a one-time CPU texture upload, NOT a fully
+    // GPU-rasterized typography engine.
+    void LoadPng(Source& source,const wchar_t* path) {
+        struct Apartment {
+            HRESULT state;
+            Apartment():state(CoInitializeEx(nullptr,COINIT_MULTITHREADED)) {
+                if(FAILED(state) && state!=RPC_E_CHANGED_MODE)
+                    Check(state,"Windows COM image decoder initialization failed");
+            }
+            ~Apartment() {
+                if(SUCCEEDED(state))CoUninitialize();
+            }
+        } apartment;
+
+        ComPtr<IWICImagingFactory> factory;
+        Check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,
+            CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)),
+            "Cannot create Windows PNG imaging factory");
+        ComPtr<IWICBitmapDecoder> decoder;
+        Check(factory->CreateDecoderFromFilename(path,nullptr,GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,&decoder),
+            "Cannot load cached motion-graphics PNG");
+        ComPtr<IWICBitmapFrameDecode> image;
+        Check(decoder->GetFrame(0,&image),
+            "PNG motion-graphic frame missing");
+        UINT imageWidth{},imageHeight{};
+        Check(image->GetSize(&imageWidth,&imageHeight),
+            "PNG dimensions unavailable");
+        if(imageWidth==0 ||imageHeight==0 ||
+            imageWidth>8192 || imageHeight>8192)
+            throw std::runtime_error(
+                "Native GPU title PNG dimensions exceed safe limits.");
+        ComPtr<IWICBitmapScaler> scaler;
+        Check(factory->CreateBitmapScaler(&scaler),
+            "Cannot allocate bounded graphics image scaler");
+        Check(scaler->Initialize(image.Get(),_width,_height,
+            WICBitmapInterpolationModeFant),
+            "Cannot size title PNG to GPU canvas");
+        ComPtr<IWICFormatConverter> converter;
+        Check(factory->CreateFormatConverter(&converter),
+            "Cannot create PNG-to-BGRA converter");
+        Check(converter->Initialize(scaler.Get(),
+            GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,nullptr,0,
+            WICBitmapPaletteTypeCustom),
+            "Cannot decode transparent title pixels");
+        const auto stride=static_cast<UINT>(_width*4);
+        std::vector<uint8_t> pixels(static_cast<size_t>(stride)*_height);
+        Check(converter->CopyPixels(nullptr,stride,
+            static_cast<UINT>(pixels.size()),pixels.data()),
+            "Cannot upload WIC title image");
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width=static_cast<UINT>(_width);
+        td.Height=static_cast<UINT>(_height);
+        td.MipLevels=td.ArraySize=1;
+        td.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count=1;
+        td.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        td.Usage=D3D11_USAGE_DEFAULT;
+        D3D11_SUBRESOURCE_DATA upload{};
+        upload.pSysMem=pixels.data();
+        upload.SysMemPitch=stride;
+        Check(_device->CreateTexture2D(&td,&upload,&source.texture),
+            "Cannot create GPU title/shape layer");
+        Check(_device->CreateShaderResourceView(source.texture.Get(),
+            nullptr,&source.view),
+            "Cannot sample transparent title GPU texture");
+    }
+
     void InitTarget(RenderTexture& target, bool shared) {
         D3D11_TEXTURE2D_DESC td{};
         td.Width = static_cast<UINT>(_width);
