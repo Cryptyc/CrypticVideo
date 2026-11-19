@@ -154,13 +154,13 @@ internal sealed class NativeGpuCompositingSurface : Control
     /// device. Evaluates immutable keyframes now, then does GPU work on a
     /// background worker. No decode queue can grow beyond one pending frame.
     /// </summary>
-    public void RequestTime(double timelineTime)
+    public bool RequestTime(double timelineTime)
     {
         var plan = _plan;
         var compositor = _compositor;
         if (!_ready || _rendering || plan is null || compositor is null ||
             !double.IsFinite(timelineTime) || timelineTime < 0)
-            return;
+            return false;
         for (var count = 0; count < PoolSize; count++)
         {
             var slot = (_nextSlot + count) % PoolSize;
@@ -170,7 +170,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _imported[slot]?.IsLost == true)
             {
                 Fail("Avalonia lost a native GPU compositing texture.");
-                return;
+                return false;
             }
             if (slot == _lastPresentedSlot ||
                 pending is not null && !pending.IsCompletedSuccessfully)
@@ -181,10 +181,11 @@ internal sealed class NativeGpuCompositingSurface : Control
             _rendering = true;
             _worker = RenderAndPresentAsync(compositor, _generation,
                 timelineTime, slot, times, parameters);
-            return;
+            return true;
         }
         // All output slots are busy. Drop this native frame, not the
-        // audio clock, FFmpeg playback, or the GPU pool memory bound.
+        // audio clock or the bounded GPU texture pool.
+        return false;
     }
 
     private async Task RenderAndPresentAsync(NativeGpuCompositor renderer,
