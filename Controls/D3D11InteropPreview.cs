@@ -403,8 +403,13 @@ internal sealed class D3D11InteropPreview : Control
         public RenderTargetView RenderTarget { get; }
         public bool CanReuse => !_acquired &&
             (_pending is null || _pending.IsCompletedSuccessfully);
-        public Exception? PresentFailure => _pending?.IsFaulted == true
-            ? _pending.Exception : null;
+        public Exception? PresentFailure => _pending switch
+        {
+            { IsFaulted: true } => _pending.Exception,
+            { IsCanceled: true } => new TaskCanceledException(
+                "Avalonia cancelled a pending D3D11 texture presentation."),
+            _ => null
+        };
         public bool ImportedLost => _imported?.IsLost == true;
 
         public SharedFrame(D3DDevice device, PixelSize size,
@@ -413,7 +418,7 @@ internal sealed class D3D11InteropPreview : Control
             Size = size;
             _interop = interop;
             _surface = surface;
-            _texture = new Texture2D(device, new Texture2DDescription
+            var texture = new Texture2D(device, new Texture2DDescription
             {
                 Width = size.Width,
                 Height = size.Height,
@@ -426,10 +431,25 @@ internal sealed class D3D11InteropPreview : Control
                 CpuAccessFlags = CpuAccessFlags.None,
                 OptionFlags = ResourceOptionFlags.SharedKeyedmutex
             });
-            _mutex = _texture.QueryInterface<KeyedMutex>();
-            using (var dxgi = _texture.QueryInterface<DxgiResource>())
-                _sharedHandle = dxgi.SharedHandle;
-            RenderTarget = new RenderTargetView(device, _texture);
+            KeyedMutex? mutex = null;
+            RenderTargetView? target = null;
+            try
+            {
+                mutex = texture.QueryInterface<KeyedMutex>();
+                using (var dxgi = texture.QueryInterface<DxgiResource>())
+                    _sharedHandle = dxgi.SharedHandle;
+                target = new RenderTargetView(device, texture);
+                _texture = texture;
+                _mutex = mutex;
+                RenderTarget = target;
+            }
+            catch
+            {
+                target?.Dispose();
+                mutex?.Dispose();
+                texture.Dispose();
+                throw;
+            }
         }
 
         public void Begin()
