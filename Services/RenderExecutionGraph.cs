@@ -97,6 +97,11 @@ internal sealed class RenderExecutionGraph
             if (string.IsNullOrWhiteSpace(node.Id) || !seen.TryAdd(node.Id, node))
                 throw new InvalidOperationException(
                     "Render graph contains a duplicate or empty node ID.");
+            var expectedStream = node.Stage is >= RenderStage.AudioInput and <= RenderStage.AudioOutput
+                ? RenderStream.Audio : RenderStream.Video;
+            if (node.Format.Stream != expectedStream)
+                throw new InvalidOperationException(
+                    "Render graph node stream disagrees with its typed stage: " + node.Id);
             if (node.Inputs.Count != node.Inputs.Distinct(StringComparer.Ordinal).Count())
                 throw new InvalidOperationException(
                     "Render graph contains duplicate node dependencies: " + node.Id);
@@ -311,11 +316,13 @@ internal static class RenderExecutionGraphBuilder
                             continue;
                         }
                         var nested = clip.NestedSequence is not null;
+                        var sourceFormat = nested
+                            ? _nodes.First(node => node.Id == child[index].Video).Format
+                            : RenderStreamFormat.Video(
+                                clip.ColourInfo?.Profile ?? VideoColourSpace.Rec709,
+                                RenderPixelFormat.Unknown);
                         var input = Add(key + "video", RenderStage.VideoInput,
-                            RenderStreamFormat.Video(
-                                nested ? working :
-                                    clip.ColourInfo?.Profile ?? VideoColourSpace.Rec709,
-                                RenderPixelFormat.Unknown),
+                            sourceFormat,
                             new RenderSourceOperation(clip,
                                 nested ? null : _sourceSlots[prefix + "c" + index],
                                 nested),
