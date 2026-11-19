@@ -231,6 +231,9 @@ struct Decoder {
     ComPtr<ID3D11VideoContext> videoContext;
     ComPtr<ID3D11VideoProcessorEnumerator> enumerator;
     ComPtr<ID3D11VideoProcessor> processor;
+    // Keep libavcodec's decoded source surface referenced until the GPU
+    // conversion has actually finished (not just until command submission).
+    ComPtr<ID3D11Query> conversionFence;
     std::array<Output, kOutputs> output{};
 
     ~Decoder() {
@@ -240,6 +243,7 @@ struct Decoder {
             s.mutex.Reset();
             s.texture.Reset();
         }
+        conversionFence.Reset();
         processor.Reset();
         enumerator.Reset();
         videoContext.Reset();
@@ -349,6 +353,10 @@ struct Decoder {
             Fail("D3D11 driver cannot convert video into BGRA8.");
         CheckHr(videoDevice->CreateVideoProcessor(enumerator.Get(), 0,
             &processor), "Cannot create D3D11 colour converter");
+        D3D11_QUERY_DESC fenceDesc{};
+        fenceDesc.Query = D3D11_QUERY_EVENT;
+        CheckHr(device->CreateQuery(&fenceDesc, &conversionFence),
+            "Cannot create D3D11 frame conversion fence");
         D3D11_VIDEO_PROCESSOR_COLOR_SPACE inputColour{};
         inputColour.Usage = 0;
         inputColour.RGB_Range = 0;
@@ -473,7 +481,22 @@ struct Decoder {
             CheckHr(videoContext->VideoProcessorBlt(
                 processor.Get(), s.view.Get(), 0, 1, &stream),
                 "NV12/P010 GPU video processor conversion failed");
+            context->End(conversionFence.Get());
             context->Flush();
+            // D3D11VA array slices remain owned by libavcodec. Unref'ing
+            // the AVFrame before this fence signals could let the decoder
+            // reuse an input slice while the video processor still reads it.
+            // This is intentionally bounded: a hung GPU triggers software
+            // fallback instead of freezing audio or the UI indefinitely.
+            const DWORD started = GetTickCount();
+            while (context->GetData(conversionFence.Get(), nullptr, 0,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE) {
+                if (GetTickCount() - started >= 250)
+                    Fail("D3D11 GPU conversion fence timeout.");
+                Sleep(1);
+            }
+            CheckHr(device->GetDeviceRemovedReason(),
+                "D3D11 GPU was removed during colour conversion");
             CheckHr(s.mutex->ReleaseSync(1),
                 "D3D11 GPU texture release to Avalonia failed");
             owned = false;
@@ -545,7 +568,7 @@ struct Decoder {
             }
             const int submitted = api.avcodec_send_packet(codec, packet);
             api.av_packet_unref(packet);
-            if (submitted < 0 && submitted != AVERROR(EAGAIN))
+            if (submitted < 0)
                 CheckAv(submitted, "avcodec_send_packet");
         }
         // A corrupt or long-GOP file must not trap the UI in an infinite loop.
