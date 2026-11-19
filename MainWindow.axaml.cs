@@ -160,7 +160,15 @@ public partial class MainWindow : Window
         DragDrop.AddDragLeaveHandler(this, (_, _) => SetExplorerDropHighlight(false));
         DragDrop.AddDropHandler(this, ExplorerDrop);
         _compositePlayer.FrameReady += frame =>
-            Dispatcher.UIThread.InvokeAsync(() => DisplayFrame(frame)).GetTask();
+        {
+            var submitted = System.Diagnostics.Stopwatch.GetTimestamp();
+            return Dispatcher.UIThread.InvokeAsync(() =>
+            {
+                RendererProfiler.Observe("UI dispatch wait",
+                    System.Diagnostics.Stopwatch.GetElapsedTime(submitted).TotalMilliseconds);
+                DisplayFrame(frame);
+            }).GetTask();
+        };
         _compositePlayer.SegmentFinished += (generation, end) =>
             Dispatcher.UIThread.Post(() => OnSegmentFinished(generation, end));
         _compositePlayer.PlaybackFailed += (generation, message) =>
@@ -258,6 +266,7 @@ public partial class MainWindow : Window
             _beatWindow?.Close();
             _colourMatchCancellation?.Cancel();
             _colourMatchWindow?.Close();
+            _rendererDiagnosticsWindow?.Close();
             _motionTemplateWindow?.Close();
             _effectPresetsWindow?.Close();
         _transitionLibraryWindow?.Close();
@@ -1929,6 +1938,7 @@ public partial class MainWindow : Window
             (frame.Generation >= 0 && frame.Generation != _activePlaybackGeneration))
             return;
         if (_previewBitmap is null || _viewerImage is null) return;
+        using (RendererProfiler.Measure("Avalonia BGRA bitmap copy"))
         using (var framebuffer = _previewBitmap.Lock())
         {
             var rowBytes = FfmpegMediaService.PreviewWidth * 4;
@@ -1952,7 +1962,8 @@ public partial class MainWindow : Window
             frame.Generation < 0 || _activePlaybackRevision == _revision);
         // Sampling the already-composited display frame avoids spawning
         // an additional FFmpeg decoder for histogram/waveform/vectorscope.
-        UpdateVideoScopes(frame);
+        using (RendererProfiler.Measure("Viewer scopes update"))
+            UpdateVideoScopes(frame);
 
         if (frame.Generation >= 0)
         {
