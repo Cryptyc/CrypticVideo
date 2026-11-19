@@ -4,56 +4,94 @@ CrypticVideo is a Windows desktop video editor built with **C#**, **.NET 8** and
 
 ## Requirements
 
-- Windows 10 or 11 (x64).
-- [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0) to build from source.
-- Visual Studio 2022 or later with .NET desktop development tools, or the `dotnet` command-line tools.
-- Internet access for the first build to restore NuGet packages and download the pinned FFmpeg binaries.
+- **Windows 10 or 11 (x64)** and the [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0).
+- PowerShell and either Visual Studio 2022 with .NET development tools or the `dotnet` CLI.
+- Internet access on the first build for NuGet packages and the pinned FFmpeg 9.0.2 Windows binaries.
 
-A separate FFmpeg installation is **not required** for the standard Windows build.
+A separate system-wide FFmpeg installation is **not required** for a normal Windows build. The optional native GPU compositor has additional prerequisites below.
 
-## Build and run
+## Build and run (Windows PowerShell)
 
-Clone the repository, open PowerShell in its root directory, and run:
+From a fresh checkout:
 
 ```powershell
+git clone https://github.com/Cryptyc/CrypticVideo.git
+cd CrypticVideo
 dotnet restore CrypticVideo.csproj
 dotnet build CrypticVideo.csproj -c Debug
-dotnet run --project CrypticVideo.csproj
+dotnet run --project CrypticVideo.csproj -c Debug --no-build
 ```
 
-Alternatively, open `CrypticVideo.csproj` in Visual Studio, select the CrypticVideo startup project and press **F5** to build and launch it.
+Alternatively, open `CrypticVideo.csproj` in Visual Studio, select **CrypticVideo** as the startup project and press **F5**. Run `dotnet --version` to confirm the SDK is available if the CLI is not recognised.
 
-The Windows build automatically downloads the pinned FFmpeg distribution, checks its SHA-256 hash, and caches it in `obj/ffmpeg-cache`. It places `ffmpeg.exe`, `ffprobe.exe` and the license notices in the application's `ffmpeg` output folder. Subsequent builds reuse the cache.
+The Debug executable is `bin\Debug\net8.0\CrypticVideo.exe`. Use `dotnet run --project CrypticVideo.csproj -c Debug` when you want the CLI to rebuild before starting the editor; `--no-build` starts the previously built version.
 
-To build without downloading or bundling FFmpeg:
+### FFmpeg packaging
+
+On Windows, the normal build and publish targets automatically download the pinned **FFmpeg 9.0.2** static distribution, verify its SHA-256 and bundle `ffmpeg.exe`, `ffprobe.exe` and the licence notices into the application's `ffmpeg\` folder. The archive is cached under `obj\ffmpeg-cache\` and reused on subsequent builds. No manual `winget` installation is needed.
+
+To skip automatic FFmpeg bundling:
 
 ```powershell
 dotnet build CrypticVideo.csproj -c Debug -p:BundleFFmpeg=false
 ```
 
-In that case, you must supply compatible FFmpeg and FFprobe executables yourself for media features to work.
+Media features still need compatible FFmpeg and FFprobe executables. Put both in the app's `ffmpeg\` directory, add their directory to `PATH`, or set `CRYPTICVIDEO_FFMPEG_DIR` to their directory.
 
-## Publish a release
+## Optional native GPU preview / compositing
 
-Create a Windows x64 release directory using:
+The standard build works without native C++ tools and retains FFmpeg preview/export. To compile the **opt-in** D3D11VA decoder and HLSL GPU compositor, you additionally need **Visual Studio 2022** with **Desktop development with C++**, **CMake** available on `PATH`, an x64 Windows environment and a compatible D3D11 GPU/driver for hardware playback.
+
+From the repository root:
+
+```powershell
+dotnet build CrypticVideo.csproj -c Debug -p:BuildNativeGpuDecoder=true
+dotnet run --project CrypticVideo.csproj -c Debug --no-build
+```
+
+This downloads and SHA-256-verifies a **separate FFmpeg 9.0.2 shared SDK**, caches headers in `obj\ffmpeg-gpu-native-cache\`, builds `CrypticVideo.GpuDecode.dll` and copies the DLL, shared FFmpeg libraries and notices into `bin\Debug\net8.0\gpu-native\`. The normal `ffmpeg\` executables are still needed. The native build is **not** part of the default command.
+
+You can also install the native bridge after an ordinary Debug build:
+
+```powershell
+.\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net8.0
+```
+
+In the editor, enable **Native GPU** or **GPU FX** in the viewer for supported media/timelines. **Advanced: Prepare GPU** uses an explicit hybrid FFmpeg-to-SDR-preview step for more complex timelines. Unsupported media, effects, drivers and failed native operations fall back to the existing FFmpeg preview; export continues to use FFmpeg. These paths are experimental, not guaranteed to accelerate every project.
+
+To compile and run the optional native decoder/compositor smoke tests on a real GPU, provide an existing compatible SDR video:
+
+```powershell
+.\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net8.0 -SmokeTest -SmokeVideo "C:\Videos\sample.mp4"
+```
+
+For the implementation details, supported features and limitations, see [GPU rendering Phase 3](docs/GPU_RENDERING_PHASE3.md), [Phase 4](docs/GPU_RENDERING_PHASE4.md) and [Phase 5](docs/GPU_RENDERING_PHASE5.md).
+
+## Publish (Windows x64)
+
+For a framework-dependent Release build:
 
 ```powershell
 dotnet publish CrypticVideo.csproj -c Release -r win-x64 --self-contained false -o publish/CrypticVideo
+.\publish\CrypticVideo\CrypticVideo.exe
 ```
 
-Run `publish/CrypticVideo/CrypticVideo.exe` to start the published editor. Because this is a **framework-dependent** publication, the destination computer needs the compatible .NET 8 Runtime.
+The target PC needs a compatible **.NET 8 runtime**. Distribute the **entire** `publish\CrypticVideo\` directory, including `ffmpeg\` and its notices; do not copy only the EXE.
 
-When copying or distributing the published application, **keep the entire output directory**, particularly its `ffmpeg` folder and associated notices.
+If you also need the optional native GPU runtime in the published folder, include `-p:BuildNativeGpuDecoder=true` on the `dotnet publish` command and retain `gpu-native\` and its licences. This requires the native build prerequisites listed above.
 
 ## Troubleshooting
 
-- **Restore fails:** check your network access and NuGet package sources, then rerun `dotnet restore`.
-- **FFmpeg download fails:** rerun the build with a working connection; the pinned archive is verified and cached once downloaded.
-- **Media cannot be read:** confirm `ffmpeg.exe` and `ffprobe.exe` are present in the output's `ffmpeg` folder.
-- **Published EXE does not launch:** install the .NET 8 Runtime for Windows x64.
+- **`dotnet` not found / missing SDK:** install the .NET 8 SDK (not just the runtime), restart PowerShell and verify `dotnet --info`.
+- **NuGet restore fails:** check network access and package sources; retry `dotnet restore CrypticVideo.csproj`.
+- **FFmpeg download or checksum fails:** check GitHub release connectivity; the normal build needs its verified archive. If you deliberately disabled bundling, check `CRYPTICVIDEO_FFMPEG_DIR` or `PATH`.
+- **Imported media cannot be probed or played:** verify `bin\Debug\net8.0\ffmpeg\ffmpeg.exe` and `ffprobe.exe` exist (or supply both via the configured directory).
+- **Native GPU build fails:** confirm the Visual Studio 2022 C++ workload and CMake are installed, and run from a Windows x64 environment. The native module and shared FFmpeg DLLs must be together in `gpu-native\`.
+- **Native GPU mode is unavailable:** check driver/codec support and select software preview; this is an optional feature and should not prevent the standard editor from running.
+- **Published app does not start:** verify the matching .NET 8 runtime is installed and that the complete publish directory was copied.
 
-For the FFmpeg source, checksum and license information, see `third_party/ffmpeg/NOTICE.md`.
+For FFmpeg source, checksum and redistribution obligations, see [third_party/ffmpeg/NOTICE.md](third_party/ffmpeg/NOTICE.md).
 
 ## Features
 
-Detailed feature descriptions and editing workflows are in [FEATURES.txt](FEATURES.txt).
+Detailed features and editing workflows are in [FEATURES.txt](FEATURES.txt).
