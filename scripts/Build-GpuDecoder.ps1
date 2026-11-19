@@ -19,9 +19,14 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = Split-Path -Parent $PSScriptRoot
-$target = [IO.Path]::GetFullPath($TargetDirectory)
-$build = [IO.Path]::GetFullPath($BuildDirectory)
-$cache = [IO.Path]::GetFullPath($CacheDirectory)
+# Resolve relative paths against the PowerShell location, not the process
+# working directory ([IO.Path]::GetFullPath uses the latter).
+function Resolve-FullPath([string]$Path) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+}
+$target = Resolve-FullPath $TargetDirectory
+$build = Resolve-FullPath $BuildDirectory
+$cache = Resolve-FullPath $CacheDirectory
 $include = Join-Path $cache 'include'
 $nativeDirectory = Join-Path $target 'gpu-native'
 
@@ -34,14 +39,35 @@ if (-not (Test-Path (Join-Path $include 'libavcodec\avcodec.h'))) {
 if (-not (Test-Path (Join-Path $nativeDirectory 'avcodec-63.dll'))) {
     throw "Missing pinned shared FFmpeg runtime in $nativeDirectory."
 }
-if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
-    throw 'CMake is required (Visual Studio 2022 C++ Desktop Development workload).'
+$generator = 'Visual Studio 17 2022'
+# The first cmake on PATH may be an MSYS2/Cygwin build (e.g. devkitPro) that
+# has no Visual Studio generators, so prefer the copy bundled with VS 2022 and
+# accept any candidate only if it actually offers the required generator.
+$cmakeCandidates = @()
+$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+if (Test-Path $vswhere) {
+    $vsPath = & $vswhere -latest -version '[17.0,18.0)' -products * `
+        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if ($vsPath) {
+        $cmakeCandidates += Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+    }
 }
+$cmakeCandidates += @(Get-Command cmake -All -CommandType Application -ErrorAction SilentlyContinue |
+    ForEach-Object Source)
+$cmakeCandidates += Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe'
+$cmake = $cmakeCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique |
+    Where-Object { (& $_ --help 2>$null) -match [regex]::Escape($generator) } |
+    Select-Object -First 1
+if (-not $cmake) {
+    throw "No CMake with the '$generator' generator was found. Install the Visual Studio 2022 " +
+        '"Desktop development with C++" workload (it bundles CMake) or CMake for Windows.'
+}
+Write-Host "Using CMake: $cmake"
 New-Item -ItemType Directory -Force -Path $build, $nativeDirectory | Out-Null
 $source = Join-Path $root 'native\GpuDecoder'
-& cmake -S $source -B $build -G 'Visual Studio 17 2022' -A x64 "-DFFMPEG_INCLUDE_DIR=$include" "-DBUILD_GPU_SMOKE=$($SmokeTest.IsPresent.ToString().ToUpperInvariant())"
+& $cmake -S $source -B $build -G $generator -A x64 "-DFFMPEG_INCLUDE_DIR=$include" "-DBUILD_GPU_SMOKE=$($SmokeTest.IsPresent.ToString().ToUpperInvariant())"
 if ($LASTEXITCODE -ne 0) { throw "CMake configuration failed ($LASTEXITCODE)." }
-& cmake --build $build --config Release
+& $cmake --build $build --config Release
 if ($LASTEXITCODE -ne 0) { throw "Native decoder compilation failed ($LASTEXITCODE)." }
 $built = Join-Path $build 'Release\CrypticVideo.GpuDecode.dll'
 if (-not (Test-Path $built)) { throw "CMake build did not produce $built" }
@@ -59,7 +85,7 @@ if ($SmokeTest) {
     }
     Copy-Item $compositorTest -Destination $nativeDirectory -Force
     if ($SmokeVideo) {
-        $video = [IO.Path]::GetFullPath($SmokeVideo)
+        $video = Resolve-FullPath $SmokeVideo
         if (-not (Test-Path $video)) { throw "Cannot find smoke-test video: $video" }
         & (Join-Path $nativeDirectory 'CrypticVideo.GpuDecodeSmoke.exe') $video
         if ($LASTEXITCODE -ne 0) { throw "GPU hardware decoding smoke test failed ($LASTEXITCODE)." }
