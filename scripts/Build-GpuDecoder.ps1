@@ -12,7 +12,9 @@ param(
     [Parameter(Mandatory=$true)][string]$TargetDirectory,
     [string]$BuildDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'obj\gpu-decoder-build'),
     [string]$CacheDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'obj\ffmpeg-gpu-native-cache'),
-    [switch]$SkipDownload
+    [switch]$SkipDownload,
+    [switch]$SmokeTest,
+    [string]$SmokeVideo = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -37,7 +39,7 @@ if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
 }
 New-Item -ItemType Directory -Force -Path $build, $nativeDirectory | Out-Null
 $source = Join-Path $root 'native\GpuDecoder'
-& cmake -S $source -B $build -G 'Visual Studio 17 2022' -A x64 "-DFFMPEG_INCLUDE_DIR=$include"
+& cmake -S $source -B $build -G 'Visual Studio 17 2022' -A x64 "-DFFMPEG_INCLUDE_DIR=$include" "-DBUILD_GPU_SMOKE=$($SmokeTest.IsPresent.ToString().ToUpperInvariant())"
 if ($LASTEXITCODE -ne 0) { throw "CMake configuration failed ($LASTEXITCODE)." }
 & cmake --build $build --config Release
 if ($LASTEXITCODE -ne 0) { throw "Native decoder compilation failed ($LASTEXITCODE)." }
@@ -45,4 +47,17 @@ $built = Join-Path $build 'Release\CrypticVideo.GpuDecode.dll'
 if (-not (Test-Path $built)) { throw "CMake build did not produce $built" }
 Copy-Item $built -Destination $nativeDirectory -Force
 Write-Host "Built and installed native GPU decoder: $(Join-Path $nativeDirectory 'CrypticVideo.GpuDecode.dll')"
+if ($SmokeTest) {
+    $testExe = Join-Path $build 'ReleaseCrypticVideo.GpuDecodeSmoke.exe'
+    if (-not (Test-Path $testExe)) {
+        throw 'Optional native D3D11VA smoke-test executable was not produced.'
+    }
+    Copy-Item $testExe -Destination $nativeDirectory -Force
+    if ($SmokeVideo) {
+        $video = [IO.Path]::GetFullPath($SmokeVideo)
+        if (-not (Test-Path $video)) { throw "Cannot find smoke-test video: $video" }
+        & (Join-Path $nativeDirectory 'CrypticVideo.GpuDecodeSmoke.exe') $video
+        if ($LASTEXITCODE -ne 0) { throw "GPU hardware decoding smoke test failed ($LASTEXITCODE)." }
+    }
+}
 Write-Host 'Open CrypticVideo and enable Native GPU Decode for an eligible single-clip SDR timeline.'
