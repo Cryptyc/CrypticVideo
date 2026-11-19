@@ -16,7 +16,8 @@ internal static class RendererProfiler
     internal const int SampleLimit = 512;
     private static int _enabled;
     private static readonly ConcurrentDictionary<string, Stage> Stages = new();
-    private static readonly ConcurrentDictionary<int, Process> Children = new();
+    private sealed record TrackedProcess(Process Handle, long CpuBaselineTicks);
+    private static readonly ConcurrentDictionary<int, TrackedProcess> Children = new();
     private static readonly Process Editor = Process.GetCurrentProcess();
     private static readonly object CpuGate = new();
     private static TimeSpan _previousCpu = Editor.TotalProcessorTime;
@@ -159,6 +160,16 @@ internal static class RendererProfiler
         Interlocked.Exchange(ref _cacheHit, 0);
         Interlocked.Exchange(ref _cacheMiss, 0);
         Interlocked.Exchange(ref _fallback, 0);
+        // Reset baselines for FFmpeg helpers that remain active during a
+        // manual reset; report CPU time since reset, not process creation.
+        foreach (var pair in Children.ToArray())
+        {
+            var updated = pair.Value with
+            {
+                CpuBaselineTicks = SafeCpu(pair.Value.Handle).Ticks
+            };
+            Children.TryUpdate(pair.Key, updated, pair.Value);
+        }
         Interlocked.Exchange(ref _generation, -1);
         Volatile.Write(ref _presented, 0);
         Volatile.Write(ref _dropped, 0);
@@ -184,7 +195,8 @@ internal static class RendererProfiler
             // attribute actual FFmpeg renderer processes to this profiler.
             if (!Path.GetFileNameWithoutExtension(process.StartInfo.FileName)
                 .Equals("ffmpeg", StringComparison.OrdinalIgnoreCase)) return;
-            if (Children.TryAdd(process.Id, process))
+            if (Children.TryAdd(process.Id,
+                new TrackedProcess(process, SafeCpu(process).Ticks)))
                 Interlocked.Increment(ref _childStarts);
         }
         catch (InvalidOperationException) { }
@@ -197,8 +209,9 @@ internal static class RendererProfiler
         {
             // Dispose(), the playback worker and snapshot expiry can all
             // observe the same process. Attribute its total CPU only once.
-            if (!Children.TryRemove(process.Id, out _)) return;
-            Interlocked.Add(ref _ffmpegCpuTicks, SafeCpu(process).Ticks);
+            if (!Children.TryRemove(process.Id, out var tracked)) return;
+            Interlocked.Add(ref _ffmpegCpuTicks, Math.Max(0,
+                SafeCpu(process).Ticks - tracked.CpuBaselineTicks));
             Max(ref _ffmpegPeakBytes, SafePeak(process));
         }
         catch (InvalidOperationException) { }
@@ -256,7 +269,7 @@ internal static class RendererProfiler
         long working = 0;
         foreach (var pair in Children.ToArray())
         {
-            var process = pair.Value;
+            var process = pair.Value.Handle;
             try
             {
                 if (process.HasExited)
@@ -266,7 +279,8 @@ internal static class RendererProfiler
                 }
                 working += SafeWorkingSet(process);
                 Max(ref _ffmpegPeakBytes, SafePeak(process));
-                runningCpu += SafeCpu(process).Ticks;
+                runningCpu += Math.Max(0,
+                    SafeCpu(process).Ticks - pair.Value.CpuBaselineTicks);
             }
             catch (Exception ex) when (ex is InvalidOperationException or
                 System.ComponentModel.Win32Exception or ObjectDisposedException)
