@@ -5959,3 +5959,25 @@ menu on a title clip or configurable **Ctrl+Alt+Shift+G**.
 
 No CI, automated build checks, project schema migration, cloud dependency
 or GPU-native renderer changes.
+
+
+## GPU-Native Rendering Phase 0 — Instrumentation & Benchmark Baseline
+- **Options > GPU Rendering Diagnostics & Benchmarks…** displays live
+  presenter/FFmpeg stage percentiles (P50/P95/P99), editor and FFmpeg CPU
+  usage, working-set memory, cache hits/misses and dropped-frame/lateness
+  data. Profiling is active only while the diagnostics window is open.
+- Best-effort Windows PDH GPU Engine activity and per-process dedicated GPU
+  memory are shown when supported. These are NOT GPU execution times;
+  native D3D11 timestamp queries will be added with the GPU renderer.
+- Repeatable current-timeline benchmark of the real FFmpeg preview graph:
+  fixed 60/120/240/480 frames, Software / D3D11VA / CUDA modes, full or
+  fast preview resolution, excluded warm-up and 1/3/5 recorded passes.
+- Results include FPS, first-frame latency, frame read P50/P95,
+  FFmpeg CPU time and memory, frame-sample fingerprint, machine metadata,
+  FFmpeg binary hash and source/graph fingerprints. Export JSON.
+- Synthetic 1080p/4K benchmark fixture generator and JSON baseline
+  comparison PowerShell scripts provided under scripts/.
+- Full usage, interpretation, GPU counter limitations and the Windows
+  validation checklist are in docs/GPU_RENDERING_PHASE0.md.
+- No CI, build workflows, project schema changes or GPU native engine
+  modifications in this phase.
