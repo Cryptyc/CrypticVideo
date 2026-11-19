@@ -55,9 +55,10 @@ struct alignas(16) LayerConstants {
     Float4 colour;      // opacity, exposure, contrast, saturation
     Float4 colour2;     // gamma, blend mode, mask shape, inverted
     Float4 mask;        // centerX, centerY, width, height (source UV)
-    Float4 transition;  // kind, fadeIn progression, fadeOut progression, softness
+    Float4 transition;  // kind, fadeIn progression, fadeOut progression, wipe softness
+    Float4 maskControl; // mask feather, reserved, reserved, reserved
 };
-static_assert(sizeof(LayerConstants) == 80, "Native layer parameter ABI changed");
+static_assert(sizeof(LayerConstants) == 96, "Native layer parameter ABI changed");
 
 constexpr char kShader[] = R"HLSL(
 Texture2D BaseImage : register(t0);
@@ -68,7 +69,8 @@ cbuffer Params : register(b0) {
     float4 Grade;       // opacity, exposure, contrast, saturation
     float4 Grade2;      // gamma, blend enum, mask enum, inversion
     float4 Mask;        // center.xy, size.xy in source coordinates
-    float4 Transition;  // kind, in, out, softness
+    float4 Transition;  // kind, in, out, wipe softness
+    float4 MaskControl; // mask feather, reserved
 };
 struct VSOut { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
 VSOut VSMain(uint vertex : SV_VertexID) {
@@ -103,7 +105,7 @@ float MaskCoverage(float2 uv) {
     if (kind == 0) return 1.0;
     float2 halfSize = max(Mask.zw*.5, .0001);
     float2 v = uv - Mask.xy;
-    float feather = max(Transition.w, .00001);
+    float feather = max(MaskControl.x, .00001);
     // Ellipse distance normalized to its own axes; rectangle distance
     // normalized to source UV. Feather blends instead of hard cutting.
     float d = kind == 2
