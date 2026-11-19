@@ -143,6 +143,29 @@ Check("effect changes are undoable and redoable", () =>
     Near(project.Clips.Single().Zoom, 2, "redo zoom");
 });
 
+Check("preview filter graph returns to neutral after a reset", () =>
+{
+    var clip = new TimelineClip { Start = 0, Duration = 5 };
+    RenderSequence Snapshot()
+    {
+        var renderClip = new RenderClip("test", "fixture.mp4", 0, 0, 5, 0,
+            clip.GetEffects(), false, false, "", clip.Keyframes.ToArray(),
+            VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+        return new RenderSequence(new[] { renderClip }, 5, SequenceSettings.Default);
+    }
+    var neutral = TimelinePreviewGraph.VideoFilter(Snapshot());
+    ClipTransformEditing.Set(clip, ClipKeyframeProperty.Rotation, 0, 180);
+    ClipTransformEditing.Set(clip, ClipKeyframeProperty.Zoom, 0, 2);
+    var changed = TimelinePreviewGraph.VideoFilter(Snapshot());
+    Expect(changed != neutral && changed.Contains("rotate=a=", StringComparison.Ordinal),
+        "the changed preview filter graph ignored rotation");
+    ClipTransformEditing.Set(clip, ClipKeyframeProperty.Rotation, 0, 0);
+    ClipTransformEditing.Set(clip, ClipKeyframeProperty.Zoom, 0, 1);
+    var restored = TimelinePreviewGraph.VideoFilter(Snapshot());
+    Expect(restored == neutral,
+        "the neutral reset did not remove obsolete transform filters");
+});
+
 Check("still cache keys include project and proxy revisions", () =>
 {
     var cache = new CompositeStillCache();
@@ -158,5 +181,5 @@ Check("still cache keys include project and proxy revisions", () =>
     Expect(cache.Count == 0, "cache clear retained frames");
 });
 
-Console.WriteLine($"Playback/effects regression checks: {passed}/8 passed.");
-if (passed != 8) Environment.ExitCode = 1;
+Console.WriteLine($"Playback/effects regression checks: {passed}/9 passed.");
+if (passed != 9) Environment.ExitCode = 1;
