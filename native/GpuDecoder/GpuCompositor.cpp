@@ -400,18 +400,19 @@ public:
             _context->ClearRenderTargetView(_pingpong[0].target.Get(),clear);
             int current=0;
             int count=0;
-            // Ordered low-to-high layers, as compiled by the typed DAG.
+            std::array<bool,kMaxSources> active{};
+            // PREPARE all inputs before submitting GPU draws. If a decoder
+            // is busy we can release every keyed source immediately: no
+            // shader has started reading a previous source's memory.
             for(int i=0;i<Count();i++) {
                 if(!std::isfinite(times[i]))
                     throw std::runtime_error("Nonfinite source PTS");
-                if(times[i]<0)continue; // outside clip's visible interval
+                if(times[i]<0)continue;
                 double pts{};
                 int bits{};
                 const int decoded=cv_gpu_decode(_sources[i]->decoder,
                     times[i],0,&pts,&bits);
                 if(decoded==1) {
-                    // No new source frame: render the rest through FFmpeg
-                    // rather than silently using an old GPU texture.
                     ReleaseSources();
                     dest.mutex->ReleaseSync(0);
                     outputOwned=false;
@@ -427,9 +428,16 @@ public:
                         "GPU layer's keyed texture is locked unexpectedly");
                 Check(acquire,"Cannot acquire D3D11VA GPU layer");
                 source.acquired=true;
-                Draw(source,layers[i],_pingpong[current],_pingpong[1-current]);
-                current=1-current;
+                active[i]=true;
                 count++;
+            }
+            // Composite in the exact bottom-to-top order determined by
+            // RenderExecutionGraph. Inputs are held until the GPU fence.
+            for(int i=0;i<Count();i++) {
+                if(!active[i])continue;
+                Draw(*_sources[i],layers[i],
+                    _pingpong[current],_pingpong[1-current]);
+                current=1-current;
             }
             _context->CopyResource(dest.texture.Get(),
                 _pingpong[current].texture.Get());
@@ -442,8 +450,11 @@ public:
             return 0;
         }
         catch(...) {
-            // No outstanding GPU operations are safe to ignore on error:
-            // the parent destroys this compositor and falls back to FFmpeg.
+            // One shader may have already been submitted when a later draw
+            // fails. Keep decoder input slices leased until a bounded GPU
+            // fence or a device-removal failure. The caller disposes this
+            // compositor and activates FFmpeg on any error.
+            try {WaitFence();} catch(...) {}
             ReleaseSources();
             if(outputOwned)dest.mutex->ReleaseSync(0);
             throw;
