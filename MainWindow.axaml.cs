@@ -1853,6 +1853,7 @@ public partial class MainWindow : Window
             if (_activeGpuFirstPlayback)
             {
                 _gpuCompositeSurface?.CancelPendingStillTime();
+                RendererProfiler.SetBackend("GPU-first native D3D11VA/HLSL (audio-master)");
                 // No parallel FFmpeg video composite, no raw BGRA pipe, and
                 // no background preview rendering during GPU-first playback.
                 _renderCacheDebounce.Stop();
