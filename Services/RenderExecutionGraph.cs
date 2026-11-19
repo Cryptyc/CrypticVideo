@@ -102,8 +102,16 @@ internal sealed class RenderExecutionGraph
             if (string.IsNullOrWhiteSpace(node.Id) || !seen.TryAdd(node.Id, node))
                 throw new InvalidOperationException(
                     "Render graph contains a duplicate or empty node ID.");
-            var expectedStream = node.Stage is >= RenderStage.AudioInput and <= RenderStage.AudioOutput
-                ? RenderStream.Audio : RenderStream.Video;
+            var expectedStream = node.Stage switch
+            {
+                RenderStage.AudioInput or RenderStage.AudioTimeRemap or
+                RenderStage.AudioEffects or RenderStage.AudioPlacement or
+                RenderStage.AudioTrackMix or RenderStage.AudioTrackEffects or
+                RenderStage.AudioSidechainDucking or RenderStage.AudioMasterMix or
+                RenderStage.AudioSilence or RenderStage.AudioOutput =>
+                    RenderStream.Audio,
+                _ => RenderStream.Video
+            };
             if (node.Format.Stream != expectedStream)
                 throw new InvalidOperationException(
                     "Render graph node stream disagrees with its typed stage: " + node.Id);
