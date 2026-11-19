@@ -15,7 +15,10 @@ internal sealed record MotionGraphicsTemplate(
     double PositionX, double PositionY, double Zoom, double Rotation,
     IReadOnlyList<ClipKeyframe> Keys,
     double FadeIn = 0.3, double FadeOut = 0.3,
-    bool MotionOnly = false);
+    bool MotionOnly = false,
+    VideoTransitionKind Transition = VideoTransitionKind.Dissolve,
+    double TransitionSoftness = 0,
+    KeyframeEasing TransitionEasing = KeyframeEasing.Linear);
 
 internal sealed record MotionTemplatePackage(int Version, MotionGraphicsTemplate Template);
 
@@ -53,6 +56,10 @@ internal static class MotionGraphicsTemplateLibrary
             !double.IsFinite(template.FadeIn) || !double.IsFinite(template.FadeOut) ||
             template.FadeIn < 0 || template.FadeOut < 0 ||
             template.FadeIn + template.FadeOut > template.Duration ||
+            !Enum.IsDefined(template.Transition) ||
+            !Enum.IsDefined(template.TransitionEasing) ||
+            !double.IsFinite(template.TransitionSoftness) ||
+            template.TransitionSoftness is < 0 or > .25 ||
             template.Graphic is null ||
             template.Keys is not { Count: <= MaxMotionKeys } ||
             template.Keys.Any(key => !ValidKey(key, template.Duration)) ||
@@ -259,6 +266,8 @@ internal static class MotionGraphicsTemplateLibrary
             var items = JsonSerializer.Deserialize<List<MotionGraphicsTemplate>>(
                 File.ReadAllText(CustomFile), Json) ?? new();
             if (items.Count > MaxCustom || items.Any(p => !Valid(p)) ||
+                items.Any(p => p.Id.StartsWith("builtin-", StringComparison.Ordinal) ||
+                    p.Id.StartsWith("style-", StringComparison.Ordinal)) ||
                 items.Select(p => p.Id).Distinct(StringComparer.Ordinal).Count() != items.Count)
                 return new();
             return items;
@@ -271,7 +280,8 @@ internal static class MotionGraphicsTemplateLibrary
     {
         if (items.Count > MaxCustom || items.Any(p => !Valid(p)) ||
             items.Select(p => p.Id).Distinct(StringComparer.Ordinal).Count() != items.Count ||
-            items.Any(p => p.Id.StartsWith("builtin-", StringComparison.Ordinal)))
+            items.Any(p => p.Id.StartsWith("builtin-", StringComparison.Ordinal) ||
+                p.Id.StartsWith("style-", StringComparison.Ordinal)))
             throw new InvalidDataException("Invalid or duplicate custom templates.");
         var json = JsonSerializer.Serialize(items, Json);
         if (Encoding.UTF8.GetByteCount(json) > MaxFileBytes)
@@ -326,7 +336,10 @@ internal static class MotionGraphicsTemplateLibrary
             duration, clip.PositionX, clip.PositionY, clip.Zoom,
             clip.RotationDegrees, keys,
             Math.Min(clip.VideoFadeIn, duration / 2),
-            Math.Min(clip.VideoFadeOut, duration / 2));
+            Math.Min(clip.VideoFadeOut, duration / 2),
+            Transition: clip.VideoTransition,
+            TransitionSoftness: clip.VideoTransitionSoftness,
+            TransitionEasing: clip.VideoTransitionEasing);
         if (!Valid(preset))
             throw new InvalidDataException(
                 "This title contains unsupported or out-of-range template values.");
@@ -426,8 +439,9 @@ internal static class MotionGraphicsTemplateLibrary
             ClipKeyframeProperty.Zoom or ClipKeyframeProperty.Rotation);
         clip.Keyframes.AddRange(scaled);
         clip.Keyframes.Sort((a, b) => a.Time.CompareTo(b.Time));
-        clip.VideoTransition = template.FadeIn + template.FadeOut > 0
-            ? VideoTransitionKind.Dissolve : VideoTransitionKind.None;
+        clip.VideoTransition = template.Transition;
+        clip.VideoTransitionSoftness = template.TransitionSoftness;
+        clip.VideoTransitionEasing = template.TransitionEasing;
         clip.VideoFadeIn = Math.Min(template.FadeIn * duration / template.Duration,
             duration / 2);
         clip.VideoFadeOut = Math.Min(template.FadeOut * duration / template.Duration,
