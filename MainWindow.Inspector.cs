@@ -80,6 +80,8 @@ public partial class MainWindow : IClipEditHost
     void IClipEditHost.CommitEdit() => CommitEdit();
     void IClipEditHost.MarkDirty() => MarkDirty();
     void IClipEditHost.RefreshInspector() => UpdateInspector();
+    void IClipEditHost.BrowseMotionTemplates() =>
+        MotionTemplates_Click(null, new RoutedEventArgs());
     void IClipEditHost.SetStatus(string message) => SetStatus(message);
     void IClipEditHost.SeekTo(double seconds) => SeekTo(seconds);
     void IClipEditHost.PausePlayback() => PausePlayback();
