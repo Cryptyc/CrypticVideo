@@ -1,0 +1,204 @@
+using System.Runtime.InteropServices;
+
+namespace CrypticVideo.Services;
+
+/// <summary>
+/// Managed binding to Phase 4 HLSL renderer. The bridge is in the same
+/// optional app-private DLL as Phase 3's FFmpeg D3D11VA decoder and uses
+/// a fixed 3-output texture pool. No media pixels cross this ABI.
+/// </summary>
+internal sealed class NativeGpuCompositor : IDisposable
+{
+    private IntPtr _handle;
+    private readonly Api _api;
+    public const int MaximumSurfaces = 3;
+
+    public enum FrameStatus { Presented, Busy }
+
+    private NativeGpuCompositor(IntPtr handle, Api api)
+    {
+        _handle = handle;
+        _api = api;
+    }
+
+    public static NativeGpuCompositor Open(GpuCompositePlan plan, int width,
+        int height)
+    {
+        if (!NativeGpuDecoder.IsInstalled)
+            throw new NotSupportedException(
+                "The optional native FFmpeg 9 D3D11VA library is not installed. " +
+                "Build with -p:BuildNativeGpuDecoder=true on Windows.");
+        if (plan.Layers.Count is < 1 or > GpuCompositePlan.MaximumVideoSources)
+            throw new ArgumentOutOfRangeException(nameof(plan));
+        if (!OperatingSystem.IsWindows() || width < 2 || height < 2 ||
+            width > 1920 || height > 1080 || (width & 1) != 0 ||
+            (height & 1) != 0)
+            throw new NotSupportedException(
+                "Native D3D11 compositing requires Windows and even ≤1920×1080 output.");
+        if (Marshal.SizeOf<GpuLayerConstants>() != 80)
+            throw new InvalidOperationException(
+                "GPU HLSL constant layout does not match the native ABI.");
+
+        var api = Api.Current;
+        if (api.Abi() != 4)
+            throw new NotSupportedException(
+                "GPU compositor ABI mismatch. Rebuild the native Phase 4 DLL.");
+
+        // Explicit UTF-16 argv array. The native API copies no pointer after
+        // return; allocate/unwind every string even when an opener fails.
+        var strings = new List<IntPtr>(plan.SourcePaths.Count);
+        IntPtr pointerArray = IntPtr.Zero;
+        try
+        {
+            foreach (var path in plan.SourcePaths)
+                strings.Add(Marshal.StringToHGlobalUni(path));
+            pointerArray = Marshal.AllocHGlobal(IntPtr.Size * strings.Count);
+            Marshal.Copy(strings.ToArray(), 0, pointerArray, strings.Count);
+            var result = api.Open(pointerArray, strings.Count, width, height,
+                out var handle);
+            if (result != 0 || handle == IntPtr.Zero)
+                throw new NotSupportedException(
+                    "Native GPU compositor could not initialise. It needs a " +
+                    "D3D11 feature-level 11 GPU able to share all decoder textures.");
+            if (api.SurfaceCount(handle) != MaximumSurfaces)
+            {
+                api.Close(handle);
+                throw new InvalidOperationException(
+                    "Native compositing output pool does not contain three textures.");
+            }
+            return new NativeGpuCompositor(handle, api);
+        }
+        finally
+        {
+            foreach (var ptr in strings) Marshal.FreeHGlobal(ptr);
+            if (pointerArray != IntPtr.Zero)
+                Marshal.FreeHGlobal(pointerArray);
+        }
+    }
+
+    /// <summary>
+    /// Called by one background worker at a time. Do not resubmit an output
+    /// slot until its corresponding Avalonia UpdateWithKeyedMutexAsync
+    /// completes. Busy means keep existing software frame, never allocate.
+    /// </summary>
+    public FrameStatus Render(double[] sourceTimes,
+        GpuLayerConstants[] layers, int slot, out int activeLayers)
+    {
+        if (_handle == IntPtr.Zero)
+            throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        if (sourceTimes.Length != layers.Length ||
+            sourceTimes.Length is < 1 or > GpuCompositePlan.MaximumVideoSources ||
+            slot is < 0 or >= MaximumSurfaces)
+            throw new ArgumentException(
+                "Invalid compositing sources/parameters/output slot.");
+        using var times = new PinnedArray<double>(sourceTimes);
+        using var constants = new PinnedArray<GpuLayerConstants>(layers);
+        var status = _api.Render(_handle, times.Pointer, constants.Pointer,
+            slot, out activeLayers);
+        if (status == 1) return FrameStatus.Busy;
+        if (status != 0)
+            throw new InvalidOperationException(
+                "D3D11 HLSL GPU compositing failed: " + _api.Error(_handle));
+        return FrameStatus.Presented;
+    }
+
+    public IntPtr SharedHandle(int slot)
+    {
+        if (_handle == IntPtr.Zero)
+            throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        if (slot is < 0 or >= MaximumSurfaces)
+            throw new ArgumentOutOfRangeException(nameof(slot));
+        var shared = _api.SharedHandle(_handle, slot);
+        if (shared == IntPtr.Zero)
+            throw new InvalidOperationException(
+                "GPU composed frame is not exported as a keyed DXGI texture.");
+        return shared;
+    }
+
+    public void Dispose()
+    {
+        var handle = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (handle != IntPtr.Zero) _api.Close(handle);
+    }
+
+    private sealed class PinnedArray<T> : IDisposable where T : struct
+    {
+        private GCHandle _pin;
+        public IntPtr Pointer => _pin.AddrOfPinnedObject();
+        public PinnedArray(T[] array) =>
+            _pin = GCHandle.Alloc(array, GCHandleType.Pinned);
+        public void Dispose()
+        {
+            if (_pin.IsAllocated) _pin.Free();
+        }
+    }
+
+    private sealed class Api
+    {
+        private static readonly Lazy<Api> Loader =
+            new(OpenExports, LazyThreadSafetyMode.ExecutionAndPublication);
+        private readonly AbiDelegate _abi;
+        private readonly OpenDelegate _open;
+        private readonly FrameDelegate _frame;
+        private readonly SharedDelegate _shared;
+        private readonly CountDelegate _count;
+        private readonly ErrorDelegate _error;
+        private readonly CloseDelegate _close;
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate uint AbiDelegate();
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate int OpenDelegate(IntPtr paths, int count,
+            int width, int height, out IntPtr handle);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate int FrameDelegate(IntPtr handle, IntPtr times,
+            IntPtr parameters, int slot, out int activeLayers);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate IntPtr SharedDelegate(IntPtr handle, int slot);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate int CountDelegate(IntPtr handle);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate IntPtr ErrorDelegate(IntPtr handle);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate void CloseDelegate(IntPtr handle);
+
+        private Api(IntPtr dll)
+        {
+            T Get<T>(string name) where T : Delegate =>
+                Marshal.GetDelegateForFunctionPointer<T>(
+                    NativeLibrary.GetExport(dll, name));
+            _abi = Get<AbiDelegate>("cv_composite_abi");
+            _open = Get<OpenDelegate>("cv_composite_open");
+            _frame = Get<FrameDelegate>("cv_composite_render");
+            _shared = Get<SharedDelegate>("cv_composite_shared_handle");
+            _count = Get<CountDelegate>("cv_composite_surface_count");
+            _error = Get<ErrorDelegate>("cv_composite_error");
+            _close = Get<CloseDelegate>("cv_composite_close");
+        }
+        private static Api OpenExports()
+        {
+            var path = Path.Combine(AppContext.BaseDirectory, "gpu-native",
+                "CrypticVideo.GpuDecode.dll");
+            var module = NativeLibrary.Load(path);
+            try { return new Api(module); }
+            catch
+            {
+                NativeLibrary.Free(module);
+                throw;
+            }
+        }
+        public static Api Current => Loader.Value;
+        public uint Abi() => _abi();
+        public int Open(IntPtr paths, int count, int width, int height,
+            out IntPtr handle) => _open(paths, count, width, height, out handle);
+        public int Render(IntPtr handle, IntPtr times, IntPtr parameters,
+            int slot, out int active) =>
+            _frame(handle, times, parameters, slot, out active);
+        public IntPtr SharedHandle(IntPtr handle, int slot) => _shared(handle, slot);
+        public int SurfaceCount(IntPtr handle) => _count(handle);
+        public string Error(IntPtr handle) =>
+            Marshal.PtrToStringUni(_error(handle)) ??
+            "Unknown HLSL/D3D11 compositing error.";
+        public void Close(IntPtr handle) => _close(handle);
+    }
+}
