@@ -14,7 +14,7 @@
 #define NOMINMAX
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi.h>
+#include <dxgi1_2.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
@@ -338,8 +338,11 @@ struct Decoder {
             ComPtr<IDXGIAdapter> adapter;
             CheckHr(dxgiDevice->GetAdapter(&adapter),
                 "Cannot identify D3D11VA hardware adapter");
-            DXGI_ADAPTER_DESC adapterDesc{};
-            CheckHr(adapter->GetDesc(&adapterDesc),
+            ComPtr<IDXGIAdapter1> adapter1;
+            CheckHr(adapter.As(&adapter1),
+                "D3D11VA GPU adapter does not support DXGI 1.1");
+            DXGI_ADAPTER_DESC1 adapterDesc{};
+            CheckHr(adapter1->GetDesc1(&adapterDesc),
                 "Cannot query D3D11VA GPU adapter");
             if ((adapterDesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)
                 Fail("Software WARP adapter is not a native hardware decoder.");
