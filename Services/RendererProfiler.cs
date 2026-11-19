@@ -184,8 +184,8 @@ internal static class RendererProfiler
             // attribute actual FFmpeg renderer processes to this profiler.
             if (!Path.GetFileNameWithoutExtension(process.StartInfo.FileName)
                 .Equals("ffmpeg", StringComparison.OrdinalIgnoreCase)) return;
-            Children[process.Id] = process;
-            Interlocked.Increment(ref _childStarts);
+            if (Children.TryAdd(process.Id, process))
+                Interlocked.Increment(ref _childStarts);
         }
         catch (InvalidOperationException) { }
     }
@@ -252,7 +252,7 @@ internal static class RendererProfiler
             }
             cpuPercent = _editorCpuPercent;
         }
-        var childCpu = Interlocked.Read(ref _ffmpegCpuTicks);
+        long runningCpu = 0;
         long working = 0;
         foreach (var pair in Children.ToArray())
         {
@@ -266,7 +266,7 @@ internal static class RendererProfiler
                 }
                 working += SafeWorkingSet(process);
                 Max(ref _ffmpegPeakBytes, SafePeak(process));
-                childCpu += SafeCpu(process).Ticks;
+                runningCpu += SafeCpu(process).Ticks;
             }
             catch (Exception ex) when (ex is InvalidOperationException or
                 System.ComponentModel.Win32Exception or ObjectDisposedException)
@@ -274,6 +274,10 @@ internal static class RendererProfiler
                 Children.TryRemove(pair.Key, out _);
             }
         }
+        // Finished() may have accounted for an exited process during the
+        // loop. Read the cumulative total AFTER scanning to avoid omitting
+        // its last CPU slice from the snapshot.
+        var childCpu = Interlocked.Read(ref _ffmpegCpuTicks) + runningCpu;
         double? childPercent;
         lock (CpuGate)
         {
