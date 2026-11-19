@@ -487,8 +487,9 @@ public partial class MainWindow
             var group = category.SelectedItem as string;
             var matches = all.Where(t =>
                 (group is null or "All categories" ||
-                    (group == "Custom" && !t.Id.StartsWith("builtin-",
-                        StringComparison.Ordinal)) ||
+                    (group == "Custom" &&
+                        !t.Id.StartsWith("builtin-", StringComparison.Ordinal) &&
+                        !t.Id.StartsWith("style-", StringComparison.Ordinal)) ||
                     t.Category.Equals(group, StringComparison.OrdinalIgnoreCase)) &&
                 (favouritesOnly.IsChecked != true || favourites.Contains(t.Id)) &&
                 (query.Length == 0 ||
