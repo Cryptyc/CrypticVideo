@@ -43,4 +43,18 @@
           Condition="'$(OS)' == 'Windows_NT' and '$(BundleFFmpeg)' != 'false' and '$(DesignTimeBuild)' != 'true'">
     <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\scripts\Install-Ffmpeg.ps1&quot; -OutputDirectory &quot;$(PublishDir)ffmpeg&quot; -CacheDirectory &quot;$(MSBuildProjectDirectory)\obj\ffmpeg-cache&quot;" />
   </Target>
+  <!-- Phase 3 uses a pinned *shared* FFmpeg SDK in a separate gpu-native
+       folder. Native compilation requires Visual Studio C++ and CMake.
+       It is opt-in so ordinary .NET builds and existing FFmpeg packaging
+       continue working on machines without a C++ toolchain. -->
+  <Target Name="BuildOptionalNativeGpuDecoder"
+          AfterTargets="Build"
+          Condition="'$(OS)' == 'Windows_NT' and '$(BuildNativeGpuDecoder)' == 'true' and '$(DesignTimeBuild)' != 'true'">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\scripts\Build-GpuDecoder.ps1&quot; -TargetDirectory &quot;$(TargetDir)&quot;" />
+  </Target>
+  <Target Name="PublishOptionalNativeGpuDecoder"
+          AfterTargets="Publish"
+          Condition="'$(OS)' == 'Windows_NT' and '$(BuildNativeGpuDecoder)' == 'true' and '$(DesignTimeBuild)' != 'true'">
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\scripts\Build-GpuDecoder.ps1&quot; -TargetDirectory &quot;$(PublishDir)&quot;" />
+  </Target>
 </Project>
