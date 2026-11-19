@@ -22,6 +22,9 @@ internal static class RendererProfiler
     private static TimeSpan _previousCpu = Editor.TotalProcessorTime;
     private static long _previousStamp = Stopwatch.GetTimestamp();
     private static double? _editorCpuPercent;
+    private static double? _childCpuPercent;
+    private static long _previousChildCpuTicks;
+    private static long _previousChildStamp = Stopwatch.GetTimestamp();
     private static long _ffmpegCpuTicks;
     private static long _ffmpegPeakBytes;
     private static int _childStarts;
@@ -139,6 +142,9 @@ internal static class RendererProfiler
         Interlocked.Exchange(ref _cacheMiss, 0);
         Interlocked.Exchange(ref _fallback, 0);
         Volatile.Write(ref _backend, "Unknown");
+        Interlocked.Exchange(ref _previousChildCpuTicks, 0);
+        Interlocked.Exchange(ref _previousChildStamp, Stopwatch.GetTimestamp());
+        _childCpuPercent = null;
         lock (CpuGate)
         {
             _previousCpu = SafeCpu(Editor);
@@ -163,9 +169,11 @@ internal static class RendererProfiler
         if (process is null || !Enabled) return;
         try
         {
+            // Dispose(), the playback worker and snapshot expiry can all
+            // observe the same process. Attribute its total CPU only once.
+            if (!Children.TryRemove(process.Id, out _)) return;
             Interlocked.Add(ref _ffmpegCpuTicks, SafeCpu(process).Ticks);
             Max(ref _ffmpegPeakBytes, SafePeak(process));
-            Children.TryRemove(process.Id, out _);
         }
         catch (InvalidOperationException) { }
     }
@@ -242,9 +250,25 @@ internal static class RendererProfiler
                 Children.TryRemove(pair.Key, out _);
             }
         }
+        double? childPercent;
+        lock (CpuGate)
+        {
+            var elapsed = Stopwatch.GetElapsedTime(_previousChildStamp,
+                currentStamp).TotalSeconds;
+            if (elapsed >= .05)
+            {
+                var ticks = childCpu;
+                var delta = Math.Max(0, ticks - _previousChildCpuTicks);
+                _childCpuPercent = delta / (double)TimeSpan.TicksPerSecond /
+                    elapsed / Math.Max(1, Environment.ProcessorCount) * 100;
+                _previousChildCpuTicks = ticks;
+                _previousChildStamp = currentStamp;
+            }
+            childPercent = _childCpuPercent;
+        }
         return new Snapshot(DateTimeOffset.UtcNow,
             Stages.OrderBy(x => x.Key).Select(x => x.Value.Snapshot(x.Key)).ToArray(),
-            Volatile.Read(ref _backend), cpuPercent, null,
+            Volatile.Read(ref _backend), cpuPercent, childPercent,
             SafeWorkingSet(Editor), working, Interlocked.Read(ref _ffmpegPeakBytes),
             TimeSpan.FromTicks(childCpu).TotalSeconds,
             Volatile.Read(ref _childStarts), Volatile.Read(ref _cacheHit),
