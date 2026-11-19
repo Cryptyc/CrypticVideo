@@ -80,6 +80,7 @@ internal sealed class GpuCompositePlan
                 clip.TimeRemap.Enabled ||
                 clip.CaptionText is not null ||
                 clip.VideoFadeLead > .001 ||
+                clip.VideoTransitionEasing != KeyframeEasing.Linear ||
                 clip.VideoTransition is not
                     (VideoTransitionKind.None or
                      VideoTransitionKind.Dissolve or
