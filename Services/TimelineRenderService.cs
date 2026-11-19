@@ -108,9 +108,12 @@ internal static class TimelineRenderService
     };
 
     public static RenderSequence Capture(EditorProject project,
-        bool requirePreparedStabilization = false) =>
-        CaptureSequence(project, project.ActiveSequence,
+        bool requirePreparedStabilization = false)
+    {
+        using var profiling = RendererProfiler.Measure("Render snapshot capture");
+        return CaptureSequence(project, project.ActiveSequence,
             new HashSet<string>(StringComparer.Ordinal), requirePreparedStabilization);
+    }
 
     private static RenderSequence CaptureSequence(EditorProject project,
         EditorSequence sequence, HashSet<string> visiting,
