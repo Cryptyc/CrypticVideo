@@ -14,8 +14,10 @@ using Microsoft::WRL::ComPtr;
 struct Float4 { float x, y, z, w; };
 struct alignas(16) LayerConstants {
     Float4 transform, colour, colour2, mask, transition, maskControl;
+    Float4 advancedColour, spatialEffects, additional, operation;
+    Float4 polygon[8], effects[4];
 };
-static_assert(sizeof(LayerConstants)==96, "HLSL parameter layout must be stable");
+static_assert(sizeof(LayerConstants)==352, "HLSL parameter layout must be stable");
 extern "C" {
 __declspec(dllimport) unsigned int __cdecl cv_composite_abi() noexcept;
 __declspec(dllimport) int __cdecl cv_composite_open(
@@ -34,7 +36,7 @@ int wmain(int argc, wchar_t** argv) {
         std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [sourceB.mp4]\n",stderr);
         return 2;
     }
-    if(cv_composite_abi()!=4) {
+    if(cv_composite_abi()!=5) {
         std::fputs("Phase 4 native compositor ABI mismatch.\n",stderr);
         return 3;
     }
