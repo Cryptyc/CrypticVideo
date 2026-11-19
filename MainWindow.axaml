@@ -103,6 +103,7 @@
               <MenuItem Header="Keyboard shortcuts…" Click="Shortcuts_Click"/>
               <MenuItem Header="Workspace layouts…" Click="WorkspaceLayouts_Click"/>
               <Separator/>
+              <MenuItem Header="GPU Rendering Diagnostics &amp; Benchmarks…" Click="RendererDiagnostics_Click"/>
               <MenuItem Header="Clear preview render cache" Click="ClearRenderCache_Click"/>
             </MenuItem>
           </Menu>

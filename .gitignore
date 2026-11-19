@@ -7,3 +7,7 @@ bundle/
 .idea/
 *.user
 *.suo
+
+# Locally generated GPU render benchmarking fixtures and reports
+benchmark-media/
+render-benchmark-results/

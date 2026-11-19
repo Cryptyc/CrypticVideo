@@ -98,6 +98,7 @@ internal static class ProfessionalRenderService
         ExportSettings settings, IProgress<RenderProgress>? progress,
         CancellationToken token, bool background)
     {
+        using var profiling = RendererProfiler.Measure("Professional export wall");
         TimelineRenderService.ValidateSettings(sequence, settings);
         var encoder = Encoder(settings);
         await RequireEncoderAsync(encoder, token);

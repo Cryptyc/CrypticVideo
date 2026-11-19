@@ -108,9 +108,12 @@ internal static class TimelineRenderService
     };
 
     public static RenderSequence Capture(EditorProject project,
-        bool requirePreparedStabilization = false) =>
-        CaptureSequence(project, project.ActiveSequence,
+        bool requirePreparedStabilization = false)
+    {
+        using var profiling = RendererProfiler.Measure("Render snapshot capture");
+        return CaptureSequence(project, project.ActiveSequence,
             new HashSet<string>(StringComparer.Ordinal), requirePreparedStabilization);
+    }
 
     private static RenderSequence CaptureSequence(EditorProject project,
         EditorSequence sequence, HashSet<string> visiting,
@@ -890,6 +893,8 @@ internal static class TimelineRenderService
         CancellationToken token, bool cudaCompositing = false,
         bool background = false)
     {
+        using var profiling = RendererProfiler.Measure(
+            cudaCompositing ? "CUDA-assisted export wall" : "FFmpeg export wall");
         var destination = Path.GetFullPath(settings.Destination);
         var outputDirectory = Path.GetDirectoryName(destination)!;
         Directory.CreateDirectory(outputDirectory);

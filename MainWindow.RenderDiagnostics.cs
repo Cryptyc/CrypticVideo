@@ -1,0 +1,373 @@
+using System.Globalization;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Platform.Storage;
+using Avalonia.Threading;
+using CrypticVideo.Services;
+using CrypticVideo.Controls;
+
+namespace CrypticVideo;
+
+/// <summary>
+/// Phase 0: on-demand, bounded diagnostics and deterministic FFmpeg compositor
+/// benchmark. No instrumentation processes run when this window is closed;
+/// the project and render-cache contents are never mutated.
+/// </summary>
+public partial class MainWindow
+{
+    private Window? _rendererDiagnosticsWindow;
+    private CancellationTokenSource? _rendererBenchmarkCancel;
+    private RenderingBenchmarkService.Report? _lastRenderingBenchmark;
+
+    private void RendererDiagnostics_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_rendererDiagnosticsWindow is not null)
+        {
+            _rendererDiagnosticsWindow.Activate();
+            return;
+        }
+
+        RendererProfiler.Start();
+        _compositePlayer.TrackExistingProcessesForProfiler();
+        var window = new Window
+        {
+            Title = "GPU Renderer — Phase 0 Instrumentation · CrypticVideo",
+            Width = 935, Height = 815, MinWidth = 700, MinHeight = 580,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = EditorTheme.Canvas
+        };
+        _rendererDiagnosticsWindow = window;
+        var root = new StackPanel { Spacing = 12, Margin = new Thickness(17) };
+        root.Children.Add(new TextBlock
+        {
+            Text = "RENDERING DIAGNOSTICS & BENCHMARKS",
+            FontWeight = FontWeight.Bold, FontSize = 19,
+            Foreground = EditorTheme.Text
+        });
+        root.Children.Add(new TextBlock
+        {
+            Text = "Live timings cover the current FFmpeg preview and its CPU bitmap " +
+                "presentation. GPU-engine and dedicated-memory counters are best-effort " +
+                "Windows per-process samples. True GPU shader/command execution time is " +
+                "not yet measurable without the future native D3D11 timestamp-query backend.",
+            FontSize = 11, TextWrapping = TextWrapping.Wrap,
+            Foreground = EditorTheme.Secondary
+        });
+
+        var liveTitle = new TextBlock
+        {
+            Text = "LIVE PLAYBACK / PROCESS MEASUREMENTS",
+            FontSize = 13, FontWeight = FontWeight.SemiBold,
+            Foreground = EditorTheme.Text
+        };
+        root.Children.Add(liveTitle);
+        var live = new TextBox
+        {
+            Text = "Start playback or scrub to collect samples.",
+            IsReadOnly = true, AcceptsReturn = true,
+            FontFamily = new FontFamily("Consolas"), FontSize = 11,
+            MinHeight = 190, Height = 270,
+            TextWrapping = TextWrapping.NoWrap
+        };
+        root.Children.Add(live);
+        var liveActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 7
+        };
+        var reset = new Button { Content = "Reset live samples" };
+        liveActions.Children.Add(reset);
+        var exportLive = new Button { Content = "Export live metrics (.json)…" };
+        liveActions.Children.Add(exportLive);
+        root.Children.Add(liveActions);
+
+        root.Children.Add(new TextBlock
+        {
+            Text = "REPRODUCIBLE CURRENT-TIMELINE BENCHMARK",
+            FontSize = 13, FontWeight = FontWeight.SemiBold,
+            Foreground = EditorTheme.Text
+        });
+        root.Children.Add(new TextBlock
+        {
+            Text = "Benchmarks render a frozen timeline snapshot starting at the playhead. " +
+                "Each run starts a new FFmpeg process, decodes the same frames, applies " +
+                "the real preview filter graph and drains its raw BGRA output. " +
+                "A warm-up pass is excluded. Playback UI and audio are not benchmarked. " +
+                "For comparisons, disable background rendering and keep the machine idle.",
+            FontSize = 11, Foreground = EditorTheme.Secondary,
+            TextWrapping = TextWrapping.Wrap
+        });
+
+        var parameters = new WrapPanel { Orientation = Orientation.Horizontal };
+        ComboBox Choice(string label, IReadOnlyList<string> choices, int initial,
+            double width)
+        {
+            var group = new StackPanel
+            {
+                Margin = new Thickness(0, 0, 12, 7),
+                Spacing = 4, Width = width
+            };
+            group.Children.Add(new TextBlock
+            {
+                Text = label, Foreground = EditorTheme.Secondary, FontSize = 11
+            });
+            var box = new ComboBox
+            {
+                ItemsSource = choices, SelectedIndex = initial,
+                HorizontalAlignment = HorizontalAlignment.Stretch
+            };
+            group.Children.Add(box);
+            parameters.Children.Add(group);
+            return box;
+        }
+        var backend = Choice("Backend", new[] {
+            "Software", "D3D11VA-assisted", "CUDA-assisted" }, 0, 190);
+        var resolution = Choice("Preview render size", new[] {
+            "Full 960×540", "Fast 640×360" }, 0, 150);
+        var frameCount = Choice("Frames per run", new[] {
+            "60", "120", "240", "480" }, 1, 130);
+        var repeats = Choice("Measured runs", new[] {
+            "1", "3", "5" }, 1, 125);
+        root.Children.Add(parameters);
+
+        var benchmarkActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 8
+        };
+        var run = new Button { Content = "Run benchmark", Classes = { "accent" } };
+        var cancel = new Button { Content = "Cancel", IsEnabled = false };
+        var export = new Button
+        {
+            Content = "Export benchmark (.json)…", IsEnabled = false
+        };
+        benchmarkActions.Children.Add(run);
+        benchmarkActions.Children.Add(cancel);
+        benchmarkActions.Children.Add(export);
+        root.Children.Add(benchmarkActions);
+        var status = new TextBlock
+        {
+            Text = "No benchmark run yet.", FontSize = 11,
+            Foreground = EditorTheme.Secondary,
+            TextWrapping = TextWrapping.Wrap
+        };
+        root.Children.Add(status);
+        var benchmarkText = new TextBox
+        {
+            Text = "Results will appear here.",
+            IsReadOnly = true, AcceptsReturn = true,
+            TextWrapping = TextWrapping.NoWrap,
+            FontFamily = new FontFamily("Consolas"), FontSize = 11,
+            MinHeight = 160, Height = 210
+        };
+        root.Children.Add(benchmarkText);
+        window.Content = new ScrollViewer
+        {
+            Content = root,
+            VerticalScrollBarVisibility =
+                Avalonia.Controls.Primitives.ScrollBarVisibility.Auto
+        };
+
+        WindowsGpuCounters.Sample? lastGpu = null;
+        RendererProfiler.Snapshot? lastSnapshot = null;
+        bool gpuSampling = false;
+        var updates = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(1)
+        };
+        string MiB(long bytes) => (bytes / 1048576.0)
+            .ToString("0.0", CultureInfo.InvariantCulture) + " MiB";
+        string FormatLive(RendererProfiler.Snapshot sample)
+        {
+            var rows = new List<string>
+            {
+                $"Backend: {sample.Backend} · FFmpeg processes launched: {sample.ProcessLaunches}",
+                $"Presented/dropped: {sample.PlaybackPresented}/{sample.PlaybackDropped} · " +
+                $"drop %: {(sample.PlaybackPresented + sample.PlaybackDropped == 0 ? 0 :
+                    sample.PlaybackDropped * 100.0 /
+                    (sample.PlaybackPresented + sample.PlaybackDropped)):0.0}% · " +
+                $"max last-interval lateness: {sample.PlaybackMaxLatenessMs:0.0} ms",
+                "Editor CPU: " + (sample.EditorCpuPercent is { } percent
+                    ? percent.ToString("0.0", CultureInfo.InvariantCulture) + "%"
+                    : "warming up") +
+                $" · editor memory: {MiB(sample.EditorWorkingSetBytes)}",
+                $"Child FFmpeg CPU: " +
+                (sample.ChildCpuPercent is { } childCpu
+                    ? childCpu.ToString("0.0", CultureInfo.InvariantCulture) + "%"
+                    : "warming up") +
+                $" · cumulative: {sample.CumulativeChildCpuSeconds:0.00} s" +
+                $" · RAM: {MiB(sample.ChildrenWorkingSetBytes)} " +
+                $" · peak: {MiB(sample.PeakChildWorkingSetBytes)}",
+                $"Cache read hits/misses: {sample.CacheHits}/{sample.CacheMisses}" +
+                $" · hardware fallbacks: {sample.HardwareFallbacks}",
+                "GPU engine activity: " + (sample.GpuEngineActivityPercent is { } gpu
+                    ? gpu.ToString("0.0", CultureInfo.InvariantCulture) + "%"
+                    : "N/A") +
+                " · dedicated process VRAM: " +
+                (sample.GpuDedicatedMemoryBytes is { } bytes
+                    ? MiB(bytes) : "N/A"),
+                "GPU kernel execution time: " + sample.GpuKernelTime,
+                "GPU counters: " + sample.GpuCoverage,
+                "",
+                "STAGE                           total    p50 ms   p95 ms   p99 ms",
+                "---------------------------------------------------------------"
+            };
+            foreach (var stage in sample.Stages)
+                rows.Add($"{stage.Stage,-30} {stage.TotalSamples,6} " +
+                    $"{stage.P50Ms,9:0.00} {stage.P95Ms,8:0.00} {stage.P99Ms,8:0.00}");
+            rows.Add("");
+            rows.Add("Stage percentiles: most recent 512 samples; totals since reset.");
+            rows.Add("GPU-assisted pipe durations include CPU/filter/download/IPC overhead.");
+            return string.Join("\n", rows);
+        }
+
+        updates.Tick += async (_, _) =>
+        {
+            if (_rendererDiagnosticsWindow != window) return;
+            lastSnapshot = RendererProfiler.Capture(lastGpu?.EngineActivity,
+                lastGpu?.DedicatedBytes,
+                lastGpu?.Coverage ?? "Sampling Windows GPU counters…");
+            live.Text = FormatLive(lastSnapshot);
+            if (!gpuSampling)
+            {
+                gpuSampling = true;
+                try
+                {
+                    var ids = RendererProfiler.TrackedProcessIds();
+                    var data = await Task.Run(() => WindowsGpuCounters.Read(ids));
+                    if (_rendererDiagnosticsWindow == window) lastGpu = data;
+                }
+                catch (Exception ex)
+                {
+                    if (_rendererDiagnosticsWindow == window)
+                        lastGpu = new(null, null, "GPU sample failed: " + ex.GetType().Name);
+                }
+                finally { gpuSampling = false; }
+            }
+        };
+
+        reset.Click += (_, _) =>
+        {
+            RendererProfiler.Clear();
+            lastGpu = null;
+            status.Text = "Live counters reset.";
+            lastSnapshot = RendererProfiler.Capture();
+            live.Text = FormatLive(lastSnapshot);
+        };
+
+        async Task SaveJsonAsync(string title, string name, string data)
+        {
+            try
+            {
+                var file = await StorageProvider.SaveFilePickerAsync(
+                    new FilePickerSaveOptions
+                    {
+                        Title = title, SuggestedFileName = name,
+                        DefaultExtension = "json",
+                        ShowOverwritePrompt = true,
+                        FileTypeChoices = new[]
+                        {
+                            new FilePickerFileType("JSON metrics report")
+                            {
+                                Patterns = new[] { "*.json" }
+                            }
+                        }
+                    });
+                var path = file?.TryGetLocalPath();
+                if (path is null) return;
+                if (!path.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
+                    path += ".json";
+                await File.WriteAllTextAsync(path, data);
+                status.Text = "Saved metrics: " + path;
+            }
+            catch (Exception ex) { status.Text = "Cannot export report: " + ex.Message; }
+        }
+        exportLive.Click += async (_, _) =>
+        {
+            var snapshot = lastSnapshot ?? RendererProfiler.Capture(
+                lastGpu?.EngineActivity, lastGpu?.DedicatedBytes,
+                lastGpu?.Coverage ?? "Not sampled");
+            await SaveJsonAsync("Export live renderer diagnostics",
+                "crypticvideo-live-render-metrics.json",
+                System.Text.Json.JsonSerializer.Serialize(snapshot,
+                    new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        };
+        export.Click += async (_, _) =>
+        {
+            if (_lastRenderingBenchmark is { } report)
+                await SaveJsonAsync("Export rendering benchmark",
+                    "crypticvideo-render-benchmark.json",
+                    RenderingBenchmarkService.ToJson(report));
+        };
+
+        cancel.Click += (_, _) => _rendererBenchmarkCancel?.Cancel();
+        run.Click += async (_, _) =>
+        {
+            if (_rendererBenchmarkCancel is not null) return;
+            var generation = new CancellationTokenSource();
+            _rendererBenchmarkCancel = generation;
+            run.IsEnabled = false;
+            cancel.IsEnabled = true;
+            export.IsEnabled = false;
+            _lastRenderingBenchmark = null;
+            try
+            {
+                PausePlayback();
+                _seekCancellation?.Cancel();
+                var capture = CapturePreviewSequence();
+                var options = new RenderingBenchmarkService.Options(
+                    _project.PlayheadSeconds,
+                    new[] { 60, 120, 240, 480 }[Math.Clamp(frameCount.SelectedIndex, 0, 3)],
+                    new[] { 1, 3, 5 }[Math.Clamp(repeats.SelectedIndex, 0, 2)],
+                    (RenderingBenchmarkService.Backend)Math.Clamp(backend.SelectedIndex, 0, 2),
+                    resolution.SelectedIndex == 1 ? 640 : 960,
+                    resolution.SelectedIndex == 1 ? 360 : 540);
+                // Capture immutable clip state before awaiting; subsequent
+                // timeline edits cannot change this benchmark's graph.
+                status.Text = "Preparing immutable timeline snapshot…";
+                var progress = new Progress<string>(message => status.Text = message);
+                var report = await Task.Run(() =>
+                    RenderingBenchmarkService.RunAsync(capture, options,
+                        progress, generation.Token), generation.Token);
+                if (_rendererDiagnosticsWindow != window) return;
+                _lastRenderingBenchmark = report;
+                benchmarkText.Text = RenderingBenchmarkService.Format(report);
+                export.IsEnabled = true;
+                status.Text = "Benchmark complete. Export JSON for later comparisons " +
+                    "(includes FFmpeg binary and graph fingerprints).";
+            }
+            catch (OperationCanceledException)
+            {
+                if (_rendererDiagnosticsWindow == window)
+                    status.Text = "Benchmark cancelled; temporary files and FFmpeg processes cleaned up.";
+            }
+            catch (Exception ex)
+            {
+                if (_rendererDiagnosticsWindow == window)
+                    status.Text = "Benchmark failed: " + ex.Message;
+            }
+            finally
+            {
+                if (ReferenceEquals(_rendererBenchmarkCancel, generation))
+                    _rendererBenchmarkCancel = null;
+                generation.Dispose();
+                if (_rendererDiagnosticsWindow == window)
+                {
+                    run.IsEnabled = true;
+                    cancel.IsEnabled = false;
+                }
+            }
+        };
+
+        window.Closed += (_, _) =>
+        {
+            updates.Stop();
+            _rendererBenchmarkCancel?.Cancel();
+            _rendererDiagnosticsWindow = null;
+            RendererProfiler.Stop();
+        };
+        updates.Start();
+        _ = window.ShowDialog(this);
+    }
+}
