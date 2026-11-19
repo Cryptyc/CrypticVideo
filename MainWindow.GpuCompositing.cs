@@ -281,7 +281,16 @@ public partial class MainWindow
             _gpuCompositeProxyRevision = proxyRevision;
             if (await _gpuCompositeSurface.StartAsync(plan))
             {
-                _gpuCompositeSurface.RequestTime(_project.PlayheadSeconds);
+                cancel.Token.ThrowIfCancellationRequested();
+                if (_closing || !ReferenceEquals(project, _project) ||
+                    id != _project.ActiveSequenceId || revision != _revision ||
+                    proxyRevision != _proxies.Revision)
+                {
+                    await StopGpuCompositingAsync();
+                    throw new OperationCanceledException(
+                        "Project or proxies changed while GPU preview was starting.");
+                }
+                _gpuCompositeSurface.RequestStillTime(_project.PlayheadSeconds);
                 if (_playingRequested) PlayCurrentSegment();
                 SetStatus("Advanced GPU preview prepared (" +
                     (prepared.CacheHit ? "cache reused" : "FFmpeg new render") +
