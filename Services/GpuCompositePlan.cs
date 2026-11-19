@@ -5,215 +5,246 @@ using CrypticVideo.Models;
 namespace CrypticVideo.Services;
 
 /// <summary>
-/// Phase 4 typed GPU plan. The existing immutable RenderSequence and its
-/// RenderExecutionGraph are authoritative for layer order and dependencies.
-/// Fail closed for effects the HLSL backend does not yet implement.
-/// Unsupported projects keep the production FFmpeg backend, not an
-/// incomplete or visually incorrect GPU approximation.
+/// Native Phase 5 HLSL layer descriptor. Each stage is a normal source
+/// clip, a pre-rasterised title/still, or a source-free adjustment stage.
+/// A nested sequence which cannot be isolated faithfully in the native DAG
+/// is prepared by the established FFmpeg backend (explicit hybrid mode).
 /// </summary>
 internal sealed record GpuCompositeLayer(RenderClip Clip,
     double TrackOpacity, ClipMask? VisibilityMask,
-    ColorGrade BasicGrade, bool Grayscale);
+    ColorGrade BasicGrade, bool Grayscale, bool IsAdjustment = false);
 
+/// <summary>
+/// Explicit blittable native ABI: 22 float4 slots = 352 bytes. Keep the
+/// HLSL constant buffer and C++ LayerConstants in exactly this order.
+/// </summary>
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 internal struct GpuLayerConstants
 {
-    public Vector4 Transform;
-    public Vector4 Colour;
-    public Vector4 Colour2;
-    public Vector4 Mask;
-    public Vector4 Transition;
-    public Vector4 MaskControl;
+    public Vector4 Transform, Colour, Colour2, Mask, Transition, MaskControl;
+    public Vector4 AdvancedColour, SpatialEffects, Additional, Operation;
+    public Vector4 Polygon0, Polygon1, Polygon2, Polygon3;
+    public Vector4 Polygon4, Polygon5, Polygon6, Polygon7;
+    public Vector4 Effect0, Effect1, Effect2, Effect3;
 }
 
 internal sealed class GpuCompositePlan
 {
     public const int MaximumVideoSources = 4;
+    public const int MaximumStages = 12;
     public IReadOnlyList<GpuCompositeLayer> Layers { get; }
     public IReadOnlyList<string> SourcePaths { get; }
     public string VideoOutputNode { get; }
+    /// <summary>True only when the entire complex timeline was explicitly
+    /// pre-rendered by FFmpeg to SDR before GPU playback. Not native parity.</summary>
+    public bool PreparedByFfmpeg { get; }
 
     private GpuCompositePlan(IReadOnlyList<GpuCompositeLayer> layers,
-        string videoOutputNode)
+        string videoOutputNode, bool preparedByFfmpeg)
     {
         Layers = Array.AsReadOnly(layers.ToArray());
-        SourcePaths = Array.AsReadOnly(
-            layers.Select(l => l.Clip.SourcePath).ToArray());
+        SourcePaths = Array.AsReadOnly(layers.Select(l =>
+            l.IsAdjustment ? "" : l.Clip.SourcePath).ToArray());
         VideoOutputNode = videoOutputNode;
+        PreparedByFfmpeg = preparedByFfmpeg;
     }
 
     public static GpuCompositePlan Build(RenderSequence sequence,
-        IReadOnlyList<MediaAsset> media)
+        IReadOnlyList<MediaAsset> media, bool preparedByFfmpeg = false)
     {
+        using var timing = RendererProfiler.Measure("GPU native advanced graph planning");
         if ((sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) !=
             VideoColourSpace.Rec709)
             throw new NotSupportedException(
-                "HDR projects use the existing FFmpeg colour-managed renderer.");
+                "PQ/HLG/Rec.2020 requires explicit FFmpeg tone-mapped preparation " +
+                "before SDR D3D11VA display; raw HDR must not be converted as Rec.709.");
         if (Math.Abs(sequence.Settings.AspectRatio - 16d / 9d) > .001)
             throw new NotSupportedException(
-                "Phase 4 GPU compositing currently supports 16:9 SDR sequences.");
+                "Native phase 5 hardware compositing currently uses a 16:9 canvas.");
 
         var graph = RenderExecutionGraphBuilder.Build(sequence,
             new RenderGraphRequest(960, 540, VideoColourSpace.Rec709,
                 IncludeVideo: true, IncludeAudio: false));
-        if (graph.Nodes.Any(n => n.Stage == RenderStage.VideoAdjustment))
+        var nodes = graph.Nodes.Where(node => node.Stage is
+            RenderStage.VideoComposite or RenderStage.VideoAdjustment).ToArray();
+        if (nodes.Length is < 1 or > MaximumStages)
             throw new NotSupportedException(
-                "Adjustment layers require the full FFmpeg effects backend.");
-
-        var compositeNodes = graph.Nodes.Where(n =>
-            n.Stage == RenderStage.VideoComposite).ToArray();
-        if (compositeNodes.Length is < 1 or > MaximumVideoSources)
+                "The bounded HLSL compositor supports 1–12 ordered stages.");
+        if (nodes.Count(n => n.Stage == RenderStage.VideoComposite &&
+                n.Operation is RenderCompositeOperation { Clip.IsStillImage: false })
+            > MaximumVideoSources)
             throw new NotSupportedException(
-                "Phase 4 GPU compositing supports 1–4 visible video clips.");
+                "A native timeline supports at most four persistent D3D11VA video decoders.");
 
         var list = new List<GpuCompositeLayer>();
-        foreach (var node in compositeNodes)
+        foreach (var node in nodes)
         {
-            if (node.Operation is not RenderCompositeOperation composite)
-                throw new InvalidOperationException(
-                    "A GPU compositing node lacks typed clip/track metadata.");
-            var clip = composite.Clip;
+            var adjustment = node.Stage == RenderStage.VideoAdjustment;
+            RenderClip clip;
+            TimelineTrack? track;
+            if (adjustment && node.Operation is RenderAdjustmentOperation adj)
+            {
+                clip = adj.Clip;
+                track = adj.Track;
+            }
+            else if (!adjustment && node.Operation is RenderCompositeOperation comp)
+            {
+                clip = comp.Clip;
+                track = comp.Track;
+            }
+            else throw new InvalidOperationException(
+                "The typed graph supplied an unexpected HLSL operation payload.");
+
             var fx = clip.Effects;
             if (clip.IsAudio || clip.NestedSequence is not null ||
-                clip.IsStillImage || clip.IsAdjustmentLayer ||
-                clip.PreviewVideoPath is not null ||
-                clip.TimeRemap.Enabled ||
-                clip.CaptionText is not null ||
+                clip.PreviewVideoPath is not null || clip.TimeRemap.Enabled ||
                 clip.VideoFadeLead > .001 ||
-                clip.VideoTransitionEasing != KeyframeEasing.Linear ||
-                clip.VideoTransition is not
-                    (VideoTransitionKind.None or
-                     VideoTransitionKind.Dissolve or
-                     VideoTransitionKind.WipeLeft or
-                     VideoTransitionKind.WipeRight or
-                     VideoTransitionKind.WipeUp or
-                     VideoTransitionKind.WipeDown or
-                     VideoTransitionKind.WipeDiagonal or
-                     VideoTransitionKind.WipeDiagonalReverse) ||
-                clip.BlendMode is ClipBlendMode.ColorDodge or
-                    ClipBlendMode.ColorBurn ||
+                clip.CaptionText is not null ||
                 fx.Key is { Mode: not VideoKeyMode.Off } ||
-                fx.EffectPreset is not
-                    (ClipEffectPreset.None or ClipEffectPreset.Grayscale) ||
-                fx.Grade is { Enabled: true } grade &&
-                    (!SimpleGrade(grade)) ||
-                clip.Keyframes.Any(k => k.Property is not
-                    (ClipKeyframeProperty.Rotation or
-                     ClipKeyframeProperty.Zoom or
-                     ClipKeyframeProperty.PositionX or
-                     ClipKeyframeProperty.PositionY or
-                     ClipKeyframeProperty.VolumeDb)))
+                !Enum.IsDefined(clip.VideoTransition) ||
+                (!adjustment &&
+                    clip.VideoTransition == VideoTransitionKind.FadeThroughBlack) ||
+                (adjustment && clip.VideoTransition is not
+                    (VideoTransitionKind.None or VideoTransitionKind.Dissolve)) ||
+                fx.EffectPreset is ClipEffectPreset.Sharpen && clip.IsAdjustmentLayer &&
+                    fx.EffectsAreMasked())
                 throw new NotSupportedException(
-                    "GPU shader backend cannot reproduce one or more clip effects; " +
-                    "use FFmpeg for titles, keying, advanced effects or time remap.");
+                    "This timeline contains video effects not safely executable " +
+                    "by the Phase 5 HLSL backend. Use explicit FFmpeg preparation.");
 
             if (clip.ColourInfo is { Profile: not VideoColourSpace.Rec709 } ||
                 clip.ColourInfo?.FullRange == true || clip.ColourInfo?.Rgb == true)
                 throw new NotSupportedException(
-                    "HDR and non-standard colour sources require FFmpeg.");
+                    "Non-Rec.709 or full-range media needs colour-managed preparation.");
 
-            var effects = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??
+            if (clip.Keyframes.Any(k => k.Property is not
+                    (ClipKeyframeProperty.Rotation or
+                     ClipKeyframeProperty.Zoom or
+                     ClipKeyframeProperty.PositionX or
+                     ClipKeyframeProperty.PositionY or
+                     ClipKeyframeProperty.AdjustmentStrength or
+                     ClipKeyframeProperty.VolumeDb)))
+                throw new NotSupportedException(
+                    "Unsupported keyframes need the FFmpeg expression backend.");
+
+            if (adjustment && (fx.HasVideoTransform &&
+                (Math.Abs(fx.RotationDegrees) > 1e-5 ||
+                 Math.Abs(fx.Zoom - 1) > 1e-5 ||
+                 Math.Abs(fx.PositionX) > 1e-5 ||
+                 Math.Abs(fx.PositionY) > 1e-5)))
+                throw new NotSupportedException(
+                    "Adjustment layers may not transform their accumulated composite.");
+
+            var stack = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??
                 Array.Empty<StackEffect>();
-            if (effects.Length > 1 ||
-                (effects.Length > 0 &&
-                 (fx.EffectPreset != ClipEffectPreset.None ||
-                  fx.Grade is { IsNeutral: false })) ||
-                effects.Any(e => e.AmountKeys is { Count: > 0 }))
+            if (stack.Length > 4 || stack.Any(e => e.Kind is not
+                (StackEffectKind.Grayscale or StackEffectKind.Sepia or
+                 StackEffectKind.Blur or StackEffectKind.Sharpen or
+                 StackEffectKind.Exposure or StackEffectKind.Contrast or
+                 StackEffectKind.Saturation or StackEffectKind.Gamma or
+                 StackEffectKind.Vibrance)) ||
+                stack.Count(e => e.Kind is StackEffectKind.Blur or
+                    StackEffectKind.Sharpen) > 1)
                 throw new NotSupportedException(
-                    "Ordered/animated effect stacks require the FFmpeg backend.");
-            var grade = fx.Grade is { Enabled: true } g ? g : new ColorGrade();
-            var grayscale = fx.EffectPreset == ClipEffectPreset.Grayscale;
-            if (effects.Length == 1)
-            {
-                var e = effects[0];
-                grade = e.Kind switch
-                {
-                    StackEffectKind.Grayscale => grade with { Saturation = 1 - e.Amount },
-                    StackEffectKind.Exposure => grade with { Exposure = e.Amount },
-                    StackEffectKind.Contrast => grade with { Contrast = e.Amount },
-                    StackEffectKind.Saturation => grade with { Saturation = e.Amount },
-                    StackEffectKind.Gamma => grade with { Gamma = e.Amount },
-                    _ => throw new NotSupportedException(
-                        "This stack effect is not yet implemented in HLSL.")
-                };
-            }
-            if (!SimpleGrade(grade))
-                throw new NotSupportedException(
-                    "Advanced colour curves, wheels, LUTs, temperature and tint use FFmpeg.");
+                    "HLSL supports up to four ordered colour effects, " +
+                    "including at most one spatial blur or sharpen pass.");
+
             var masks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
                 Array.Empty<ClipMask>();
             if (masks.Length > 1 || masks.Any(m =>
-                    m.Application != MaskApplication.Clip ||
-                    m.Shape is not (ClipMaskShape.Rectangle or ClipMaskShape.Ellipse)))
+                m.Application != MaskApplication.Clip ||
+                !ClipMask.IsValid(m, clip.Duration + clip.MaskLocalStart)))
                 throw new NotSupportedException(
-                    "Phase 4 implements one clip-alpha rectangle or ellipse mask; " +
-                    "polygon and effects-only masks use FFmpeg.");
+                    "A Phase 5 shader supports one tracked clip-alpha mask, " +
+                    "including a polygon of up to 16 vertices. Effects-only " +
+                    "or multiple masks retain FFmpeg.");
+            var grade = fx.Grade is { Enabled: true } g ? g : new ColorGrade();
+            if (!SimpleGrade(grade))
+                throw new NotSupportedException(
+                    "Complex LUTs, curves and three-way colour wheels " +
+                    "still require the colour-managed FFmpeg backend.");
 
-            // Phase 3 video processor fits the source into an opaque BGRA
-            // target. A mismatched source aspect would cover underlying
-            // layers with black bars; reject instead of silently misblending.
-            var asset = media.FirstOrDefault(m => string.Equals(
-                m.FilePath, clip.SourcePath, StringComparison.OrdinalIgnoreCase));
-            if (asset is null || asset.IsMissing ||
-                asset.Width <= 0 || asset.Height <= 0 ||
-                Math.Abs(asset.Width / (double)asset.Height - 16d / 9d) > .005 ||
-                asset.RotationDegrees != 0)
-                throw new NotSupportedException(
-                    "Phase 4 requires available 16:9, non-rotated source media.");
-            if (clip.Fit != CanvasFit.Fit)
-                throw new NotSupportedException(
-                    "Fill/Stretch aspect-ratio changes require the FFmpeg renderer.");
+            if (!adjustment)
+            {
+                if (!File.Exists(clip.SourcePath) ||
+                    clip.IsStillImage && !clip.SourcePath.EndsWith(
+                        ".png", StringComparison.OrdinalIgnoreCase))
+                    throw new NotSupportedException(
+                        "Native motion graphics require a generated PNG still or " +
+                        "an available GPU-decodable video.");
+                if (clip.Fit != CanvasFit.Fit)
+                    throw new NotSupportedException(
+                        "Canvas fill/stretch and unusual pixel aspect ratios " +
+                        "require FFmpeg preparation.");
+                if (!clip.IsStillImage)
+                {
+                    var asset = media.FirstOrDefault(m =>
+                        string.Equals(m.FilePath, clip.SourcePath,
+                            StringComparison.OrdinalIgnoreCase));
+                    if (asset is null || asset.IsMissing ||
+                        asset.Width <= 0 || asset.Height <= 0 ||
+                        Math.Abs(asset.Width / (double)asset.Height - 16d / 9d) > .005 ||
+                        asset.RotationDegrees != 0)
+                        throw new NotSupportedException(
+                            "Native decoding needs available unrotated 16:9 media.");
+                }
+                // GPU compositor can rasterise the existing Skia title PNG.
+                // The metadata remains editable; motion is animated on GPU.
+            }
 
-            list.Add(new GpuCompositeLayer(clip,
-                composite.Track?.Opacity ?? 1,
-                masks.FirstOrDefault(), grade, grayscale));
+            list.Add(new GpuCompositeLayer(clip, track?.Opacity ?? 1,
+                masks.FirstOrDefault(), grade,
+                fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment));
         }
+
         return new GpuCompositePlan(list, graph.VideoOutput ??
-            throw new InvalidOperationException("The GPU graph has no video output."));
+            throw new InvalidOperationException("Typed graph video output is absent."),
+            preparedByFfmpeg);
     }
 
     private static bool SimpleGrade(ColorGrade grade) =>
-        !grade.Enabled ||
-        (Math.Abs(grade.Temperature) < 1e-6 &&
-         Math.Abs(grade.Tint) < 1e-6 &&
-         Math.Abs(grade.Shadows) < 1e-6 &&
-         Math.Abs(grade.Highlights) < 1e-6 &&
-         Math.Abs(grade.Vibrance) < 1e-6 &&
-         (grade.Curves?.IsNeutral ?? true) &&
-         (grade.Wheels?.IsNeutral ?? true) &&
-         string.IsNullOrEmpty(grade.CubeLutPath));
+        !grade.Enabled || (
+            (grade.Curves?.IsNeutral ?? true) &&
+            (grade.Wheels?.IsNeutral ?? true) &&
+            string.IsNullOrEmpty(grade.CubeLutPath) &&
+            Math.Abs(grade.Shadows) < 1e-6 &&
+            Math.Abs(grade.Highlights) < 1e-6);
 
     /// <summary>
-    /// Layer payloads are recomputed at the CURRENT AUDIO-MASTER frame time,
-    /// using the same keyframe evaluator and clip timebase as the CPU editor.
-    /// No editor objects or backend strings are read by native HLSL code.
+    /// Exactly 22 float4 registers per HLSL operation, including animated
+    /// masks, shader effects and transitions. The native side receives no
+    /// mutable project state or backend filter strings.
     /// </summary>
-    public (double[] Times, GpuLayerConstants[] Layers) Evaluate(double time)
+    public (double[] Times, GpuLayerConstants[] Layers) Evaluate(double timelineTime)
     {
         var times = new double[Layers.Count];
-        var result = new GpuLayerConstants[Layers.Count];
+        var output = new GpuLayerConstants[Layers.Count];
         for (var i = 0; i < Layers.Count; i++)
         {
-            var layer = Layers[i];
-            var clip = layer.Clip;
-            var local = time - clip.Start;
-            var active = local >= 0 && local < clip.Duration;
-            times[i] = active ? clip.SourceIn + local : -1d;
-            if (!active) continue;
+            var l = Layers[i];
+            var clip = l.Clip;
             var fx = clip.Effects;
-            float Key(ClipKeyframeProperty property) =>
-                (float)ClipKeyframeMath.Evaluate(fx, clip.Keyframes,
-                    property, local);
-            var mask = layer.VisibilityMask;
-            var center = mask?.CenterAt(local + clip.MaskLocalStart);
-            var incoming = clip.VideoFadeIn > 0 ?
-                Math.Clamp(local / clip.VideoFadeIn, 0, 1) : 1d;
+            var local = timelineTime - clip.Start;
+            var active = local >= 0 && local < clip.Duration;
+            times[i] = active
+                ? l.IsAdjustment ? 0 : clip.IsStillImage
+                    ? 0 : clip.SourceIn + local
+                : -1;
+            if (!active) continue;
+
+            float Key(ClipKeyframeProperty p) =>
+                (float)ClipKeyframeMath.Evaluate(fx, clip.Keyframes, p, local);
+            var mask = l.VisibilityMask;
+            var maskTime = local + clip.MaskLocalStart;
+            var center = mask?.CenterAt(maskTime);
+            var incoming = clip.VideoFadeIn > 0
+                ? Math.Clamp(local / clip.VideoFadeIn, 0, 1) : 1d;
             var outStart = clip.VideoFadeOutAt ??
                 (clip.Duration - clip.VideoFadeOut);
-            var outgoing = clip.VideoFadeOut > 0 ?
-                Math.Clamp((outStart + clip.VideoFadeOut - local) /
+            var outgoing = clip.VideoFadeOut > 0
+                ? Math.Clamp((outStart + clip.VideoFadeOut - local) /
                     clip.VideoFadeOut, 0, 1) : 1d;
-            var mode = clip.VideoTransition switch
+            var transition = clip.VideoTransition switch
             {
                 VideoTransitionKind.None => 0,
                 VideoTransitionKind.Dissolve => 1,
@@ -223,39 +254,126 @@ internal sealed class GpuCompositePlan
                 VideoTransitionKind.WipeDown => 5,
                 VideoTransitionKind.WipeDiagonal => 6,
                 VideoTransitionKind.WipeDiagonalReverse => 7,
+                VideoTransitionKind.IrisOpen => 8,
+                VideoTransitionKind.IrisClose => 9,
+                VideoTransitionKind.Clockwise => 10,
+                VideoTransitionKind.SlideLeft => 11,
+                VideoTransitionKind.SlideRight => 12,
+                VideoTransitionKind.SlideUp => 13,
+                VideoTransitionKind.SlideDown => 14,
+                VideoTransitionKind.ZoomIn => 15,
+                VideoTransitionKind.ZoomOut => 16,
+                VideoTransitionKind.WhipLeft => 17,
+                VideoTransitionKind.WhipRight => 18,
                 _ => throw new InvalidOperationException(
-                    "Unsupported GPU transition bypassed graph validation.")
+                    "Unsupported transition reached GPU HLSL backend.")
             };
-            var grade = layer.BasicGrade;
-            var opacity = fx.Opacity * layer.TrackOpacity;
-            result[i] = new GpuLayerConstants
+            var easing = clip.VideoTransitionEasing;
+            incoming = ClipKeyframeMath.Ease(incoming, easing);
+            outgoing = ClipKeyframeMath.Ease(outgoing, easing);
+            var strength = l.IsAdjustment ? Key(
+                ClipKeyframeProperty.AdjustmentStrength) : 1;
+            var opacity = fx.Opacity * l.TrackOpacity * strength;
+            var grade = l.BasicGrade;
+
+            var param = new GpuLayerConstants
             {
-                Transform = new Vector4(Key(ClipKeyframeProperty.PositionX) / 960f,
+                Transform = new Vector4(
+                    Key(ClipKeyframeProperty.PositionX) / 960f,
                     Key(ClipKeyframeProperty.PositionY) / 540f,
                     Key(ClipKeyframeProperty.Zoom),
                     Key(ClipKeyframeProperty.Rotation) * MathF.PI / 180f),
                 Colour = new Vector4((float)opacity, (float)grade.Exposure,
                     (float)grade.Contrast,
-                    layer.Grayscale ? 0 : (float)grade.Saturation),
+                    l.Grayscale ? 0f : (float)grade.Saturation),
                 Colour2 = new Vector4((float)grade.Gamma,
                     (float)(int)clip.BlendMode,
                     mask?.Shape switch
                     {
-                        ClipMaskShape.Rectangle => 1,
-                        ClipMaskShape.Ellipse => 2,
-                        _ => 0
+                        ClipMaskShape.Rectangle => 1f,
+                        ClipMaskShape.Ellipse => 2f,
+                        ClipMaskShape.Polygon => 3f,
+                        _ => 0f
                     }, mask?.Inverted == true ? 1f : 0f),
                 Mask = new Vector4((float)(center?.X ?? .5),
                     (float)(center?.Y ?? .5),
                     (float)(mask?.Width ?? 1),
                     (float)(mask?.Height ?? 1)),
-                Transition = new Vector4(mode, (float)incoming,
-                    (float)outgoing,
-                    (float)clip.VideoTransitionSoftness),
-                MaskControl = new Vector4((float)(mask?.Feather ?? 0),
-                    0, 0, 0)
+                Transition = new Vector4(transition, (float)incoming,
+                    (float)outgoing, (float)clip.VideoTransitionSoftness),
+                MaskControl = new Vector4((float)(mask?.Feather ?? 0), 0, 0, 0),
+                AdvancedColour = new Vector4((float)grade.Temperature,
+                    (float)grade.Tint, (float)grade.Vibrance, 0),
+                SpatialEffects = new Vector4(
+                    fx.EffectPreset == ClipEffectPreset.Blur ? 2 : 0,
+                    fx.EffectPreset == ClipEffectPreset.Sharpen ? 1 : 0,
+                    l.Grayscale ? 1 : 0,
+                    fx.EffectPreset == ClipEffectPreset.Sepia ? 1 : 0),
+                Operation = new Vector4(l.IsAdjustment ? 1 : 0, 0, 0, 0)
             };
+            if (mask is { Shape: ClipMaskShape.Polygon })
+            {
+                var vertices = mask.VerticesAt(maskTime);
+                if (vertices.Count is < 3 or > 16)
+                    throw new InvalidOperationException(
+                        "Animated polygon left the bounded HLSL vertex budget.");
+                param.Operation.Y = vertices.Count;
+                var values = new Vector4[8];
+                for (var vertex = 0; vertex < vertices.Count; vertex++)
+                {
+                    var point = vertices[vertex];
+                    var pair = vertex / 2;
+                    if (vertex % 2 == 0)
+                    {
+                        values[pair].X = (float)point.X;
+                        values[pair].Y = (float)point.Y;
+                    }
+                    else
+                    {
+                        values[pair].Z = (float)point.X;
+                        values[pair].W = (float)point.Y;
+                    }
+                }
+                param.Polygon0 = values[0];
+                param.Polygon1 = values[1];
+                param.Polygon2 = values[2];
+                param.Polygon3 = values[3];
+                param.Polygon4 = values[4];
+                param.Polygon5 = values[5];
+                param.Polygon6 = values[6];
+                param.Polygon7 = values[7];
+            }
+
+            var enabled = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??
+                Array.Empty<StackEffect>();
+            for (var j = 0; j < enabled.Length; j++)
+            {
+                var effect = enabled[j];
+                var amount = (float)StackEffectAutomation.Evaluate(effect, local);
+                var kind = effect.Kind switch
+                {
+                    StackEffectKind.Grayscale => 1,
+                    StackEffectKind.Sepia => 2,
+                    StackEffectKind.Exposure => 3,
+                    StackEffectKind.Contrast => 4,
+                    StackEffectKind.Saturation => 5,
+                    StackEffectKind.Gamma => 6,
+                    StackEffectKind.Vibrance => 7,
+                    StackEffectKind.Blur => 8,
+                    StackEffectKind.Sharpen => 9,
+                    _ => 0
+                };
+                var effectValue = new Vector4(kind, amount, 0, 0);
+                switch (j)
+                {
+                    case 0: param.Effect0 = effectValue; break;
+                    case 1: param.Effect1 = effectValue; break;
+                    case 2: param.Effect2 = effectValue; break;
+                    case 3: param.Effect3 = effectValue; break;
+                }
+            }
+            output[i] = param;
         }
-        return (times, result);
+        return (times, output);
     }
 }
