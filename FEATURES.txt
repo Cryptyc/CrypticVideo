@@ -6004,3 +6004,27 @@ or GPU-native renderer changes.
 - This is a shared-GPU-texture interoperability proof, NOT GPU timeline
   decoding/compositing, which belongs to later phases. No CI/build
   workflows were added.
+
+
+## GPU-Native Rendering Phase 2 — Typed Execution Graph
+- The existing immutable RenderSequence is lowered to a validated, backend-
+  neutral, topologically ordered execution graph with stable source slots
+  and deterministic nested-sequence identifiers.
+- Explicit video nodes for media/nested sources, time remap, input colour
+  conversion, fit, effects (including stack/effect masks), keying, masks,
+  transforms, transitions, adjustment layers, track compositing and final
+  output colour.
+- Explicit audio nodes for source, time remap, effects, placement, track
+  mixes, track DSP, sidechain ducking, master mix and silence/output.
+- Typed video/audio stream ports, colour profiles, pixel-format metadata,
+  dimensions and 48 kHz stereo audio stream metadata. Validates input
+  dependencies, stream compatibility, physical source slots and outputs.
+- All preview, background cache, MP4 and professional export filter graphs
+  are now built via the typed plan and the FFmpeg compatibility backend.
+  Existing FFmpeg filter generation and project file semantics are retained.
+- The existing Options > GPU Rendering Diagnostics & Benchmarks window
+  offers Inspect / validate typed graph and redacted JSON export, including
+  in-process deterministic-order and exact-FFmpeg-filter-parity checks.
+- Architecture and Windows manual verification: docs/GPU_RENDERING_PHASE2.md.
+- This is the renderer's scheduling/execution-graph foundation, not GPU
+  decoding/compositing. No CI or automated build checks were added.
