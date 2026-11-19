@@ -18,7 +18,7 @@ target_compile_features(CrypticVideoGpuDecode PRIVATE cxx_std_20)
 target_compile_definitions(CrypticVideoGpuDecode PRIVATE
     WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_include_directories(CrypticVideoGpuDecode PRIVATE "${FFMPEG_INCLUDE_DIR}")
-target_link_libraries(CrypticVideoGpuDecode PRIVATE d3d11 dxgi d3dcompiler)
+target_link_libraries(CrypticVideoGpuDecode PRIVATE d3d11 dxgi d3dcompiler windowscodecs ole32)
 set_target_properties(CrypticVideoGpuDecode PROPERTIES
     OUTPUT_NAME "CrypticVideo.GpuDecode"
     WINDOWS_EXPORT_ALL_SYMBOLS OFF)
