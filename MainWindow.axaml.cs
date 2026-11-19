@@ -113,6 +113,14 @@ public partial class MainWindow : Window
             UpdateProxyButton();
             if (progress.State == ProxyState.Ready)
             {
+                if (_gpuCompositePlan is not null &&
+                    _gpuCompositeProxyRevision != _proxies.Revision)
+                {
+                    var wasGpuFirst = _activeGpuFirstPlayback;
+                    _activeGpuFirstPlayback = false;
+                    _ = StopGpuCompositingAsync();
+                    if (wasGpuFirst && _playingRequested) PlayCurrentSegment();
+                }
                 _stillCache.Clear();
                 RequestRenderCacheSchedule();
                 Timeline.InvalidateVisual(); // Filmstrips switch source path too.
@@ -1765,6 +1773,10 @@ public partial class MainWindow : Window
         _lastProxyUpdate = null;
         if (_proxyMode == ProxyMode.Auto) _proxies.Queue(_project.Media);
         UpdateProxyButton();
+        // Native plans capture exact proxy paths. Switching proxy mode
+        // invalidates that plan before the next playback generation.
+        if (_gpuCompositePlan is not null)
+            _ = StopGpuCompositingAsync();
         _stillCache.Clear();
         RequestRenderCacheSchedule();
         Timeline.InvalidateVisual();
