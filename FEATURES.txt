@@ -6028,3 +6028,34 @@ or GPU-native renderer changes.
 - Architecture and Windows manual verification: docs/GPU_RENDERING_PHASE2.md.
 - This is the renderer's scheduling/execution-graph foundation, not GPU
   decoding/compositing. No CI or automated build checks were added.
+
+
+## GPU-Native Rendering Phase 3 — Persistent FFmpeg D3D11VA Decoding
+- Adds an optional Windows native C++ bridge using the pinned FFmpeg
+  9.0.2 shared libraries (ABI-checked, SHA-256 verified). Existing static
+  FFmpeg.exe, project data, preview audio and exports are not replaced.
+- Persistent libavformat/libavcodec decoder per source with D3D11VA
+  hardware surface negotiation, frame timestamp seeking, codec/device
+  lifetime management and unsupported-driver/software fallback.
+- Native GPU video processing converts 8-bit NV12 and 10-bit P010 SDR
+  frames to BGRA8 textures without CPU pixel readback. HDR PQ/HLG,
+  BT.2020, non-Rec.709 matrices and anamorphic footage keep the
+  established colour-managed FFmpeg pipeline.
+- Exactly three bounded DXGI keyed-mutex shared BGRA display textures
+  are imported to Avalonia composition asynchronously. A GPU fence
+  protects decoded FFmpeg array slices until conversion completes.
+- Viewer button Native GPU: On/Off enables experimental decoding for a
+  single unmodified 16:9 SDR clip. Other timelines retain all existing
+  FFmpeg effects/compositing and audio. Device loss, resize, stale project
+  state, source switches and unsupported media revert to FFmpeg preview.
+- Options menu actions can reset the native decoder or simulate GPU
+  removal without forcing a driver reset. GPU stage timing is integrated
+  into Phase 0 instrumentation, explicitly as wall-clock rather than
+  native GPU timestamp execution duration.
+- Optional VS 2022 C++/CMake build and pinned shared-FFmpeg provisioning
+  scripts; native smoke harness validates decoding and three GPU handles.
+- Note: during Phase 3 the existing FFmpeg composite continues running
+  underneath as fallback/audio presentation clock. The native path does
+  not yet eliminate the CPU compositor; that belongs to later phases.
+- Build, architecture, limitations and manual validation:
+  docs/GPU_RENDERING_PHASE3.md. No CI or default build checks added.
