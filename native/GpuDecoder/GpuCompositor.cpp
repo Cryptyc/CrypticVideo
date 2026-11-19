@@ -14,8 +14,12 @@
 // - The final 3-slot output pool is keyed 0->1 to Avalonia, and Avalonia
 //   releases key 0 only after the drawing-surface present completes.
 // There is no readback or unbounded intermediate texture allocation.
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
@@ -725,7 +729,7 @@ __declspec(dllexport) int __cdecl cv_composite_open(
             gOpenFailure.resize(chars);
             MultiByteToWideChar(CP_UTF8,0,message,-1,
                 gOpenFailure.data(),chars);
-            if(!gOpenFailure.empty()&&gOpenFailure.back()==L' ')
+            if(!gOpenFailure.empty()&&gOpenFailure.back()==L'\0')
                 gOpenFailure.pop_back();
         } else gOpenFailure=L"Native GPU compositor initialization failed.";
         return -1;

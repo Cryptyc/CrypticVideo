@@ -46,8 +46,8 @@ $version = "$releaseTag / $archiveName / sha256:$expectedHash"
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $noticeSource = Join-Path $repoRoot 'third_party\ffmpeg'
 $licenseSource = Join-Path $noticeSource 'licenses'
-$binaryDir = [System.IO.Path]::GetFullPath($OutputDirectory)
-$cacheDir = [System.IO.Path]::GetFullPath($CacheDirectory)
+$binaryDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+$cacheDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CacheDirectory)
 $archivePath = Join-Path $cacheDir $archiveName
 $stampPath = Join-Path $binaryDir 'BUNDLED_FFMPEG_VERSION.txt'
 
