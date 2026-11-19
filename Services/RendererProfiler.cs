@@ -332,7 +332,7 @@ internal static class WindowsGpuCounters
             return Array.Empty<string>();
         // PDH returns MULTI_SZ. StringBuilder marshaling would truncate at
         // the first NUL and miss all but the first engine. Use a raw buffer.
-        var buffer = new char[size];
+        var buffer = new char[(int)size];
         status = ExpandPath(null, path, buffer, ref size, 0);
         if (status != 0) return Array.Empty<string>();
         return new string(buffer).Split('\0', StringSplitOptions.RemoveEmptyEntries)
@@ -376,7 +376,7 @@ internal static class WindowsGpuCounters
             var active = 0;
             foreach (var counter in engine)
                 if (GetValue(counter, PdhFmtDouble, out _, out var value) == 0 &&
-                    value.Status is 0 or 1 && double.IsFinite(value.Double))
+                    (value.Status is 0 or 1) && double.IsFinite(value.Double))
                 {
                     activity += Math.Max(0, value.Double);
                     active++;
@@ -385,7 +385,7 @@ internal static class WindowsGpuCounters
             var measured = 0;
             foreach (var counter in memory)
                 if (GetValue(counter, PdhFmtLarge, out _, out var value) == 0 &&
-                    value.Status is 0 or 1 && value.Large >= 0)
+                    (value.Status is 0 or 1) && value.Large >= 0)
                 {
                     dedicated += value.Large;
                     measured++;
