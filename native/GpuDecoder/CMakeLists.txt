@@ -25,3 +25,15 @@ set_target_properties(CrypticVideoGpuDecode PROPERTIES
 if(MSVC)
     target_compile_options(CrypticVideoGpuDecode PRIVATE /W4 /EHsc /permissive-)
 endif()
+
+
+option(BUILD_GPU_SMOKE "Build the optional native D3D11VA smoke-test executable" OFF)
+if(BUILD_GPU_SMOKE)
+    add_executable(GpuDecodeSmoke SmokeTest.cpp)
+    target_compile_features(GpuDecodeSmoke PRIVATE cxx_std_20)
+    target_compile_definitions(GpuDecodeSmoke PRIVATE
+        WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+    target_link_libraries(GpuDecodeSmoke PRIVATE CrypticVideoGpuDecode)
+    set_target_properties(GpuDecodeSmoke PROPERTIES
+        OUTPUT_NAME "CrypticVideo.GpuDecodeSmoke")
+endif()
