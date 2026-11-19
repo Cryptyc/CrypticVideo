@@ -7,6 +7,7 @@
     <AssemblyName>CrypticVideo.PlaybackEffectsChecks</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="../../CrypticVideo.csproj" />
+    <!-- The headless checks do not need to download the pinned FFmpeg archive. -->
+    <ProjectReference Include="../../CrypticVideo.csproj" AdditionalProperties="BundleFFmpeg=false" />
   </ItemGroup>
 </Project>
