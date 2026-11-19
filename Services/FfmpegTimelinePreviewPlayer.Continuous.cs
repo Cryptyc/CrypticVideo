@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Threading.Channels;
 using NAudio.Wave;
+using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
