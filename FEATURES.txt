@@ -5758,3 +5758,101 @@ right-click menu on a footage clip, and the configurable
    the corrections survive persistence and undo history remains coherent.
 
 No new CI, automated build checks or GPU-native renderer changes.
+
+
+## Beat Detection & Music-Synchronised Editing
+
+Open **Edit > Beat Detection & Music-Synchronised Editing…**, the
+**Music Beats** timeline toolbar button, **Audio Analysis > Analyse music /
+edit to beats…**, or the context menu on an audio clip. Default configurable
+shortcuts: **Ctrl+Alt+Shift+B** opens the tool; **Alt+B** toggles magnetic beat
+snapping.
+
+### Detect music beats / downbeats / tempo changes
+- Import a song to an audio track, add it to the timeline, select it (or
+  pick it in the Beat Sync panel), then click **Analyse music and place
+  markers**. Progress and cancellation are supported.
+- FFmpeg decodes mono 11,025 Hz signed PCM **locally** without a network
+  service. The algorithm samples positive changes in overall and
+  high-frequency energy, finds adaptive transients, chooses a
+  weighted inter-onset tempo per 16-second window and aligns a beat grid.
+- The strongest accent phase across a group of four beats is labelled a
+  *downbeat*; a tempo shift over 6 BPM creates a tempo-change label.
+  Both are **estimates**: live music, syncopation, triplet rhythms,
+  half-/double-time ambiguity and sparse ambience require human review.
+- Analysed grid timestamps are mapped back to the music clip's sequence
+  clock, including time-remapping, and quantised to the sequence frame rate.
+  Dense/duplicate frames collapse into a single marker.
+- Ruler/track guides show **thin blue beats** and more prominent
+  **gold downbeats**; tempo changes are labelled when space permits.
+  Ordinary timeline markers stay untouched. Beat guides are saved
+  as specially named standard sequence markers and participate in normal
+  project persistence and undo/redo. Re-analyse after moving/retiming
+  the source music clip to regenerate the grid.
+- To keep performance and project limits bounded, analysis covers at
+  most 15 minutes per operation and creates up to 8,000 beat markers,
+  sharing the existing 10,000-marker sequence budget.
+
+### Snap-to-beat
+- Enable **Snap clip edits to detected beats** in the panel or press
+  **Alt+B**. Beat snapping is independent of ordinary marker snapping
+  and honours global magnetic snapping. Normal marker, clip edge and
+  playhead snapping remain available.
+- Drag/trim/precision-edit operations use the existing timeline snap
+  mechanism and display the snap guide type.
+
+### Automatic montage cuts and beat-aligned transitions
+- Select one or more **video clips** on the timeline. In the Beat Sync
+  panel, choose *all beats* or *downbeats only*, and every 1, 2, 4 or
+  8 chosen beats.
+- **Cut selected video at beats** splits existing footage at detected
+  boundaries; it **does not** rearrange or automatically choose shots.
+  Optional short incoming **dissolves** are added at the new cuts, with
+  the transition capped to the adjacent clip durations.
+- **Align selected transitions** adds a short incoming dissolve on
+  selected clips beginning at a detected beat, when the previous
+  clip on the same video track ends at that cut.
+- The existing clip-splitting model maintains source trims, remapping,
+  linked video/audio, mask/keyframe ranges and transitions. Locked
+  tracks block editing; up to 450 montage cut boundaries per batch.
+  Each batch is a **single undo/redo transaction**.
+
+### Optional music ducking
+- **Enable dialogue-triggered music ducking** activates CrypticVideo's
+  existing sidechain compressor on the first audio / A2 Music lane.
+  Dialogue on the triggering lane controls the reduction; adjust
+  threshold, ratio, attack and release in the Audio workspace.
+- Ducking is deliberately **dialogue-triggered**, not an automatic
+  beat-by-beat volume pulse. Tracks must be unlocked and the soundtrack
+  must be on the supported music lane.
+
+### Manual Windows validation checklist (no CI/build checks)
+1. Import an electronic song and a changing-tempo song. Analyse both;
+   inspect downbeats, tempo-change flags, marker spacing and status.
+2. Zoom the timeline in/out and scrub through several hundred markers.
+   Confirm guides remain readable and drawing stays responsive.
+3. Disable ordinary marker snap while enabling beat snap. Move and trim
+   clips near a beat. Disable beat snap; verify it no longer attracts clips.
+4. Select video with linked audio, perform montage cuts on downbeats;
+   verify both sides split cleanly at the same frame and preserve
+   source time, keyframes, masks and link groups. Undo/redo once.
+5. Add beat-aligned dissolves and render the montage; ensure transitions
+   appear correctly in both preview and export.
+6. Lock a selected video or linked-audio lane and try cutting; edits
+   must be rejected without partial changes.
+7. Enable optional music ducking with speech on its trigger lane.
+   Verify quiet dialogue lets music through and dialogue reduces it;
+   compare preview and export.
+8. Cancel FFmpeg analysis, move or alter the sequence mid-analysis and
+   test missing/offline audio. Existing markers must not be modified.
+9. Save, reopen and confirm beat markers, ordinary markers,
+   transition settings and music ducking persist.
+10. Test silence, non-percussive audio and a short clip; ensure the
+    detector rejects unanalysable material without adding false markers.
+11. Inspect reversed or speed-ramped music clips. If source mapping
+    cannot accurately place an onset within a frame tolerance, the
+    candidate should be skipped rather than mapped inaccurately.
+12. Confirm long audio (>15 minutes) and high beat counts remain within
+    source/project resource limits.
+
+No CI, automated build-check workflow or GPU-native renderer changes.
