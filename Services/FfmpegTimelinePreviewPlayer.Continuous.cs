@@ -318,7 +318,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     // queue; pick up at exactly the next uncached frame.
                 }
 
-                RendererProfiler.CacheMiss();
+                if (RenderCache is { Enabled: true })
+                    RendererProfiler.CacheMiss();
                 var windowSeconds = TimelinePreviewGraph.VideoWindowSeconds(
                     sequence, position);
                 if (RenderCache is { } ahead)
@@ -363,6 +364,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         var videoAttempt = TimelinePreviewGraph.ForVideo(attempt);
                         var renderSize = AdaptivePreviewPolicy.Resolution(
                             videoAttempt, ResolutionMode, SlowPreviewWindows);
+                        var firstFrameAt = Stopwatch.GetTimestamp();
                         script = await WriteScriptAsync(
                             TimelinePreviewGraph.VideoFilter(videoAttempt,
                                 hardware, cuda, renderSize.Width, renderSize.Height), token);
@@ -411,6 +413,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
 
                                 if (!announced)
                                 {
+                                    RendererProfiler.Observe("Video first frame latency",
+                                        Stopwatch.GetElapsedTime(firstFrameAt).TotalMilliseconds);
                                     BackendChanged?.Invoke(generation, backend,
                                         previousFailure);
                                     announced = true;
