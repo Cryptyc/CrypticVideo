@@ -363,7 +363,7 @@ public partial class MainWindow
             return false;
         var time = SequenceTimecode.SnapSeconds(_project.PlayheadSeconds,
             _project.SequenceSettings.FrameRate);
-        if (!_gpuCompositeSurface!.RequestTime(time))
+        if (!_gpuCompositeSurface!.RequestStillTime(time))
             return false;
         _seekCancellation?.Cancel();
         _seekBurstActive = false;
