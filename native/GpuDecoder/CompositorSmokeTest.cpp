@@ -8,6 +8,7 @@
 #include <dxgi.h>
 #include <wrl/client.h>
 #include <cstdio>
+#include <cwchar>
 using Microsoft::WRL::ComPtr;
 
 struct Float4 { float x, y, z, w; };
