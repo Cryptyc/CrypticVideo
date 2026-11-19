@@ -14,3 +14,6 @@ render-benchmark-results/
 
 # Local 10-bit SDR codec fixture for optional Phase 3 native smoke tests
 p010-sdr-test.mp4
+
+# Local Visual Studio solution file
+CrypticVideo.slnx
