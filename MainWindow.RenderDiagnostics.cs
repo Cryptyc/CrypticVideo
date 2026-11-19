@@ -181,7 +181,12 @@ public partial class MainWindow
         {
             var rows = new List<string>
             {
-                $"Backend: {sample.Backend} · launched helpers: {sample.ProcessLaunches}",
+                $"Backend: {sample.Backend} · FFmpeg processes launched: {sample.ProcessLaunches}",
+                $"Presented/dropped: {sample.PlaybackPresented}/{sample.PlaybackDropped} · " +
+                $"drop %: {(sample.PlaybackPresented + sample.PlaybackDropped == 0 ? 0 :
+                    sample.PlaybackDropped * 100.0 /
+                    (sample.PlaybackPresented + sample.PlaybackDropped)):0.0}% · " +
+                $"max last-interval lateness: {sample.PlaybackMaxLatenessMs:0.0} ms",
                 "Editor CPU: " + (sample.EditorCpuPercent is { } percent
                     ? percent.ToString("0.0", CultureInfo.InvariantCulture) + "%"
                     : "warming up") +
