@@ -1852,6 +1852,7 @@ public partial class MainWindow : Window
             _activeGpuFirstPlayback = HasEligibleGpuFirstPlan();
             if (_activeGpuFirstPlayback)
             {
+                _gpuCompositeSurface?.CancelPendingStillTime();
                 // No parallel FFmpeg video composite, no raw BGRA pipe, and
                 // no background preview rendering during GPU-first playback.
                 _renderCacheDebounce.Stop();
