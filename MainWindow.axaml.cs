@@ -358,6 +358,7 @@ public partial class MainWindow : Window
         // An active native GPU plan captures immutable clip FX. Drop it
         // immediately on edits, even while paused: otherwise the last
         // composed texture could hide an updated FFmpeg still preview.
+        _gpuAdvancedPreparationCancel?.Cancel();
         if (_gpuCompositeSurface?.IsReady == true)
             _ = StopGpuCompositingAsync();
         _dirty = true;
@@ -573,6 +574,7 @@ public partial class MainWindow : Window
             // Native hardware resources are tied to the previous project's
             // single-source video. Hide/release them before project swap.
             _ = StopNativeGpuVideoAsync();
+            _gpuAdvancedPreparationCancel?.Cancel();
             _ = StopGpuCompositingAsync();
             PausePlayback();
             _seekCancellation?.Cancel();

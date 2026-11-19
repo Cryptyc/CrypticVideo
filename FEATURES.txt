@@ -6091,3 +6091,30 @@ or GPU-native renderer changes.
 - Native HLSL two-layer smoke test added to optional local C++ build.
   Windows build/testing, supported operations and limitations:
   docs/GPU_RENDERING_PHASE4.md. No CI/default build checks added.
+
+## GPU-Native Rendering Phase 5 — Advanced Feature Parity
+- Adds an opt-in native HLSL advanced-effects path with up to twelve
+  ordered GPU stages and four persistent D3D11VA video decoders.
+- Source-free adjustment layers process the accumulated GPU composite
+  with clip/track opacity and adjustment-strength automation.
+- Editable Skia title/motion graphics PNG assets are decoded once by
+  Windows WIC to transparent GPU textures, then transformed/composited
+  with the same keyframe/opacity/transition controls.
+- Native shader extensions add one tracked polygon roto mask (up to
+  sixteen animated vertices), four ordered supported effect-stack
+  entries with automation, grayscale, sepia, basic grading, blur/sharpen
+  approximation, and iris, clockwise, slide, zoom and whip transitions.
+- A separate explicit Advanced: Prepare GPU button provides a hybrid
+  full-fidelity path for nested sequences, HDR tone mapping, titles,
+  adjustments and complex unsupported effects: the production FFmpeg
+  graph prepares an SDR H.264 preview, then D3D11VA/HLSL plays it.
+- The hybrid path is intentionally NOT native HDR GPU compositing or
+  native recursive nested rendering. It has a five-minute snapshot cap,
+  content-addressed cache, two-GiB budget and safe cancellation on edits.
+- Native ABI upgraded to v5 with a 352-byte HLSL constant buffer,
+  additional native hardware smoke tests and graph contract checks.
+- Existing full FFmpeg preview/audio/export and software fallback
+  remain the authoritative production path. No new project schema,
+  default build checks or CI workflows.
+- Architecture, feature support/limitations and manual Windows QA:
+  docs/GPU_RENDERING_PHASE5.md.

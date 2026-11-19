@@ -20,6 +20,7 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi1_2.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
@@ -42,7 +43,8 @@ void __cdecl cv_gpu_close(void*) noexcept;
 namespace {
 thread_local std::wstring gOpenFailure;
 constexpr int kPoolSize = 3;
-constexpr int kMaxSources = 4;
+constexpr int kMaxStages = 12;
+constexpr int kMaxDecoders = 4;
 constexpr DWORD kGpuTimeoutMs = 250;
 
 void Check(HRESULT hr, const char* text) {
@@ -52,114 +54,258 @@ void Check(HRESULT hr, const char* text) {
 }
 struct Float4 { float x, y, z, w; };
 struct alignas(16) LayerConstants {
-    Float4 transform;   // offsetX/offsetY (normalized), zoom, radians
-    Float4 colour;      // opacity, exposure, contrast, saturation
-    Float4 colour2;     // gamma, blend mode, mask shape, inverted
-    Float4 mask;        // centerX, centerY, width, height (source UV)
-    Float4 transition;  // kind, fadeIn progression, fadeOut progression, wipe softness
-    Float4 maskControl; // mask feather, reserved, reserved, reserved
+    Float4 transform,colour,colour2,mask,transition,maskControl;
+    Float4 advancedColour,spatialEffects,additional,operation;
+    Float4 polygon[8];
+    Float4 effects[4];
 };
-static_assert(sizeof(LayerConstants) == 96, "Native layer parameter ABI changed");
+static_assert(sizeof(LayerConstants) == 352,
+    "Managed GpuLayerConstants / HLSL constant buffer must both be 352 bytes");
 
+// All shaders are assembled from literals, never user-controlled filter text.
+// Source images and output textures are GPU-resident throughout this path.
 constexpr char kShader[] = R"HLSL(
-Texture2D BaseImage : register(t0);
+Texture2D BaseImage  : register(t0);
 Texture2D LayerImage : register(t1);
 SamplerState LinearSampler : register(s0);
 cbuffer Params : register(b0) {
-    float4 Transform;   // translate UV, zoom, angle
-    float4 Grade;       // opacity, exposure, contrast, saturation
-    float4 Grade2;      // gamma, blend enum, mask enum, inversion
-    float4 Mask;        // center.xy, size.xy in source coordinates
-    float4 Transition;  // kind, in, out, wipe softness
-    float4 MaskControl; // mask feather, reserved
+    float4 Transform;       // pan X/Y, zoom, radians
+    float4 Grade;           // opacity, exposure, contrast, saturation
+    float4 Grade2;          // gamma, blend mode, mask shape, invert
+    float4 Mask;            // centre, width, height
+    float4 Transition;      // kind, entrance, exit, feather
+    float4 MaskControl;     // mask feather, reserved
+    float4 AdvancedColour;  // temperature, tint, vibrance, reserved
+    float4 SpatialEffects;  // preset blur, sharpen, grayscale, sepia
+    float4 Additional;      // reserved
+    float4 Operation;       // 0 media / 1 adjustment, polygon count
+    float4 Polygon[8];     // 16 vertices (x,y pairs)
+    float4 Effects[4];     // kind, animated amount, reserved
 };
 struct VSOut { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
 VSOut VSMain(uint vertex : SV_VertexID) {
-    float2 pos = vertex == 0 ? float2(-1,-1)
-        : vertex == 1 ? float2(-1,3) : float2(3,-1);
-    VSOut result;
-    result.position = float4(pos,0,1);
-    result.uv = float2((pos.x+1)*.5,(1-pos.y)*.5);
-    return result;
+    float2 pos = vertex == 0 ? float2(-1,-1) :
+        vertex == 1 ? float2(-1,3) : float2(3,-1);
+    VSOut o;
+    o.position=float4(pos,0,1);
+    o.uv=float2((pos.x+1)*.5,(1-pos.y)*.5);
+    return o;
 }
-float3 Blend(float3 below, float3 layer, int mode) {
-    if (mode == 1) return below * layer; // multiply
-    if (mode == 2) return 1-(1-below)*(1-layer); // screen
-    if (mode == 3) return lerp(2*below*layer,
-        1-2*(1-below)*(1-layer), step(.5,below)); // overlay
-    if (mode == 4) { // soft light (Adobe-style approximation)
-        float3 dark = below-(1-2*layer)*below*(1-below);
-        float3 bright = below+(2*layer-1)*(sqrt(max(0,below))-below);
-        return lerp(dark, bright, step(.5,layer));
+float3 Blend(float3 base,float3 top,int mode) {
+    if (mode==1) return base*top;
+    if (mode==2) return 1-(1-base)*(1-top);
+    if (mode==3) return lerp(base*top*2,
+        1-2*(1-base)*(1-top),step(.5,base));
+    if (mode==4) {
+        float3 dark=base-(1-2*top)*base*(1-base);
+        float3 light=base+(2*top-1)*(sqrt(max(0,base))-base);
+        return lerp(dark,light,step(.5,top));
     }
-    if (mode == 5) return lerp(2*below*layer,
-        1-2*(1-below)*(1-layer), step(.5,layer)); // hard light
-    if (mode == 6) return saturate(below+layer); // add
-    if (mode == 7) return saturate(below-layer); // subtract
-    if (mode == 8) return abs(below-layer); // difference
-    if (mode == 9) return max(below,layer); // lighten
-    if (mode == 10) return min(below,layer); // darken
-    return layer; // normal
+    if (mode==5) return lerp(2*base*top,
+        1-2*(1-base)*(1-top),step(.5,top));
+    if (mode==6) return saturate(base+top);
+    if (mode==7) return saturate(base-top);
+    if (mode==8) return abs(base-top);
+    if (mode==9) return max(base,top);
+    if (mode==10) return min(base,top);
+    if (mode==11) return saturate(base/max(.001,1-top));
+    if (mode==12) return saturate(1-(1-base)/max(.001,top));
+    return top;
+}
+float2 Vertex(int i) {
+    float4 p=Polygon[min(7,i/2)];
+    return (i%2)==0?p.xy:p.zw;
+}
+float PolygonCoverage(float2 uv,float feather) {
+    int n=(int)Operation.y;
+    bool inside=false;
+    float distanceEdge=1000;
+    [loop] for(int i=0;i<16;i++) {
+        if(i>=n)break;
+        float2 a=Vertex(i),b=Vertex((i+1)%n);
+        if((a.y>uv.y)!=(b.y>uv.y)) {
+            float cross=a.x+(uv.y-a.y)*(b.x-a.x)/
+                (abs(b.y-a.y)<.00001?.00001:(b.y-a.y));
+            if(uv.x<cross)inside=!inside;
+        }
+        float2 edge=b-a;
+        float projection=saturate(dot(uv-a,edge)/max(.000001,dot(edge,edge)));
+        distanceEdge=min(distanceEdge,length(uv-(a+projection*edge)));
+    }
+    float signedDistance=inside?distanceEdge:-distanceEdge;
+    return smoothstep(-feather,feather,signedDistance);
 }
 float MaskCoverage(float2 uv) {
-    int kind = (int)Grade2.z;
-    if (kind == 0) return 1.0;
-    float2 halfSize = max(Mask.zw*.5, .0001);
-    float2 v = uv - Mask.xy;
-    float feather = max(MaskControl.x, .00001);
-    // Ellipse distance normalized to its own axes; rectangle distance
-    // normalized to source UV. Feather blends instead of hard cutting.
-    float d = kind == 2
-        ? (length(v/halfSize)-1)*min(halfSize.x,halfSize.y)
-        : max(abs(v.x)-halfSize.x, abs(v.y)-halfSize.y);
-    float coverage = 1-smoothstep(-feather, feather, d);
-    return Grade2.w > .5 ? 1-coverage : coverage;
+    int kind=(int)Grade2.z;
+    if(kind==0)return 1;
+    float feather=max(.00001,MaskControl.x);
+    float coverage=1;
+    if(kind==3)coverage=PolygonCoverage(uv,feather);
+    else {
+        float2 halfSize=max(Mask.zw*.5,.0001);
+        float2 v=uv-Mask.xy;
+        float d=kind==2
+            ?(length(v/halfSize)-1)*min(halfSize.x,halfSize.y)
+            :max(abs(v.x)-halfSize.x,abs(v.y)-halfSize.y);
+        coverage=1-smoothstep(-feather,feather,d);
+    }
+    return Grade2.w>.5?1-coverage:coverage;
 }
-float Reveal(float coordinate, float progress, float feather) {
-    if (progress <= 0.0) return 0.0;
-    if (progress >= 1.0) return 1.0;
-    return smoothstep(coordinate-max(.0001,feather)*.5,
-        coordinate+max(.0001,feather)*.5, progress);
+float Reveal(float axis,float progress,float softness) {
+    if(progress<=0)return 0;
+    if(progress>=1)return 1;
+    float span=max(.00001,softness);
+    return smoothstep(axis-span*.5,axis+span*.5,progress);
 }
 float TransitionCoverage(float2 uv) {
-    int kind = (int)Transition.x;
-    float incoming = saturate(Transition.y);
-    float outgoing = saturate(Transition.z);
-    if (kind == 0) return 1.0;
-    if (kind == 1) return incoming * outgoing; // dissolve
-    float axis = uv.x;
-    if (kind == 3) axis = 1-uv.x;
-    if (kind == 4) axis = uv.y;
-    if (kind == 5) axis = 1-uv.y;
-    if (kind == 6) axis = (uv.x+uv.y)*.5;
-    if (kind == 7) axis = 1-(uv.x+uv.y)*.5;
-    return Reveal(axis,incoming,Transition.w) *
-        Reveal(axis,outgoing,Transition.w);
+    int kind=(int)Transition.x;
+    float a=saturate(Transition.y),b=saturate(Transition.z);
+    if(kind==0)return 1;
+    if(kind==1)return a*b;
+    // Slides/whips and zoom transitions move/scale the picture; FFmpeg
+    // does not add a second dissolve alpha ramp to these motion effects.
+    if(kind>=11)return 1;
+    float axis=uv.x;
+    if(kind==3)axis=1-uv.x;
+    if(kind==4)axis=uv.y;
+    if(kind==5)axis=1-uv.y;
+    if(kind==6)axis=(uv.x+uv.y)*.5;
+    if(kind==7)axis=1-(uv.x+uv.y)*.5;
+    if(kind==8 || kind==9) {
+        float radius=length(uv-.5)*1.41421356;
+        axis=kind==8?radius:1-radius;
+    }
+    if(kind==10) {
+        float angle=atan2(uv.y-.5,uv.x-.5);
+        axis=frac((angle+6.2831853)/6.2831853);
+    }
+    return Reveal(axis,a,Transition.w)*Reveal(axis,b,Transition.w);
+}
+float2 ShiftForMotion(int kind,float entering,float exiting) {
+    float into=1-entering,away=1-exiting;
+    if(kind>=17) {into=into*into*into;away=away*away*away;}
+    if(kind==11 ||kind==17)return float2(into-away,0); // left
+    if(kind==12 ||kind==18)return float2(away-into,0); // right
+    if(kind==13)return float2(0,into-away);
+    if(kind==14)return float2(0,away-into);
+    return float2(0,0);
+}
+float3 Sepia(float3 rgb) {
+    return saturate(float3(
+        dot(rgb,float3(.393,.769,.189)),
+        dot(rgb,float3(.349,.686,.168)),
+        dot(rgb,float3(.272,.534,.131))));
+}
+float3 SimpleColour(float3 rgb) {
+    float3 over=rgb*exp2(Grade.y);
+    over=(over-.5)*Grade.z+.5;
+    float lum=dot(over,float3(.2126,.7152,.0722));
+    over=lerp(float3(lum,lum,lum),over,Grade.w);
+    over=pow(saturate(over),1/max(.01,Grade2.x));
+    over+=float3(AdvancedColour.x*.16,
+        -AdvancedColour.y*.13,-AdvancedColour.x*.16);
+    float chroma=max(over.r,max(over.g,over.b))-
+        min(over.r,min(over.g,over.b));
+    over=lerp(float3(lum,lum,lum),over,
+        saturate(1+AdvancedColour.z*chroma));
+    if(SpatialEffects.z>.5) {
+        float y=dot(over,float3(.2126,.7152,.0722));
+        over=float3(y,y,y);
+    }
+    if(SpatialEffects.w>.5)over=Sepia(over);
+    [unroll] for(int i=0;i<4;i++) {
+        int kind=(int)Effects[i].x;
+        float n=Effects[i].y;
+        if(kind==1) {
+            float y=dot(over,float3(.2126,.7152,.0722));
+            over=lerp(over,float3(y,y,y),saturate(n));
+        }
+        if(kind==2)over=lerp(over,Sepia(over),saturate(n));
+        if(kind==3)over*=exp2(n);
+        if(kind==4)over=(over-.5)*n+.5;
+        if(kind==5) {
+            float y=dot(over,float3(.2126,.7152,.0722));
+            over=lerp(float3(y,y,y),over,n);
+        }
+        if(kind==6)over=pow(saturate(over),1/max(.01,n));
+        if(kind==7) {
+            float y=dot(over,float3(.2126,.7152,.0722));
+            over=lerp(float3(y,y,y),over,1+n*.4);
+        }
+    }
+    return saturate(over);
+}
+// Five-tap cross filter, radius in canvas texels, bounded per frame.
+// The native backend reserves only one spatial effect per clip.
+float3 SpatialSample(float2 uv,float radius,float sharpen,bool adjustment) {
+    uint width,height;
+    if(adjustment)BaseImage.GetDimensions(width,height);
+    else LayerImage.GetDimensions(width,height);
+    float2 texel=float2(1.0/max(1,width),1.0/max(1,height));
+    float4 center=adjustment?BaseImage.Sample(LinearSampler,uv)
+        :LayerImage.Sample(LinearSampler,uv);
+    if(radius<=.001 && sharpen<=.001)return center.rgb;
+    float r=max(radius,1);
+    float3 sample1=adjustment?
+        BaseImage.Sample(LinearSampler,uv+float2(texel.x*r,0)).rgb:
+        LayerImage.Sample(LinearSampler,uv+float2(texel.x*r,0)).rgb;
+    float3 sample2=adjustment?
+        BaseImage.Sample(LinearSampler,uv-float2(texel.x*r,0)).rgb:
+        LayerImage.Sample(LinearSampler,uv-float2(texel.x*r,0)).rgb;
+    float3 sample3=adjustment?
+        BaseImage.Sample(LinearSampler,uv+float2(0,texel.y*r)).rgb:
+        LayerImage.Sample(LinearSampler,uv+float2(0,texel.y*r)).rgb;
+    float3 sample4=adjustment?
+        BaseImage.Sample(LinearSampler,uv-float2(0,texel.y*r)).rgb:
+        LayerImage.Sample(LinearSampler,uv-float2(0,texel.y*r)).rgb;
+    float3 blur=(center.rgb*4+sample1+sample2+sample3+sample4)/8;
+    if(sharpen>.001)return saturate(center.rgb+
+        (center.rgb-blur)*sharpen);
+    return blur;
 }
 float4 PSMain(VSOut i) : SV_TARGET {
-    float2 uv = i.uv;
-    float3 under = BaseImage.Sample(LinearSampler,uv).rgb;
-    float2 offset = uv-.5-Transform.xy;
-    float s = sin(Transform.w), c = cos(Transform.w);
-    float2 sourceUV = float2(c*offset.x+s*offset.y,
-        -s*offset.x+c*offset.y)/max(.0001, Transform.z)+.5;
-    if (any(sourceUV < 0) || any(sourceUV > 1))
-        return float4(under,1);
-    float3 over = LayerImage.Sample(LinearSampler,sourceUV).rgb;
-    over *= exp2(Grade.y);
-    over = (over-.5)*Grade.z+.5;
-    float luma = dot(over,float3(.2126,.7152,.0722));
-    over = lerp(float3(luma,luma,luma),over,Grade.w);
-    over = pow(saturate(over), 1.0/max(.01,Grade2.x));
-    float alpha = saturate(Grade.x) *
-        MaskCoverage(sourceUV) * TransitionCoverage(uv);
-    float3 blended = Blend(under, saturate(over), (int)Grade2.y);
-    return float4(saturate(lerp(under,blended,alpha)),1);
+    float2 uv=i.uv;
+    float4 base=BaseImage.Sample(LinearSampler,uv);
+    bool adjust=Operation.x>.5;
+    float2 offset=uv-.5-Transform.xy;
+    int transition=(int)Transition.x;
+    offset-=ShiftForMotion(transition,Transition.y,Transition.z);
+    float zoom=max(.0001,Transform.z);
+    if(transition==15)zoom*=(.82+.18*Transition.y)*(1+.18*(1-Transition.z));
+    if(transition==16)zoom*=(1.22-.22*Transition.y)*(1-.20*(1-Transition.z));
+    float s=sin(Transform.w),c=cos(Transform.w);
+    float2 sourceUV=float2(c*offset.x+s*offset.y,
+        -s*offset.x+c*offset.y)/zoom+.5;
+    if(!adjust&&(any(sourceUV<0)||any(sourceUV>1)))
+        return base;
+
+    float4 image=adjust?base:LayerImage.Sample(LinearSampler,sourceUV);
+    float blur=SpatialEffects.x;
+    float sharp=SpatialEffects.y;
+    [unroll] for(int k=0;k<4;k++) {
+        if((int)Effects[k].x==8)blur=max(blur,Effects[k].y);
+        if((int)Effects[k].x==9)sharp=max(sharp,Effects[k].y);
+    }
+    float3 rgb=SpatialSample(adjust?uv:sourceUV,blur,sharp,adjust);
+    rgb=SimpleColour(rgb);
+    float weight=saturate(Grade.x)*MaskCoverage(adjust?uv:sourceUV)
+        *TransitionCoverage(uv);
+    if(adjust)
+        return float4(lerp(base.rgb,rgb,weight),base.a);
+
+    weight*=image.a; // preserve transparent Skia motion graphic alpha
+    float3 mixed=Blend(base.rgb,rgb,(int)Grade2.y);
+    float resultAlpha=weight+base.a*(1-weight);
+    float3 combined=(mixed*weight+base.rgb*base.a*(1-weight))/
+        max(.000001,resultAlpha);
+    return float4(saturate(combined),saturate(resultAlpha));
 }
 )HLSL";
 
 struct Source {
     void* decoder{};
+    bool adjustment{};
+    bool still{};
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11ShaderResourceView> view;
     ComPtr<IDXGIKeyedMutex> mutex;
@@ -200,6 +346,78 @@ class Compositor {
     std::array<RenderTexture, 2> _pingpong;
     std::array<FinalTexture, kPoolSize> _outputs;
     std::wstring _lastError;
+
+    // Existing Skia title/shape renderer writes a deterministic, transparent
+    // PNG. WIC decodes it once into a GPU texture; clip motion, opacity,
+    // masks and transitions are thereafter entirely HLSL/D3D11 operations.
+    // For clarity this is a one-time CPU texture upload, NOT a fully
+    // GPU-rasterized typography engine.
+    void LoadPng(Source& source,const wchar_t* path) {
+        struct Apartment {
+            HRESULT state;
+            Apartment():state(CoInitializeEx(nullptr,COINIT_MULTITHREADED)) {
+                if(FAILED(state) && state!=RPC_E_CHANGED_MODE)
+                    Check(state,"Windows COM image decoder initialization failed");
+            }
+            ~Apartment() {
+                if(SUCCEEDED(state))CoUninitialize();
+            }
+        } apartment;
+
+        ComPtr<IWICImagingFactory> factory;
+        Check(CoCreateInstance(CLSID_WICImagingFactory,nullptr,
+            CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)),
+            "Cannot create Windows PNG imaging factory");
+        ComPtr<IWICBitmapDecoder> decoder;
+        Check(factory->CreateDecoderFromFilename(path,nullptr,GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad,&decoder),
+            "Cannot load cached motion-graphics PNG");
+        ComPtr<IWICBitmapFrameDecode> image;
+        Check(decoder->GetFrame(0,&image),
+            "PNG motion-graphic frame missing");
+        UINT imageWidth{},imageHeight{};
+        Check(image->GetSize(&imageWidth,&imageHeight),
+            "PNG dimensions unavailable");
+        if(imageWidth==0 ||imageHeight==0 ||
+            imageWidth>8192 || imageHeight>8192)
+            throw std::runtime_error(
+                "Native GPU title PNG dimensions exceed safe limits.");
+        ComPtr<IWICBitmapScaler> scaler;
+        Check(factory->CreateBitmapScaler(&scaler),
+            "Cannot allocate bounded graphics image scaler");
+        Check(scaler->Initialize(image.Get(),_width,_height,
+            WICBitmapInterpolationModeFant),
+            "Cannot size title PNG to GPU canvas");
+        ComPtr<IWICFormatConverter> converter;
+        Check(factory->CreateFormatConverter(&converter),
+            "Cannot create PNG-to-BGRA converter");
+        Check(converter->Initialize(scaler.Get(),
+            GUID_WICPixelFormat32bppBGRA,
+            WICBitmapDitherTypeNone,nullptr,0,
+            WICBitmapPaletteTypeCustom),
+            "Cannot decode transparent title pixels");
+        const auto stride=static_cast<UINT>(_width*4);
+        std::vector<uint8_t> pixels(static_cast<size_t>(stride)*_height);
+        Check(converter->CopyPixels(nullptr,stride,
+            static_cast<UINT>(pixels.size()),pixels.data()),
+            "Cannot upload WIC title image");
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width=static_cast<UINT>(_width);
+        td.Height=static_cast<UINT>(_height);
+        td.MipLevels=td.ArraySize=1;
+        td.Format=DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count=1;
+        td.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        td.Usage=D3D11_USAGE_DEFAULT;
+        D3D11_SUBRESOURCE_DATA upload{};
+        upload.pSysMem=pixels.data();
+        upload.SysMemPitch=stride;
+        Check(_device->CreateTexture2D(&td,&upload,&source.texture),
+            "Cannot create GPU title/shape layer");
+        Check(_device->CreateShaderResourceView(source.texture.Get(),
+            nullptr,&source.view),
+            "Cannot sample transparent title GPU texture");
+    }
 
     void InitTarget(RenderTexture& target, bool shared) {
         D3D11_TEXTURE2D_DESC td{};
@@ -276,7 +494,7 @@ class Compositor {
 public:
     explicit Compositor(const wchar_t* const* paths,int count,
         int width,int height):_width(width),_height(height) {
-        if(!paths || count<1 || count>kMaxSources ||
+        if(!paths || count<1 || count>kMaxStages ||
             width<2 ||height<2 ||width>1920 ||height>1080 ||
             (width&1)||(height&1))
             throw std::runtime_error("GPU compositor supports 1-4 sources and even <=1920x1080 output.");
@@ -292,25 +510,41 @@ public:
         // All source decoders must be GPU-shareable with this device. This
         // fails cleanly on multi-adapter laptops if cross-GPU sharing is
         // unavailable; the FFmpeg graph remains the fallback.
+        int hardwareDecoders=0;
         for(int i=0;i<count;i++) {
-            if(!paths[i] ||!paths[i][0])
-                throw std::runtime_error("Native compositor source path is empty.");
+            if(!paths[i])
+                throw std::runtime_error("GPU render plan contains null source path.");
             auto source=std::make_unique<Source>();
-            if(cv_gpu_open(paths[i],width,height,&source->decoder)!=0)
-                throw std::runtime_error(
-                    "Cannot create a persistent D3D11VA decoder for GPU layer.");
-            auto shared=cv_gpu_shared_handle(source->decoder,0);
-            if(!shared)
-                throw std::runtime_error("GPU decoder did not export a shared texture.");
-            Check(_device->OpenSharedResource(shared,
-                __uuidof(ID3D11Texture2D),
-                reinterpret_cast<void**>(source->texture.GetAddressOf())),
-                "Decoder and compositor devices cannot share D3D11 textures");
-            Check(source->texture.As(&source->mutex),
-                "Decoder layer has no keyed mutex");
-            Check(_device->CreateShaderResourceView(source->texture.Get(),
-                nullptr,&source->view),
-                "Decoder shared texture is not shader readable");
+            std::wstring path(paths[i]);
+            if(path.empty()) {
+                // Source-free adjustment clip. Shader uses accumulated
+                // image as its input. No decoder, no texture allocation.
+                source->adjustment=true;
+            } else if(path.size()>=4 &&
+                _wcsicmp(path.c_str()+path.size()-4,L".png")==0) {
+                source->still=true;
+                LoadPng(*source,path.c_str());
+            } else {
+                if(++hardwareDecoders>kMaxDecoders)
+                    throw std::runtime_error(
+                        "GPU plan exceeds four persistent hardware decoders.");
+                if(cv_gpu_open(path.c_str(),width,height,&source->decoder)!=0)
+                    throw std::runtime_error(
+                        "Cannot create persistent D3D11VA decoder for GPU layer.");
+                auto shared=cv_gpu_shared_handle(source->decoder,0);
+                if(!shared)
+                    throw std::runtime_error(
+                        "D3D11VA decoder did not export a shared texture.");
+                Check(_device->OpenSharedResource(shared,
+                    __uuidof(ID3D11Texture2D),
+                    reinterpret_cast<void**>(source->texture.GetAddressOf())),
+                    "Decoder and GPU compositor devices cannot share D3D11 textures");
+                Check(source->texture.As(&source->mutex),
+                    "D3D11VA layer has no keyed mutex");
+                Check(_device->CreateShaderResourceView(source->texture.Get(),
+                    nullptr,&source->view),
+                    "Decoder source texture cannot be shader sampled");
+            }
             _sources.push_back(std::move(source));
         }
 
@@ -402,7 +636,7 @@ public:
             _context->ClearRenderTargetView(_pingpong[0].target.Get(),clear);
             int current=0;
             int count=0;
-            std::array<bool,kMaxSources> active{};
+            std::array<bool,kMaxStages> active{};
             // PREPARE all inputs before submitting GPU draws. If a decoder
             // is busy we can release every keyed source immediately: no
             // shader has started reading a previous source's memory.
@@ -410,6 +644,11 @@ public:
                 if(!std::isfinite(times[i]))
                     throw std::runtime_error("Nonfinite source PTS");
                 if(times[i]<0)continue;
+                if(_sources[i]->still ||_sources[i]->adjustment) {
+                    active[i]=true;
+                    count++;
+                    continue;
+                }
                 double pts{};
                 int bits{};
                 const int decoded=cv_gpu_decode(_sources[i]->decoder,
@@ -467,7 +706,7 @@ public:
 
 extern "C" {
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
-    return 4;
+    return 5;
 }
 __declspec(dllexport) int __cdecl cv_composite_open(
     const wchar_t* const* paths,int count,int width,int height,
