@@ -185,7 +185,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         }
     }
 
-    private static Process StartProcess(RenderSequence slice, string filterScript,
+    internal static Process StartProcess(RenderSequence slice, string filterScript,
         bool video, bool hardware, int maxFrames,
         bool cudaCompositing = false)
     {
@@ -269,6 +269,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             }) info.ArgumentList.Add(arg);
         }
 
+        using var start = RendererProfiler.Measure(video ? "FFmpeg video process launch" :
+            "FFmpeg audio process launch");
         return ChildProcess.StartTracked(info, "the FFmpeg timeline compositor");
     }
 
