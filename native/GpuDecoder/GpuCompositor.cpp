@@ -116,6 +116,8 @@ float MaskCoverage(float2 uv) {
     return Grade2.w > .5 ? 1-coverage : coverage;
 }
 float Reveal(float coordinate, float progress, float feather) {
+    if (progress <= 0.0) return 0.0;
+    if (progress >= 1.0) return 1.0;
     return smoothstep(coordinate-max(.0001,feather)*.5,
         coordinate+max(.0001,feather)*.5, progress);
 }
