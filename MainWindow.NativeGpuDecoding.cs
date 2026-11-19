@@ -137,6 +137,8 @@ public partial class MainWindow
                 VideoColourSpace.Rec709 &&
             (clip.ColourInfo?.Profile ?? VideoColourSpace.Rec709) ==
                 VideoColourSpace.Rec709 &&
+            clip.ColourInfo?.FullRange != true &&
+            clip.ColourInfo?.Rgb != true &&
             clip.VideoTransition == VideoTransitionKind.None &&
             clip.VideoFadeIn == 0 && clip.VideoFadeOut == 0 &&
             clip.VideoFadeLead == 0 &&
