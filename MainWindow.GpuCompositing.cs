@@ -164,6 +164,10 @@ public partial class MainWindow
             else
             {
                 var snapshot = CapturePreviewSequence();
+                var project = _project;
+                var sequenceId = _project.ActiveSequenceId;
+                var revision = _revision;
+                var proxyRevision = _proxies.Revision;
                 var plan = GpuCompositePlan.Build(snapshot, _project.Media.ToArray());
                 _gpuCompositePlan = plan;
                 // These surfaces are independent and opt-in; only one may
@@ -180,11 +184,20 @@ public partial class MainWindow
 
                 if (await _gpuCompositeSurface.StartAsync(plan))
                 {
-                    _gpuCompositeProject = _project;
-                    _gpuCompositeSequenceId = _project.ActiveSequenceId;
-                    _gpuCompositeRevision = _revision;
-                    _gpuCompositeProxyRevision = _proxies.Revision;
-                    _gpuCompositeSurface.RequestTime(_project.PlayheadSeconds);
+                    if (_closing || !ReferenceEquals(project, _project) ||
+                        sequenceId != _project.ActiveSequenceId ||
+                        revision != _revision ||
+                        proxyRevision != _proxies.Revision)
+                    {
+                        await StopGpuCompositingAsync();
+                        throw new OperationCanceledException(
+                            "The project or proxy set changed while the GPU compositor started.");
+                    }
+                    _gpuCompositeProject = project;
+                    _gpuCompositeSequenceId = sequenceId;
+                    _gpuCompositeRevision = revision;
+                    _gpuCompositeProxyRevision = proxyRevision;
+                    _gpuCompositeSurface.RequestStillTime(_project.PlayheadSeconds);
                 }
             }
         }
@@ -231,6 +244,7 @@ public partial class MainWindow
             var project = _project;
             var id = _project.ActiveSequenceId;
             var revision = _revision;
+            var proxyRevision = _proxies.Revision;
             var progress = new Progress<RenderProgress>(p =>
             {
                 if (!cancel.IsCancellationRequested && !_closing)
@@ -241,7 +255,8 @@ public partial class MainWindow
                 snapshot, progress, cancel.Token);
             cancel.Token.ThrowIfCancellationRequested();
             if (_closing || !ReferenceEquals(project, _project) ||
-                id != _project.ActiveSequenceId || revision != _revision)
+                id != _project.ActiveSequenceId || revision != _revision ||
+                proxyRevision != _proxies.Revision)
                 throw new OperationCanceledException(
                     "Project changed while advanced GPU preview was preparing.");
             var plan = GpuCompositePlan.Build(prepared.Sequence,
@@ -263,7 +278,7 @@ public partial class MainWindow
             _gpuCompositeProject = project;
             _gpuCompositeSequenceId = id;
             _gpuCompositeRevision = revision;
-            _gpuCompositeProxyRevision = _proxies.Revision;
+            _gpuCompositeProxyRevision = proxyRevision;
             if (await _gpuCompositeSurface.StartAsync(plan))
             {
                 _gpuCompositeSurface.RequestTime(_project.PlayheadSeconds);
