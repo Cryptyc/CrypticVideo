@@ -23,6 +23,12 @@
     <PackageReference Include="NAudio" Version="2.2.1" />
     <!-- Uses the same SkiaSharp version as Avalonia.Skia 11.3.22. -->
     <PackageReference Include="SkiaSharp" Version="2.88.9" />
+    <!-- Avalonia 11.3.22's own D3D11 GPU-interop sample uses SharpDX.
+         This binds to native Windows D3D11/DXGI; no native C++ toolchain is
+         needed for the opt-in interop prototype. -->
+    <PackageReference Include="SharpDX.Direct3D11" Version="4.2.0" />
+    <PackageReference Include="SharpDX.DXGI" Version="4.2.0" />
+    <PackageReference Include="SharpDX.D3DCompiler" Version="4.2.0" />
   </ItemGroup>
   <!-- Binaries are fetched and SHA-256 verified once on Windows development machines.
        Their verified cache lives under obj/ (not Git); build/publish output includes

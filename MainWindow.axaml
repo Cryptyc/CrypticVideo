@@ -104,6 +104,8 @@
               <MenuItem Header="Workspace layouts…" Click="WorkspaceLayouts_Click"/>
               <Separator/>
               <MenuItem Header="GPU Rendering Diagnostics &amp; Benchmarks…" Click="RendererDiagnostics_Click"/>
+              <MenuItem Header="Reset D3D11 Preview Device" Click="ResetD3D11Interop_Click"/>
+              <MenuItem Header="Simulate D3D11 Device Loss" Click="SimulateD3D11Loss_Click"/>
               <MenuItem Header="Clear preview render cache" Click="ClearRenderCache_Click"/>
             </MenuItem>
           </Menu>

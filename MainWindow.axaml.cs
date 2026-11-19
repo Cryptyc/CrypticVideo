@@ -269,6 +269,8 @@ public partial class MainWindow : Window
             _colourMatchCancellation?.Cancel();
             _colourMatchWindow?.Close();
             _rendererDiagnosticsWindow?.Close();
+            if (_d3dInteropPreview is not null)
+                _ = _d3dInteropPreview.StopAsync();
             _motionTemplateWindow?.Close();
             _effectPresetsWindow?.Close();
         _transitionLibraryWindow?.Close();
@@ -1204,6 +1206,8 @@ public partial class MainWindow : Window
         var previewSurface = new Grid { Background = Brush.Parse("#080A0E") };
         previewSurface.Children.Add(_viewerImage);
         previewSurface.Children.Add(_previewPlaceholder);
+        // Phase 1: opt-in native D3D11 texture surface, inserted above the
+        // existing software image but below editor interaction overlays.
         _viewerComparison = new ViewerComparisonOverlay { IsHitTestVisible = false };
         previewSurface.Children.Add(_viewerComparison);
         _viewerTransform = new ViewerTransformOverlay { IsHitTestVisible = false };
@@ -1266,6 +1270,7 @@ public partial class MainWindow : Window
         UpdatePreviewQualityButton();
         previewSettings.Children.Add(_previewQualityButton);
         previewSettings.Children.Add(_gpuDecodeButton);
+        InitializeD3D11Interop(previewSurface, previewSettings);
         previewSettings.Children.Add(_proxyButton);
         previewSettings.Children.Add(_rebuildProxyButton);
         previewSettings.Children.Add(_renderCacheButton);
