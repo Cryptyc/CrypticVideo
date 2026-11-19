@@ -161,7 +161,10 @@ float TransitionCoverage(float2 uv) {
     int kind=(int)Transition.x;
     float a=saturate(Transition.y),b=saturate(Transition.z);
     if(kind==0)return 1;
-    if(kind==1 ||kind>=11)return a*b;
+    if(kind==1)return a*b;
+    // Slides/whips and zoom transitions move/scale the picture; FFmpeg
+    // does not add a second dissolve alpha ramp to these motion effects.
+    if(kind>=11)return 1;
     float axis=uv.x;
     if(kind==3)axis=1-uv.x;
     if(kind==4)axis=uv.y;
