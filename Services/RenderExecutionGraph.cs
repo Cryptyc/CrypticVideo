@@ -43,6 +43,11 @@ internal abstract record RenderOperation;
 internal sealed record RenderSourceOperation(RenderClip Clip, int? PhysicalInput,
     bool Nested) : RenderOperation;
 internal sealed record RenderClipOperation(RenderClip Clip) : RenderOperation;
+/// <summary>A clip and the track opacity/blend context at this layer.</summary>
+internal sealed record RenderCompositeOperation(RenderClip Clip,
+    TimelineTrack? Track) : RenderOperation;
+internal sealed record RenderAdjustmentOperation(RenderClip Clip,
+    TimelineTrack? Track) : RenderOperation;
 internal sealed record RenderSequenceOperation(RenderSequence Sequence)
     : RenderOperation;
 internal sealed record RenderTrackOperation(int TrackIndex,
@@ -310,8 +315,12 @@ internal static class RenderExecutionGraphBuilder
                         var key = prefix + "c" + index + "/";
                         if (clip.IsAdjustmentLayer)
                         {
+                            var adjustmentTrack = sequence.Tracks is { } defs &&
+                                clip.TrackIndex >= 0 && clip.TrackIndex < defs.Count
+                                ? defs[clip.TrackIndex] : null;
                             previous = Add(key + "adjust", RenderStage.VideoAdjustment,
-                                intermediateFormat, new RenderClipOperation(clip),
+                                intermediateFormat,
+                                new RenderAdjustmentOperation(clip, adjustmentTrack),
                                 previous).Id;
                             continue;
                         }
@@ -352,7 +361,7 @@ internal static class RenderExecutionGraphBuilder
                             ? tracks[clip.TrackIndex] : null;
                         previous = Add(key + "overlay", RenderStage.VideoComposite,
                             intermediateFormat,
-                            new RenderTrackOperation(clip.TrackIndex, track, null),
+                            new RenderCompositeOperation(clip, track),
                             previous, current).Id;
                     }
                     var nestedOutput = prefix != "root/";
