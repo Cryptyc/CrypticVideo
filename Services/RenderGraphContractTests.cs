@@ -179,6 +179,28 @@ internal static class RenderGraphContractTests
             "audio, nested sequences, HDR, FFmpeg string parity, invalid DAG).";
     }
 
+    /// <summary>Redacted, backend-neutral structure for bug reports and
+    /// forthcoming D3D11 backend analysis. Never serialise source paths,
+    /// effect-bearing clip records or private project metadata.</summary>
+    public static string ToJson(RenderExecutionGraph graph) =>
+        System.Text.Json.JsonSerializer.Serialize(new
+        {
+            SchemaVersion = 1,
+            Backend = "FFmpeg compatibility",
+            graph.Request,
+            PhysicalInputCount = graph.SourceInputs.Count,
+            graph.VideoOutput,
+            graph.AudioOutput,
+            Nodes = graph.Nodes.Select(n => new
+            {
+                n.Id,
+                Stage = n.Stage.ToString(),
+                n.Format,
+                n.Inputs,
+                Operation = n.Operation.GetType().Name
+            }).ToArray()
+        }, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+
     public static string Summarize(RenderExecutionGraph graph)
     {
         var text = new StringBuilder();
