@@ -31,9 +31,11 @@ public partial class MainWindow
         surface.Ready += message =>
         {
             if (_closing) return;
-            _nativeGpuNotice?.SetValue(IsVisibleProperty, true);
             if (_nativeGpuNotice is { } notice)
+            {
+                notice.IsVisible = true;
                 notice.Text = "NATIVE D3D11VA VIDEO • " + message;
+            }
             UpdateNativeGpuButton();
             SetStatus("Persistent FFmpeg library decoder active. " +
                 "NV12/P010 conversion and Avalonia presentation run on the GPU. " +
