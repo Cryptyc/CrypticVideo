@@ -13,12 +13,12 @@ if(NOT DEFINED FFMPEG_INCLUDE_DIR OR
     message(FATAL_ERROR "Set FFMPEG_INCLUDE_DIR to FFmpeg 9 shared-build include folder.")
 endif()
 
-add_library(CrypticVideoGpuDecode SHARED GpuDecoder.cpp)
+add_library(CrypticVideoGpuDecode SHARED GpuDecoder.cpp GpuCompositor.cpp)
 target_compile_features(CrypticVideoGpuDecode PRIVATE cxx_std_20)
 target_compile_definitions(CrypticVideoGpuDecode PRIVATE
     WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
 target_include_directories(CrypticVideoGpuDecode PRIVATE "${FFMPEG_INCLUDE_DIR}")
-target_link_libraries(CrypticVideoGpuDecode PRIVATE d3d11 dxgi)
+target_link_libraries(CrypticVideoGpuDecode PRIVATE d3d11 dxgi d3dcompiler)
 set_target_properties(CrypticVideoGpuDecode PROPERTIES
     OUTPUT_NAME "CrypticVideo.GpuDecode"
     WINDOWS_EXPORT_ALL_SYMBOLS OFF)
