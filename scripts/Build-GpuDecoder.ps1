@@ -53,11 +53,18 @@ if ($SmokeTest) {
         throw 'Optional native D3D11VA smoke-test executable was not produced.'
     }
     Copy-Item $testExe -Destination $nativeDirectory -Force
+    $compositorTest = Join-Path $build 'ReleaseCrypticVideo.GpuCompositeSmoke.exe'
+    if (-not (Test-Path $compositorTest)) {
+        throw 'Optional Phase 4 GPU compositor smoke test was not produced.'
+    }
+    Copy-Item $compositorTest -Destination $nativeDirectory -Force
     if ($SmokeVideo) {
         $video = [IO.Path]::GetFullPath($SmokeVideo)
         if (-not (Test-Path $video)) { throw "Cannot find smoke-test video: $video" }
         & (Join-Path $nativeDirectory 'CrypticVideo.GpuDecodeSmoke.exe') $video
         if ($LASTEXITCODE -ne 0) { throw "GPU hardware decoding smoke test failed ($LASTEXITCODE)." }
+        & (Join-Path $nativeDirectory 'CrypticVideo.GpuCompositeSmoke.exe') $video
+        if ($LASTEXITCODE -ne 0) { throw "HLSL GPU composite smoke test failed ($LASTEXITCODE)." }
     }
 }
 Write-Host 'Open CrypticVideo and enable Native GPU Decode for an eligible single-clip SDR timeline.'
