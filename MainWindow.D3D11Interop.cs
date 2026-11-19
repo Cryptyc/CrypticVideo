@@ -51,7 +51,8 @@ public partial class MainWindow
         // The composition GPU visual lives in its own Avalonia Control,
         // between the original preview and editing overlays. Closing or
         // failing the GPU path reveals the existing WriteableBitmap again.
-        viewerSurface.Children.Add(pattern);
+        // Keep GPU presentation BELOW editor handles/masks, not above.
+        viewerSurface.Children.Insert(2, pattern);
         _d3dInteropNotice = new TextBlock
         {
             Text = "D3D11 GPU TEXTURE TEST",
@@ -106,7 +107,11 @@ public partial class MainWindow
                 SetStatus("D3D11 interop test off. Standard FFmpeg software viewer restored.");
             }
             else
+            {
+                if (_nativeGpuSurface?.IsReady == true)
+                    await StopNativeGpuVideoAsync();
                 await pattern.StartAsync();
+            }
         }
         catch (Exception ex)
         {
@@ -134,6 +139,8 @@ public partial class MainWindow
         UpdateD3D11InteropButton();
         try
         {
+            if (_nativeGpuSurface?.IsReady == true)
+                await StopNativeGpuVideoAsync();
             var started = await pattern.ResetAsync();
             if (started)
                 SetStatus("D3D11 GPU device and shared texture resources recreated successfully.");
