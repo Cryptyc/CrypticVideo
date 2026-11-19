@@ -31,6 +31,7 @@ public partial class MainWindow
         }
 
         RendererProfiler.Start();
+        _compositePlayer.TrackExistingProcessesForProfiler();
         var window = new Window
         {
             Title = "GPU Renderer — Phase 0 Instrumentation · CrypticVideo",
