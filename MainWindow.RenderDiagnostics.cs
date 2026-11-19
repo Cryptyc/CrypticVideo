@@ -145,6 +145,13 @@ public partial class MainWindow
         benchmarkActions.Children.Add(run);
         benchmarkActions.Children.Add(cancel);
         benchmarkActions.Children.Add(export);
+        var validateGraph = new Button { Content = "Inspect / validate typed graph" };
+        benchmarkActions.Children.Add(validateGraph);
+        var exportGraph = new Button
+        {
+            Content = "Export graph (.json)…", IsEnabled = false
+        };
+        benchmarkActions.Children.Add(exportGraph);
         root.Children.Add(benchmarkActions);
         var status = new TextBlock
         {
@@ -299,6 +306,47 @@ public partial class MainWindow
                 await SaveJsonAsync("Export rendering benchmark",
                     "crypticvideo-render-benchmark.json",
                     RenderingBenchmarkService.ToJson(report));
+        };
+
+        RenderExecutionGraph? inspectedGraph = null;
+        validateGraph.Click += (_, _) =>
+        {
+            try
+            {
+                var result = RenderGraphContractTests.Run();
+                inspectedGraph = null;
+                exportGraph.IsEnabled = false;
+                var description = result + Environment.NewLine + Environment.NewLine;
+                if (_project.Clips.Count > 0)
+                {
+                    var capture = CapturePreviewSequence();
+                    var settings = new ExportSettings("graph-inspection.mp4",
+                        "mpeg4", FfmpegMediaService.PreviewWidth,
+                        FfmpegMediaService.PreviewHeight, 1000);
+                    inspectedGraph = RenderExecutionGraphBuilder.Build(capture,
+                        RenderGraphRequest.From(settings,
+                            includeVideo: true, includeAudio: true, padAudio: false));
+                    description += RenderGraphContractTests.Summarize(inspectedGraph);
+                    exportGraph.IsEnabled = true;
+                }
+                else
+                    description += "Add a clip to inspect this project's graph.";
+                benchmarkText.Text = description;
+                status.Text = result;
+            }
+            catch (Exception ex)
+            {
+                inspectedGraph = null;
+                exportGraph.IsEnabled = false;
+                status.Text = "Typed graph validation failed: " + ex.Message;
+            }
+        };
+        exportGraph.Click += async (_, _) =>
+        {
+            if (inspectedGraph is not null)
+                await SaveJsonAsync("Export typed render graph",
+                    "crypticvideo-typed-render-graph.json",
+                    RenderGraphContractTests.ToJson(inspectedGraph));
         };
 
         cancel.Click += (_, _) => _rendererBenchmarkCancel?.Cancel();
