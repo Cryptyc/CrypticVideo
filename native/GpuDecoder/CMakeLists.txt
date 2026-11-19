@@ -29,6 +29,14 @@ endif()
 
 option(BUILD_GPU_SMOKE "Build the optional native D3D11VA smoke-test executable" OFF)
 if(BUILD_GPU_SMOKE)
+    add_executable(GpuCompositeSmoke CompositorSmokeTest.cpp)
+    target_compile_features(GpuCompositeSmoke PRIVATE cxx_std_20)
+    target_compile_definitions(GpuCompositeSmoke PRIVATE
+        WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+    target_link_libraries(GpuCompositeSmoke PRIVATE CrypticVideoGpuDecode d3d11 dxgi)
+    set_target_properties(GpuCompositeSmoke PROPERTIES
+        OUTPUT_NAME "CrypticVideo.GpuCompositeSmoke")
+
     add_executable(GpuDecodeSmoke SmokeTest.cpp)
     target_compile_features(GpuDecodeSmoke PRIVATE cxx_std_20)
     target_compile_definitions(GpuDecodeSmoke PRIVATE
