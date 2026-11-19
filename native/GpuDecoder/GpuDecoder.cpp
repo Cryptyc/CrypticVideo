@@ -390,6 +390,8 @@ struct Decoder {
             processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         videoContext->VideoProcessorSetStreamAutoProcessingMode(
             processor.Get(), 0, FALSE);
+        videoContext->VideoProcessorSetStreamAlpha(
+            processor.Get(), 0, TRUE, 1.0f);
         // Explicitly black out the unused canvas outside the clip's fitted
         // rectangle, instead of exposing uninitialised GPU texture pixels.
         D3D11_VIDEO_COLOR black{};
@@ -446,6 +448,8 @@ struct Decoder {
         if (frame->colorspace != AVCOL_SPC_UNSPECIFIED &&
             frame->colorspace != AVCOL_SPC_BT709)
             Fail("Non-Rec.709 YCbCr requires the established colour-managed FFmpeg renderer.");
+        if (frame->color_range == AVCOL_RANGE_JPEG)
+            Fail("Full-range YCbCr needs the colour-managed FFmpeg renderer.");
         if (frame->sample_aspect_ratio.num > 0 &&
             frame->sample_aspect_ratio.den > 0 &&
             frame->sample_aspect_ratio.num != frame->sample_aspect_ratio.den)
