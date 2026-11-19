@@ -237,6 +237,19 @@ internal static class MotionGraphicsTemplateLibrary
         };
     }
 
+    /// <summary>
+    /// Surface existing user-saved title styles alongside newer animated
+    /// recipes. The legacy file is read-only here and keeps working in the
+    /// inspector's established style controls.
+    /// </summary>
+    public static IReadOnlyList<MotionGraphicsTemplate> SavedTitleStyles() =>
+        TitleStyleLibrary.Load().Select(style => new MotionGraphicsTemplate(
+            "style-" + style.Name.ToUpperInvariant(),
+            style.Name, "Saved Styles",
+            "Existing saved title style. Apply or add motion with the inspector.",
+            style.Graphic, 5, 0, 0, 1, 0,
+            Array.Empty<ClipKeyframe>(), .25, .25)).ToArray();
+
     public static List<MotionGraphicsTemplate> LoadCustom()
     {
         try
@@ -383,6 +396,18 @@ internal static class MotionGraphicsTemplateLibrary
             .Select(g => g.Last()).OrderBy(k => k.Time).ToArray();
         if (scaled.Length > MaxMotionKeys)
             throw new InvalidDataException("Too many motion keys.");
+        // Existing titles may carry masks, caption timing and filters whose
+        // time coordinates must remain valid. Callers normally preserve the
+        // target duration on application. Reject an unsafe duration change
+        // rather than saving a project with out-of-range annotations.
+        if (clip.Masks.Any(mask => !ClipMask.IsValid(mask, duration)) ||
+            clip.Keyframes.Any(k =>
+                k.Property is not (ClipKeyframeProperty.PositionX or
+                    ClipKeyframeProperty.PositionY or ClipKeyframeProperty.Zoom or
+                    ClipKeyframeProperty.Rotation) && k.Time > duration))
+            throw new InvalidOperationException(
+                "This title has timed effects beyond the requested duration. " +
+                "Keep its existing duration or trim the timed effects first.");
         clip.Duration = duration;
         if (replaceAppearance && !template.MotionOnly)
         {
