@@ -30,6 +30,9 @@ internal static class RendererProfiler
     private static int _childStarts;
     private static long _cacheHit, _cacheMiss, _fallback;
     private static string _backend = "Unknown";
+    private static int _generation = -1;
+    private static int _presented, _dropped;
+    private static double _maxLatenessMs;
 
     private sealed class Stage
     {
@@ -81,6 +84,7 @@ internal static class RendererProfiler
         long PeakChildWorkingSetBytes,
         double CumulativeChildCpuSeconds,
         int ProcessLaunches,
+        int PlaybackPresented, int PlaybackDropped, double PlaybackMaxLatenessMs,
         long CacheHits, long CacheMisses, long HardwareFallbacks,
         double? GpuEngineActivityPercent,
         long? GpuDedicatedMemoryBytes,
@@ -122,6 +126,20 @@ internal static class RendererProfiler
     public static void CacheMiss() { if (Enabled) Interlocked.Increment(ref _cacheMiss); }
     public static void Fallback() { if (Enabled) Interlocked.Increment(ref _fallback); }
 
+    public static void ObservePlayback(int generation, PreviewPlaybackTelemetry sample)
+    {
+        if (!Enabled) return;
+        if (Interlocked.CompareExchange(ref _generation, generation, generation) != generation)
+        {
+            Interlocked.Exchange(ref _generation, generation);
+            Volatile.Write(ref _presented, 0);
+            Volatile.Write(ref _dropped, 0);
+        }
+        Volatile.Write(ref _presented, sample.Presented);
+        Volatile.Write(ref _dropped, sample.Dropped);
+        Volatile.Write(ref _maxLatenessMs, sample.MaximumLatenessMs);
+    }
+
     public static void Start()
     {
         Clear();
@@ -141,6 +159,10 @@ internal static class RendererProfiler
         Interlocked.Exchange(ref _cacheHit, 0);
         Interlocked.Exchange(ref _cacheMiss, 0);
         Interlocked.Exchange(ref _fallback, 0);
+        Interlocked.Exchange(ref _generation, -1);
+        Volatile.Write(ref _presented, 0);
+        Volatile.Write(ref _dropped, 0);
+        Volatile.Write(ref _maxLatenessMs, 0);
         Volatile.Write(ref _backend, "Unknown");
         Interlocked.Exchange(ref _previousChildCpuTicks, 0);
         Interlocked.Exchange(ref _previousChildStamp, Stopwatch.GetTimestamp());
@@ -158,6 +180,10 @@ internal static class RendererProfiler
         if (!Enabled) return;
         try
         {
+            // ChildProcess also launches ffprobe, transcription, etc. Only
+            // attribute actual FFmpeg renderer processes to this profiler.
+            if (!Path.GetFileNameWithoutExtension(process.StartInfo.FileName)
+                .Equals("ffmpeg", StringComparison.OrdinalIgnoreCase)) return;
             Children[process.Id] = process;
             Interlocked.Increment(ref _childStarts);
         }
@@ -269,7 +295,10 @@ internal static class RendererProfiler
             Volatile.Read(ref _backend), cpuPercent, childPercent,
             SafeWorkingSet(Editor), working, Interlocked.Read(ref _ffmpegPeakBytes),
             TimeSpan.FromTicks(childCpu).TotalSeconds,
-            Volatile.Read(ref _childStarts), Volatile.Read(ref _cacheHit),
+            Volatile.Read(ref _childStarts),
+            Volatile.Read(ref _presented), Volatile.Read(ref _dropped),
+            Volatile.Read(ref _maxLatenessMs),
+            Volatile.Read(ref _cacheHit),
             Volatile.Read(ref _cacheMiss), Volatile.Read(ref _fallback),
             gpuActivity, gpuDedicatedBytes, gpuCoverage);
     }
