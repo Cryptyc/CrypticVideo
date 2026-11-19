@@ -354,22 +354,25 @@ public partial class MainWindow
         {
             try
             {
+                var advancedContracts = GpuAdvancedContractTests.Run();
                 var sequence = CapturePreviewSequence();
                 var plan = GpuCompositePlan.Build(sequence, _project.Media.ToArray());
                 var frame = plan.Evaluate(_project.PlayheadSeconds);
                 benchmarkText.Text =
-                    "Phase 4 HLSL GPU FX eligibility: SUPPORTED" + Environment.NewLine +
+                    advancedContracts + Environment.NewLine + Environment.NewLine +
+                    "Phase 5 native HLSL GPU FX eligibility: SUPPORTED" + Environment.NewLine +
                     $"Typed graph output: {plan.VideoOutputNode}" + Environment.NewLine +
                     $"GPU source layers: {plan.Layers.Count}" + Environment.NewLine +
                     $"Active at playhead: {frame.Times.Count(t => t >= 0)}" +
                         Environment.NewLine +
-                    $"HLSL uniform bytes/frame: {plan.Layers.Count * 96}" +
+                    $"HLSL uniform bytes/frame: {plan.Layers.Count * 352}" +
                         Environment.NewLine +
                     "GPU output pool: exactly three keyed BGRA8 textures" +
                         Environment.NewLine + Environment.NewLine +
-                    "Available operations: animated transform, opacity, basic " +
-                    "colour, normal/common blend modes, rectangular/elliptical " +
-                    "mask and dissolve/directional wipes." + Environment.NewLine +
+                    "Available operations: animated transforms, advanced transitions, " +
+                    "basic/multi-stack colour effects, a polygon mask, Skia " +
+                    "PNG motion graphics and source-free adjustment stages." +
+                        Environment.NewLine +
                     "This validates the plan only; it does not prove hardware " +
                     "decode, HLSL shader compilation, or GPU runtime support.";
                 status.Text = "The current timeline satisfies Phase 4 graph eligibility.";
@@ -377,9 +380,11 @@ public partial class MainWindow
             catch (Exception ex) when (ex is NotSupportedException or
                 InvalidOperationException or ArgumentException)
             {
-                benchmarkText.Text = "Phase 4 GPU FX eligibility: UNSUPPORTED" +
+                benchmarkText.Text = "Phase 5 native GPU FX eligibility: UNSUPPORTED" +
                     Environment.NewLine + ex.Message + Environment.NewLine +
-                    "The established FFmpeg preview/export backend remains available.";
+                    "The established FFmpeg preview/export backend remains available. " +
+                    "Use Advanced: Prepare GPU for an explicit bounded " +
+                    "FFmpeg-baked hybrid SDR preview of complex scenes.";
                 status.Text = "GPU FX is not eligible for this timeline.";
             }
         };
