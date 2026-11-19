@@ -23,6 +23,8 @@ public partial class MainWindow
     private string? _gpuCompositeSequenceId;
     private long _gpuCompositeRevision = -1;
     private bool _gpuCompositeChanging;
+    private Button? _gpuAdvancedPrepareButton;
+    private CancellationTokenSource? _gpuAdvancedPreparationCancel;
 
     private void InitializeGpuCompositing(Grid viewerSurface,
         StackPanel previewSettings)
@@ -36,12 +38,20 @@ public partial class MainWindow
             if (_gpuCompositeNotice is { } notice)
             {
                 notice.IsVisible = true;
-                notice.Text = "NATIVE HLSL COMPOSITE • " + device;
+                notice.Text = _gpuCompositePlan?.PreparedByFfmpeg == true
+                    ? "HYBRID • FFmpeg prepared advanced timeline, GPU decoded / displayed"
+                    : "NATIVE HLSL COMPOSITE • " + device;
             }
-            SetStatus("GPU-native transforms, opacity, layer blending, " +
-                "basic colour, masks and wipes enabled. " +
-                "FFmpeg renderer remains the full-fidelity fallback.");
-            RendererProfiler.SetBackend("Native D3D11 HLSL multi-layer compositor");
+            SetStatus(_gpuCompositePlan?.PreparedByFfmpeg == true
+                ? "Prepared advanced preview active: FFmpeg rendered nested/HDR/" +
+                  "graphics/effects to SDR first; D3D11VA and HLSL display the " +
+                  "cached frame stream. This is hybrid, not full native HDR."
+                : "Native HLSL effects active: adjustment layers, animated polygon " +
+                  "masks, advanced colour/effect shaders and transitions. " +
+                  "Unsupported operations retain FFmpeg fallback.");
+            RendererProfiler.SetBackend(_gpuCompositePlan?.PreparedByFfmpeg == true
+                ? "FFmpeg prepared advanced hybrid GPU display"
+                : "Native D3D11 HLSL advanced compositor");
             UpdateGpuCompositeButton();
         };
         control.Failed += error =>
@@ -62,8 +72,9 @@ public partial class MainWindow
         control.FrameSubmitted += (_, layers, frames) =>
         {
             if (_gpuCompositeNotice is { } label)
-                label.Text = $"HLSL GPU COMPOSITE • {layers} layers • " +
-                    $"{frames} frames • 3 shared textures";
+                label.Text = _gpuCompositePlan?.PreparedByFfmpeg == true
+                    ? $"PREPARED FFMPEG → GPU • {frames} frames • 3 shared textures"
+                    : $"NATIVE HLSL GPU FX • {layers} stages • {frames} frames";
         };
 
         // Insert ABOVE software and decode-test visuals but BELOW the
@@ -92,13 +103,27 @@ public partial class MainWindow
         };
         _gpuCompositeButton.Click += ToggleGpuCompositing_Click;
         ToolTip.SetTip(_gpuCompositeButton,
-            "Phase 4 experimental native D3D11 multi-layer compositing. " +
-            "Up to four 16:9 SDR video clips with HLSL transform keyframes, " +
-            "opacity, common blend modes, basic grading, one rectangle or " +
-            "ellipse mask and dissolve/directional wipes. All unsupported " +
-            "effects and HDR retain FFmpeg rendering. Requires the optional " +
-            "native GPU decoder build; this does not change exports.");
+            "Phase 5 experimental native D3D11 compositing for up to four SDR " +
+            "video decoders and 12 ordered stages. Supports PNG/Skia titles, " +
+            "adjustment layers, up to four effect-stack entries, polygon masks " +
+            "and professional transitions. Full HDR/nested/complex parity " +
+            "uses the separate explicit hybrid-preparation button.");
         previewSettings.Children.Add(_gpuCompositeButton);
+        _gpuAdvancedPrepareButton = new Button
+        {
+            Classes = { "ghost" },
+            FontSize = 11,
+            Content = "Advanced: Prepare GPU"
+        };
+        _gpuAdvancedPrepareButton.Click += PrepareAdvancedGpu_Click;
+        ToolTip.SetTip(_gpuAdvancedPrepareButton,
+            "Explicit hybrid preview: render the COMPLETE timeline with " +
+            "the production FFmpeg effects, nested-sequence and HDR/colour " +
+            "pipeline to a high-quality SDR H.264 cache (up to five minutes), " +
+            "then decode/present that finished preview through D3D11VA/HLSL. " +
+            "This has preparation cost and does NOT make HDR or nested effects " +
+            "natively GPU-executed. Click again to cancel preparation.");
+        previewSettings.Children.Add(_gpuAdvancedPrepareButton);
         UpdateGpuCompositeButton();
     }
 
@@ -126,6 +151,7 @@ public partial class MainWindow
             {
                 var snapshot = CapturePreviewSequence();
                 var plan = GpuCompositePlan.Build(snapshot, _project.Media.ToArray());
+                _gpuCompositePlan = plan;
                 // These surfaces are independent and opt-in; only one may
                 // be visible at a time above the normal software viewer.
                 if (_d3dInteropPreview?.IsReady == true)
@@ -140,7 +166,6 @@ public partial class MainWindow
 
                 if (await _gpuCompositeSurface.StartAsync(plan))
                 {
-                    _gpuCompositePlan = plan;
                     _gpuCompositeProject = _project;
                     _gpuCompositeSequenceId = _project.ActiveSequenceId;
                     _gpuCompositeRevision = _revision;
@@ -156,6 +181,96 @@ public partial class MainWindow
         }
         finally
         {
+            _gpuCompositeChanging = false;
+            UpdateGpuCompositeButton();
+        }
+    }
+
+    /// <summary>
+    /// Explicit full-fidelity hybrid option. No user edit/project settings
+    /// are changed. FFmpeg preparation is transactional, cancellable and
+    /// content-addressed; the persistent D3D11 renderer only decodes the
+    /// prepared SDR result after the old snapshot has been verified.
+    /// </summary>
+    private async void PrepareAdvancedGpu_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_gpuAdvancedPreparationCancel is { } running)
+        {
+            running.Cancel();
+            return;
+        }
+        if (_gpuCompositeChanging || _gpuCompositeSurface is null) return;
+        _gpuCompositeChanging = true;
+        var cancel = new CancellationTokenSource();
+        _gpuAdvancedPreparationCancel = cancel;
+        if (_gpuAdvancedPrepareButton is not null)
+            _gpuAdvancedPrepareButton.Content = "Cancel GPU Preparation";
+        UpdateGpuCompositeButton();
+        try
+        {
+            var snapshot = CapturePreviewSequence();
+            var project = _project;
+            var id = _project.ActiveSequenceId;
+            var revision = _revision;
+            var progress = new Progress<RenderProgress>(p =>
+            {
+                if (!cancel.IsCancellationRequested && !_closing)
+                    SetStatus("Preparing advanced GPU hybrid preview: " +
+                        p.Detail + " (" + (p.Fraction * 100).ToString("0") + "%)");
+            });
+            var prepared = await GpuAdvancedPreparationService.PrepareAsync(
+                snapshot, progress, cancel.Token);
+            cancel.Token.ThrowIfCancellationRequested();
+            if (_closing || !ReferenceEquals(project, _project) ||
+                id != _project.ActiveSequenceId || revision != _revision)
+                throw new OperationCanceledException(
+                    "Project changed while advanced GPU preview was preparing.");
+            var plan = GpuCompositePlan.Build(prepared.Sequence,
+                prepared.Media, preparedByFfmpeg: true);
+            // Never overlap the previous Phase 1 pattern/Phase 3 decoder.
+            if (_d3dInteropPreview?.IsReady == true)
+            {
+                await _d3dInteropPreview.StopAsync();
+                if (_d3dInteropNotice is not null)
+                    _d3dInteropNotice.IsVisible = false;
+                UpdateD3D11InteropButton();
+            }
+            if (_nativeGpuSurface?.IsReady == true)
+                await StopNativeGpuVideoAsync();
+            if (_gpuCompositeSurface.IsReady)
+                await StopGpuCompositingAsync();
+
+            _gpuCompositePlan = plan;
+            _gpuCompositeProject = project;
+            _gpuCompositeSequenceId = id;
+            _gpuCompositeRevision = revision;
+            if (await _gpuCompositeSurface.StartAsync(plan))
+            {
+                _gpuCompositeSurface.RequestTime(_project.PlayheadSeconds);
+                SetStatus("Advanced GPU preview prepared (" +
+                    (prepared.CacheHit ? "cache reused" : "FFmpeg new render") +
+                    "). Native D3D11VA/HLSL playback is active; " +
+                    "complex effects and HDR were computed during FFmpeg preparation.");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            if (!_closing) SetStatus(
+                "Advanced GPU preparation cancelled; standard FFmpeg preview remains active.");
+        }
+        catch (Exception ex)
+        {
+            if (!_closing) SetStatus(
+                "Advanced GPU preparation unavailable: " + ex.Message +
+                ". Existing FFmpeg preview was not changed.");
+        }
+        finally
+        {
+            if (ReferenceEquals(_gpuAdvancedPreparationCancel, cancel))
+                _gpuAdvancedPreparationCancel = null;
+            cancel.Dispose();
+            if (_gpuAdvancedPrepareButton is not null)
+                _gpuAdvancedPrepareButton.Content = "Advanced: Prepare GPU";
             _gpuCompositeChanging = false;
             UpdateGpuCompositeButton();
         }
