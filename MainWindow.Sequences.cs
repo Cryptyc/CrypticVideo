@@ -62,6 +62,7 @@ public partial class MainWindow
         if (!_project.Sequences.Any(s => s.Id == id)) return;
         CommitEdit();
         CloseMulticamMonitor();
+        _ = StopNativeGpuVideoAsync();
         PausePlayback();
         _seekCancellation?.Cancel();
         _effectRefreshCancellation?.Cancel();
