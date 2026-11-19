@@ -22,7 +22,8 @@ internal static class GpuFirstFrameSchedule
     /// layers or use this mode for an unsupported GPU plan.</summary>
     internal static bool IsEligible(bool nativeReady, bool planPresent,
         bool sameProject, bool sameSequence, long plannedRevision,
-        long currentRevision) =>
+        long currentRevision, int plannedProxyRevision, int currentProxyRevision) =>
         nativeReady && planPresent && sameProject && sameSequence &&
-        plannedRevision == currentRevision;
+        plannedRevision == currentRevision &&
+        plannedProxyRevision == currentProxyRevision;
 }
