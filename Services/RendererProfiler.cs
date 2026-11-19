@@ -228,7 +228,6 @@ internal static class RendererProfiler
         }
         var childCpu = Interlocked.Read(ref _ffmpegCpuTicks);
         long working = 0;
-        var trackedPids = new List<int> { Environment.ProcessId };
         foreach (var pair in Children.ToArray())
         {
             var process = pair.Value;
@@ -239,7 +238,6 @@ internal static class RendererProfiler
                     Finished(process);
                     continue;
                 }
-                trackedPids.Add(pair.Key);
                 working += SafeWorkingSet(process);
                 Max(ref _ffmpegPeakBytes, SafePeak(process));
                 childCpu += SafeCpu(process).Ticks;
@@ -316,7 +314,7 @@ internal static class WindowsGpuCounters
     private static extern uint CloseQuery(IntPtr query);
     [DllImport("pdh.dll", EntryPoint = "PdhExpandWildCardPathW", CharSet = CharSet.Unicode)]
     private static extern uint ExpandPath(string? source, string path,
-        System.Text.StringBuilder? expanded, ref uint size, uint flags);
+        [Out] char[]? expanded, ref uint size, uint flags);
     [DllImport("pdh.dll", EntryPoint = "PdhAddEnglishCounterW", CharSet = CharSet.Unicode)]
     private static extern uint AddEnglishCounter(IntPtr query, string path,
         IntPtr userData, out IntPtr counter);
@@ -332,10 +330,12 @@ internal static class WindowsGpuCounters
         var status = ExpandPath(null, path, null, ref size, 0);
         if (status != PdhMoreData || size == 0 || size > 131072)
             return Array.Empty<string>();
-        var buffer = new System.Text.StringBuilder((int)size);
+        // PDH returns MULTI_SZ. StringBuilder marshaling would truncate at
+        // the first NUL and miss all but the first engine. Use a raw buffer.
+        var buffer = new char[size];
         status = ExpandPath(null, path, buffer, ref size, 0);
         if (status != 0) return Array.Empty<string>();
-        return buffer.ToString().Split('\0', StringSplitOptions.RemoveEmptyEntries)
+        return new string(buffer).Split('\0', StringSplitOptions.RemoveEmptyEntries)
             .Where(p =>
             {
                 var match = Regex.Match(p, @"pid_(\d+)_",
@@ -376,7 +376,7 @@ internal static class WindowsGpuCounters
             var active = 0;
             foreach (var counter in engine)
                 if (GetValue(counter, PdhFmtDouble, out _, out var value) == 0 &&
-                    value.Status == 0 && double.IsFinite(value.Double))
+                    value.Status is 0 or 1 && double.IsFinite(value.Double))
                 {
                     activity += Math.Max(0, value.Double);
                     active++;
@@ -385,7 +385,7 @@ internal static class WindowsGpuCounters
             var measured = 0;
             foreach (var counter in memory)
                 if (GetValue(counter, PdhFmtLarge, out _, out var value) == 0 &&
-                    value.Status == 0 && value.Large >= 0)
+                    value.Status is 0 or 1 && value.Large >= 0)
                 {
                     dedicated += value.Large;
                     measured++;
