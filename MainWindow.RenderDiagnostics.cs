@@ -7,6 +7,7 @@ using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using CrypticVideo.Services;
+using CrypticVideo.Controls;
 
 namespace CrypticVideo;
 
@@ -305,7 +306,6 @@ public partial class MainWindow
                 PausePlayback();
                 _seekCancellation?.Cancel();
                 var capture = CapturePreviewSequence();
-                var fps = capture.FramesPerSecond;
                 var options = new RenderingBenchmarkService.Options(
                     _project.PlayheadSeconds,
                     new[] { 60, 120, 240, 480 }[Math.Clamp(frameCount.SelectedIndex, 0, 3)],
