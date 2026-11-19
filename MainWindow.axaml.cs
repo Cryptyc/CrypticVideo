@@ -355,6 +355,11 @@ public partial class MainWindow : Window
     {
         if (_loadingProject || _closing) return;
         _revision++;
+        // An active native GPU plan captures immutable clip FX. Drop it
+        // immediately on edits, even while paused: otherwise the last
+        // composed texture could hide an updated FFmpeg still preview.
+        if (_gpuCompositeSurface?.IsReady == true)
+            _ = StopGpuCompositingAsync();
         _dirty = true;
         UpdateProjectTitle();
         RequestRenderCacheSchedule();
