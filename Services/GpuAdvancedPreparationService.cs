@@ -21,7 +21,7 @@ internal static class GpuAdvancedPreparationService
     private const int Width = 960;
     private const int Height = 540;
     private const int BitrateKbps = 20000;
-    private const double MaximumDuration = 300; // 5 minutes, bounded output
+    public const double MaximumPreviewSeconds = 300; // 5 minutes, bounded output
     private const long MaxCacheBytes = 2L * 1024 * 1024 * 1024;
     private static readonly SemaphoreSlim Gate = new(1, 1);
     private static readonly string CacheDirectory = Path.Combine(
@@ -40,7 +40,7 @@ internal static class GpuAdvancedPreparationService
             throw new PlatformNotSupportedException(
                 "Native GPU preview preparation requires Windows.");
         if (source.DurationSeconds <= 0 || !double.IsFinite(source.DurationSeconds) ||
-            source.DurationSeconds > MaximumDuration)
+            source.DurationSeconds > MaximumPreviewSeconds)
             throw new NotSupportedException(
                 "GPU advanced preview preparation is limited to five minutes per " +
                 "snapshot to bound disk usage. Standard FFmpeg playback remains available.");
