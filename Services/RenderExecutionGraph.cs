@@ -119,22 +119,53 @@ internal sealed class RenderExecutionGraph
                     throw new InvalidOperationException(
                         "Render graph connected audio and video ports: " + node.Id);
             }
-            var output = node.Stage is RenderStage.VideoOutput or RenderStage.AudioOutput;
-            if (output && node.Inputs.Count != 1)
-                throw new InvalidOperationException(
-                    "Render graph output must consume exactly one stream.");
-            if (node.Stage is RenderStage.VideoInput or RenderStage.AudioInput)
+            var sourceStage = node.Stage is RenderStage.VideoInput or RenderStage.AudioInput;
+            var count = node.Inputs.Count;
+            var arityValid = node.Stage switch
             {
-                if (node.Operation is not RenderSourceOperation source)
-                    throw new InvalidOperationException(
-                        "Render graph input has no typed source metadata.");
+                RenderStage.VideoCanvas or RenderStage.AudioSilence => count == 0,
+                RenderStage.VideoComposite or RenderStage.AudioSidechainDucking =>
+                    count == 2,
+                RenderStage.AudioTrackMix or RenderStage.AudioMasterMix => count > 0,
+                RenderStage.VideoInput or RenderStage.AudioInput =>
+                    count is 0 or 1,
+                _ => count == 1
+            };
+            if (!arityValid)
+                throw new InvalidOperationException(
+                    "Render graph operation has invalid dependency count: " + node.Id);
+            var payloadValid = node.Stage switch
+            {
+                RenderStage.VideoCanvas or RenderStage.AudioSilence or
+                RenderStage.AudioMasterMix =>
+                    node.Operation is RenderSequenceOperation,
+                RenderStage.VideoInput or RenderStage.AudioInput =>
+                    node.Operation is RenderSourceOperation,
+                RenderStage.VideoAdjustment =>
+                    node.Operation is RenderAdjustmentOperation,
+                RenderStage.VideoComposite =>
+                    node.Operation is RenderCompositeOperation,
+                RenderStage.AudioTrackMix or RenderStage.AudioTrackEffects or
+                RenderStage.AudioSidechainDucking =>
+                    node.Operation is RenderTrackOperation,
+                RenderStage.VideoOutputColour or RenderStage.VideoOutput or
+                RenderStage.AudioOutput =>
+                    node.Operation is RenderOutputOperation,
+                _ => node.Operation is RenderClipOperation
+            };
+            if (!payloadValid)
+                throw new InvalidOperationException(
+                    "Render graph operation has incorrect typed metadata: " + node.Id);
+            if (sourceStage)
+            {
+                var source = (RenderSourceOperation)node.Operation;
                 if (!source.Nested &&
                     (source.PhysicalInput is not int slot ||
                      slot < 0 || slot >= SourceInputs.Count))
                     throw new InvalidOperationException(
                         "Render graph physical source index is out of bounds.");
-                if (source.Nested && node.Inputs.Count != 1 ||
-                    !source.Nested && node.Inputs.Count != 0)
+                if ((source.Nested && count != 1) ||
+                    (!source.Nested && count != 0))
                     throw new InvalidOperationException(
                         "Nested/physical input dependencies are inconsistent.");
             }
