@@ -1,7 +1,7 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-One-time local build/deployment of CrypticVideo's optional Phase 3 native
+One-time local build/deployment of CrypticVideo's optional Phase 3/4 native
 FFmpeg D3D11VA decoder. Requires Visual Studio 2022 C++ tools and CMake.
 No CI workflows or additional default .NET build checks.
 .EXAMPLE
@@ -48,12 +48,12 @@ if (-not (Test-Path $built)) { throw "CMake build did not produce $built" }
 Copy-Item $built -Destination $nativeDirectory -Force
 Write-Host "Built and installed native GPU decoder: $(Join-Path $nativeDirectory 'CrypticVideo.GpuDecode.dll')"
 if ($SmokeTest) {
-    $testExe = Join-Path $build 'ReleaseCrypticVideo.GpuDecodeSmoke.exe'
+    $testExe = Join-Path $build 'Release\CrypticVideo.GpuDecodeSmoke.exe'
     if (-not (Test-Path $testExe)) {
         throw 'Optional native D3D11VA smoke-test executable was not produced.'
     }
     Copy-Item $testExe -Destination $nativeDirectory -Force
-    $compositorTest = Join-Path $build 'ReleaseCrypticVideo.GpuCompositeSmoke.exe'
+    $compositorTest = Join-Path $build 'Release\CrypticVideo.GpuCompositeSmoke.exe'
     if (-not (Test-Path $compositorTest)) {
         throw 'Optional Phase 4 GPU compositor smoke test was not produced.'
     }
@@ -67,4 +67,4 @@ if ($SmokeTest) {
         if ($LASTEXITCODE -ne 0) { throw "HLSL GPU composite smoke test failed ($LASTEXITCODE)." }
     }
 }
-Write-Host 'Open CrypticVideo and enable Native GPU Decode for an eligible single-clip SDR timeline.'
+Write-Host 'Open CrypticVideo and enable Native GPU Decode or GPU FX on an eligible SDR timeline.'
