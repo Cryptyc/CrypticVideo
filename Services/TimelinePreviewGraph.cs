@@ -262,6 +262,7 @@ internal static class TimelinePreviewGraph
         bool hardwareDecoding = false, bool cudaCompositing = false,
         int renderWidth = PreviewWidth, int renderHeight = PreviewHeight)
     {
+        using var timing = RendererProfiler.Measure("Preview graph build");
         // Composite at the selected internal resolution; retain the fixed
         // BGRA viewer dimensions after a single final upsample. The cache
         // and export paths still call this method at full resolution.
@@ -303,6 +304,7 @@ internal static class TimelinePreviewGraph
 
     public static string AudioFilter(RenderSequence slice)
     {
+        using var timing = RendererProfiler.Measure("Audio graph build");
         var settings = new ExportSettings("preview.mp4", "mpeg4",
             PreviewWidth, PreviewHeight, 1000);
         // Always yield an audio clock, including black gaps, audio-only
