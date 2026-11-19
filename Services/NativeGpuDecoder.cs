@@ -43,6 +43,13 @@ internal sealed class NativeGpuDecoder : IDisposable
             throw new NotSupportedException(
                 "Native GPU decoder is not installed. Run scripts/Build-GpuDecoder.ps1 " +
                 "to install the pinned FFmpeg 9 shared libraries and native D3D11 bridge.");
+        // FFmpeg library reads are synchronous inside the native worker.
+        // For this opt-in path avoid potentially unbounded NAS/UNC stalls;
+        // the existing FFmpeg subprocess has cancellable I/O and remains
+        // the supported renderer for remote media.
+        if (path.StartsWith(@"\", StringComparison.Ordinal))
+            throw new NotSupportedException(
+                "Use the existing FFmpeg compositor for network-share sources.");
         if (!File.Exists(path) || width < 2 || height < 2 ||
             width > 1920 || height > 1080 ||
             (width & 1) != 0 || (height & 1) != 0)
