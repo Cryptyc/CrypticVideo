@@ -144,7 +144,11 @@ internal sealed class D3D11InteropPreview : Control
 
             // A real hardware D3D11 device. Software WARP is not substituted:
             // the ordinary FFmpeg viewer already supplies software fallback.
-            var device = new D3DDevice(DriverType.Hardware,
+            // Select a physical DXGI adapter, matching the supported pattern
+            // used by Avalonia 11's own D3D11 GPU composition sample.
+            using var factory = new Factory1();
+            using var adapter = factory.GetAdapter1(0);
+            var device = new D3DDevice(adapter,
                 DeviceCreationFlags.BgraSupport, new[]
                 {
                     FeatureLevel.Level_11_0,
@@ -293,8 +297,9 @@ internal sealed class D3D11InteropPreview : Control
         _timer.Stop();
         _generation++;
         RendererProfiler.Fallback();
-        Failed?.Invoke(reason);
+        // Release first so a UI handler can safely offer retry.
         _teardown = ReleaseAsync();
+        Failed?.Invoke(reason);
     }
 
     public async Task StopAsync()
@@ -312,6 +317,13 @@ internal sealed class D3D11InteropPreview : Control
     {
         await StopAsync();
         return await StartAsync();
+    }
+
+    /// <summary>Test the real fallback without forcing a driver TDR.</summary>
+    public void SimulateDeviceLoss()
+    {
+        if (_ready)
+            Fail("Simulated GPU device removal (Phase 1 failure test).");
     }
 
     protected override void OnDetachedFromLogicalTree(LogicalTreeAttachmentEventArgs e)
