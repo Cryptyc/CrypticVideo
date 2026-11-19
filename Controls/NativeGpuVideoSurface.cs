@@ -39,6 +39,7 @@ internal sealed class NativeGpuVideoSurface : Control
     private PixelSize _size;
     private int _bitDepth;
     private long _presentedCount;
+    private int _consecutiveBusy;
 
     public event Action<string>? Failed;
     public event Action<string>? Ready;
@@ -125,6 +126,7 @@ internal sealed class NativeGpuVideoSurface : Control
             _nextSlot = 0;
             _displayedSlot = -1;
             _presentedCount = 0;
+            _consecutiveBusy = 0;
             _bitDepth = 0;
             Ready?.Invoke("Persistent FFmpeg 9 D3D11VA · " +
                 size.Width + "x" + size.Height + " · 3 GPU textures");
@@ -143,6 +145,7 @@ internal sealed class NativeGpuVideoSurface : Control
 
     private bool Unsupported(string description)
     {
+        RendererProfiler.Fallback();
         Failed?.Invoke(description);
         return false;
     }
@@ -195,9 +198,16 @@ internal sealed class NativeGpuVideoSurface : Control
                 return (status, decoded);
             });
             if (generation != _generation || !_ready) return;
-            if (tuple.status == NativeGpuDecoder.DecodeStatus.Busy) return;
+            if (tuple.status == NativeGpuDecoder.DecodeStatus.Busy)
+            {
+                if (++_consecutiveBusy >= 24)
+                    throw new TimeoutException(
+                        "Native hardware decoder has not produced a frame for 24 requests.");
+                return;
+            }
             if (tuple.status != NativeGpuDecoder.DecodeStatus.Success ||
                 tuple.decoded is null) return;
+            _consecutiveBusy = 0;
             if (_interop is null || _surface is null)
                 throw new InvalidOperationException("GPU composition surface detached.");
             var decoded = tuple.decoded;
