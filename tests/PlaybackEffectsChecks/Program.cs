@@ -1,0 +1,185 @@
+using CrypticVideo.Models;
+using CrypticVideo.Services;
+
+// This headless console harness is intentionally opt-in. It exercises the
+// same production frame-identity, keyframe and undo paths used by the GUI,
+// without Avalonia windows, FFmpeg launches or an automated CI workflow.
+var passed = 0;
+void Check(string name, Action test)
+{
+    try
+    {
+        test();
+        Console.WriteLine("PASS " + name);
+        passed++;
+    }
+    catch (Exception error)
+    {
+        Console.Error.WriteLine("FAIL " + name + ": " + error);
+        Environment.ExitCode = 1;
+    }
+}
+
+void Expect(bool condition, string message)
+{
+    if (!condition) throw new InvalidOperationException(message);
+}
+
+void Near(double actual, double expected, string message) =>
+    Expect(Math.Abs(actual - expected) < 1e-6,
+        $"{message}: expected {expected}, observed {actual}");
+
+Check("reject old playback generations and old graph revisions", () =>
+{
+    Expect(PreviewFrameConsistency.AcceptPlayback(5, true, 5, 42, 42),
+        "current frame was rejected");
+    Expect(!PreviewFrameConsistency.AcceptPlayback(4, true, 5, 42, 42),
+        "previous decoder generation was accepted");
+    Expect(!PreviewFrameConsistency.AcceptPlayback(5, true, 5, 41, 42),
+        "previous effect graph was accepted");
+    Expect(!PreviewFrameConsistency.AcceptPlayback(5, false, 5, 42, 42),
+        "paused player delivered video");
+    Expect(!PreviewFrameConsistency.AcceptPlayback(-1, true, 5, 42, 42),
+        "still preview was accepted as playback");
+});
+
+Check("reject cancelled and stale still renders", () =>
+{
+    Expect(PreviewFrameConsistency.AcceptStill(false, 7, 7, 3, 3),
+        "current still was rejected");
+    Expect(!PreviewFrameConsistency.AcceptStill(true, 7, 7, 3, 3),
+        "cancelled burst was accepted");
+    Expect(!PreviewFrameConsistency.AcceptStill(false, 6, 7, 3, 3),
+        "pre-edit burst was accepted");
+    Expect(!PreviewFrameConsistency.AcceptStill(false, 7, 7, 2, 3),
+        "pre-proxy burst was accepted");
+});
+
+Check("seek and step exactly on rational frames without drifting", () =>
+{
+    foreach (var rate in SequenceFrameRate.Standard)
+    {
+        var start = SequenceTimecode.SecondsAt(120000, rate);
+        Near(PreviewFrameConsistency.Snap(start + .00001, 6000, rate), start,
+            "snap at " + rate.Label);
+        var current = start;
+        for (var i = 0; i < 500; i++)
+            current = PreviewFrameConsistency.Step(current, +1, 6000, rate);
+        Expect(PreviewFrameConsistency.FrameAt(current, rate) == 120500,
+            "forward frame stepping drifted at " + rate.Label);
+        for (var i = 0; i < 500; i++)
+            current = PreviewFrameConsistency.Step(current, -1, 6000, rate);
+        Expect(PreviewFrameConsistency.FrameAt(current, rate) == 120000,
+            "backward frame stepping drifted at " + rate.Label);
+        Near(PreviewFrameConsistency.Step(0, -1, 6000, rate), 0,
+            "negative cursor at " + rate.Label);
+    }
+});
+
+Check("seek clamps to the end cursor", () =>
+{
+    var rate = SequenceFrameRate.Fps29_97;
+    var end = PreviewFrameConsistency.Snap(1000, 3.25, rate);
+    Expect(PreviewFrameConsistency.FrameAt(end, rate) ==
+        (int)Math.Ceiling(3.25 * rate.Value - 1e-8),
+        "cursor escaped the end of the sequence");
+    Near(PreviewFrameConsistency.Snap(-50, 3.25, rate), 0,
+        "negative seek");
+});
+
+Check("static rotation and zoom can return to their neutral values", () =>
+{
+    var clip = new TimelineClip { Start = 0, Duration = 5 };
+    ClipTransformEditing.Set(clip, ClipKeyframeProperty.Rotation, 0, 180);
+    ClipTransformEditing.Set(clip, ClipKeyframeProperty.Zoom, 0, 2);
+    Near(clip.GetEffectsAt(0).RotationDegrees, 180, "initial rotation");
+    ClipTransformEditing.Set(clip, ClipKeyframeProperty.Rotation, 0, 0);
+    ClipTransformEditing.Set(clip, ClipKeyframeProperty.Zoom, 0, 1);
+    Near(clip.GetEffectsAt(0).RotationDegrees, 0, "reset rotation");
+    Near(clip.GetEffectsAt(0).Zoom, 1, "reset zoom");
+});
+
+Check("adjacent 59.94/60fps animation points remain independent", () =>
+{
+    foreach (var rate in new[] { SequenceFrameRate.Fps59_94,
+                                 SequenceFrameRate.Fps60 })
+    {
+        var clip = new TimelineClip { Start = 0, Duration = 5 };
+        var first = SequenceTimecode.SecondsAt(60, rate);
+        var second = SequenceTimecode.SecondsAt(61, rate);
+        clip.SetKeyframe(ClipKeyframeProperty.Rotation, first, 180);
+        clip.SetKeyframe(ClipKeyframeProperty.Rotation, second, 90);
+        Expect(clip.Keyframes.Count == 2, "adjacent keyframes merged");
+        ClipTransformEditing.Set(clip, ClipKeyframeProperty.Rotation, first, 0);
+        Expect(clip.Keyframes.Count == 2, "editing keyframe deleted neighbour");
+        Near(clip.EffectValue(ClipKeyframeProperty.Rotation, first), 0,
+            "keyed rotation reset");
+        Near(clip.EffectValue(ClipKeyframeProperty.Rotation, second), 90,
+            "neighbour keyframe");
+        Expect(clip.RemoveKeyframe(ClipKeyframeProperty.Rotation, first),
+            "unable to remove selected keyframe");
+        Expect(clip.Keyframes.Count == 1, "removing keyframe deleted neighbour");
+    }
+});
+
+Check("effect changes are undoable and redoable", () =>
+{
+    var project = new EditorProject();
+    var clip = new TimelineClip { Name = "Test footage", Start = 0,
+                                  Duration = 5, TrackIndex = 0 };
+    project.Clips.Add(clip);
+    var before = TimelineState.Capture(project, new[] { clip.Id });
+    ClipTransformEditing.Set(clip, ClipKeyframeProperty.Rotation, 0, 180);
+    ClipTransformEditing.Set(clip, ClipKeyframeProperty.Zoom, 0, 2);
+    var after = TimelineState.Capture(project, new[] { clip.Id });
+    var history = new TimelineEditHistory();
+    Expect(history.Record(before, after), "edit history rejected change");
+    history.Undo(after)!.Restore(project);
+    Near(project.Clips.Single().RotationDegrees, 0, "undo rotation");
+    Near(project.Clips.Single().Zoom, 1, "undo zoom");
+    history.Redo(TimelineState.Capture(project, new[] { clip.Id }))!
+        .Restore(project);
+    Near(project.Clips.Single().RotationDegrees, 180, "redo rotation");
+    Near(project.Clips.Single().Zoom, 2, "redo zoom");
+});
+
+Check("preview filter graph returns to neutral after a reset", () =>
+{
+    var clip = new TimelineClip { Start = 0, Duration = 5 };
+    RenderSequence Snapshot()
+    {
+        var renderClip = new RenderClip("test", "fixture.mp4", 0, 0, 5, 0,
+            clip.GetEffects(), false, false, "", clip.Keyframes.ToArray(),
+            VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+        return new RenderSequence(new[] { renderClip }, 5, SequenceSettings.Default);
+    }
+    var neutral = TimelinePreviewGraph.VideoFilter(Snapshot());
+    ClipTransformEditing.Set(clip, ClipKeyframeProperty.Rotation, 0, 180);
+    ClipTransformEditing.Set(clip, ClipKeyframeProperty.Zoom, 0, 2);
+    var changed = TimelinePreviewGraph.VideoFilter(Snapshot());
+    Expect(changed != neutral && changed.Contains("rotate=a=", StringComparison.Ordinal),
+        "the changed preview filter graph ignored rotation");
+    ClipTransformEditing.Set(clip, ClipKeyframeProperty.Rotation, 0, 0);
+    ClipTransformEditing.Set(clip, ClipKeyframeProperty.Zoom, 0, 1);
+    var restored = TimelinePreviewGraph.VideoFilter(Snapshot());
+    Expect(restored == neutral,
+        "the neutral reset did not remove obsolete transform filters");
+});
+
+Check("still cache keys include project and proxy revisions", () =>
+{
+    var cache = new CompositeStillCache();
+    var pixels = new byte[FfmpegMediaService.FrameByteCount];
+    pixels[0] = 77;
+    cache.Store(5, 120, 2, pixels);
+    Expect(cache.TryGet(5, 120, 2, out var hit) && hit[0] == 77,
+        "matching cached still not found");
+    Expect(!cache.TryGet(6, 120, 2, out _), "old project still reused");
+    Expect(!cache.TryGet(5, 120, 3, out _), "old proxy still reused");
+    Expect(!cache.TryGet(5, 121, 2, out _), "neighbouring still reused");
+    cache.Clear();
+    Expect(cache.Count == 0, "cache clear retained frames");
+});
+
+Console.WriteLine($"Playback/effects regression checks: {passed}/9 passed.");
+if (passed != 9) Environment.ExitCode = 1;

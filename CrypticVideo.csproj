@@ -14,6 +14,10 @@
     <ApplicationIcon>Assets/CrypticVideo.ico</ApplicationIcon>
   </PropertyGroup>
   <ItemGroup>
+    <!-- Independent console regression checks must not be compiled into the GUI app. -->
+    <Compile Remove="tests/**/*.cs" />
+  </ItemGroup>
+  <ItemGroup>
     <!-- Avalonia also needs the icon as a runtime resource for Window.Icon. -->
     <AvaloniaResource Include="Assets/CrypticVideo.ico" />
     <PackageReference Include="Avalonia" Version="11.3.22" />
