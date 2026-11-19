@@ -311,9 +311,12 @@ internal static class RenderExecutionGraphBuilder
             {
                 var working = sequence.ColourSettings?.WorkingSpace ??
                     VideoColourSpace.Rec709;
+                var (canvasWidth, canvasHeight) = sequence.Settings.FitWithin(
+                    _request.Width, _request.Height);
                 var intermediateFormat = RenderStreamFormat.Video(working,
                     VideoColourManagement.Hdr(working)
-                        ? RenderPixelFormat.Yuva444P10 : RenderPixelFormat.Rgba8);
+                        ? RenderPixelFormat.Yuva444P10 : RenderPixelFormat.Rgba8,
+                    canvasWidth, canvasHeight);
                 var audioFormat = RenderStreamFormat.Audio();
                 var child = new Dictionary<int, (string? Video, string? Audio)>();
                 var audioIndices = AudioUses(sequence).ToHashSet();
@@ -334,11 +337,8 @@ internal static class RenderExecutionGraphBuilder
                 string? videoOut = null;
                 if (videoEnabled)
                 {
-                    var (w, h) = sequence.Settings.FitWithin(
-                        _request.Width, _request.Height);
                     var baseNode = Add(prefix + "canvas", RenderStage.VideoCanvas,
-                        RenderStreamFormat.Video(working,
-                            intermediateFormat.PixelFormat, w, h),
+                        intermediateFormat,
                         new RenderSequenceOperation(sequence));
                     var previous = baseNode.Id;
                     // Exact compositing order from BuildPlainFilterGraph.
@@ -410,8 +410,8 @@ internal static class RenderExecutionGraphBuilder
                     var colourFormat = RenderStreamFormat.Video(outputProfile,
                         VideoColourManagement.Hdr(outputProfile)
                             ? RenderPixelFormat.Yuv420P10 : RenderPixelFormat.Yuv420P8,
-                        nestedOutput ? w : _request.Width,
-                        nestedOutput ? h : _request.Height);
+                        nestedOutput ? canvasWidth : _request.Width,
+                        nestedOutput ? canvasHeight : _request.Height);
                     previous = Add(prefix + "colour-out", RenderStage.VideoOutputColour,
                         colourFormat, new RenderOutputOperation(
                             outputProfile, nestedOutput, false), previous).Id;
