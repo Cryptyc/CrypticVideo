@@ -22,6 +22,8 @@ public partial class MainWindow
     private EditorProject? _gpuCompositeProject;
     private string? _gpuCompositeSequenceId;
     private long _gpuCompositeRevision = -1;
+    private int _gpuCompositeProxyRevision = -1;
+    private bool _activeGpuFirstPlayback;
     private bool _gpuCompositeChanging;
     private Button? _gpuAdvancedPrepareButton;
     private CancellationTokenSource? _gpuAdvancedPreparationCancel;
@@ -56,8 +58,11 @@ public partial class MainWindow
         };
         control.Failed += error =>
         {
+            var wasGpuFirst = _activeGpuFirstPlayback;
+            _activeGpuFirstPlayback = false;
             _gpuCompositePlan = null;
             _gpuCompositeRevision = -1;
+            _gpuCompositeProxyRevision = -1;
             _gpuCompositeProject = null;
             _gpuCompositeSequenceId = null;
             if (_gpuCompositeNotice is not null)
@@ -65,8 +70,15 @@ public partial class MainWindow
             UpdateGpuCompositeButton();
             if (!_closing)
             {
-                SetStatus(error + " Full FFmpeg rendering remains active.");
+                SetStatus(error + " Falling back to the complete FFmpeg compositor.");
                 DiagnosticsLog.Write("Native GPU compositing: " + error);
+                // Phase 6 has no background software video worker. A native
+                // device failure must explicitly restart full video+audio
+                // playback, rather than leaving the viewer black/silent.
+                if (wasGpuFirst && _playingRequested)
+                    PlayCurrentSegment();
+                else if (!_playingRequested)
+                    QueueStillPreview();
             }
         };
         control.FrameSubmitted += (_, layers, frames) =>
@@ -171,6 +183,7 @@ public partial class MainWindow
                     _gpuCompositeProject = _project;
                     _gpuCompositeSequenceId = _project.ActiveSequenceId;
                     _gpuCompositeRevision = _revision;
+                    _gpuCompositeProxyRevision = _proxies.Revision;
                     _gpuCompositeSurface.RequestTime(_project.PlayheadSeconds);
                 }
             }
@@ -185,6 +198,10 @@ public partial class MainWindow
         {
             _gpuCompositeChanging = false;
             UpdateGpuCompositeButton();
+            // Enabling a supported plan replaces the old FFmpeg video
+            // producer. Turning it off restores the complete software path.
+            if (_playingRequested) PlayCurrentSegment();
+            else QueueStillPreview();
         }
     }
 
@@ -246,9 +263,11 @@ public partial class MainWindow
             _gpuCompositeProject = project;
             _gpuCompositeSequenceId = id;
             _gpuCompositeRevision = revision;
+            _gpuCompositeProxyRevision = _proxies.Revision;
             if (await _gpuCompositeSurface.StartAsync(plan))
             {
                 _gpuCompositeSurface.RequestTime(_project.PlayheadSeconds);
+                if (_playingRequested) PlayCurrentSegment();
                 SetStatus("Advanced GPU preview prepared (" +
                     (prepared.CacheHit ? "cache reused" : "FFmpeg new render") +
                     "). Native D3D11VA/HLSL playback is active; " +
@@ -284,11 +303,75 @@ public partial class MainWindow
         _gpuCompositeProject = null;
         _gpuCompositeSequenceId = null;
         _gpuCompositeRevision = -1;
+        _gpuCompositeProxyRevision = -1;
         if (_gpuCompositeNotice is not null)
             _gpuCompositeNotice.IsVisible = false;
         if (_gpuCompositeSurface is not null)
             await _gpuCompositeSurface.StopAsync();
         UpdateGpuCompositeButton();
+    }
+
+    /// <summary>Native GPU eligibility is tied to a specific immutable
+    /// project, sequence, effect graph AND proxy set. A stale native plan
+    /// must never continue presenting after any of them changes.</summary>
+    private bool HasEligibleGpuFirstPlan() =>
+        GpuFirstFrameSchedule.IsEligible(
+            _gpuCompositeSurface?.IsReady == true, _gpuCompositePlan is not null,
+            ReferenceEquals(_gpuCompositeProject, _project),
+            _gpuCompositeSequenceId == _project.ActiveSequenceId,
+            _gpuCompositeRevision, _revision) &&
+        _gpuCompositeProxyRevision == _proxies.Revision &&
+        _nativeGpuSurface?.IsReady != true;
+
+    /// <summary>Called once per audio-master frame deadline by the shared
+    /// playback scheduler. No CPU BGRA frame is decoded or copied.</summary>
+    private bool PresentGpuFirstFrame(int generation, double timelineTime)
+    {
+        if (_closing || !_playingRequested || !_activeGpuFirstPlayback ||
+            generation != _activePlaybackGeneration ||
+            _activePlaybackRevision != _revision)
+            return false;
+        if (!HasEligibleGpuFirstPlan())
+        {
+            _activeGpuFirstPlayback = false;
+            _ = StopGpuCompositingAsync();
+            // The proxy/project/revision can change without a native
+            // decoder failure event. Restore full FFmpeg video and audio.
+            PlayCurrentSegment();
+            return false;
+        }
+        var admitted = _gpuCompositeSurface!.RequestTime(timelineTime);
+        _project.PlayheadSeconds = timelineTime;
+        Timeline.ShowPlayhead();
+        var frame = GpuFirstFrameSchedule.FrameAt(timelineTime,
+            _project.SequenceSettings.FrameRate);
+        if (_lastPlaybackUiFrame < 0 ||
+            Math.Abs(frame - _lastPlaybackUiFrame) >= 3)
+        {
+            _lastPlaybackUiFrame = frame;
+            UpdateTimecode();
+        }
+        return admitted;
+    }
+
+    /// <summary>Paused native preview also seeks on GPU without invoking the
+    /// software still decoder. An occupied/lost pool falls back to FFmpeg.</summary>
+    private bool TryPresentGpuStill()
+    {
+        if (_closing || _playingRequested || !HasEligibleGpuFirstPlan() ||
+            _project.Clips.Count == 0)
+            return false;
+        var time = SequenceTimecode.SnapSeconds(_project.PlayheadSeconds,
+            _project.SequenceSettings.FrameRate);
+        if (!_gpuCompositeSurface!.RequestTime(time))
+            return false;
+        _seekCancellation?.Cancel();
+        _seekBurstActive = false;
+        if (_viewerImage is not null) _viewerImage.IsVisible = false;
+        _viewerDisplayedFrameValid = false;
+        SetViewerPreviewFeedback("GPU-first still • native D3D11VA/HLSL");
+        UpdateViewerToolButtons();
+        return true;
     }
 
     private void ScheduleGpuCompositing(PreviewFrame frame)
