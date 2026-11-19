@@ -161,11 +161,13 @@ public partial class MainWindow : Window
         DragDrop.AddDropHandler(this, ExplorerDrop);
         _compositePlayer.FrameReady += frame =>
         {
-            var submitted = System.Diagnostics.Stopwatch.GetTimestamp();
+            var submitted = RendererProfiler.Enabled
+                ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
             return Dispatcher.UIThread.InvokeAsync(() =>
             {
-                RendererProfiler.Observe("UI dispatch wait",
-                    System.Diagnostics.Stopwatch.GetElapsedTime(submitted).TotalMilliseconds);
+                if (submitted != 0)
+                    RendererProfiler.Observe("UI dispatch wait",
+                        System.Diagnostics.Stopwatch.GetElapsedTime(submitted).TotalMilliseconds);
                 DisplayFrame(frame);
             }).GetTask();
         };
@@ -1903,6 +1905,7 @@ public partial class MainWindow : Window
     {
         if (_closing || !_playingRequested || generation != _activePlaybackGeneration ||
             _viewerDetail is null) return;
+        RendererProfiler.ObservePlayback(generation, sample);
         // Reassess the retained still-cache budget once per telemetry tick.
         // GC / system memory pressure may change while the user plays a
         // sequence; a bounded queue alone does not bound the UI still LRU.
