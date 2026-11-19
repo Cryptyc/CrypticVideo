@@ -5981,3 +5981,26 @@ or GPU-native renderer changes.
   validation checklist are in docs/GPU_RENDERING_PHASE0.md.
 - No CI, build workflows, project schema changes or GPU native engine
   modifications in this phase.
+
+
+## GPU-Native Rendering Phase 1 — D3D11/Avalonia Composition Interop Prototype
+- An opt-in **D3D11 Test: On/Off** button inside the viewer renders an
+  animated HLSL grid/ribbon into a genuine hardware D3D11 BGRA8 render
+  texture and displays it using Avalonia's GPU composition API.
+- The prototype exports a DXGI keyed-mutex shared texture directly to
+  Avalonia with no CPU pixel readback or bitmap upload. The existing FFmpeg
+  video/audio timeline preview continues underneath and is never replaced.
+- Bounded shared-texture pooling, asynchronous present/import cleanup,
+  resizing and D3D11 device-removal detection; hardware/compositor failures
+  automatically hide the test and reveal the existing software viewer.
+- **Options > Reset D3D11 Preview Device** explicitly recreates the native
+  GPU device and resources. **Simulate D3D11 Device Loss** tests software
+  fallback and retry without forcing a driver crash.
+- The GPU test surface is inserted below editor mask/transform overlays;
+  project save/load, timeline editing, rendering/export and audio are
+  unchanged. Default is Off on startup; no settings are persisted.
+- Requirements, limitations, GPU interop lifecycle, Windows acceptance
+  tests and future native engine migration: docs/GPU_RENDERING_PHASE1.md.
+- This is a shared-GPU-texture interoperability proof, NOT GPU timeline
+  decoding/compositing, which belongs to later phases. No CI/build
+  workflows were added.
