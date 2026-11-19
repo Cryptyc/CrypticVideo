@@ -91,6 +91,10 @@ internal static class RenderGraphContractTests
             RenderGraphRequest.From(Settings(), true, true, false));
         Require(links.Nodes.Count(n => n.Stage == RenderStage.AudioInput) == 2,
             "linked embedded audio must not be decoded twice");
+        Require(links.Nodes.Where(n => n.Stage == RenderStage.VideoComposite)
+            .Select(n => ((RenderCompositeOperation)n.Operation).Clip.Name)
+            .SequenceEqual(new[] { "other", "top", "plain" }),
+            "video layers must composite from highest track index to lowest");
 
         var adjusted = Clip("adjustment", 1, false, false) with
         {
@@ -115,6 +119,11 @@ internal static class RenderGraphContractTests
             "adjustment-layer node is missing");
         Require(graph.SourceInputs.Count == 1,
             "source-free adjustment layer consumed a decoder slot");
+        Require(graph.Nodes.Select((node, index) => (node, index))
+                .First(n => n.node.Stage == RenderStage.VideoAdjustment).index <
+            graph.Nodes.Select((node, index) => (node, index))
+                .First(n => n.node.Stage == RenderStage.VideoComposite).index,
+            "adjustment layer must run at its position in the video stack");
 
         var child = Sequence(Clip("childV", 0, false, true),
             Clip("childA", 3, true, true));
@@ -135,6 +144,8 @@ internal static class RenderGraphContractTests
             { Stage: RenderStage.VideoInput,
                 Operation: RenderSourceOperation { Nested: true } }),
             "nested subgraph did not preserve leaf input ordering");
+        Parity("two references to same child", Sequence(nested,
+            nested with { Name = "nested-again", TrackIndex = 1 }), Settings());
 
         var muted = Sequence(top, linked, plain) with
         {
