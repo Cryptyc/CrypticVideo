@@ -378,10 +378,10 @@ public partial class MainWindow
     {
         if (_gpuCompositePlan is null ||
             _gpuCompositeSurface?.IsReady != true) return;
-        if (_revision != _gpuCompositeRevision ||
-            !ReferenceEquals(_gpuCompositeProject, _project) ||
-            _gpuCompositeSequenceId != _project.ActiveSequenceId)
+        if (!HasEligibleGpuFirstPlan())
         {
+            // A proxy replacement is just as significant as an effect
+            // revision; never overlay a stale hardware source on software.
             _ = StopGpuCompositingAsync();
             return;
         }
