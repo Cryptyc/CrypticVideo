@@ -1,0 +1,48 @@
+#requires -Version 5.1
+<#
+.SYNOPSIS
+One-time local build/deployment of CrypticVideo's optional Phase 3 native
+FFmpeg D3D11VA decoder. Requires Visual Studio 2022 C++ tools and CMake.
+No CI workflows or additional default .NET build checks.
+.EXAMPLE
+.\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net8.0
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true)][string]$TargetDirectory,
+    [string]$BuildDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'obj\gpu-decoder-build'),
+    [string]$CacheDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'obj\ffmpeg-gpu-native-cache'),
+    [switch]$SkipDownload
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$root = Split-Path -Parent $PSScriptRoot
+$target = [IO.Path]::GetFullPath($TargetDirectory)
+$build = [IO.Path]::GetFullPath($BuildDirectory)
+$cache = [IO.Path]::GetFullPath($CacheDirectory)
+$include = Join-Path $cache 'include'
+$nativeDirectory = Join-Path $target 'gpu-native'
+
+if (-not $SkipDownload) {
+    & (Join-Path $PSScriptRoot 'Install-FfmpegGpuShared.ps1') -TargetDirectory $target -CacheDirectory $cache
+}
+if (-not (Test-Path (Join-Path $include 'libavcodec\avcodec.h'))) {
+    throw "Missing pinned FFmpeg SDK headers in $include. Run without -SkipDownload."
+}
+if (-not (Test-Path (Join-Path $nativeDirectory 'avcodec-63.dll'))) {
+    throw "Missing pinned shared FFmpeg runtime in $nativeDirectory."
+}
+if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+    throw 'CMake is required (Visual Studio 2022 C++ Desktop Development workload).'
+}
+New-Item -ItemType Directory -Force -Path $build, $nativeDirectory | Out-Null
+$source = Join-Path $root 'native\GpuDecoder'
+& cmake -S $source -B $build -G 'Visual Studio 17 2022' -A x64 "-DFFMPEG_INCLUDE_DIR=$include"
+if ($LASTEXITCODE -ne 0) { throw "CMake configuration failed ($LASTEXITCODE)." }
+& cmake --build $build --config Release
+if ($LASTEXITCODE -ne 0) { throw "Native decoder compilation failed ($LASTEXITCODE)." }
+$built = Join-Path $build 'Release\CrypticVideo.GpuDecode.dll'
+if (-not (Test-Path $built)) { throw "CMake build did not produce $built" }
+Copy-Item $built -Destination $nativeDirectory -Force
+Write-Host "Built and installed native GPU decoder: $(Join-Path $nativeDirectory 'CrypticVideo.GpuDecode.dll')"
+Write-Host 'Open CrypticVideo and enable Native GPU Decode for an eligible single-clip SDR timeline.'
