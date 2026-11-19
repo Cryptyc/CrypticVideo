@@ -292,7 +292,8 @@ internal static class TimelineEditing
         EditorProject project, double proposed, IEnumerable<string> excludedIds,
         double pixelsPerSecond, double? otherEdge = null, bool enabled = true,
         bool includePlayhead = true, bool snapClips = true,
-        bool snapMarkers = true, int thresholdPixels = 9)
+        bool snapMarkers = true, int thresholdPixels = 9,
+        bool snapBeats = true)
     {
         if (!enabled) return (proposed, null, "");
         var excluded = excludedIds.ToHashSet(StringComparer.Ordinal);
@@ -307,8 +308,13 @@ internal static class TimelineEditing
             (0, "Sequence start")
         };
         if (includePlayhead) anchors.Add((project.PlayheadSeconds, "Playhead"));
-        if (snapMarkers)
-            anchors.AddRange(project.Markers.Select(m => (m.Time, "Marker")));
+        if (snapMarkers || snapBeats)
+            anchors.AddRange(project.Markers.Where(m =>
+            {
+                var beat = MusicBeatDetection.IsBeat(m);
+                return beat ? snapBeats : snapMarkers;
+            }).Select(m =>
+                (m.Time, MusicBeatDetection.IsBeat(m) ? "Beat" : "Marker")));
         if (snapClips)
             foreach (var clip in project.Clips)
             {
