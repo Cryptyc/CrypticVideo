@@ -8,6 +8,9 @@ namespace CrypticVideo.Services;
 /// </summary>
 internal static class GpuFirstFrameSchedule
 {
+    internal static int FrameAt(double seconds, SequenceFrameRate rate) =>
+        (int)Math.Min(int.MaxValue, SequenceTimecode.FrameAt(seconds, rate));
+
     /// <summary>Exclusive frame bound, including a partial final frame.</summary>
     internal static long LastExclusive(double duration, SequenceFrameRate rate) =>
         double.IsFinite(duration) && duration > 0
