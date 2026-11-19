@@ -496,7 +496,7 @@ public sealed class TimelineClip
     {
         time = Math.Clamp(time, 0, Duration);
         var existing = Keyframes.FirstOrDefault(k => k.Property == property &&
-            Math.Abs(k.Time - time) < 1.0 / 60);
+            Math.Abs(k.Time - time) <= 1e-6);
         if (existing is not null) Keyframes.Remove(existing);
         Keyframes.Add(new ClipKeyframe(property, time,
             ClipKeyframeMath.ClampValue(property, value),
@@ -532,7 +532,7 @@ public sealed class TimelineClip
     }
 
     public bool RemoveKeyframe(ClipKeyframeProperty property, double time) =>
-        Keyframes.RemoveAll(k => k.Property == property && Math.Abs(k.Time - time) < 1.0 / 60) > 0;
+        Keyframes.RemoveAll(k => k.Property == property && Math.Abs(k.Time - time) <= 1e-6) > 0;
 
     public ClipEffects GetEffects() => new(RotationDegrees, Zoom, PositionX, PositionY,
         VolumeDb, EffectPreset, Opacity, Grade, EffectStack.ToArray(),
