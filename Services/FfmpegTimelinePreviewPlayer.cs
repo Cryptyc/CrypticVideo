@@ -64,6 +64,15 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             Interlocked.Exchange(ref _slowPreviewWindows, Math.Max(0, previous - 1));
     }
 
+    internal void TrackExistingProcessesForProfiler()
+    {
+        lock (_gate)
+        {
+            if (_video is not null) RendererProfiler.Register(_video);
+            if (_audio is not null) RendererProfiler.Register(_audio);
+        }
+    }
+
     public int Generation => Volatile.Read(ref _generation);
     public bool IsPlaying { get { lock (_gate) return _playing; } }
 
