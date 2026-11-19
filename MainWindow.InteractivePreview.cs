@@ -493,7 +493,7 @@ public partial class MainWindow
             _project.ActiveSequenceId != _viewerBypassSequenceId)
             return sequence;
         var selected = SelectedClip();
-        if (selected?.Id != _viewerBypassClipId) return sequence;
+        if (selected is null || selected.Id != _viewerBypassClipId) return sequence;
         var index = _project.Clips.IndexOf(selected);
         if (index < 0 || index >= sequence.Clips.Count) return sequence;
         var clips = sequence.Clips.ToArray();

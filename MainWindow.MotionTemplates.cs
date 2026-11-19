@@ -69,7 +69,7 @@ public partial class MainWindow
         };
         var library = new DockPanel();
         var filterPanel = new StackPanel { Spacing = 11 };
-        DockPanel.SetDock(filterPanel, Dock.Top);
+        Avalonia.Controls.DockPanel.SetDock(filterPanel, Dock.Top);
         filterPanel.Children.Add(new TextBlock
         {
             Text = "MOTION GRAPHICS LIBRARY", FontSize = 19,
