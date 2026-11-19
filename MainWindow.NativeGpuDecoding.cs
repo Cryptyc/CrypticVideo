@@ -20,6 +20,8 @@ public partial class MainWindow
     private Button? _nativeGpuButton;
     private TextBlock? _nativeGpuNotice;
     private RenderClip? _nativeGpuClip;
+    private EditorProject? _nativeGpuProject;
+    private string? _nativeGpuSequenceId;
     private long _nativeGpuRevision = -1;
     private bool _nativeGpuChanging;
 
@@ -44,6 +46,8 @@ public partial class MainWindow
         surface.Failed += message =>
         {
             _nativeGpuClip = null;
+            _nativeGpuProject = null;
+            _nativeGpuSequenceId = null;
             _nativeGpuRevision = -1;
             if (_nativeGpuNotice is not null)
                 _nativeGpuNotice.IsVisible = false;
@@ -190,6 +194,8 @@ public partial class MainWindow
                 if (await _nativeGpuSurface.StartAsync(source.SourcePath))
                 {
                     _nativeGpuClip = source;
+                    _nativeGpuProject = _project;
+                    _nativeGpuSequenceId = _project.ActiveSequenceId;
                     _nativeGpuRevision = _revision;
                     _nativeGpuSurface.RequestSourceTime(
                         source.SourceIn + _project.PlayheadSeconds - source.Start);
@@ -213,6 +219,8 @@ public partial class MainWindow
     private async Task StopNativeGpuVideoAsync()
     {
         _nativeGpuClip = null;
+        _nativeGpuProject = null;
+        _nativeGpuSequenceId = null;
         _nativeGpuRevision = -1;
         if (_nativeGpuNotice is not null) _nativeGpuNotice.IsVisible = false;
         if (_nativeGpuSurface is not null) await _nativeGpuSurface.StopAsync();
@@ -224,7 +232,9 @@ public partial class MainWindow
         var clip = _nativeGpuClip;
         var surface = _nativeGpuSurface;
         if (clip is null || surface?.IsReady != true) return;
-        if (_revision != _nativeGpuRevision)
+        if (_revision != _nativeGpuRevision ||
+            !ReferenceEquals(_nativeGpuProject, _project) ||
+            _nativeGpuSequenceId != _project.ActiveSequenceId)
         {
             _ = StopNativeGpuVideoAsync();
             return;
