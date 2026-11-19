@@ -30,10 +30,33 @@ public partial class TimelineView
     private void DrawMarkers(DrawingContext context, double viewLeft, double viewRight)
     {
         if (Project is null) return;
+        var downbeatPen = new Pen(Brush.Parse("#F2B85B"), 1.1);
+        var beatPen = new Pen(Brush.Parse("#5A8298"), .55);
+        var downbeatBrush = Brush.Parse("#F2B85B");
+        var beatBrush = Brush.Parse("#5A8298");
+        var lastBeatLabelX = double.NegativeInfinity;
         foreach (var marker in Project.Markers)
         {
             var x = XAt(marker.Time);
             if (x < viewLeft || x > viewRight) continue;
+            if (MusicBeatDetection.IsBeat(marker))
+            {
+                var downbeat = MusicBeatDetection.IsDownbeat(marker);
+                var tempo = MusicBeatDetection.IsTempoChange(marker);
+                var brush = downbeat ? downbeatBrush : beatBrush;
+                context.DrawLine(downbeat ? downbeatPen : beatPen,
+                    new Point(x, RulerHeight), new Point(x, Bounds.Height));
+                context.FillRectangle(brush, new Rect(x - (downbeat ? 3 : 1),
+                    downbeat ? 2 : 8, downbeat ? 6 : 2, downbeat ? 13 : 6));
+                if ((tempo || downbeat) && x - lastBeatLabelX > 85)
+                {
+                    Label(context, tempo ? marker.Name[MusicBeatDetection.MarkerPrefix.Length..]
+                            .Split('·')[0].Trim() : "1",
+                        x + 5, 18, 9, brush);
+                    lastBeatLabelX = x;
+                }
+                continue;
+            }
             context.DrawLine(new Pen(_markerBrush, .7),
                 new Point(x, RulerHeight), new Point(x, Bounds.Height));
             context.FillRectangle(_markerBrush, new Rect(x - 4, 1, 8, 12));
@@ -62,7 +85,7 @@ public partial class TimelineView
     {
         if (Project is null || point.X < HeaderWidth ||
             point.Y < 0 || point.Y >= RulerHeight) return null;
-        return Project.Markers
+        return Project.Markers.Where(m => !MusicBeatDetection.IsBeat(m))
             .OrderBy(m => Math.Abs(XAt(m.Time) - point.X))
             .FirstOrDefault(m => Math.Abs(XAt(m.Time) - point.X) <= 6);
     }
