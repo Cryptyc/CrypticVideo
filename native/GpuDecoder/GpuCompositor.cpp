@@ -20,6 +20,7 @@
 #include <d3d11.h>
 #include <d3dcompiler.h>
 #include <dxgi1_2.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
@@ -42,7 +43,8 @@ void __cdecl cv_gpu_close(void*) noexcept;
 namespace {
 thread_local std::wstring gOpenFailure;
 constexpr int kPoolSize = 3;
-constexpr int kMaxSources = 4;
+constexpr int kMaxStages = 12;
+constexpr int kMaxDecoders = 4;
 constexpr DWORD kGpuTimeoutMs = 250;
 
 void Check(HRESULT hr, const char* text) {
@@ -299,6 +301,8 @@ float4 PSMain(VSOut i) : SV_TARGET {
 
 struct Source {
     void* decoder{};
+    bool adjustment{};
+    bool still{};
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11ShaderResourceView> view;
     ComPtr<IDXGIKeyedMutex> mutex;
@@ -415,7 +419,7 @@ class Compositor {
 public:
     explicit Compositor(const wchar_t* const* paths,int count,
         int width,int height):_width(width),_height(height) {
-        if(!paths || count<1 || count>kMaxSources ||
+        if(!paths || count<1 || count>kMaxStages ||
             width<2 ||height<2 ||width>1920 ||height>1080 ||
             (width&1)||(height&1))
             throw std::runtime_error("GPU compositor supports 1-4 sources and even <=1920x1080 output.");
@@ -431,25 +435,41 @@ public:
         // All source decoders must be GPU-shareable with this device. This
         // fails cleanly on multi-adapter laptops if cross-GPU sharing is
         // unavailable; the FFmpeg graph remains the fallback.
+        int hardwareDecoders=0;
         for(int i=0;i<count;i++) {
-            if(!paths[i] ||!paths[i][0])
-                throw std::runtime_error("Native compositor source path is empty.");
+            if(!paths[i])
+                throw std::runtime_error("GPU render plan contains null source path.");
             auto source=std::make_unique<Source>();
-            if(cv_gpu_open(paths[i],width,height,&source->decoder)!=0)
-                throw std::runtime_error(
-                    "Cannot create a persistent D3D11VA decoder for GPU layer.");
-            auto shared=cv_gpu_shared_handle(source->decoder,0);
-            if(!shared)
-                throw std::runtime_error("GPU decoder did not export a shared texture.");
-            Check(_device->OpenSharedResource(shared,
-                __uuidof(ID3D11Texture2D),
-                reinterpret_cast<void**>(source->texture.GetAddressOf())),
-                "Decoder and compositor devices cannot share D3D11 textures");
-            Check(source->texture.As(&source->mutex),
-                "Decoder layer has no keyed mutex");
-            Check(_device->CreateShaderResourceView(source->texture.Get(),
-                nullptr,&source->view),
-                "Decoder shared texture is not shader readable");
+            std::wstring path(paths[i]);
+            if(path.empty()) {
+                // Source-free adjustment clip. Shader uses accumulated
+                // image as its input. No decoder, no texture allocation.
+                source->adjustment=true;
+            } else if(path.size()>=4 &&
+                _wcsicmp(path.c_str()+path.size()-4,L".png")==0) {
+                source->still=true;
+                LoadPng(*source,path.c_str());
+            } else {
+                if(++hardwareDecoders>kMaxDecoders)
+                    throw std::runtime_error(
+                        "GPU plan exceeds four persistent hardware decoders.");
+                if(cv_gpu_open(path.c_str(),width,height,&source->decoder)!=0)
+                    throw std::runtime_error(
+                        "Cannot create persistent D3D11VA decoder for GPU layer.");
+                auto shared=cv_gpu_shared_handle(source->decoder,0);
+                if(!shared)
+                    throw std::runtime_error(
+                        "D3D11VA decoder did not export a shared texture.");
+                Check(_device->OpenSharedResource(shared,
+                    __uuidof(ID3D11Texture2D),
+                    reinterpret_cast<void**>(source->texture.GetAddressOf())),
+                    "Decoder and GPU compositor devices cannot share D3D11 textures");
+                Check(source->texture.As(&source->mutex),
+                    "D3D11VA layer has no keyed mutex");
+                Check(_device->CreateShaderResourceView(source->texture.Get(),
+                    nullptr,&source->view),
+                    "Decoder source texture cannot be shader sampled");
+            }
             _sources.push_back(std::move(source));
         }
 
@@ -541,7 +561,7 @@ public:
             _context->ClearRenderTargetView(_pingpong[0].target.Get(),clear);
             int current=0;
             int count=0;
-            std::array<bool,kMaxSources> active{};
+            std::array<bool,kMaxStages> active{};
             // PREPARE all inputs before submitting GPU draws. If a decoder
             // is busy we can release every keyed source immediately: no
             // shader has started reading a previous source's memory.
@@ -549,6 +569,11 @@ public:
                 if(!std::isfinite(times[i]))
                     throw std::runtime_error("Nonfinite source PTS");
                 if(times[i]<0)continue;
+                if(_sources[i]->still ||_sources[i]->adjustment) {
+                    active[i]=true;
+                    count++;
+                    continue;
+                }
                 double pts{};
                 int bits{};
                 const int decoded=cv_gpu_decode(_sources[i]->decoder,
@@ -606,7 +631,7 @@ public:
 
 extern "C" {
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
-    return 4;
+    return 5;
 }
 __declspec(dllexport) int __cdecl cv_composite_open(
     const wchar_t* const* paths,int count,int width,int height,
