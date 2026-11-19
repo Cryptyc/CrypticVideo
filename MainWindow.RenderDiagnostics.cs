@@ -152,6 +152,8 @@ public partial class MainWindow
             Content = "Export graph (.json)…", IsEnabled = false
         };
         benchmarkActions.Children.Add(exportGraph);
+        var gpuPlanCheck = new Button { Content = "Check GPU FX support" };
+        benchmarkActions.Children.Add(gpuPlanCheck);
         root.Children.Add(benchmarkActions);
         var status = new TextBlock
         {
@@ -347,6 +349,39 @@ public partial class MainWindow
                 await SaveJsonAsync("Export typed render graph",
                     "crypticvideo-typed-render-graph.json",
                     RenderGraphContractTests.ToJson(inspectedGraph));
+        };
+        gpuPlanCheck.Click += (_, _) =>
+        {
+            try
+            {
+                var sequence = CapturePreviewSequence();
+                var plan = GpuCompositePlan.Build(sequence, _project.Media.ToArray());
+                var frame = plan.Evaluate(_project.PlayheadSeconds);
+                benchmarkText.Text =
+                    "Phase 4 HLSL GPU FX eligibility: SUPPORTED" + Environment.NewLine +
+                    $"Typed graph output: {plan.VideoOutputNode}" + Environment.NewLine +
+                    $"GPU source layers: {plan.Layers.Count}" + Environment.NewLine +
+                    $"Active at playhead: {frame.Times.Count(t => t >= 0)}" +
+                        Environment.NewLine +
+                    $"HLSL uniform bytes/frame: {plan.Layers.Count * 96}" +
+                        Environment.NewLine +
+                    "GPU output pool: exactly three keyed BGRA8 textures" +
+                        Environment.NewLine + Environment.NewLine +
+                    "Available operations: animated transform, opacity, basic " +
+                    "colour, normal/common blend modes, rectangular/elliptical " +
+                    "mask and dissolve/directional wipes." + Environment.NewLine +
+                    "This validates the plan only; it does not prove hardware " +
+                    "decode, HLSL shader compilation, or GPU runtime support.";
+                status.Text = "The current timeline satisfies Phase 4 graph eligibility.";
+            }
+            catch (Exception ex) when (ex is NotSupportedException or
+                InvalidOperationException or ArgumentException)
+            {
+                benchmarkText.Text = "Phase 4 GPU FX eligibility: UNSUPPORTED" +
+                    Environment.NewLine + ex.Message + Environment.NewLine +
+                    "The established FFmpeg preview/export backend remains available.";
+                status.Text = "GPU FX is not eligible for this timeline.";
+            }
         };
 
         cancel.Click += (_, _) => _rendererBenchmarkCancel?.Cancel();
