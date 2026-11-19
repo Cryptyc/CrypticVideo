@@ -264,8 +264,7 @@ public partial class MainWindow
         var saveCategory = Field("Category", "Custom");
         var manageRow = new WrapPanel
         {
-            Orientation = Orientation.Horizontal,
-            ItemWidth = 0
+            Orientation = Orientation.Horizontal
         };
         Button Management(string label)
         {
@@ -525,8 +524,7 @@ public partial class MainWindow
                 {
                     Content = favourites.Contains(id) ? "★" : "☆",
                     Padding = new Thickness(5, 1),
-                    Classes = { "ghost" },
-                    ToolTip = null
+                    Classes = { "ghost" }
                 };
                 star.Click += (_, _) =>
                 {
