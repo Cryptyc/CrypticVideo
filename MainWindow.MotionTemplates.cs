@@ -33,7 +33,11 @@ public partial class MainWindow
 
         var custom = MotionGraphicsTemplateLibrary.LoadCustom();
         var favourites = MotionGraphicsTemplateLibrary.LoadFavourites();
-        var all = MotionGraphicsTemplateLibrary.BuiltIns().Concat(custom).ToList();
+        List<MotionGraphicsTemplate> LibraryItems() =>
+            MotionGraphicsTemplateLibrary.BuiltIns()
+                .Concat(MotionGraphicsTemplateLibrary.SavedTitleStyles())
+                .Concat(custom).ToList();
+        var all = LibraryItems();
         var selectedId = all.FirstOrDefault()?.Id ?? "";
         var project = _project;
         var sequenceId = project.ActiveSequenceId;
@@ -90,7 +94,7 @@ public partial class MainWindow
         {
             Width = 160,
             ItemsSource = new[] { "All categories", "Lower Thirds", "Callouts",
-                "Captions", "Overlays", "Motion Presets", "Custom" },
+                "Captions", "Overlays", "Motion Presets", "Saved Styles", "Custom" },
             SelectedIndex = 0
         };
         var favouritesOnly = new CheckBox
@@ -413,7 +417,18 @@ public partial class MainWindow
                 var old = preview.Source as Bitmap;
                 preview.Source = bitmap;
                 old?.Dispose();
-                activePreview = template with { Duration = values.Duration };
+                // The visible preview uses exactly the same duration-scaled
+                // keyframe times and fades as application to the timeline.
+                activePreview = template with
+                {
+                    Duration = values.Duration,
+                    FadeIn = template.FadeIn * values.Duration / template.Duration,
+                    FadeOut = template.FadeOut * values.Duration / template.Duration,
+                    Keys = template.Keys.Select(k => k with
+                    {
+                        Time = k.Time * values.Duration / template.Duration
+                    }).ToArray()
+                };
                 clock.Restart();
                 Animate();
                 feedback.Text = "Preview updated. Motion uses the saved keyframes " +
@@ -450,7 +465,8 @@ public partial class MainWindow
             saveName.Text = template.Name + " Custom";
             saveCategory.Text = template.Category;
             remove.IsEnabled = !template.Id.StartsWith(
-                "builtin-", StringComparison.Ordinal);
+                "builtin-", StringComparison.Ordinal) &&
+                !template.Id.StartsWith("style-", StringComparison.Ordinal);
             RefreshPreview();
         }
 
@@ -555,7 +571,7 @@ public partial class MainWindow
             var updated = custom.Append(template).ToArray();
             MotionGraphicsTemplateLibrary.SaveCustom(updated);
             custom = updated.ToList();
-            all = MotionGraphicsTemplateLibrary.BuiltIns().Concat(custom).ToList();
+            all = LibraryItems();
             foreach (var old in thumbnails.Values) old.Dispose();
             thumbnails.Clear();
             SelectTemplate(template.Id);
@@ -629,7 +645,7 @@ public partial class MainWindow
                 try
                 {
                     MotionGraphicsTemplateLibrary.Apply(clip, template,
-                        values.Graphic, values.Duration, values.Strength,
+                        values.Graphic, clip.Duration, values.Strength,
                         project.FrameRate);
                     CommitEdit();
                     RefreshAfterBatchAttributes();
@@ -716,7 +732,7 @@ public partial class MainWindow
                 custom = updated.ToList();
                 favourites.Remove(template.Id);
                 MotionGraphicsTemplateLibrary.SaveFavourites(favourites);
-                all = MotionGraphicsTemplateLibrary.BuiltIns().Concat(custom).ToList();
+                all = LibraryItems();
                 thumbnails.Remove(template.Id, out var old);
                 old?.Dispose();
                 selectedId = all.First().Id;
@@ -790,7 +806,9 @@ public partial class MainWindow
             timer.Stop();
             if (ReferenceEquals(_motionTemplateWindow, window))
                 _motionTemplateWindow = null;
+            var currentPreview = preview.Source as Bitmap;
             preview.Source = null;
+            currentPreview?.Dispose();
             foreach (var image in thumbnails.Values) image.Dispose();
             thumbnails.Clear();
         };
