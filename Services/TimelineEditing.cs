@@ -308,9 +308,12 @@ internal static class TimelineEditing
             (0, "Sequence start")
         };
         if (includePlayhead) anchors.Add((project.PlayheadSeconds, "Playhead"));
-        if (snapMarkers)
+        if (snapMarkers || snapBeats)
             anchors.AddRange(project.Markers.Where(m =>
-                snapBeats || !MusicBeatDetection.IsBeat(m)).Select(m =>
+            {
+                var beat = MusicBeatDetection.IsBeat(m);
+                return beat ? snapBeats : snapMarkers;
+            }).Select(m =>
                 (m.Time, MusicBeatDetection.IsBeat(m) ? "Beat" : "Marker")));
         if (snapClips)
             foreach (var clip in project.Clips)
