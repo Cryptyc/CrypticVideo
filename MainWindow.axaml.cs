@@ -364,6 +364,14 @@ public partial class MainWindow : Window
         _dirty = true;
         UpdateProjectTitle();
         RequestRenderCacheSchedule();
+        // Some editing commands mutate the render graph without going through
+        // the clip inspector. Never keep playing a snapshot from before an
+        // edit: it would show stale effects and run against old audio settings.
+        if (_playingRequested && _activePlaybackGeneration >= 0)
+        {
+            StopOutdatedPlayback();
+            ScheduleCompositeRefresh();
+        }
     }
 
     private void UpdateProjectTitle()
@@ -1311,47 +1319,61 @@ public partial class MainWindow : Window
     private TimelineClip? SelectedClip() =>
         _project.Clips.FirstOrDefault(clip => clip.Id == Timeline.SelectedClipId);
 
+    private void StopOutdatedPlayback()
+    {
+        if (!_playingRequested || _activePlaybackGeneration < 0) return;
+        // Keep the transport in Play mode, but stop both the old audio clock
+        // and video decoder until they can restart from ONE new graph. Letting
+        // the old audio advance while rejecting stale video causes A/V jumps.
+        _activePlaybackGeneration = -1;
+        _activePlaybackRevision = -1;
+        _compositePlayer.Stop();
+        ResetAudioMeters();
+        ResetAudioWorkspaceTelemetry();
+    }
+
+    private void ScheduleCompositeRefresh()
+    {
+        _effectRefreshCancellation?.Cancel();
+        var cancellation = new CancellationTokenSource();
+        _effectRefreshCancellation = cancellation;
+        _ = RefreshEffectPreviewAsync(cancellation.Token);
+    }
+
     private void QueueEffectRefresh(TimelineClip changedClip)
     {
         Timeline.Refresh();
-
-        // Replacing a rotation/zoom filter changes the whole composite.
-        // Do not let frames decoded under the previous effect graph remain
-        // eligible while the 160 ms preview debounce is running. In
-        // particular, going from 180° to the neutral 0° removes FFmpeg's
-        // rotate filter completely, so the old graph must not win the seek.
         _seekCancellation?.Cancel();
         _seekBurstActive = false;
         _stillCache.Clear();
         _viewerDisplayedFrameValid = false;
+        // An old still is not proof that an edit has taken effect. Hide the
+        // old pixels until a frame from the new immutable graph is accepted.
+        if (_viewerImage is not null) _viewerImage.IsVisible = false;
+        if (_previewPlaceholder is not null)
+        {
+            _previewPlaceholder.Text = "UPDATING PREVIEW";
+            _previewPlaceholder.IsVisible = true;
+        }
         SetViewerPreviewFeedback("Refreshing clip effects…");
         UpdateViewerToolButtons();
-
-        _effectRefreshCancellation?.Cancel();
-        var cancellation = new CancellationTokenSource();
-        _effectRefreshCancellation = cancellation;
-        var changedId = changedClip.Id;
-        _ = RefreshEffectPreviewAsync(changedId, cancellation.Token);
+        StopOutdatedPlayback();
+        ScheduleCompositeRefresh();
     }
 
-    private async Task RefreshEffectPreviewAsync(string changedId, CancellationToken token)
+    private async Task RefreshEffectPreviewAsync(CancellationToken token)
     {
         try
         {
-            // Restart at the current sequence position only after a short
-            // delay: moving a slider should not start dozens of FFmpeg processes.
-            await Task.Delay(160, token);
+            // Coalesce rapid slider changes without presenting an older graph.
+            await Task.Delay(120, token);
             Dispatcher.UIThread.Post(() =>
             {
                 if (_closing || token.IsCancellationRequested) return;
-                var changed = _project.Clips.FirstOrDefault(c => c.Id == changedId);
-                // Every visible layer and independent audio track contributes
-                // to the live composite. Editing a lower video track or A2
-                // must refresh too, not only the former topmost video.
-                if (changed is null ||
-                    _project.PlayheadSeconds < changed.Start ||
-                    _project.PlayheadSeconds >= changed.Start + changed.Duration)
-                    return;
+                // An edit to an off-playhead clip can still affect a later
+                // frame in this decoder's already-captured playback window.
+                // Always refresh the complete sequence, not only when the
+                // edited clip intersects the playhead after the debounce.
                 if (_playingRequested) PlayCurrentSegment();
                 else QueueStillPreview();
             });
@@ -1590,13 +1612,9 @@ public partial class MainWindow : Window
     // floating-point frame duration; this stays accurate during long edits.
     private void StepFrame(int direction)
     {
-        var fps = Math.Max(1, _project.FrameRate);
-        var current = (long)Math.Round(_project.PlayheadSeconds * fps,
-            MidpointRounding.AwayFromZero);
-        var last = Math.Max(0L, (long)Math.Ceiling(
-            _project.ActiveSequence.DurationSeconds * fps));
-        var next = Math.Clamp(current + direction, 0L, last);
-        SeekTo(next / (double)fps);
+        SeekTo(PreviewFrameConsistency.Step(_project.PlayheadSeconds,
+            direction, _project.ActiveSequence.DurationSeconds,
+            _project.SequenceSettings.FrameRate));
     }
 
     private void StepBack_Click(object? sender, RoutedEventArgs e) => StepFrame(-1);
@@ -1644,6 +1662,9 @@ public partial class MainWindow : Window
         StopReverseShuttle();
         var wasPlaying = _playingRequested;
         _playingRequested = false;
+        // Do not let an earlier coalesced effects refresh restart playback
+        // after the user explicitly pauses, seeks, or switches projects.
+        _effectRefreshCancellation?.Cancel();
         _activePlaybackGeneration = -1;
         _activePlaybackRevision = -1;
         _compositePlayer.Stop();
@@ -1664,7 +1685,8 @@ public partial class MainWindow : Window
     private void SeekTo(double time)
     {
         PausePlayback();
-        _project.PlayheadSeconds = Math.Max(0, time);
+        _project.PlayheadSeconds = PreviewFrameConsistency.Snap(time,
+            _project.ActiveSequence.DurationSeconds, _project.SequenceSettings.FrameRate);
         UpdateTimecode();
         Timeline.Refresh();
         UpdateInspector();
@@ -1674,6 +1696,9 @@ public partial class MainWindow : Window
     private void OnTimelineSeek()
     {
         PausePlayback();
+        _project.PlayheadSeconds = PreviewFrameConsistency.Snap(
+            _project.PlayheadSeconds, _project.ActiveSequence.DurationSeconds,
+            _project.SequenceSettings.FrameRate);
         UpdateTimecode();
         UpdateInspector();
         QueueStillPreview();
@@ -1827,7 +1852,8 @@ public partial class MainWindow : Window
         if (_closing || !_playingRequested ||
             generation != _activePlaybackGeneration) return;
 
-        _project.PlayheadSeconds = end;
+        _project.PlayheadSeconds = PreviewFrameConsistency.Snap(end,
+            _project.ActiveSequence.DurationSeconds, _project.SequenceSettings.FrameRate);
         UpdateTimecode();
         Timeline.Refresh();
         // The player owns all internal FFmpeg windows. This callback occurs
@@ -1959,8 +1985,10 @@ public partial class MainWindow : Window
 
     private void DisplayFrame(PreviewFrame frame)
     {
-        if (_closing || (!_playingRequested && frame.Generation >= 0) ||
-            (frame.Generation >= 0 && frame.Generation != _activePlaybackGeneration))
+        if (_closing || (frame.Generation >= 0 &&
+            !PreviewFrameConsistency.AcceptPlayback(frame.Generation,
+                _playingRequested, _activePlaybackGeneration,
+                _activePlaybackRevision, _revision)))
             return;
         if (_previewBitmap is null || _viewerImage is null) return;
         using (RendererProfiler.Measure("Avalonia BGRA bitmap copy"))
@@ -1997,8 +2025,8 @@ public partial class MainWindow : Window
         if (frame.Generation >= 0)
         {
             _project.PlayheadSeconds = frame.TimelineTime;
-            var frameNumber = (int)Math.Round(
-                frame.TimelineTime * _project.FrameRate);
+            var frameNumber = PreviewFrameConsistency.FrameAt(
+                frame.TimelineTime, _project.SequenceSettings.FrameRate);
 
             // Cache a few recent, fully composited playback frames so
             // pausing, stepping back or scrubbing nearby is instant.
@@ -2057,8 +2085,10 @@ public partial class MainWindow : Window
         try
         {
             var revision = _revision;
-            var frame = (int)Math.Round(
-                _project.PlayheadSeconds * _project.FrameRate);
+            var frame = PreviewFrameConsistency.FrameAt(
+                _project.PlayheadSeconds, _project.SequenceSettings.FrameRate);
+            var frameTime = SequenceTimecode.SecondsAt(frame,
+                _project.SequenceSettings.FrameRate);
             var proxyRevision = _proxies.Revision;
             var covered = _seekBurstActive &&
                 _seekCancellation is { IsCancellationRequested: false } &&
@@ -2071,7 +2101,7 @@ public partial class MainWindow : Window
             {
                 if (!covered)
                     _seekCancellation?.Cancel();
-                DisplayFrame(new PreviewFrame(-1, cached, _project.PlayheadSeconds));
+                DisplayFrame(new PreviewFrame(-1, cached, frameTime));
                 return;
             }
 
@@ -2152,14 +2182,14 @@ public partial class MainWindow : Window
                     var frameNumber = firstFrame + offset;
                     await Dispatcher.UIThread.InvokeAsync(() =>
                     {
-                        if (_closing || token.IsCancellationRequested ||
-                            revision != _revision ||
-                            proxyRevision != _proxies.Revision)
+                        if (_closing || !PreviewFrameConsistency.AcceptStill(
+                            token.IsCancellationRequested, revision, _revision,
+                            proxyRevision, _proxies.Revision))
                             return;
 
                         _stillCache.Store(revision, frameNumber, proxyRevision, pixels);
-                        var requested = (int)Math.Round(
-                            _project.PlayheadSeconds * _project.FrameRate);
+                        var requested = PreviewFrameConsistency.FrameAt(
+                            _project.PlayheadSeconds, _project.SequenceSettings.FrameRate);
                         if (!_playingRequested && requested == frameNumber)
                             DisplayFrame(new PreviewFrame(-1, pixels,
                                 frameNumber / (double)_project.FrameRate));
