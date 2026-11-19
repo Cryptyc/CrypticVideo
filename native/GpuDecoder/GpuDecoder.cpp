@@ -331,6 +331,19 @@ struct Decoder {
             Fail("FFmpeg D3D11VA device does not expose D3D11 interfaces.");
         device = d3d->device;
         context = d3d->device_context;
+        {
+            ComPtr<IDXGIDevice> dxgiDevice;
+            CheckHr(device.As(&dxgiDevice),
+                "FFmpeg decoder did not expose a DXGI device");
+            ComPtr<IDXGIAdapter> adapter;
+            CheckHr(dxgiDevice->GetAdapter(&adapter),
+                "Cannot identify D3D11VA hardware adapter");
+            DXGI_ADAPTER_DESC adapterDesc{};
+            CheckHr(adapter->GetDesc(&adapterDesc),
+                "Cannot query D3D11VA GPU adapter");
+            if ((adapterDesc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0)
+                Fail("Software WARP adapter is not a native hardware decoder.");
+        }
         CheckHr(device.As(&videoDevice), "ID3D11VideoDevice unavailable");
         CheckHr(context.As(&videoContext), "ID3D11VideoContext unavailable");
 
@@ -374,6 +387,12 @@ struct Decoder {
             processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         videoContext->VideoProcessorSetStreamAutoProcessingMode(
             processor.Get(), 0, FALSE);
+        // Explicitly black out the unused canvas outside the clip's fitted
+        // rectangle, instead of exposing uninitialised GPU texture pixels.
+        D3D11_VIDEO_COLOR black{};
+        black.RGBA.A = 1.0f;
+        videoContext->VideoProcessorSetOutputBackgroundColor(
+            processor.Get(), FALSE, &black);
 
         // Bound the *presentation* pool at exactly three BGRA textures.
         // FFmpeg manages its separate decoder reference-picture pool.
@@ -489,12 +508,17 @@ struct Decoder {
             // This is intentionally bounded: a hung GPU triggers software
             // fallback instead of freezing audio or the UI indefinitely.
             const DWORD started = GetTickCount();
-            while (context->GetData(conversionFence.Get(), nullptr, 0,
-                D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_FALSE) {
+            HRESULT queryStatus = context->GetData(
+                conversionFence.Get(), nullptr, 0,
+                D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            while (queryStatus == S_FALSE) {
                 if (GetTickCount() - started >= 250)
                     Fail("D3D11 GPU conversion fence timeout.");
                 Sleep(1);
+                queryStatus = context->GetData(conversionFence.Get(),
+                    nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
             }
+            CheckHr(queryStatus, "D3D11 conversion fence query failed");
             CheckHr(device->GetDeviceRemovedReason(),
                 "D3D11 GPU was removed during colour conversion");
             CheckHr(s.mutex->ReleaseSync(1),
