@@ -151,14 +151,14 @@ internal static class GpuAdvancedPreparationService
         {
             var paths = new DirectoryInfo(CacheDirectory)
                 .EnumerateFiles("*.mp4")
-                .OrderByDescending(f => f.LastWriteTimeUtc)
+                .OrderBy(f => f.LastWriteTimeUtc)
                 .ToArray();
             long total = paths.Sum(f => f.Length);
             foreach (var file in paths)
             {
                 if (total <= MaxCacheBytes &&
                     file.LastWriteTimeUtc >= DateTime.UtcNow.AddDays(-7))
-                    break;
+                    continue;
                 if (string.Equals(file.FullName, inUse,
                     StringComparison.OrdinalIgnoreCase))
                     continue;
