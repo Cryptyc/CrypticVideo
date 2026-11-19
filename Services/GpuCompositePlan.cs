@@ -23,6 +23,7 @@ internal struct GpuLayerConstants
     public Vector4 Colour2;
     public Vector4 Mask;
     public Vector4 Transition;
+    public Vector4 MaskControl;
 }
 
 internal sealed class GpuCompositePlan
@@ -95,7 +96,6 @@ internal sealed class GpuCompositePlan
                     (ClipEffectPreset.None or ClipEffectPreset.Grayscale) ||
                 fx.Grade is { Enabled: true } grade &&
                     (!SimpleGrade(grade)) ||
-                fx.DialogueCleanup is { Enabled: true } ||
                 clip.Keyframes.Any(k => k.Property is not
                     (ClipKeyframeProperty.Rotation or
                      ClipKeyframeProperty.Zoom or
@@ -250,8 +250,9 @@ internal sealed class GpuCompositePlan
                     (float)(mask?.Height ?? 1)),
                 Transition = new Vector4(mode, (float)incoming,
                     (float)outgoing,
-                    (float)Math.Max(mask?.Feather ?? 0,
-                        clip.VideoTransitionSoftness))
+                    (float)clip.VideoTransitionSoftness),
+                MaskControl = new Vector4((float)(mask?.Feather ?? 0),
+                    0, 0, 0)
             };
         }
         return (times, result);
