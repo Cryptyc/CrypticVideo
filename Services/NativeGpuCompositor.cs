@@ -35,7 +35,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             (height & 1) != 0)
             throw new NotSupportedException(
                 "Native D3D11 compositing requires Windows and even ≤1920×1080 output.");
-        if (Marshal.SizeOf<GpuLayerConstants>() != 80)
+        if (Marshal.SizeOf<GpuLayerConstants>() != 96)
             throw new InvalidOperationException(
                 "GPU HLSL constant layout does not match the native ABI.");
 
