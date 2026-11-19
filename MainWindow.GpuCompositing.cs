@@ -343,8 +343,8 @@ public partial class MainWindow
             _gpuCompositeSurface?.IsReady == true, _gpuCompositePlan is not null,
             ReferenceEquals(_gpuCompositeProject, _project),
             _gpuCompositeSequenceId == _project.ActiveSequenceId,
-            _gpuCompositeRevision, _revision) &&
-        _gpuCompositeProxyRevision == _proxies.Revision &&
+            _gpuCompositeRevision, _revision,
+            _gpuCompositeProxyRevision, _proxies.Revision) &&
         _nativeGpuSurface?.IsReady != true;
 
     /// <summary>Called once per audio-master frame deadline by the shared
