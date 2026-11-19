@@ -271,7 +271,7 @@ internal sealed class D3D11InteropPreview : Control
                 ctx.VertexShader.Set(_vertexShader);
                 ctx.PixelShader.Set(_pixelShader);
                 ctx.PixelShader.SetConstantBuffer(0, _parameters);
-                var shaderParameters = new SharpDX.Vector4(
+                var shaderParameters = new RawVector4(
                     (float)_clock.Elapsed.TotalSeconds, size.Width, size.Height, 0f);
                 ctx.UpdateSubresource(ref shaderParameters, _parameters);
                 ctx.ClearRenderTargetView(frame.RenderTarget,

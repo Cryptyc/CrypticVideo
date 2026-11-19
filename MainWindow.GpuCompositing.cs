@@ -79,7 +79,9 @@ public partial class MainWindow
 
         // Insert ABOVE software and decode-test visuals but BELOW the
         // transform, mask and colour-key editing overlays.
-        var overlayIndex = viewerSurface.Children.IndexOf(_viewerComparison);
+        var overlayIndex = _viewerComparison is null
+            ? -1
+            : viewerSurface.Children.IndexOf(_viewerComparison);
         viewerSurface.Children.Insert(Math.Max(0, overlayIndex), control);
         _gpuCompositeNotice = new TextBlock
         {
