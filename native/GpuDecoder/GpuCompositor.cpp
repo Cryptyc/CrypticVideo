@@ -40,6 +40,7 @@ const wchar_t* __cdecl cv_gpu_error(void*) noexcept;
 void __cdecl cv_gpu_close(void*) noexcept;
 }
 namespace {
+thread_local std::wstring gOpenFailure;
 constexpr int kPoolSize = 3;
 constexpr int kMaxSources = 4;
 constexpr DWORD kGpuTimeoutMs = 250;
@@ -145,8 +146,8 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float3 over = LayerImage.Sample(LinearSampler,sourceUV).rgb;
     over *= exp2(Grade.y);
     over = (over-.5)*Grade.z+.5;
-    over = lerp(dot(over,float3(.2126,.7152,.0722)).xxx,
-        over, Grade.w);
+    float luma = dot(over,float3(.2126,.7152,.0722));
+    over = lerp(float3(luma,luma,luma),over,Grade.w);
     over = pow(saturate(over), 1.0/max(.01,Grade2.x));
     float alpha = saturate(Grade.x) *
         MaskCoverage(sourceUV) * TransitionCoverage(uv);
@@ -463,8 +464,23 @@ __declspec(dllexport) int __cdecl cv_composite_open(
     try {
         auto context=std::make_unique<Compositor>(paths,count,width,height);
         *result=context.release();
+        gOpenFailure.clear();
         return 0;
-    } catch(...) {return -1;}
+    } catch(const std::exception& ex) {
+        const auto message=ex.what();
+        const int chars=MultiByteToWideChar(CP_UTF8,0,message,-1,nullptr,0);
+        if(chars>0) {
+            gOpenFailure.resize(chars);
+            MultiByteToWideChar(CP_UTF8,0,message,-1,
+                gOpenFailure.data(),chars);
+            if(!gOpenFailure.empty()&&gOpenFailure.back()==L' ')
+                gOpenFailure.pop_back();
+        } else gOpenFailure=L"Native GPU compositor initialization failed.";
+        return -1;
+    } catch(...) {
+        gOpenFailure=L"Unexpected GPU compositor initialization failure.";
+        return -1;
+    }
 }
 __declspec(dllexport) int __cdecl cv_composite_render(
     void* handle,const double* times,const LayerConstants* params,
@@ -481,7 +497,7 @@ __declspec(dllexport) const wchar_t* __cdecl cv_composite_error(
     void* handle) noexcept {
     return handle
         ?reinterpret_cast<Compositor*>(handle)->Error()
-        :L"GPU compositor could not initialise (unsupported GPU or media)";
+        :gOpenFailure.c_str();
 }
 __declspec(dllexport) void* __cdecl cv_composite_shared_handle(
     void* handle,int slot) noexcept {
