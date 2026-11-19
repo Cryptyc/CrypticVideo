@@ -1094,6 +1094,8 @@ public partial class TimelineView : Control
             Add("Zoom to selection", "ZoomSelection");
             Add("Copy selected clips", "Copy");
             Add("Copy attributes from this clip", "CopyAttributes");
+            if (clip.Title is not null)
+                Add("Browse motion graphics templates…", "MotionTemplates");
             // These batch tools skip locked destinations individually, so do
             // not disable them merely because the clicked clip is locked.
             Add("Paste attributes to selected clips…", "PasteAttributes");

@@ -84,6 +84,27 @@ internal static class GraphicOverlayService
         }
     }
 
+    /// <summary>
+    /// Generate a real, small visual preview using the exact same text and
+    /// shape renderer used by exported title PNGs. Thumbnails are kept in
+    /// memory by the browser and never enter the project render cache.
+    /// </summary>
+    public static byte[] RenderTemplateThumbnail(TitleGraphic title)
+    {
+        Validate(title);
+        const int width = 400;
+        const int height = 225;
+        using var surface = SKSurface.Create(new SKImageInfo(
+            width, height, SKColorType.Rgba8888, SKAlphaType.Premul)) ??
+            throw new InvalidOperationException("Could not render a title thumbnail.");
+        surface.Canvas.Scale(width / (float)CanvasWidth, height / (float)CanvasHeight);
+        PaintTitle(surface.Canvas, title, CanvasWidth, CanvasHeight);
+        using var image = surface.Snapshot();
+        using var data = image.Encode(SKEncodedImageFormat.Png, 90) ??
+            throw new InvalidOperationException("Could not encode a title thumbnail.");
+        return data.ToArray();
+    }
+
     private static void PruneOldCache()
     {
         try

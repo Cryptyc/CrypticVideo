@@ -53,6 +53,13 @@ internal sealed class TitleMotionPanel : UserControl
             (t, v) => t with { Tracking = v }, out _tracking));
 
         panel.Children.Add(InspectorUi.SectionTitle("DESIGN TEMPLATES"));
+        var browse = new Button
+        {
+            Content = "Browse animated motion-graphics templates…",
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        browse.Click += (_, _) => _host.BrowseMotionTemplates();
+        panel.Children.Add(browse);
         var builtIns = new StackPanel
         {
             Orientation = Orientation.Horizontal, Spacing = 5

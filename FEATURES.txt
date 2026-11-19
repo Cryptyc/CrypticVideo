@@ -5856,3 +5856,106 @@ snapping.
     source/project resource limits.
 
 No CI, automated build-check workflow or GPU-native renderer changes.
+
+
+## Advanced Motion Graphics Template Browser
+
+A searchable, visual library built on CrypticVideo's existing title and
+motion-graphics renderer. Open via **Edit > Motion Graphics Template Browser…**,
+the **Motion Templates** timeline toolbar button, the **Browse animated
+motion-graphics templates…** control in the title inspector, the right-click
+menu on a title clip or configurable **Ctrl+Alt+Shift+G**.
+
+### Visual library
+- Over 20 built-in animated designs grouped as **Lower Thirds**, **Callouts**,
+  **Captions**, **Overlays** and **Motion Presets** (including slides, pops,
+  pulses, gentle spins and drifts). The existing saved title styles from the
+  original inspector are also presented under **Saved Styles** without
+  altering their file or functionality.
+- Search across template names, categories and descriptions; filter by
+  category or show **favourites** only. Favourite stars are stored in
+  the user profile and persist across sessions, including built-ins.
+- Each tile displays a **real thumbnail**, rendered by Skia using the same
+  typography, colours, shapes and layout renderer as normal title clips.
+  Selecting a tile shows a large **looping animated preview** with stored
+  keyframe movement, rotation, zoom and fade. Previews need no FFmpeg process
+  or media decoder and do not alter the current project.
+- Thumbnail bitmaps and the UI timer are disposed when the browser closes.
+
+### Editable parameters and native timeline editing
+- Edit **main title**, **second line**, **font**, **font size**, **text colour**,
+  **panel colour** and first shape/accent colour; set the new title
+  **duration**, destination video track and **0–200% motion strength**.
+- Refresh the animated preview after changes; values are validated to the
+  existing safe title, shape and keyframe ranges.
+- **Insert at playhead** creates a regular editable title clip on an
+  unlocked video track and applies the template's artwork, fades and motion
+  keyframes. **Apply to selected title** changes an existing unlocked title
+  without moving it or changing its duration or unrelated clip effects.
+- All keyframes are rescaled to the chosen clip duration at the sequence
+  frame rate and retain their easing types. Motion-strength adjustments
+  scale movement relative to the rest position.
+- **Motion-only** presets keep the destination title's artwork and apply
+  their animation. Other templates replace the title graphic and
+  transform keys but keep the clip source position and unrelated effects.
+  Changed caption wording clears obsolete word-level caption timing.
+- Each insert/apply is **one undo/redo step**, using the existing edit
+  history and preview refresh pipeline. Titles remain editable through
+  the inspector's typography, shapes, keyframe curves and animation
+  controls and render through the original preview/export compositors.
+
+### Reuse, import/export and safety
+- **Save from selected title** captures a real title clip's current artwork,
+  shape layers, motion keys, fades and base transforms.
+- **Save customised template** captures parameter overrides and retimed/
+  strength-adjusted motion. Both join the local reusable library without
+  changing the source clip.
+- **Import / Export** share standalone versioned **.crypticmotion** JSON
+  recipe files containing artwork and native animation data; imported
+  entries always receive independent IDs. Export is also available for
+  built-in recipes.
+- Local libraries are stored in the CrypticVideo user profile:
+  `motion-templates.json` (up to 100 custom presets, max 512 KiB) and
+  `motion-template-favourites.json`; the original `title-styles.json`
+  remains unchanged.
+- Import validates version, shape counts/geometry/colours, text/fonts,
+  keyframe times/values/easing, duration, fade bounds and collection size.
+  Recipes have **no scripts, external URLs, plugins, media paths or raw
+  FFmpeg filter commands**.
+- Delete is available only on new custom motion templates, never on
+  built-ins or legacy saved title styles. Existing project clips are
+  unaffected by library edits/deletes.
+
+### Manual Windows validation (no CI)
+1. Browse all categories, search for a phrase, show favourites only.
+   Mark a built-in as favourite, close and reopen; favourite persists.
+2. Confirm that each thumbnail matches the selected design and that the
+   large preview animates position/zoom/rotation/fades in a loop.
+3. Edit text, second line, size, font, text/panel/shape colours, strength
+   and duration. Refresh the preview; ensure invalid inputs produce an
+   error without altering project media.
+4. Insert each major category at playhead on an unlocked video track.
+   Inspect source text, shapes and transform curves; play and export to
+   ensure the native title renderer matches preview.
+5. Apply a design to an existing title. Confirm it keeps track/timing and
+   unrelated effects. Apply a motion-only preset and confirm original
+   artwork stays intact. Undo/redo once.
+6. Try a locked track and an audio-only selected clip. Insertion/application
+   must be rejected without partial changes.
+7. Save a customised version of a built-in, close and reopen. Verify
+   typography, shapes, keyframes, easing and duration persist.
+8. Save a template from an existing timeline title with custom shapes,
+   animations and fades; insert it elsewhere and compare output.
+9. Export a built-in/custom recipe, re-import it, and verify new identity
+   and matching appearance. Try corrupt JSON, unknown version, invalid
+   colours, too many shapes/keys and oversized files; import must fail.
+10. Confirm legacy saved title styles appear in the browser and continue
+    working in their old inspector drop-down. The new browser cannot delete
+    those styles.
+11. Reopen/save the project and verify inserted/applied titles work on
+    playback and file export, including a portrait sequence.
+12. Open and close the browser repeatedly with many templates and
+    inspect memory use; previews should not retain orphaned bitmaps/timers.
+
+No CI, automated build checks, project schema migration, cloud dependency
+or GPU-native renderer changes.

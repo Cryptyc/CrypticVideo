@@ -21,6 +21,7 @@ internal static class EditingShortcuts
         new Command("Paste", "Paste clips", "Ctrl+V"),
         new Command("CopyAttributes", "Copy clip attributes", "Ctrl+Shift+C"),
         new Command("MatchColours", "Automatically match clip colours", "Ctrl+Alt+Shift+C"),
+        new Command("MotionTemplates", "Browse motion graphics templates", "Ctrl+Alt+Shift+G"),
         new Command("BeatEditor", "Music beat detection and montage editing", "Ctrl+Alt+Shift+B"),
         new Command("BeatSnap", "Toggle snap-to-beat", "Alt+B"),
         new Command("PasteAttributes", "Paste selected clip attributes", "Ctrl+Shift+V"),

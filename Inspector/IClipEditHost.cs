@@ -37,6 +37,9 @@ internal interface IClipEditHost
     /// <summary>Re-read every inspector section from the model.</summary>
     void RefreshInspector();
 
+    /// <summary>Open the searchable motion-graphics template browser.</summary>
+    void BrowseMotionTemplates();
+
     void SetStatus(string message);
     void SeekTo(double seconds);
     void PausePlayback();
