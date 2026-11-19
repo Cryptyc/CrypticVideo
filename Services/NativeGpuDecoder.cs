@@ -47,7 +47,7 @@ internal sealed class NativeGpuDecoder : IDisposable
         // For this opt-in path avoid potentially unbounded NAS/UNC stalls;
         // the existing FFmpeg subprocess has cancellable I/O and remains
         // the supported renderer for remote media.
-        if (path.StartsWith(@"\", StringComparison.Ordinal))
+        if (path.StartsWith(@"\\", StringComparison.Ordinal))
             throw new NotSupportedException(
                 "Use the existing FFmpeg compositor for network-share sources.");
         if (!File.Exists(path) || width < 2 || height < 2 ||
