@@ -1,0 +1,485 @@
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>
+/// Backend-neutral, typed execution DAG for an immutable RenderSequence.
+/// Nodes describe *what* must happen and in what order; backend adapters
+/// decide *how* to perform each operation. There are no FFmpeg filter
+/// expressions, CUDA commands or D3D11 handles in this model.
+/// </summary>
+internal enum RenderStream { Video, Audio }
+
+internal enum RenderPixelFormat
+{
+    Unknown, Rgba8, Yuva444P10, Yuv420P8, Yuv420P10
+}
+
+internal enum RenderStage
+{
+    VideoCanvas, VideoInput, VideoTimeRemap, VideoInputColour, VideoFit,
+    VideoEffects, VideoKey, VideoMask, VideoTransform, VideoTransition,
+    VideoComposite, VideoAdjustment, VideoOutputColour, VideoOutput,
+    AudioInput, AudioTimeRemap, AudioEffects, AudioPlacement,
+    AudioTrackMix, AudioTrackEffects, AudioSidechainDucking, AudioMasterMix,
+    AudioSilence, AudioOutput
+}
+
+internal sealed record RenderStreamFormat(
+    RenderStream Stream, RenderPixelFormat PixelFormat = RenderPixelFormat.Unknown,
+    VideoColourSpace? ColourSpace = null, int Width = 0, int Height = 0,
+    int SampleRate = 0, int Channels = 0)
+{
+    public static RenderStreamFormat Video(VideoColourSpace colour,
+        RenderPixelFormat pixels, int width = 0, int height = 0) =>
+        new(RenderStream.Video, pixels, colour, width, height);
+
+    public static RenderStreamFormat Audio() =>
+        new(RenderStream.Audio, SampleRate: 48000, Channels: 2);
+}
+
+/// <summary>Typed payloads, rather than backend-specific filter strings.</summary>
+internal abstract record RenderOperation;
+internal sealed record RenderSourceOperation(RenderClip Clip, int? PhysicalInput,
+    bool Nested) : RenderOperation;
+internal sealed record RenderClipOperation(RenderClip Clip) : RenderOperation;
+internal sealed record RenderSequenceOperation(RenderSequence Sequence)
+    : RenderOperation;
+internal sealed record RenderTrackOperation(int TrackIndex,
+    TimelineTrack? VideoTrack, AudioTrackSettings? AudioTrack)
+    : RenderOperation;
+internal sealed record RenderOutputOperation(
+    VideoColourSpace ColourSpace, bool IsNested, bool PadAudio)
+    : RenderOperation;
+
+internal sealed record RenderGraphNode(string Id, RenderStage Stage,
+    RenderStreamFormat Format, IReadOnlyList<string> Inputs,
+    RenderOperation Operation);
+
+/// <summary>Immutable plan plus original immutable snapshot for compatibility
+/// adapters. SourceInputs follow the exact FFmpeg numeric-input ordering,
+/// even for muted or nested branches omitted from active output paths.</summary>
+internal sealed class RenderExecutionGraph
+{
+    public RenderSequence Snapshot { get; }
+    public RenderGraphRequest Request { get; }
+    public IReadOnlyList<RenderGraphNode> Nodes { get; }
+    public IReadOnlyList<RenderClip> SourceInputs { get; }
+    public string? VideoOutput { get; }
+    public string? AudioOutput { get; }
+
+    internal RenderExecutionGraph(RenderSequence snapshot, RenderGraphRequest request,
+        IReadOnlyList<RenderGraphNode> nodes, IReadOnlyList<RenderClip> inputs,
+        string? videoOutput, string? audioOutput)
+    {
+        Snapshot = snapshot;
+        Request = request;
+        Nodes = Array.AsReadOnly(nodes.ToArray());
+        SourceInputs = Array.AsReadOnly(inputs.ToArray());
+        VideoOutput = videoOutput;
+        AudioOutput = audioOutput;
+        Validate();
+    }
+
+    public RenderGraphNode Find(string id) =>
+        Nodes.First(node => node.Id == id);
+
+    /// <summary>
+    /// Validate in topological order. Every edge must reference an earlier
+    /// node and carry the same media stream; output nodes must be terminal.
+    /// This catches source/output leakage across video and audio graphs.
+    /// </summary>
+    public void Validate()
+    {
+        var seen = new Dictionary<string, RenderGraphNode>(StringComparer.Ordinal);
+        foreach (var node in Nodes)
+        {
+            if (string.IsNullOrWhiteSpace(node.Id) || !seen.TryAdd(node.Id, node))
+                throw new InvalidOperationException(
+                    "Render graph contains a duplicate or empty node ID.");
+            if (node.Inputs.Count != node.Inputs.Distinct(StringComparer.Ordinal).Count())
+                throw new InvalidOperationException(
+                    "Render graph contains duplicate node dependencies: " + node.Id);
+            foreach (var dependency in node.Inputs)
+            {
+                if (!seen.TryGetValue(dependency, out var upstream))
+                    throw new InvalidOperationException(
+                        "Render graph input is missing or forward-referenced: " + dependency);
+                if (upstream.Format.Stream != node.Format.Stream)
+                    throw new InvalidOperationException(
+                        "Render graph connected audio and video ports: " + node.Id);
+            }
+            var output = node.Stage is RenderStage.VideoOutput or RenderStage.AudioOutput;
+            if (output && node.Inputs.Count != 1)
+                throw new InvalidOperationException(
+                    "Render graph output must consume exactly one stream.");
+            if (node.Stage is RenderStage.VideoInput or RenderStage.AudioInput)
+            {
+                if (node.Operation is not RenderSourceOperation source)
+                    throw new InvalidOperationException(
+                        "Render graph input has no typed source metadata.");
+                if (!source.Nested &&
+                    (source.PhysicalInput is not int slot ||
+                     slot < 0 || slot >= SourceInputs.Count))
+                    throw new InvalidOperationException(
+                        "Render graph physical source index is out of bounds.");
+                if (source.Nested && node.Inputs.Count != 1 ||
+                    !source.Nested && node.Inputs.Count != 0)
+                    throw new InvalidOperationException(
+                        "Nested/physical input dependencies are inconsistent.");
+            }
+        }
+        if (VideoOutput is not null &&
+            (!seen.TryGetValue(VideoOutput, out var video) ||
+             video.Stage != RenderStage.VideoOutput ||
+             video.Format.Stream != RenderStream.Video))
+            throw new InvalidOperationException("Render graph video output is invalid.");
+        if (AudioOutput is not null &&
+            (!seen.TryGetValue(AudioOutput, out var audio) ||
+             audio.Stage != RenderStage.AudioOutput ||
+             audio.Format.Stream != RenderStream.Audio))
+            throw new InvalidOperationException("Render graph audio output is invalid.");
+        if (Request.IncludeVideo != (VideoOutput is not null))
+            throw new InvalidOperationException("Render graph video output was not produced.");
+        if (Request.IncludeAudio && Request.PadAudio && AudioOutput is null)
+            throw new InvalidOperationException("Padded render graph lacks an audio output.");
+    }
+}
+
+internal sealed record RenderGraphRequest(
+    int Width, int Height, VideoColourSpace OutputColour,
+    bool SdrPreview = false, bool IncludeVideo = true,
+    bool IncludeAudio = true, bool PadAudio = false)
+{
+    public static RenderGraphRequest From(ExportSettings settings,
+        bool includeVideo, bool includeAudio, bool padAudio) =>
+        new(settings.Width, settings.Height, settings.OutputColour,
+            settings.SdrPreview, includeVideo, includeAudio, padAudio);
+}
+
+/// <summary>
+/// Deterministically lowers the existing RenderSequence snapshot into a
+/// backend-neutral DAG. Sequence paths and clip indices are stable across
+/// compilation; there are no random or mutable editor-specific identifiers.
+/// Operations remain explicit even if currently no-ops (future D3D11 passes).
+/// </summary>
+internal static class RenderExecutionGraphBuilder
+{
+    private const int MaximumDepth = 32;
+    private const int MaximumNodes = 8192;
+
+    public static RenderExecutionGraph Build(RenderSequence sequence,
+        RenderGraphRequest request)
+    {
+        if (request.Width <= 0 || request.Height <= 0 ||
+            !Enum.IsDefined(request.OutputColour) ||
+            !double.IsFinite(sequence.DurationSeconds) ||
+            sequence.DurationSeconds <= 0)
+            throw new ArgumentException("Render graph has invalid output dimensions or timing.");
+
+        using var timing = RendererProfiler.Measure("Typed execution graph build");
+        return new Builder(sequence, request).Build();
+    }
+
+    private sealed class Builder
+    {
+        private readonly RenderSequence _root;
+        private readonly RenderGraphRequest _request;
+        private readonly List<RenderGraphNode> _nodes = new();
+        private readonly Dictionary<string, int> _sourceSlots =
+            new(StringComparer.Ordinal);
+        private readonly List<RenderClip> _sourceClips = new();
+        private readonly HashSet<RenderSequence> _visiting =
+            new(ReferenceEqualityComparer.Instance);
+        private int _nextSlot;
+
+        public Builder(RenderSequence root, RenderGraphRequest request)
+        {
+            _root = root;
+            _request = request;
+            IndexInputs(root, "root/", 0);
+        }
+
+        public RenderExecutionGraph Build()
+        {
+            var (video, audio) = Visit(_root, "root/",
+                _request.IncludeVideo, _request.IncludeAudio, 0);
+            // This is the ordering contract used by FFmpeg's CLI inputs
+            // and nested pad renumbering. A mismatch must fail loudly.
+            var legacy = TimelineNestedGraph.LeafInputs(_root);
+            if (legacy.Count != _sourceClips.Count ||
+                legacy.Where((clip, index) =>
+                    !ReferenceEquals(clip, _sourceClips[index])).Any())
+                throw new InvalidOperationException(
+                    "Typed source ordering differs from the FFmpeg input planner.");
+            return new RenderExecutionGraph(_root, _request,
+                _nodes, _sourceClips, video, audio);
+        }
+
+        private void IndexInputs(RenderSequence sequence, string prefix, int depth)
+        {
+            if (depth > MaximumDepth || !_visiting.Add(sequence))
+                throw new InvalidOperationException(
+                    "Nested render graph cycle or excessive depth.");
+            try
+            {
+                for (var i = 0; i < sequence.Clips.Count; i++)
+                {
+                    var clip = sequence.Clips[i];
+                    if (clip.NestedSequence is not null)
+                        IndexInputs(clip.NestedSequence, prefix + "c" + i + "/",
+                            depth + 1);
+                    else if (!clip.IsAdjustmentLayer)
+                    {
+                        _sourceSlots.Add(prefix + "c" + i, _nextSlot++);
+                        _sourceClips.Add(clip);
+                    }
+                }
+            }
+            finally { _visiting.Remove(sequence); }
+        }
+
+        private RenderGraphNode Add(string id, RenderStage stage,
+            RenderStreamFormat format, RenderOperation operation,
+            params string[] inputs)
+        {
+            if (_nodes.Count >= MaximumNodes)
+                throw new InvalidOperationException(
+                    "Render graph exceeded its bounded node limit.");
+            var node = new RenderGraphNode(id, stage, format,
+                Array.AsReadOnly(inputs), operation);
+            _nodes.Add(node);
+            return node;
+        }
+
+        private (string? Video, string? Audio) Visit(RenderSequence sequence,
+            string prefix, bool videoEnabled, bool audioEnabled, int depth)
+        {
+            if (depth > MaximumDepth || !_visiting.Add(sequence))
+                throw new InvalidOperationException(
+                    "Nested render graph cycle or excessive depth.");
+            try
+            {
+                var working = sequence.ColourSettings?.WorkingSpace ??
+                    VideoColourSpace.Rec709;
+                var intermediateFormat = RenderStreamFormat.Video(working,
+                    VideoColourManagement.Hdr(working)
+                        ? RenderPixelFormat.Yuva444P10 : RenderPixelFormat.Rgba8);
+                var audioFormat = RenderStreamFormat.Audio();
+                var child = new Dictionary<int, (string? Video, string? Audio)>();
+                var audioIndices = AudioUses(sequence).ToHashSet();
+                // Emit nested children before parent consumers. A nested
+                // sequence remains an isolated render/composition subtree.
+                for (var i = 0; i < sequence.Clips.Count; i++)
+                {
+                    var clip = sequence.Clips[i];
+                    if (clip.NestedSequence is null) continue;
+                    var neededVideo = videoEnabled && !clip.IsAudio &&
+                        IsVisible(sequence, clip);
+                    var neededAudio = audioEnabled && audioIndices.Contains(i);
+                    if (neededVideo || neededAudio)
+                        child[i] = Visit(clip.NestedSequence,
+                            prefix + "c" + i + "/", neededVideo, neededAudio, depth + 1);
+                }
+
+                string? videoOut = null;
+                if (videoEnabled)
+                {
+                    var (w, h) = sequence.Settings.FitWithin(
+                        _request.Width, _request.Height);
+                    var baseNode = Add(prefix + "canvas", RenderStage.VideoCanvas,
+                        RenderStreamFormat.Video(working,
+                            intermediateFormat.PixelFormat, w, h),
+                        new RenderSequenceOperation(sequence));
+                    var previous = baseNode.Id;
+                    // Exact compositing order from BuildPlainFilterGraph.
+                    var ordered = sequence.Clips.Select((clip, i) => (clip, i))
+                        .Where(item => !item.clip.IsAudio &&
+                            IsVisible(sequence, item.clip))
+                        .OrderByDescending(item => item.clip.TrackIndex)
+                        .ThenBy(item => item.clip.IsAdjustmentLayer ? 1 : 0)
+                        .ThenBy(item => item.clip.Start)
+                        .ThenBy(item => item.i);
+                    foreach (var (clip, index) in ordered)
+                    {
+                        var key = prefix + "c" + index + "/";
+                        if (clip.IsAdjustmentLayer)
+                        {
+                            previous = Add(key + "adjust", RenderStage.VideoAdjustment,
+                                intermediateFormat, new RenderClipOperation(clip),
+                                previous).Id;
+                            continue;
+                        }
+                        var nested = clip.NestedSequence is not null;
+                        var input = Add(key + "video", RenderStage.VideoInput,
+                            RenderStreamFormat.Video(
+                                nested ? working :
+                                    clip.ColourInfo?.Profile ?? VideoColourSpace.Rec709,
+                                RenderPixelFormat.Unknown),
+                            new RenderSourceOperation(clip,
+                                nested ? null : _sourceSlots[prefix + "c" + index],
+                                nested),
+                            nested ? Required(child[index].Video, "nested video") :
+                                Array.Empty<string>());
+                        var current = input.Id;
+                        current = Add(key + "time", RenderStage.VideoTimeRemap,
+                            input.Format, new RenderClipOperation(clip), current).Id;
+                        current = Add(key + "colour", RenderStage.VideoInputColour,
+                            intermediateFormat, new RenderClipOperation(clip), current).Id;
+                        current = Add(key + "fit", RenderStage.VideoFit,
+                            intermediateFormat, new RenderClipOperation(clip), current).Id;
+                        // Effects-mask application is part of this operation;
+                        // effects, keying and visibility masks remain ordered.
+                        current = Add(key + "effects", RenderStage.VideoEffects,
+                            intermediateFormat, new RenderClipOperation(clip), current).Id;
+                        current = Add(key + "key", RenderStage.VideoKey,
+                            intermediateFormat, new RenderClipOperation(clip), current).Id;
+                        current = Add(key + "mask", RenderStage.VideoMask,
+                            intermediateFormat, new RenderClipOperation(clip), current).Id;
+                        current = Add(key + "transform", RenderStage.VideoTransform,
+                            intermediateFormat, new RenderClipOperation(clip), current).Id;
+                        current = Add(key + "transition", RenderStage.VideoTransition,
+                            intermediateFormat, new RenderClipOperation(clip), current).Id;
+                        var track = sequence.Tracks is { } tracks &&
+                            clip.TrackIndex >= 0 && clip.TrackIndex < tracks.Count
+                            ? tracks[clip.TrackIndex] : null;
+                        previous = Add(key + "overlay", RenderStage.VideoComposite,
+                            intermediateFormat,
+                            new RenderTrackOperation(clip.TrackIndex, track, null),
+                            previous, current).Id;
+                    }
+                    var nestedOutput = prefix != "root/";
+                    var outputProfile = nestedOutput ? working :
+                        _request.SdrPreview ? VideoColourSpace.Rec709 :
+                            _request.OutputColour;
+                    var colourFormat = RenderStreamFormat.Video(outputProfile,
+                        VideoColourManagement.Hdr(outputProfile)
+                            ? RenderPixelFormat.Yuv420P10 : RenderPixelFormat.Yuv420P8,
+                        nestedOutput ? w : _request.Width,
+                        nestedOutput ? h : _request.Height);
+                    previous = Add(prefix + "colour-out", RenderStage.VideoOutputColour,
+                        colourFormat, new RenderOutputOperation(
+                            outputProfile, nestedOutput, false), previous).Id;
+                    videoOut = Add(prefix + "vout", RenderStage.VideoOutput,
+                        colourFormat, new RenderOutputOperation(
+                            outputProfile, nestedOutput, false), previous).Id;
+                }
+
+                string? audioOut = null;
+                if (audioEnabled)
+                {
+                    var strips = sequence.AudioTracks;
+                    AudioTrackSettings Strip(int index) =>
+                        strips is { } tracks && index >= 0 && index < tracks.Count
+                            ? tracks[index] : new AudioTrackSettings();
+                    var groups = new SortedDictionary<int, List<string>>();
+                    foreach (var index in audioIndices)
+                    {
+                        var clip = sequence.Clips[index];
+                        var key = prefix + "c" + index + "/";
+                        var nested = clip.NestedSequence is not null;
+                        var current = Add(key + "audio", RenderStage.AudioInput,
+                            audioFormat, new RenderSourceOperation(clip,
+                                nested ? null : _sourceSlots[prefix + "c" + index],
+                                nested),
+                            nested ? Required(child[index].Audio, "nested audio") :
+                                Array.Empty<string>()).Id;
+                        current = Add(key + "audio-time", RenderStage.AudioTimeRemap,
+                            audioFormat, new RenderClipOperation(clip), current).Id;
+                        current = Add(key + "audio-fx", RenderStage.AudioEffects,
+                            audioFormat, new RenderClipOperation(clip), current).Id;
+                        current = Add(key + "audio-place", RenderStage.AudioPlacement,
+                            audioFormat, new RenderClipOperation(clip), current).Id;
+                        if (!groups.TryGetValue(clip.TrackIndex, out var members))
+                        {
+                            members = new List<string>();
+                            groups.Add(clip.TrackIndex, members);
+                        }
+                        members.Add(current);
+                    }
+                    var buses = new SortedDictionary<int, string>();
+                    foreach (var group in groups)
+                    {
+                        var mix = Add(prefix + "track" + group.Key + "/mix",
+                            RenderStage.AudioTrackMix, audioFormat,
+                            new RenderTrackOperation(group.Key, null, Strip(group.Key)),
+                            group.Value.ToArray());
+                        buses.Add(group.Key, Add(prefix + "track" + group.Key + "/fx",
+                            RenderStage.AudioTrackEffects, audioFormat,
+                            new RenderTrackOperation(group.Key, null, Strip(group.Key)),
+                            mix.Id).Id);
+                    }
+                    // Preserve existing sidechain choice: first enabled
+                    // music bus, last other audible audio bus.
+                    var audioStart = sequence.Tracks?.Count(t =>
+                        t.Kind == TimelineTrackKind.Video) ?? 3;
+                    var duck = Enumerable.Range(audioStart,
+                            Math.Max(0, (strips?.Count ?? 5) - audioStart))
+                        .FirstOrDefault(i => Strip(i).DuckingEnabled &&
+                            buses.ContainsKey(i), -1);
+                    if (duck >= 0)
+                    {
+                        var detector = Enumerable.Range(audioStart,
+                                Math.Max(0, (strips?.Count ?? 5) - audioStart))
+                            .Where(i => i != duck && buses.ContainsKey(i))
+                            .LastOrDefault(-1);
+                        if (detector >= 0)
+                            buses[duck] = Add(prefix + "duck" + duck,
+                                RenderStage.AudioSidechainDucking, audioFormat,
+                                new RenderTrackOperation(duck, null, Strip(duck)),
+                                buses[duck], buses[detector]).Id;
+                    }
+                    if (buses.Count > 0 || _request.PadAudio ||
+                        TimelineRenderService.HasAudio(sequence))
+                    {
+                        var mixed = buses.Count == 0
+                            ? Add(prefix + "silence", RenderStage.AudioSilence,
+                                audioFormat, new RenderSequenceOperation(sequence)).Id
+                            : Add(prefix + "master", RenderStage.AudioMasterMix,
+                                audioFormat, new RenderSequenceOperation(sequence),
+                                buses.Values.ToArray()).Id;
+                        audioOut = Add(prefix + "aout", RenderStage.AudioOutput,
+                            audioFormat, new RenderOutputOperation(working,
+                                prefix != "root/", _request.PadAudio),
+                            mixed).Id;
+                    }
+                }
+                return (videoOut, audioOut);
+            }
+            finally { _visiting.Remove(sequence); }
+        }
+
+        private static string[] Required(string? id, string name) =>
+            id is not null ? new[] { id } :
+                throw new InvalidOperationException(
+                    "The nested sequence did not produce its " + name + " port.");
+
+        private static bool IsVisible(RenderSequence sequence, RenderClip clip) =>
+            sequence.Tracks is null || clip.TrackIndex < 0 ||
+            clip.TrackIndex >= sequence.Tracks.Count ||
+            sequence.Tracks[clip.TrackIndex].Visible;
+
+        private static IEnumerable<int> AudioUses(RenderSequence sequence)
+        {
+            AudioTrackSettings Strip(int index) =>
+                sequence.AudioTracks is { } tracks &&
+                index >= 0 && index < tracks.Count
+                    ? tracks[index] : new AudioTrackSettings();
+            var solo = Enumerable.Range(0, sequence.AudioTracks?.Count ?? 5)
+                .Any(i => Strip(i).Solo);
+            for (var i = 0; i < sequence.Clips.Count; i++)
+            {
+                var clip = sequence.Clips[i];
+                if (!clip.HasAudio || Strip(clip.TrackIndex).Mute ||
+                    (solo && !Strip(clip.TrackIndex).Solo))
+                    continue;
+                // Linked A1/A2 clips override embedded V1/V2/V3 audio.
+                if (!clip.IsAudio && !string.IsNullOrEmpty(clip.LinkGroupId) &&
+                    sequence.Clips.Any(other => other.IsAudio &&
+                        other.LinkGroupId == clip.LinkGroupId))
+                    continue;
+                yield return i;
+            }
+        }
+    }
+}
