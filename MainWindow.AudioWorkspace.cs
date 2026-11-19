@@ -235,6 +235,21 @@ public partial class MainWindow
             }
         });
         var body = new StackPanel { Spacing = 11, Margin = new Thickness(11) };
+        body.Children.Add(SectionTitle("MUSIC BEATS & RHYTHM"));
+        var beatTool = new Button
+        {
+            Content = "Analyse music / edit to beats…",
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        beatTool.Click += BeatEditor_Click;
+        body.Children.Add(beatTool);
+        body.Children.Add(new TextBlock
+        {
+            Text = "Detect beats, estimated downbeats and tempo changes. " +
+                "Show timeline guides, snap to rhythm and cut video montages.",
+            Foreground = Brush.Parse("#AFC1D8"),
+            TextWrapping = TextWrapping.Wrap, FontSize = 10
+        });
         body.Children.Add(SectionTitle("24-BAND AUDIO SPECTRUM"));
         _audioSpectrum = new AudioSpectrumView();
         body.Children.Add(_audioSpectrum);
