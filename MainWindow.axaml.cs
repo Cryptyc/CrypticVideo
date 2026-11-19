@@ -254,6 +254,8 @@ public partial class MainWindow : Window
             // set, so its Closed handler won't attempt to redock UI during
             // application teardown.
             _timelineWindow?.Close();
+            _beatCancellation?.Cancel();
+            _beatWindow?.Close();
             _colourMatchCancellation?.Cancel();
             _colourMatchWindow?.Close();
             _effectPresetsWindow?.Close();
