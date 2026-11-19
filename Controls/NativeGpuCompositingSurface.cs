@@ -1,0 +1,344 @@
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.LogicalTree;
+using Avalonia.Platform;
+using Avalonia.Rendering.Composition;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using CrypticVideo.Services;
+
+namespace CrypticVideo.Controls;
+
+/// <summary>
+/// Phase 4 multi-layer GPU compositor: persistent D3D11VA sources, HLSL
+/// compositing passes, and Avalonia keyed-mutex GPU texture presentation.
+/// The CPU FFmpeg preview remains underneath for instant safe fallback.
+/// </summary>
+internal sealed class NativeGpuCompositingSurface : Control
+{
+    private const int PoolSize = NativeGpuCompositor.MaximumSurfaces;
+    private readonly Task?[] _pending = new Task?[PoolSize];
+    private readonly ICompositionImportedGpuImage?[] _imported =
+        new ICompositionImportedGpuImage?[PoolSize];
+    private readonly DispatcherTimer _resize = new()
+        { Interval = TimeSpan.FromMilliseconds(300) };
+    private CompositionDrawingSurface? _surface;
+    private CompositionSurfaceVisual? _visual;
+    private ICompositionGpuInterop? _interop;
+    private NativeGpuCompositor? _compositor;
+    private GpuCompositePlan? _plan;
+    private Task _worker = Task.CompletedTask;
+    private Task _teardown = Task.CompletedTask;
+    private PixelSize _size;
+    private int _generation;
+    private int _nextSlot;
+    private int _lastPresentedSlot = -1;
+    private int _busyCount;
+    private bool _ready;
+    private bool _rendering;
+    private long _frames;
+
+    public event Action<string>? Ready;
+    public event Action<string>? Failed;
+    public event Action<double, int, long>? FrameSubmitted;
+    public bool IsReady => _ready;
+
+    public NativeGpuCompositingSurface()
+    {
+        IsVisible = false;
+        IsHitTestVisible = false;
+        _resize.Tick += async (_, _) =>
+        {
+            _resize.Stop();
+            var plan = _plan;
+            if (!_ready || plan is null) return;
+            try
+            {
+                await StopAsync();
+                await StartAsync(plan);
+            }
+            catch (Exception ex)
+            {
+                Fail("GPU compositor resize recovery failed: " + ex.Message);
+            }
+        };
+    }
+
+    private PixelSize TargetSize()
+    {
+        var scaling = this.GetVisualRoot()?.RenderScaling ?? 1;
+        var original = PixelSize.FromSize(Bounds.Size, scaling);
+        static int Even(int value, int maximum) =>
+            Math.Max(2, Math.Min(maximum, value & ~1));
+        return new PixelSize(Even(original.Width, 1920),
+            Even(original.Height, 1080));
+    }
+
+    public async Task<bool> StartAsync(GpuCompositePlan plan)
+    {
+        await _teardown;
+        if (_ready) return true;
+        if (!OperatingSystem.IsWindows() || !NativeGpuDecoder.IsInstalled)
+        {
+            Unsupported("Native GPU compositor requires the optional Windows " +
+                "FFmpeg 9 shared-library bridge. Build with " +
+                "-p:BuildNativeGpuDecoder=true.");
+            return false;
+        }
+        if (this.GetVisualRoot() is null)
+        {
+            Unsupported("Native GPU compositor must be attached to a viewer.");
+            return false;
+        }
+
+        var generation = ++_generation;
+        _size = TargetSize();
+        _plan = plan;
+        IsVisible = true;
+        NativeGpuCompositor? created = null;
+        try
+        {
+            var self = ElementComposition.GetElementVisual(this) ??
+                throw new NotSupportedException("Avalonia composition backend unavailable.");
+            var engine = self.Compositor;
+            var interop = await engine.TryGetCompositionGpuInterop();
+            if (interop is null ||
+                !interop.SupportedImageHandleTypes.Contains(
+                    KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureGlobalSharedHandle))
+                throw new NotSupportedException(
+                    "The selected Avalonia graphics backend cannot import D3D11 shared textures.");
+            if (generation != _generation || this.GetVisualRoot() is null)
+                return false;
+
+            var size = _size;
+            created = await Task.Run(() =>
+                NativeGpuCompositor.Open(plan, size.Width, size.Height));
+            if (generation != _generation || this.GetVisualRoot() is null)
+                return false;
+
+            _compositor = created;
+            created = null;
+            _surface = engine.CreateDrawingSurface();
+            _visual = engine.CreateSurfaceVisual();
+            _visual.Surface = _surface;
+            _visual.Size = new Vector(Bounds.Width, Bounds.Height);
+            _interop = interop;
+            ElementComposition.SetElementChildVisual(this, _visual);
+            _ready = true;
+            _rendering = false;
+            _nextSlot = 0;
+            _lastPresentedSlot = -1;
+            _busyCount = 0;
+            _frames = 0;
+            Ready?.Invoke("HLSL native GPU composition · " + plan.Layers.Count +
+                " source(s) · " + size.Width + "×" + size.Height +
+                " · three output textures");
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Fail("Native GPU compositor unavailable: " + ex.Message);
+            return false;
+        }
+        finally { created?.Dispose(); }
+    }
+
+    private void Unsupported(string message)
+    {
+        RendererProfiler.Fallback();
+        Failed?.Invoke(message);
+    }
+
+    /// <summary>
+    /// Called on UI presentation callbacks already locked to the audio
+    /// device. Evaluates immutable keyframes now, then does GPU work on a
+    /// background worker. No decode queue can grow beyond one pending frame.
+    /// </summary>
+    public void RequestTime(double timelineTime)
+    {
+        var plan = _plan;
+        var compositor = _compositor;
+        if (!_ready || _rendering || plan is null || compositor is null ||
+            !double.IsFinite(timelineTime) || timelineTime < 0)
+            return;
+        for (var count = 0; count < PoolSize; count++)
+        {
+            var slot = (_nextSlot + count) % PoolSize;
+            var pending = _pending[slot];
+            if (pending is { IsFaulted: true } ||
+                pending is { IsCanceled: true } ||
+                _imported[slot]?.IsLost == true)
+            {
+                Fail("Avalonia lost a native GPU compositing texture.");
+                return;
+            }
+            if (slot == _lastPresentedSlot ||
+                pending is not null && !pending.IsCompletedSuccessfully)
+                continue;
+
+            var (times, parameters) = plan.Evaluate(timelineTime);
+            _nextSlot = (slot + 1) % PoolSize;
+            _rendering = true;
+            _worker = RenderAndPresentAsync(compositor, _generation,
+                timelineTime, slot, times, parameters);
+            return;
+        }
+        // All output slots are busy. Drop this native frame, not the
+        // audio clock, FFmpeg playback, or the GPU pool memory bound.
+    }
+
+    private async Task RenderAndPresentAsync(NativeGpuCompositor renderer,
+        int generation, double timelineTime, int slot,
+        double[] times, GpuLayerConstants[] parameters)
+    {
+        try
+        {
+            using var timer = RendererProfiler.Measure(
+                "Native HLSL composition + D3D11VA conversion wall");
+            var result = await Task.Run(() =>
+            {
+                var status = renderer.Render(times, parameters, slot,
+                    out var activeLayers);
+                return (status, activeLayers);
+            });
+            if (generation != _generation || !_ready) return;
+            if (result.status == NativeGpuCompositor.FrameStatus.Busy)
+            {
+                if (++_busyCount >= 24)
+                    throw new TimeoutException(
+                        "Native GPU compositor produced no frame in 24 requests.");
+                return;
+            }
+            _busyCount = 0;
+            if (_surface is null || _interop is null)
+                throw new InvalidOperationException(
+                    "D3D11 drawing surface detached during compositing.");
+
+            if (_imported[slot] is null)
+            {
+                _imported[slot] = _interop.ImportImage(
+                    new PlatformHandle(renderer.SharedHandle(slot),
+                        KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureGlobalSharedHandle),
+                    new PlatformGraphicsExternalImageProperties
+                    {
+                        Width = _size.Width,
+                        Height = _size.Height,
+                        Format = PlatformGraphicsExternalImageFormat.B8G8R8A8UNorm
+                    });
+            }
+            // Native acquires 0 and releases 1 only after every shader pass
+            // completes. Avalonia then acquires 1 and releases 0 on present.
+            _pending[slot] = _surface.UpdateWithKeyedMutexAsync(
+                _imported[slot]!, 1, 0);
+            _lastPresentedSlot = slot;
+            FrameSubmitted?.Invoke(timelineTime, result.activeLayers,
+                ++_frames);
+        }
+        catch (Exception ex)
+        {
+            if (generation == _generation)
+                Fail("D3D11 GPU compositing failed; FFmpeg preview restored: " +
+                    ex.Message);
+        }
+        finally { _rendering = false; }
+    }
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property != BoundsProperty) return;
+        if (_visual is not null)
+            _visual.Size = new Vector(Bounds.Width, Bounds.Height);
+        if (_ready && TargetSize() != _size)
+        {
+            _resize.Stop();
+            _resize.Start();
+        }
+    }
+
+    private void Fail(string reason)
+    {
+        RendererProfiler.Fallback();
+        _ready = false;
+        IsVisible = false;
+        _resize.Stop();
+        Failed?.Invoke(reason);
+        _ = StopAsync();
+    }
+
+    public void SimulateDeviceLoss()
+    {
+        if (_ready) Fail("Simulated HLSL GPU compositor device removal.");
+    }
+
+    public async Task<bool> ResetAsync()
+    {
+        var plan = _plan;
+        await StopAsync();
+        return plan is not null && await StartAsync(plan);
+    }
+
+    public Task StopAsync()
+    {
+        ++_generation;
+        _ready = false;
+        _resize.Stop();
+        IsVisible = false;
+        var previous = _teardown;
+        _teardown = ReleaseAsync(previous);
+        return _teardown;
+    }
+
+    private async Task ReleaseAsync(Task previous)
+    {
+        await previous;
+        try { await _worker; }
+        catch (Exception ex)
+        {
+            DiagnosticsLog.LogIgnored("GPU compositor worker teardown", ex);
+        }
+        if (_visual is not null)
+        {
+            try { ElementComposition.SetElementChildVisual(this, null); }
+            catch (Exception ex)
+            {
+                DiagnosticsLog.LogIgnored("GPU composite visual detach", ex);
+            }
+            _visual = null;
+        }
+        for (var slot = 0; slot < PoolSize; slot++)
+        {
+            if (_pending[slot] is { } pending)
+            {
+                try { await pending; }
+                catch (Exception ex)
+                {
+                    DiagnosticsLog.LogIgnored("GPU compositor present cleanup", ex);
+                }
+                _pending[slot] = null;
+            }
+            if (_imported[slot] is { } image)
+            {
+                try { await image.DisposeAsync(); }
+                catch (Exception ex)
+                {
+                    DiagnosticsLog.LogIgnored("GPU compositor texture release", ex);
+                }
+                _imported[slot] = null;
+            }
+        }
+        _surface?.Dispose();
+        _surface = null;
+        _interop = null;
+        _compositor?.Dispose();
+        _compositor = null;
+        _lastPresentedSlot = -1;
+        _rendering = false;
+    }
+
+    protected override void OnDetachedFromLogicalTree(LogicalTreeAttachmentEventArgs e)
+    {
+        _ = StopAsync();
+        base.OnDetachedFromLogicalTree(e);
+    }
+}
