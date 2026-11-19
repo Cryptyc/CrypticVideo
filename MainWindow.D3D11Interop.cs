@@ -110,6 +110,8 @@ public partial class MainWindow
             {
                 if (_nativeGpuSurface?.IsReady == true)
                     await StopNativeGpuVideoAsync();
+                if (_gpuCompositeSurface?.IsReady == true)
+                    await StopGpuCompositingAsync();
                 await pattern.StartAsync();
             }
         }
@@ -141,6 +143,8 @@ public partial class MainWindow
         {
             if (_nativeGpuSurface?.IsReady == true)
                 await StopNativeGpuVideoAsync();
+            if (_gpuCompositeSurface?.IsReady == true)
+                await StopGpuCompositingAsync();
             var started = await pattern.ResetAsync();
             if (started)
                 SetStatus("D3D11 GPU device and shared texture resources recreated successfully.");

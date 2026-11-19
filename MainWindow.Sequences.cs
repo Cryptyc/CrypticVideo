@@ -63,6 +63,7 @@ public partial class MainWindow
         CommitEdit();
         CloseMulticamMonitor();
         _ = StopNativeGpuVideoAsync();
+        _ = StopGpuCompositingAsync();
         PausePlayback();
         _seekCancellation?.Cancel();
         _effectRefreshCancellation?.Cancel();

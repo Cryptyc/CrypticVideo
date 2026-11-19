@@ -183,6 +183,8 @@ public partial class MainWindow
             else
             {
                 var source = NativeVideoCandidate();
+                if (_gpuCompositeSurface?.IsReady == true)
+                    await StopGpuCompositingAsync();
                 // The older synthetic pattern must not obscure decoded
                 // video or present into the GPU surface simultaneously.
                 if (_d3dInteropPreview?.IsReady == true)

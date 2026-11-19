@@ -108,6 +108,8 @@
               <MenuItem Header="Simulate D3D11 Device Loss" Click="SimulateD3D11Loss_Click"/>
               <MenuItem Header="Reset Native GPU Decoder" Click="ResetNativeGpuDecoder_Click"/>
               <MenuItem Header="Simulate Native GPU Decoder Loss" Click="SimulateNativeGpuLoss_Click"/>
+              <MenuItem Header="Reset GPU HLSL Compositor" Click="ResetGpuCompositor_Click"/>
+              <MenuItem Header="Simulate GPU Compositor Loss" Click="SimulateGpuCompositorLoss_Click"/>
               <MenuItem Header="Clear preview render cache" Click="ClearRenderCache_Click"/>
             </MenuItem>
           </Menu>
