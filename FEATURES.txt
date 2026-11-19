@@ -6059,3 +6059,35 @@ or GPU-native renderer changes.
   not yet eliminate the CPU compositor; that belongs to later phases.
 - Build, architecture, limitations and manual validation:
   docs/GPU_RENDERING_PHASE3.md. No CI or default build checks added.
+
+
+## GPU-Native Rendering Phase 4 — HLSL Compositing
+- Optional GPU FX: Off/On viewer control for supported Rec.709 SDR
+  timelines. Native compositing follows the Phase 2 typed render graph
+  and composes 1–4 GPU-decoded video clips in the correct track order.
+- Hardware D3D11 pixel shaders perform rotation, zoom, position,
+  opacity, Normal/Multiply/Screen/Overlay/Soft Light/Hard Light/Add/
+  Subtract/Difference/Lighten/Darken blending, basic colour grading
+  (exposure/contrast/saturation/gamma/greyscale), one rectangle or
+  ellipse mask, and dissolve/directional wipe transitions.
+- Frame-accurate transform animation uses existing clip keyframes and
+  mask tracking. The native bridge uses six float4 shader constants
+  per layer and HLSL fullscreen-triangle draw passes.
+- Source decoders remain persistent D3D11VA instances with NV12/P010
+  GPU colour conversion. Two GPU ping-pong render targets perform
+  intermediate composites; exactly three keyed DXGI textures form
+  the Avalonia output ring. GPU fences protect source textures from
+  premature decoder reuse; no preview pixel readback.
+- Native HLSL preview is experimental and limited to the supported
+  SDR subset. Advanced transitions, titles/graphics, HDR, nested
+  sequences, adjustment layers, polygon masks, blur, LUTs and
+  complex effect stacks use the existing complete FFmpeg renderer.
+  Existing CPU FFmpeg preview/export and audio still run underneath.
+- Device resets, hardware loss, unsupported format/shader errors,
+  edited projects and resize revert cleanly to software preview.
+  Options menu includes HLSL compositor reset and simulated loss.
+- Phase 0 renderer diagnostics adds Check GPU FX support for typed
+  plan eligibility and fallback explanations.
+- Native HLSL two-layer smoke test added to optional local C++ build.
+  Windows build/testing, supported operations and limitations:
+  docs/GPU_RENDERING_PHASE4.md. No CI/default build checks added.
