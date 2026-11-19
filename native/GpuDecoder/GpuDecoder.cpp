@@ -20,6 +20,7 @@
 #include <array>
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -412,6 +413,13 @@ struct Decoder {
             frame->color_primaries == AVCOL_PRI_BT2020 ||
             frame->colorspace == AVCOL_SPC_BT2020_NCL)
             Fail("HDR PQ/HLG/BT.2020 requires the established colour-managed FFmpeg renderer.");
+        if (frame->colorspace != AVCOL_SPC_UNSPECIFIED &&
+            frame->colorspace != AVCOL_SPC_BT709)
+            Fail("Non-Rec.709 YCbCr requires the established colour-managed FFmpeg renderer.");
+        if (frame->sample_aspect_ratio.num > 0 &&
+            frame->sample_aspect_ratio.den > 0 &&
+            frame->sample_aspect_ratio.num != frame->sample_aspect_ratio.den)
+            Fail("Anamorphic pixel aspect ratio is not supported by the native preview.");
         auto* source = reinterpret_cast<ID3D11Texture2D*>(frame->data[0]);
         const auto arraySlice = static_cast<UINT>(
             reinterpret_cast<uintptr_t>(frame->data[1]));
@@ -482,8 +490,10 @@ struct Decoder {
         double* actualSeconds, int* bits) {
         if (!std::isfinite(seconds) || seconds < 0 || slot >= kOutputs)
             Fail("Invalid native hardware decode request.");
-        if (lastDecodedTime >= 0 && (seconds < lastDecodedTime - 0.035 ||
-            seconds > lastDecodedTime + kSeekingThresholdSeconds)) {
+        if ((lastDecodedTime < 0 && seconds > 0.05) ||
+            (lastDecodedTime >= 0 &&
+                (seconds < lastDecodedTime - 0.035 ||
+                 seconds > lastDecodedTime + kSeekingThresholdSeconds))) {
             const AVRational base = stream->time_base;
             if (base.num <= 0 || base.den <= 0)
                 Fail("Invalid FFmpeg stream timebase.");
