@@ -28,21 +28,21 @@ internal sealed class NativeGpuCompositor : IDisposable
             throw new NotSupportedException(
                 "The optional native FFmpeg 9 D3D11VA library is not installed. " +
                 "Build with -p:BuildNativeGpuDecoder=true on Windows.");
-        if (plan.Layers.Count is < 1 or > GpuCompositePlan.MaximumVideoSources)
+        if (plan.Layers.Count is < 1 or > GpuCompositePlan.MaximumStages)
             throw new ArgumentOutOfRangeException(nameof(plan));
         if (!OperatingSystem.IsWindows() || width < 2 || height < 2 ||
             width > 1920 || height > 1080 || (width & 1) != 0 ||
             (height & 1) != 0)
             throw new NotSupportedException(
                 "Native D3D11 compositing requires Windows and even ≤1920×1080 output.");
-        if (Marshal.SizeOf<GpuLayerConstants>() != 96)
+        if (Marshal.SizeOf<GpuLayerConstants>() != 352)
             throw new InvalidOperationException(
                 "GPU HLSL constant layout does not match the native ABI.");
 
         var api = Api.Current;
-        if (api.Abi() != 4)
+        if (api.Abi() != 5)
             throw new NotSupportedException(
-                "GPU compositor ABI mismatch. Rebuild the native Phase 4 DLL.");
+                "GPU compositor ABI mismatch. Rebuild the native Phase 5 DLL.");
 
         // Explicit UTF-16 argv array. The native API copies no pointer after
         // return; allocate/unwind every string even when an opener fails.
@@ -87,10 +87,10 @@ internal sealed class NativeGpuCompositor : IDisposable
         if (_handle == IntPtr.Zero)
             throw new ObjectDisposedException(nameof(NativeGpuCompositor));
         if (sourceTimes.Length != layers.Length ||
-            sourceTimes.Length is < 1 or > GpuCompositePlan.MaximumVideoSources ||
+            sourceTimes.Length is < 1 or > GpuCompositePlan.MaximumStages ||
             slot is < 0 or >= MaximumSurfaces)
             throw new ArgumentException(
-                "Invalid compositing sources/parameters/output slot.");
+                "Invalid Phase 5 compositing stage count, parameters or output slot.");
         using var times = new PinnedArray<double>(sourceTimes);
         using var constants = new PinnedArray<GpuLayerConstants>(layers);
         var status = _api.Render(_handle, times.Pointer, constants.Pointer,
