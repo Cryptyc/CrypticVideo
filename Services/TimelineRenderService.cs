@@ -890,6 +890,8 @@ internal static class TimelineRenderService
         CancellationToken token, bool cudaCompositing = false,
         bool background = false)
     {
+        using var profiling = RendererProfiler.Measure(
+            cudaCompositing ? "CUDA-assisted export wall" : "FFmpeg export wall");
         var destination = Path.GetFullPath(settings.Destination);
         var outputDirectory = Path.GetDirectoryName(destination)!;
         Directory.CreateDirectory(outputDirectory);
