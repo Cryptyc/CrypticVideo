@@ -373,8 +373,11 @@ internal static class RenderExecutionGraphBuilder
                         strips is { } tracks && index >= 0 && index < tracks.Count
                             ? tracks[index] : new AudioTrackSettings();
                     var groups = new SortedDictionary<int, List<string>>();
-                    foreach (var index in audioIndices)
+                    // Follow immutable clip order; HashSet iteration order
+                    // is not a portable stream-order contract.
+                    for (var index = 0; index < sequence.Clips.Count; index++)
                     {
+                        if (!audioIndices.Contains(index)) continue;
                         var clip = sequence.Clips[index];
                         var key = prefix + "c" + index + "/";
                         var nested = clip.NestedSequence is not null;
