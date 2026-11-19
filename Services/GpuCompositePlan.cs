@@ -137,6 +137,10 @@ internal sealed class GpuCompositePlan
             var stack = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??
                 Array.Empty<StackEffect>();
             if (stack.Length > 4 ||
+                (fx.EffectPreset is ClipEffectPreset.Blur or
+                    ClipEffectPreset.Sharpen &&
+                 stack.Any(e => e.Kind is StackEffectKind.Blur or
+                    StackEffectKind.Sharpen)) ||
                 stack.Skip(1).Any(e => e.Kind is
                     StackEffectKind.Blur or StackEffectKind.Sharpen) ||
                 stack.Any(e => e.Kind is not
