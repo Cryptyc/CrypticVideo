@@ -205,6 +205,7 @@ internal static class RenderingBenchmarkService
         ulong digest = 14695981039346656037;
         var buffer = ArrayPool<byte>.Shared.Rent(FfmpegMediaService.FrameByteCount);
         WindowsGpuCounters.Sample? gpu = null;
+        using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         try
         {
             // GPU counters are optional; the benchmark remains valid without
@@ -215,8 +216,19 @@ internal static class RenderingBenchmarkService
             {
                 token.ThrowIfCancellationRequested();
                 var readStart = Stopwatch.GetTimestamp();
-                await process.StandardOutput.BaseStream.ReadExactlyAsync(
-                    buffer.AsMemory(0, FfmpegMediaService.FrameByteCount), token);
+                readDeadline.CancelAfter(TimeSpan.FromSeconds(30));
+                try
+                {
+                    await process.StandardOutput.BaseStream.ReadExactlyAsync(
+                        buffer.AsMemory(0, FfmpegMediaService.FrameByteCount),
+                        readDeadline.Token);
+                }
+                catch (OperationCanceledException) when (!token.IsCancellationRequested)
+                {
+                    throw new TimeoutException(
+                        "FFmpeg benchmark stalled for 30 seconds on one frame.");
+                }
+                readDeadline.CancelAfter(Timeout.InfiniteTimeSpan);
                 var readMs = Stopwatch.GetElapsedTime(readStart).TotalMilliseconds;
                 times.Add(readMs);
                 if (index == 0)
@@ -278,6 +290,14 @@ internal static class RenderingBenchmarkService
         lines.Add($"Median throughput: {report.MedianFramesPerSecond:0.0} FPS");
         lines.Add($"Median first frame: {report.MedianFirstFrameMs:0.0} ms");
         lines.Add($"Across-run p95 of per-run read p95: {report.P95FrameReadMs:0.0} ms");
+        foreach (var r in report.Runs)
+            lines.Add($"GPU PDH pass {r.Run}: engine activity " +
+                (r.GpuActivityPercent is { } gpu ? gpu.ToString("0.0",
+                    CultureInfo.InvariantCulture) + "%" : "N/A") +
+                " · dedicated process VRAM " +
+                (r.GpuDedicatedBytes is { } gpuBytes
+                    ? (gpuBytes / 1048576.0).ToString("0.0",
+                        CultureInfo.InvariantCulture) + " MiB" : "N/A"));
         lines.Add("GPU kernel execution timing: N/A (no native GPU timestamp instrumentation yet).");
         lines.Add("CPU read timings include filtering and possible hardware download.");
         return string.Join("\n", lines);
