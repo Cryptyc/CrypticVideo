@@ -258,6 +258,7 @@ public partial class MainWindow : Window
             _beatWindow?.Close();
             _colourMatchCancellation?.Cancel();
             _colourMatchWindow?.Close();
+            _motionTemplateWindow?.Close();
             _effectPresetsWindow?.Close();
         _transitionLibraryWindow?.Close();
         _deliveryWindow?.CloseForOwner();
