@@ -107,6 +107,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         CancellationToken token = default)
     {
         if (!Enabled || sequence.DurationSeconds <= 0) return;
+        using var profiling = RendererProfiler.Measure("Cache planning and fingerprinting");
         var fps = sequence.FramesPerSecond;
         var total = TotalFrames(sequence);
         var center = Math.Clamp((int)Math.Floor(playhead * fps / SegmentFrames),
@@ -396,6 +397,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
     private async Task RenderSegmentAsync(Segment segment, long version,
         CancellationToken token)
     {
+        using var profiling = RendererProfiler.Measure("Background cache tile render");
         Directory.CreateDirectory(_folder);
         var temp = Path.Combine(_folder,
             segment.Key + "." + Guid.NewGuid().ToString("N") + ".partial.mkv");
