@@ -106,8 +106,7 @@ internal sealed class GpuCompositePlan
                     clip.VideoTransition == VideoTransitionKind.FadeThroughBlack) ||
                 (adjustment && clip.VideoTransition is not
                     (VideoTransitionKind.None or VideoTransitionKind.Dissolve)) ||
-                fx.EffectPreset is ClipEffectPreset.Sharpen && clip.IsAdjustmentLayer &&
-                    fx.EffectsAreMasked())
+                (clip.IsAdjustmentLayer && !adjustment))
                 throw new NotSupportedException(
                     "This timeline contains video effects not safely executable " +
                     "by the Phase 5 HLSL backend. Use explicit FFmpeg preparation.");
@@ -137,7 +136,10 @@ internal sealed class GpuCompositePlan
 
             var stack = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??
                 Array.Empty<StackEffect>();
-            if (stack.Length > 4 || stack.Any(e => e.Kind is not
+            if (stack.Length > 4 ||
+                stack.Skip(1).Any(e => e.Kind is
+                    StackEffectKind.Blur or StackEffectKind.Sharpen) ||
+                stack.Any(e => e.Kind is not
                 (StackEffectKind.Grayscale or StackEffectKind.Sepia or
                  StackEffectKind.Blur or StackEffectKind.Sharpen or
                  StackEffectKind.Exposure or StackEffectKind.Contrast or
