@@ -563,6 +563,9 @@ public partial class MainWindow : Window
         _loadingProject = true;
         try
         {
+            // Native hardware resources are tied to the previous project's
+            // single-source video. Hide/release them before project swap.
+            _ = StopNativeGpuVideoAsync();
             PausePlayback();
             _seekCancellation?.Cancel();
             _effectRefreshCancellation?.Cancel();
