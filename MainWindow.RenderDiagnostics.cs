@@ -186,7 +186,11 @@ public partial class MainWindow
                     ? percent.ToString("0.0", CultureInfo.InvariantCulture) + "%"
                     : "warming up") +
                 $" · editor memory: {MiB(sample.EditorWorkingSetBytes)}",
-                $"Child FFmpeg CPU (cumulative): {sample.CumulativeChildCpuSeconds:0.00} s" +
+                $"Child FFmpeg CPU: " +
+                (sample.ChildCpuPercent is { } childCpu
+                    ? childCpu.ToString("0.0", CultureInfo.InvariantCulture) + "%"
+                    : "warming up") +
+                $" · cumulative: {sample.CumulativeChildCpuSeconds:0.00} s" +
                 $" · RAM: {MiB(sample.ChildrenWorkingSetBytes)} " +
                 $" · peak: {MiB(sample.PeakChildWorkingSetBytes)}",
                 $"Cache read hits/misses: {sample.CacheHits}/{sample.CacheMisses}" +
