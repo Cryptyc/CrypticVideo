@@ -6118,3 +6118,78 @@ or GPU-native renderer changes.
   default build checks or CI workflows.
 - Architecture, feature support/limitations and manual Windows QA:
   docs/GPU_RENDERING_PHASE5.md.
+
+## Timeline Interchange — OpenTimelineIO and CMX3600 EDL
+Exchange edits with DaVinci Resolve, Premiere Pro, Avid, Pro Tools and other
+OTIO/EDL-aware tools. Only the **edit** travels: cuts, gaps, source ranges,
+constant speed changes and markers. Effects, grades, transforms, keyframes,
+masks, titles and transitions stay in CrypticVideo.
+
+### Export (File > Export Timeline (OTIO / EDL)…)
+- Exports the **active sequence**. Pick the format in the save dialog.
+- **OpenTimelineIO (.otio)** contains every track, bottom-up (V1, V2…, then
+  A1, A2…). Track visibility and audio-track mute become OTIO `enabled`.
+  - Overlapping clips on one track (allowed here, not in OTIO) are split onto
+    extra tracks named "<track> (overlap n)".
+  - A video clip that plays its own soundtrack (no linked audio clip, not
+    detached, not a multicam angle) also gets an audio clip on a
+    "<track> · embedded audio" track, so the sound is not lost.
+  - Nested sequences become nested OTIO stacks (recursively, with their
+    trimmed source range). Constant speed → `LinearTimeWarp` (negative for
+    reverse), freeze frames → `FreezeFrame`. Speed ramps are exported as
+    their average constant speed.
+  - Media is referenced by percent-encoded `file:///` URL with its available
+    range. Source timecode embedded in the file is honoured, so source ranges
+    match what other tools read from the media.
+  - Titles and adjustment layers become placeholder clips (OTIO generator
+    references) so timing is preserved; their graphics/effects are not.
+  - Sequence markers become OTIO markers. Sequence resolution and exact
+    frame rate are stored in timeline metadata for a lossless re-import.
+- **CMX3600 EDL (.edl)** holds one picture track, so it contains **V1** only.
+  Clips that play their own soundtrack are marked `B` (picture + audio).
+  Speed changes and freeze frames are written as `M2` lines; each event has
+  `FROM CLIP NAME` and `SOURCE FILE` comments for relinking. Titles and
+  adjustment layers on V1 are left out; overlapping V1 clips after the first
+  are left out. Use OTIO for multi-track timelines.
+- Record timecode starts at 00:00:00:00, matching the editor's timecode
+  display. Drop-frame sequences write drop-frame timecode (`FCM: DROP FRAME`).
+- Anything not represented is listed in an export report (counted per kind,
+  not per clip).
+
+### Import (File > Import OTIO Timeline…)
+- Adds the timeline as a **new sequence** and switches to it; the current
+  sequence is not changed. Nested OTIO stacks become nested sequences (one
+  sequence per distinct stack).
+- Frame rate and resolution come from CrypticVideo metadata when present;
+  otherwise the timeline's rate is matched to the nearest standard rate and
+  the current sequence's resolution is used.
+- Media already in the project is reused; new files are probed and imported
+  into the selected bin. Files that are not found are added as **missing
+  media** for relinking; unsupported files are skipped.
+- Video and audio clips of the same source with identical timing are
+  re-linked. When the OTIO has audio tracks, video clips' embedded audio is
+  suppressed so sound does not play twice.
+- Gaps and transitions (imported as cuts) are honoured; generated clips,
+  disabled clips and non-file references become gaps. Speeds are clamped to
+  the editor's 0.1×–8× range; clips that run past the end of their media are
+  shortened. Up to 24 tracks per sequence; extra tracks are reported.
+- Malformed, oversized (> 64 MB) or excessively nested files are rejected
+  with a message and add nothing.
+
+### Manual Windows validation
+1. Build a sequence with V1/V2/V3 clips, a gap, a linked interview, music on
+   A2, a 2× clip, a reverse clip, a freeze frame, a title, a nested sequence
+   and a marker. Export OTIO and re-import it: clip positions, source in
+   points, speeds, links, the nested sequence and the marker must match, and
+   the export report must mention the title and any fades.
+2. Import the exported .otio into DaVinci Resolve (File > Import > Timeline)
+   with the same media; compare cut points and speed changes.
+3. Export an EDL of a 29.97 DF sequence and of a 25 fps sequence; import each
+   into Resolve/Premiere. Check timecodes, `B` events and `M2` speed lines.
+4. Export a timeline from Resolve/Premiere as .otio and import it here.
+   Verify media is found (or listed as missing) and tracks keep their order.
+5. Move a media file, then import: the clip must appear with missing media
+   and relink normally. Try a corrupt .otio: import must fail cleanly.
+
+No CI, automated build checks, project schema change or new dependencies
+(System.Text.Json only).

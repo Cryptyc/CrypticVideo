@@ -1,0 +1,1123 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>Text written by a timeline interchange export, the number of
+/// clip events it contains and anything that could not be represented.</summary>
+internal sealed record InterchangeExport(string Text, int EventCount,
+    IReadOnlyList<string> Warnings);
+
+/// <summary>
+/// Editorial interchange with other NLE, grading and audio tools.
+///
+/// Exports the active sequence as OpenTimelineIO JSON (.otio, every track,
+/// nested sequences as nested stacks, constant speed changes, markers) or as
+/// a CMX3600 EDL (the primary V1 picture track only). Imports .otio files as
+/// a new sequence. Only the edit itself is exchanged: cuts, gaps, source
+/// ranges, speed and markers. Effects, grades, transforms, keyframes, titles
+/// and transitions are not transferred and are reported as warnings.
+///
+/// All positions are whole frames of the sequence timebase. Record
+/// timecode starts at 00:00:00:00, matching the editor's own timecode.
+/// </summary>
+internal static class TimelineInterchangeService
+{
+    public const string MetadataKey = "crypticvideo";
+    public const string TitleGeneratorKind = "CrypticVideo.Title";
+    public const string AdjustmentGeneratorKind = "CrypticVideo.AdjustmentLayer";
+    private const int MaxNestingDepth = 16;
+    private const long MaxImportBytes = 64L * 1024 * 1024;
+
+    // ------------------------------------------------------------------
+    // Shared helpers
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// Mirrors the renderer's rule for a video clip contributing its source's
+    /// embedded audio: not detached, not a multicam angle, not overridden by
+    /// a linked audio clip, and not muted by a speed change.
+    /// </summary>
+    internal static bool PlaysEmbeddedAudio(EditorSequence sequence,
+        TimelineClip clip, MediaAsset? asset) =>
+        !clip.IsAudio && asset is { HasAudio: true, IsStillImage: false } &&
+        string.IsNullOrEmpty(clip.SourceSequenceId) && clip.Title is null &&
+        !clip.IsAdjustmentLayer && !clip.SuppressEmbeddedAudio &&
+        string.IsNullOrEmpty(clip.MulticamGroupId) && !clip.TimeRemap.MutesAudio &&
+        (string.IsNullOrEmpty(clip.LinkGroupId) ||
+         !sequence.Clips.Any(other => other.IsAudio &&
+             other.LinkGroupId == clip.LinkGroupId));
+
+    /// <summary>Start timecode of a source file in frames of the sequence
+    /// timebase, or 0 when the file carries no readable timecode.</summary>
+    internal static long SourceTimecodeFrames(MediaAsset asset, SequenceSettings settings)
+    {
+        var text = asset.SourceTimecode?.Trim() ?? "";
+        if (text.Length == 0) return 0;
+        var parse = settings with
+        {
+            DropFrame = text.Contains(';') && settings.FrameRate.SupportsDropFrame
+        };
+        return SequenceTimecode.TryParseFrame(text, parse, out var frame) ? frame : 0;
+    }
+
+    /// <summary>
+    /// OTIO and EDL tracks cannot overlap, but this editor allows clips on
+    /// one track to overlap. Each track is split into as few overlap-free
+    /// lanes as possible; the first lane keeps the track's name.
+    /// </summary>
+    private static List<List<Placed>> Lanes(IEnumerable<TimelineClip> clips,
+        SequenceFrameRate rate, Warnings warnings)
+    {
+        var lanes = new List<List<Placed>>();
+        foreach (var clip in clips.OrderBy(c => c.Start)
+            .ThenBy(c => c.Id, StringComparer.Ordinal))
+        {
+            var start = SequenceTimecode.FrameAt(clip.Start, rate);
+            var end = SequenceTimecode.FrameAt(clip.Start + clip.Duration, rate);
+            if (end <= start)
+            {
+                warnings.Add("{0} clip(s) shorter than one frame were left out.");
+                continue;
+            }
+            var lane = lanes.FirstOrDefault(l => l[^1].End <= start);
+            if (lane is null)
+            {
+                lane = new List<Placed>();
+                lanes.Add(lane);
+            }
+            lane.Add(new Placed(clip, start, end));
+        }
+        return lanes;
+    }
+
+    private readonly record struct Placed(TimelineClip Clip, long Start, long End);
+
+    /// <summary>Source position and constant speed of one clip.
+    /// Variable speed ramps are approximated by their average speed.</summary>
+    private readonly record struct Timing(long SourceStart, long SourceFrames,
+        double Speed, bool Freeze);
+
+    private static Timing ClipTiming(TimelineClip clip, long durationFrames,
+        SequenceFrameRate rate, Warnings warnings)
+    {
+        var remap = clip.TimeRemap;
+        if (!remap.Enabled)
+            return new(SequenceTimecode.FrameAt(clip.SourceIn, rate), durationFrames, 1, false);
+        if (remap.Freeze)
+            return new(SequenceTimecode.FrameAt(clip.SourceIn, rate), 1, 0, true);
+        var (minimum, maximum) = clip.SourceRange();
+        var speed = remap.SpeedPoints[0].Speed;
+        if (remap.IsVariable)
+        {
+            speed = (maximum - minimum) / Math.Max(1e-9, clip.Duration);
+            warnings.Add("{0} speed ramp(s) were exported as their average constant speed.");
+        }
+        return new(SequenceTimecode.FrameAt(minimum, rate),
+            Math.Max(1, SequenceTimecode.FrameAt(maximum - minimum, rate)),
+            remap.Reverse ? -speed : speed, false);
+    }
+
+    private static bool HasTransitionOrFade(TimelineClip clip) =>
+        clip.VideoFadeIn > 0 || clip.VideoFadeOut > 0 ||
+        clip.AudioFadeIn > 0 || clip.AudioFadeOut > 0;
+
+    /// <summary>Counts repeated problems so a long timeline produces one
+    /// readable line per kind of limitation instead of one per clip.</summary>
+    private sealed class Warnings
+    {
+        private readonly Dictionary<string, int> _counts = new(StringComparer.Ordinal);
+        private readonly List<string> _order = new();
+
+        public void Add(string format)
+        {
+            if (_counts.TryGetValue(format, out var count)) _counts[format] = count + 1;
+            else
+            {
+                _counts[format] = 1;
+                _order.Add(format);
+            }
+        }
+
+        public IReadOnlyList<string> ToList() => _order.Select(format =>
+            string.Format(CultureInfo.InvariantCulture, format, _counts[format])).ToArray();
+    }
+
+    /// <summary>An RFC 8089 file URL with each path segment percent-encoded,
+    /// so spaces, '#' and non-ASCII names survive other tools' URL parsers.</summary>
+    internal static string FileUrl(string path)
+    {
+        var full = Path.GetFullPath(path).Replace('\\', '/');
+        if (full.StartsWith("//", StringComparison.Ordinal))
+            return "file://" + string.Join('/', full[2..].Split('/').Select(Uri.EscapeDataString));
+        if (full.StartsWith('/'))
+            return "file://" + string.Join('/', full.Split('/').Select(Uri.EscapeDataString));
+        var segments = full.Split('/');
+        return "file:///" + segments[0] + "/" +
+            string.Join('/', segments.Skip(1).Select(Uri.EscapeDataString));
+    }
+
+    /// <summary>Local path for an OTIO target_url: a file URL, an absolute
+    /// path or a path relative to the .otio file. Null for other schemes.</summary>
+    internal static string? LocalPathFromUrl(string url, string? baseDirectory)
+    {
+        url = url.Trim();
+        if (url.Length == 0) return null;
+        try
+        {
+            if (url.StartsWith("file:", StringComparison.OrdinalIgnoreCase))
+                return Path.GetFullPath(new Uri(url).LocalPath);
+            // "C:/..." would otherwise parse as a URL with scheme "c".
+            var looksLikeScheme = url.IndexOf("://", StringComparison.Ordinal) > 1;
+            if (looksLikeScheme) return null;
+            if (Path.IsPathRooted(url)) return Path.GetFullPath(url);
+            return baseDirectory is null ? null :
+                Path.GetFullPath(Path.Combine(baseDirectory, url));
+        }
+        catch (Exception ex) when (ex is UriFormatException or ArgumentException or
+            NotSupportedException or PathTooLongException)
+        {
+            return null;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // OpenTimelineIO export
+    // ------------------------------------------------------------------
+
+    public static InterchangeExport ExportOtio(EditorProject project, EditorSequence sequence)
+    {
+        var context = new OtioWriter(project, sequence.Settings);
+        var stack = context.Stack(sequence, "tracks", null, 0,
+            new HashSet<string>(StringComparer.Ordinal));
+        var settings = sequence.Settings;
+        var timeline = new JsonObject
+        {
+            ["OTIO_SCHEMA"] = "Timeline.1",
+            ["name"] = sequence.Name,
+            ["global_start_time"] = context.Rt(0),
+            ["metadata"] = new JsonObject
+            {
+                [MetadataKey] = new JsonObject
+                {
+                    ["version"] = 1,
+                    ["sequence_id"] = sequence.Id,
+                    ["width"] = settings.Width,
+                    ["height"] = settings.Height,
+                    ["frame_rate_numerator"] = settings.FrameRate.Numerator,
+                    ["frame_rate_denominator"] = settings.FrameRate.Denominator,
+                    ["drop_frame"] = settings.UsesDropFrame
+                }
+            },
+            ["tracks"] = stack
+        };
+        var text = timeline.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        return new InterchangeExport(text, context.Events, context.Warnings.ToList());
+    }
+
+    private sealed class OtioWriter
+    {
+        private readonly EditorProject _project;
+        private readonly SequenceSettings _settings;
+        private readonly Dictionary<string, MediaAsset> _media;
+        public Warnings Warnings { get; } = new();
+        public int Events { get; private set; }
+
+        public OtioWriter(EditorProject project, SequenceSettings settings)
+        {
+            _project = project;
+            _settings = settings;
+            _media = project.Media.GroupBy(m => m.Id, StringComparer.Ordinal)
+                .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+        }
+
+        private SequenceFrameRate Rate => _settings.FrameRate;
+
+        public JsonObject Rt(long frames) => new()
+        {
+            ["OTIO_SCHEMA"] = "RationalTime.1",
+            ["rate"] = Rate.Value,
+            ["value"] = (double)frames
+        };
+
+        private JsonObject Range(long start, long duration) => new()
+        {
+            ["OTIO_SCHEMA"] = "TimeRange.1",
+            ["duration"] = Rt(duration),
+            ["start_time"] = Rt(start)
+        };
+
+        private static JsonObject Composable(string schema, string name,
+            JsonNode? sourceRange, JsonObject? metadata = null) => new()
+        {
+            ["OTIO_SCHEMA"] = schema,
+            ["name"] = name,
+            ["source_range"] = sourceRange,
+            ["effects"] = new JsonArray(),
+            ["markers"] = new JsonArray(),
+            ["enabled"] = true,
+            ["metadata"] = metadata ?? new JsonObject()
+        };
+
+        public JsonObject Stack(EditorSequence sequence, string name,
+            JsonObject? sourceRange, int depth, HashSet<string> ancestors)
+        {
+            ancestors.Add(sequence.Id);
+            var children = new JsonArray();
+            var tracks = sequence.Tracks;
+            var videoCount = sequence.VideoTrackCount;
+            // OTIO stacks list tracks bottom-up: V1, V2…, then A1, A2….
+            for (var index = videoCount - 1; index >= 0; index--)
+                AddTrackLanes(children, sequence, index, "Video", tracks[index].Name,
+                    tracks[index].Visible, c => true, depth, ancestors);
+            for (var index = tracks.Count - 1; index >= videoCount; index--)
+            {
+                var mute = index < sequence.AudioTracks.Length && sequence.AudioTracks[index].Mute;
+                AddTrackLanes(children, sequence, index, "Audio", tracks[index].Name,
+                    !mute, c => true, depth, ancestors);
+            }
+            // A video clip's own soundtrack has no audio-track clip of its
+            // own here; give it explicit audio tracks so it is not lost.
+            for (var index = videoCount - 1; index >= 0; index--)
+            {
+                var source = index;
+                if (!sequence.Clips.Any(c => c.TrackIndex == source &&
+                        PlaysEmbeddedAudio(sequence, c, Asset(c))))
+                    continue;
+                AddTrackLanes(children, sequence, index, "Audio",
+                    tracks[index].Name + " · embedded audio", true,
+                    c => PlaysEmbeddedAudio(sequence, c, Asset(c)), depth, ancestors);
+            }
+            ancestors.Remove(sequence.Id);
+
+            var stack = Composable("Stack.1", name, sourceRange, new JsonObject
+            {
+                [MetadataKey] = new JsonObject { ["sequence_id"] = sequence.Id }
+            });
+            stack["children"] = children;
+            var markers = (JsonArray)stack["markers"]!;
+            foreach (var marker in sequence.Markers.OrderBy(m => m.Time))
+                markers.Add(new JsonObject
+                {
+                    ["OTIO_SCHEMA"] = "Marker.2",
+                    ["name"] = marker.Name,
+                    ["color"] = "RED",
+                    ["marked_range"] = Range(SequenceTimecode.FrameAt(marker.Time, Rate), 0),
+                    ["metadata"] = new JsonObject()
+                });
+            return stack;
+        }
+
+        private MediaAsset? Asset(TimelineClip clip) =>
+            _media.TryGetValue(clip.MediaId, out var asset) ? asset : null;
+
+        private void AddTrackLanes(JsonArray children, EditorSequence sequence,
+            int trackIndex, string kind, string name, bool enabled,
+            Func<TimelineClip, bool> include, int depth, HashSet<string> ancestors)
+        {
+            var embeddedAudio = kind == "Audio" && sequence.Tracks[trackIndex].Kind ==
+                TimelineTrackKind.Video;
+            var lanes = Lanes(sequence.Clips.Where(c => c.TrackIndex == trackIndex && include(c)),
+                Rate, Warnings);
+            if (lanes.Count == 0) lanes.Add(new List<Placed>());
+            if (lanes.Count > 1)
+                Warnings.Add("{0} track(s) had overlapping clips; the overlaps were " +
+                    "placed on extra tracks named “(overlap n)”.");
+            for (var lane = 0; lane < lanes.Count; lane++)
+            {
+                var track = Composable("Track.1",
+                    lane == 0 ? name : $"{name} (overlap {lane + 1})", null);
+                track["kind"] = kind;
+                track["enabled"] = enabled;
+                var items = new JsonArray();
+                long cursor = 0;
+                foreach (var placed in lanes[lane])
+                {
+                    if (placed.Start > cursor)
+                        items.Add(Composable("Gap.1", "", Range(0, placed.Start - cursor)));
+                    items.Add(Item(sequence, placed.Clip, placed.End - placed.Start,
+                        embeddedAudio, depth, ancestors));
+                    cursor = placed.End;
+                }
+                track["children"] = items;
+                children.Add(track);
+            }
+        }
+
+        private JsonObject Item(EditorSequence sequence, TimelineClip clip,
+            long duration, bool embeddedAudio, int depth, HashSet<string> ancestors)
+        {
+            Events++;
+            if (HasTransitionOrFade(clip) && !embeddedAudio)
+                Warnings.Add("{0} clip(s) have fades or transitions, exported as cuts.");
+            var metadata = new JsonObject
+            {
+                [MetadataKey] = new JsonObject
+                {
+                    ["clip_id"] = clip.Id,
+                    ["link_group_id"] = clip.LinkGroupId
+                }
+            };
+
+            if (!string.IsNullOrEmpty(clip.SourceSequenceId))
+            {
+                var nested = _project.Sequences.FirstOrDefault(s => s.Id == clip.SourceSequenceId);
+                if (nested is null || depth >= MaxNestingDepth || ancestors.Contains(nested.Id))
+                {
+                    Warnings.Add("{0} nested clip(s) referenced a missing sequence and became gaps.");
+                    return Composable("Gap.1", clip.Name, Range(0, duration));
+                }
+                if (clip.TimeRemap.Enabled)
+                    Warnings.Add("{0} speed change(s) on nested clips were not exported.");
+                return Stack(nested, clip.Name,
+                    Range(SequenceTimecode.FrameAt(clip.SourceIn, Rate), duration),
+                    depth + 1, ancestors);
+            }
+
+            if (clip.Title is not null || clip.IsAdjustmentLayer)
+            {
+                Warnings.Add(clip.Title is not null
+                    ? "{0} title clip(s) were exported as placeholders without their graphics."
+                    : "{0} adjustment layer(s) were exported as placeholders without their effects.");
+                var generated = Composable("Clip.1", clip.Name, Range(0, duration), metadata);
+                generated["media_reference"] = new JsonObject
+                {
+                    ["OTIO_SCHEMA"] = "GeneratorReference.1",
+                    ["name"] = clip.Name,
+                    ["generator_kind"] = clip.Title is not null
+                        ? TitleGeneratorKind : AdjustmentGeneratorKind,
+                    ["parameters"] = new JsonObject(),
+                    ["available_range"] = null,
+                    ["metadata"] = new JsonObject()
+                };
+                return generated;
+            }
+
+            var asset = Asset(clip);
+            var timing = ClipTiming(clip, duration, Rate, Warnings);
+            var offset = asset is null ? 0 : SourceTimecodeFrames(asset, _settings);
+            var item = Composable("Clip.1", clip.Name,
+                Range(offset + timing.SourceStart, duration), metadata);
+            if (asset is null)
+            {
+                Warnings.Add("{0} clip(s) referenced media missing from the project.");
+                item["media_reference"] = new JsonObject
+                {
+                    ["OTIO_SCHEMA"] = "MissingReference.1",
+                    ["name"] = clip.Name,
+                    ["available_range"] = null,
+                    ["metadata"] = new JsonObject()
+                };
+            }
+            else
+            {
+                item["media_reference"] = new JsonObject
+                {
+                    ["OTIO_SCHEMA"] = "ExternalReference.1",
+                    ["name"] = asset.Name,
+                    ["target_url"] = FileUrl(asset.FilePath),
+                    ["available_range"] = asset.IsStillImage ? null : Range(offset,
+                        Math.Max(1, SequenceTimecode.FrameAt(asset.DurationSeconds, Rate))),
+                    ["metadata"] = new JsonObject()
+                };
+            }
+            if (timing.Freeze)
+                ((JsonArray)item["effects"]!).Add(new JsonObject
+                {
+                    ["OTIO_SCHEMA"] = "FreezeFrame.1",
+                    ["name"] = "",
+                    ["effect_name"] = "FreezeFrame",
+                    ["time_scalar"] = 0.0,
+                    ["metadata"] = new JsonObject()
+                });
+            else if (Math.Abs(timing.Speed - 1) > 1e-6)
+                ((JsonArray)item["effects"]!).Add(new JsonObject
+                {
+                    ["OTIO_SCHEMA"] = "LinearTimeWarp.1",
+                    ["name"] = "",
+                    ["effect_name"] = "LinearTimeWarp",
+                    ["time_scalar"] = Math.Round(timing.Speed, 6),
+                    ["metadata"] = new JsonObject()
+                });
+            return item;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // CMX3600 EDL export
+    // ------------------------------------------------------------------
+
+    /// <summary>
+    /// CMX3600 has one picture track, so the EDL holds the lowest video track
+    /// (V1). Clips that play their own soundtrack are marked "B" (picture and
+    /// audio). Use OTIO for multi-track timelines.
+    /// </summary>
+    public static InterchangeExport ExportEdl(EditorProject project, EditorSequence sequence)
+    {
+        var warnings = new Warnings();
+        var settings = sequence.Settings;
+        var rate = settings.FrameRate;
+        var media = project.Media.GroupBy(m => m.Id, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+        var primary = sequence.VideoTrackCount - 1;
+        var output = new StringBuilder();
+        var title = new string(sequence.Name.Where(ch => !char.IsControl(ch)).ToArray());
+        output.Append("TITLE: ").Append(title.Length == 0 ? "Sequence" : title).Append("\r\n");
+        output.Append("FCM: ").Append(settings.UsesDropFrame ? "DROP FRAME" : "NON-DROP FRAME")
+            .Append("\r\n\r\n");
+
+        var lanes = primary < 0 ? new List<List<Placed>>() :
+            Lanes(sequence.Clips.Where(c => c.TrackIndex == primary), rate, warnings);
+        var overlapping = lanes.Skip(1).Sum(lane => lane.Count);
+        if (overlapping > 0)
+            warnings.Add($"{overlapping} overlapping clip(s) on V1 were left out.");
+        var omitted = sequence.Clips.Count(c => c.TrackIndex != primary);
+        var events = 0;
+        string Tc(long frame) => SequenceTimecode.FormatFrame(frame, settings);
+
+        foreach (var placed in lanes.FirstOrDefault() ?? new List<Placed>())
+        {
+            var clip = placed.Clip;
+            var duration = placed.End - placed.Start;
+            string name;
+            string? file = null;
+            Timing timing;
+            long offset = 0;
+            var channel = "V";
+            if (!string.IsNullOrEmpty(clip.SourceSequenceId))
+            {
+                var nested = project.Sequences.FirstOrDefault(s => s.Id == clip.SourceSequenceId);
+                name = nested?.Name ?? clip.Name;
+                timing = new(SequenceTimecode.FrameAt(clip.SourceIn, rate), duration, 1, false);
+                warnings.Add("{0} nested sequence clip(s) are listed by sequence name only.");
+            }
+            else if (clip.Title is not null || clip.IsAdjustmentLayer)
+            {
+                warnings.Add("{0} title or adjustment clip(s) on V1 were left out.");
+                continue;
+            }
+            else
+            {
+                media.TryGetValue(clip.MediaId, out var asset);
+                if (asset is null)
+                    warnings.Add("{0} clip(s) referenced media missing from the project.");
+                name = asset?.Name ?? clip.Name;
+                file = asset is null ? null : Path.GetFullPath(asset.FilePath);
+                timing = ClipTiming(clip, duration, rate, warnings);
+                offset = asset is null ? 0 : SourceTimecodeFrames(asset, settings);
+                if (PlaysEmbeddedAudio(sequence, clip, asset)) channel = "B";
+            }
+            if (HasTransitionOrFade(clip))
+                warnings.Add("{0} clip(s) have fades or transitions, exported as cuts.");
+
+            events++;
+            var sourceIn = offset + timing.SourceStart;
+            output.Append(CultureInfo.InvariantCulture,
+                $"{events:000}  {"AX",-8} {channel,-5} C        " +
+                $"{Tc(sourceIn)} {Tc(sourceIn + duration)} " +
+                $"{Tc(placed.Start)} {Tc(placed.End)}\r\n");
+            if (timing.Freeze || Math.Abs(timing.Speed - 1) > 1e-6)
+            {
+                // M2 lines carry the playback rate in source frames per second.
+                var fps = timing.Speed * rate.Value;
+                output.Append(CultureInfo.InvariantCulture,
+                    $"M2   {"AX",-8} {fps.ToString("000.0", CultureInfo.InvariantCulture)}" +
+                    $"                {Tc(sourceIn)}\r\n");
+            }
+            output.Append("* FROM CLIP NAME: ").Append(Comment(name)).Append("\r\n");
+            if (file is not null)
+                output.Append("* SOURCE FILE: ").Append(Comment(file)).Append("\r\n");
+            output.Append("\r\n");
+        }
+
+        if (omitted > 0)
+            warnings.Add($"{omitted} clip(s) on other tracks are not in the EDL " +
+                "(CMX3600 holds one picture track); export OTIO for every track.");
+        return new InterchangeExport(output.ToString(), events, warnings.ToList());
+
+        static string Comment(string text) =>
+            new(text.Where(ch => ch is not ('\r' or '\n')).ToArray());
+    }
+
+    // ------------------------------------------------------------------
+    // OpenTimelineIO import
+    // ------------------------------------------------------------------
+
+    internal sealed class ImportPlan
+    {
+        public string Name { get; init; } = "";
+        public SequenceFrameRate? FrameRate { get; init; }
+        public int Width { get; init; }
+        public int Height { get; init; }
+        public bool DropFrame { get; init; }
+        public StackPlan Root { get; init; } = new();
+        public List<string> Warnings { get; } = new();
+    }
+
+    internal sealed class StackPlan
+    {
+        public string Name { get; set; } = "";
+        public string Key { get; set; } = "";
+        public List<TrackPlan> Video { get; } = new(); // bottom (V1) first
+        public List<TrackPlan> Audio { get; } = new(); // A1 first
+        public List<(double Time, string Name)> Markers { get; } = new();
+        public double Duration => Video.Concat(Audio)
+            .Select(t => t.Duration).DefaultIfEmpty(0).Max();
+    }
+
+    internal sealed class TrackPlan
+    {
+        public string Name { get; set; } = "";
+        public bool Enabled { get; set; } = true;
+        public List<ItemPlan> Items { get; } = new();
+        public double Duration { get; set; }
+    }
+
+    /// <summary>One clip: Start/Duration in sequence seconds, SourceStart in
+    /// the media's own time space (which may begin at its timecode).</summary>
+    internal sealed record ItemPlan(string Name, double Start, double Duration,
+        double SourceStart, string? MediaPath, StackPlan? Nested,
+        double Speed, bool Freeze, double? AvailableStart, double? AvailableDuration);
+
+    internal sealed record MediaNeed(string Path, bool OnVideo, bool OnAudio,
+        double RequiredSeconds);
+
+    public static ImportPlan ParseOtio(string json, string? baseDirectory)
+    {
+        if (Encoding.UTF8.GetByteCount(json) > MaxImportBytes)
+            throw new InvalidDataException("The OTIO file is larger than 64 MB.");
+        JsonNode? root;
+        try
+        {
+            root = JsonNode.Parse(json, documentOptions: new JsonDocumentOptions
+            {
+                MaxDepth = 1024, AllowTrailingCommas = true,
+                CommentHandling = JsonCommentHandling.Skip
+            });
+        }
+        catch (JsonException ex)
+        {
+            throw new InvalidDataException("The file is not valid OTIO JSON: " + ex.Message);
+        }
+        var timeline = FindTimeline(root as JsonObject) ??
+            throw new InvalidDataException("The file contains no OTIO timeline.");
+        var reader = new OtioReader(baseDirectory);
+        JsonObject? tracks;
+        string name;
+        if (Schema(timeline) == "Stack")
+        {
+            tracks = timeline;
+            name = Text(timeline, "name");
+        }
+        else
+        {
+            tracks = timeline["tracks"] as JsonObject ??
+                throw new InvalidDataException("The OTIO timeline has no tracks.");
+            name = Text(timeline, "name");
+        }
+        var stack = reader.Stack(tracks, 0);
+        var meta = (timeline["metadata"] as JsonObject)?[MetadataKey] as JsonObject;
+        SequenceFrameRate? rate = null;
+        if (meta is not null && Int(meta, "frame_rate_numerator") is { } n &&
+            Int(meta, "frame_rate_denominator") is { } d && d > 0)
+        {
+            var exact = new SequenceFrameRate(n, d);
+            if (exact.IsValid) rate = exact;
+        }
+        // Prefer the timeline's own rate; media ranges may use their source rate.
+        var timelineRate = Number(timeline["global_start_time"], "rate") ?? reader.FirstRate;
+        rate ??= timelineRate is { } r ? SequenceFrameRate.Nearest(r) : null;
+        var plan = new ImportPlan
+        {
+            Name = name,
+            FrameRate = rate,
+            Width = meta is null ? 0 : Int(meta, "width") ?? 0,
+            Height = meta is null ? 0 : Int(meta, "height") ?? 0,
+            DropFrame = meta?["drop_frame"] is JsonValue df && df.TryGetValue<bool>(out var b) && b,
+            Root = stack
+        };
+        plan.Warnings.AddRange(reader.Warnings.ToList());
+        if (timelineRate is { } first && rate is null)
+            plan.Warnings.Add($"The OTIO frame rate ({first:0.###} fps) is not a standard " +
+                "sequence rate; the current sequence frame rate was used.");
+        return plan;
+    }
+
+    private static JsonObject? FindTimeline(JsonObject? node)
+    {
+        if (node is null) return null;
+        var schema = Schema(node);
+        if (schema is "Timeline" or "Stack") return node;
+        if (schema == "SerializableCollection" && node["children"] is JsonArray children)
+            foreach (var child in children)
+                if (FindTimeline(child as JsonObject) is { } found) return found;
+        return null;
+    }
+
+    private static string Schema(JsonObject? node)
+    {
+        var text = node?["OTIO_SCHEMA"] is JsonValue value &&
+            value.TryGetValue<string>(out var s) ? s : "";
+        var dot = text.IndexOf('.');
+        return dot < 0 ? text : text[..dot];
+    }
+
+    private static string Text(JsonObject? node, string key) =>
+        node?[key] is JsonValue value && value.TryGetValue<string>(out var text) ? text : "";
+
+    private static int? Int(JsonObject node, string key) =>
+        node[key] is JsonValue value && value.TryGetValue<double>(out var number) &&
+        double.IsFinite(number) && number is >= int.MinValue and <= int.MaxValue
+            ? (int)Math.Round(number) : null;
+
+    private static double? Number(JsonNode? node, string key) =>
+        node is JsonObject owner && owner[key] is JsonValue value && value.TryGetValue<double>(out var number) &&
+        double.IsFinite(number) ? number : null;
+
+    private sealed class OtioReader
+    {
+        private readonly string? _baseDirectory;
+        public Warnings Warnings { get; } = new();
+        public double? FirstRate { get; private set; }
+        private int _stacks;
+
+        public OtioReader(string? baseDirectory) => _baseDirectory = baseDirectory;
+
+        private double? Seconds(JsonNode? time)
+        {
+            var rate = Number(time, "rate");
+            var value = Number(time, "value");
+            if (rate is not > 0 || value is null) return null;
+            FirstRate ??= rate;
+            return value.Value / rate.Value;
+        }
+
+        private (double Start, double Duration)? Range(JsonNode? range)
+        {
+            if (range is not JsonObject) return null;
+            var start = Seconds(range["start_time"]);
+            var duration = Seconds(range["duration"]);
+            return start is null || duration is null ? null : (start.Value, Math.Max(0, duration.Value));
+        }
+
+        public StackPlan Stack(JsonObject node, int depth)
+        {
+            if (depth > MaxNestingDepth)
+                throw new InvalidDataException("OTIO stacks are nested too deeply.");
+            if (++_stacks > 1024)
+                throw new InvalidDataException("The OTIO file has more than 1024 nested stacks.");
+            var stack = new StackPlan
+            {
+                Name = Text(node, "name"),
+                Key = Text((node["metadata"] as JsonObject)?[MetadataKey] as JsonObject, "sequence_id")
+            };
+            foreach (var child in node["children"] as JsonArray ?? new JsonArray())
+            {
+                if (child is not JsonObject track || Schema(track) != "Track")
+                {
+                    Warnings.Add("{0} item(s) directly inside a stack (not in a track) were skipped.");
+                    continue;
+                }
+                var kind = Text(track, "kind");
+                var plan = Track(track, depth);
+                if (string.Equals(kind, "Audio", StringComparison.OrdinalIgnoreCase))
+                    stack.Audio.Add(plan);
+                else stack.Video.Add(plan);
+            }
+            foreach (var marker in node["markers"] as JsonArray ?? new JsonArray())
+                if (Range((marker as JsonObject)?["marked_range"]) is { } range)
+                    stack.Markers.Add((range.Start, Text(marker as JsonObject, "name")));
+            return stack;
+        }
+
+        private TrackPlan Track(JsonObject node, int depth)
+        {
+            var track = new TrackPlan
+            {
+                Name = Text(node, "name"),
+                Enabled = node["enabled"] is not JsonValue e || !e.TryGetValue<bool>(out var on) || on
+            };
+            double cursor = 0;
+            foreach (var child in node["children"] as JsonArray ?? new JsonArray())
+            {
+                if (child is not JsonObject item) continue;
+                var schema = Schema(item);
+                if (schema == "Transition")
+                {
+                    // Transitions overlap their neighbours and take no time.
+                    Warnings.Add("{0} transition(s) were imported as cuts.");
+                    continue;
+                }
+                var range = Range(item["source_range"]);
+                var reference = schema == "Clip" ? MediaReference(item) : null;
+                var available = Range(reference?["available_range"]);
+                double duration;
+                if (range is { } r) duration = r.Duration;
+                else if (schema == "Stack")
+                    duration = -1; // measured after parsing
+                else duration = available?.Duration ?? 0;
+
+                var enabled = item["enabled"] is not JsonValue ev ||
+                    !ev.TryGetValue<bool>(out var isOn) || isOn;
+                switch (schema)
+                {
+                    case "Gap":
+                        break;
+                    case "Stack":
+                    {
+                        var nested = Stack(item, depth + 1);
+                        if (duration < 0) duration = nested.Duration;
+                        if (nested.Name.Length == 0) nested.Name = Text(item, "name");
+                        if (enabled && duration > 0)
+                            track.Items.Add(new ItemPlan(Name(item, "Nested sequence"), cursor,
+                                duration, range?.Start ?? 0, null, nested, 1, false, null, null));
+                        break;
+                    }
+                    case "Clip":
+                    {
+                        if (!enabled)
+                        {
+                            Warnings.Add("{0} disabled clip(s) were skipped.");
+                            break;
+                        }
+                        var path = ReferencePath(reference);
+                        if (path is null)
+                        {
+                            Warnings.Add(Schema(reference) == "GeneratorReference"
+                                ? "{0} generated clip(s) (titles, solids, adjustment layers) were left as gaps."
+                                : "{0} clip(s) without a local media file were left as gaps.");
+                            break;
+                        }
+                        var (speed, freeze) = Speed(item);
+                        track.Items.Add(new ItemPlan(Name(item, Path.GetFileName(path)), cursor,
+                            duration, range?.Start ?? available?.Start ?? 0, path, null,
+                            speed, freeze, available?.Start, available?.Duration));
+                        break;
+                    }
+                    default:
+                        Warnings.Add("{0} unsupported OTIO item(s) were left as gaps.");
+                        break;
+                }
+                cursor += Math.Max(0, duration);
+            }
+            track.Duration = cursor;
+            return track;
+        }
+
+        private static string Name(JsonObject item, string fallback)
+        {
+            var name = Text(item, "name").Trim();
+            return name.Length == 0 ? fallback : name;
+        }
+
+        private static JsonObject? MediaReference(JsonObject clip)
+        {
+            if (clip["media_references"] is JsonObject references)
+            {
+                var key = Text(clip, "active_media_reference_key");
+                if (key.Length == 0) key = "DEFAULT_MEDIA";
+                return references[key] as JsonObject ??
+                    references.Select(p => p.Value).OfType<JsonObject>().FirstOrDefault();
+            }
+            return clip["media_reference"] as JsonObject;
+        }
+
+        private string? ReferencePath(JsonObject? reference)
+        {
+            if (Schema(reference) != "ExternalReference") return null;
+            return LocalPathFromUrl(Text(reference, "target_url"), _baseDirectory);
+        }
+
+        private (double Speed, bool Freeze) Speed(JsonObject item)
+        {
+            var speed = 1.0;
+            foreach (var effect in item["effects"] as JsonArray ?? new JsonArray())
+            {
+                var schema = Schema(effect as JsonObject);
+                if (schema == "FreezeFrame") return (0, true);
+                if (schema == "LinearTimeWarp" && Number(effect, "time_scalar") is { } scalar)
+                    speed *= scalar;
+                else Warnings.Add("{0} clip effect(s) other than speed changes were ignored.");
+            }
+            if (Math.Abs(speed) < 1e-9) return (0, true);
+            return (speed, false);
+        }
+    }
+
+    /// <summary>Every media file the plan references, with the stream kinds
+    /// and minimum length a placeholder needs if the file is offline.</summary>
+    public static IReadOnlyList<MediaNeed> MediaNeeds(ImportPlan plan)
+    {
+        var needs = new Dictionary<string, MediaNeed>(StringComparer.OrdinalIgnoreCase);
+        void Visit(StackPlan stack)
+        {
+            foreach (var (track, video) in stack.Video.Select(t => (t, true))
+                .Concat(stack.Audio.Select(t => (t, false))))
+                foreach (var item in track.Items)
+                {
+                    if (item.Nested is not null)
+                    {
+                        Visit(item.Nested);
+                        continue;
+                    }
+                    if (item.MediaPath is null) continue;
+                    var end = item.SourceStart - (item.AvailableStart ?? 0) +
+                        (item.Freeze ? 0 : item.Duration * Math.Abs(item.Speed));
+                    var required = Math.Max(end, item.AvailableDuration ?? 0);
+                    needs[item.MediaPath] = needs.TryGetValue(item.MediaPath, out var old)
+                        ? old with
+                        {
+                            OnVideo = old.OnVideo || video,
+                            OnAudio = old.OnAudio || !video,
+                            RequiredSeconds = Math.Max(old.RequiredSeconds, required)
+                        }
+                        : new MediaNeed(item.MediaPath, video, !video, required);
+                }
+        }
+        Visit(plan.Root);
+        return needs.Values.ToArray();
+    }
+
+    /// <summary>
+    /// Adds the imported timeline to the project as a new sequence (plus one
+    /// sequence per distinct nested stack) and returns it. Media must already
+    /// be resolved: <paramref name="media"/> maps each plan path to an asset
+    /// in the project. Nothing is added if the sequence limit would be hit.
+    /// </summary>
+    public static EditorSequence BuildSequences(EditorProject project, ImportPlan plan,
+        IReadOnlyDictionary<string, MediaAsset> media, SequenceSettings fallback,
+        List<string> warnings)
+    {
+        var stacks = CountStacks(plan.Root, new HashSet<string>(StringComparer.Ordinal));
+        if (project.Sequences.Count + stacks > 128)
+            throw new InvalidOperationException(
+                $"Importing needs {stacks} new sequence(s); a project supports at most 128.");
+        var settings = fallback with
+        {
+            FrameRate = plan.FrameRate ?? fallback.FrameRate,
+            DropFrame = plan.FrameRate is null ? fallback.DropFrame : plan.DropFrame,
+            Width = plan.Width > 0 ? plan.Width : fallback.Width,
+            Height = plan.Height > 0 ? plan.Height : fallback.Height
+        };
+        if (!SequenceSettings.IsValid(settings))
+            settings = fallback with { FrameRate = settings.FrameRate, DropFrame = settings.DropFrame };
+        if (!SequenceSettings.IsValid(settings)) settings = fallback;
+        var builder = new SequenceBuilder(project, media, settings);
+        var root = builder.Build(plan.Root, SequenceName(plan.Name, "Imported timeline"));
+        warnings.AddRange(builder.Warnings.ToList());
+        return root;
+    }
+
+    private static int CountStacks(StackPlan stack, HashSet<string> keys)
+    {
+        var total = 1;
+        foreach (var item in stack.Video.Concat(stack.Audio).SelectMany(t => t.Items))
+            if (item.Nested is { } nested &&
+                (nested.Key.Length == 0 || keys.Add(nested.Key)))
+                total += CountStacks(nested, keys);
+        return total;
+    }
+
+    private static string SequenceName(string name, string fallback)
+    {
+        name = new string(name.Where(ch => !char.IsControl(ch)).ToArray()).Trim();
+        if (name.Length == 0) name = fallback;
+        return name.Length > 128 ? name[..128] : name;
+    }
+
+    private sealed class SequenceBuilder
+    {
+        private readonly EditorProject _project;
+        private readonly IReadOnlyDictionary<string, MediaAsset> _media;
+        private readonly SequenceSettings _settings;
+        private readonly Dictionary<string, EditorSequence> _byKey = new(StringComparer.Ordinal);
+        public Warnings Warnings { get; } = new();
+
+        public SequenceBuilder(EditorProject project, IReadOnlyDictionary<string, MediaAsset> media,
+            SequenceSettings settings)
+        {
+            _project = project;
+            _media = media;
+            _settings = settings;
+        }
+
+        private SequenceFrameRate Rate => _settings.FrameRate;
+        private double Snap(double seconds) => SequenceTimecode.SnapSeconds(seconds, Rate);
+
+        public EditorSequence Build(StackPlan stack, string name)
+        {
+            if (stack.Key.Length > 0 && _byKey.TryGetValue(stack.Key, out var existing))
+                return existing;
+            var sequence = _project.CreateSequence(name, _settings);
+            if (stack.Key.Length > 0) _byKey[stack.Key] = sequence;
+
+            var video = stack.Video.ToList();
+            var audio = stack.Audio.ToList();
+            while (video.Count + audio.Count > EditorProject.MaxTracks)
+            {
+                if (audio.Count > 1 && audio.Count >= video.Count) audio.RemoveAt(audio.Count - 1);
+                else video.RemoveAt(video.Count - 1);
+                Warnings.Add($"{{0}} track(s) beyond the {EditorProject.MaxTracks}-track limit were left out.");
+            }
+            if (video.Count == 0) video.Add(new TrackPlan { Name = "V1" });
+            if (audio.Count == 0) audio.Add(new TrackPlan { Name = "A1" });
+
+            // Editor order: video top-first (Vn…V1), then audio An…A1.
+            var ordered = Enumerable.Range(0, video.Count).Reverse()
+                .Select(i => (Plan: video[i], Kind: TimelineTrackKind.Video, Number: i + 1))
+                .Concat(Enumerable.Range(0, audio.Count).Reverse()
+                    .Select(i => (Plan: audio[i], Kind: TimelineTrackKind.Audio, Number: i + 1)))
+                .ToArray();
+            sequence.Tracks = ordered.Select(t => new TimelineTrack(
+                Guid.NewGuid().ToString("N"), TrackName(t.Plan.Name, t.Kind, t.Number), t.Kind,
+                Visible: t.Kind != TimelineTrackKind.Video || t.Plan.Enabled)).ToList();
+            sequence.LockedTracks = new bool[ordered.Length];
+            sequence.AudioTracks = ordered.Select(t => new AudioTrackSettings(
+                Mute: t.Kind == TimelineTrackKind.Audio && !t.Plan.Enabled)).ToArray();
+
+            var hasAudioClips = audio.Any(t => t.Items.Count > 0);
+            for (var index = 0; index < ordered.Length; index++)
+                foreach (var item in ordered[index].Plan.Items)
+                    AddClip(sequence, item, index,
+                        ordered[index].Kind == TimelineTrackKind.Audio, hasAudioClips);
+            LinkPairs(sequence);
+
+            foreach (var (time, markerName) in stack.Markers.Take(10000))
+            {
+                var label = new string(markerName.Where(ch => !char.IsControl(ch)).ToArray()).Trim();
+                if (label.Length == 0) label = "Marker";
+                if (label.Length > 128) label = label[..128];
+                if (double.IsFinite(time) && time is >= 0 and <= 24 * 3600)
+                    sequence.Markers.Add(new TimelineMarker(Guid.NewGuid().ToString("N"),
+                        Snap(time), label));
+            }
+            return sequence;
+        }
+
+        private static string TrackName(string name, TimelineTrackKind kind, int number)
+        {
+            name = new string(name.Where(ch => !char.IsControl(ch)).ToArray()).Trim();
+            if (name.Length == 0) name = (kind == TimelineTrackKind.Video ? "V" : "A") + number;
+            return name.Length > 80 ? name[..80] : name;
+        }
+
+        private static string ClipName(string name) =>
+            name.Length > 256 ? name[..256] : name;
+
+        private void AddClip(EditorSequence sequence, ItemPlan item, int track,
+            bool audioTrack, bool hasAudioClips)
+        {
+            var start = Snap(Math.Max(0, item.Start));
+            var duration = Snap(item.Duration);
+            if (duration <= 0) return;
+
+            if (item.Nested is not null)
+            {
+                var nested = Build(item.Nested, SequenceName(
+                    item.Nested.Name.Length > 0 ? item.Nested.Name : item.Name, "Nested sequence"));
+                sequence.Clips.Add(new TimelineClip
+                {
+                    Name = ClipName(item.Name), SourceSequenceId = nested.Id,
+                    TrackIndex = track, Start = start, Duration = duration,
+                    SourceIn = Math.Max(0, item.SourceStart), IsAudio = audioTrack
+                });
+                return;
+            }
+
+            if (item.MediaPath is null || !_media.TryGetValue(item.MediaPath, out var asset))
+            {
+                Warnings.Add("{0} clip(s) whose media could not be added were skipped.");
+                return;
+            }
+            if (audioTrack ? !asset.HasAudio : !asset.HasVideo)
+            {
+                Warnings.Add("{0} clip(s) on a track that does not match their media " +
+                    "(e.g. a silent file on an audio track) were skipped.");
+                return;
+            }
+
+            var remap = new ClipTimeRemap();
+            double sourceIn = 0;
+            if (!asset.IsStillImage)
+            {
+                var timecode = TimelineInterchangeService.SourceTimecodeFrames(asset, _settings) /
+                    Rate.Value;
+                var offset = item.AvailableStart ??
+                    (timecode > 0 && item.SourceStart >= timecode - .5 ? timecode : 0);
+                var first = Math.Max(0, item.SourceStart - offset);
+                var speed = Math.Abs(item.Speed);
+                if (item.Freeze)
+                {
+                    remap = new ClipTimeRemap(Enabled: true, Freeze: true);
+                    sourceIn = Math.Min(first, Math.Max(0, asset.DurationSeconds - 1 / Rate.Value));
+                }
+                else
+                {
+                    if (Math.Abs(speed - 1) > 1e-6 || item.Speed < 0)
+                    {
+                        var clamped = Math.Clamp(speed, ClipTimeRemap.MinimumSpeed,
+                            ClipTimeRemap.MaximumSpeed);
+                        if (Math.Abs(clamped - speed) > 1e-6)
+                            Warnings.Add($"{{0}} speed change(s) outside " +
+                                $"{ClipTimeRemap.MinimumSpeed:0.#}×–{ClipTimeRemap.MaximumSpeed:0}× were clamped.");
+                        speed = clamped;
+                        remap = new ClipTimeRemap(Enabled: true, Reverse: item.Speed < 0,
+                            Interpolation: SpeedRampInterpolation.Linear,
+                            Points: new[] { new SpeedRampPoint(0, speed) });
+                    }
+                    // Keep the source range inside the file so the clip renders.
+                    var available = asset.DurationSeconds - first;
+                    if (duration * speed > available + .05)
+                    {
+                        duration = Snap(Math.Max(0, available) / speed);
+                        if (duration <= 0)
+                        {
+                            Warnings.Add("{0} clip(s) beyond the end of their media were skipped.");
+                            return;
+                        }
+                        Warnings.Add("{0} clip(s) longer than their media were shortened.");
+                    }
+                    sourceIn = item.Speed < 0 && remap.Enabled ? first + duration * speed : first;
+                }
+            }
+
+            var clip = new TimelineClip
+            {
+                Name = ClipName(item.Name), MediaId = asset.Id, TrackIndex = track,
+                Start = start, Duration = duration, SourceIn = sourceIn,
+                TimeRemap = remap, IsAudio = audioTrack,
+                // Explicit audio tracks carry the sound in OTIO; a video
+                // clip's own soundtrack would otherwise play twice.
+                SuppressEmbeddedAudio = !audioTrack && hasAudioClips,
+                Fit = audioTrack ? CanvasFit.Fit : EditorProject.DefaultCanvasFit(asset, _settings)
+            };
+            sequence.Clips.Add(clip);
+        }
+
+        /// <summary>Link each video clip to an audio clip of the same source
+        /// with identical timing, matching how the editor pairs media.</summary>
+        private void LinkPairs(EditorSequence sequence)
+        {
+            var tolerance = .5 / Rate.Value;
+            var audio = sequence.Clips.Where(c => c.IsAudio).ToList();
+            foreach (var picture in sequence.Clips.Where(c => !c.IsAudio).ToArray())
+            {
+                var partner = audio.FirstOrDefault(a =>
+                    string.IsNullOrEmpty(a.LinkGroupId) &&
+                    a.MediaId == picture.MediaId &&
+                    a.SourceSequenceId == picture.SourceSequenceId &&
+                    Math.Abs(a.Start - picture.Start) < tolerance &&
+                    Math.Abs(a.Duration - picture.Duration) < tolerance &&
+                    Math.Abs(a.SourceIn - picture.SourceIn) < tolerance);
+                if (partner is null) continue;
+                var group = Guid.NewGuid().ToString("N");
+                picture.LinkGroupId = group;
+                partner.LinkGroupId = group;
+                audio.Remove(partner);
+            }
+        }
+    }
+}
