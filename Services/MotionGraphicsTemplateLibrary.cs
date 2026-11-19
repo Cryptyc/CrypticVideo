@@ -53,6 +53,7 @@ internal static class MotionGraphicsTemplateLibrary
             !double.IsFinite(template.FadeIn) || !double.IsFinite(template.FadeOut) ||
             template.FadeIn < 0 || template.FadeOut < 0 ||
             template.FadeIn + template.FadeOut > template.Duration ||
+            template.Graphic is null ||
             template.Keys is not { Count: <= MaxMotionKeys } ||
             template.Keys.Any(key => !ValidKey(key, template.Duration)) ||
             template.Keys.GroupBy(key => (key.Property, Frame: (long)Math.Round(key.Time * 240)))
@@ -386,11 +387,10 @@ internal static class MotionGraphicsTemplateLibrary
         if (replaceAppearance && !template.MotionOnly)
         {
             clip.Title = graphic with { Shapes = graphic.Shapes?.ToArray() };
-            if (clip.Title.Layout != TitleLayout.Caption)
-            {
-                clip.CaptionWords.Clear();
-                clip.CaptionGroupId = "";
-            }
+            // Replacing artwork or text invalidates word-level caption
+            // timings even when the new template is also caption-styled.
+            clip.CaptionWords.Clear();
+            clip.CaptionGroupId = "";
         }
         clip.PositionX = template.PositionX;
         clip.PositionY = template.PositionY;
