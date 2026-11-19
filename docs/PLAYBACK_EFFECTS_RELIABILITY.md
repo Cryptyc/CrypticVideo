@@ -20,6 +20,7 @@ The standalone console test application references the production editor assembl
 - Static 180° → 0° rotation and 2× → 1× zoom resets.
 - Adjacent 59.94/60fps keyframes, reset at one key and removal of one key without deleting the neighbour.
 - Timeline edit history undo/redo for effects.
+- Preview FFmpeg filter-graph changes and exact return to the neutral graph after an effect reset.
 - Project/proxy/frame-scoped still cache lookups.
 
 The command exits nonzero on any failed check. These checks do **not** launch FFmpeg or prove device-specific timing or UI behaviour; verify those in the following real-media scenarios.
