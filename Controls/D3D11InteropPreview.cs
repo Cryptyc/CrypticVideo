@@ -186,10 +186,10 @@ internal sealed class D3D11InteropPreview : Control
             QueueFrame();
             return true;
         }
-        catch (Exception ex) when (ex is SharpDXException or DllNotFoundException or
-            NotSupportedException or InvalidOperationException or
-            ArgumentException or EntryPointNotFoundException)
+        catch (Exception ex)
         {
+            // A missing driver, COM import error or shader compiler failure
+            // must never escape an async UI handler and crash the editor.
             Fail("D3D11 interop unavailable: " + ex.Message);
             return false;
         }
@@ -250,7 +250,10 @@ internal sealed class D3D11InteropPreview : Control
                     _retiringFrames.Add(RetireFrameAsync(old));
                 }
             }
-            var frame = _frames.FirstOrDefault(x => x.Size == size && x.CanReuse);
+            // Populate two buffers before recycling one; this mirrors the
+            // safe interop pattern in Avalonia's own GPU swapchain sample.
+            var frame = _frames.Count < 2 ? null :
+                _frames.FirstOrDefault(x => x.Size == size && x.CanReuse);
             if (frame is null)
             {
                 if (_frames.Count >= MaximumFrames) return; // Avoid UI stalls.
@@ -286,9 +289,10 @@ internal sealed class D3D11InteropPreview : Control
             _framesRendered++;
             FrameSubmitted?.Invoke(_framesRendered);
         }
-        catch (Exception ex) when (ex is SharpDXException or
-            InvalidOperationException or ObjectDisposedException)
+        catch (Exception ex)
         {
+            // Includes COM device removal, backend import failures and
+            // unexpected presentation faults. Keep software playback alive.
             Fail("GPU preview lost; software preview restored. " + ex.Message);
         }
     }
@@ -368,7 +372,8 @@ internal sealed class D3D11InteropPreview : Control
             await Task.WhenAll(_retiringFrames);
             _retiringFrames.Clear();
         }
-        _surface?.Dispose();
+        try { _surface?.Dispose(); }
+        catch (Exception ex) { DiagnosticsLog.LogIgnored("D3D11 composition surface release", ex); }
         _surface = null;
         _parameters?.Dispose();
         _parameters = null;
