@@ -36,6 +36,7 @@ internal sealed class D3D11InteropPreview : Control
     // a surface while Avalonia is still reading it.
     private const int MaximumFrames = 3;
     private readonly List<SharedFrame> _frames = new();
+    private readonly List<Task> _retiringFrames = new();
     private readonly DispatcherTimer _timer = new()
         { Interval = TimeSpan.FromMilliseconds(50) };
     private readonly Stopwatch _clock = new();
@@ -57,7 +58,7 @@ internal sealed class D3D11InteropPreview : Control
 
     public event Action<string>? Failed;
     public event Action<string>? Ready;
-    public event Action<long>? Presented;
+    public event Action<long>? FrameSubmitted;
 
     public bool IsReady => _ready;
     public string DeviceDescription => _deviceName;
@@ -220,7 +221,9 @@ internal sealed class D3D11InteropPreview : Control
             visual.Size = new Vector(Bounds.Width, Bounds.Height);
         var size = PixelSize.FromSize(Bounds.Size, root.RenderScaling);
         if (size.Width < 2 || size.Height < 2) return;
-        size = new PixelSize(Math.Min(size.Width, 4096), Math.Min(size.Height, 4096));
+        // This is an interop proof, not full-resolution video rendering.
+        // Bound allocations even during repeated window resize/scale.
+        size = new PixelSize(Math.Min(size.Width, 1920), Math.Min(size.Height, 1080));
 
         try
         {
@@ -231,6 +234,8 @@ internal sealed class D3D11InteropPreview : Control
 
             // Completed images of other sizes can be released after the
             // compositor's last present. Never destroy an in-flight texture.
+            _retiringFrames.RemoveAll(task => task.IsCompleted);
+            if (_retiringFrames.Count >= MaximumFrames) return;
             for (var i = _frames.Count - 1; i >= 0; i--)
             {
                 var old = _frames[i];
@@ -242,7 +247,7 @@ internal sealed class D3D11InteropPreview : Control
                 if (old.Size != size && old.CanReuse)
                 {
                     _frames.RemoveAt(i);
-                    _ = old.DisposeAsync();
+                    _retiringFrames.Add(RetireFrameAsync(old));
                 }
             }
             var frame = _frames.FirstOrDefault(x => x.Size == size && x.CanReuse);
@@ -279,7 +284,7 @@ internal sealed class D3D11InteropPreview : Control
             }
 
             _framesRendered++;
-            Presented?.Invoke(_framesRendered);
+            FrameSubmitted?.Invoke(_framesRendered);
         }
         catch (Exception ex) when (ex is SharpDXException or
             InvalidOperationException or ObjectDisposedException)
@@ -332,13 +337,23 @@ internal sealed class D3D11InteropPreview : Control
         base.OnDetachedFromLogicalTree(e);
     }
 
+    private static async Task RetireFrameAsync(SharedFrame frame)
+    {
+        try { await frame.DisposeAsync(); }
+        catch (Exception ex) { DiagnosticsLog.LogIgnored("D3D11 retired texture", ex); }
+    }
+
     private async Task ReleaseAsync()
     {
         // Remove the visual on the UI thread, before releasing any imported
         // images. Await queued GPU presents asynchronously (no UI deadlock).
         if (_compositionVisual is not null)
         {
-            ElementComposition.SetElementChildVisual(this, null);
+            try { ElementComposition.SetElementChildVisual(this, null); }
+            catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+            {
+                DiagnosticsLog.LogIgnored("D3D11 viewer visual detach", ex);
+            }
             _compositionVisual = null;
         }
         _frameQueued = false;
@@ -347,9 +362,11 @@ internal sealed class D3D11InteropPreview : Control
         var frameCopies = _frames.ToArray();
         _frames.Clear();
         foreach (var frame in frameCopies)
+            await RetireFrameAsync(frame);
+        if (_retiringFrames.Count != 0)
         {
-            try { await frame.DisposeAsync(); }
-            catch (Exception ex) { DiagnosticsLog.LogIgnored("D3D11 imported image disposal", ex); }
+            await Task.WhenAll(_retiringFrames);
+            _retiringFrames.Clear();
         }
         _surface?.Dispose();
         _surface = null;
