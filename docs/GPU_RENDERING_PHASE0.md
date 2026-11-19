@@ -105,7 +105,13 @@ For each project, position the playhead at 0, disable proxies, turn off
 background render cache and run 120 frames × 3 repeats at 960×540 in
 Software mode. Repeat under D3D11VA/CUDA only when explicitly supported.
 Run each scenario twice and compare exports using filenames such as
-`A-software-run1.json`, `A-software-run2.json`. Keep the same GPU
+`A-software-run1.json`, `A-software-run2.json`. Compare two exported baselines with:
+
+```powershell
+.\scripts\Compare-RenderBenchmarks.ps1 -Baseline .\baseline.json -Candidate .\candidate.json
+```
+
+Keep the same GPU
 power/performance mode, app settings, source assets, FFmpeg binary, thermal
 state and external workload. Check source and graph fingerprints before
 comparing. The benchmark is not a synthetic full-resolution export test:
