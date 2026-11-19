@@ -38,6 +38,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     private bool _ready;
     private bool _rendering;
     private long _renderStarted;
+    private long _lastAdmittedAt;
     private long _frames;
     // Coalesce rapid paused scrubs to ONE pending native frame. Live
     // playback deadlines never enter this queue; they drop when busy.
@@ -147,6 +148,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _ready = true;
             _rendering = false;
             _renderStarted = 0;
+            _lastAdmittedAt = Stopwatch.GetTimestamp();
             _nextSlot = 0;
             _lastPresentedSlot = -1;
             _busyCount = 0;
@@ -210,12 +212,17 @@ internal sealed class NativeGpuCompositingSurface : Control
             _nextSlot = (slot + 1) % PoolSize;
             _rendering = true;
             _renderStarted = Stopwatch.GetTimestamp();
+            _lastAdmittedAt = _renderStarted;
             _worker = RenderAndPresentAsync(compositor, _generation,
                 timelineTime, slot, times, parameters);
             return true;
         }
         // All output slots are busy. Drop this native frame, not the
-        // audio clock or the bounded GPU texture pool.
+        // audio clock or the bounded GPU texture pool. A hung Avalonia
+        // keyed-mutex import cannot hold playback forever.
+        if (_lastAdmittedAt != 0 &&
+            Stopwatch.GetElapsedTime(_lastAdmittedAt) > TimeSpan.FromSeconds(3))
+            Fail("Native GPU texture pool did not accept a frame for 3 seconds.");
         return false;
     }
 
@@ -235,6 +242,14 @@ internal sealed class NativeGpuCompositingSurface : Control
         else if (_ready)
             _stillRetry.Start();
         return _ready;
+    }
+
+    /// <summary>Disallow an old paused scrub from being rendered after
+    /// a new real-time audio-clock playback generation starts.</summary>
+    public void CancelPendingStillTime()
+    {
+        _latestStillTime = null;
+        _stillRetry.Stop();
     }
 
     private async Task RenderAndPresentAsync(NativeGpuCompositor renderer,
