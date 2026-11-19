@@ -200,9 +200,9 @@ Check("GPU-first deadlines are exact even on 4K/60 and NTSC timelines", () =>
 Check("GPU-first refuses stale plans and unavailable GPU surfaces", () =>
 {
     bool Allowed(bool ready, bool present, bool project, bool sequence,
-        long captured, long current) =>
+        long captured, long current, int sourceProxy = 3, int currentProxy = 3) =>
         GpuFirstFrameSchedule.IsEligible(ready, present, project,
-            sequence, captured, current);
+            sequence, captured, current, sourceProxy, currentProxy);
     Expect(Allowed(true, true, true, true, 7, 7),
         "eligible current native plan refused");
     Expect(!Allowed(false, true, true, true, 7, 7),
@@ -215,6 +215,8 @@ Check("GPU-first refuses stale plans and unavailable GPU surfaces", () =>
         "different sequence accepted");
     Expect(!Allowed(true, true, true, true, 6, 7),
         "stale effect revision accepted");
+    Expect(!Allowed(true, true, true, true, 7, 7, 2, 3),
+        "stale proxy source accepted");
 });
 
 Check("GPU-first frame deadlines can seek without accumulating rounding error", () =>
