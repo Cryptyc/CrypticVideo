@@ -282,7 +282,8 @@ internal static class MusicBeatDetection
                 }
             }
             if (closest > Math.Max(.035, 1.5 / fps) ||
-                local < 0 || local >= source.Duration) continue;
+                local < 0 || local >= source.Duration ||
+                source.Start + local > 24 * 3600) continue;
             var time = source.Start + local;
             var frame = (long)Math.Round(time * fps);
             if (!seen.Add(frame)) continue;
