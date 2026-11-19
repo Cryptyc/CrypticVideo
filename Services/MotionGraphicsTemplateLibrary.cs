@@ -320,11 +320,12 @@ internal static class MotionGraphicsTemplateLibrary
         string category)
     {
         if (clip.Title is null || clip.IsAudio ||
+            !double.IsFinite(clip.Duration) || clip.Duration is < .5 or > 120 ||
             string.IsNullOrWhiteSpace(name) || name.Trim().Length > 90 ||
             string.IsNullOrWhiteSpace(category) || category.Trim().Length > 48)
             throw new InvalidOperationException(
-                "Select an editable title clip and enter a name and category.");
-        var duration = Math.Clamp(clip.Duration, .5, 120);
+                "Select a title between 0.5 and 120 seconds, and enter a name and category.");
+        var duration = clip.Duration;
         var keys = clip.Keyframes.Where(k => k.Property is
             ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY or
             ClipKeyframeProperty.Rotation or ClipKeyframeProperty.Zoom)
