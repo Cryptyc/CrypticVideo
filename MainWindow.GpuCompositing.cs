@@ -117,11 +117,12 @@ public partial class MainWindow
         };
         _gpuCompositeButton.Click += ToggleGpuCompositing_Click;
         ToolTip.SetTip(_gpuCompositeButton,
-            "Phase 5 experimental native D3D11 compositing for up to four SDR " +
-            "video decoders and 12 ordered stages. Supports PNG/Skia titles, " +
-            "adjustment layers, up to four effect-stack entries, polygon masks " +
-            "and professional transitions. Full HDR/nested/complex parity " +
-            "uses the separate explicit hybrid-preparation button.");
+            "Phase 6 GPU-first: eligible SDR timelines use persistent D3D11VA " +
+            "decoders and HLSL compositing directly on the mixed-audio clock, " +
+            "without a duplicate FFmpeg video decoder or CPU frame pipe. " +
+            "Supports up to four native video sources and 12 ordered stages. " +
+            "Unsupported effects, HDR and nested timelines fall back to " +
+            "FFmpeg (or use explicit Advanced: Prepare GPU hybrid preview).");
         previewSettings.Children.Add(_gpuCompositeButton);
         _gpuAdvancedPrepareButton = new Button
         {
