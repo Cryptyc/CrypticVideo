@@ -1,6 +1,7 @@
 // Local, optional Windows D3D11 compositor smoke test.
-// Exercises two independent libavcodec D3D11VA decoders, HLSL layer passes,
-// keyed-mutex output and repeatable three-slot presentation. No CI.
+// Exercises persistent D3D11VA decoders, transparent PNG graphics, native
+// adjustment/polygon/stack shader passes, keyed-mutex output and bounded
+// three-slot presentation. No CI.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -33,11 +34,11 @@ __declspec(dllimport) void __cdecl cv_composite_close(void*) noexcept;
 }
 int wmain(int argc, wchar_t** argv) {
     if(argc<2 || argc>3) {
-        std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [sourceB.mp4]\n",stderr);
+        std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4]\n",stderr);
         return 2;
     }
     if(cv_composite_abi()!=5) {
-        std::fputs("Phase 4 native compositor ABI mismatch.\n",stderr);
+        std::fputs("Phase 5 native compositor ABI mismatch.\n",stderr);
         return 3;
     }
     const wchar_t* paths[]={argv[1],argc==3?argv[2]:argv[1]};
@@ -121,6 +122,66 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     cv_composite_close(compositor);
-    if(result==0) std::puts("Native HLSL compositor smoke test PASSED");
+    if(result==0) {
+        // GPU adjustment stage has NO FFmpeg decoder and MUST operate on
+        // the accumulated HLSL composition. Polygon and effect uniform
+        // payloads are exercised without allocating additional surfaces.
+        const wchar_t* advancedPaths[]={argv[1],L""};
+        void* advanced=nullptr;
+        if(cv_composite_open(advancedPaths,2,960,540,&advanced)!=0) {
+            std::fwprintf(stderr,L"Adjustment-stage GPU startup failed: %ls\n",
+                cv_composite_error(nullptr));
+            result=12;
+        } else {
+            LayerConstants params[2]{};
+            for(auto& p:params) {
+                p.transform={0,0,1,0};
+                p.colour={1,0,1,1};
+                p.colour2={1,0,0,0};
+                p.mask={.5f,.5f,1,1};
+                p.transition={0,1,1,.015f};
+                p.maskControl={.02f,0,0,0};
+            }
+            params[1].operation={1,4,0,0}; // source-free adjustment, 4 vertices
+            params[1].colour={.6f,.3f,1.1f,.9f};
+            params[1].colour2.z=3; // polygon mask
+            params[1].polygon[0]={.2f,.2f,.8f,.2f};
+            params[1].polygon[1]={.8f,.8f,.2f,.8f};
+            params[1].effects[0]={1,.75f,0,0}; // greyscale
+            params[1].effects[1]={2,.25f,0,0}; // sepia
+            double timeline[2]{.2,0};
+            int stages=0;
+            if(cv_composite_render(advanced,timeline,params,0,&stages)!=0 ||
+                stages!=2) {
+                std::fwprintf(stderr,L"Advanced polygon/adjustment shader failed: %ls\n",
+                    cv_composite_error(advanced));
+                result=13;
+            } else {
+                ComPtr<ID3D11Device> consumer;
+                ComPtr<ID3D11DeviceContext> ctx;
+                D3D_FEATURE_LEVEL level{};
+                if(FAILED(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,
+                    nullptr,D3D11_CREATE_DEVICE_BGRA_SUPPORT,nullptr,0,
+                    D3D11_SDK_VERSION,&consumer,&level,&ctx))) result=14;
+                else {
+                    ComPtr<ID3D11Texture2D> image;
+                    auto share=cv_composite_shared_handle(advanced,0);
+                    if(FAILED(consumer->OpenSharedResource(share,
+                        __uuidof(ID3D11Texture2D),
+                        reinterpret_cast<void**>(image.GetAddressOf()))))
+                        result=15;
+                    else {
+                        ComPtr<IDXGIKeyedMutex> keyed;
+                        if(FAILED(image.As(&keyed)) ||
+                            keyed->AcquireSync(1,1000)!=S_OK ||
+                            FAILED(keyed->ReleaseSync(0)))
+                            result=16;
+                    }
+                }
+            }
+            cv_composite_close(advanced);
+        }
+    }
+    if(result==0) std::puts("Phase 5 GPU compositor shaders and fixed output pool PASSED.");
     return result;
 }
