@@ -481,14 +481,21 @@ struct Decoder {
             CheckHr(videoDevice->CreateVideoProcessorInputView(
                 source, enumerator.Get(), &inputViewDesc, &inputView),
                 "Cannot create input view of D3D11VA decoder surface");
+            // AVCodec may allocate aligned textures (e.g. 1088 rows
+            // for a 1080-line picture). Process the visible frame rect.
+            const int visibleWidth = std::max(2, frame->width);
+            const int visibleHeight = std::max(2, frame->height);
+            RECT sourceRect{0, 0, visibleWidth, visibleHeight};
+            videoContext->VideoProcessorSetStreamSourceRect(
+                processor.Get(), 0, TRUE, &sourceRect);
             RECT outputRect{0, 0, width, height};
             const double factor = std::min(
-                static_cast<double>(width) / sourceWidth,
-                static_cast<double>(height) / sourceHeight);
+                static_cast<double>(width) / visibleWidth,
+                static_cast<double>(height) / visibleHeight);
             const LONG drawWidth = std::max<LONG>(1,
-                static_cast<LONG>(std::round(sourceWidth * factor)));
+                static_cast<LONG>(std::round(visibleWidth * factor)));
             const LONG drawHeight = std::max<LONG>(1,
-                static_cast<LONG>(std::round(sourceHeight * factor)));
+                static_cast<LONG>(std::round(visibleHeight * factor)));
             RECT destRect{
                 (width - drawWidth) / 2, (height - drawHeight) / 2,
                 (width + drawWidth) / 2, (height + drawHeight) / 2
