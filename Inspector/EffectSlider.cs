@@ -18,6 +18,7 @@ internal sealed class EffectSlider : UserControl
 {
     private readonly Slider _slider;
     private readonly TextBox _entry;
+    private readonly TextBlock _animationState;
     // Inspector refreshes must never be interpreted as new user edits.
     // In particular, rebuilding a selected clip's current rotation/zoom
     // should not generate another keyframe or undo transaction.
@@ -57,12 +58,24 @@ internal sealed class EffectSlider : UserControl
             RowSpacing = 7,
             ColumnSpacing = 8
         };
-        layout.Children.Add(new TextBlock
+        var heading = new WrapPanel { Orientation = Orientation.Horizontal };
+        heading.Children.Add(new TextBlock
         {
             Text = title, FontSize = 12, FontWeight = FontWeight.Medium,
             Foreground = EditorTheme.Text, TextWrapping = TextWrapping.Wrap,
-            VerticalAlignment = VerticalAlignment.Center
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 6, 0)
         });
+        _animationState = new TextBlock
+        {
+            Text = "STATIC", FontSize = 9,
+            FontWeight = FontWeight.SemiBold,
+            Foreground = EditorTheme.Secondary,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsVisible = AnimatedProperty(title) is not null
+        };
+        heading.Children.Add(_animationState);
+        layout.Children.Add(heading);
 
         // Grading spans fractional ranges; keyboard and wheel adjustments
         // must not jump directly between extremes on these sliders.
@@ -185,6 +198,18 @@ internal sealed class EffectSlider : UserControl
                 SetReadout(_slider.Value);
         }
         finally { _showingModelValue = false; }
+    }
+
+    /// <summary>Distinguish an unkeyed fallback from a property evaluated
+    /// between keys or a key exactly at the current playhead. This is
+    /// presentation-only and never writes any animation state.</summary>
+    public void ShowAnimationState(bool animated, bool atKeyframe)
+    {
+        if (!_animationState.IsVisible) return;
+        _animationState.Text = !animated ? "STATIC" :
+            atKeyframe ? "◆ KEYED" : "◇ ANIMATED";
+        _animationState.Foreground = !animated ? EditorTheme.Secondary :
+            atKeyframe ? EditorTheme.Accent : EditorTheme.Text;
     }
 
     private void SetReadout(double value)
