@@ -30,6 +30,7 @@ internal static partial class TimelineInterchangeService
         var events = 0;
         var fileNumber = 0;
         var referencedFiles = new Dictionary<string, string>(StringComparer.Ordinal);
+        var definedFiles = new HashSet<string>(StringComparer.Ordinal);
         var videos = new XElement("video",
             new XElement("format", new XElement("samplecharacteristics",
                 new XElement("width", sequence.Settings.Width),
@@ -126,9 +127,7 @@ internal static partial class TimelineInterchangeService
                     }
                     var file = new XElement("file", new XAttribute("id", fileId));
                     // FCP7 permits later <file id="..."/> references.
-                    if (referencedFiles[fileKey] == fileId &&
-                        !output.Descendants("file").Any(f =>
-                            (string?)f.Attribute("id") == fileId))
+                    if (definedFiles.Add(fileId))
                     {
                         file.Add(new XElement("name", asset.Name),
                             new XElement("pathurl", FileUrl(asset.FilePath)),
@@ -328,13 +327,24 @@ internal static partial class TimelineInterchangeService
                     var sourceOut = ParseXmlLong(child, "out",
                         sourceIn + endFrame - startFrame);
                     var frames = endFrame - startFrame;
+                    if (sourceIn < 0 || sourceOut < 0 ||
+                        sourceIn > 24L * 3600 * 60 ||
+                        sourceOut > 24L * 3600 * 60)
+                    {
+                        dropped++;
+                        continue;
+                    }
                     var speed = (sourceOut - sourceIn) / (double)frames;
                     var freeze = Math.Abs(speed) < 1e-9;
+                    // The shared builder's reverse contract expects the
+                    // lower source boundary plus a negative rate, not the
+                    // outgoing (higher) source time.
+                    var lowerSource = Math.Min(sourceIn, sourceOut);
                     plan.Items.Add(new ItemPlan(
                         XmlText(child, "name") is { Length: > 0 } name
                             ? name : Path.GetFileName(path),
                         startFrame / rate.Value, frames / rate.Value,
-                        sourceIn / rate.Value, path, null, speed, freeze, null, null));
+                        lowerSource / rate.Value, path, null, speed, freeze, null, null));
                 }
                 foreach (var (start, end, kind) in transitions)
                 {
