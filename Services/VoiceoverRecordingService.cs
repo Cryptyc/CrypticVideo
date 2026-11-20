@@ -64,7 +64,7 @@ internal sealed class VoiceoverRecordingService
         }
         _input.DataAvailable += (_, e) =>
         {
-            if (Volatile.Read(ref _stopping) != 0 || _writeError is not null)
+            if (_writeError is not null)
                 return;
             try
             {
