@@ -53,6 +53,28 @@ try
                 Console.Write(Convert.ToBase64String(plugin.SaveState()));
             }
             break;
+        case "save-preset":
+            if (args.Length != 3)
+                throw new ArgumentException("save-preset requires config and output path");
+            var saved = JsonSerializer.Deserialize<Vst3EffectInstance>(
+                await File.ReadAllTextAsync(args[1])) ??
+                throw new InvalidDataException("Invalid VST3 effect state");
+            if (!Vst3EffectInstance.IsValid(saved))
+                throw new InvalidDataException("Invalid VST3 effect descriptor");
+            using (var module = Vst3Module.Load(saved.ModulePath))
+            using (var plugin = Open(module, saved.ClassId))
+            {
+                if (saved.StateBase64.Length > 0)
+                    plugin.LoadState(Convert.FromBase64String(saved.StateBase64));
+                foreach (var setting in saved.Parameters ??
+                    Array.Empty<Vst3ParameterSetting>())
+                    if (plugin.Parameters.TryGetById(setting.ParameterId,
+                        out var parameter) && !parameter.IsReadOnly)
+                        parameter.NormalizedValue = setting.Value;
+                plugin.SavePreset(args[2]);
+                Console.Write("OK");
+            }
+            break;
         case "process":
             if (args.Length != 5)
                 throw new ArgumentException("process requires input.wav output.wav config.json start");
