@@ -1,0 +1,154 @@
+# Professional Project Interchange — CrypticVideo
+
+CrypticVideo's **native project format** remains the only full-fidelity source
+of truth. Interchange exports contain portable editorial timelines; effects
+which other editors cannot interpret are **reported, not silently claimed to
+be transferred**. The File menu offers three distinct formats.
+
+## Supported interchange formats
+
+| Format | Import | Export | Tracks / media | Transition support |
+| --- | --- | --- | --- | --- |
+| **OpenTimelineIO** (`.otio`) | Yes | Yes | Named video/audio tracks, media paths, gaps, markers, nested stacks, constant speed/freeze | Standard overlapping dissolve via `Transition.1` with rational `in_offset`/`out_offset` |
+| **Final Cut Pro 7 XML** (`.xml`, `.xmeml`) | Yes | Yes | FCP7 `xmeml` v1–v5, named video/audio tracks, media `file/pathurl`, clip in/out/start/end, markers and constant forward speed | Video Cross Dissolve and audio Cross Fade `transitionitem`; advanced transitions reported |
+| **CMX3600 EDL** (`.edl`) | Yes | Yes | One V1 picture track, cuts, file-path comments, clip names and timecode; `B` events carry linked source audio | `D NNN` dissolve duration, compatible `M2` speed lines; wipes are imported as cuts with warnings |
+
+**Not supported:** modern Final Cut Pro X **FCPXML** (an unrelated XML
+schema), AAF, Premiere's proprietary XML extensions, native effect plugins,
+masks, grading, most advanced transitions, nested FCP7 XML references and
+round-tripping complex titles/graphics without a rendered intermediate.
+
+For more than one video layer or complex audio, **prefer OTIO or FCP7 XML**.
+For colour grading handoffs and simple picture conform, **EDL** is useful but
+cannot represent the full timeline. Editing speed ramps are approximated
+as constant speeds for portable formats and reported.
+
+## Export
+
+1. Open the sequence to hand off.
+2. Choose **File → Export Timeline (OTIO / FCP7 XML / EDL)…**.
+3. Select `.otio`, `.xml`/`.xmeml`, or `.edl` in the save picker.
+4. A compatibility report appears if unsupported material is detected.
+   It is also written to `<export_filename>.report.txt`, next to the
+   exported file, when writable.
+
+Notes identify lost/approximated animations, grades, stack effects,
+transforms, masks, titles, adjustment layers, unsupported transitions,
+track mixer operations, missing media, overlap splits, unsupported source
+retimes and EDL clips not present in V1. The export never changes the
+native sequence or its project file.
+
+The timeline can have **multiple overlapping clips on one CrypticVideo
+track**. OTIO and FCP7 XML receive separate extra tracks for unrelated
+overlaps to keep their edit graph valid. Supported adjacent dissolve
+overlaps stay in the same track with a native dissolve element.
+
+## Import
+
+1. Choose **File → Import Timeline (OTIO / FCP7 XML / EDL)…**.
+2. Choose a file. Imported edits become a **new sequence**, never replace
+   your active sequence.
+3. Existing project media are reused by path; supported online sources
+   are probed/imported. Missing sources are represented as **offline media**
+   and can be relinked in the Media panel.
+4. Confirm the compatibility report and inspect the imported sequence
+   before using it for final output.
+
+Both OTIO and FCP7 XML use percent-encoded file URIs. Relative media
+paths are resolved relative to the interchange file's folder. Network
+URLs are **not downloaded**. CMX3600 identifies media from
+`* SOURCE FILE:` or `* FROM FILE:` comments; if none exists, a
+filename-style `* FROM CLIP NAME:` may be resolved relative to the
+EDL folder. **Reel names such as `AX` are never guessed as filenames.**
+
+EDLs rarely declare an exact rational frame rate. The importer uses
+the active sequence rate, with standard 29.97/59.94 selection for
+drop-frame mode where possible. If handing off 25fps, 23.976fps or
+59.94fps, **set the project's active sequence rate accordingly before
+import**, and verify first/last source and record timecodes. EDLs
+with a record timecode start of `01:00:00:00` are rebased to local
+sequence zero.
+
+### OTIO transition semantics
+
+A regular overlapping dissolve is serialized as `Transition.1`, with
+`transition_type = "SMPTE_Dissolve"` and `in_offset + out_offset`
+equal to the overlapping duration. During import the incoming clip
+begins at the previous end minus the transition overlap, with its
+video fade-in reconstructed in the editor. An unsupported transition
+keeps the edit timing but emits a warning, rather than pretending to
+reproduce a specialized wipe/shader.
+
+### FCP7 XML transition semantics
+
+The exporter uses `xmeml version="5"`, a standard `file/pathurl`
+reference, clip `start/end/in/out` frames, and `transitionitem`
+with a Cross Dissolve or audio Cross Fade effect. Old `<!DOCTYPE xmeml>`
+declarations are ignored **without resolving external entities**.
+The importer recognizes transition-boundary `start=-1` values where
+enough timing information is available. Complex filters and camera
+time-remap data require manual reconstruction.
+
+### Security and limits
+
+- 64 MiB file cap for text-based interchange; no network downloads.
+- Secure XML parsing without external entity resolution or DTD processing.
+- Bounded import traversal/clip event counts, existing project sequence
+  and track limits, explicit path validation and rejection of unknown
+  XML/JSON structures.
+- Files are not extracted/executed; referenced media is probed through
+  the existing safe media ingest path.
+
+## Regression and manual acceptance
+
+Run the existing opt-in console harness from the repository root:
+
+```powershell
+dotnet run -c Debug --project tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj
+```
+
+The harness now has **24 checks**, including six interchange cases:
+- URL encoding for source filenames with spaces and `#`.
+- OTIO multi-layer/marker/dissolve export → import → native sequence build.
+- FCP7 XML 29.97 DF, source URLs, multi-track and dissolve round-trip.
+- External FCP7 XML DOCTYPE, reused `file id` and unknown filter warnings.
+- CMX3600 dissolve/media-path/`B`-channel audio round-trip.
+- Safe rejection of EDLs with no path or modern FCPXML as legacy xmeml,
+  plus explicit warnings for non-portable grading and animation.
+
+**Manual Windows test matrix:**
+
+1. Create a 25fps and a 29.97 DF test project with 2 video tracks,
+   an independent dialogue/audio track, linked source audio, markers,
+   gaps, 15-frame cross dissolve and 2 other effect clips.
+2. Export OTIO. Open the text in an OTIO-compatible editor; verify
+   `Timeline.1`, `Track.1`, `ExternalReference.1`, `Transition.1`,
+   timings, media URLs and stack order. Import it back into a clean
+   CrypticVideo project, relink files, compare frame boundaries.
+3. Export FCP7 XML and import in an XML-interchange-capable NLE
+   (Final Cut Pro 7 or a tool that supports `xmeml` v5, not FCPXML).
+   Verify 2 video/1 audio layers and transitionitem semantics.
+   Import the same file back into CrypticVideo.
+4. Export CMX3600 EDL for V1, import back. Check that gaps, source
+   start/end, speed M2 annotations, dissolve D lengths and record
+   timecode rebasing are correct; note non-V1 omissions.
+5. Export an intentionally unsupported keyframed Gaussian blur,
+   HDR grade and nested title. Confirm the loss report is displayed
+   and written beside the export and identifies the missing effects.
+6. Import offline media and a path with `#`, spaces and non-ASCII
+   characters. Confirm placeholders can be relinked and existing
+   media with matching paths is reused.
+7. Test audio-only events, B-channel events, linked audio and embedded
+   audio in each format. Verify no duplicate sound appears on playback.
+8. Import malformed OTIO, non-XML text, modern FCPXML, files over 64 MiB,
+   and FCP7 XML with a DOCTYPE referring to a remote entity. Nothing
+   should fetch a network resource or corrupt the active sequence.
+9. Inspect the imported frame boundaries at 23.976, 25, 29.97 DF,
+   30, 50, 59.94 DF and 60fps; check for cumulative one-frame drift.
+10. Save/reopen the imported project, play through overlaps and render
+    an export; compare source ranges and audio placement with the
+    original project.
+
+No CI workflows or build checks were added. Run Windows/.NET compilation
+and the above manual tests on a real workstation before merging; the
+source-only changes cannot guarantee 1:1 interpretation by every NLE.

@@ -14,17 +14,17 @@ internal sealed record InterchangeExport(string Text, int EventCount,
 /// <summary>
 /// Editorial interchange with other NLE, grading and audio tools.
 ///
-/// Exports the active sequence as OpenTimelineIO JSON (.otio, every track,
-/// nested sequences as nested stacks, constant speed changes, markers) or as
-/// a CMX3600 EDL (the primary V1 picture track only). Imports .otio files as
-/// a new sequence. Only the edit itself is exchanged: cuts, gaps, source
-/// ranges, speed and markers. Effects, grades, transforms, keyframes, titles
-/// and transitions are not transferred and are reported as warnings.
+/// Supports OpenTimelineIO JSON (OTIO clips, tracks, nested stacks and
+/// standard dissolve transitions), Final Cut Pro 7 XML (xmeml v5) and
+/// CMX3600 EDL (single picture track). The three formats share one
+/// normalized, frame-based import plan and media-relinking workflow.
+/// Advanced effects, keyframes and graphics cannot be faithfully represented
+/// and are explicitly reported to the operator.
 ///
-/// All positions are whole frames of the sequence timebase. Record
-/// timecode starts at 00:00:00:00, matching the editor's own timecode.
+/// All positions are whole frames of the sequence timebase. Exported record
+/// timecode begins at 00:00:00:00; EDL import rebases nonzero record starts.
 /// </summary>
-internal static class TimelineInterchangeService
+internal static partial class TimelineInterchangeService
 {
     public const string MetadataKey = "crypticvideo";
     public const string TitleGeneratorKind = "CrypticVideo.Title";
@@ -70,7 +70,7 @@ internal static class TimelineInterchangeService
     /// lanes as possible; the first lane keeps the track's name.
     /// </summary>
     private static List<List<Placed>> Lanes(IEnumerable<TimelineClip> clips,
-        SequenceFrameRate rate, Warnings warnings)
+        SequenceFrameRate rate, Warnings warnings, bool preserveDissolves = false)
     {
         var lanes = new List<List<Placed>>();
         foreach (var clip in clips.OrderBy(c => c.Start)
@@ -84,6 +84,23 @@ internal static class TimelineInterchangeService
                 continue;
             }
             var lane = lanes.FirstOrDefault(l => l[^1].End <= start);
+            if (lane is null && preserveDissolves)
+            {
+                var fade = clip.IsAudio
+                    ? clip.AudioTransition == AudioTransitionKind.Crossfade
+                        ? clip.AudioFadeIn : 0
+                    : clip.VideoTransition == VideoTransitionKind.Dissolve
+                        ? clip.VideoFadeIn : 0;
+                var fadeFrames = SequenceTimecode.FrameAt(fade, rate);
+                // An eligible dissolve is the ONLY overlap which OTIO can
+                // express on a single serial Track; unrelated overlaps still
+                // become separate, explicitly reported layers.
+                if (fadeFrames > 0)
+                    lane = lanes.FirstOrDefault(l =>
+                        l[^1].Start < start && l[^1].End > start &&
+                        l[^1].End - start <= fadeFrames &&
+                        l[^1].End - start < end - start);
+            }
             if (lane is null)
             {
                 lane = new List<Placed>();
@@ -215,6 +232,7 @@ internal static class TimelineInterchangeService
             ["tracks"] = stack
         };
         var text = timeline.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        AddUnsupportedFeatureWarnings(sequence, context.Warnings, "OTIO");
         return new InterchangeExport(text, context.Events, context.Warnings.ToList());
     }
 
@@ -321,7 +339,7 @@ internal static class TimelineInterchangeService
             var embeddedAudio = kind == "Audio" && sequence.Tracks[trackIndex].Kind ==
                 TimelineTrackKind.Video;
             var lanes = Lanes(sequence.Clips.Where(c => c.TrackIndex == trackIndex && include(c)),
-                Rate, Warnings);
+                Rate, Warnings, preserveDissolves: true);
             if (lanes.Count == 0) lanes.Add(new List<Placed>());
             if (lanes.Count > 1)
                 Warnings.Add("{0} track(s) had overlapping clips; the overlaps were " +
@@ -338,8 +356,29 @@ internal static class TimelineInterchangeService
                 {
                     if (placed.Start > cursor)
                         items.Add(Composable("Gap.1", "", Range(0, placed.Start - cursor)));
+                    var transferred = false;
+                    if (placed.Start < cursor)
+                    {
+                        var overlap = cursor - placed.Start;
+                        // OTIO's two offsets express the amount of previous
+                        // and incoming media consumed by a standard dissolve.
+                        // Their sum must exactly match the overlapping edit.
+                        var inFrames = overlap / 2;
+                        var outFrames = overlap - inFrames;
+                        items.Add(new JsonObject
+                        {
+                            ["OTIO_SCHEMA"] = "Transition.1",
+                            ["name"] = "Cross Dissolve",
+                            ["transition_type"] = "SMPTE_Dissolve",
+                            ["in_offset"] = Rt(inFrames),
+                            ["out_offset"] = Rt(outFrames),
+                            ["metadata"] = new JsonObject(),
+                            ["enabled"] = true
+                        });
+                        transferred = true;
+                    }
                     items.Add(Item(sequence, placed.Clip, placed.End - placed.Start,
-                        embeddedAudio, depth, ancestors));
+                        embeddedAudio, depth, ancestors, transferred));
                     cursor = placed.End;
                 }
                 track["children"] = items;
@@ -348,11 +387,15 @@ internal static class TimelineInterchangeService
         }
 
         private JsonObject Item(EditorSequence sequence, TimelineClip clip,
-            long duration, bool embeddedAudio, int depth, HashSet<string> ancestors)
+            long duration, bool embeddedAudio, int depth, HashSet<string> ancestors,
+            bool transferredDissolve)
         {
             Events++;
-            if (HasTransitionOrFade(clip) && !embeddedAudio)
-                Warnings.Add("{0} clip(s) have fades or transitions, exported as cuts.");
+            if (HasTransitionOrFade(clip) && !embeddedAudio &&
+                (!transferredDissolve || clip.VideoFadeOut > 0 ||
+                 clip.AudioFadeIn > 0 || clip.AudioFadeOut > 0))
+                Warnings.Add("{0} clip(s) have fades or transitions not fully " +
+                    "represented as standard OTIO dissolves.");
             var metadata = new JsonObject
             {
                 [MetadataKey] = new JsonObject
@@ -470,12 +513,14 @@ internal static class TimelineInterchangeService
             .Append("\r\n\r\n");
 
         var lanes = primary < 0 ? new List<List<Placed>>() :
-            Lanes(sequence.Clips.Where(c => c.TrackIndex == primary), rate, warnings);
+            Lanes(sequence.Clips.Where(c => c.TrackIndex == primary), rate,
+                warnings, preserveDissolves: true);
         var overlapping = lanes.Skip(1).Sum(lane => lane.Count);
         if (overlapping > 0)
             warnings.Add($"{overlapping} overlapping clip(s) on V1 were left out.");
         var omitted = sequence.Clips.Count(c => c.TrackIndex != primary);
         var events = 0;
+        long previousEnd = 0;
         string Tc(long frame) => SequenceTimecode.FormatFrame(frame, settings);
 
         foreach (var placed in lanes.FirstOrDefault() ?? new List<Placed>())
@@ -510,15 +555,27 @@ internal static class TimelineInterchangeService
                 offset = asset is null ? 0 : SourceTimecodeFrames(asset, settings);
                 if (PlaysEmbeddedAudio(sequence, clip, asset)) channel = "B";
             }
-            if (HasTransitionOrFade(clip))
-                warnings.Add("{0} clip(s) have fades or transitions, exported as cuts.");
-
+            var overlap = Math.Max(0, previousEnd - placed.Start);
+            var fadeFrames = SequenceTimecode.FrameAt(clip.VideoFadeIn, rate);
+            var dissolve = overlap > 0 && fadeFrames >= overlap &&
+                clip.VideoTransition == VideoTransitionKind.Dissolve &&
+                overlap <= 999;
+            if (HasTransitionOrFade(clip) && (!dissolve ||
+                clip.VideoFadeOut > 0 || clip.AudioFadeIn > 0 ||
+                clip.AudioFadeOut > 0))
+                warnings.Add("{0} clip(s) have fades/transitions that " +
+                    "cannot be fully represented by CMX3600.");
+            var transition = dissolve
+                ? "D " + overlap.ToString("000", CultureInfo.InvariantCulture)
+                : "C";
             events++;
             var sourceIn = offset + timing.SourceStart;
+            var sourceOut = sourceIn + (timing.Freeze ? 0 : timing.SourceFrames);
             output.Append(CultureInfo.InvariantCulture,
-                $"{events:000}  {"AX",-8} {channel,-5} C        " +
-                $"{Tc(sourceIn)} {Tc(sourceIn + duration)} " +
+                $"{events:000}  {"AX",-8} {channel,-5} {transition,-8} " +
+                $"{Tc(sourceIn)} {Tc(sourceOut)} " +
                 $"{Tc(placed.Start)} {Tc(placed.End)}\r\n");
+            previousEnd = placed.End;
             if (timing.Freeze || Math.Abs(timing.Speed - 1) > 1e-6)
             {
                 // M2 lines carry the playback rate in source frames per second.
@@ -535,7 +592,8 @@ internal static class TimelineInterchangeService
 
         if (omitted > 0)
             warnings.Add($"{omitted} clip(s) on other tracks are not in the EDL " +
-                "(CMX3600 holds one picture track); export OTIO for every track.");
+                "(CMX3600 holds one picture track); export OTIO or XML for every track.");
+        AddUnsupportedFeatureWarnings(sequence, warnings, "EDL");
         return new InterchangeExport(output.ToString(), events, warnings.ToList());
 
         static string Comment(string text) =>
@@ -580,7 +638,11 @@ internal static class TimelineInterchangeService
     /// the media's own time space (which may begin at its timecode).</summary>
     internal sealed record ItemPlan(string Name, double Start, double Duration,
         double SourceStart, string? MediaPath, StackPlan? Nested,
-        double Speed, bool Freeze, double? AvailableStart, double? AvailableDuration);
+        double Speed, bool Freeze, double? AvailableStart, double? AvailableDuration,
+        VideoTransitionKind VideoTransition = VideoTransitionKind.None,
+        double VideoFadeIn = 0,
+        AudioTransitionKind AudioTransition = AudioTransitionKind.None,
+        double AudioFadeIn = 0);
 
     internal sealed record MediaNeed(string Path, bool OnVideo, bool OnAudio,
         double RequiredSeconds);
@@ -741,14 +803,31 @@ internal static class TimelineInterchangeService
                 Enabled = node["enabled"] is not JsonValue e || !e.TryGetValue<bool>(out var on) || on
             };
             double cursor = 0;
+            double pendingOverlap = 0;
+            bool pendingDissolve = false;
             foreach (var child in node["children"] as JsonArray ?? new JsonArray())
             {
                 if (child is not JsonObject item) continue;
                 var schema = Schema(item);
                 if (schema == "Transition")
                 {
-                    // Transitions overlap their neighbours and take no time.
-                    Warnings.Add("{0} transition(s) were imported as cuts.");
+                    var head = Seconds(item["in_offset"]) ?? 0;
+                    var tail = Seconds(item["out_offset"]) ?? 0;
+                    var overlap = head + tail;
+                    if (overlap < 0 || !double.IsFinite(overlap) ||
+                        overlap > 3600 || overlap > cursor + 1e-6)
+                    {
+                        Warnings.Add("{0} invalid OTIO transition(s) were ignored.");
+                        continue;
+                    }
+                    cursor = Math.Max(0, cursor - overlap);
+                    pendingOverlap = overlap;
+                    var transitionType = Text(item, "transition_type");
+                    pendingDissolve = transitionType is "SMPTE_Dissolve" or
+                        "SMPTE_DISSOLVE" or "Dissolve";
+                    if (!pendingDissolve)
+                        Warnings.Add("{0} unsupported OTIO transition(s) " +
+                            "kept their edit timing but need manual effects.");
                     continue;
                 }
                 var range = Range(item["source_range"]);
@@ -773,7 +852,10 @@ internal static class TimelineInterchangeService
                         if (nested.Name.Length == 0) nested.Name = Text(item, "name");
                         if (enabled && duration > 0)
                             track.Items.Add(new ItemPlan(Name(item, "Nested sequence"), cursor,
-                                duration, range?.Start ?? 0, null, nested, 1, false, null, null));
+                                duration, range?.Start ?? 0, null, nested, 1, false, null, null,
+                                VideoTransition: pendingDissolve && pendingOverlap > 0
+                                    ? VideoTransitionKind.Dissolve : VideoTransitionKind.None,
+                                VideoFadeIn: pendingDissolve ? pendingOverlap : 0));
                         break;
                     }
                     case "Clip":
@@ -794,7 +876,13 @@ internal static class TimelineInterchangeService
                         var (speed, freeze) = Speed(item);
                         track.Items.Add(new ItemPlan(Name(item, Path.GetFileName(path)), cursor,
                             duration, range?.Start ?? available?.Start ?? 0, path, null,
-                            speed, freeze, available?.Start, available?.Duration));
+                            speed, freeze, available?.Start, available?.Duration,
+                            VideoTransition: pendingDissolve && pendingOverlap > 0
+                                ? VideoTransitionKind.Dissolve : VideoTransitionKind.None,
+                            VideoFadeIn: pendingDissolve ? pendingOverlap : 0,
+                            AudioTransition: pendingDissolve && pendingOverlap > 0
+                                ? AudioTransitionKind.Crossfade : AudioTransitionKind.None,
+                            AudioFadeIn: pendingDissolve ? pendingOverlap : 0));
                         break;
                     }
                     default:
@@ -802,6 +890,8 @@ internal static class TimelineInterchangeService
                         break;
                 }
                 cursor += Math.Max(0, duration);
+                pendingOverlap = 0;
+                pendingDissolve = false;
             }
             track.Duration = cursor;
             return track;
@@ -1022,7 +1112,15 @@ internal static class TimelineInterchangeService
                 {
                     Name = ClipName(item.Name), SourceSequenceId = nested.Id,
                     TrackIndex = track, Start = start, Duration = duration,
-                    SourceIn = Math.Max(0, item.SourceStart), IsAudio = audioTrack
+                    SourceIn = Math.Max(0, item.SourceStart), IsAudio = audioTrack,
+                    VideoTransition = audioTrack ? VideoTransitionKind.None :
+                        item.VideoTransition,
+                    VideoFadeIn = audioTrack ? 0 :
+                        Math.Clamp(item.VideoFadeIn, 0, duration),
+                    AudioTransition = audioTrack ? item.AudioTransition :
+                        AudioTransitionKind.None,
+                    AudioFadeIn = audioTrack ?
+                        Math.Clamp(item.AudioFadeIn, 0, duration) : 0
                 });
                 return;
             }
@@ -1089,6 +1187,10 @@ internal static class TimelineInterchangeService
                 Name = ClipName(item.Name), MediaId = asset.Id, TrackIndex = track,
                 Start = start, Duration = duration, SourceIn = sourceIn,
                 TimeRemap = remap, IsAudio = audioTrack,
+                VideoTransition = audioTrack ? VideoTransitionKind.None : item.VideoTransition,
+                VideoFadeIn = audioTrack ? 0 : Math.Clamp(item.VideoFadeIn, 0, duration),
+                AudioTransition = audioTrack ? item.AudioTransition : AudioTransitionKind.None,
+                AudioFadeIn = audioTrack ? Math.Clamp(item.AudioFadeIn, 0, duration) : 0,
                 // Explicit audio tracks carry the sound in OTIO; a video
                 // clip's own soundtrack would otherwise play twice.
                 SuppressEmbeddedAudio = !audioTrack && hasAudioClips,

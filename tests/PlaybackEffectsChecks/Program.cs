@@ -369,5 +369,232 @@ Check("batch value edits retain per-property ranges and existing easing", () =>
         -6, "unselected value was changed");
 });
 
-Console.WriteLine($"Playback/GPU-first/inspector regression checks: {passed}/18 passed.");
-if (passed != 18) Environment.ExitCode = 1;
+Check("interchange file URLs preserve spaces and reserved characters", () =>
+{
+    var folder = Path.Combine(Path.GetTempPath(), "CrypticVideo OTIO + XML #fixtures");
+    var path = Path.GetFullPath(Path.Combine(folder, "Camera A #2.mov"));
+    var uri = TimelineInterchangeService.FileUrl(path);
+    Expect(uri.StartsWith("file:", StringComparison.OrdinalIgnoreCase),
+        "media URI is not a file URL");
+    Expect(uri.Contains("%23") && uri.Contains("%20"),
+        "media URI did not encode whitespace or hash");
+    Expect(TimelineInterchangeService.LocalPathFromUrl(uri, folder) == path,
+        "media URI was not decoded to the original local file path");
+    Expect(TimelineInterchangeService.LocalPathFromUrl(
+        "https://example.invalid/source.mp4", folder) is null,
+        "network media URL was incorrectly treated as a local file");
+});
+
+Check("OTIO round-trip retains tracks, media, markers and overlapping dissolve", () =>
+{
+    var project = new EditorProject();
+    var sequence = project.ActiveSequence;
+    sequence.Name = "OpenTimelineIO handoff";
+    var media = new MediaAsset
+    {
+        FilePath = Path.Combine(Path.GetTempPath(), "otio camera.mov"),
+        DurationSeconds = 45, HasVideo = true, HasAudio = true
+    };
+    project.Media.Add(media);
+    sequence.Clips.Add(new TimelineClip
+    {
+        Name = "A", MediaId = media.Id, TrackIndex = 2,
+        Start = 0, Duration = 4, SourceIn = 1
+    });
+    sequence.Clips.Add(new TimelineClip
+    {
+        Name = "B", MediaId = media.Id, TrackIndex = 2,
+        Start = 3, Duration = 4, SourceIn = 8,
+        VideoTransition = VideoTransitionKind.Dissolve, VideoFadeIn = 1
+    });
+    sequence.Clips.Add(new TimelineClip
+    {
+        Name = "Overlay", MediaId = media.Id, TrackIndex = 1,
+        Start = 1, Duration = 2, SourceIn = 20
+    });
+    sequence.Markers.Add(new TimelineMarker("marker-a", 2, "Client revision"));
+    var export = TimelineInterchangeService.ExportOtio(project, sequence);
+    Expect(export.Text.Contains("Transition.1") &&
+           export.Text.Contains("SMPTE_Dissolve"),
+        "OTIO omitted an eligible cross dissolve");
+    var plan = TimelineInterchangeService.ParseOtio(export.Text,
+        Path.GetTempPath());
+    Expect(plan.Root.Video.Sum(t => t.Items.Count) == 3,
+        "OTIO track mapping lost a clip");
+    Expect(plan.Root.Video.Any(t => t.Items.Any(item =>
+        item.VideoTransition == VideoTransitionKind.Dissolve &&
+        Math.Abs(item.VideoFadeIn - 1) < 1e-6)),
+        "OTIO transition offsets were not imported");
+    Expect(plan.Root.Markers.Any(m => m.Name == "Client revision"),
+        "OTIO marker was not imported");
+    var copy = new EditorProject();
+    copy.Media.Add(media);
+    var resolved = TimelineInterchangeService.MediaNeeds(plan)
+        .ToDictionary(need => need.Path, _ => media,
+            StringComparer.OrdinalIgnoreCase);
+    var output = TimelineInterchangeService.BuildSequences(
+        copy, plan, resolved, SequenceSettings.Default, new List<string>());
+    Expect(output.Clips.Count(c => !c.IsAudio) == 3,
+        "OTIO built the wrong number of video clips");
+    Expect(output.Clips.Any(c => c.VideoTransition == VideoTransitionKind.Dissolve),
+        "OTIO built clips without the dissolve");
+});
+
+Check("FCP7 XML round-trip retains rational fps, tracks and dissolves", () =>
+{
+    var project = new EditorProject();
+    var sequence = project.ActiveSequence;
+    sequence.Name = "XML edit test";
+    sequence.Settings = SequenceSettings.Default with
+    {
+        FrameRate = SequenceFrameRate.Fps29_97, DropFrame = true
+    };
+    var media = new MediaAsset
+    {
+        FilePath = Path.Combine(Path.GetTempPath(), "FCP7 #camera.mov"),
+        DurationSeconds = 40, HasVideo = true, HasAudio = true
+    };
+    project.Media.Add(media);
+    sequence.Clips.Add(new TimelineClip
+    {
+        Name = "First", MediaId = media.Id, TrackIndex = 2,
+        Start = 0, Duration = SequenceTimecode.SecondsAt(120, sequence.Settings.FrameRate),
+        SourceIn = 0
+    });
+    sequence.Clips.Add(new TimelineClip
+    {
+        Name = "Second", MediaId = media.Id, TrackIndex = 2,
+        Start = SequenceTimecode.SecondsAt(105, sequence.Settings.FrameRate),
+        Duration = SequenceTimecode.SecondsAt(120, sequence.Settings.FrameRate),
+        SourceIn = 7, VideoTransition = VideoTransitionKind.Dissolve,
+        VideoFadeIn = SequenceTimecode.SecondsAt(15, sequence.Settings.FrameRate)
+    });
+    sequence.Markers.Add(new TimelineMarker("m-1", 1, "Producer note"));
+    var exported = TimelineInterchangeService.ExportFcp7Xml(project, sequence);
+    Expect(exported.Text.Contains("<xmeml version=\"5\">") &&
+           exported.Text.Contains("<transitionitem>"),
+        "FCP7 XML export missing expected constructs");
+    var plan = TimelineInterchangeService.ParseFcp7Xml(
+        exported.Text, Path.GetTempPath(), SequenceSettings.Default);
+    Expect(plan.FrameRate == SequenceFrameRate.Fps29_97 && plan.DropFrame,
+        "FCP7 XML did not preserve 29.97 DF settings");
+    Expect(plan.Root.Video.Sum(t => t.Items.Count) == 2,
+        "FCP7 XML dropped a video clip");
+    Expect(plan.Root.Video.SelectMany(t => t.Items).Any(c =>
+        c.VideoTransition == VideoTransitionKind.Dissolve &&
+        c.VideoFadeIn > .4), "FCP7 XML did not restore dissolve");
+    Expect(plan.Root.Markers.Any(m => m.Name == "Producer note"),
+        "FCP7 XML dropped a sequence marker");
+    Expect(TimelineInterchangeService.MediaNeeds(plan).Count == 1,
+        "FCP7 XML failed to deduplicate media references");
+});
+
+Check("external FCP7 xmeml DOCTYPE and file ID references are supported", () =>
+{
+    var path = Path.Combine(Path.GetTempPath(), "FCP7 cut.mov");
+    var url = TimelineInterchangeService.FileUrl(path);
+    var xml = "<?xml version=\"1.0\"?><!DOCTYPE xmeml><xmeml version=\"5\">" +
+        "<sequence><name>External editor</name>" +
+        "<rate><timebase>25</timebase><ntsc>FALSE</ntsc></rate>" +
+        "<media><video><track><clipitem><name>Shot A</name>" +
+        "<start>0</start><end>25</end><in>0</in><out>25</out>" +
+        "<file id=\"m1\"><pathurl>" + url + "</pathurl></file>" +
+        "<filter><effect><effectid>unknown-grade</effectid></effect></filter>" +
+        "</clipitem><clipitem><name>Shot B</name>" +
+        "<start>25</start><end>50</end><in>25</in><out>50</out>" +
+        "<file id=\"m1\"/></clipitem></track></video></media>" +
+        "</sequence></xmeml>";
+    var plan = TimelineInterchangeService.ParseFcp7Xml(
+        xml, Path.GetTempPath(), SequenceSettings.Default);
+    Expect(plan.Root.Video.Single().Items.Count == 2,
+        "external XML media ID reference was not resolved");
+    Expect(plan.Warnings.Any(w => w.Contains("filter", StringComparison.OrdinalIgnoreCase)),
+        "external XML unsupported filter was not reported");
+    Expect(plan.Root.Video.Single().Items.All(item => item.MediaPath == path),
+        "external XML used the wrong media path");
+});
+
+Check("CMX3600 dissolve EDL round-trip preserves media and record timing", () =>
+{
+    var project = new EditorProject();
+    var sequence = project.ActiveSequence;
+    sequence.Name = "CMX cut";
+    sequence.Settings = SequenceSettings.Default with
+    {
+        FrameRate = SequenceFrameRate.Fps25
+    };
+    var media = new MediaAsset
+    {
+        FilePath = Path.Combine(Path.GetTempPath(), "EDL source.mov"),
+        HasVideo = true, HasAudio = true, DurationSeconds = 30
+    };
+    project.Media.Add(media);
+    sequence.Clips.Add(new TimelineClip
+    {
+        Name = "Take 1", MediaId = media.Id, TrackIndex = 2,
+        Start = 0, Duration = 4, SourceIn = 2
+    });
+    sequence.Clips.Add(new TimelineClip
+    {
+        Name = "Take 2", MediaId = media.Id, TrackIndex = 2,
+        Start = 3, Duration = 4, SourceIn = 7,
+        VideoTransition = VideoTransitionKind.Dissolve, VideoFadeIn = 1
+    });
+    var exported = TimelineInterchangeService.ExportEdl(project, sequence);
+    Expect(exported.EventCount == 2 && exported.Text.Contains("D 025"),
+        "CMX3600 did not emit the dissolve event");
+    var plan = TimelineInterchangeService.ParseEdl(exported.Text,
+        Path.GetTempPath(), sequence.Settings);
+    Expect(plan.Root.Video.Single().Items.Count == 2,
+        "EDL import lost one of the video events");
+    Expect(plan.Root.Video.Single().Items.Any(c =>
+        c.VideoTransition == VideoTransitionKind.Dissolve &&
+        Math.Abs(c.VideoFadeIn - 1) < 1e-6),
+        "EDL import lost dissolve duration");
+    Expect(plan.Root.Audio.Single().Items.Count == 2,
+        "B-channel events did not retain their embedded audio");
+    Near(plan.Root.Video.Single().Items[1].Start, 3,
+        "EDL rebase changed record time");
+});
+
+Check("interchange rejects missing paths and reports unsupported effects", () =>
+{
+    var badEdl = "TITLE: Missing reel\\nFCM: NON-DROP FRAME\\n" +
+        "001  AX       V     C        " +
+        "00:00:00:00 00:00:01:00 01:00:00:00 01:00:01:00\\n";
+    var rejected = false;
+    try
+    {
+        TimelineInterchangeService.ParseEdl(badEdl,
+            Path.GetTempPath(), SequenceSettings.Default);
+    }
+    catch (InvalidDataException) { rejected = true; }
+    Expect(rejected, "EDL silently invented a source path from AX reel");
+    var project = new EditorProject();
+    var clip = new TimelineClip
+    {
+        Name = "Graded", TrackIndex = 2, Duration = 2,
+        RotationDegrees = 45, Grade = new ColorGrade(Exposure: 1)
+    };
+    clip.SetKeyframe(ClipKeyframeProperty.Zoom, 1, 2);
+    project.ActiveSequence.Clips.Add(clip);
+    var exported = TimelineInterchangeService.ExportOtio(
+        project, project.ActiveSequence);
+    Expect(exported.Warnings.Any(w => w.Contains("keyframes")),
+        "interchange failed to warn about keyframe loss");
+    Expect(exported.Warnings.Any(w => w.Contains("colour")),
+        "interchange failed to warn about grade loss");
+    var rejectedXml = false;
+    try
+    {
+        TimelineInterchangeService.ParseFcp7Xml(
+            "<fcpxml version=\"1.10\"></fcpxml>", null,
+            SequenceSettings.Default);
+    }
+    catch (InvalidDataException) { rejectedXml = true; }
+    Expect(rejectedXml,
+        "FCPXML silently misread as legacy FCP7 xmeml");
+});
+
+Console.WriteLine($"Playback/GPU-first/inspector/interchange checks: {passed}/24 passed.");
+if (passed != 24) Environment.ExitCode = 1;
