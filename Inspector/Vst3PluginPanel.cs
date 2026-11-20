@@ -261,6 +261,7 @@ internal sealed class Vst3PluginPanel : UserControl
         Add("Remove", () => Mutate(chain => chain.RemoveAt(index)));
         Add("Parameters", () => _ = ToggleParametersAsync(effect), effect.Enabled);
         Add("Load preset", () => _ = LoadPresetAsync(effect), effect.Enabled);
+        Add("Save preset", () => _ = SavePresetAsync(effect), effect.Enabled);
         body.Children.Add(actions);
         if (_expandedId == effect.Id &&
             _parameters.TryGetValue(effect.Id, out var parameters))
@@ -391,6 +392,37 @@ internal sealed class Vst3PluginPanel : UserControl
             else values[p] = setting;
             chain[i] = chain[i] with { Parameters = values.ToArray() };
         });
+    }
+
+    private async Task SavePresetAsync(Vst3EffectInstance effect)
+    {
+        var storage = TopLevel.GetTopLevel(this)?.StorageProvider;
+        if (storage is null) return;
+        var file = await storage.SaveFilePickerAsync(new FilePickerSaveOptions
+        {
+            Title = "Export VST3 preset from " + effect.Name,
+            SuggestedFileName = effect.Name + ".vstpreset",
+            DefaultExtension = "vstpreset",
+            ShowOverwritePrompt = true,
+            FileTypeChoices = new[]
+            {
+                new FilePickerFileType("Steinberg VST 3 preset")
+                    { Patterns = new[] { "*.vstpreset" } }
+            }
+        });
+        var path = file?.TryGetLocalPath();
+        if (string.IsNullOrEmpty(path)) return;
+        try
+        {
+            var current = Chain.FirstOrDefault(item => item.Id == effect.Id);
+            if (current is null) return;
+            await Vst3HostClient.SavePresetAsync(current, path);
+            _host.SetStatus("Saved VST3 preset to " + Path.GetFileName(path));
+        }
+        catch (Exception ex)
+        {
+            _host.SetStatus("VST3 preset export failed: " + ex.Message);
+        }
     }
 
     private async Task LoadPresetAsync(Vst3EffectInstance effect)
