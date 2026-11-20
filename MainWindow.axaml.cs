@@ -806,6 +806,7 @@ public partial class MainWindow : Window
 
     private async void MainWindow_Closing(object? sender, WindowClosingEventArgs e)
     {
+        CancelVoiceoverTake();
         if (_allowClose || !_dirty)
         {
             // Mark the editor as shutting down before Avalonia closes
@@ -1671,6 +1672,7 @@ public partial class MainWindow : Window
 
     private void PausePlayback()
     {
+        if (!_voiceoverFinishing) CancelVoiceoverTake();
         StopReverseShuttle();
         CancelVstAudioPreparation();
         var wasPlaying = _playingRequested;
@@ -1897,6 +1899,12 @@ public partial class MainWindow : Window
             _project.ActiveSequence.DurationSeconds, _project.SequenceSettings.FrameRate);
         UpdateTimecode();
         Timeline.Refresh();
+        if (_voiceoverRecorder is not null && _voiceoverUsePlayback)
+        {
+            _ = FinishVoiceoverAsync(!_voiceoverIsPunch ||
+                _voiceoverCapturedAtIn is not null);
+            return;
+        }
         // The player owns all internal FFmpeg windows. This callback occurs
         // after the actual audio output clock reaches the sequence end.
         // Do not restart the player at a window boundary.
@@ -2069,6 +2077,7 @@ public partial class MainWindow : Window
         if (frame.Generation >= 0)
         {
             _project.PlayheadSeconds = frame.TimelineTime;
+            ObserveVoiceoverPlaybackFrame(frame.TimelineTime);
             var frameNumber = PreviewFrameConsistency.FrameAt(
                 frame.TimelineTime, _project.SequenceSettings.FrameRate);
 

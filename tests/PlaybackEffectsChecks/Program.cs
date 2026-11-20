@@ -728,5 +728,110 @@ Check("interchange rejects missing paths and reports unsupported effects", () =>
         "FCPXML silently misread as legacy FCP7 xmeml");
 });
 
-Console.WriteLine($"Playback/GPU-first/inspector/interchange checks: {passed}/24 passed.");
-if (passed != 24) Environment.ExitCode = 1;
+Check("punch overwrite preserves audio either side and unrelated lanes", () =>
+{
+    var project = new EditorProject();
+    var track = project.FirstAudioTrack;
+    var otherTrack = track + 1;
+    var original = new TimelineClip
+    {
+        Name = "Existing dialogue", TrackIndex = track, IsAudio = true,
+        Start = 0, SourceIn = 5, Duration = 10, VolumeDb = -4
+    };
+    var other = new TimelineClip
+    {
+        Name = "Music", TrackIndex = otherTrack, IsAudio = true,
+        Start = 0, SourceIn = 3, Duration = 10
+    };
+    project.Clips.Add(original);
+    project.Clips.Add(other);
+    project.LockedTracks[otherTrack] = true;
+    var file = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".wav");
+    File.WriteAllBytes(file, new byte[] { 0 });
+    try
+    {
+        var take = new MediaAsset { FilePath = file, HasAudio = true,
+            DurationSeconds = 5 };
+        var inserted = VoiceoverPunchEditing.PlaceTake(project, take,
+            project.Tracks[track].Id, 3, 1, 2, true);
+        Expect(inserted.Count == 1, "punch insert returned wrong clip count");
+        var punched = inserted.Single();
+        Near(punched.Start, 3, "punch start");
+        Near(punched.SourceIn, 1, "capture preroll source trim");
+        Near(punched.Duration, 2, "punch duration");
+        var remaining = project.Clips.Where(x =>
+            x.TrackIndex == track && x.Id != punched.Id)
+            .OrderBy(x => x.Start).ToArray();
+        Expect(remaining.Length == 2, "outer dialogue clips were not retained");
+        Near(remaining[0].Start, 0, "left clip start");
+        Near(remaining[0].Duration, 3, "left clip trim");
+        Near(remaining[0].SourceIn, 5, "left source mapping");
+        Near(remaining[1].Start, 5, "right clip start");
+        Near(remaining[1].SourceIn, 10, "right source mapping");
+        Expect(remaining.All(c => c.VolumeDb == -4),
+            "clip-level gain was lost during punch split");
+        Expect(project.Clips.Contains(other) && other.Start == 0,
+            "unrelated locked track was changed");
+    }
+    finally { File.Delete(file); }
+});
+
+Check("layered voiceover leaves existing audio untouched", () =>
+{
+    var project = new EditorProject();
+    var track = project.FirstAudioTrack;
+    var original = new TimelineClip
+    {
+        TrackIndex = track, IsAudio = true, Duration = 8, SourceIn = 2
+    };
+    project.Clips.Add(original);
+    var file = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".wav");
+    File.WriteAllBytes(file, new byte[] { 0 });
+    try
+    {
+        var take = new MediaAsset { FilePath = file, HasAudio = true,
+            DurationSeconds = 8 };
+        var layer = VoiceoverPunchEditing.PlaceTake(project, take,
+            project.Tracks[track].Id, 2, 0.5, 3, false);
+        Expect(layer.Count == 1 && project.Clips.Contains(original),
+            "layering removed source clips");
+        Near(layer.Single().Start, 2, "layered start");
+        Near(layer.Single().SourceIn, 0.5, "layered preroll");
+    }
+    finally { File.Delete(file); }
+});
+
+Check("voiceover rejects locked tracks and truncated take ranges", () =>
+{
+    var project = new EditorProject();
+    var track = project.FirstAudioTrack;
+    var file = Path.Combine(Path.GetTempPath(), Guid.NewGuid() + ".wav");
+    File.WriteAllBytes(file, new byte[] { 0 });
+    try
+    {
+        var take = new MediaAsset { FilePath = file, HasAudio = true,
+            DurationSeconds = 1 };
+        project.LockedTracks[track] = true;
+        var blocked = false;
+        try
+        {
+            VoiceoverPunchEditing.PlaceTake(project, take,
+                project.Tracks[track].Id, 0, 0, .5, true);
+        }
+        catch (InvalidOperationException) { blocked = true; }
+        Expect(blocked, "locked destination accepted recording");
+        project.LockedTracks[track] = false;
+        blocked = false;
+        try
+        {
+            VoiceoverPunchEditing.PlaceTake(project, take,
+                project.Tracks[track].Id, 0, .75, .5, false);
+        }
+        catch (InvalidOperationException) { blocked = true; }
+        Expect(blocked, "range extended beyond recorded samples");
+    }
+    finally { File.Delete(file); }
+});
+
+Console.WriteLine($"Playback/GPU-first/inspector/interchange/voiceover checks: {passed}/27 passed.");
+if (passed != 27) Environment.ExitCode = 1;

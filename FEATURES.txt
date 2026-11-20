@@ -6193,3 +6193,22 @@ masks, titles and transitions stay in CrypticVideo.
 
 No CI, automated build checks, project schema change or new dependencies
 (System.Text.Json only).
+
+
+## Voiceover Recording & Punch-In
+
+- **Record from the playhead** with microphone selection, a three-second
+  countdown, input peak meter and normal timeline playback as reference.
+  Record from an empty timeline, too. WAV takes are placed on an audio lane,
+  imported into the media bin and kept as editable external media.
+- **Punch in/out** with numeric timeline marks, selectable 0/3/5-second
+  pre-roll and automatic stop at the out-point. Sync against the actual
+  FFmpeg or GPU-first presented frame clock, not decoder launch time.
+  A per-take input offset corrects device-specific capture latency.
+- **Non-destructive overdub** replaces only the selected audio track's punch
+  interval, preserving clips before/after it, or layers the new take when
+  Replace is unchecked. Existing undo/redo, mix, export, and project
+  archive handling apply. Locked tracks reject capture; discard removes
+  unfinished takes.
+- Full workflow, timing details and a manual Windows recording checklist:
+  [docs/VOICEOVER_RECORDING.md](docs/VOICEOVER_RECORDING.md).

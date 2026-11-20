@@ -367,6 +367,7 @@ public partial class MainWindow
         }
         var admitted = _gpuCompositeSurface!.RequestTime(timelineTime);
         _project.PlayheadSeconds = timelineTime;
+        ObserveVoiceoverPlaybackFrame(timelineTime);
         Timeline.ShowPlayhead();
         var frame = GpuFirstFrameSchedule.FrameAt(timelineTime,
             _project.SequenceSettings.FrameRate);
