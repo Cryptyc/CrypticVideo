@@ -251,6 +251,7 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _closing = true;
+            _ = CleanupVstAudioPreviewAsync();
             _autosaveTimer.Stop();
             _effectHistoryTimer.Stop();
             RecoveryJournal.Finish(_recoverySession);
@@ -1671,6 +1672,7 @@ public partial class MainWindow : Window
     private void PausePlayback()
     {
         StopReverseShuttle();
+        CancelVstAudioPreparation();
         var wasPlaying = _playingRequested;
         _playingRequested = false;
         _activeGpuFirstPlayback = false;
