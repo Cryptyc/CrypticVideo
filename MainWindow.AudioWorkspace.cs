@@ -86,6 +86,9 @@ public partial class MainWindow
         var cleanup = new Button { Content = "Open Dialogue Cleanup for selected clips…" };
         cleanup.Click += DialogueCleanup_Click;
         stack.Children.Add(cleanup);
+        var voiceover = new Button { Content = "● Voiceover recording & punch-in…" };
+        voiceover.Click += Voiceover_Click;
+        stack.Children.Add(voiceover);
         var scroll = new ScrollViewer
         {
             Content = stack,
