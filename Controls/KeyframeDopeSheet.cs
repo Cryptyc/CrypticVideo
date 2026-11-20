@@ -72,7 +72,9 @@ internal sealed class KeyframeDopeSheet : Control
             SelectionChanged?.Invoke();
         }
         EditedClip = clip;
+        var oldCount = _selected.Count;
         _selected.RemoveWhere(key => clip is null || !clip.Keyframes.Contains(key));
+        if (_selected.Count != oldCount) SelectionChanged?.Invoke();
         InvalidateVisual();
     }
 
