@@ -42,9 +42,11 @@ Open **Effects & Properties → VST3 audio plug-ins**, then:
 4. Choose **Parameters** for editable values. Values are normalized 0–1
    (as defined by the plug-in). **◆ Key** inserts/updates an automation point
    at the playhead, and **Clear keys** removes that parameter's automation.
-5. Choose **Load preset** to import a vendor-provided `.vstpreset`.
-   The isolated worker validates its class and returns the saved plug-in
-   state, which stays embedded as Base64 in the project JSON.
+5. Choose **Load preset** to import a vendor-provided `.vstpreset`,
+   or **Save preset** to create a portable Steinberg `.vstpreset`. Both
+   actions run in the isolated worker. The imported state stays embedded
+   as Base64 in the native project JSON; preset export is committed only
+   after the worker successfully writes a complete file.
 
 Clip-local automation is in clip-relative seconds, track/master automation
 in sequence seconds. The processor evaluates each curve at **512-sample
