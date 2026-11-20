@@ -6234,9 +6234,10 @@ and then continues with the edit applied, in sync with the uninterrupted audio.
 - **No stale pictures:** each video compositor of a playback is numbered,
   and every frame carries its number. Lookahead frames from the replaced
   compositor are rejected, including frames already queued for display.
-- **Still restarts in full:** timelines with VST3 plug-ins (their stems are
-  re-prepared on every edit), GPU-first (GPU FX) playback, and any edit
-  made in the last frame of the timeline.
+- **Still restarts in full:** timelines with VST3 plug-ins (their audio
+  plays from offline-prepared stems, which this change does not carry
+  across edits), GPU-first (GPU FX) playback, and any edit made in the
+  last frame of the timeline.
 - **Multicam cuts** use the same path again. Previously the general
   "stop playback on edit" rule stopped the transport before the multicam
   monitor could swap only the picture, so angle cuts during playback also
@@ -6268,7 +6269,7 @@ stages give the baseline for the playback-engine work:
 4. Make a video edit within the last second of the timeline. Playback must
    reach the end and stop normally.
 5. Add a VST3 plug-in to any clip and repeat step 1. Playback restarts on
-   each edit while the stems are re-prepared, as before.
+   each edit, as before.
 6. With **GPU FX: On**, repeat step 1. Behaviour is unchanged (GPU-first
    falls back to the FFmpeg path on edits).
 7. Multicam: cut between angles while playing. The master audio must

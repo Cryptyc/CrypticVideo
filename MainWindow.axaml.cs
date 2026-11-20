@@ -1419,7 +1419,8 @@ public partial class MainWindow : Window
     private bool CanKeepPlaybackAudio()
     {
         // GPU-first playback has no software video graph to swap (PR 2), and
-        // VST3 stems are re-prepared for every revision.
+        // VST3 audio plays from offline-prepared stems whose cache key covers
+        // the whole render snapshot, video included.
         if (_activeGpuFirstPlayback || _activePlaybackSequence is not { } playing ||
             Vst3AudioPreparation.HasEffects(playing))
             return false;
