@@ -1112,7 +1112,15 @@ internal static partial class TimelineInterchangeService
                 {
                     Name = ClipName(item.Name), SourceSequenceId = nested.Id,
                     TrackIndex = track, Start = start, Duration = duration,
-                    SourceIn = Math.Max(0, item.SourceStart), IsAudio = audioTrack
+                    SourceIn = Math.Max(0, item.SourceStart), IsAudio = audioTrack,
+                    VideoTransition = audioTrack ? VideoTransitionKind.None :
+                        item.VideoTransition,
+                    VideoFadeIn = audioTrack ? 0 :
+                        Math.Clamp(item.VideoFadeIn, 0, duration),
+                    AudioTransition = audioTrack ? item.AudioTransition :
+                        AudioTransitionKind.None,
+                    AudioFadeIn = audioTrack ?
+                        Math.Clamp(item.AudioFadeIn, 0, duration) : 0
                 });
                 return;
             }
