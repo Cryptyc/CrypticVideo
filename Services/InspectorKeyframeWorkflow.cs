@@ -56,6 +56,34 @@ internal static class InspectorKeyframeWorkflow
         return moved;
     }
 
+    /// <summary>Change selected values across lanes by a percentage of each
+    /// property's own range. This preserves their times and easing exactly,
+    /// and commits the whole selection as a single undoable model mutation.</summary>
+    internal static IReadOnlyList<ClipKeyframe> AdjustValues(
+        TimelineClip clip, IReadOnlyCollection<ClipKeyframe> selected,
+        double percentOfRange)
+    {
+        if (selected.Count == 0 || !double.IsFinite(percentOfRange) ||
+            Math.Abs(percentOfRange) < 1e-9)
+            return Array.Empty<ClipKeyframe>();
+        var originals = clip.Keyframes.Where(selected.Contains).ToArray();
+        if (originals.Length == 0) return Array.Empty<ClipKeyframe>();
+        var modified = originals.Select(key =>
+        {
+            var (min, max) = ClipKeyframeMath.Range(key.Property);
+            var next = ClipKeyframeMath.ClampValue(key.Property,
+                key.Value + (max - min) * percentOfRange / 100);
+            return key with { Value = next };
+        }).ToArray();
+        if (modified.SequenceEqual(originals))
+            return Array.Empty<ClipKeyframe>();
+        var set = originals.ToHashSet();
+        clip.Keyframes.RemoveAll(set.Contains);
+        clip.Keyframes.AddRange(modified);
+        clip.Keyframes.Sort((a, b) => a.Time.CompareTo(b.Time));
+        return modified;
+    }
+
     internal static int Remove(TimelineClip clip, IReadOnlyCollection<ClipKeyframe> selected)
     {
         var count = clip.Keyframes.RemoveAll(selected.Contains);
