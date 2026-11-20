@@ -90,6 +90,11 @@ internal static partial class TimelineInterchangeService
         {
             var line = raw.Trim();
             if (line.Length == 0) continue;
+            if (line.Length > 8192)
+            {
+                bad++;
+                continue;
+            }
             if (line.StartsWith("*", StringComparison.Ordinal))
             {
                 if (current is null) continue;
