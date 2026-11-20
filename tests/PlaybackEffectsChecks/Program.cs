@@ -5,8 +5,10 @@ using CrypticVideo.Services;
 // same production frame-identity, keyframe and undo paths used by the GUI,
 // without Avalonia windows, FFmpeg launches or an automated CI workflow.
 var passed = 0;
+var total = 0;
 void Check(string name, Action test)
 {
+    total++;
     try
     {
         test();
@@ -499,8 +501,6 @@ Check("VST3 preparation detects enabled effects without loading plugins", () =>
         "master plugin was not discovered");
 });
 
-Console.WriteLine($"Playback/GPU-first/inspector/VST3 regression checks: {passed}/23 passed.");
-if (passed != 23) Environment.ExitCode = 1;
 Check("interchange file URLs preserve spaces and reserved characters", () =>
 {
     var folder = Path.Combine(Path.GetTempPath(), "CrypticVideo OTIO + XML #fixtures");
@@ -833,5 +833,5 @@ Check("voiceover rejects locked tracks and truncated take ranges", () =>
     finally { File.Delete(file); }
 });
 
-Console.WriteLine($"Playback/GPU-first/inspector/interchange/voiceover checks: {passed}/27 passed.");
-if (passed != 27) Environment.ExitCode = 1;
+Console.WriteLine($"Playback/GPU-first/inspector/interchange/voiceover checks: {passed}/{total} passed.");
+if (passed != total) Environment.ExitCode = 1;

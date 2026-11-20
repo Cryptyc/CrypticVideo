@@ -34,7 +34,6 @@ internal sealed class KeyframeDopeSheet : Control
     private ClipKeyframe? _drag;
     private double _dragX;
     private long _movedFrames;
-    private bool _changed;
     private string? _clipId;
 
     public TimelineClip? EditedClip { get; private set; }
@@ -223,7 +222,6 @@ internal sealed class KeyframeDopeSheet : Control
                 _drag = hit;
                 _dragX = point.X;
                 _movedFrames = 0;
-                _changed = false;
                 EditStarting?.Invoke();
                 e.Pointer.Capture(this);
             }
@@ -262,7 +260,6 @@ internal sealed class KeyframeDopeSheet : Control
         _selected.Clear();
         foreach (var key in moved) _selected.Add(key);
         _movedFrames += actual;
-        _changed = true;
         Edited?.Invoke();
         SelectionChanged?.Invoke();
         InvalidateVisual();
@@ -274,7 +271,6 @@ internal sealed class KeyframeDopeSheet : Control
         if (_drag is null) return;
         _drag = null;
         EditCompleted?.Invoke();
-        _changed = false;
         InvalidateVisual();
     }
 

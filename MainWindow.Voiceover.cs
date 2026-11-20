@@ -314,8 +314,17 @@ public partial class MainWindow
                     throw new OperationCanceledException();
                 var temp = Path.Combine(Path.GetTempPath(), "CrypticVideo",
                     "VoiceoverCapture", Guid.NewGuid().ToString("N") + ".wav");
-                _voiceoverRecorder = new VoiceoverRecordingService(device.Device, temp);
+                var recorder = new VoiceoverRecordingService(device.Device, temp);
+                _voiceoverRecorder = recorder;
                 _voiceoverCounting = false;
+                // A disk-write failure or unplugged microphone stops the device
+                // on its own. End the take straight away instead of leaving the
+                // UI showing a running recording until the user presses Stop.
+                _ = recorder.Stopped.ContinueWith(_ => Dispatcher.UIThread.Post(() =>
+                {
+                    if (ReferenceEquals(_voiceoverRecorder, recorder) && !_voiceoverFinishing)
+                        _ = FinishVoiceoverAsync(true);
+                }), TaskScheduler.Default);
                 if (_voiceoverUsePlayback)
                 {
                     _playingRequested = true;
@@ -325,7 +334,7 @@ public partial class MainWindow
                         throw new InvalidOperationException("Reference playback failed to start.");
                 }
                 else _voiceoverCapturedAtIn = 0;
-                _voiceoverTimer.Start();
+                _voiceoverTimer?.Start();
                 VoiceoverMessage(punch
                     ? "Recording pre-roll. Punch-in will start at the marked timeline time."
                     : "Recording. The video/audio timeline is the reference if available.");
@@ -411,6 +420,22 @@ public partial class MainWindow
     {
         if (_voiceoverRecorder is not null || _voiceoverCounting)
             _ = FinishVoiceoverAsync(false);
+    }
+
+    /// <summary>
+    /// Pause, seek and edits that stop playback end the take like Stop & save
+    /// rather than throwing it away. Only an unstarted count-in, or a full
+    /// take whose reference playback never reached the in point, is dropped.
+    /// Discard and window close still go through CancelVoiceoverTake.
+    /// </summary>
+    private void StopVoiceoverForPause()
+    {
+        if (_voiceoverFinishing) return;
+        if (_voiceoverCounting)
+            CancelVoiceoverTake();
+        else if (_voiceoverRecorder is not null)
+            _ = FinishVoiceoverAsync(_voiceoverIsPunch ||
+                _voiceoverCapturedAtIn is not null);
     }
 
     private async Task FinishVoiceoverAsync(bool keep)
@@ -527,8 +552,13 @@ public partial class MainWindow
         }
         catch (Exception ex)
         {
-            VoiceoverMessage("Could not save voiceover take: " + ex.Message +
-                (recorder is null ? "" : " Capture file: " + recorder.FilePath));
+            var detail = ex.InnerException is { } inner
+                ? ex.Message + " " + inner.Message : ex.Message;
+            // Only point at the capture file if it still exists; failed
+            // captures are deleted by the recorder.
+            VoiceoverMessage("Could not save voiceover take: " + detail +
+                (recorder is not null && File.Exists(recorder.FilePath)
+                    ? " Capture file: " + recorder.FilePath : ""));
         }
         finally
         {

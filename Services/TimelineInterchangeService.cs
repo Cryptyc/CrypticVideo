@@ -351,44 +351,60 @@ internal static partial class TimelineInterchangeService
                 track["kind"] = kind;
                 track["enabled"] = enabled;
                 var items = new JsonArray();
-                long cursor = 0;
-                foreach (var placed in lanes[lane])
+                // Standard OTIO puts clips end to end and lets a Transition
+                // borrow handle frames either side of the cut. An in-app
+                // dissolve overlaps two clips instead, so place the cut
+                // mid-overlap: the outgoing clip is trimmed back to the cut
+                // (out_offset of its tail becomes a handle) and the incoming
+                // clip starts at the cut (in_offset of its head becomes a
+                // handle). Track time then matches the editor exactly.
+                var placedClips = lanes[lane];
+                var headTrim = new long[placedClips.Count];
+                var tailTrim = new long[placedClips.Count];
+                for (var i = 1; i < placedClips.Count; i++)
                 {
-                    if (placed.Start > cursor)
-                        items.Add(Composable("Gap.1", "", Range(0, placed.Start - cursor)));
-                    var transferred = false;
-                    if (placed.Start < cursor)
+                    var overlap = placedClips[i - 1].End - placedClips[i].Start;
+                    if (overlap <= 0) continue;
+                    headTrim[i] = overlap / 2;
+                    tailTrim[i - 1] = overlap - headTrim[i];
+                }
+                long cursor = 0;
+                for (var i = 0; i < placedClips.Count; i++)
+                {
+                    var placed = placedClips[i];
+                    var start = placed.Start + headTrim[i];
+                    var end = placed.End - tailTrim[i];
+                    if (start > cursor)
+                        items.Add(Composable("Gap.1", "", Range(0, start - cursor)));
+                    var transferred = headTrim[i] > 0 || (i > 0 &&
+                        placedClips[i - 1].End > placed.Start);
+                    if (transferred)
                     {
-                        var overlap = cursor - placed.Start;
-                        // OTIO's two offsets express the amount of previous
-                        // and incoming media consumed by a standard dissolve.
-                        // Their sum must exactly match the overlapping edit.
-                        var inFrames = overlap / 2;
-                        var outFrames = overlap - inFrames;
                         items.Add(new JsonObject
                         {
                             ["OTIO_SCHEMA"] = "Transition.1",
                             ["name"] = "Cross Dissolve",
                             ["transition_type"] = "SMPTE_Dissolve",
-                            ["in_offset"] = Rt(inFrames),
-                            ["out_offset"] = Rt(outFrames),
+                            ["in_offset"] = Rt(headTrim[i]),
+                            ["out_offset"] = Rt(tailTrim[i - 1]),
                             ["metadata"] = new JsonObject(),
                             ["enabled"] = true
                         });
-                        transferred = true;
                     }
-                    items.Add(Item(sequence, placed.Clip, placed.End - placed.Start,
+                    items.Add(Item(sequence, placed.Clip, end - start, headTrim[i],
                         embeddedAudio, depth, ancestors, transferred));
-                    cursor = placed.End;
+                    cursor = end;
                 }
                 track["children"] = items;
                 children.Add(track);
             }
         }
 
+        /// <param name="headTrim">Timeline frames removed from the clip's
+        /// head because a transition before it uses them as a handle.</param>
         private JsonObject Item(EditorSequence sequence, TimelineClip clip,
-            long duration, bool embeddedAudio, int depth, HashSet<string> ancestors,
-            bool transferredDissolve)
+            long duration, long headTrim, bool embeddedAudio, int depth,
+            HashSet<string> ancestors, bool transferredDissolve)
         {
             Events++;
             if (HasTransitionOrFade(clip) && !embeddedAudio &&
@@ -416,8 +432,8 @@ internal static partial class TimelineInterchangeService
                 if (clip.TimeRemap.Enabled)
                     Warnings.Add("{0} speed change(s) on nested clips were not exported.");
                 return Stack(nested, clip.Name,
-                    Range(SequenceTimecode.FrameAt(clip.SourceIn, Rate), duration),
-                    depth + 1, ancestors);
+                    Range(SequenceTimecode.FrameAt(clip.SourceIn, Rate) + headTrim,
+                        duration), depth + 1, ancestors);
             }
 
             if (clip.Title is not null || clip.IsAdjustmentLayer)
@@ -442,8 +458,12 @@ internal static partial class TimelineInterchangeService
             var asset = Asset(clip);
             var timing = ClipTiming(clip, duration, Rate, Warnings);
             var offset = asset is null ? 0 : SourceTimecodeFrames(asset, _settings);
+            // A reversed clip's exported start is already its lowest source
+            // frame, so trimming its head never moves that start.
+            var sourceShift = timing.Freeze || timing.Speed <= 0 ? 0 :
+                (long)Math.Round(headTrim * timing.Speed);
             var item = Composable("Clip.1", clip.Name,
-                Range(offset + timing.SourceStart, duration), metadata);
+                Range(offset + timing.SourceStart + sourceShift, duration), metadata);
             if (asset is null)
             {
                 Warnings.Add("{0} clip(s) referenced media missing from the project.");
@@ -803,25 +823,49 @@ internal static partial class TimelineInterchangeService
                 Enabled = node["enabled"] is not JsonValue e || !e.TryGetValue<bool>(out var on) || on
             };
             double cursor = 0;
+            double pendingHead = 0;
             double pendingOverlap = 0;
             bool pendingDissolve = false;
+            // Index of the item ending exactly at the cursor, if any; a
+            // following transition extends it into its tail handle.
+            var lastAdjacent = -1;
             foreach (var child in node["children"] as JsonArray ?? new JsonArray())
             {
                 if (child is not JsonObject item) continue;
                 var schema = Schema(item);
                 if (schema == "Transition")
                 {
+                    // Standard OTIO: items stay end to end and the transition
+                    // spans [cut - in_offset, cut + out_offset]. The incoming
+                    // item starts in_offset early (head handle) and the
+                    // outgoing item runs out_offset late (tail handle). The
+                    // editor models that as an overlap of in + out.
                     var head = Seconds(item["in_offset"]) ?? 0;
                     var tail = Seconds(item["out_offset"]) ?? 0;
-                    var overlap = head + tail;
-                    if (overlap < 0 || !double.IsFinite(overlap) ||
-                        overlap > 3600 || overlap > cursor + 1e-6)
+                    if (head < 0 || tail < 0 || !double.IsFinite(head + tail) ||
+                        head + tail > 3600 || head > cursor + 1e-6)
                     {
                         Warnings.Add("{0} invalid OTIO transition(s) were ignored.");
                         continue;
                     }
-                    cursor = Math.Max(0, cursor - overlap);
-                    pendingOverlap = overlap;
+                    if (lastAdjacent >= 0)
+                    {
+                        var previous = track.Items[lastAdjacent];
+                        var room = TailHandle(previous);
+                        if (tail > room + 1e-6)
+                        {
+                            Warnings.Add("{0} OTIO transition(s) needed more source " +
+                                "media after the outgoing clip than exists; they were shortened.");
+                            tail = room;
+                        }
+                        track.Items[lastAdjacent] = previous with
+                        {
+                            Duration = previous.Duration + tail
+                        };
+                    }
+                    else tail = 0;
+                    pendingHead = head;
+                    pendingOverlap = head + tail;
                     var transitionType = Text(item, "transition_type");
                     pendingDissolve = transitionType is "SMPTE_Dissolve" or
                         "SMPTE_DISSOLVE" or "Dissolve";
@@ -841,6 +885,7 @@ internal static partial class TimelineInterchangeService
 
                 var enabled = item["enabled"] is not JsonValue ev ||
                     !ev.TryGetValue<bool>(out var isOn) || isOn;
+                var countBefore = track.Items.Count;
                 switch (schema)
                 {
                     case "Gap":
@@ -851,11 +896,16 @@ internal static partial class TimelineInterchangeService
                         if (duration < 0) duration = nested.Duration;
                         if (nested.Name.Length == 0) nested.Name = Text(item, "name");
                         if (enabled && duration > 0)
-                            track.Items.Add(new ItemPlan(Name(item, "Nested sequence"), cursor,
-                                duration, range?.Start ?? 0, null, nested, 1, false, null, null,
+                        {
+                            var nestedStart = range?.Start ?? 0;
+                            var lead = HeadHandle(nestedStart, 0, 1, false);
+                            track.Items.Add(new ItemPlan(Name(item, "Nested sequence"),
+                                cursor - lead, duration + lead, nestedStart - lead, null,
+                                nested, 1, false, null, null,
                                 VideoTransition: pendingDissolve && pendingOverlap > 0
                                     ? VideoTransitionKind.Dissolve : VideoTransitionKind.None,
                                 VideoFadeIn: pendingDissolve ? pendingOverlap : 0));
+                        }
                         break;
                     }
                     case "Clip":
@@ -874,8 +924,12 @@ internal static partial class TimelineInterchangeService
                             break;
                         }
                         var (speed, freeze) = Speed(item);
-                        track.Items.Add(new ItemPlan(Name(item, Path.GetFileName(path)), cursor,
-                            duration, range?.Start ?? available?.Start ?? 0, path, null,
+                        var sourceStart = range?.Start ?? available?.Start ?? 0;
+                        var lead = HeadHandle(sourceStart, available?.Start ?? 0,
+                            speed, freeze);
+                        track.Items.Add(new ItemPlan(Name(item, Path.GetFileName(path)),
+                            cursor - lead, duration + lead,
+                            sourceStart - (freeze ? 0 : lead * speed), path, null,
                             speed, freeze, available?.Start, available?.Duration,
                             VideoTransition: pendingDissolve && pendingOverlap > 0
                                 ? VideoTransitionKind.Dissolve : VideoTransitionKind.None,
@@ -889,12 +943,46 @@ internal static partial class TimelineInterchangeService
                         Warnings.Add("{0} unsupported OTIO item(s) were left as gaps.");
                         break;
                 }
+                lastAdjacent = track.Items.Count > countBefore ? track.Items.Count - 1 : -1;
                 cursor += Math.Max(0, duration);
+                pendingHead = 0;
                 pendingOverlap = 0;
                 pendingDissolve = false;
             }
             track.Duration = cursor;
             return track;
+
+            // Seconds the incoming item can start early, limited by the
+            // media before its in point when the available range is known.
+            double HeadHandle(double sourceStart, double availableStart,
+                double speed, bool freeze)
+            {
+                if (pendingHead <= 0) return 0;
+                var lead = pendingHead;
+                if (!freeze && speed > 0)
+                {
+                    var room = Math.Max(0, (sourceStart - availableStart) / speed);
+                    if (lead > room + 1e-6)
+                    {
+                        Warnings.Add("{0} OTIO transition(s) needed more source " +
+                            "media before the incoming clip than exists; they were shortened.");
+                        pendingOverlap -= lead - room;
+                        lead = room;
+                    }
+                }
+                return lead;
+            }
+        }
+
+        /// <summary>Seconds an outgoing item can run past its out point.</summary>
+        private static double TailHandle(ItemPlan item)
+        {
+            if (item.Freeze || item.Nested is not null ||
+                item.AvailableDuration is not { } length || item.Speed <= 0)
+                return double.PositiveInfinity;
+            var end = item.SourceStart + item.Duration * item.Speed;
+            var limit = (item.AvailableStart ?? 0) + length;
+            return Math.Max(0, (limit - end) / item.Speed);
         }
 
         private static string Name(JsonObject item, string fallback)

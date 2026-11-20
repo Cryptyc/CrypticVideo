@@ -5,6 +5,7 @@ using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using CrypticVideo.Controls;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
@@ -73,8 +74,11 @@ internal sealed class Vst3PluginPanel : UserControl
             PlaceholderText = "Choose an audio effect"
         };
         _classes.SelectionChanged += (_, _) =>
-            _add.IsEnabled = _classes.SelectedItem is Vst3PluginClass &&
-                Editable;
+        {
+            if (_add is not null)
+                _add.IsEnabled = _classes.SelectedItem is Vst3PluginClass &&
+                    Editable;
+        };
         catalogControls.Children.Add(_classes);
         _add = new Button
         {

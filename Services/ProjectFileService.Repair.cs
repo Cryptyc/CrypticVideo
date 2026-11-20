@@ -206,7 +206,8 @@ internal static partial class ProjectFileService
             DuckThresholdDb = Clamp(strip.DuckThresholdDb, -60, -6, d.DuckThresholdDb),
             DuckRatio = Clamp(strip.DuckRatio, 1, 20, d.DuckRatio),
             DuckAttackMs = Clamp(strip.DuckAttackMs, 1, 1000, d.DuckAttackMs),
-            DuckReleaseMs = Clamp(strip.DuckReleaseMs, 20, 3000, d.DuckReleaseMs)
+            DuckReleaseMs = Clamp(strip.DuckReleaseMs, 20, 3000, d.DuckReleaseMs),
+            Vst3Effects = Vst3EffectRules.Repair(strip.Vst3Effects)
         };
         return ValidAudioStrip(repaired) ? repaired : d;
     }
@@ -220,7 +221,8 @@ internal static partial class ProjectFileService
             GainDb = Clamp(master.GainDb, -24, 12, d.GainDb),
             LimiterCeilingDb = Clamp(master.LimiterCeilingDb, -12, 0, d.LimiterCeilingDb),
             TargetLufs = Clamp(master.TargetLufs, -30, -8, d.TargetLufs),
-            TruePeakDb = Clamp(master.TruePeakDb, -9, -.1, d.TruePeakDb)
+            TruePeakDb = Clamp(master.TruePeakDb, -9, -.1, d.TruePeakDb),
+            Vst3Effects = Vst3EffectRules.Repair(master.Vst3Effects)
         };
         return ValidMasterBus(repaired) ? repaired : d;
     }
@@ -530,11 +532,7 @@ internal static partial class ProjectFileService
         else if (clip.Vst3Effects.Count > 0)
         {
             var before = clip.Vst3Effects.Count;
-            var ids = new HashSet<string>(StringComparer.Ordinal);
-            clip.Vst3Effects = clip.Vst3Effects
-                .Where(effect => Vst3EffectInstance.IsValid(effect) &&
-                    ids.Add(effect.Id))
-                .Take(Vst3EffectInstance.MaxPerChain).ToList();
+            clip.Vst3Effects = Vst3EffectRules.Repair(clip.Vst3Effects)!;
             Removed(before - clip.Vst3Effects.Count, "VST3 effect");
         }
         if (clip.Grade is not null && (!ColorGrade.IsValid(clip.Grade) || (clip.IsAudio && !clip.Grade.IsNeutral)))

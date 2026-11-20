@@ -1672,7 +1672,7 @@ public partial class MainWindow : Window
 
     private void PausePlayback()
     {
-        if (!_voiceoverFinishing) CancelVoiceoverTake();
+        StopVoiceoverForPause();
         StopReverseShuttle();
         CancelVstAudioPreparation();
         var wasPlaying = _playingRequested;
