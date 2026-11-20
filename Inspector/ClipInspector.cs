@@ -41,7 +41,7 @@ internal sealed class ClipInspector : UserControl
     private readonly StackPanel _videoSection, _transformSection, _transitionSection, _audioSection;
     private readonly Border _titleCard, _effectsCard, _lookCard, _transitionCard,
         _transformCard, _maskCard, _keyingCard, _stabilizationCard, _timeRemapCard,
-        _audioCard, _mixerCard, _keyframesCard;
+        _audioCard, _mixerCard, _keyframesCard, _vst3Card;
     private readonly ComboBox _sectionFilter;
     private readonly TextBox _effectSearch;
     private readonly Button _clearEffectSearch;
@@ -64,6 +64,7 @@ internal sealed class ClipInspector : UserControl
     public MaskPanel Masks { get; }
     public KeyingPanel Keying { get; }
     public AudioMixerPanel AudioMixer { get; }
+    public Vst3PluginPanel Vst3Plugins { get; }
 
     public ClipInspector(IClipEditHost host, InspectorSections sections)
     {
@@ -286,6 +287,11 @@ internal sealed class ClipInspector : UserControl
         _mixerCard = InspectorUi.SectionCard("Audio mixer",
             "Track levels and audio processing", AudioMixer);
         body.Children.Add(_mixerCard);
+        Vst3Plugins = new Vst3PluginPanel(host);
+        _vst3Card = InspectorUi.SectionCard("VST3 audio plug-ins",
+            "Scan, order, bypass, automate and save third-party stereo effects",
+            Vst3Plugins);
+        body.Children.Add(_vst3Card);
 
         Keyframes = new KeyframePanel(host);
         _keyframesCard = InspectorUi.SectionCard("Keyframe animation",
@@ -415,6 +421,8 @@ internal sealed class ClipInspector : UserControl
             Match("Audio", "Volume", "Level", "Gain", "Fade", "Crossfade");
         _mixerCard.IsVisible = audio && (!searching || clip is not null) &&
             Match("Audio mixer", "Mix", "Ducking", "Loudness", "Pan");
+        _vst3Card.IsVisible = audio &&
+            Match("VST3", "VST 3", "Plugin", "Plug-in", "Audio effects", "Preset");
         _keyframesCard.IsVisible = animation &&
             (!searching || clip is not null) &&
             Match("Keyframe", "Animation", "Easing", "Interpolation");
@@ -423,7 +431,7 @@ internal sealed class ClipInspector : UserControl
         {
             _titleCard, _effectsCard, _lookCard, _transitionCard,
             _transformCard, _maskCard, _keyingCard, _stabilizationCard,
-            _timeRemapCard, _audioCard, _mixerCard, _keyframesCard
+            _timeRemapCard, _audioCard, _mixerCard, _vst3Card, _keyframesCard
         };
         if (searching)
         {
@@ -465,6 +473,7 @@ internal sealed class ClipInspector : UserControl
         _timeRemap.Sync(clip);
         _colorGrade.Sync(clip);
         AudioMixer.Sync();
+        Vst3Plugins.Sync(clip);
         var values = clip?.GetEffectsAt(clip is null ? 0 : EffectSlider.ClipTime(_host.Project, clip));
         _rotation.Show(values?.RotationDegrees ?? 0, clip?.Id);
         _zoom.Show(values?.Zoom ?? 1, clip?.Id);
