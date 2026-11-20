@@ -1838,6 +1838,7 @@ public partial class MainWindow : Window
             // composites every video layer, renders black gaps, and mixes all audio
             // audio (plus legacy embedded audio) without duplication.
             var sequence = CapturePreviewSequence();
+            if (!ResolveVst3PreviewAudio(ref sequence)) return;
             if (_project.PlayheadSeconds >= sequence.DurationSeconds - .001)
             {
                 PausePlayback();
