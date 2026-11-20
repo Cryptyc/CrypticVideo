@@ -19,6 +19,11 @@ Zoom, Position X, Position Y, Volume and Adjustment strength.
   whole sequence frames, preserving easing and relative spacing. The batch
   clamps to clip boundaries and stops at unselected keys on the same
   property. A drag is one existing timeline undo step.
+- **Left/Right** nudges all selected keys by one sequence frame;
+  **Shift+Left/Right** nudges by 10 frames, stopping at neighbours.
+- **Up/Down** adjusts all selected values by 1% of each property's
+  allowed range; **Shift+Up/Down** adjusts by 10% per press, preserving
+  their times and easing. Each nudge is one undo step.
 - **Delete** / **Delete selected** removes all selected keys in one undo
   operation. **Select all** provides a mouse alternative to Ctrl+A.
 - The existing property-specific **curve graph**, click-to-seek,
@@ -88,8 +93,8 @@ From the repository root:
 dotnet run -c Debug --project tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj
 ```
 
-The existing headless harness now includes **17** checks in total,
-including 5 new scenarios for multi-key moves, neighbour collision
+The existing headless harness now includes **18** checks in total,
+including 6 new scenarios for multi-key time/value editing, neighbour collision
 boundaries, compatible/incompatible curve paste, effect group bypass
 roundtripping and grouped ordering/undo/redo.
 
