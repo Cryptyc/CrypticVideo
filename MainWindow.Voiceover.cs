@@ -24,7 +24,8 @@ public partial class MainWindow
     private Window? _voiceoverWindow;
     private TextBlock? _voiceoverFeedback;
     private ProgressBar? _voiceoverPeak;
-    private Button? _voiceoverRecordButton, _voiceoverPunchButton, _voiceoverStopButton;
+    private Button? _voiceoverRecordButton, _voiceoverPunchButton, _voiceoverStopButton,
+        _voiceoverDiscardButton;
     private DispatcherTimer? _voiceoverTimer;
     private CancellationTokenSource? _voiceoverCountIn;
     private VoiceoverRecordingService? _voiceoverRecorder;
@@ -184,6 +185,7 @@ public partial class MainWindow
         _voiceoverPunchButton = new Button { Content = "● Punch in/out" };
         _voiceoverStopButton = new Button { Content = "■ Stop & save", IsEnabled = false };
         var discard = new Button { Content = "Discard", IsEnabled = false };
+        _voiceoverDiscardButton = discard;
         _voiceoverRecordButton.Click += async (_, _) => await StartVoiceoverAsync(false);
         _voiceoverPunchButton.Click += async (_, _) => await StartVoiceoverAsync(true);
         _voiceoverStopButton.Click += (_, _) => _ = FinishVoiceoverAsync(true);
@@ -222,6 +224,7 @@ public partial class MainWindow
             _voiceoverRecordButton = null;
             _voiceoverPunchButton = null;
             _voiceoverStopButton = null;
+            _voiceoverDiscardButton = null;
         };
         dialog.Show(this);
 
@@ -313,6 +316,8 @@ public partial class MainWindow
                     _playingRequested = true;
                     SetPlayButtons();
                     PlayCurrentSegment();
+                    if (!_playingRequested)
+                        throw new InvalidOperationException("Reference playback failed to start.");
                 }
                 else _voiceoverCapturedAtIn = 0;
                 _voiceoverTimer.Start();
@@ -353,6 +358,21 @@ public partial class MainWindow
         if (_voiceoverRecordButton is not null) _voiceoverRecordButton.IsEnabled = !active;
         if (_voiceoverPunchButton is not null) _voiceoverPunchButton.IsEnabled = !active;
         if (_voiceoverStopButton is not null) _voiceoverStopButton.IsEnabled = active;
+        if (_voiceoverDiscardButton is not null) _voiceoverDiscardButton.IsEnabled = active;
+    }
+
+    /// <summary>Called from the actual FFmpeg or GPU-first presentation clock,
+    /// not from PlayCurrentSegment (which may buffer for several seconds).</summary>
+    private void ObserveVoiceoverPlaybackFrame(double timelineTime)
+    {
+        if (_voiceoverRecorder is not { } recorder || !_voiceoverUsePlayback ||
+            _voiceoverCapturedAtIn is not null ||
+            timelineTime < _voiceoverIn - 0.5 / _project.FrameRate)
+            return;
+        // If the first observable frame straddled the in point, compensate
+        // for the fraction of the timeline that advanced before this callback.
+        _voiceoverCapturedAtIn = Math.Max(0, recorder.ElapsedSeconds -
+            Math.Max(0, timelineTime - _voiceoverIn));
     }
 
     private void VoiceoverTick(object? sender, EventArgs e)
@@ -369,18 +389,17 @@ public partial class MainWindow
         if (_voiceoverUsePlayback)
         {
             var time = _project.PlayheadSeconds;
-            if (_voiceoverCapturedAtIn is null && time >= _voiceoverIn)
-                _voiceoverCapturedAtIn = recorder.ElapsedSeconds;
             if (_voiceoverIsPunch && time >= _voiceoverOut - 0.5 / _project.FrameRate)
             {
                 _ = FinishVoiceoverAsync(true);
                 return;
             }
         }
-        VoiceoverMessage(_voiceoverIsPunch && _voiceoverCapturedAtIn is null
-            ? $"Recording pre-roll • {_project.PlayheadSeconds:0.00}s / {_voiceoverIn:0.00}s"
-            : $"● REC  {_project.PlayheadSeconds:0.00}s • " +
-                $"{recorder.DurationSeconds:0.0}s captured • use Stop & save to finish.");
+        if (_voiceoverFeedback is not null)
+            _voiceoverFeedback.Text = _voiceoverIsPunch && _voiceoverCapturedAtIn is null
+                ? $"Recording pre-roll • {_project.PlayheadSeconds:0.00}s / {_voiceoverIn:0.00}s"
+                : $"● REC  {_project.PlayheadSeconds:0.00}s • " +
+                    $"{recorder.DurationSeconds:0.0}s captured • use Stop & save to finish.";
     }
 
     private void CancelVoiceoverTake()
