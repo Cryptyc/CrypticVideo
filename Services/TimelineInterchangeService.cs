@@ -14,15 +14,15 @@ internal sealed record InterchangeExport(string Text, int EventCount,
 /// <summary>
 /// Editorial interchange with other NLE, grading and audio tools.
 ///
-/// Exports the active sequence as OpenTimelineIO JSON (.otio, every track,
-/// nested sequences as nested stacks, constant speed changes, markers) or as
-/// a CMX3600 EDL (the primary V1 picture track only). Imports .otio files as
-/// a new sequence. Only the edit itself is exchanged: cuts, gaps, source
-/// ranges, speed and markers. Effects, grades, transforms, keyframes, titles
-/// and transitions are not transferred and are reported as warnings.
+/// Supports OpenTimelineIO JSON (OTIO clips, tracks, nested stacks and
+/// standard dissolve transitions), Final Cut Pro 7 XML (xmeml v5) and
+/// CMX3600 EDL (single picture track). The three formats share one
+/// normalized, frame-based import plan and media-relinking workflow.
+/// Advanced effects, keyframes and graphics cannot be faithfully represented
+/// and are explicitly reported to the operator.
 ///
-/// All positions are whole frames of the sequence timebase. Record
-/// timecode starts at 00:00:00:00, matching the editor's own timecode.
+/// All positions are whole frames of the sequence timebase. Exported record
+/// timecode begins at 00:00:00:00; EDL import rebases nonzero record starts.
 /// </summary>
 internal static partial class TimelineInterchangeService
 {
