@@ -231,5 +231,121 @@ Check("GPU-first frame deadlines can seek without accumulating rounding error", 
     }
 });
 
-Console.WriteLine($"Playback/GPU-first regression checks: {passed}/12 passed.");
-if (passed != 12) Environment.ExitCode = 1;
+Check("multi-lane batch moves preserve easing, spacing and other properties", () =>
+{
+    var clip = new TimelineClip { Start = 0, Duration = 10 };
+    clip.SetKeyframe(ClipKeyframeProperty.Rotation, 1, 20, KeyframeEasing.EaseIn);
+    clip.SetKeyframe(ClipKeyframeProperty.PositionX, 2, 50, KeyframeEasing.Hold);
+    clip.SetKeyframe(ClipKeyframeProperty.VolumeDb, 3, -6);
+    var selection = clip.Keyframes.Where(k =>
+        k.Property != ClipKeyframeProperty.VolumeDb).ToArray();
+    var moved = InspectorKeyframeWorkflow.Translate(clip, selection, 15, 30);
+    Expect(moved.Count == 2, "batch move failed");
+    Near(moved.Single(k => k.Property == ClipKeyframeProperty.Rotation).Time,
+        1.5, "rotation moved incorrectly");
+    Near(moved.Single(k => k.Property == ClipKeyframeProperty.PositionX).Time,
+        2.5, "position moved incorrectly");
+    Expect(moved.Single(k => k.Property == ClipKeyframeProperty.PositionX).Easing ==
+        KeyframeEasing.Hold, "easing lost");
+    Near(clip.Keyframes.Single(k => k.Property == ClipKeyframeProperty.VolumeDb).Time,
+        3, "unselected lane moved");
+});
+
+Check("batch movement refuses collisions and clamps at clip edges", () =>
+{
+    var clip = new TimelineClip { Duration = 4 };
+    clip.SetKeyframe(ClipKeyframeProperty.Rotation, 1, 5);
+    clip.SetKeyframe(ClipKeyframeProperty.Rotation, 2, 50);
+    var first = clip.Keyframes.Single(k => Math.Abs(k.Time - 1) < 1e-6);
+    var conflict = InspectorKeyframeWorkflow.Translate(clip, new[] { first }, 30, 30);
+    Expect(conflict.Count == 0, "colliding move overwrote neighbouring key");
+    Expect(clip.Keyframes.Count == 2, "collision changed the keyframe count");
+    var moved = InspectorKeyframeWorkflow.Translate(clip,
+        clip.Keyframes.ToArray(), 99999, 30);
+    Expect(moved.Count == 2, "bounded movement failed");
+    Expect(moved.All(k => k.Time >= 0 && k.Time <= 4), "keys exceeded clip");
+    Near(moved.Max(k => k.Time), 4, "group did not stop at edge");
+});
+
+Check("curve clipboard anchors compatible X-Y curves and preserves easing", () =>
+{
+    var source = new TimelineClip { Duration = 8 };
+    source.SetKeyframe(ClipKeyframeProperty.PositionX, .5, 40,
+        KeyframeEasing.EaseOut);
+    source.SetKeyframe(ClipKeyframeProperty.PositionX, 1, 100,
+        KeyframeEasing.Hold);
+    var copy = InspectorCurveClipboard.Copy(source, ClipKeyframeProperty.PositionX)!;
+    var target = new TimelineClip { Duration = 5 };
+    Expect(!copy.CanPaste(target, ClipKeyframeProperty.Rotation, 2, 30),
+        "incompatible property accepted");
+    Expect(!copy.CanPaste(target, ClipKeyframeProperty.PositionY, 4.8, 30),
+        "out-of-bounds curve accepted");
+    Expect(copy.Paste(target, ClipKeyframeProperty.PositionY, 2, 30),
+        "compatible curve rejected");
+    var keys = target.Keyframes.OrderBy(k => k.Time).ToArray();
+    Expect(keys.Length == 2, "incorrect pasted point count");
+    Near(keys[0].Time, 2, "incorrect anchored curve time");
+    Near(keys[1].Time, 2.5, "incorrect relative curve spacing");
+    Expect(keys[0].Easing == KeyframeEasing.EaseOut &&
+           keys[1].Easing == KeyframeEasing.Hold, "curve easing changed");
+});
+
+Check("effect group bypass restores mixed states and survives JSON", () =>
+{
+    var clip = new TimelineClip { Duration = 5 };
+    var a = StackEffectRules.Create(StackEffectKind.Blur);
+    var b = StackEffectRules.Create(StackEffectKind.Contrast) with { Enabled = false };
+    clip.EffectStack.AddRange(new[] { a, b });
+    Expect(StackEffectGroupEditing.Group(clip, new[] { a.Id, b.Id }),
+        "could not group neighbouring filters");
+    var group = clip.EffectStack[0].GroupId;
+    Expect(group.Length > 0 && clip.EffectStack[1].GroupId == group,
+        "group membership mismatch");
+    Expect(StackEffectGroupEditing.ToggleBypass(clip, group),
+        "could not bypass group");
+    Expect(clip.EffectStack.All(e => !e.Enabled && e.GroupEnabledBeforeBypass.HasValue),
+        "bypass did not retain states");
+    var json = System.Text.Json.JsonSerializer.Serialize(clip.EffectStack);
+    var restored = System.Text.Json.JsonSerializer.Deserialize<StackEffect[]>(json)!;
+    clip.EffectStack.Clear();
+    clip.EffectStack.AddRange(restored);
+    Expect(StackEffectGroupEditing.ToggleBypass(clip, group),
+        "could not restore persisted bypass");
+    Expect(clip.EffectStack[0].Enabled && !clip.EffectStack[1].Enabled &&
+           clip.EffectStack.All(e => e.GroupEnabledBeforeBypass is null),
+        "mixed original states were not restored");
+    Expect(clip.EffectStack.All(e => StackEffectRules.IsValid(e, false)),
+        "grouped effects failed validation");
+});
+
+Check("group ordering and undo restore without breaking adjacency", () =>
+{
+    var project = new EditorProject();
+    var clip = new TimelineClip { Duration = 5 };
+    var first = StackEffectRules.Create(StackEffectKind.Sepia);
+    var second = StackEffectRules.Create(StackEffectKind.Blur);
+    var third = StackEffectRules.Create(StackEffectKind.Contrast);
+    clip.EffectStack.AddRange(new[] { first, second, third });
+    project.Clips.Add(clip);
+    var before = TimelineState.Capture(project, new[] { clip.Id });
+    Expect(StackEffectGroupEditing.Group(clip, new[] { first.Id, second.Id }),
+        "group failed");
+    var id = clip.EffectStack[0].GroupId;
+    Expect(StackEffectGroupEditing.Move(clip, id, 1), "group failed to move");
+    Expect(clip.EffectStack[0].Id == third.Id &&
+           clip.EffectStack[1].GroupId == id &&
+           clip.EffectStack[2].GroupId == id, "group split during reorder");
+    var history = new TimelineEditHistory();
+    var after = TimelineState.Capture(project, new[] { clip.Id });
+    Expect(history.Record(before, after), "group history not recorded");
+    history.Undo(after)!.Restore(project);
+    Expect(project.Clips.Single().EffectStack.All(e => e.GroupId == ""),
+        "undo did not clear group metadata");
+    history.Redo(TimelineState.Capture(project, new[] { clip.Id }))!
+        .Restore(project);
+    Expect(project.Clips.Single().EffectStack[1].GroupId == id,
+        "redo did not restore grouped ordering");
+});
+
+Console.WriteLine($"Playback/GPU-first/inspector regression checks: {passed}/17 passed.");
+if (passed != 17) Environment.ExitCode = 1;
