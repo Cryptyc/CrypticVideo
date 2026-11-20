@@ -291,6 +291,28 @@ internal sealed class KeyframeDopeSheet : Control
         EndDrag();
     }
 
+    /// <summary>Keyboard nudges edit all selected values or times as one
+    /// snapshot operation. No other lanes or interpolators are touched.</summary>
+    private void NudgeSelection(int frames, double valuePercent)
+    {
+        if (EditedClip is not { } clip || _selected.Count == 0) return;
+        EditStarting?.Invoke();
+        var changed = frames != 0
+            ? InspectorKeyframeWorkflow.Translate(clip, _selected,
+                frames, FrameRate)
+            : InspectorKeyframeWorkflow.AdjustValues(clip, _selected,
+                valuePercent);
+        if (changed.Count > 0)
+        {
+            _selected.Clear();
+            foreach (var key in changed) _selected.Add(key);
+            Edited?.Invoke();
+            SelectionChanged?.Invoke();
+        }
+        EditCompleted?.Invoke();
+        InvalidateVisual();
+    }
+
     protected override void OnKeyDown(KeyEventArgs e)
     {
         base.OnKeyDown(e);
@@ -302,6 +324,17 @@ internal sealed class KeyframeDopeSheet : Control
         else if (e.Key == Key.Delete && _selected.Count > 0)
         {
             RemoveSelected();
+            e.Handled = true;
+        }
+        else if (_selected.Count > 0 && e.Key is
+                 (Key.Left or Key.Right or Key.Up or Key.Down))
+        {
+            var large = e.KeyModifiers.HasFlag(KeyModifiers.Shift);
+            var frames = e.Key == Key.Left ? (large ? -10 : -1) :
+                e.Key == Key.Right ? (large ? 10 : 1) : 0;
+            var value = e.Key == Key.Up ? (large ? 10 : 1) :
+                e.Key == Key.Down ? (large ? -10 : -1) : 0;
+            NudgeSelection(frames, value);
             e.Handled = true;
         }
     }
