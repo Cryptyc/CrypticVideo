@@ -295,6 +295,32 @@ internal sealed class EffectStackPanel : UserControl
             selected => StackEffectGroupEditing.Move(selected, groupId, 1));
         Action("Ungroup", "Remove this group but keep filters and settings",
             selected => StackEffectGroupEditing.Ungroup(selected, groupId));
+        var rename = new TextBox
+        {
+            Text = members[0].Effect.GroupName, Width = 112,
+            FontSize = 11, IsEnabled = editable,
+            Watermark = "Group name", Margin = new Thickness(0, 0, 5, 5)
+        };
+        void CommitName()
+        {
+            var requested = (rename.Text ?? "").Trim();
+            if (requested.Length is < 1 or > 48) return;
+            if (_host.SelectedClip is not { } current ||
+                current.EffectStack.FirstOrDefault(e => e.GroupId == groupId)
+                    is not { } first ||
+                string.Equals(first.GroupName, requested, StringComparison.Ordinal))
+                return;
+            Mutate(selected => StackEffectGroupEditing.Rename(selected,
+                groupId, requested));
+        }
+        rename.KeyDown += (_, args) =>
+        {
+            if (args.Key != Avalonia.Input.Key.Enter) return;
+            CommitName();
+            args.Handled = true;
+        };
+        rename.LostFocus += (_, _) => CommitName();
+        actions.Children.Add(rename);
         var select = new Button
         {
             Content = "Select group", Classes = { "ghost" },
