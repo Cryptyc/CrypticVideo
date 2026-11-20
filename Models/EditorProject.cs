@@ -557,6 +557,7 @@ public sealed class TimelineClip
         BlendMode = ClipBlendMode.Normal;
         Grade = new();
         EffectStack.Clear();
+        Vst3Effects.Clear();
         Stabilization = new VideoStabilizationSettings();
         VideoKey = new VideoKeySettings();
         Masks.Clear();
