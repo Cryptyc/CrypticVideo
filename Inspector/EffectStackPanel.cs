@@ -526,11 +526,13 @@ internal sealed class EffectStackPanel : UserControl
         // inspector's keyframe section still edits clip transform/strength
         // keys, while these buttons apply only to this filter instance.
         if (!StackEffectRules.IsAudio(effect.Kind))
-            AddAmountKeyControls(controls, effect, editable);
+            AddAmountKeyControls(controls, effect,
+                editable && effect.GroupEnabledBeforeBypass is null);
 
         if (effect.Kind == StackEffectKind.ColourLook &&
             effect.Grade is { } colour)
-            controls.Children.Add(LookDetails(id, editable, colour));
+            controls.Children.Add(LookDetails(id,
+                editable && effect.GroupEnabledBeforeBypass is null, colour));
 
         var keyCount = effect.AmountKeys?.Count ?? 0;
         var details = new Expander
