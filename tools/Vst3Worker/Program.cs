@@ -1,0 +1,218 @@
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using NAudio.Vst3;
+using NAudio.Wave;
+using CrypticVideo.Models;
+
+// This is a separate executable so a native VST 3 exception or access
+// violation cannot crash the Avalonia editor. Every invocation runs with
+// a hard timeout and a per-run temporary output owned by the editor.
+try
+{
+    if (args.Length == 0) throw new ArgumentException(
+        "Usage: scan [folder] | inspect <module.vst3> | process <input.wav> " +
+        "<output.wav> <chain.json> <automation-start-seconds> | preset <plugin.json> <file.vstpreset>");
+    switch (args[0].ToLowerInvariant())
+    {
+        case "scan":
+            var entries = args.Length >= 2
+                ? Vst3PluginScanner.EnumerateIn(args[1])
+                : Vst3PluginScanner.EnumerateInstalled();
+            Console.Write(JsonSerializer.Serialize(entries
+                .Select(e => new { e.Path, e.Name }).ToArray()));
+            break;
+        case "inspect":
+            if (args.Length != 2) throw new ArgumentException("inspect requires path");
+            using (var module = Vst3Module.Load(args[1]))
+            {
+                var plugins = module.GetClasses().Where(c => c.IsEffect).Select(c =>
+                    new { c.ClassId, c.Name, c.Vendor, c.Version }).ToArray();
+                Console.Write(JsonSerializer.Serialize(plugins));
+            }
+            break;
+        case "parameters":
+            if (args.Length != 3)
+                throw new ArgumentException("parameters requires path and class ID");
+            using (var module = Vst3Module.Load(args[1]))
+            using (var plugin = Open(module, args[2]))
+            {
+                Console.Write(JsonSerializer.Serialize(plugin.Parameters.Select(p =>
+                    new { p.Id, p.Title, p.Units, p.NormalizedValue,
+                          p.IsReadOnly, p.CanAutomate, p.IsHidden }).ToArray()));
+            }
+            break;
+        case "preset":
+            if (args.Length != 3) throw new ArgumentException("preset requires config and file");
+            var original = JsonSerializer.Deserialize<Vst3EffectInstance>(
+                await File.ReadAllTextAsync(args[1])) ??
+                throw new InvalidDataException("Invalid preset target");
+            using (var module = Vst3Module.Load(original.ModulePath))
+            using (var plugin = Open(module, original.ClassId))
+            {
+                plugin.LoadPreset(args[2]);
+                Console.Write(Convert.ToBase64String(plugin.SaveState()));
+            }
+            break;
+        case "process":
+            if (args.Length != 5)
+                throw new ArgumentException("process requires input.wav output.wav config.json start");
+            if (!double.TryParse(args[4], System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var start) ||
+                !double.IsFinite(start) || start < 0)
+                throw new ArgumentException("Invalid automation clock");
+            var chain = JsonSerializer.Deserialize<Vst3EffectInstance[]>(
+                await File.ReadAllTextAsync(args[3])) ??
+                throw new InvalidDataException("Invalid chain JSON");
+            if (!Vst3EffectRules.Valid(chain))
+                throw new InvalidDataException("Invalid VST 3 effect chain");
+            await ProcessAsync(args[1], args[2], chain, start);
+            break;
+        default:
+            throw new ArgumentException("Unknown VST3 worker command");
+    }
+}
+catch (Exception e)
+{
+    // No process or native stack traces are exposed to the GUI by default.
+    Console.Error.WriteLine("VST3 worker error: " + e.Message);
+    Environment.ExitCode = 2;
+}
+
+static Vst3Plugin Open(Vst3Module module, string classId)
+{
+    var clazz = module.GetClasses().FirstOrDefault(info =>
+        info.IsEffect && string.Equals(info.ClassId, classId,
+            StringComparison.OrdinalIgnoreCase)) ??
+        throw new InvalidOperationException(
+            "The saved VST 3 effect class was not found in this module.");
+    var plugin = module.CreatePlugin(clazz, 48000, 512);
+    if (plugin.IsInstrument || plugin.InputChannelCount != 2 ||
+        plugin.OutputChannelCount != 2)
+    {
+        plugin.Dispose();
+        throw new NotSupportedException(
+            "This host supports stereo effect plug-ins only (not instruments or MIDI).");
+    }
+    return plugin;
+}
+
+static async Task ProcessAsync(string source, string destination,
+    IReadOnlyList<Vst3EffectInstance> chain, double startSeconds)
+{
+    var active = chain.Where(effect => effect.Active).ToArray();
+    using var reader = new WaveFileReader(source);
+    if (reader.WaveFormat.SampleRate != 48000 ||
+        reader.WaveFormat.Channels != 2 ||
+        reader.WaveFormat.Encoding != WaveFormatEncoding.IeeeFloat ||
+        reader.WaveFormat.BitsPerSample != 32)
+        throw new InvalidDataException(
+            "VST3 input must be 48kHz stereo IEEE float WAV.");
+    var lengthSamples = reader.Length / 8;
+    var wave = WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+    var opened = new List<(Vst3Module Module, Vst3Plugin Plugin,
+        Vst3EffectInstance Config)>();
+    try
+    {
+        foreach (var effect in active)
+        {
+            var module = Vst3Module.Load(effect.ModulePath);
+            Vst3Plugin plugin;
+            try { plugin = Open(module, effect.ClassId); }
+            catch { module.Dispose(); throw; }
+            try
+            {
+                if (effect.StateBase64.Length > 0)
+                    plugin.LoadState(Convert.FromBase64String(effect.StateBase64));
+                foreach (var value in effect.Parameters ?? Array.Empty<Vst3ParameterSetting>())
+                {
+                    if (plugin.Parameters.TryGetById(value.ParameterId, out var parameter) &&
+                        !parameter.IsReadOnly)
+                        parameter.NormalizedValue = value.Value;
+                }
+                opened.Add((module, plugin, effect));
+            }
+            catch { plugin.Dispose(); module.Dispose(); throw; }
+        }
+        using var writer = new WaveFileWriter(destination, wave);
+        var bytes = new byte[512 * 8];
+        var a = new float[512 * 2];
+        var b = new float[512 * 2];
+        var written = 0L;
+        var consumed = 0L;
+        var latency = opened.Sum(p => (long)p.Plugin.LatencySamples);
+        // Bound pathological latency reports. Length stays sample-exact
+        // regardless of the plug-in's internal block buffering.
+        if (latency > 48000 * 10)
+            throw new InvalidOperationException("VST3 latency exceeds ten seconds");
+        var skipped = 0L;
+        async Task Block(int frames, bool silence)
+        {
+            if (frames == 0) return;
+            if (!silence)
+            {
+                var remainingBytes = frames * 8;
+                var offset = 0;
+                while (remainingBytes > 0)
+                {
+                    var read = await reader.ReadAsync(
+                        bytes.AsMemory(offset, remainingBytes));
+                    if (read <= 0) throw new EndOfStreamException("Truncated source audio");
+                    offset += read;
+                    remainingBytes -= read;
+                }
+                MemoryMarshal.Cast<byte, float>(bytes.AsSpan(0, frames * 8))
+                    .CopyTo(a);
+            }
+            else Array.Clear(a, 0, frames * 2);
+
+            var clock = startSeconds + consumed / 48000d;
+            foreach (var (module, plugin, effect) in opened)
+            {
+                foreach (var setting in effect.Parameters ??
+                    Array.Empty<Vst3ParameterSetting>())
+                {
+                    if (plugin.Parameters.TryGetById(setting.ParameterId,
+                            out var parameter) && !parameter.IsReadOnly &&
+                        setting.Keys is { Count: > 0 })
+                        parameter.NormalizedValue = setting.At(clock);
+                }
+                plugin.Process(a.AsSpan(0, frames * 2), b.AsSpan(0, frames * 2), frames);
+                (a, b) = (b, a);
+            }
+            var frameOffset = (int)Math.Min(frames, latency - skipped);
+            skipped += frameOffset;
+            var writable = (int)Math.Min(frames - frameOffset,
+                lengthSamples - written);
+            if (writable > 0)
+            {
+                var floats = a.AsSpan(frameOffset * 2, writable * 2);
+                var output = MemoryMarshal.AsBytes(floats);
+                writer.Write(output);
+                written += writable;
+            }
+            consumed += frames;
+        }
+        while (consumed < lengthSamples)
+            await Block((int)Math.Min(512, lengthSamples - consumed), false);
+        while (written < lengthSamples)
+        {
+            if (consumed > lengthSamples + latency + 512)
+                throw new InvalidOperationException("Latency flush did not finish");
+            await Block((int)Math.Min(512, lengthSamples - written), true);
+        }
+        writer.Flush();
+        Console.Write(JsonSerializer.Serialize(new
+        {
+            Frames = written, SampleRate = 48000,
+            LatencySamples = latency, Effects = opened.Count
+        }));
+    }
+    finally
+    {
+        for (var i = opened.Count - 1; i >= 0; i--)
+        {
+            opened[i].Plugin.Dispose();
+            opened[i].Module.Dispose();
+        }
+    }
+}
