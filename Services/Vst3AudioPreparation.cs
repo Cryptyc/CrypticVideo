@@ -220,8 +220,11 @@ internal static class Vst3AudioPreparation
             await Vst3HostClient.ProcessWavAsync(dry, wet, master,
                 workspace, automationOrigin: 0, source.DurationSeconds, token);
             Vst3HostClient.SafeDelete(dry);
-            var audioIndex = source.Tracks?.FindLastIndex(t =>
-                t.Kind == TimelineTrackKind.Audio) ?? strips.Length - 1;
+            var audioIndex = source.Tracks is { } tracks
+                ? Enumerable.Range(0, tracks.Count)
+                    .Where(i => tracks[i].Kind == TimelineTrackKind.Audio)
+                    .DefaultIfEmpty(strips.Length - 1).Last()
+                : strips.Length - 1;
             audioIndex = Math.Max(0, audioIndex);
             var rendered = source.Clips.Where(c => !c.IsAudio)
                 .Select(c => c with { HasAudio = false })
@@ -262,9 +265,12 @@ internal static class Vst3AudioPreparation
                 await process.StandardOutput.BaseStream.CopyToAsync(wave, token);
             await process.WaitForExitAsync(token);
             if (process.ExitCode != 0)
+            {
+                var detail = await stderr;
                 throw new InvalidOperationException(
-                    "Audio stem FFmpeg failed: " + (await stderr)[..Math.Min(
-                        1000, (await stderr).Length)]);
+                    "Audio stem FFmpeg failed: " +
+                    detail[..Math.Min(1000, detail.Length)]);
+            }
         }
         finally
         {
