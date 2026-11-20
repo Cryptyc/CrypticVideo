@@ -101,8 +101,8 @@ internal sealed class Vst3PluginPanel : UserControl
         !_host.Project.LockedTracks[Track];
     private IReadOnlyList<Vst3EffectInstance> Chain => Scope switch
     {
-        0 => _host.SelectedClip?.Vst3Effects ??
-            Array.Empty<Vst3EffectInstance>(),
+        0 => _host.SelectedClip is { } clip
+            ? clip.Vst3Effects : Array.Empty<Vst3EffectInstance>(),
         1 => Track < _host.Project.AudioTracks.Length
             ? _host.Project.AudioTracks[Track].Vst3Effects ??
                 Array.Empty<Vst3EffectInstance>()
