@@ -204,7 +204,7 @@ internal static partial class TimelineInterchangeService
         AddUnsupportedFeatureWarnings(sequence, warnings, "FCP7 XML");
         return new InterchangeExport(
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n" +
-            document.ToString(), events, warnings.ToList());
+            document.Root!.ToString(), events, warnings.ToList());
     }
 
     public static ImportPlan ParseFcp7Xml(string xml, string? baseDirectory,
@@ -293,7 +293,15 @@ internal static partial class TimelineInterchangeService
                     var startFrame = ParseXmlLong(child, "start", -1);
                     var endFrame = ParseXmlLong(child, "end", -1);
                     var durationFrame = ParseXmlLong(child, "duration", 0);
-                    if (startFrame < 0) startFrame = cursor;
+                    if (startFrame < 0)
+                    {
+                        // FCP7 represents a clip touching a transition using
+                        // start=-1 (and sometimes end=-1). Anchor it to the
+                        // transition's record start, not the previous clip end.
+                        startFrame = transitions.Count > 0 &&
+                            transitions[^1].End > cursor - 1
+                            ? transitions[^1].Start : cursor;
+                    }
                     if (endFrame <= startFrame)
                         endFrame = startFrame + Math.Max(0, durationFrame);
                     cursor = Math.Max(cursor, endFrame);
