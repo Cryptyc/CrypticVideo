@@ -349,5 +349,25 @@ Check("group ordering and undo restore without breaking adjacency", () =>
         "redo did not restore grouped ordering");
 });
 
-Console.WriteLine($"Playback/GPU-first/inspector regression checks: {passed}/17 passed.");
-if (passed != 17) Environment.ExitCode = 1;
+Check("batch value edits retain per-property ranges and existing easing", () =>
+{
+    var clip = new TimelineClip { Duration = 5 };
+    clip.SetKeyframe(ClipKeyframeProperty.Rotation, 1, 0, KeyframeEasing.Hold);
+    clip.SetKeyframe(ClipKeyframeProperty.Zoom, 2, 1, KeyframeEasing.EaseIn);
+    clip.SetKeyframe(ClipKeyframeProperty.VolumeDb, 3, -6);
+    var selected = clip.Keyframes.Where(k =>
+        k.Property != ClipKeyframeProperty.VolumeDb).ToArray();
+    var moved = InspectorKeyframeWorkflow.AdjustValues(clip, selected, 10);
+    Expect(moved.Count == 2, "multi-value nudge did not edit both lanes");
+    Near(moved.Single(k => k.Property == ClipKeyframeProperty.Rotation).Value,
+        36, "rotation nudge should use rotation range");
+    Near(moved.Single(k => k.Property == ClipKeyframeProperty.Zoom).Value,
+        1.375, "zoom nudge should use zoom range");
+    Expect(moved.Single(k => k.Property == ClipKeyframeProperty.Rotation).Easing ==
+        KeyframeEasing.Hold, "value nudge changed easing");
+    Near(clip.Keyframes.Single(k => k.Property == ClipKeyframeProperty.VolumeDb).Value,
+        -6, "unselected value was changed");
+});
+
+Console.WriteLine($"Playback/GPU-first/inspector regression checks: {passed}/18 passed.");
+if (passed != 18) Environment.ExitCode = 1;
