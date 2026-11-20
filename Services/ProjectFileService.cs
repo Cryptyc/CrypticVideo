@@ -137,6 +137,7 @@ internal static partial class ProjectFileService
         {
             Grade = PortableGrade(effect.Grade, directory)
         }).ToList(),
+        Vst3Effects = c.Vst3Effects.ToList(),
         VideoTransition = c.VideoTransition,
         VideoTransitionSoftness = c.VideoTransitionSoftness,
         VideoTransitionEasing = c.VideoTransitionEasing,
@@ -384,6 +385,7 @@ internal static partial class ProjectFileService
         clip.Masks.AddRange(item.Masks ?? new List<ClipMask>());
         clip.EffectStack.AddRange((item.EffectStack ?? new List<StackEffect>()).Select(
             effect => effect with { Grade = AbsoluteGrade(effect.Grade, directory) }));
+        clip.Vst3Effects.AddRange(item.Vst3Effects ?? new List<Vst3EffectInstance>());
         return clip;
     }
 
@@ -516,6 +518,7 @@ internal sealed class ClipEntry
     public ClipBlendMode BlendMode { get; set; }
     public ColorGrade? Grade { get; set; }
     public List<StackEffect> EffectStack { get; set; } = new();
+    public List<Vst3EffectInstance> Vst3Effects { get; set; } = new();
     public List<ClipMask> Masks { get; set; } = new();
     public VideoTransitionKind VideoTransition { get; set; }
     public double VideoTransitionSoftness { get; set; }

@@ -369,6 +369,138 @@ Check("batch value edits retain per-property ranges and existing easing", () =>
         -6, "unselected value was changed");
 });
 
+Check("VST3 validates ordered chains and rejects corrupt state", () =>
+{
+    var id = "0123456789abcdef0123456789abcdef";
+    var plugin = new Vst3EffectInstance("a", "C:/VST3/Compressor.vst3", id,
+        "Stereo compressor", Parameters: new[]
+        {
+            new Vst3ParameterSetting(7, .5)
+        });
+    Expect(Vst3EffectRules.Valid(new[] { plugin }), "valid chain rejected");
+    Expect(!Vst3EffectRules.Valid(new[] { plugin, plugin }),
+        "duplicate instance ID accepted");
+    Expect(!Vst3EffectRules.Valid(new[]
+        { plugin with { ClassId = "not-a-class" } }), "invalid class ID accepted");
+    Expect(!Vst3EffectRules.Valid(new[]
+        { plugin with { StateBase64 = new string('A', 2_800_001) } }),
+        "oversized state accepted");
+    Expect(!Vst3EffectRules.Valid(new[]
+        { plugin with { Parameters = new[]
+            { new Vst3ParameterSetting(7, double.NaN) } } }),
+        "nonfinite parameter accepted");
+});
+
+Check("VST3 automation interpolates correctly and trim rebases clip keys", () =>
+{
+    var effect = new Vst3EffectInstance("sweep", "C:/VST3/EQ.vst3",
+        "0123456789abcdef0123456789abcdef", "EQ", Parameters: new[]
+        {
+            new Vst3ParameterSetting(10, .25, new[]
+            {
+                new Vst3AutomationPoint(1, 0),
+                new Vst3AutomationPoint(3, 1)
+            })
+        });
+    var parameter = effect.Parameters!.Single();
+    Near(parameter.At(0), 0, "automation pre-first hold");
+    Near(parameter.At(2), .5, "automation linear interpolation");
+    Near(parameter.At(4), 1, "automation post-last hold");
+    var revised = Vst3EffectRules.Rebase(new[] { effect }, 1, 3);
+    var points = revised.Single().Parameters!.Single().Keys!;
+    Near(points[0].Time, 0, "trim start");
+    Near(points[1].Time, 2, "trim end");
+    Expect(points.SequenceEqual(new[]
+    {
+        new Vst3AutomationPoint(0, 0), new Vst3AutomationPoint(2, 1)
+    }), "trim altered automation values");
+});
+
+Check("VST3 clip effects survive copy, JSON serialization and undo/redo", () =>
+{
+    var project = new EditorProject();
+    var clip = new TimelineClip
+    {
+        Name = "Dialogue", Duration = 5, TrackIndex = 3, IsAudio = true
+    };
+    var effect = new Vst3EffectInstance("fx1", "C:/VST3/Delay.vst3",
+        "0123456789abcdef0123456789abcdef", "Delay",
+        StateBase64: Convert.ToBase64String(new byte[] { 1, 2, 3 }),
+        Parameters: new[] { new Vst3ParameterSetting(8, .33) });
+    clip.Vst3Effects.Add(effect);
+    project.Clips.Add(clip);
+    var copied = clip.Copy(0, 5, 0);
+    Expect(copied.Vst3Effects.Single() == effect, "copied clip lost plugin");
+    var json = System.Text.Json.JsonSerializer.Serialize(copied.Vst3Effects);
+    var restored = System.Text.Json.JsonSerializer
+        .Deserialize<Vst3EffectInstance[]>(json)!;
+    Expect(restored.Single().StateBase64 == effect.StateBase64,
+        "saved plugin state blob changed");
+    var before = TimelineState.Capture(project, new[] { clip.Id });
+    clip.Vst3Effects[0] = effect with { Enabled = false };
+    var after = TimelineState.Capture(project, new[] { clip.Id });
+    var history = new TimelineEditHistory();
+    Expect(history.Record(before, after), "plugin bypass not undoable");
+    history.Undo(after)!.Restore(project);
+    Expect(project.Clips.Single().Vst3Effects.Single().Enabled, "undo bypass");
+    history.Redo(TimelineState.Capture(project, new[] { clip.Id }))!
+        .Restore(project);
+    Expect(!project.Clips.Single().Vst3Effects.Single().Enabled, "redo bypass");
+});
+
+Check("VST3 track/master chain save preserves independent processing scopes", () =>
+{
+    var effect = new Vst3EffectInstance("track1", "C:/VST3/Filter.vst3",
+        "0123456789abcdef0123456789abcdef", "Filter");
+    var project = new EditorProject();
+    project.AudioTracks[3] = project.AudioTracks[3] with
+        { Vst3Effects = new[] { effect } };
+    project.MasterAudio = project.MasterAudio with
+        { Vst3Effects = new[] { effect with { Id = "master1" } } };
+    var snapshot = TimelineState.Capture(project, Array.Empty<string>());
+    project.AudioTracks[3] = project.AudioTracks[3] with
+        { Vst3Effects = null };
+    project.MasterAudio = project.MasterAudio with
+        { Vst3Effects = null };
+    snapshot.Restore(project);
+    Expect(project.AudioTracks[3].Vst3Effects!.Single().Id == "track1",
+        "track effect chain lost in history");
+    Expect(project.MasterAudio.Vst3Effects!.Single().Id == "master1",
+        "master effect chain lost in history");
+    Expect(Vst3EffectRules.Valid(project.AudioTracks[3].Vst3Effects) &&
+           Vst3EffectRules.Valid(project.MasterAudio.Vst3Effects),
+        "restored mixer chain invalid");
+});
+
+Check("VST3 preparation detects enabled effects without loading plugins", () =>
+{
+    var effect = new Vst3EffectInstance("clip", "C:/VST3/Gain.vst3",
+        "0123456789abcdef0123456789abcdef", "Gain");
+    var source = new RenderClip("Test", "fake.wav", 3, 0, 5, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0,
+        Vst3Effects: new[] { effect });
+    var render = new RenderSequence(new[] { source }, 5, SequenceSettings.Default);
+    Expect(Vst3AudioPreparation.HasEffects(render),
+        "enabled clip plugin was not discovered");
+    var bypassed = render with
+    {
+        Clips = new[] { source with
+            { Vst3Effects = new[] { effect with { Enabled = false } } } }
+    };
+    Expect(!Vst3AudioPreparation.HasEffects(bypassed),
+        "bypassed plugin still required worker processing");
+    var master = render with
+    {
+        Clips = bypassed.Clips,
+        MasterAudio = new MasterAudioSettings(Vst3Effects: new[] { effect })
+    };
+    Expect(Vst3AudioPreparation.HasEffects(master),
+        "master plugin was not discovered");
+});
+
+Console.WriteLine($"Playback/GPU-first/inspector/VST3 regression checks: {passed}/23 passed.");
+if (passed != 23) Environment.ExitCode = 1;
 Check("interchange file URLs preserve spaces and reserved characters", () =>
 {
     var folder = Path.Combine(Path.GetTempPath(), "CrypticVideo OTIO + XML #fixtures");

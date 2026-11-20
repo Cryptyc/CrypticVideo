@@ -396,7 +396,7 @@ internal sealed record TimelineClipState(
     string CaptionWordsJson, string CaptionSpeaker, string CaptionGroupId,
     int CaptionPreset,
     bool IsAdjustmentLayer, double AdjustmentStrength, CanvasFit Fit,
-    ClipBlendMode BlendMode)
+    ClipBlendMode BlendMode, string Vst3EffectsJson)
 {
     public static TimelineClipState Capture(TimelineClip c) => new(
         c.Id, c.Name, c.MediaId, c.SourceSequenceId, c.LinkGroupId,
@@ -415,7 +415,7 @@ internal sealed record TimelineClipState(
         JsonSerializer.Serialize(c.DialogueCleanup),
         JsonSerializer.Serialize(c.CaptionWords), c.CaptionSpeaker, c.CaptionGroupId,
         c.CaptionPreset, c.IsAdjustmentLayer, c.AdjustmentStrength, c.Fit,
-        c.BlendMode);
+        c.BlendMode, JsonSerializer.Serialize(c.Vst3Effects));
 
     public TimelineClip Restore()
     {
@@ -455,6 +455,8 @@ internal sealed record TimelineClipState(
             Array.Empty<ClipMask>());
         clip.EffectStack.AddRange(JsonSerializer.Deserialize<StackEffect[]>(EffectStackJson) ??
             Array.Empty<StackEffect>());
+        clip.Vst3Effects.AddRange(JsonSerializer.Deserialize<Vst3EffectInstance[]>(
+            Vst3EffectsJson) ?? Array.Empty<Vst3EffectInstance>());
         return clip;
     }
 }

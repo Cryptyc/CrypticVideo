@@ -203,7 +203,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
 
     internal static Process StartProcess(RenderSequence slice, string filterScript,
         bool video, bool hardware, int maxFrames,
-        bool cudaCompositing = false)
+        bool cudaCompositing = false, bool floatAudio = false)
     {
         var info = new ProcessStartInfo
         {
@@ -281,7 +281,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             foreach (var arg in new[]
             {
                 "-vn", "-ar", "48000", "-ac", "2",
-                "-acodec", "pcm_s16le", "-f", "s16le", "pipe:1"
+                "-acodec", floatAudio ? "pcm_f32le" : "pcm_s16le",
+                "-f", floatAudio ? "f32le" : "s16le", "pipe:1"
             }) info.ArgumentList.Add(arg);
         }
 

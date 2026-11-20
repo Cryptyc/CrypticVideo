@@ -412,6 +412,8 @@ internal static partial class ProjectFileService
                 return $"the {effect?.Kind.ToString() ?? "empty"} effect is invalid";
         if (clip.EffectStack.Select(effect => effect.Id).Distinct(StringComparer.Ordinal).Count() != clip.EffectStack.Count)
             return "two effects have the same ID";
+        if (!Vst3EffectRules.Valid(clip.Vst3Effects))
+            return "the clip's VST 3 effect chain has invalid settings";
         if (clip.Grade is not null && !ColorGrade.IsValid(clip.Grade)) return "its colour grade is invalid";
         if (clip.IsAudio && clip.Grade is { IsNeutral: false }) return "it is an audio clip with a colour grade";
         if (!Enum.IsDefined(clip.VideoTransition) || !Enum.IsDefined(clip.VideoTransitionEasing) ||
@@ -524,14 +526,16 @@ internal static partial class ProjectFileService
         InRange(strip.DuckThresholdDb, -60, -6) &&
         InRange(strip.DuckRatio, 1, 20) &&
         InRange(strip.DuckAttackMs, 1, 1000) &&
-        InRange(strip.DuckReleaseMs, 20, 3000);
+        InRange(strip.DuckReleaseMs, 20, 3000) &&
+        Vst3EffectRules.Valid(strip.Vst3Effects);
 
     private static bool ValidMasterBus(MasterAudioSettings? master) =>
         master is not null &&
         InRange(master.GainDb, -24, 12) &&
         InRange(master.LimiterCeilingDb, -12, 0) &&
         InRange(master.TargetLufs, -30, -8) &&
-        InRange(master.TruePeakDb, -9, -.1);
+        InRange(master.TruePeakDb, -9, -.1) &&
+        Vst3EffectRules.Valid(master.Vst3Effects);
 
     private static bool InRange(double value, double min, double max) =>
         double.IsFinite(value) && value >= min && value <= max;

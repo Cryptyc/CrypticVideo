@@ -24,7 +24,8 @@ internal sealed record RenderClip(
     KeyframeEasing VideoTransitionEasing = KeyframeEasing.Linear,
     double TransitionFullDuration = 0,
     CanvasFit Fit = CanvasFit.Fit,
-    ClipBlendMode BlendMode = ClipBlendMode.Normal)
+    ClipBlendMode BlendMode = ClipBlendMode.Normal,
+    IReadOnlyList<Vst3EffectInstance>? Vst3Effects = null)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
 }
@@ -253,6 +254,7 @@ internal static class TimelineRenderService
                     Fit: clip.Fit,
                     BlendMode: clip.IsAudio || clip.IsAdjustmentLayer
                         ? ClipBlendMode.Normal : clip.BlendMode,
+                    Vst3Effects: clip.Vst3Effects.ToArray(),
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
                             Detected: project.ColourSettings.WorkingSpace switch
@@ -800,6 +802,13 @@ internal static class TimelineRenderService
         CancellationToken token, bool background = false)
     {
         ValidateSettings(sequence, settings);
+        // Prepare plug-in clips/track buses/master exactly once for *every*
+        // export format and every FFmpeg encoder retry. The isolated worker
+        // may fail, in which case export stops instead of silently losing
+        // the user's effects or replacing an existing output file.
+        await using var vst3 = await Vst3AudioPreparation.PrepareAsync(
+            sequence, token, progress);
+        sequence = vst3.Sequence;
         if (settings.CaptionDelivery != SubtitleDeliveryMode.BurnIn)
             sequence = CaptionDeliveryService.WithoutBurnedCaptions(sequence);
         if (settings.Format != ProfessionalExportFormat.Mp4 ||

@@ -322,7 +322,8 @@ public sealed record AudioTrackSettings(
     double DuckThresholdDb = -32,
     double DuckRatio = 6,
     double DuckAttackMs = 80,
-    double DuckReleaseMs = 450);
+    double DuckReleaseMs = 450,
+    IReadOnlyList<Vst3EffectInstance>? Vst3Effects = null);
 
 /// <summary>Master bus: the same loudness target is used for preview/export.</summary>
 public sealed record MasterAudioSettings(
@@ -331,7 +332,8 @@ public sealed record MasterAudioSettings(
     double LimiterCeilingDb = -1,
     bool LoudnessNormalizeEnabled = false,
     double TargetLufs = -16,
-    double TruePeakDb = -1.5);
+    double TruePeakDb = -1.5,
+    IReadOnlyList<Vst3EffectInstance>? Vst3Effects = null);
 
 public enum AudioTransitionKind
 {
@@ -463,6 +465,8 @@ public sealed class TimelineClip
     public double AudioFadeIn { get; set; }
     public double AudioFadeOut { get; set; }
     public List<ClipKeyframe> Keyframes { get; } = new();
+    /// <summary>Ordered clip-local VST3 effects applied to audio before track/mix processing.</summary>
+    public List<Vst3EffectInstance> Vst3Effects { get; } = new();
 
     public double EffectValue(ClipKeyframeProperty property, double clipTime) =>
         ClipKeyframeMath.Evaluate(GetEffects(),
@@ -553,6 +557,7 @@ public sealed class TimelineClip
         BlendMode = ClipBlendMode.Normal;
         Grade = new();
         EffectStack.Clear();
+        Vst3Effects.Clear();
         Stabilization = new VideoStabilizationSettings();
         VideoKey = new VideoKeySettings();
         Masks.Clear();
@@ -600,6 +605,7 @@ public sealed class TimelineClip
         copy.Stabilization = Stabilization;
         copy.VideoKey = VideoKey;
         copy.EffectStack.AddRange(EffectStack);
+        copy.Vst3Effects.AddRange(Vst3Effects);
         copy.Masks.AddRange(Masks.Select(m => m.DeepCopy()));
         return copy;
     }
@@ -629,6 +635,9 @@ public sealed class TimelineClip
         for (var i = 0; i < EffectStack.Count; i++)
             EffectStack[i] = StackEffectAutomation.Rebase(
                 EffectStack[i], from, Math.Max(0, to - from));
+        var vstRebased = Vst3EffectRules.Rebase(Vst3Effects, from, to);
+        Vst3Effects.Clear();
+        Vst3Effects.AddRange(vstRebased);
         for (var i = 0; i < Masks.Count; i++)
             Masks[i] = Masks[i].Crop(from, to);
     }
