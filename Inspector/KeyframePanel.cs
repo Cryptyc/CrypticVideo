@@ -234,8 +234,11 @@ internal sealed class KeyframePanel : UserControl
         var clip = _host.SelectedClip;
         _pasteCurve.IsEnabled = _curveClipboard is not null && clip is not null &&
             !_host.Project.LockedTracks[clip.TrackIndex] &&
-            _curveClipboard.CanPaste(clip, ActiveProperty,
-                EffectSlider.ClipTime(_host.Project, clip), _host.Project.FrameRate);
+            clip.IsAdjustmentLayer ==
+                (ActiveProperty == ClipKeyframeProperty.AdjustmentStrength) &&
+            WithLinkedVolume(clip, ActiveProperty).All(item =>
+                _curveClipboard.CanPaste(item, ActiveProperty,
+                    EffectSlider.ClipTime(_host.Project, item), _host.Project.FrameRate));
     }
 
     private void PasteCurve()
@@ -250,8 +253,11 @@ internal sealed class KeyframePanel : UserControl
             _host.SetStatus("Select a compatible keyframe property for this clip.");
             return;
         }
-        var at = EffectSlider.ClipTime(_host.Project, clip);
-        if (!_curveClipboard.CanPaste(clip, property, at, _host.Project.FrameRate))
+        var targets = WithLinkedVolume(clip, property).ToArray();
+        // Validate every linked clip before touching any curve. A shorter
+        // companion audio clip must never be left half-pasted.
+        if (targets.Any(item => !_curveClipboard.CanPaste(item, property,
+                EffectSlider.ClipTime(_host.Project, item), _host.Project.FrameRate)))
         {
             _host.SetStatus("Curve cannot be pasted here: incompatible properties " +
                 "or keyframes extend past this clip. Move the playhead earlier.");
@@ -259,8 +265,9 @@ internal sealed class KeyframePanel : UserControl
         }
         _host.BeginEdit();
         var changed = false;
-        foreach (var item in WithLinkedVolume(clip, property))
-            changed |= _curveClipboard.Paste(item, property, at, _host.Project.FrameRate);
+        foreach (var item in targets)
+            changed |= _curveClipboard.Paste(item, property,
+                EffectSlider.ClipTime(_host.Project, item), _host.Project.FrameRate);
         _host.CommitEdit();
         if (changed) _host.ClipChanged(clip);
         _host.SetStatus(changed
