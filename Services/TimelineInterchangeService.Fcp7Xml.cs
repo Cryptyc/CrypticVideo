@@ -219,7 +219,9 @@ internal static partial class TimelineInterchangeService
             using var input = new StringReader(xml);
             using var reader = XmlReader.Create(input, new XmlReaderSettings
             {
-                DtdProcessing = DtdProcessing.Prohibit,
+                // FCP7 commonly emits <!DOCTYPE xmeml>. Ignore the
+                // declaration without allowing entity expansion or URLs.
+                DtdProcessing = DtdProcessing.Ignore,
                 XmlResolver = null,
                 MaxCharactersInDocument = MaxImportBytes
             });
