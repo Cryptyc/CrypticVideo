@@ -347,7 +347,7 @@ internal sealed class EffectStackPanel : UserControl
         {
             Content = effect.Enabled ? "Enabled" : "Bypassed",
             IsChecked = effect.Enabled,
-            IsEnabled = editable,
+            IsEnabled = editable && effect.GroupEnabledBeforeBypass is null,
             FontSize = 11,
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -356,10 +356,10 @@ internal sealed class EffectStackPanel : UserControl
 
         var up = new Button { Content = "↑", Classes = { "ghost" },
             Padding = new Thickness(9, 4),
-            IsEnabled = editable && position > 0 };
+            IsEnabled = editable && effect.GroupId.Length == 0 && position > 0 };
         var down = new Button { Content = "↓", Classes = { "ghost" },
             Padding = new Thickness(9, 4),
-            IsEnabled = editable && position < count - 1 };
+            IsEnabled = editable && effect.GroupId.Length == 0 && position < count - 1 };
         var duplicate = new Button
         {
             Content = "Duplicate", Classes = { "ghost" },
@@ -421,6 +421,26 @@ internal sealed class EffectStackPanel : UserControl
         {
             Orientation = Orientation.Horizontal, Spacing = 5
         };
+        var select = new CheckBox
+        {
+            Content = "Select", FontSize = 11,
+            IsChecked = _selectedEffects.Contains(id)
+        };
+        select.IsCheckedChanged += (_, _) =>
+        {
+            if (select.IsChecked == true) _selectedEffects.Add(id);
+            else _selectedEffects.Remove(id);
+            if (_host.SelectedClip is { } current)
+            {
+                var unlocked = !_host.Project.LockedTracks[current.TrackIndex];
+                _groupSelection.IsEnabled = unlocked &&
+                    StackEffectGroupEditing.CanGroup(current, _selectedEffects);
+                _ungroupSelection.IsEnabled = unlocked &&
+                    current.EffectStack.Any(e => _selectedEffects.Contains(e.Id) &&
+                        e.GroupId.Length > 0);
+            }
+        };
+        toolbar.Children.Add(select);
         toolbar.Children.Add(up);
         toolbar.Children.Add(down);
         toolbar.Children.Add(duplicate);
@@ -435,7 +455,7 @@ internal sealed class EffectStackPanel : UserControl
             Value = StackEffectAutomation.Evaluate(effect, PlayheadInSelection()),
             TickFrequency = range.Max - range.Min > 100 ? 10 : .01,
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            IsEnabled = editable
+            IsEnabled = editable && effect.GroupEnabledBeforeBypass is null
         };
         var value = new TextBlock
         {
@@ -489,8 +509,8 @@ internal sealed class EffectStackPanel : UserControl
         var keyCount = effect.AmountKeys?.Count ?? 0;
         var details = new Expander
         {
-            Header = keyCount == 0 ? "Edit parameters" :
-                $"Edit parameters  ·  {keyCount} keyframe(s)",
+            Header = keyCount == 0 ? "Edit parameters · STATIC" :
+                $"Edit parameters · ◆ ANIMATED ({keyCount} keys)",
             Content = controls,
             IsExpanded = _expandedRows.TryGetValue(id, out var expanded)
                 ? expanded : position == 0
