@@ -93,6 +93,36 @@ internal static class Vst3HostClient
         finally { SafeDelete(config); }
     }
 
+    internal static async Task SavePresetAsync(
+        Vst3EffectInstance effect, string destination,
+        CancellationToken token = default)
+    {
+        var config = Path.Combine(Path.GetTempPath(),
+            "crypticvideo-vst3-" + Guid.NewGuid().ToString("N") + ".json");
+        try
+        {
+            await File.WriteAllTextAsync(config,
+                JsonSerializer.Serialize(effect), token);
+            // Never write a half-finished user preset on a plug-in crash.
+            // Save to a temporary file in the destination directory and
+            // atomically promote only after the worker exits successfully.
+            var full = Path.GetFullPath(destination);
+            var temporary = Path.Combine(Path.GetDirectoryName(full)!,
+                ".crypticvideo-vst3-" + Guid.NewGuid().ToString("N") + ".vstpreset");
+            try
+            {
+                await RunAsync(new[] { "save-preset", config, temporary },
+                    TimeSpan.FromSeconds(30), token);
+                if (!File.Exists(temporary) ||
+                    new FileInfo(temporary).Length < 24)
+                    throw new InvalidDataException("VST3 worker produced no valid preset.");
+                File.Move(temporary, full, overwrite: true);
+            }
+            finally { SafeDelete(temporary); }
+        }
+        finally { SafeDelete(config); }
+    }
+
     internal static async Task ProcessWavAsync(string input, string output,
         IReadOnlyList<Vst3EffectInstance> chain, string workspace,
         double automationOrigin, double duration, CancellationToken token)
