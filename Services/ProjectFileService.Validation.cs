@@ -412,6 +412,8 @@ internal static partial class ProjectFileService
                 return $"the {effect?.Kind.ToString() ?? "empty"} effect is invalid";
         if (clip.EffectStack.Select(effect => effect.Id).Distinct(StringComparer.Ordinal).Count() != clip.EffectStack.Count)
             return "two effects have the same ID";
+        if (!Vst3EffectRules.Valid(clip.Vst3Effects))
+            return "the clip's VST 3 effect chain has invalid settings";
         if (clip.Grade is not null && !ColorGrade.IsValid(clip.Grade)) return "its colour grade is invalid";
         if (clip.IsAudio && clip.Grade is { IsNeutral: false }) return "it is an audio clip with a colour grade";
         if (!Enum.IsDefined(clip.VideoTransition) || !Enum.IsDefined(clip.VideoTransitionEasing) ||
