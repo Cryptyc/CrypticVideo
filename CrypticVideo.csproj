@@ -16,6 +16,8 @@
   <ItemGroup>
     <!-- Independent console regression checks must not be compiled into the GUI app. -->
     <Compile Remove="tests/**/*.cs" />
+    <!-- The optional .NET 9 worker has its own project/entry point. -->
+    <Compile Remove="tools/**/*.cs" />
   </ItemGroup>
   <ItemGroup>
     <!-- Avalonia also needs the icon as a runtime resource for Window.Icon. -->
