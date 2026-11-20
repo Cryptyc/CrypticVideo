@@ -278,6 +278,11 @@ public partial class MainWindow
                 ? TimelineEditing.Quantize(_project, from)
                 : TimelineEditing.Quantize(_project, _project.PlayheadSeconds);
             _voiceoverOut = punch ? TimelineEditing.Quantize(_project, to) : double.PositiveInfinity;
+            if (punch && _voiceoverOut - _voiceoverIn < 1 / _project.FrameRate - 1e-7)
+            {
+                VoiceoverMessage("The punch range must span at least one timeline frame.");
+                return;
+            }
             _voiceoverCapturedAtIn = null;
             _voiceoverUsePlayback = _project.ActiveSequence.DurationSeconds >
                 _voiceoverIn + 1.0 / _project.FrameRate;
@@ -494,10 +499,12 @@ public partial class MainWindow
             BeginEdit();
             try
             {
+                // Make the media resolvable before clip collection callbacks
+                // rebuild the timeline/inspector for each overwrite split.
+                _project.Media.Add(asset);
                 var inserted = VoiceoverPunchEditing.PlaceTake(_project,
                     asset, _voiceoverTrackId, _voiceoverIn, offset, duration,
                     _voiceoverReplace);
-                _project.Media.Add(asset);
                 Timeline.SelectClips(inserted.Select(c => c.Id), inserted[0].Id);
                 CommitEdit();
                 _stillCache.Clear();
@@ -508,6 +515,7 @@ public partial class MainWindow
             }
             catch
             {
+                _project.Media.Remove(asset);
                 if (_pendingEdit is { } old)
                 {
                     _pendingEdit = null;
