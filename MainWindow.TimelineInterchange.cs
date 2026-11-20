@@ -6,13 +6,14 @@ using CrypticVideo.Services;
 
 namespace CrypticVideo;
 
-/// <summary>File ▸ Export Timeline (OTIO / EDL) and File ▸ Import OTIO Timeline.</summary>
+/// <summary>File ▸ Import/Export Timeline (OTIO, FCP7 XML and CMX3600 EDL).</summary>
 public partial class MainWindow
 {
     private const string InterchangeScopeNote =
-        "Only the edit is exchanged: cuts, gaps, source ranges, constant speed " +
-        "changes and markers. Effects, grades, transforms, keyframes, titles and " +
-        "transitions are not transferred.";
+        "Interchange transfers editorial clips, source ranges, track layout " +
+        "and supported dissolves; unsupported effects, grading, animation, " +
+        "graphics, complex transitions and mixer processing must be recreated. " +
+        "CrypticVideo's native project format remains the full-fidelity source.";
 
     private async void ExportTimelineInterchange_Click(object? sender, RoutedEventArgs e)
     {
@@ -37,6 +38,10 @@ public partial class MainWindow
                     {
                         Patterns = new[] { "*.otio" }
                     },
+                    new FilePickerFileType("Final Cut Pro 7 XML — video/audio tracks (.xml)")
+                    {
+                        Patterns = new[] { "*.xml", "*.xmeml" }
+                    },
                     new FilePickerFileType("CMX3600 EDL — V1 picture track (.edl)")
                     {
                         Patterns = new[] { "*.edl" }
@@ -46,21 +51,58 @@ public partial class MainWindow
             var path = file?.TryGetLocalPath();
             if (string.IsNullOrWhiteSpace(path)) return;
             if (Path.GetExtension(path).Length == 0) path += ".otio";
-            var edl = string.Equals(Path.GetExtension(path), ".edl",
-                StringComparison.OrdinalIgnoreCase);
-            var result = edl
-                ? TimelineInterchangeService.ExportEdl(_project, sequence)
-                : TimelineInterchangeService.ExportOtio(_project, sequence);
-            // EDLs are plain ASCII by convention; OTIO is UTF-8 JSON.
+            var extension = Path.GetExtension(path).ToLowerInvariant();
+            var format = extension switch
+            {
+                ".otio" => "OpenTimelineIO",
+                ".xml" or ".xmeml" => "Final Cut Pro 7 XML",
+                ".edl" => "CMX3600 EDL",
+                _ => throw new InvalidDataException(
+                    "Export timeline as .otio, .xml/.xmeml or .edl.")
+            };
+            var result = extension switch
+            {
+                ".xml" or ".xmeml" =>
+                    TimelineInterchangeService.ExportFcp7Xml(_project, sequence),
+                ".edl" => TimelineInterchangeService.ExportEdl(_project, sequence),
+                _ => TimelineInterchangeService.ExportOtio(_project, sequence)
+            };
             await AtomicFile.WriteAllTextAsync(path, result.Text,
                 encoding: new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
             var summary = $"Exported {result.EventCount} clip event(s) " +
-                $"as {(edl ? "CMX3600 EDL" : "OpenTimelineIO")} to {path}.";
-            SetStatus(summary + (result.Warnings.Count > 0
-                ? $" {result.Warnings.Count} note(s) — see the export report." : ""));
+                $"as {format} to {path}.";
+            string? reportPath = null;
             if (result.Warnings.Count > 0)
-                await ShowMessageAsync("Timeline export notes", summary + "\n\n" +
+            {
+                // Sidecar makes the loss report available to the receiving
+                // editor/operator after the dialog has been dismissed.
+                try
+                {
+                    reportPath = path + ".report.txt";
+                    var report = "CrypticVideo timeline interchange report\n" +
+                        "Format: " + format + "\n" +
+                        "File: " + Path.GetFileName(path) + "\n" +
+                        "Events: " + result.EventCount + "\n\n" +
+                        string.Join("\n", result.Warnings.Select(w => "- " + w)) +
+                        "\n\n" + InterchangeScopeNote + "\n";
+                    await AtomicFile.WriteAllTextAsync(reportPath, report,
+                        encoding: new UTF8Encoding(false));
+                }
+                catch (Exception reportError) when (reportError is
+                    IOException or UnauthorizedAccessException)
+                {
+                    reportPath = null;
+                    DiagnosticsLog.Write("Could not save interchange report: " +
+                        reportError.Message);
+                }
+            }
+            SetStatus(summary + (result.Warnings.Count > 0
+                ? $" {result.Warnings.Count} compatibility note(s)." : ""));
+            if (result.Warnings.Count > 0)
+                await ShowMessageAsync("Timeline compatibility report",
+                    summary + "\n\n" +
                     string.Join("\n", result.Warnings.Select(w => "• " + w)) +
+                    (reportPath is null ? "" : "\n\nReport: " + reportPath) +
                     "\n\n" + InterchangeScopeNote);
         }
         catch (Exception ex)
@@ -73,33 +115,64 @@ public partial class MainWindow
     {
         var files = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
         {
-            Title = "Import an OpenTimelineIO timeline as a new sequence",
+            Title = "Import a timeline as a new sequence (OTIO / FCP7 XML / EDL)",
             AllowMultiple = false,
             FileTypeFilter = new[]
             {
-                new FilePickerFileType("OpenTimelineIO (.otio)") { Patterns = new[] { "*.otio" } }
+                new FilePickerFileType("OpenTimelineIO (.otio)")
+                {
+                    Patterns = new[] { "*.otio" }
+                },
+                new FilePickerFileType("Final Cut Pro 7 XML (.xml, .xmeml)")
+                {
+                    Patterns = new[] { "*.xml", "*.xmeml" }
+                },
+                new FilePickerFileType("CMX3600 EDL (.edl)")
+                {
+                    Patterns = new[] { "*.edl" }
+                }
             }
         });
         var path = files.FirstOrDefault()?.TryGetLocalPath();
         if (string.IsNullOrWhiteSpace(path)) return;
-        await ImportOtioAsync(path);
+        await ImportTimelineFileAsync(path);
     }
 
-    private async Task ImportOtioAsync(string path)
+    private async Task ImportTimelineFileAsync(string path)
     {
         await _importGate.WaitAsync();
+        // The shared media library must not retain partially imported
+        // source placeholders if parsing, probing or sequence building fails.
+        // Track IDs instead of collection positions so unrelated edits are
+        // never rolled back accidentally.
+        var existingMedia = _project.Media.Select(m => m.Id)
+            .ToHashSet(StringComparer.Ordinal);
+        var existingSequences = _project.Sequences.Select(s => s.Id)
+            .ToHashSet(StringComparer.Ordinal);
+        var activeSequenceId = _project.ActiveSequenceId;
+        var committed = false;
         try
         {
             CommitEdit();
             if (new FileInfo(path).Length > 64L * 1024 * 1024)
             {
-                SetStatus("Timeline import failed: the OTIO file is larger than 64 MB.");
+                SetStatus("Timeline import failed: interchange file is larger than 64 MB.");
                 return;
             }
             SetStatus($"Reading {Path.GetFileName(path)}…");
-            var json = await File.ReadAllTextAsync(path);
-            var plan = TimelineInterchangeService.ParseOtio(json,
-                Path.GetDirectoryName(Path.GetFullPath(path)));
+            var text = await File.ReadAllTextAsync(path);
+            var extension = Path.GetExtension(path).ToLowerInvariant();
+            var directory = Path.GetDirectoryName(Path.GetFullPath(path));
+            var plan = extension switch
+            {
+                ".otio" => TimelineInterchangeService.ParseOtio(text, directory),
+                ".xml" or ".xmeml" => TimelineInterchangeService.ParseFcp7Xml(
+                    text, directory, _project.SequenceSettings),
+                ".edl" => TimelineInterchangeService.ParseEdl(
+                    text, directory, _project.SequenceSettings),
+                _ => throw new InvalidDataException(
+                    "Unsupported timeline format. Choose .otio, .xml/.xmeml or .edl.")
+            };
             var warnings = new List<string>(plan.Warnings);
 
             // Reuse media already in the project; probe new files; keep
@@ -139,7 +212,7 @@ public partial class MainWindow
                     catch (Exception ex)
                     {
                         unusable++;
-                        DiagnosticsLog.Write($"OTIO import could not probe {need.Path}: {ex.Message}");
+                        DiagnosticsLog.Write($"Timeline import could not probe {need.Path}: {ex.Message}");
                     }
                     continue;
                 }
@@ -166,11 +239,13 @@ public partial class MainWindow
             MarkDirty();
             RefreshSequencePicker();
             SwitchToSequence(sequence.Id);
+            committed = true;
             var summary = $"Imported “{sequence.Name}” from {Path.GetFileName(path)}: " +
                 $"{sequence.Clips.Count} clip(s), {probed} new media file(s).";
             SetStatus(summary + (warnings.Count > 0 ? $" {warnings.Count} note(s)." : ""));
             if (warnings.Count > 0)
-                await ShowMessageAsync("Timeline import notes", summary + "\n\n" +
+                await ShowMessageAsync("Timeline import compatibility report",
+                    summary + "\n\n" +
                     string.Join("\n", warnings.Select(w => "• " + w)) +
                     "\n\n" + InterchangeScopeNote);
         }
@@ -181,6 +256,18 @@ public partial class MainWindow
         }
         finally
         {
+            if (!committed)
+            {
+                foreach (var sequence in _project.Sequences
+                    .Where(s => !existingSequences.Contains(s.Id)).ToArray())
+                    _project.Sequences.Remove(sequence);
+                foreach (var asset in _project.Media
+                    .Where(m => !existingMedia.Contains(m.Id)).ToArray())
+                    _project.Media.Remove(asset);
+                if (_project.Sequences.Any(s => s.Id == activeSequenceId))
+                    _project.SelectSequence(activeSequenceId);
+                RefreshSequencePicker();
+            }
             _importGate.Release();
         }
 
