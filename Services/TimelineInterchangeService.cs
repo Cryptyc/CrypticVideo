@@ -513,7 +513,8 @@ internal static partial class TimelineInterchangeService
             .Append("\r\n\r\n");
 
         var lanes = primary < 0 ? new List<List<Placed>>() :
-            Lanes(sequence.Clips.Where(c => c.TrackIndex == primary), rate, warnings);
+            Lanes(sequence.Clips.Where(c => c.TrackIndex == primary), rate,
+                warnings, preserveDissolves: true);
         var overlapping = lanes.Skip(1).Sum(lane => lane.Count);
         if (overlapping > 0)
             warnings.Add($"{overlapping} overlapping clip(s) on V1 were left out.");
