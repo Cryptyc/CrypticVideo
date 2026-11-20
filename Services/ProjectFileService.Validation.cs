@@ -526,14 +526,16 @@ internal static partial class ProjectFileService
         InRange(strip.DuckThresholdDb, -60, -6) &&
         InRange(strip.DuckRatio, 1, 20) &&
         InRange(strip.DuckAttackMs, 1, 1000) &&
-        InRange(strip.DuckReleaseMs, 20, 3000);
+        InRange(strip.DuckReleaseMs, 20, 3000) &&
+        Vst3EffectRules.Valid(strip.Vst3Effects);
 
     private static bool ValidMasterBus(MasterAudioSettings? master) =>
         master is not null &&
         InRange(master.GainDb, -24, 12) &&
         InRange(master.LimiterCeilingDb, -12, 0) &&
         InRange(master.TargetLufs, -30, -8) &&
-        InRange(master.TruePeakDb, -9, -.1);
+        InRange(master.TruePeakDb, -9, -.1) &&
+        Vst3EffectRules.Valid(master.Vst3Effects);
 
     private static bool InRange(double value, double min, double max) =>
         double.IsFinite(value) && value >= min && value <= max;
