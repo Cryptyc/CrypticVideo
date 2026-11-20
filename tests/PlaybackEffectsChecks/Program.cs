@@ -258,7 +258,9 @@ Check("batch movement refuses collisions and clamps at clip edges", () =>
     clip.SetKeyframe(ClipKeyframeProperty.Rotation, 2, 50);
     var first = clip.Keyframes.Single(k => Math.Abs(k.Time - 1) < 1e-6);
     var conflict = InspectorKeyframeWorkflow.Translate(clip, new[] { first }, 30, 30);
-    Expect(conflict.Count == 0, "colliding move overwrote neighbouring key");
+    Expect(conflict.Count == 1 && conflict[0].Time < 2,
+        "drag jumped across a neighbouring key");
+    Near(conflict[0].Time, 59d / 30, "drag did not stop one frame before neighbour");
     Expect(clip.Keyframes.Count == 2, "collision changed the keyframe count");
     var moved = InspectorKeyframeWorkflow.Translate(clip,
         clip.Keyframes.ToArray(), 99999, 30);
