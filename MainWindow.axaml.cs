@@ -2275,6 +2275,10 @@ public partial class MainWindow : Window
     private void MainWindow_FrameStepKeyDown(object? sender, KeyEventArgs e)
     {
         if (e.Handled || _closing) return;
+        // The multi-lane dope sheet owns arrow-key keyframe nudging while
+        // focused. Do not intercept it in the editor's tunnelling frame-step
+        // handler before the focused control receives its key event.
+        if (e.Source is KeyframeDopeSheet) return;
         // Respect user-remapped shortcuts, including disabled/default-changed
         // arrow gestures. Never steal cursor movement from editable controls.
         var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
