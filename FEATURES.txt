@@ -6212,3 +6212,67 @@ No CI, automated build checks, project schema change or new dependencies
   unfinished takes.
 - Full workflow, timing details and a manual Windows recording checklist:
   [docs/VOICEOVER_RECORDING.md](docs/VOICEOVER_RECORDING.md).
+
+## Live video edits during playback (audio keeps playing)
+
+Changing a clip while the timeline plays no longer stops the sound. When an
+edit cannot change what you hear (colour grades, transforms, opacity, blend
+modes, masks, titles, keying, video transitions and video fades), the
+soundcard, audio lookahead and audio clock keep running and only the FFmpeg
+video compositor is replaced. The picture holds its last frame for a moment
+and then continues with the edit applied, in sync with the uninterrupted audio.
+
+- **How the editor decides:** each playback remembers its timeline snapshot.
+  On an edit, `PlaybackAudioIdentity` compares the new snapshot's audible
+  inputs (file, input start and length), its complete audio-only FFmpeg mix
+  graph and the timeline length with the playing one. Identical means
+  identical preview audio, so audio is kept. Anything else (volume, pan,
+  mute/solo, audio fades, trims or slips of clips carrying sound, moved
+  audio, speed changes, a longer or shorter timeline) restarts audio and
+  video together exactly as before. New audio features are covered without
+  maintaining a list of "audio" properties.
+- **No stale pictures:** each video compositor of a playback is numbered,
+  and every frame carries its number. Lookahead frames from the replaced
+  compositor are rejected, including frames already queued for display.
+- **Still restarts in full:** timelines with VST3 plug-ins (their audio
+  plays from offline-prepared stems, which this change does not carry
+  across edits), GPU-first (GPU FX) playback, and any edit made in the
+  last frame of the timeline.
+- **Multicam cuts** use the same path again. Previously the general
+  "stop playback on edit" rule stopped the transport before the multicam
+  monitor could swap only the picture, so angle cuts during playback also
+  restarted the audio.
+
+### Measuring playback responsiveness
+
+Start recording in **Render Diagnostics**, then work normally. Three new
+stages give the baseline for the playback-engine work:
+
+| Stage | Meaning |
+| --- | --- |
+| Edit → fresh playback frame (audio kept) | Edit during playback until the first frame from the new graph; sample count = edits that kept the audio |
+| Edit → fresh playback frame (audio restarted) | As above when audio and video restarted; sample count = audible interruptions |
+| Paused seek → displayed frame | Paused seek/scrub until its frame is shown (FFmpeg still path) |
+| Playback audio identity | Cost of the audio comparison on each edit |
+
+### Manual Windows checks
+
+1. Play a timeline with a camera clip (embedded audio) and a music clip.
+   Drag the exposure, rotation and opacity sliders while it plays. Audio must
+   not drop out or restart; the picture updates within about half a second
+   and stays in sync with the audio.
+2. While playing, change the camera clip's volume, mute a track and trim the
+   music clip. Each must restart playback briefly (old audio must never be
+   heard after the change).
+3. Make several video edits in quick succession during playback. No frame
+   showing an older value may appear after a newer one.
+4. Make a video edit within the last second of the timeline. Playback must
+   reach the end and stop normally.
+5. Add a VST3 plug-in to any clip and repeat step 1. Playback restarts on
+   each edit, as before.
+6. With **GPU FX: On**, repeat step 1. Behaviour is unchanged (GPU-first
+   falls back to the FFmpeg path on edits).
+7. Multicam: cut between angles while playing. The master audio must
+   continue without a gap.
+8. Record in Render Diagnostics during steps 1–2 and confirm the "audio
+   kept" and "audio restarted" stages count the expected edits.

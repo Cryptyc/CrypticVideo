@@ -362,7 +362,10 @@ public partial class MainWindow
             }
             finally { CommitEdit(); }
             // Replace only the picture compositor; preserve the WaveOut
-            // audio clock and continuous master-audio stream.
+            // audio clock and continuous master-audio stream. CommitEdit
+            // already kept the audio when the cut leaves it unchanged; swap
+            // now rather than after the effect-refresh debounce. A cut that
+            // changes the audio was already stopped and restarts here.
             _seekCancellation?.Cancel();
             _seekBurstActive = false;
             _stillCache.Clear();
@@ -370,9 +373,7 @@ public partial class MainWindow
             {
                 try
                 {
-                    var fresh = CapturePreviewSequence();
-                    if (!_compositePlayer.ReplaceVideoGraph(
-                        fresh, _project.PlayheadSeconds))
+                    if (!TryReplacePlaybackVideo())
                     {
                         _activePlaybackGeneration = -1;
                         _compositePlayer.Stop();

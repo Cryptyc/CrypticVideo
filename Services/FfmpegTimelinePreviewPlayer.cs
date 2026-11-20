@@ -27,7 +27,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     private WaveOutEvent? _output;
     private CancellationTokenSource? _videoCancellation;
     private VideoSwitchRequest? _videoSwitch;
-    private sealed record VideoSwitchRequest(RenderSequence Sequence, double Time);
+    private sealed record VideoSwitchRequest(RenderSequence Sequence, double Time, int Graph);
+    // Numbers the video compositors of one playback generation. Each frame
+    // is stamped with its graph so the UI can reject lookahead frames of a
+    // replaced graph, even one already queued for the dispatcher.
+    private int _videoGraph;
     private int _generation;
     private bool _playing;
     private bool _gpuFirst;
@@ -91,6 +95,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         lock (_gate)
         {
             generation = ++_generation;
+            _videoGraph = 0;
             _cancel = cancellation;
             _playing = true;
             _gpuFirst = gpuFirst;
@@ -112,17 +117,22 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
 
     /// <summary>Swap only the video compositor while preserving the current
     /// PCM producer, WaveOut device and audio presentation clock. Multicam
-    /// angle cuts therefore do not interrupt the continuous master sound.</summary>
-    public bool ReplaceVideoGraph(RenderSequence sequence, double at)
+    /// angle cuts and video-only edits therefore do not interrupt the
+    /// continuous master sound. <paramref name="videoGraph"/> is the number
+    /// stamped on every frame the new compositor delivers.</summary>
+    public bool ReplaceVideoGraph(RenderSequence sequence, double at, out int videoGraph)
     {
         CancellationTokenSource? video;
         Process? process;
+        videoGraph = -1;
         lock (_gate)
         {
             if (!_playing || _gpuFirst || _cancel is null ||
                 at >= sequence.DurationSeconds - 1.0 / sequence.FramesPerSecond) return false;
+            videoGraph = ++_videoGraph;
             _videoSwitch = new VideoSwitchRequest(sequence,
-                Math.Round(at * sequence.FramesPerSecond) / sequence.FramesPerSecond);
+                Math.Round(at * sequence.FramesPerSecond) / sequence.FramesPerSecond,
+                videoGraph);
             video = _videoCancellation;
             process = _video;
         }

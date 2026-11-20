@@ -80,6 +80,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         var clockStarted = false;
         var shownFrames = 0;
         var droppedFrames = 0;
+        // Graph number of the producer currently feeding the channel.
+        var videoGraph = 0;
         var maxLatenessMs = 0.0;
         var reportedPresented = 0;
         var reportedDropped = 0;
@@ -198,7 +200,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         {
                             var callback = FrameReady;
                             if (callback is not null)
-                                await callback(frame);
+                                await callback(videoGraph == 0
+                                    ? frame : frame with { VideoGraph = videoGraph });
                             shownFrames++;
                         }
                     }
@@ -228,6 +231,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
 
               var request = ConsumeVideoSwitch(generation);
               if (request is null) break;
+              videoGraph = request.Graph;
               try { await videoWorker; }
               catch (OperationCanceledException) { }
               catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline video producer (angle switch)", ex); }

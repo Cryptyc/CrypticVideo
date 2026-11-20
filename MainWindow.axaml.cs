@@ -92,6 +92,19 @@ public partial class MainWindow : Window
     // A playback generation renders an immutable clip/effect graph. Its
     // frames must never be cached under a newer project revision.
     private long _activePlaybackRevision = -1;
+    // Which video compositor of the active generation may present frames
+    // (see FfmpegTimelinePreviewPlayer.ReplaceVideoGraph).
+    private int _activePlaybackVideoGraph;
+    // The snapshot whose audio is playing, and its lazily computed
+    // PlaybackAudioIdentity. Video-only edits keep this audio running.
+    private RenderSequence? _activePlaybackSequence;
+    private string? _activePlaybackAudioIdentity;
+    // Render Diagnostics timings: edit → first fresh playback frame, and
+    // paused seek → displayed still frame.
+    private bool _playbackVideoStale;
+    private long _playbackEditStamp;
+    private bool _playbackEditKeptAudio;
+    private long _stillSeekStamp;
     private bool _playingRequested;
     private bool _closing;
 
@@ -379,9 +392,11 @@ public partial class MainWindow : Window
         // Some editing commands mutate the render graph without going through
         // the clip inspector. Never keep playing a snapshot from before an
         // edit: it would show stale effects and run against old audio settings.
+        // A video-only edit keeps the audio running and replaces only the
+        // video compositor once the edit settles.
         if (_playingRequested && _activePlaybackGeneration >= 0)
         {
-            StopOutdatedPlayback();
+            InvalidatePlaybackForEdit();
             ScheduleCompositeRefresh();
         }
     }
@@ -1370,8 +1385,79 @@ public partial class MainWindow : Window
         }
         SetViewerPreviewFeedback("Refreshing clip effects…");
         UpdateViewerToolButtons();
-        StopOutdatedPlayback();
+        InvalidatePlaybackForEdit();
         ScheduleCompositeRefresh();
+    }
+
+    /// <summary>
+    /// The project changed while playing. Frames of the old graph are
+    /// rejected from now on (their revision is stale). When the edit leaves
+    /// the preview audio identical, keep the WaveOut device and PCM clock
+    /// running; RefreshEffectPreviewAsync then swaps in a new video
+    /// compositor. Otherwise stop audio and video together as before, so
+    /// old audio settings are never heard against new pictures.
+    /// </summary>
+    private void InvalidatePlaybackForEdit()
+    {
+        if (!_playingRequested || _activePlaybackGeneration < 0) return;
+        if (_playbackEditStamp == 0)
+            _playbackEditStamp = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (CanKeepPlaybackAudio())
+        {
+            _playbackEditKeptAudio = true;
+            // Some refreshes (e.g. viewer effect bypass) change the preview
+            // graph without bumping the project revision.
+            _playbackVideoStale = true;
+            return;
+        }
+        _playbackEditKeptAudio = false;
+        StopOutdatedPlayback();
+    }
+
+    /// <summary>True when the current project would produce exactly the
+    /// audio that the active playback generation is already producing.</summary>
+    private bool CanKeepPlaybackAudio()
+    {
+        // GPU-first playback has no software video graph to swap (PR 2), and
+        // VST3 audio plays from offline-prepared stems whose cache key covers
+        // the whole render snapshot, video included.
+        if (_activeGpuFirstPlayback || _activePlaybackSequence is not { } playing ||
+            Vst3AudioPreparation.HasEffects(playing))
+            return false;
+        try
+        {
+            var current = CapturePreviewSequence();
+            if (Vst3AudioPreparation.HasEffects(current)) return false;
+            _activePlaybackAudioIdentity ??= PlaybackAudioIdentity.Of(playing);
+            return string.Equals(PlaybackAudioIdentity.Of(current),
+                _activePlaybackAudioIdentity, StringComparison.Ordinal);
+        }
+        catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
+        {
+            // Offline media or an invalid graph: fall back to a full restart,
+            // which reports the problem through the normal playback path.
+            DiagnosticsLog.LogIgnored("Playback audio identity", ex);
+            return false;
+        }
+    }
+
+    /// <summary>Replace only the video compositor of the active generation
+    /// with the current project. False when playback must restart.</summary>
+    private bool TryReplacePlaybackVideo()
+    {
+        if (!_playingRequested || _activePlaybackGeneration < 0) return false;
+        // Already showing this revision (a multicam cut swapped immediately
+        // and its debounced refresh arrived afterwards).
+        if (!_playbackVideoStale && _activePlaybackRevision == _revision) return true;
+        if (!CanKeepPlaybackAudio()) return false;
+        var fresh = CapturePreviewSequence();
+        if (!_compositePlayer.ReplaceVideoGraph(fresh, _project.PlayheadSeconds,
+                out var videoGraph))
+            return false;
+        _activePlaybackRevision = _revision;
+        _activePlaybackVideoGraph = videoGraph;
+        _playbackVideoStale = false;
+        return true;
     }
 
     private async Task RefreshEffectPreviewAsync(CancellationToken token)
@@ -1387,7 +1473,17 @@ public partial class MainWindow : Window
                 // frame in this decoder's already-captured playback window.
                 // Always refresh the complete sequence, not only when the
                 // edited clip intersects the playhead after the debounce.
-                if (_playingRequested) PlayCurrentSegment();
+                if (_playingRequested)
+                {
+                    // Audio kept running through a video-only edit: swap
+                    // the picture only. Anything else restarts both.
+                    if (_activePlaybackGeneration >= 0 && !TryReplacePlaybackVideo())
+                    {
+                        _playbackEditKeptAudio = false;
+                        StopOutdatedPlayback();
+                    }
+                    if (_activePlaybackGeneration < 0) PlayCurrentSegment();
+                }
                 else QueueStillPreview();
             });
         }
@@ -1683,6 +1779,10 @@ public partial class MainWindow : Window
         _effectRefreshCancellation?.Cancel();
         _activePlaybackGeneration = -1;
         _activePlaybackRevision = -1;
+        _activePlaybackSequence = null;
+        _activePlaybackAudioIdentity = null;
+        _playbackVideoStale = false;
+        _playbackEditStamp = 0;
         _compositePlayer.Stop();
         ResetAudioMeters();
         ResetAudioWorkspaceTelemetry();
@@ -1842,6 +1942,9 @@ public partial class MainWindow : Window
             // composites every video layer, renders black gaps, and mixes all audio
             // audio (plus legacy embedded audio) without duplication.
             var sequence = CapturePreviewSequence();
+            // Keep the snapshot from BEFORE VST3 stems replace its audio, so
+            // CanKeepPlaybackAudio still sees that plug-ins are involved.
+            var captured = sequence;
             if (!ResolveVst3PreviewAudio(ref sequence)) return;
             if (_project.PlayheadSeconds >= sequence.DurationSeconds - .001)
             {
@@ -1874,6 +1977,10 @@ public partial class MainWindow : Window
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
                 _project.PlayheadSeconds, _decodeMode, gpuFirst: _activeGpuFirstPlayback);
             _activePlaybackRevision = graphRevision;
+            _activePlaybackVideoGraph = 0;
+            _activePlaybackSequence = captured;
+            _activePlaybackAudioIdentity = null;
+            _playbackVideoStale = false;
             _previewBackendLabel = _activeGpuFirstPlayback
                 ? "GPU-first • D3D11VA/HLSL • audio master • no CPU video pipe"
                 : "Buffering FFmpeg composite preview • continuous audio clock";
@@ -2040,9 +2147,11 @@ public partial class MainWindow : Window
         if (_closing || (frame.Generation >= 0 &&
             !PreviewFrameConsistency.AcceptPlayback(frame.Generation,
                 _playingRequested, _activePlaybackGeneration,
-                _activePlaybackRevision, _revision)))
+                _activePlaybackRevision, _revision,
+                frame.VideoGraph, _activePlaybackVideoGraph)))
             return;
         if (_previewBitmap is null || _viewerImage is null) return;
+        ObservePreviewLatency(frame);
         using (RendererProfiler.Measure("Avalonia BGRA bitmap copy"))
         using (var framebuffer = _previewBitmap.Lock())
         {
@@ -2114,17 +2223,44 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>Render Diagnostics baseline for the playback-engine work:
+    /// how long an edit takes to reach the screen during playback (and
+    /// whether it cost an audio restart), and how long a paused seek takes
+    /// to show its frame. Only recorded while the profiler is running.</summary>
+    private void ObservePreviewLatency(PreviewFrame frame)
+    {
+        if (frame.Generation >= 0)
+        {
+            if (_playbackEditStamp == 0) return;
+            var ms = System.Diagnostics.Stopwatch.GetElapsedTime(
+                _playbackEditStamp).TotalMilliseconds;
+            _playbackEditStamp = 0;
+            RendererProfiler.Observe(_playbackEditKeptAudio
+                ? "Edit → fresh playback frame (audio kept)"
+                : "Edit → fresh playback frame (audio restarted)", ms);
+        }
+        else if (_stillSeekStamp != 0)
+        {
+            RendererProfiler.Observe("Paused seek → displayed frame",
+                System.Diagnostics.Stopwatch.GetElapsedTime(
+                    _stillSeekStamp).TotalMilliseconds);
+            _stillSeekStamp = 0;
+        }
+    }
+
     private void QueueStillPreview()
     {
         if (_playingRequested || _closing) return;
         // A paused GPU-first-compatible timeline seeks directly on native
         // decoder textures. Avoid an unnecessary FFmpeg BGRA still render.
         if (TryPresentGpuStill()) return;
+        _stillSeekStamp = System.Diagnostics.Stopwatch.GetTimestamp();
         RequestRenderCacheSchedule();
         SetViewerPreviewFeedback("Resolving preview frame…");
         _stillCache.SetCapacity(AdaptivePreviewPolicy.StillCacheFrames());
         if (_project.Clips.Count == 0)
         {
+            _stillSeekStamp = 0;
             _videoScopes?.Reset();
             _lastScopeFrame = -1;
             _seekCancellation?.Cancel();
@@ -2171,6 +2307,7 @@ public partial class MainWindow : Window
             var sequence = CapturePreviewSequence();
             if (_project.PlayheadSeconds >= sequence.DurationSeconds)
             {
+                _stillSeekStamp = 0;
                 if (_viewerImage is not null) _viewerImage.IsVisible = false;
                 if (_previewPlaceholder is not null)
                 {
