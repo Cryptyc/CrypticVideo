@@ -113,6 +113,14 @@ public partial class MainWindow : Window
             UpdateProxyButton();
             if (progress.State == ProxyState.Ready)
             {
+                if (_gpuCompositePlan is not null &&
+                    _gpuCompositeProxyRevision != _proxies.Revision)
+                {
+                    var wasGpuFirst = _activeGpuFirstPlayback;
+                    _activeGpuFirstPlayback = false;
+                    _ = StopGpuCompositingAsync();
+                    if (wasGpuFirst && _playingRequested) PlayCurrentSegment();
+                }
                 _stillCache.Clear();
                 RequestRenderCacheSchedule();
                 Timeline.InvalidateVisual(); // Filmstrips switch source path too.
@@ -171,6 +179,9 @@ public partial class MainWindow : Window
                 DisplayFrame(frame);
             }).GetTask();
         };
+        _compositePlayer.GpuFrameDue += (generation, time) =>
+            Dispatcher.UIThread.InvokeAsync(() =>
+                PresentGpuFirstFrame(generation, time)).GetTask();
         _compositePlayer.SegmentFinished += (generation, end) =>
             Dispatcher.UIThread.Post(() => OnSegmentFinished(generation, end));
         _compositePlayer.PlaybackFailed += (generation, message) =>
@@ -1662,6 +1673,7 @@ public partial class MainWindow : Window
         StopReverseShuttle();
         var wasPlaying = _playingRequested;
         _playingRequested = false;
+        _activeGpuFirstPlayback = false;
         // Do not let an earlier coalesced effects refresh restart playback
         // after the user explicitly pauses, seeks, or switches projects.
         _effectRefreshCancellation?.Cancel();
@@ -1761,6 +1773,10 @@ public partial class MainWindow : Window
         _lastProxyUpdate = null;
         if (_proxyMode == ProxyMode.Auto) _proxies.Queue(_project.Media);
         UpdateProxyButton();
+        // Native plans capture exact proxy paths. Switching proxy mode
+        // invalidates that plan before the next playback generation.
+        if (_gpuCompositePlan is not null)
+            _ = StopGpuCompositingAsync();
         _stillCache.Clear();
         RequestRenderCacheSchedule();
         Timeline.InvalidateVisual();
@@ -1814,10 +1830,11 @@ public partial class MainWindow : Window
     {
         if (!_playingRequested || _closing) return;
         _seekCancellation?.Cancel();
-        RequestRenderCacheSchedule();
         try
         {
-            // The exact same graph feeds live preview and MP4 export. It
+            // The same immutable edit graph supplies native playback and the
+            // FFmpeg compatibility/export backend. Audio is always produced
+            // by the existing sample-accurate FFmpeg mix on one master clock. It
             // composites every video layer, renders black gaps, and mixes all audio
             // audio (plus legacy embedded audio) without duplication.
             var sequence = CapturePreviewSequence();
@@ -1832,13 +1849,34 @@ public partial class MainWindow : Window
             // Editing during playback can bump _revision before the old
             // decoder has emitted its last few buffered frames.
             var graphRevision = _revision;
+            _activeGpuFirstPlayback = HasEligibleGpuFirstPlan();
+            if (_activeGpuFirstPlayback)
+            {
+                _gpuCompositeSurface?.CancelPendingStillTime();
+                RendererProfiler.SetBackend("GPU-first native D3D11VA/HLSL (audio-master)");
+                // No parallel FFmpeg video composite, no raw BGRA pipe, and
+                // no background preview rendering during GPU-first playback.
+                _renderCacheDebounce.Stop();
+                CancelRenderCachePlanning();
+                _stillCache.Clear();
+                _videoScopes?.Reset();
+                _lastScopeFrame = -1;
+                if (_viewerImage is not null) _viewerImage.IsVisible = false;
+            }
+            else
+                RequestRenderCacheSchedule();
+
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
-                _project.PlayheadSeconds, _decodeMode);
+                _project.PlayheadSeconds, _decodeMode, gpuFirst: _activeGpuFirstPlayback);
             _activePlaybackRevision = graphRevision;
-            _previewBackendLabel = "Buffering composite preview • continuous audio clock";
+            _previewBackendLabel = _activeGpuFirstPlayback
+                ? "GPU-first • D3D11VA/HLSL • audio master • no CPU video pipe"
+                : "Buffering FFmpeg composite preview • continuous audio clock";
             if (_viewerDetail is not null)
                 _viewerDetail.Text = _previewBackendLabel;
-            SetStatus($"Buffering continuous timeline preview at {_project.PlayheadSeconds:0.00}s…");
+            SetStatus(_activeGpuFirstPlayback
+                ? "GPU-first playback: native GPU frames driven directly by the mixed-audio clock."
+                : $"Buffering continuous FFmpeg preview at {_project.PlayheadSeconds:0.00}s…");
         }
         catch (Exception ex)
         {
@@ -1964,9 +2002,12 @@ public partial class MainWindow : Window
         var quality = _previewResolutionMode == PreviewResolutionMode.Adaptive &&
             _compositePlayer.SlowPreviewWindows >= 2
             ? "Auto→Fast" : _previewResolutionMode.ToString();
-        _viewerDetail.Text = $"{_previewBackendLabel} • {quality} • dropped " +
-            $"{sample.Dropped}/{observed} ({percentage:0.0}%) • " +
-            $"late {sample.MaximumLatenessMs:0} ms • stills {cacheMiB:0} MiB";
+        _viewerDetail.Text = _activeGpuFirstPlayback
+            ? $"{_previewBackendLabel} • dropped {sample.Dropped}/{observed} " +
+              $"({percentage:0.0}%) • late {sample.MaximumLatenessMs:0} ms" 
+            : $"{_previewBackendLabel} • {quality} • dropped " +
+              $"{sample.Dropped}/{observed} ({percentage:0.0}%) • " +
+              $"late {sample.MaximumLatenessMs:0} ms • stills {cacheMiB:0} MiB";
     }
 
     private void OnPlaybackFailure(int generation, string error)
@@ -2064,6 +2105,9 @@ public partial class MainWindow : Window
     private void QueueStillPreview()
     {
         if (_playingRequested || _closing) return;
+        // A paused GPU-first-compatible timeline seeks directly on native
+        // decoder textures. Avoid an unnecessary FFmpeg BGRA still render.
+        if (TryPresentGpuStill()) return;
         RequestRenderCacheSchedule();
         SetViewerPreviewFeedback("Resolving preview frame…");
         _stillCache.SetCapacity(AdaptivePreviewPolicy.StillCacheFrames());

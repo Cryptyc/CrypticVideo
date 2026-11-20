@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Diagnostics;
 using System.Threading.Channels;
 using NAudio.Wave;
+using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
@@ -24,7 +25,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     private const double AudioLookAheadSeconds = 2.5;
 
     private async Task PlayContinuouslyAsync(RenderSequence sequence, double start,
-        PreviewDecodeMode mode, int generation, CancellationToken token)
+        PreviewDecodeMode mode, int generation, bool gpuFirst, CancellationToken token)
     {
         var origin = Math.Round(start * sequence.FramesPerSecond) / sequence.FramesPerSecond;
         Channel<PreviewFrame> NewVideoQueue() =>
@@ -53,8 +54,14 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         lock (_gate)
             if (generation == _generation)
                 _videoCancellation = videoCancellation;
-        var videoWorker = Task.Run(() => ProduceVideoAsync(sequence, origin,
-            mode, generation, channel.Writer, videoCancellation.Token));
+        // Both backends use this one audio-master clock and bounded video
+        // deadline queue. GPU-first produces ONLY timestamp tokens (zero BGRA
+        // allocations, no software video FFmpeg process or frame pipe).
+        var videoWorker = gpuFirst
+            ? Task.Run(() => ProduceGpuFrameTimesAsync(sequence, origin,
+                generation, channel.Writer, videoCancellation.Token))
+            : Task.Run(() => ProduceVideoAsync(sequence, origin,
+                mode, generation, channel.Writer, videoCancellation.Token));
 
         // A truly video-only (or completely muted) timeline needs neither
         // an FFmpeg audio mixer nor a WaveOut device. Driving its playhead
@@ -175,13 +182,25 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     // audio run increasingly ahead of the image.
                     if (shownFrames == 0 || late < .095)
                     {
-                        var callback = FrameReady;
-                        if (callback is not null)
+                        using var present = RendererProfiler.Measure("Frame delivery to UI");
+                        if (gpuFirst)
                         {
-                            using var present = RendererProfiler.Measure("Frame delivery to UI");
-                            await callback(frame);
+                            // The native compositor owns all GPU surfaces. A
+                            // false result means the bounded GPU pool was busy;
+                            // count this as a drop without delaying audio.
+                            var native = GpuFrameDue;
+                            if (native is not null &&
+                                await native(generation, frame.TimelineTime))
+                                shownFrames++;
+                            else droppedFrames++;
                         }
-                        shownFrames++;
+                        else
+                        {
+                            var callback = FrameReady;
+                            if (callback is not null)
+                                await callback(frame);
+                            shownFrames++;
+                        }
                     }
                     else droppedFrames++;
                     if (RendererProfiler.Enabled)
@@ -203,7 +222,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 }
                 finally
                 {
-                    ArrayPool<byte>.Shared.Return(frame.Pixels);
+                    if (!gpuFirst) ArrayPool<byte>.Shared.Return(frame.Pixels);
                 }
               }
 
@@ -267,7 +286,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline audio producer", ex); }
 
             while (channel.Reader.TryRead(out var frame))
-                ArrayPool<byte>.Shared.Return(frame.Pixels);
+                if (!gpuFirst) ArrayPool<byte>.Shared.Return(frame.Pixels);
 
             try { output?.Stop(); } catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline audio device stop", ex); }
             output?.Dispose();
@@ -276,6 +295,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 if (generation == _generation)
                 {
                     _playing = false;
+                    _gpuFirst = false;
                     _video = null;
                     _audio = null;
                     _output = null;
@@ -284,6 +304,36 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 }
             }
         }
+    }
+
+    /// <summary>
+    /// Produce frame deadlines without decoding or copying pixels. The
+    /// consumer sleeps against the shared WaveOut/Stopwatch clock and
+    /// requests native D3D11/HLSL presentation at the same rational frame
+    /// times as the software compositor. The channel bounds lookahead and
+    /// cancellation drains any old generation without retaining buffers.
+    /// </summary>
+    private static async Task ProduceGpuFrameTimesAsync(RenderSequence sequence,
+        double origin, int generation, ChannelWriter<PreviewFrame> writer,
+        CancellationToken token)
+    {
+        try
+        {
+            var rate = sequence.FrameRate;
+            var firstFrame = SequenceTimecode.FrameAt(origin, rate);
+            var count = GpuFirstFrameSchedule.LastExclusive(
+                sequence.DurationSeconds, rate);
+            for (var frame = firstFrame; frame < count; frame++)
+            {
+                token.ThrowIfCancellationRequested();
+                await writer.WriteAsync(new PreviewFrame(generation,
+                    Array.Empty<byte>(), SequenceTimecode.SecondsAt(frame, rate)), token);
+            }
+            writer.TryComplete();
+        }
+        catch (OperationCanceledException) { writer.TryComplete(); }
+        catch (Exception ex) { writer.TryComplete(ex); }
+        finally { writer.TryComplete(); }
     }
 
     private async Task ProduceVideoAsync(RenderSequence sequence, double start,

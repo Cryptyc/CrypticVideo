@@ -30,8 +30,13 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     private sealed record VideoSwitchRequest(RenderSequence Sequence, double Time);
     private int _generation;
     private bool _playing;
+    private bool _gpuFirst;
 
     public event Func<PreviewFrame, Task>? FrameReady;
+    /// <summary>For GPU-first mode, drive the native compositor from the
+    /// same audio-master presentation clock without allocating BGRA frames
+    /// or launching a second FFmpeg video compositor.</summary>
+    public event Func<int, double, Task<bool>>? GpuFrameDue;
     public event Action<int, double>? SegmentFinished;
     public event Action<int, string>? PlaybackFailed;
     // Peak readings are taken from the actual post-master, post-limiter PCM
@@ -77,7 +82,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     public bool IsPlaying { get { lock (_gate) return _playing; } }
 
     public int Play(RenderSequence sequence, double start,
-        PreviewDecodeMode mode)
+        PreviewDecodeMode mode, bool gpuFirst = false)
     {
         Stop();
         Interlocked.Exchange(ref _slowPreviewWindows, 0);
@@ -88,13 +93,14 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             generation = ++_generation;
             _cancel = cancellation;
             _playing = true;
+            _gpuFirst = gpuFirst;
         }
         _ = Task.Run(async () =>
         {
             try
             {
                 await PlayContinuouslyAsync(sequence, start, mode,
-                    generation, cancellation.Token);
+                    generation, gpuFirst, cancellation.Token);
             }
             finally
             {
@@ -113,7 +119,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         Process? process;
         lock (_gate)
         {
-            if (!_playing || _cancel is null ||
+            if (!_playing || _gpuFirst || _cancel is null ||
                 at >= sequence.DurationSeconds - 1.0 / sequence.FramesPerSecond) return false;
             _videoSwitch = new VideoSwitchRequest(sequence,
                 Math.Round(at * sequence.FramesPerSecond) / sequence.FramesPerSecond);
@@ -150,6 +156,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         {
             ++_generation;
             _playing = false;
+            _gpuFirst = false;
             _videoSwitch = null;
             cancellation = _cancel;
             _cancel = null;

@@ -181,5 +181,55 @@ Check("still cache keys include project and proxy revisions", () =>
     Expect(cache.Count == 0, "cache clear retained frames");
 });
 
-Console.WriteLine($"Playback/effects regression checks: {passed}/9 passed.");
-if (passed != 9) Environment.ExitCode = 1;
+Check("GPU-first deadlines are exact even on 4K/60 and NTSC timelines", () =>
+{
+    foreach (var rate in SequenceFrameRate.Standard)
+    {
+        var last = GpuFirstFrameSchedule.LastExclusive(120, rate);
+        Expect(last == (long)Math.Ceiling(120 * rate.Value - 1e-8),
+            "GPU-first final frame bound is wrong");
+        var frame = SequenceTimecode.FrameAt(60, rate);
+        var second = SequenceTimecode.SecondsAt(frame, rate);
+        Expect(GpuFirstFrameSchedule.FrameAt(second, rate) == frame,
+            "native frame deadline drifted from rational timebase");
+        Expect(GpuFirstFrameSchedule.LastExclusive(0, rate) == 0,
+            "empty timeline emitted frames");
+    }
+});
+
+Check("GPU-first refuses stale plans and unavailable GPU surfaces", () =>
+{
+    bool Allowed(bool ready, bool present, bool project, bool sequence,
+        long captured, long current, int sourceProxy = 3, int currentProxy = 3) =>
+        GpuFirstFrameSchedule.IsEligible(ready, present, project,
+            sequence, captured, current, sourceProxy, currentProxy);
+    Expect(Allowed(true, true, true, true, 7, 7),
+        "eligible current native plan refused");
+    Expect(!Allowed(false, true, true, true, 7, 7),
+        "missing GPU surface accepted");
+    Expect(!Allowed(true, false, true, true, 7, 7),
+        "missing GPU render plan accepted");
+    Expect(!Allowed(true, true, false, true, 7, 7),
+        "different project accepted");
+    Expect(!Allowed(true, true, true, false, 7, 7),
+        "different sequence accepted");
+    Expect(!Allowed(true, true, true, true, 6, 7),
+        "stale effect revision accepted");
+    Expect(!Allowed(true, true, true, true, 7, 7, 2, 3),
+        "stale proxy source accepted");
+});
+
+Check("GPU-first frame deadlines can seek without accumulating rounding error", () =>
+{
+    var rate = SequenceFrameRate.Fps59_94;
+    var at = SequenceTimecode.FrameAt(10, rate);
+    for (var index = 0; index < 10000; index++)
+    {
+        var seconds = SequenceTimecode.SecondsAt(at + index, rate);
+        Expect(GpuFirstFrameSchedule.FrameAt(seconds, rate) == at + index,
+            "GPU-first frame number drifted");
+    }
+});
+
+Console.WriteLine($"Playback/GPU-first regression checks: {passed}/12 passed.");
+if (passed != 12) Environment.ExitCode = 1;

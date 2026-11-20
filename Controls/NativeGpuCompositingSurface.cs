@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.LogicalTree;
@@ -36,7 +37,14 @@ internal sealed class NativeGpuCompositingSurface : Control
     private int _busyCount;
     private bool _ready;
     private bool _rendering;
+    private long _renderStarted;
+    private long _lastAdmittedAt;
     private long _frames;
+    // Coalesce rapid paused scrubs to ONE pending native frame. Live
+    // playback deadlines never enter this queue; they drop when busy.
+    private double? _latestStillTime;
+    private readonly DispatcherTimer _stillRetry = new()
+        { Interval = TimeSpan.FromMilliseconds(25) };
 
     public event Action<string>? Ready;
     public event Action<string>? Failed;
@@ -47,6 +55,19 @@ internal sealed class NativeGpuCompositingSurface : Control
     {
         IsVisible = false;
         IsHitTestVisible = false;
+        _stillRetry.Tick += (_, _) =>
+        {
+            if (!_ready || _latestStillTime is not { } latest)
+            {
+                _stillRetry.Stop();
+                return;
+            }
+            if (RequestTime(latest))
+            {
+                _latestStillTime = null;
+                _stillRetry.Stop();
+            }
+        };
         _resize.Tick += async (_, _) =>
         {
             _resize.Stop();
@@ -126,6 +147,8 @@ internal sealed class NativeGpuCompositingSurface : Control
             ElementComposition.SetElementChildVisual(this, _visual);
             _ready = true;
             _rendering = false;
+            _renderStarted = 0;
+            _lastAdmittedAt = Stopwatch.GetTimestamp();
             _nextSlot = 0;
             _lastPresentedSlot = -1;
             _busyCount = 0;
@@ -154,13 +177,22 @@ internal sealed class NativeGpuCompositingSurface : Control
     /// device. Evaluates immutable keyframes now, then does GPU work on a
     /// background worker. No decode queue can grow beyond one pending frame.
     /// </summary>
-    public void RequestTime(double timelineTime)
+    public bool RequestTime(double timelineTime)
     {
         var plan = _plan;
         var compositor = _compositor;
-        if (!_ready || _rendering || plan is null || compositor is null ||
+        if (!_ready || plan is null || compositor is null ||
             !double.IsFinite(timelineTime) || timelineTime < 0)
-            return;
+            return false;
+        if (_rendering)
+        {
+            // An unresponsive driver must not strand GPU-first playback on
+            // a permanently in-flight texture operation.
+            if (_renderStarted != 0 &&
+                Stopwatch.GetElapsedTime(_renderStarted) > TimeSpan.FromSeconds(5))
+                Fail("Native GPU compositor stopped responding for 5 seconds.");
+            return false;
+        }
         for (var count = 0; count < PoolSize; count++)
         {
             var slot = (_nextSlot + count) % PoolSize;
@@ -170,7 +202,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _imported[slot]?.IsLost == true)
             {
                 Fail("Avalonia lost a native GPU compositing texture.");
-                return;
+                return false;
             }
             if (slot == _lastPresentedSlot ||
                 pending is not null && !pending.IsCompletedSuccessfully)
@@ -179,12 +211,45 @@ internal sealed class NativeGpuCompositingSurface : Control
             var (times, parameters) = plan.Evaluate(timelineTime);
             _nextSlot = (slot + 1) % PoolSize;
             _rendering = true;
+            _renderStarted = Stopwatch.GetTimestamp();
+            _lastAdmittedAt = _renderStarted;
             _worker = RenderAndPresentAsync(compositor, _generation,
                 timelineTime, slot, times, parameters);
-            return;
+            return true;
         }
         // All output slots are busy. Drop this native frame, not the
-        // audio clock, FFmpeg playback, or the GPU pool memory bound.
+        // audio clock or the bounded GPU texture pool. A hung Avalonia
+        // keyed-mutex import cannot hold playback forever.
+        if (_lastAdmittedAt != 0 &&
+            Stopwatch.GetElapsedTime(_lastAdmittedAt) > TimeSpan.FromSeconds(3))
+            Fail("Native GPU texture pool did not accept a frame for 3 seconds.");
+        return false;
+    }
+
+    /// <summary>Paused seek and frame stepping remain entirely GPU-resident,
+    /// even while a prior native frame is in flight. Only the latest target
+    /// is retained, and the three-texture pool stays fixed size.</summary>
+    public bool RequestStillTime(double timelineTime)
+    {
+        if (!_ready || !double.IsFinite(timelineTime) || timelineTime < 0)
+            return false;
+        _latestStillTime = timelineTime;
+        if (!_rendering && RequestTime(timelineTime))
+        {
+            _latestStillTime = null;
+            _stillRetry.Stop();
+        }
+        else if (_ready)
+            _stillRetry.Start();
+        return _ready;
+    }
+
+    /// <summary>Disallow an old paused scrub from being rendered after
+    /// a new real-time audio-clock playback generation starts.</summary>
+    public void CancelPendingStillTime()
+    {
+        _latestStillTime = null;
+        _stillRetry.Stop();
     }
 
     private async Task RenderAndPresentAsync(NativeGpuCompositor renderer,
@@ -240,7 +305,11 @@ internal sealed class NativeGpuCompositingSurface : Control
                 Fail("D3D11 GPU compositing failed; FFmpeg preview restored: " +
                     ex.Message);
         }
-        finally { _rendering = false; }
+        finally
+        {
+            _rendering = false;
+            _renderStarted = 0;
+        }
     }
 
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
@@ -262,6 +331,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         _ready = false;
         IsVisible = false;
         _resize.Stop();
+        _stillRetry.Stop();
+        _latestStillTime = null;
         Failed?.Invoke(reason);
         _ = StopAsync();
     }
@@ -283,6 +354,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         ++_generation;
         _ready = false;
         _resize.Stop();
+        _stillRetry.Stop();
+        _latestStillTime = null;
         IsVisible = false;
         var previous = _teardown;
         _teardown = ReleaseAsync(previous);
