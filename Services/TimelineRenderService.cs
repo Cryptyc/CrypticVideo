@@ -254,6 +254,7 @@ internal static class TimelineRenderService
                     Fit: clip.Fit,
                     BlendMode: clip.IsAudio || clip.IsAdjustmentLayer
                         ? ClipBlendMode.Normal : clip.BlendMode,
+                    Vst3Effects: clip.Vst3Effects.ToArray(),
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
                             Detected: project.ColourSettings.WorkingSpace switch
