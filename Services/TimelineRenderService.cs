@@ -24,7 +24,8 @@ internal sealed record RenderClip(
     KeyframeEasing VideoTransitionEasing = KeyframeEasing.Linear,
     double TransitionFullDuration = 0,
     CanvasFit Fit = CanvasFit.Fit,
-    ClipBlendMode BlendMode = ClipBlendMode.Normal)
+    ClipBlendMode BlendMode = ClipBlendMode.Normal,
+    IReadOnlyList<Vst3EffectInstance>? Vst3Effects = null)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
 }
