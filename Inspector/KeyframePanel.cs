@@ -87,8 +87,9 @@ internal sealed class KeyframePanel : UserControl
 
         panel.Children.Add(InspectorUi.SectionTitle("DOPE SHEET · ALL ANIMATED PROPERTIES"));
         panel.Children.Add(EditorTheme.Help(
-            "Click a diamond to select. Ctrl/Shift-click to add; drag a selection " +
-            "horizontally to move keys together on exact frames. Ctrl+A selects all; Delete removes selected."));
+            "Click a diamond; Ctrl/Shift-click adds more across lanes. " +
+            "Drag to move together, ←/→ nudges 1 frame (Shift: 10), " +
+            "↑/↓ nudges values 1% (Shift: 10%). Ctrl+A selects all; Delete removes."));
         _dope = new KeyframeDopeSheet();
         _dope.ActiveProperty = ActiveProperty;
         _dope.EditStarting += _host.BeginEdit;
