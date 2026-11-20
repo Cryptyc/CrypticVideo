@@ -519,6 +519,7 @@ internal static partial class TimelineInterchangeService
             warnings.Add($"{overlapping} overlapping clip(s) on V1 were left out.");
         var omitted = sequence.Clips.Count(c => c.TrackIndex != primary);
         var events = 0;
+        long previousEnd = 0;
         string Tc(long frame) => SequenceTimecode.FormatFrame(frame, settings);
 
         foreach (var placed in lanes.FirstOrDefault() ?? new List<Placed>())
@@ -553,15 +554,27 @@ internal static partial class TimelineInterchangeService
                 offset = asset is null ? 0 : SourceTimecodeFrames(asset, settings);
                 if (PlaysEmbeddedAudio(sequence, clip, asset)) channel = "B";
             }
-            if (HasTransitionOrFade(clip))
-                warnings.Add("{0} clip(s) have fades or transitions, exported as cuts.");
-
+            var overlap = Math.Max(0, previousEnd - placed.Start);
+            var fadeFrames = SequenceTimecode.FrameAt(clip.VideoFadeIn, rate);
+            var dissolve = overlap > 0 && fadeFrames >= overlap &&
+                clip.VideoTransition == VideoTransitionKind.Dissolve &&
+                overlap <= 999;
+            if (HasTransitionOrFade(clip) && (!dissolve ||
+                clip.VideoFadeOut > 0 || clip.AudioFadeIn > 0 ||
+                clip.AudioFadeOut > 0))
+                warnings.Add("{0} clip(s) have fades/transitions that " +
+                    "cannot be fully represented by CMX3600.");
+            var transition = dissolve
+                ? "D " + overlap.ToString("000", CultureInfo.InvariantCulture)
+                : "C";
             events++;
             var sourceIn = offset + timing.SourceStart;
+            var sourceOut = sourceIn + (timing.Freeze ? 0 : timing.SourceFrames);
             output.Append(CultureInfo.InvariantCulture,
-                $"{events:000}  {"AX",-8} {channel,-5} C        " +
-                $"{Tc(sourceIn)} {Tc(sourceIn + duration)} " +
+                $"{events:000}  {"AX",-8} {channel,-5} {transition,-8} " +
+                $"{Tc(sourceIn)} {Tc(sourceOut)} " +
                 $"{Tc(placed.Start)} {Tc(placed.End)}\r\n");
+            previousEnd = placed.End;
             if (timing.Freeze || Math.Abs(timing.Speed - 1) > 1e-6)
             {
                 // M2 lines carry the playback rate in source frames per second.
