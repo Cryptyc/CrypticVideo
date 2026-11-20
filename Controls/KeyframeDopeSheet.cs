@@ -250,13 +250,16 @@ internal sealed class KeyframeDopeSheet : Control
             width * clip.Duration * FrameRate);
         var step = delta - _movedFrames;
         if (step == 0) return;
+        var previousEarliest = _selected.Min(key => key.Time);
         var moved = InspectorKeyframeWorkflow.Translate(
             clip, _selected, step, FrameRate);
         if (moved.Count == 0) return;
-        var original = _selected.ToArray();
+        var actual = (long)Math.Round(
+            (moved.Min(key => key.Time) - previousEarliest) * FrameRate,
+            MidpointRounding.AwayFromZero);
         _selected.Clear();
         foreach (var key in moved) _selected.Add(key);
-        _movedFrames = delta;
+        _movedFrames += actual;
         _changed = true;
         Edited?.Invoke();
         SelectionChanged?.Invoke();
