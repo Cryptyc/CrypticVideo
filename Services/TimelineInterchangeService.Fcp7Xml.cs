@@ -352,7 +352,10 @@ internal static partial class TimelineInterchangeService
                         XmlText(child, "name") is { Length: > 0 } name
                             ? name : Path.GetFileName(path),
                         startFrame / rate.Value, frames / rate.Value,
-                        lowerSource / rate.Value, path, null, speed, freeze, null, null));
+                        lowerSource / rate.Value, path, null, speed, freeze,
+                        // xmeml <in>/<out> already count from the first
+                        // frame of the file, never from its start timecode.
+                        AvailableStart: 0, AvailableDuration: null));
                 }
                 foreach (var (start, end, kind) in transitions)
                 {

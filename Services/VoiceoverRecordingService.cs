@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using NAudio;
 using NAudio.Wave;
 
 namespace CrypticVideo.Services;
@@ -19,12 +20,17 @@ internal sealed class VoiceoverRecordingService
     private long _startTicks;
     private int _peak;
     private int _stopping;
-    private Exception? _writeError;
+    private volatile Exception? _writeError;
 
     private const int SampleRate = 48000;
     private const int BlockAlign = 2; // 16-bit mono PCM
 
     internal string FilePath { get; }
+    /// <summary>
+    /// Completes when the device stops for any reason, including a disk
+    /// write failure or an unplugged microphone mid-take.
+    /// </summary>
+    internal Task<Exception?> Stopped => _finished.Task;
     internal double DurationSeconds => Interlocked.Read(ref _bytes) /
         (double)(SampleRate * BlockAlign);
     internal double ElapsedSeconds => _startTicks == 0 ? 0 :
@@ -34,9 +40,9 @@ internal sealed class VoiceoverRecordingService
     internal static IReadOnlyList<(int Device, string Name)> InputDevices()
     {
         var result = new List<(int, string)>();
-        for (var i = 0; i < WaveIn.DeviceCount; i++)
+        for (var i = 0; i < WaveInEvent.DeviceCount; i++)
         {
-            try { result.Add((i, WaveIn.GetCapabilities(i).ProductName)); }
+            try { result.Add((i, WaveInEvent.GetCapabilities(i).ProductName)); }
             catch (MmException) { /* Device unplugged while enumerating. */ }
         }
         return result;

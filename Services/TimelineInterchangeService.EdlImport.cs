@@ -24,6 +24,7 @@ internal static partial class TimelineInterchangeService
 
     private sealed class EdlEntry
     {
+        public required string Number { get; init; }
         public required string Name { get; set; }
         public string? Path { get; set; }
         public required string Channel { get; init; }
@@ -34,6 +35,10 @@ internal static partial class TimelineInterchangeService
         public required long RecordIn { get; init; }
         public required long RecordOut { get; init; }
         public double? M2FramesPerSecond { get; set; }
+        /// <summary>Zero-length "from" half of a CMX dissolve/wipe pair.</summary>
+        public bool ZeroLength { get; init; }
+        /// <summary>The zero-length outgoing event paired with this one.</summary>
+        public EdlEntry? Outgoing { get; set; }
     }
 
     public static ImportPlan ParseEdl(string content, string? baseDirectory,
@@ -108,7 +113,13 @@ internal static partial class TimelineInterchangeService
                 }
                 else if (comment.StartsWith("FROM CLIP NAME:", StringComparison.OrdinalIgnoreCase))
                 {
-                    current.Name = comment["FROM CLIP NAME:".Length..].Trim();
+                    // After a dissolve pair, FROM names the outgoing clip.
+                    (current.Outgoing ?? current).Name =
+                        comment["FROM CLIP NAME:".Length..].Trim();
+                }
+                else if (comment.StartsWith("TO CLIP NAME:", StringComparison.OrdinalIgnoreCase))
+                {
+                    current.Name = comment["TO CLIP NAME:".Length..].Trim();
                 }
                 continue;
             }
@@ -139,7 +150,7 @@ internal static partial class TimelineInterchangeService
                 !Parse("sourceOut", out var sourceOut) ||
                 !Parse("recordIn", out var recordIn) ||
                 !Parse("recordOut", out var recordOut) ||
-                recordOut <= recordIn || recordIn > 24L * 3600 * rate.Value ||
+                recordOut < recordIn || recordIn > 24L * 3600 * rate.Value ||
                 recordOut > 24L * 3600 * rate.Value)
             {
                 bad++;
@@ -147,12 +158,30 @@ internal static partial class TimelineInterchangeService
                 continue;
             }
             var transition = match.Groups["transition"].Value.ToUpperInvariant();
+            // A CMX dissolve or wipe is written as a zero-length cut event
+            // (the outgoing source) followed by the D/W event with the same
+            // number. Only a cut may be zero-length.
+            var zeroLength = recordOut == recordIn;
+            if (zeroLength && transition != "C")
+            {
+                bad++;
+                current = null;
+                continue;
+            }
             var frames = match.Groups["length"].Success &&
                 int.TryParse(match.Groups["length"].Value,
                     NumberStyles.None, CultureInfo.InvariantCulture, out var length)
                     ? length : 0;
+            var number = match.Groups["number"].Value;
+            var outgoing = !zeroLength && entries.Count > 0 &&
+                entries[^1] is { ZeroLength: true, Outgoing: null } previous &&
+                previous.Number == number && transition != "C"
+                ? entries[^1] : null;
             current = new EdlEntry
             {
+                Number = number,
+                ZeroLength = zeroLength,
+                Outgoing = outgoing,
                 Name = match.Groups["reel"].Value,
                 Channel = match.Groups["channel"].Value.ToUpperInvariant(),
                 Transition = transition,
@@ -164,20 +193,27 @@ internal static partial class TimelineInterchangeService
         }
         if (entries.Count == 0)
             throw new InvalidDataException("No readable CMX3600 edit events were found.");
+        var paired = new HashSet<EdlEntry>(entries.Where(e => e.Outgoing is not null)
+            .Select(e => e.Outgoing!));
+        bad += entries.Count(e => e.ZeroLength && !paired.Contains(e));
         var origin = entries.Min(e => e.RecordIn);
         var video = new TrackPlan { Name = "V1 · CMX3600" };
         var audio = new TrackPlan { Name = "A1 · CMX3600" };
+        var audio2 = new TrackPlan { Name = "A2 · CMX3600" };
+        string? EntryPath(EdlEntry entry) =>
+            entry.Path ?? (baseDirectory is not null &&
+                (Path.HasExtension(entry.Name) || entry.Name.Contains('/') ||
+                 entry.Name.Contains('\\'))
+                ? LocalPathFromUrl(entry.Name, baseDirectory) : null);
         foreach (var entry in entries)
         {
+            if (entry.ZeroLength) continue;
             var videoEvent = entry.Channel is "V" or "B" or "V/A" or "AA/V";
+            // A, A1 and AA (a stereo pair) share A1; A2 is its own track.
             var audioEvent = entry.Channel is "A" or "A1" or "A2" or
                 "AA" or "B" or "V/A" or "AA/V";
             if (!videoEvent && !audioEvent) { ignored++; continue; }
-            var path = entry.Path;
-            if (path is null && baseDirectory is not null &&
-                (Path.HasExtension(entry.Name) || entry.Name.Contains('/') ||
-                 entry.Name.Contains('\\')))
-                path = LocalPathFromUrl(entry.Name, baseDirectory);
+            var path = EntryPath(entry);
             if (path is null)
             {
                 ignored++;
@@ -205,25 +241,56 @@ internal static partial class TimelineInterchangeService
             var baseItem = new ItemPlan(entry.Name, start, duration,
                 entry.SourceIn / rate.Value, path, null, speed, freeze,
                 null, null);
+            var audioTrack = entry.Channel == "A2" ? audio2 : audio;
+            // A separate A2 event that repeats an A1 event exactly is the
+            // second channel of the same source; one clip already plays it.
+            if (audioEvent && entry.Channel == "A2" && audio.Items.Any(x =>
+                    SameEvent(x, baseItem)))
+                audioEvent = false;
             if (videoEvent)
-                video.Items.Add(baseItem with
+                AddWithOutgoing(video, baseItem with
                 {
                     VideoTransition = fade > 0 ?
                         VideoTransitionKind.Dissolve : VideoTransitionKind.None,
                     VideoFadeIn = fade
                 });
             if (audioEvent)
-                audio.Items.Add(baseItem with
+                AddWithOutgoing(audioTrack, baseItem with
                 {
                     AudioTransition = fade > 0 ?
                         AudioTransitionKind.Crossfade : AudioTransitionKind.None,
                     AudioFadeIn = fade
                 });
+
+            // The outgoing side of a dissolve keeps playing for the
+            // transition length past the cut: extend the clip that ends at
+            // the cut into its handle, or place the outgoing source there.
+            void AddWithOutgoing(TrackPlan track, ItemPlan incoming)
+            {
+                if (entry.Outgoing is { } from && fade > 0)
+                {
+                    var previous = track.Items.FindLastIndex(x =>
+                        Math.Abs(x.Start + x.Duration - start) < .5 / rate.Value);
+                    if (previous >= 0)
+                        track.Items[previous] = track.Items[previous] with
+                        {
+                            Duration = track.Items[previous].Duration + fade
+                        };
+                    else if (EntryPath(from) is { } fromPath)
+                        track.Items.Add(new ItemPlan(from.Name, start, fade,
+                            from.SourceIn / rate.Value, fromPath, null, 1, false,
+                            null, null));
+                }
+                track.Items.Add(incoming);
+            }
         }
-        video.Duration = video.Items.Select(x => x.Start + x.Duration)
-            .DefaultIfEmpty(0).Max();
-        audio.Duration = audio.Items.Select(x => x.Start + x.Duration)
-            .DefaultIfEmpty(0).Max();
+        static bool SameEvent(ItemPlan a, ItemPlan b) =>
+            string.Equals(a.MediaPath, b.MediaPath, StringComparison.OrdinalIgnoreCase) &&
+            Math.Abs(a.Start - b.Start) < 1e-6 && Math.Abs(a.SourceStart - b.SourceStart) < 1e-6 &&
+            Math.Abs(a.Duration - b.Duration) < 1e-6;
+        foreach (var track in new[] { video, audio, audio2 })
+            track.Duration = track.Items.Select(x => x.Start + x.Duration)
+                .DefaultIfEmpty(0).Max();
         if (ignored > 0)
             warnings.Add($"{ignored} event(s) without usable SOURCE FILE/" +
                 "FROM FILE paths were omitted; reel names alone are not file paths.");
@@ -232,6 +299,7 @@ internal static partial class TimelineInterchangeService
         var stack = new StackPlan { Name = name };
         if (video.Items.Count > 0) stack.Video.Add(video);
         if (audio.Items.Count > 0) stack.Audio.Add(audio);
+        if (audio2.Items.Count > 0) stack.Audio.Add(audio2);
         if (stack.Video.Count + stack.Audio.Count == 0)
             throw new InvalidDataException(
                 "No EDL events could be mapped to a local media path. " +

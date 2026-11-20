@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using Avalonia.Threading;
 using CrypticVideo.Services;
 using CrypticVideo.Models;
@@ -8,29 +11,54 @@ public partial class MainWindow
 {
     private CancellationTokenSource? _vstAudioPrepareCancel;
     private Vst3PreparedAudio? _vstPreparedAudio;
-    private long _vstPreparedRevision = -1;
-    private long _vstPreparingRevision = -1;
-    private string _vstPreparedSequenceId = "";
+    private string? _vstPreparedKey;
+    private string? _vstPreparingKey;
+
+    private static readonly JsonSerializerOptions VstPreviewKeyJson = new()
+    {
+        NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals,
+        ReferenceHandler = ReferenceHandler.IgnoreCycles
+    };
+
+    /// <summary>
+    /// Identifies the captured render snapshot by content, so edits that do
+    /// not change what is rendered (markers, review notes, selection, an
+    /// edit followed by its undo) reuse the prepared stems instead of
+    /// re-running every plug-in. Falls back to the project revision.
+    /// </summary>
+    private string VstPreviewKey(RenderSequence sequence)
+    {
+        try
+        {
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(sequence, VstPreviewKeyJson);
+            return _project.ActiveSequenceId + ":" +
+                Convert.ToHexString(SHA256.HashData(bytes));
+        }
+        catch (Exception ex) when (ex is NotSupportedException or JsonException or
+            InvalidOperationException or ArgumentException)
+        {
+            return _project.ActiveSequenceId + ":rev" + _revision;
+        }
+    }
 
     /// <summary>
     /// VST3 effects require a deterministic audio preparation pass outside
     /// the editor process. The prepared sequence is cached for transport
-    /// pause/resume and used unchanged for video/audio preview; edits cancel
-    /// preparation through a revision identity check.
+    /// pause/resume and used unchanged for video/audio preview; it is keyed
+    /// by the content of the captured sequence.
     /// </summary>
     private bool ResolveVst3PreviewAudio(ref RenderSequence sequence)
     {
         if (!Vst3AudioPreparation.HasEffects(sequence))
             return true;
-        if (_vstPreparedAudio is { } prepared &&
-            _vstPreparedRevision == _revision &&
-            _vstPreparedSequenceId == _project.ActiveSequenceId)
+        var key = VstPreviewKey(sequence);
+        if (_vstPreparedAudio is { } prepared && _vstPreparedKey == key)
         {
             sequence = prepared.Sequence;
             return true;
         }
 
-        if (_vstPreparingRevision == _revision &&
+        if (_vstPreparingKey == key &&
             _vstAudioPrepareCancel is { IsCancellationRequested: false })
             return false;
 
@@ -39,18 +67,18 @@ public partial class MainWindow
         _vstAudioPrepareCancel = cancel;
         var revision = _revision;
         var sequenceId = _project.ActiveSequenceId;
-        _vstPreparingRevision = revision;
+        _vstPreparingKey = key;
         _activePlaybackGeneration = -1;
         _compositePlayer.Stop();
         SetStatus("Preparing isolated VST3 audio stems for playback. " +
             "The original project and video frames remain unchanged…");
-        _ = PrepareVstAudioPreviewAsync(sequence, revision, sequenceId,
+        _ = PrepareVstAudioPreviewAsync(sequence, key, revision, sequenceId,
             cancel, cancel.Token);
         return false;
     }
 
     private async Task PrepareVstAudioPreviewAsync(RenderSequence source,
-        long revision, string sequenceId, CancellationTokenSource owner,
+        string key, long revision, string sequenceId, CancellationTokenSource owner,
         CancellationToken token)
     {
         Vst3PreparedAudio? prepared = null;
@@ -59,19 +87,19 @@ public partial class MainWindow
             prepared = await Vst3AudioPreparation.PrepareAsync(source, token);
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                if (_closing || token.IsCancellationRequested ||
-                    !_playingRequested || revision != _revision ||
-                    sequenceId != _project.ActiveSequenceId)
+                if (_closing || token.IsCancellationRequested)
                     return;
                 // Use a single immutable bounce for all transport windows.
+                // It is valid for its content key even if the project
+                // revision moved on; PlayCurrentSegment re-checks the key.
                 var old = _vstPreparedAudio;
                 _vstPreparedAudio = prepared;
                 prepared = null;
-                _vstPreparedRevision = revision;
-                _vstPreparedSequenceId = sequenceId;
-                _vstPreparingRevision = -1;
+                _vstPreparedKey = key;
+                _vstPreparingKey = null;
                 if (old is not null) _ = old.DisposeAsync();
-                PlayCurrentSegment();
+                if (_playingRequested && sequenceId == _project.ActiveSequenceId)
+                    PlayCurrentSegment();
             });
         }
         catch (OperationCanceledException) { }
@@ -91,7 +119,7 @@ public partial class MainWindow
             if (prepared is not null) await prepared.DisposeAsync();
             if (ReferenceEquals(_vstAudioPrepareCancel, owner))
             {
-                _vstPreparingRevision = -1;
+                _vstPreparingKey = null;
                 _vstAudioPrepareCancel = null;
             }
             owner.Dispose();
@@ -101,7 +129,7 @@ public partial class MainWindow
     private void CancelVstAudioPreparation()
     {
         _vstAudioPrepareCancel?.Cancel();
-        _vstPreparingRevision = -1;
+        _vstPreparingKey = null;
     }
 
     private async Task CleanupVstAudioPreviewAsync()
@@ -109,8 +137,7 @@ public partial class MainWindow
         CancelVstAudioPreparation();
         var used = _vstPreparedAudio;
         _vstPreparedAudio = null;
-        _vstPreparedRevision = -1;
-        _vstPreparedSequenceId = "";
+        _vstPreparedKey = null;
         if (used is not null) await used.DisposeAsync();
     }
 }

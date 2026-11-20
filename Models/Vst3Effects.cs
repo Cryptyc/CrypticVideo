@@ -78,6 +78,20 @@ public static class Vst3EffectRules
         chain.All(Vst3EffectInstance.IsValid) &&
         chain.Select(x => x.Id).Distinct(StringComparer.Ordinal).Count() == chain.Count;
 
+    /// <summary>
+    /// Keeps the valid, uniquely identified instances of a chain (up to the
+    /// per-chain limit) so one corrupt plug-in never discards the rest.
+    /// </summary>
+    public static List<Vst3EffectInstance>? Repair(
+        IReadOnlyList<Vst3EffectInstance>? chain)
+    {
+        if (chain is null) return null;
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        return chain.Where(effect => Vst3EffectInstance.IsValid(effect) &&
+                ids.Add(effect.Id))
+            .Take(Vst3EffectInstance.MaxPerChain).ToList();
+    }
+
     public static IReadOnlyList<Vst3EffectInstance> Active(
         IReadOnlyList<Vst3EffectInstance>? chain) =>
         chain?.Where(p => p.Active).ToArray() ?? Array.Empty<Vst3EffectInstance>();
