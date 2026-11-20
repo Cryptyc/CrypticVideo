@@ -49,6 +49,16 @@ public partial class MainWindow : IClipEditHost
             _inspector.Sync(clip);
             var values = clip is null ? null : clip.GetEffectsAt(ClipRelativeTime(clip));
             _adjustmentStrengthSlider?.Show(values?.AdjustmentStrength ?? 1, clip?.Id);
+            if (_adjustmentStrengthSlider is { } strength)
+            {
+                var points = clip?.Keyframes.Where(key =>
+                    key.Property == ClipKeyframeProperty.AdjustmentStrength)
+                    .ToArray() ?? Array.Empty<ClipKeyframe>();
+                var at = clip is null ? 0 : ClipRelativeTime(clip);
+                strength.ShowAnimationState(points.Length > 0,
+                    points.Any(key => Math.Abs(key.Time - at) <=
+                        .5 / Math.Max(1, _project.FrameRate) + 1e-6));
+            }
             SyncColorWorkspaceControls(clip);
             SyncProfessionalTransitionSettings(clip);
             _audioWorkspaceMix?.Sync();

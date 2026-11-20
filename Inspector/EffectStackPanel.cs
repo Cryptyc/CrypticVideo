@@ -24,6 +24,9 @@ internal sealed class EffectStackPanel : UserControl
     private readonly Button _addButton;
     private readonly TextBlock _stackCount, _addDescription;
     private readonly Dictionary<string, bool> _expandedRows = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, bool> _expandedGroups = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _selectedEffects = new(StringComparer.Ordinal);
+    private readonly Button _groupSelection, _ungroupSelection;
     private TimelineEffectDefinition[] _choices = Array.Empty<TimelineEffectDefinition>();
     private string _searchQuery = "";
 
@@ -58,8 +61,39 @@ internal sealed class EffectStackPanel : UserControl
         root.Children.Add(presets);
 
         root.Children.Add(EditorTheme.Help(
-            "Effects run top to bottom. Reorder, duplicate or bypass filters " +
-            "without changing the original footage."));
+            "Effects run in order. Select neighbouring filters to group them. " +
+            "Groups collapse and bypass without losing individual enabled states."));
+        var grouping = new WrapPanel { Orientation = Orientation.Horizontal };
+        _groupSelection = new Button
+        {
+            Content = "Group selected", Classes = { "ghost" },
+            IsEnabled = false, Margin = new Thickness(0, 0, 6, 5)
+        };
+        _ungroupSelection = new Button
+        {
+            Content = "Ungroup selected", Classes = { "ghost" },
+            IsEnabled = false, Margin = new Thickness(0, 0, 6, 5)
+        };
+        _groupSelection.Click += (_, _) => Mutate(clip =>
+        {
+            var changed = StackEffectGroupEditing.Group(clip, _selectedEffects);
+            if (changed) _selectedEffects.Clear();
+            return changed;
+        });
+        _ungroupSelection.Click += (_, _) => Mutate(clip =>
+        {
+            var groups = clip.EffectStack.Where(e => _selectedEffects.Contains(e.Id))
+                .Select(e => e.GroupId).Where(id => id.Length > 0)
+                .Distinct(StringComparer.Ordinal).ToArray();
+            var changed = false;
+            foreach (var id in groups)
+                changed |= StackEffectGroupEditing.Ungroup(clip, id);
+            if (changed) _selectedEffects.Clear();
+            return changed;
+        });
+        grouping.Children.Add(_groupSelection);
+        grouping.Children.Add(_ungroupSelection);
+        root.Children.Add(grouping);
 
         _addPicker = new ComboBox
         {
@@ -143,6 +177,12 @@ internal sealed class EffectStackPanel : UserControl
         if (clip is null || clip.Title is not null) return;
 
         var editable = !_host.Project.LockedTracks[clip.TrackIndex];
+        _selectedEffects.RemoveWhere(id => !clip.EffectStack.Any(e => e.Id == id));
+        _groupSelection.IsEnabled = editable &&
+            StackEffectGroupEditing.CanGroup(clip, _selectedEffects);
+        _ungroupSelection.IsEnabled = editable &&
+            clip.EffectStack.Any(e => _selectedEffects.Contains(e.Id) &&
+                e.GroupId.Length > 0);
         var filteredStack = clip.EffectStack
             .Select((effect, position) => (Effect: effect, Position: position))
             .Where(item => _searchQuery.Length == 0 ||
@@ -184,11 +224,118 @@ internal sealed class EffectStackPanel : UserControl
             return;
         }
 
-        // Preserve the original positions so move up/down still operate on
-        // the real effect order even when intermediate rows are hidden.
-        foreach (var item in filteredStack)
-            _rows.Children.Add(BuildRow(item.Effect, item.Position,
+        // Keep contiguous groups as an ordered, collapsible section.
+        for (var row = 0; row < filteredStack.Length;)
+        {
+            var item = filteredStack[row];
+            if (item.Effect.GroupId.Length == 0)
+            {
+                _rows.Children.Add(BuildRow(item.Effect, item.Position,
+                    clip.EffectStack.Count, editable));
+                row++;
+                continue;
+            }
+            var groupId = item.Effect.GroupId;
+            var group = new List<(StackEffect Effect, int Position)>();
+            while (row < filteredStack.Length &&
+                   filteredStack[row].Effect.GroupId == groupId)
+                group.Add(filteredStack[row++]);
+            _rows.Children.Add(BuildGroup(groupId, group, clip, editable));
+        }
+    }
+
+    private Control BuildGroup(string groupId,
+        IReadOnlyList<(StackEffect Effect, int Position)> members,
+        TimelineClip clip, bool editable)
+    {
+        var bypassed = StackEffectGroupEditing.IsBypassed(clip, groupId);
+        var heading = new TextBlock
+        {
+            Text = (members[0].Effect.GroupName.Length == 0
+                    ? "Effect group" : members[0].Effect.GroupName) +
+                $" · {members.Count} filters" +
+                (bypassed ? " · BYPASSED" : ""),
+            FontSize = 12, FontWeight = FontWeight.SemiBold,
+            Foreground = bypassed ? EditorTheme.Secondary : EditorTheme.Text
+        };
+        var inside = new StackPanel { Spacing = 8 };
+        foreach (var entry in members)
+            inside.Children.Add(BuildRow(entry.Effect, entry.Position,
                 clip.EffectStack.Count, editable));
+        var expander = new Expander
+        {
+            Header = heading, Content = inside,
+            IsExpanded = _expandedGroups.TryGetValue(groupId, out var open)
+                ? open : true
+        };
+        expander.PropertyChanged += (_, args) =>
+        {
+            if (args.Property == Expander.IsExpandedProperty)
+                _expandedGroups[groupId] = expander.IsExpanded;
+        };
+        var actions = new WrapPanel { Orientation = Orientation.Horizontal };
+        void Action(string label, string tooltip, Func<TimelineClip, bool> change)
+        {
+            var button = new Button
+            {
+                Content = label, Classes = { "ghost" },
+                IsEnabled = editable, Padding = new Thickness(7, 4),
+                Margin = new Thickness(0, 0, 5, 5)
+            };
+            ToolTip.SetTip(button, tooltip);
+            button.Click += (_, _) => Mutate(change);
+            actions.Children.Add(button);
+        }
+        Action(bypassed ? "Restore group" : "Bypass group",
+            "Temporarily bypass group without losing individual enabled states",
+            selected => StackEffectGroupEditing.ToggleBypass(selected, groupId));
+        Action("↑", "Move whole group up",
+            selected => StackEffectGroupEditing.Move(selected, groupId, -1));
+        Action("↓", "Move whole group down",
+            selected => StackEffectGroupEditing.Move(selected, groupId, 1));
+        Action("Ungroup", "Remove this group but keep filters and settings",
+            selected => StackEffectGroupEditing.Ungroup(selected, groupId));
+        var rename = new TextBox
+        {
+            Text = members[0].Effect.GroupName, Width = 112,
+            FontSize = 11, IsEnabled = editable,
+            Watermark = "Group name", Margin = new Thickness(0, 0, 5, 5)
+        };
+        void CommitName()
+        {
+            var requested = (rename.Text ?? "").Trim();
+            if (requested.Length is < 1 or > 48) return;
+            if (_host.SelectedClip is not { } current ||
+                current.EffectStack.FirstOrDefault(e => e.GroupId == groupId)
+                    is not { } first ||
+                string.Equals(first.GroupName, requested, StringComparison.Ordinal))
+                return;
+            Mutate(selected => StackEffectGroupEditing.Rename(selected,
+                groupId, requested));
+        }
+        rename.KeyDown += (_, args) =>
+        {
+            if (args.Key != Avalonia.Input.Key.Enter) return;
+            CommitName();
+            args.Handled = true;
+        };
+        rename.LostFocus += (_, _) => CommitName();
+        actions.Children.Add(rename);
+        var select = new Button
+        {
+            Content = "Select group", Classes = { "ghost" },
+            Margin = new Thickness(0, 0, 5, 5)
+        };
+        select.Click += (_, _) =>
+        {
+            foreach (var entry in members) _selectedEffects.Add(entry.Effect.Id);
+            Sync(_host.SelectedClip);
+        };
+        actions.Children.Add(select);
+        var panel = new StackPanel { Spacing = 4 };
+        panel.Children.Add(actions);
+        panel.Children.Add(expander);
+        return EditorTheme.Card(panel, emphasized: !bypassed);
     }
 
     private void UpdateAddDescription()
@@ -226,7 +373,7 @@ internal sealed class EffectStackPanel : UserControl
         {
             Content = effect.Enabled ? "Enabled" : "Bypassed",
             IsChecked = effect.Enabled,
-            IsEnabled = editable,
+            IsEnabled = editable && effect.GroupEnabledBeforeBypass is null,
             FontSize = 11,
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -235,10 +382,10 @@ internal sealed class EffectStackPanel : UserControl
 
         var up = new Button { Content = "↑", Classes = { "ghost" },
             Padding = new Thickness(9, 4),
-            IsEnabled = editable && position > 0 };
+            IsEnabled = editable && effect.GroupId.Length == 0 && position > 0 };
         var down = new Button { Content = "↓", Classes = { "ghost" },
             Padding = new Thickness(9, 4),
-            IsEnabled = editable && position < count - 1 };
+            IsEnabled = editable && effect.GroupId.Length == 0 && position < count - 1 };
         var duplicate = new Button
         {
             Content = "Duplicate", Classes = { "ghost" },
@@ -300,6 +447,26 @@ internal sealed class EffectStackPanel : UserControl
         {
             Orientation = Orientation.Horizontal, Spacing = 5
         };
+        var select = new CheckBox
+        {
+            Content = "Select", FontSize = 11,
+            IsChecked = _selectedEffects.Contains(id)
+        };
+        select.IsCheckedChanged += (_, _) =>
+        {
+            if (select.IsChecked == true) _selectedEffects.Add(id);
+            else _selectedEffects.Remove(id);
+            if (_host.SelectedClip is { } current)
+            {
+                var unlocked = !_host.Project.LockedTracks[current.TrackIndex];
+                _groupSelection.IsEnabled = unlocked &&
+                    StackEffectGroupEditing.CanGroup(current, _selectedEffects);
+                _ungroupSelection.IsEnabled = unlocked &&
+                    current.EffectStack.Any(e => _selectedEffects.Contains(e.Id) &&
+                        e.GroupId.Length > 0);
+            }
+        };
+        toolbar.Children.Add(select);
         toolbar.Children.Add(up);
         toolbar.Children.Add(down);
         toolbar.Children.Add(duplicate);
@@ -314,7 +481,7 @@ internal sealed class EffectStackPanel : UserControl
             Value = StackEffectAutomation.Evaluate(effect, PlayheadInSelection()),
             TickFrequency = range.Max - range.Min > 100 ? 10 : .01,
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            IsEnabled = editable
+            IsEnabled = editable && effect.GroupEnabledBeforeBypass is null
         };
         var value = new TextBlock
         {
@@ -359,17 +526,19 @@ internal sealed class EffectStackPanel : UserControl
         // inspector's keyframe section still edits clip transform/strength
         // keys, while these buttons apply only to this filter instance.
         if (!StackEffectRules.IsAudio(effect.Kind))
-            AddAmountKeyControls(controls, effect, editable);
+            AddAmountKeyControls(controls, effect,
+                editable && effect.GroupEnabledBeforeBypass is null);
 
         if (effect.Kind == StackEffectKind.ColourLook &&
             effect.Grade is { } colour)
-            controls.Children.Add(LookDetails(id, editable, colour));
+            controls.Children.Add(LookDetails(id,
+                editable && effect.GroupEnabledBeforeBypass is null, colour));
 
         var keyCount = effect.AmountKeys?.Count ?? 0;
         var details = new Expander
         {
-            Header = keyCount == 0 ? "Edit parameters" :
-                $"Edit parameters  ·  {keyCount} keyframe(s)",
+            Header = keyCount == 0 ? "Edit parameters · STATIC" :
+                $"Edit parameters · ◆ ANIMATED ({keyCount} keys)",
             Content = controls,
             IsExpanded = _expandedRows.TryGetValue(id, out var expanded)
                 ? expanded : position == 0

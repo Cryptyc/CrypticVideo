@@ -20,7 +20,11 @@ public sealed record StackAmountKeyframe(
 public sealed record StackEffect(
     string Id, StackEffectKind Kind, double Amount, bool Enabled = true,
     ColorGrade? Grade = null,
-    IReadOnlyList<StackAmountKeyframe>? AmountKeys = null);
+    IReadOnlyList<StackAmountKeyframe>? AmountKeys = null,
+    // Group metadata is persisted with each effect, so snapshot undo/redo,
+    // clip duplicate/split and project save/reopen preserve group structure.
+    string GroupId = "", string GroupName = "",
+    bool? GroupEnabledBeforeBypass = null);
 
 /// <summary>Single source for slider limits, initial settings and validation.</summary>
 internal static class StackEffectRules
@@ -87,6 +91,12 @@ internal static class StackEffectRules
             string.IsNullOrWhiteSpace(effect.Id) || effect.Id.Length > 64 ||
             IsAudio(effect.Kind) != isAudio ||
             !double.IsFinite(effect.Amount))
+            return false;
+        if (effect.GroupId is null || effect.GroupName is null ||
+            effect.GroupId.Length > 64 || effect.GroupName.Length > 48 ||
+            (effect.GroupId.Length == 0 &&
+             (effect.GroupName.Length != 0 ||
+              effect.GroupEnabledBeforeBypass.HasValue)))
             return false;
         var (min, max, _, _) = Range(effect.Kind);
         if (effect.Amount < min || effect.Amount > max) return false;

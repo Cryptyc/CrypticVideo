@@ -289,7 +289,8 @@ internal sealed class ClipInspector : UserControl
 
         Keyframes = new KeyframePanel(host);
         _keyframesCard = InspectorUi.SectionCard("Keyframe animation",
-            "Animate clip properties at the playhead", Keyframes);
+            "Multi-lane dope sheet, group editing, easing and curve clipboard", Keyframes,
+            expanded: true);
         body.Children.Add(_keyframesCard);
 
         body.Children.Add(EditorTheme.Help(
@@ -470,6 +471,20 @@ internal sealed class ClipInspector : UserControl
         _positionX.Show(values?.PositionX ?? 0, clip?.Id);
         _positionY.Show(values?.PositionY ?? 0, clip?.Id);
         _volume.Show(values?.VolumeDb ?? 0, clip?.Id);
+        var at = clip is null ? 0 : EffectSlider.ClipTime(_host.Project, clip);
+        void AnimationState(EffectSlider slider, ClipKeyframeProperty property)
+        {
+            var points = clip?.Keyframes.Where(k => k.Property == property).ToArray() ??
+                Array.Empty<ClipKeyframe>();
+            slider.ShowAnimationState(points.Length > 0,
+                points.Any(key => Math.Abs(key.Time - at) <=
+                    .5 / Math.Max(1, _host.Project.FrameRate) + 1e-6));
+        }
+        AnimationState(_rotation, ClipKeyframeProperty.Rotation);
+        AnimationState(_zoom, ClipKeyframeProperty.Zoom);
+        AnimationState(_positionX, ClipKeyframeProperty.PositionX);
+        AnimationState(_positionY, ClipKeyframeProperty.PositionY);
+        AnimationState(_volume, ClipKeyframeProperty.VolumeDb);
         _opacity.Show(clip?.Opacity ?? 1, clip?.Id);
         // Draggable transition handles can exceed the old fixed 3-second
         // preset range, so the property sliders must show their real value.
