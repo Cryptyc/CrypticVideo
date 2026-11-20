@@ -14,6 +14,17 @@ internal static class PreviewFrameConsistency
         playing && generation >= 0 && generation == activeGeneration &&
         capturedRevision == projectRevision;
 
+    /// <summary>As above, and the frame must come from the generation's
+    /// current video compositor. A video-only edit replaces the compositor
+    /// while audio keeps playing; lookahead frames of the replaced graph
+    /// must never be shown under the new revision.</summary>
+    internal static bool AcceptPlayback(int generation, bool playing,
+        int activeGeneration, long capturedRevision, long projectRevision,
+        int frameVideoGraph, int activeVideoGraph) =>
+        AcceptPlayback(generation, playing, activeGeneration,
+            capturedRevision, projectRevision) &&
+        frameVideoGraph == activeVideoGraph;
+
     internal static bool AcceptStill(bool cancelled, long capturedRevision,
         long projectRevision, int capturedProxyRevision, int proxyRevision) =>
         !cancelled && capturedRevision == projectRevision &&

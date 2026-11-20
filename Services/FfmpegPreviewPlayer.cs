@@ -5,7 +5,11 @@ using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
-internal sealed record PreviewFrame(int Generation, byte[] Pixels, double TimelineTime);
+/// <param name="VideoGraph">Which video compositor of a playback generation
+/// produced the frame: 0 for the graph started by Play, then the number
+/// returned by each FfmpegTimelinePreviewPlayer.ReplaceVideoGraph call.</param>
+internal sealed record PreviewFrame(int Generation, byte[] Pixels, double TimelineTime,
+    int VideoGraph = 0);
 
 /// <summary>
 /// FFmpeg preview frame pump with Windows D3D11VA decode and safe CPU fallback.
