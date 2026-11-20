@@ -64,8 +64,10 @@ internal static class InspectorKeyframeWorkflow
 
     internal static bool Compatible(ClipKeyframeProperty source, ClipKeyframeProperty target) =>
         source == target ||
-        (source is ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY &&
-         target is ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY);
+        ((source == ClipKeyframeProperty.PositionX ||
+          source == ClipKeyframeProperty.PositionY) &&
+         (target == ClipKeyframeProperty.PositionX ||
+          target == ClipKeyframeProperty.PositionY));
 }
 
 /// <summary>
