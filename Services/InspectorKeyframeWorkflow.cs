@@ -20,11 +20,27 @@ internal static class InspectorKeyframeWorkflow
         var endFrame = (long)Math.Floor(clip.Duration * fps + 1e-6);
         var min = originals.Min(k => Frame(k.Time));
         var max = originals.Max(k => Frame(k.Time));
-        var offset = Math.Clamp(deltaFrames, -min, endFrame - max);
-        if (offset == 0) return Array.Empty<ClipKeyframe>();
-
         var moving = originals.ToHashSet();
         var remaining = clip.Keyframes.Where(k => !moving.Contains(k)).ToArray();
+        var earliest = -min;
+        var latest = endFrame - max;
+        // Preserve ordering relative to unselected keys on EVERY animated
+        // property. Large pointer jumps cannot leap over a neighbouring key.
+        foreach (var point in originals)
+        {
+            var frame = Frame(point.Time);
+            var before = remaining.Where(k => k.Property == point.Property &&
+                    k.Time < point.Time)
+                .Select(k => Frame(k.Time)).DefaultIfEmpty(-1).Max();
+            var after = remaining.Where(k => k.Property == point.Property &&
+                    k.Time > point.Time)
+                .Select(k => Frame(k.Time)).DefaultIfEmpty(endFrame + 1).Min();
+            earliest = Math.Max(earliest, before + 1 - frame);
+            latest = Math.Min(latest, after - 1 - frame);
+        }
+        if (earliest > latest) return Array.Empty<ClipKeyframe>();
+        var offset = Math.Clamp(deltaFrames, earliest, latest);
+        if (offset == 0) return Array.Empty<ClipKeyframe>();
         var moved = originals.Select(k => k with
         {
             Time = (Frame(k.Time) + offset) / fps
