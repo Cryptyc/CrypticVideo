@@ -25,6 +25,10 @@ internal sealed class KeyframePanel : UserControl
     private readonly ComboBox _propertyPicker;
     private readonly Button _previous, _add, _remove, _next;
     private readonly KeyframeCurveEditor _curve;
+    private readonly KeyframeDopeSheet _dope;
+    private readonly Button _pasteCurve;
+    private readonly TextBlock _selectionCount;
+    private static InspectorCurveClipboard? _curveClipboard;
     private readonly ComboBox _easingPicker;
     private readonly TextBlock _list;
     private bool _syncingEasing;
@@ -47,6 +51,12 @@ internal sealed class KeyframePanel : UserControl
             RefreshEasing(clip);
             _curve.Property = ActiveProperty;
             _curve.InvalidateVisual();
+            if (_dope is not null)
+            {
+                _dope.ActiveProperty = ActiveProperty;
+                _dope.InvalidateVisual();
+            }
+            UpdatePasteAvailability();
             _host.KeyframePropertyChanged(ActiveProperty);
         };
         panel.Children.Add(_propertyPicker);
@@ -74,6 +84,74 @@ internal sealed class KeyframePanel : UserControl
         _curve.EditCompleted += _host.CommitEdit;
         _curve.SeekRequested += _host.SeekTo;
         panel.Children.Add(_curve);
+
+        panel.Children.Add(InspectorUi.SectionTitle("DOPE SHEET · ALL ANIMATED PROPERTIES"));
+        panel.Children.Add(EditorTheme.Help(
+            "Click a diamond to select. Ctrl/Shift-click to add; drag a selection " +
+            "horizontally to move keys together on exact frames. Ctrl+A selects all; Delete removes selected."));
+        _dope = new KeyframeDopeSheet();
+        _dope.ActiveProperty = ActiveProperty;
+        _dope.EditStarting += _host.BeginEdit;
+        _dope.Edited += () =>
+        {
+            if (_host.SelectedClip is { } clip)
+                _host.ClipChangedLive(clip);
+        };
+        _dope.EditCompleted += _host.CommitEdit;
+        _dope.SeekRequested += _host.SeekTo;
+        _dope.ActivePropertyRequested += property => ActiveProperty = property;
+        _selectionCount = new TextBlock
+        {
+            FontSize = 10, Foreground = EditorTheme.Secondary,
+            Text = "No diamonds selected"
+        };
+        _dope.SelectionChanged += () =>
+        {
+            _selectionCount.Text = _dope.SelectionCount == 0
+                ? "No diamonds selected" : $"{_dope.SelectionCount} keyframe(s) selected";
+        };
+        panel.Children.Add(_dope);
+        var multiToolbar = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 5
+        };
+        var selectAll = new Button { Content = "Select all", Classes = { "ghost" } };
+        selectAll.Click += (_, _) => _dope.SelectAll();
+        var deleteSelected = new Button { Content = "Delete selected", Classes = { "ghost" } };
+        deleteSelected.Click += (_, _) =>
+        {
+            if (_host.SelectedClip is not { } clip) return;
+            var count = _dope.RemoveSelected();
+            if (count > 0) _host.ClipChanged(clip);
+        };
+        multiToolbar.Children.Add(selectAll);
+        multiToolbar.Children.Add(deleteSelected);
+        panel.Children.Add(multiToolbar);
+        panel.Children.Add(_selectionCount);
+
+        var curveToolbar = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 5
+        };
+        var copyCurve = new Button { Content = "Copy curve", Classes = { "ghost" } };
+        copyCurve.Click += (_, _) =>
+        {
+            if (_host.SelectedClip is not { } clip) return;
+            _curveClipboard = InspectorCurveClipboard.Copy(clip, ActiveProperty);
+            _host.SetStatus(_curveClipboard is null
+                ? "No keyframes on this property to copy."
+                : $"Copied {_curveClipboard.Points.Count} {ActiveProperty} keys with easing.");
+            UpdatePasteAvailability();
+        };
+        _pasteCurve = new Button { Content = "Paste curve", Classes = { "ghost" } };
+        _pasteCurve.Click += (_, _) => PasteCurve();
+        curveToolbar.Children.Add(copyCurve);
+        curveToolbar.Children.Add(_pasteCurve);
+        panel.Children.Add(curveToolbar);
+        panel.Children.Add(EditorTheme.Help(
+            "Pasting replaces the destination curve and anchors its first key " +
+            "at the playhead. Compatible properties: same type, or Position X ↔ Y."));
+        UpdatePasteAvailability();
 
         panel.Children.Add(new TextBlock
         {
@@ -123,6 +201,8 @@ internal sealed class KeyframePanel : UserControl
         _add.IsEnabled = unlocked;
         _remove.IsEnabled = unlocked;
         _curve.IsEnabled = clip is null || unlocked;
+        _dope.IsEnabled = clip is null || unlocked;
+        UpdatePasteAvailability();
     }
 
     /// <summary>Re-read keys, easing and the graph from the model.</summary>
@@ -135,9 +215,58 @@ internal sealed class KeyframePanel : UserControl
         _curve.PlayheadTime = _host.Project.PlayheadSeconds;
         _curve.FrameRate = _host.Project.FrameRate;
         _curve.InvalidateVisual();
+        _dope.FrameRate = _host.Project.FrameRate;
+        _dope.PlayheadTime = _host.Project.PlayheadSeconds;
+        _dope.ActiveProperty = ActiveProperty;
+        _dope.Show(clip);
+        UpdatePasteAvailability();
     }
 
-    public void InvalidateCurve() => _curve.InvalidateVisual();
+    public void InvalidateCurve()
+    {
+        _curve.InvalidateVisual();
+        _dope.InvalidateVisual();
+    }
+
+    private void UpdatePasteAvailability()
+    {
+        if (_pasteCurve is null) return;
+        var clip = _host.SelectedClip;
+        _pasteCurve.IsEnabled = _curveClipboard is not null && clip is not null &&
+            !_host.Project.LockedTracks[clip.TrackIndex] &&
+            _curveClipboard.CanPaste(clip, ActiveProperty,
+                EffectSlider.ClipTime(_host.Project, clip), _host.Project.FrameRate);
+    }
+
+    private void PasteCurve()
+    {
+        var clip = _host.SelectedClip;
+        if (clip is null || _curveClipboard is null ||
+            _host.Project.LockedTracks[clip.TrackIndex]) return;
+        var property = ActiveProperty;
+        if (clip.IsAdjustmentLayer !=
+            (property == ClipKeyframeProperty.AdjustmentStrength))
+        {
+            _host.SetStatus("Select a compatible keyframe property for this clip.");
+            return;
+        }
+        var at = EffectSlider.ClipTime(_host.Project, clip);
+        if (!_curveClipboard.CanPaste(clip, property, at, _host.Project.FrameRate))
+        {
+            _host.SetStatus("Curve cannot be pasted here: incompatible properties " +
+                "or keyframes extend past this clip. Move the playhead earlier.");
+            return;
+        }
+        _host.BeginEdit();
+        var changed = false;
+        foreach (var item in WithLinkedVolume(clip, property))
+            changed |= _curveClipboard.Paste(item, property, at, _host.Project.FrameRate);
+        _host.CommitEdit();
+        if (changed) _host.ClipChanged(clip);
+        _host.SetStatus(changed
+            ? $"Pasted {_curveClipboard.Points.Count} frame-snapped keyframes to {property}."
+            : "The curve could not be pasted.");
+    }
 
     public void AddAtPlayhead()
     {
