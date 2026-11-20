@@ -24,7 +24,7 @@ internal sealed record InterchangeExport(string Text, int EventCount,
 /// All positions are whole frames of the sequence timebase. Record
 /// timecode starts at 00:00:00:00, matching the editor's own timecode.
 /// </summary>
-internal static class TimelineInterchangeService
+internal static partial class TimelineInterchangeService
 {
     public const string MetadataKey = "crypticvideo";
     public const string TitleGeneratorKind = "CrypticVideo.Title";
@@ -215,6 +215,7 @@ internal static class TimelineInterchangeService
             ["tracks"] = stack
         };
         var text = timeline.ToJsonString(new JsonSerializerOptions { WriteIndented = true });
+        AddUnsupportedFeatureWarnings(sequence, context.Warnings, "OTIO");
         return new InterchangeExport(text, context.Events, context.Warnings.ToList());
     }
 
@@ -535,7 +536,8 @@ internal static class TimelineInterchangeService
 
         if (omitted > 0)
             warnings.Add($"{omitted} clip(s) on other tracks are not in the EDL " +
-                "(CMX3600 holds one picture track); export OTIO for every track.");
+                "(CMX3600 holds one picture track); export OTIO or XML for every track.");
+        AddUnsupportedFeatureWarnings(sequence, warnings, "EDL");
         return new InterchangeExport(output.ToString(), events, warnings.ToList());
 
         static string Comment(string text) =>
@@ -580,7 +582,11 @@ internal static class TimelineInterchangeService
     /// the media's own time space (which may begin at its timecode).</summary>
     internal sealed record ItemPlan(string Name, double Start, double Duration,
         double SourceStart, string? MediaPath, StackPlan? Nested,
-        double Speed, bool Freeze, double? AvailableStart, double? AvailableDuration);
+        double Speed, bool Freeze, double? AvailableStart, double? AvailableDuration,
+        VideoTransitionKind VideoTransition = VideoTransitionKind.None,
+        double VideoFadeIn = 0,
+        AudioTransitionKind AudioTransition = AudioTransitionKind.None,
+        double AudioFadeIn = 0);
 
     internal sealed record MediaNeed(string Path, bool OnVideo, bool OnAudio,
         double RequiredSeconds);
@@ -1089,6 +1095,10 @@ internal static class TimelineInterchangeService
                 Name = ClipName(item.Name), MediaId = asset.Id, TrackIndex = track,
                 Start = start, Duration = duration, SourceIn = sourceIn,
                 TimeRemap = remap, IsAudio = audioTrack,
+                VideoTransition = audioTrack ? VideoTransitionKind.None : item.VideoTransition,
+                VideoFadeIn = audioTrack ? 0 : Math.Clamp(item.VideoFadeIn, 0, duration),
+                AudioTransition = audioTrack ? item.AudioTransition : AudioTransitionKind.None,
+                AudioFadeIn = audioTrack ? Math.Clamp(item.AudioFadeIn, 0, duration) : 0,
                 // Explicit audio tracks carry the sound in OTIO; a video
                 // clip's own soundtrack would otherwise play twice.
                 SuppressEmbeddedAudio = !audioTrack && hasAudioClips,
