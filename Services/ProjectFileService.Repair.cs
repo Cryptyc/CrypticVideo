@@ -526,6 +526,17 @@ internal static partial class ProjectFileService
                 .Take(StackEffectRules.MaxPerClip).ToList();
             Removed(before - clip.EffectStack.Count, "effect");
         }
+        if (clip.Vst3Effects is null) clip.Vst3Effects = new List<Vst3EffectInstance>();
+        else if (clip.Vst3Effects.Count > 0)
+        {
+            var before = clip.Vst3Effects.Count;
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            clip.Vst3Effects = clip.Vst3Effects
+                .Where(effect => Vst3EffectInstance.IsValid(effect) &&
+                    ids.Add(effect.Id))
+                .Take(Vst3EffectInstance.MaxPerChain).ToList();
+            Removed(before - clip.Vst3Effects.Count, "VST3 effect");
+        }
         if (clip.Grade is not null && (!ColorGrade.IsValid(clip.Grade) || (clip.IsAudio && !clip.Grade.IsNeutral)))
         {
             clip.Grade = null;
