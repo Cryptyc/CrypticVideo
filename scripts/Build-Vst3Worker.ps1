@@ -27,7 +27,7 @@ $out = Join-Path $target 'Vst3'
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
     throw 'Install the .NET 9 SDK first. The main editor remains .NET 8.'
 }
-if (-not $IsWindows -and $PSVersionTable.PSEdition -eq 'Core') {
+if ($PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) {
     throw 'The VST3 worker targets Windows x64 only.'
 }
 New-Item -ItemType Directory -Path $out -Force | Out-Null
