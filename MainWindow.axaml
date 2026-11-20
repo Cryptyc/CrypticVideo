@@ -72,6 +72,7 @@
           <Menu Background="Transparent" VerticalAlignment="Center">
             <MenuItem Header="Workflow">
               <MenuItem Header="Source / Record monitor…" Click="SourceRecord_Click"/>
+               <MenuItem Header="Voiceover Recording &amp; Punch-In…" Click="Voiceover_Click"/>
               <MenuItem Header="Adjustment Layers &amp; Presets…" Click="EffectPresets_Click"/>
               <MenuItem x:Name="TimelineWindowMenuItem" Header="Detach Timeline…" Click="ToggleTimelineWindow_Click"/>
               <MenuItem Header="Review &amp; Collaboration…" Click="Review_Click"/>
@@ -227,6 +228,8 @@
             <Button Content="+" Click="ZoomIn_Click"/>
             <Button Content="Source" Click="SourceRecord_Click"
                     ToolTip.Tip="Source / Record monitor and three-point editing"/>
+             <Button Content="Voiceover" Click="Voiceover_Click"
+                     ToolTip.Tip="Record microphone audio, punch in/out and overdub a track"/>
             <Button Content="Fit" Click="ZoomToFit_Click"
                     ToolTip.Tip="Zoom timeline to fit the active sequence"/>
             <Button Content="Trim…" Click="PreciseTrim_Click"
