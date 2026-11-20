@@ -141,6 +141,16 @@ public partial class MainWindow
     private async Task ImportTimelineFileAsync(string path)
     {
         await _importGate.WaitAsync();
+        // The shared media library must not retain partially imported
+        // source placeholders if parsing, probing or sequence building fails.
+        // Track IDs instead of collection positions so unrelated edits are
+        // never rolled back accidentally.
+        var existingMedia = _project.Media.Select(m => m.Id)
+            .ToHashSet(StringComparer.Ordinal);
+        var existingSequences = _project.Sequences.Select(s => s.Id)
+            .ToHashSet(StringComparer.Ordinal);
+        var activeSequenceId = _project.ActiveSequenceId;
+        var committed = false;
         try
         {
             CommitEdit();
@@ -229,6 +239,7 @@ public partial class MainWindow
             MarkDirty();
             RefreshSequencePicker();
             SwitchToSequence(sequence.Id);
+            committed = true;
             var summary = $"Imported “{sequence.Name}” from {Path.GetFileName(path)}: " +
                 $"{sequence.Clips.Count} clip(s), {probed} new media file(s).";
             SetStatus(summary + (warnings.Count > 0 ? $" {warnings.Count} note(s)." : ""));
@@ -245,6 +256,18 @@ public partial class MainWindow
         }
         finally
         {
+            if (!committed)
+            {
+                foreach (var sequence in _project.Sequences
+                    .Where(s => !existingSequences.Contains(s.Id)).ToArray())
+                    _project.Sequences.Remove(sequence);
+                foreach (var asset in _project.Media
+                    .Where(m => !existingMedia.Contains(m.Id)).ToArray())
+                    _project.Media.Remove(asset);
+                if (_project.Sequences.Any(s => s.Id == activeSequenceId))
+                    _project.SelectSequence(activeSequenceId);
+                RefreshSequencePicker();
+            }
             _importGate.Release();
         }
 
