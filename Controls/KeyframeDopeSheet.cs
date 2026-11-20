@@ -128,7 +128,7 @@ internal sealed class KeyframeDopeSheet : Control
                     .ToString("0.#", CultureInfo.CurrentCulture) + "s",
                     Math.Min(x, right - 35), 4, _text);
         }
-        if (EditedClip is not { Duration: > 0 } source)
+        if (EditedClip is not TimelineClip source || source.Duration <= 0)
         {
             Text(context, "Select a clip to view keyframes", LabelWidth + 6,
                 HeaderHeight + 15, _text);
@@ -176,7 +176,7 @@ internal sealed class KeyframeDopeSheet : Control
 
     private ClipKeyframe? Hit(Point point)
     {
-        if (EditedClip is not { Duration: > 0 } clip) return null;
+        if (EditedClip is not TimelineClip clip || clip.Duration <= 0) return null;
         var right = Math.Max(LabelWidth + 20, Bounds.Width - RightMargin);
         var width = Math.Max(1, right - LabelWidth);
         return VisibleKeys(clip)
@@ -195,7 +195,7 @@ internal sealed class KeyframeDopeSheet : Control
     protected override void OnPointerPressed(PointerPressedEventArgs e)
     {
         base.OnPointerPressed(e);
-        if (EditedClip is not { Duration: > 0 } clip ||
+        if (EditedClip is not TimelineClip clip || clip.Duration <= 0 ||
             !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
         Focus();
         var point = e.GetPosition(this);
