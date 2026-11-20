@@ -1,0 +1,103 @@
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>
+/// Shared frame-exact, transactional operations for the multi-lane dope sheet.
+/// No partial moves are committed if a key collides or is outside the clip.
+/// </summary>
+internal static class InspectorKeyframeWorkflow
+{
+    internal static IReadOnlyList<ClipKeyframe> Translate(
+        TimelineClip clip, IReadOnlyCollection<ClipKeyframe> selected,
+        long deltaFrames, double framesPerSecond)
+    {
+        if (selected.Count == 0 || deltaFrames == 0) return Array.Empty<ClipKeyframe>();
+        var fps = Math.Max(1, framesPerSecond);
+        var originals = clip.Keyframes.Where(selected.Contains).ToArray();
+        if (originals.Length == 0) return Array.Empty<ClipKeyframe>();
+        long Frame(double time) => (long)Math.Round(time * fps, MidpointRounding.AwayFromZero);
+        var endFrame = (long)Math.Floor(clip.Duration * fps + 1e-6);
+        var min = originals.Min(k => Frame(k.Time));
+        var max = originals.Max(k => Frame(k.Time));
+        var offset = Math.Clamp(deltaFrames, -min, endFrame - max);
+        if (offset == 0) return Array.Empty<ClipKeyframe>();
+
+        var moving = originals.ToHashSet();
+        var remaining = clip.Keyframes.Where(k => !moving.Contains(k)).ToArray();
+        var moved = originals.Select(k => k with
+        {
+            Time = (Frame(k.Time) + offset) / fps
+        }).ToArray();
+        if (moved.Any(point => remaining.Any(k =>
+            k.Property == point.Property &&
+            Math.Abs(k.Time - point.Time) < .5 / fps)))
+            return Array.Empty<ClipKeyframe>();
+
+        clip.Keyframes.RemoveAll(moving.Contains);
+        clip.Keyframes.AddRange(moved);
+        clip.Keyframes.Sort((a, b) => a.Time.CompareTo(b.Time));
+        return moved;
+    }
+
+    internal static int Remove(TimelineClip clip, IReadOnlyCollection<ClipKeyframe> selected)
+    {
+        var count = clip.Keyframes.RemoveAll(selected.Contains);
+        return count;
+    }
+
+    internal static bool Compatible(ClipKeyframeProperty source, ClipKeyframeProperty target) =>
+        source == target ||
+        source is ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY &&
+        target is ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY;
+}
+
+/// <summary>
+/// In-memory curve clipboard survives selection changes, but never writes
+/// project state until Paste is explicitly invoked. Copying X ↔ Y is safe
+/// because both coordinates have matching semantics and ranges encompass
+/// one another once the destination values are clamped.
+/// </summary>
+internal sealed record InspectorCurveClipboard(
+    ClipKeyframeProperty Source, IReadOnlyList<ClipKeyframe> Points)
+{
+    internal static InspectorCurveClipboard? Copy(TimelineClip clip,
+        ClipKeyframeProperty property)
+    {
+        var points = clip.Keyframes.Where(k => k.Property == property)
+            .OrderBy(k => k.Time).ToArray();
+        return points.Length == 0 ? null :
+            new InspectorCurveClipboard(property, Array.AsReadOnly(points));
+    }
+
+    internal bool CanPaste(TimelineClip clip, ClipKeyframeProperty target,
+        double at, double fps)
+    {
+        if (Points.Count == 0 ||
+            !InspectorKeyframeWorkflow.Compatible(Source, target) ||
+            !double.IsFinite(at)) return false;
+        var first = Points[0].Time;
+        var startFrame = (long)Math.Round(at * fps);
+        var frames = Points.Select(p =>
+            (long)Math.Round((p.Time - first) * fps)).ToArray();
+        return startFrame >= 0 && startFrame + frames.Max() <=
+            (long)Math.Floor(clip.Duration * fps + 1e-6) &&
+            frames.Distinct().Count() == frames.Length;
+    }
+
+    internal bool Paste(TimelineClip clip, ClipKeyframeProperty target,
+        double at, double fps)
+    {
+        fps = Math.Max(1, fps);
+        if (!CanPaste(clip, target, at, fps)) return false;
+        var startFrame = (long)Math.Round(at * fps);
+        var first = Points[0].Time;
+        var copied = Points.Select(p => new ClipKeyframe(target,
+            (startFrame + (long)Math.Round((p.Time - first) * fps)) / fps,
+            ClipKeyframeMath.ClampValue(target, p.Value), p.Easing)).ToArray();
+        clip.Keyframes.RemoveAll(k => k.Property == target);
+        clip.Keyframes.AddRange(copied);
+        clip.Keyframes.Sort((a, b) => a.Time.CompareTo(b.Time));
+        return true;
+    }
+}
