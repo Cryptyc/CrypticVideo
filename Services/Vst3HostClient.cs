@@ -5,9 +5,16 @@ using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
-internal sealed record Vst3ModuleCandidate(string Path, string Name);
+internal sealed record Vst3ModuleCandidate(string Path, string Name)
+{
+    public override string ToString() => Name;
+}
 internal sealed record Vst3PluginClass(string ClassId, string Name,
-    string Vendor, string Version);
+    string Vendor, string Version)
+{
+    public override string ToString() => Name +
+        (Vendor.Length == 0 ? "" : " — " + Vendor);
+}
 internal sealed record Vst3PluginParameter(uint Id, string Title,
     string Units, double NormalizedValue, bool IsReadOnly,
     bool CanAutomate, bool IsHidden);
