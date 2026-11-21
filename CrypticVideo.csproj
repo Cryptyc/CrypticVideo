@@ -5,7 +5,7 @@
     <RootNamespace>CrypticVideo</RootNamespace>
     <Product>CrypticVideo</Product>
     <AssemblyTitle>CrypticVideo</AssemblyTitle>
-    <TargetFramework>net8.0</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AvaloniaUseCompiledBindingsByDefault>false</AvaloniaUseCompiledBindingsByDefault>
@@ -16,7 +16,7 @@
   <ItemGroup>
     <!-- Independent console regression checks must not be compiled into the GUI app. -->
     <Compile Remove="tests/**/*.cs" />
-    <!-- The optional .NET 9 worker has its own project/entry point. -->
+    <!-- The optional VST3 worker has its own project/entry point. -->
     <Compile Remove="tools/**/*.cs" />
   </ItemGroup>
   <ItemGroup>

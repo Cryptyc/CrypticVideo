@@ -101,7 +101,7 @@ The native HLSL compositor is compiled into the **same optional
 new DLLs or additional packages to distribute. Its new code links
 \`d3dcompiler\` alongside \`d3d11\` and \`dxgi\`.
 
-On Windows x64 with .NET 8, Visual Studio 2022 C++ tools and CMake:
+On Windows x64 with .NET 10 and the Visual Studio 2026 (or 2022) C++ tools, which bundle CMake:
 
 \`\`\`powershell
 dotnet build -p:BuildNativeGpuDecoder=true
@@ -111,7 +111,7 @@ Or explicitly:
 
 \`\`\`powershell
 dotnet build
-.\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net8.0
+.\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net10.0
 \`\`\`
 
 The optional pinned FFmpeg **9.0.2 shared build** is fetched and
@@ -124,7 +124,7 @@ a hardware GPU. No CI/build checks were introduced.
 ## GPU hardware smoke test
 
 \`\`\`powershell
-.\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net8.0 -SmokeTest -SmokeVideo C:\Videos\sdr1080p.mp4
+.\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net10.0 -SmokeTest -SmokeVideo C:\Videos\sdr1080p.mp4
 \`\`\`
 
 This builds/runs both the existing Phase 3 decoder smoke test and the

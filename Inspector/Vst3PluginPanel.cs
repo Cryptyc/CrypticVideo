@@ -123,7 +123,7 @@ internal sealed class Vst3PluginPanel : UserControl
             _hint.Text = Vst3HostClient.Available
                 ? "Worker ready • 48kHz stereo • sandboxed process. " +
                   "The plugin's saved project state is never automatically deleted."
-                : "Worker unavailable: publish/install the optional .NET 9 " +
+                : "Worker unavailable: publish/install the optional " +
                   "VST3 worker to enable scanning, preview and export.";
             _add.IsEnabled = Editable && _classes.SelectedItem is Vst3PluginClass &&
                 Chain.Count < Vst3EffectInstance.MaxPerChain;

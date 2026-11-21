@@ -1,6 +1,6 @@
 # Playback & Effects Reliability — local verification
 
-The primary application remains **Windows 10/11 x64, .NET 8/Avalonia 11**. No CI, GitHub Actions or default build checks are introduced by this work.
+The primary application remains **Windows 10/11 x64, .NET 10/Avalonia 11**. No CI, GitHub Actions or default build checks are introduced by this work.
 
 ## Automated headless regression checks (run locally)
 

@@ -19,4 +19,6 @@ p010-sdr-test.mp4
 CrypticVideo.slnx
 
 # Visual Studio solution + CMake projects from scripts/New-VisualStudioSolution.ps1
+# (build/vs2026; build/vs2022 is from the earlier VS 2022 version of the script)
+build/vs2026/
 build/vs2022/

@@ -2,12 +2,12 @@
 .SYNOPSIS
   Builds the optional isolated VST3 audio worker (Windows x64).
 .DESCRIPTION
-  The main CrypticVideo app remains .NET 8 and needs no VST3 package/native
-  DLLs to build. The worker uses .NET 9 / NAudio.Vst3 3.3.0 and runs in a
-  separate process. Publish it to the editor's Vst3 folder when you want
+  The main CrypticVideo app needs no VST3 package/native DLLs to build. The
+  worker uses .NET 10 / NAudio.Vst3 3.3.0 and runs in a separate process.
+  Publish it to the editor's Vst3 folder when you want
   third-party audio effects. No CI/workflow/build hook is added.
 .EXAMPLE
-  .\scripts\Build-Vst3Worker.ps1 -TargetDirectory .\bin\Debug\net8.0
+  .\scripts\Build-Vst3Worker.ps1 -TargetDirectory .\bin\Debug\net10.0
 #>
 [CmdletBinding()]
 param(
@@ -20,12 +20,12 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $project = Join-Path $root 'tools\Vst3Worker\CrypticVideo.Vst3Worker.csproj'
 if ([string]::IsNullOrWhiteSpace($TargetDirectory)) {
-    $TargetDirectory = Join-Path $root 'bin\Debug\net8.0'
+    $TargetDirectory = Join-Path $root 'bin\Debug\net10.0'
 }
 $target = [IO.Path]::GetFullPath($TargetDirectory)
 $out = Join-Path $target 'Vst3'
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
-    throw 'Install the .NET 9 SDK first. The main editor remains .NET 8.'
+    throw 'Install the .NET 10 SDK first.'
 }
 if ($PSVersionTable.PSEdition -eq 'Core' -and -not $IsWindows) {
     throw 'The VST3 worker targets Windows x64 only.'

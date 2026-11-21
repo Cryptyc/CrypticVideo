@@ -48,13 +48,13 @@ Default build remains unchanged, with no native C++ dependency:
 
     dotnet build
 
-Optional native C++/D3D11VA/HLSL bridge, requiring Windows x64, VS 2022 C++ workload, CMake and the pinned FFmpeg 9.0.2 shared SDK:
+Optional native C++/D3D11VA/HLSL bridge, requiring Windows x64, the VS 2026 (or 2022) C++ workload with its bundled CMake, and the pinned FFmpeg 9.0.2 shared SDK:
 
     dotnet build -p:BuildNativeGpuDecoder=true
 
 Optional actual-hardware smoke tests (Phase 3 decoder plus Phase 5 compositing/adjustment/polygon shaders):
 
-    .\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net8.0 -SmokeTest -SmokeVideo C:\Videos\sdr1080p.mp4
+    .\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net10.0 -SmokeTest -SmokeVideo C:\Videos\sdr1080p.mp4
 
 The compositor smoke test exercises two native decoder sources, keyed-mutex texture sharing and a source-free adjustment shader using a polygon mask and multiple ordered effects. For graphics, an optional title PNG may be supplied as the smoke test's second source argument.
 

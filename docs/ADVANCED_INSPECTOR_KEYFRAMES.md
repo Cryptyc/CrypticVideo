@@ -131,6 +131,6 @@ roundtripping and grouped ordering/undo/redo.
 12. Open an older ungrouped project and confirm its effects, animation,
     masks and transitions remain unchanged.
 
-The headless tests require .NET 8. Real Avalonia interaction, FFmpeg
+The headless tests require .NET 10. Real Avalonia interaction, FFmpeg
 filter output, export, GPU fallback and long-running UI reliability
 still require a Windows workstation; no CI or new build checks are added.

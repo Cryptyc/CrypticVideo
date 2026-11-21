@@ -19,8 +19,8 @@ if (-not $FfmpegPath) {
     $configured = $env:CRYPTICVIDEO_FFMPEG_DIR
     $candidates = @(
         $(if ($configured) { Join-Path $configured 'ffmpeg.exe' }),
-        (Join-Path $root 'bin\Debug\net8.0\ffmpeg\ffmpeg.exe'),
-        (Join-Path $root 'bin\Release\net8.0\ffmpeg\ffmpeg.exe'),
+        (Join-Path $root 'bin\Debug\net10.0\ffmpeg\ffmpeg.exe'),
+        (Join-Path $root 'bin\Release\net10.0\ffmpeg\ffmpeg.exe'),
         (Join-Path $root 'ffmpeg\ffmpeg.exe')
     ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) }
     $FfmpegPath = $candidates | Select-Object -First 1
