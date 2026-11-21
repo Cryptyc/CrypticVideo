@@ -153,7 +153,7 @@ Open **Options → GPU Rendering Diagnostics & Benchmarks…**, then click
 
 ### Windows acceptance checklist
 
-1. Build CrypticVideo on Windows with the existing local .NET 8 SDK;
+1. Build CrypticVideo on Windows with the local .NET 10 SDK;
    no added CI/build checks.
 2. Open the diagnostics window with no media, click Inspect and confirm
    all built-in contract checks pass.

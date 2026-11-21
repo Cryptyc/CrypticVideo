@@ -2,10 +2,11 @@
 <#
 .SYNOPSIS
 One-time local build/deployment of CrypticVideo's optional Phase 3/4 native
-FFmpeg D3D11VA decoder. Requires Visual Studio 2022 C++ tools and CMake.
+FFmpeg D3D11VA decoder. Requires the Visual Studio 2026 (or 2022) C++ tools;
+the CMake bundled with Visual Studio is used, or CMake for Windows.
 No CI workflows or additional default .NET build checks.
 .EXAMPLE
-.\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net8.0
+.\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net10.0
 #>
 [CmdletBinding()]
 param(
@@ -45,33 +46,20 @@ if (-not (Test-Path (Join-Path $include 'libavcodec\avcodec.h'))) {
 if (-not (Test-Path (Join-Path $nativeDirectory 'avcodec-63.dll'))) {
     throw "Missing pinned shared FFmpeg runtime in $nativeDirectory."
 }
-$generator = 'Visual Studio 17 2022'
-# The first cmake on PATH may be an MSYS2/Cygwin build (e.g. devkitPro) that
-# has no Visual Studio generators, so prefer the copy bundled with VS 2022 and
-# accept any candidate only if it actually offers the required generator.
-$cmakeCandidates = @()
-$vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-if (Test-Path $vswhere) {
-    $vsPath = & $vswhere -latest -version '[17.0,18.0)' -products * `
-        -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-    if ($vsPath) {
-        $cmakeCandidates += Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
-    }
+. (Join-Path $PSScriptRoot 'VisualStudio.Common.ps1')
+# The native DLL does not depend on .NET, so VS 2022's C++ tools still work.
+$vs = Find-VisualStudioCMake -MinimumMajorVersion 17
+if (-not $vs) {
+    throw 'No Visual Studio 2026 or 2022 with the "Desktop development with C++" workload ' +
+        '(which bundles CMake) and a CMake offering its generator was found.'
 }
-$cmakeCandidates += @(Get-Command cmake -All -CommandType Application -ErrorAction SilentlyContinue |
-    ForEach-Object Source)
-$cmakeCandidates += Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe'
-$cmake = $cmakeCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -Unique |
-    Where-Object { (& $_ --help 2>$null) -match [regex]::Escape($generator) } |
-    Select-Object -First 1
-if (-not $cmake) {
-    throw "No CMake with the '$generator' generator was found. Install the Visual Studio 2022 " +
-        '"Desktop development with C++" workload (it bundles CMake) or CMake for Windows.'
-}
-Write-Host "Using CMake: $cmake"
+Write-Host "Using $($vs.DisplayName) ($($vs.Generator)) with CMake: $($vs.CMake)"
+$cmake = $vs.CMake
+Reset-StaleCMakeBuild -BuildDirectory $build -Generator $vs.Generator -InstancePath $vs.InstancePath
 New-Item -ItemType Directory -Force -Path $build, $nativeDirectory | Out-Null
 $source = Join-Path $root 'native\GpuDecoder'
-& $cmake -S $source -B $build -G $generator -A x64 "-DFFMPEG_INCLUDE_DIR=$include" "-DBUILD_GPU_SMOKE=$($SmokeTest.IsPresent.ToString().ToUpperInvariant())"
+& $cmake -S $source -B $build -G $vs.Generator -A x64 "-DCMAKE_GENERATOR_INSTANCE=$($vs.InstancePath.Replace('\', '/'))" `
+    "-DFFMPEG_INCLUDE_DIR=$include" "-DBUILD_GPU_SMOKE=$($SmokeTest.IsPresent.ToString().ToUpperInvariant())"
 if ($LASTEXITCODE -ne 0) { throw "CMake configuration failed ($LASTEXITCODE)." }
 & $cmake --build $build --config Release
 if ($LASTEXITCODE -ne 0) { throw "Native decoder compilation failed ($LASTEXITCODE)." }

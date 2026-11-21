@@ -81,8 +81,8 @@ FFmpeg pipeline instead of displaying incorrect colours.
 ### One-time prerequisites
 
 - Windows 10/11 x64 with a D3D11VA-capable GPU driver.
-- Visual Studio 2022 with **Desktop development with C++** and CMake.
-- CrypticVideo's existing .NET 8 / Avalonia project.
+- Visual Studio 2026 (or 2022) with **Desktop development with C++**, which bundles CMake.
+- CrypticVideo's .NET 10 / Avalonia project.
 - A network connection for the **one-time** pinned shared FFmpeg
   archive download. The normal static FFmpeg 9 executable remains
   bundled independently.
@@ -94,7 +94,7 @@ dotnet build
 
 # Optional native decoder build, installs a pinned GPL FFmpeg 9.0.2
 # shared SDK and the bridge in the existing application output folder:
-.\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net8.0
+.\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net10.0
 \`\`\`
 
 Alternatively, opt in during a normal Windows build/publish (without
@@ -134,7 +134,7 @@ MSVC/MinGW \`.dll.a\` import-lib incompatibilities.
 
 \`\`\`powershell
 # Build the smoke harness and run against an existing local SDR H.264 video:
-.\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net8.0 -SmokeTest -SmokeVideo C:\Videos\sample.mp4
+.\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net10.0 -SmokeTest -SmokeVideo C:\Videos\sample.mp4
 \`\`\`
 
 The smoke binary verifies ABI v3, three distinct shared GPU output
@@ -145,8 +145,8 @@ For a 10-bit **SDR** sample, generate a video with a GPU-supported HEVC
 Main10 encoder or this existing FFmpeg CLI and then run the same test:
 
 \`\`\`powershell
-.\bin\Debug\net8.0\ffmpeg\ffmpeg.exe -f lavfi -i "testsrc2=size=1280x720:rate=30" -t 4 -c:v libx265 -pix_fmt yuv420p10le -color_primaries bt709 -color_trc bt709 -colorspace bt709 -y .\p010-sdr-test.mp4
-.\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net8.0 -SkipDownload -SmokeTest -SmokeVideo .\p010-sdr-test.mp4
+.\bin\Debug\net10.0\ffmpeg\ffmpeg.exe -f lavfi -i "testsrc2=size=1280x720:rate=30" -t 4 -c:v libx265 -pix_fmt yuv420p10le -color_primaries bt709 -color_trc bt709 -colorspace bt709 -y .\p010-sdr-test.mp4
+.\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net10.0 -SkipDownload -SmokeTest -SmokeVideo .\p010-sdr-test.mp4
 \`\`\`
 
 This test requires hardware that supports HEVC Main10 decode and

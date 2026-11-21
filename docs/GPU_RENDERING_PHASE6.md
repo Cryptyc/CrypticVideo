@@ -44,7 +44,7 @@ real-time HDR/nested render parity.
 
 ### Prerequisites
 
-Windows 10/11 x64, .NET 8, Visual Studio 2022 C++ workload/CMake,
+Windows 10/11 x64, .NET 10, Visual Studio 2026 (or 2022) C++ workload/CMake,
 a compatible D3D11 driver and the optional FFmpeg 9.0.2 shared SDK:
 
 ```powershell
@@ -83,7 +83,7 @@ existing Phase 0 fixtures and will not overwrite files unless `-Force`
 is specified:
 
 ```powershell
-.\scripts\Generate-RenderBenchmarkMedia.ps1 -GpuFirst4k60 -Ffmpeg ".\bin\Debug\net8.0\ffmpeg\ffmpeg.exe"
+.\scripts\Generate-RenderBenchmarkMedia.ps1 -GpuFirst4k60 -Ffmpeg ".\bin\Debug\net10.0\ffmpeg\ffmpeg.exe"
 ```
 
 Create and **save** a 3840×2160, 60fps Rec.709 SDR sequence with:

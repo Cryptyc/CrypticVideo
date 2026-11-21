@@ -1,26 +1,26 @@
 # VST3 audio effects in CrypticVideo
 
-CrypticVideo is a Windows-only .NET 8 desktop editor. **VST 3 processing is
-optional** and uses a separately published .NET 9, x64 **worker executable**.
+CrypticVideo is a Windows-only .NET 10 desktop editor. **VST 3 processing is
+optional** and uses a separately published .NET 10, x64 **worker executable**.
 The editor itself never loads native third-party plug-in binaries into its
 own process. A missing worker does not affect existing projects without enabled
 VST3 effects.
 
 ## Installation (local Windows machine)
 
-The VST3 host uses `NAudio.Vst3 3.3.0`, which targets .NET 9, while the
-existing editor remains .NET 8. No CI or automatic build check is introduced.
+The VST3 host uses `NAudio.Vst3 3.3.0` in its own process, so plug-in crashes
+cannot take down the editor. No CI or automatic build check is introduced.
 
-Install the .NET 8 and .NET 9 SDKs locally, then from the repository root:
+Install the .NET 10 SDK locally, then from the repository root:
 
 ```powershell
 dotnet build CrypticVideo.csproj -c Debug
-.\scripts\Build-Vst3Worker.ps1 -TargetDirectory .\bin\Debug\net8.0
+.\scripts\Build-Vst3Worker.ps1 -TargetDirectory .\bin\Debug\net10.0
 dotnet run --project CrypticVideo.csproj -c Debug --no-build
 ```
 
 The worker is published self-contained at
-`bin\Debug\net8.0\Vst3\CrypticVideo.Vst3Worker.exe`. To use a custom
+`bin\Debug\net10.0\Vst3\CrypticVideo.Vst3Worker.exe`. To use a custom
 location, set `CRYPTICVIDEO_VST3_WORKER` to its absolute `.exe` path.
 For a release distribution, publish the worker with
 `-TargetDirectory .\publish\CrypticVideo` after publishing the main app.

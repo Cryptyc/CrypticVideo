@@ -173,7 +173,7 @@ internal static partial class UiErrorGuard
             i == 0 ? w : w.All(char.IsUpper) ? w : w.ToLowerInvariant()));
     }
 
-    // .NET 8 prints async methods by name: "at CrypticVideo.MainWindow.OpenProject_Click(...)".
+    // .NET 8 and later (checked on .NET 10) print async methods by name: "at CrypticVideo.MainWindow.OpenProject_Click(...)".
     // Compiler-generated lambda frames ("<>c.<BuildPanel>b__12_0()") do not match
     // the first form; the second covers older raw state-machine frames
     // ("<OpenProject_Click>d__42.MoveNext()").

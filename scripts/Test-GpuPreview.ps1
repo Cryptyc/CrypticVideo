@@ -21,8 +21,8 @@ if (-not (Test-Path -LiteralPath $MediaPath -PathType Leaf)) {
 $project = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($FfmpegPath)) {
     $candidates = @(
-        (Join-Path $project 'bin\Debug\net8.0\ffmpeg\ffmpeg.exe'),
-        (Join-Path $project 'bin\Release\net8.0\ffmpeg\ffmpeg.exe'),
+        (Join-Path $project 'bin\Debug\net10.0\ffmpeg\ffmpeg.exe'),
+        (Join-Path $project 'bin\Release\net10.0\ffmpeg\ffmpeg.exe'),
         (Join-Path $project 'ffmpeg\ffmpeg.exe')
     )
     $FfmpegPath = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
