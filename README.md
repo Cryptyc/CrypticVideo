@@ -57,6 +57,16 @@ You can also install the native bridge after an ordinary Debug build:
 .\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net8.0
 ```
 
+### Visual Studio solution with the native renderer
+
+To build the editor and the native GPU renderer together from Visual Studio, generate a combined solution once:
+
+```powershell
+.\scripts\New-VisualStudioSolution.ps1 -Open
+```
+
+This fetches the same pinned FFmpeg shared SDK, runs CMake to create x64 C++ projects for `native\GpuDecoder\`, and writes `build\vs2022\CrypticVideo.sln` (Git ignores `build\vs2022\`). Choose **Debug | x64** or **Release | x64** and use **Build Solution**: the native projects build first, then `CrypticVideoGpuDeploy` copies `CrypticVideo.GpuDecode.dll`, the shared FFmpeg DLLs and notices into `bin\<Config>\net8.0\gpu-native\` before the editor builds. **CrypticVideo** is the startup project. Add `-SmokeTests` to include the native smoke-test executables, and re-run the script after changing those options or moving the repository. The command-line `dotnet build` and `CrypticVideo.csproj` are unchanged. From a Developer PowerShell you can also run `msbuild build\vs2022\CrypticVideo.sln -restore -p:Configuration=Release -p:Platform=x64`.
+
 In the editor, enable **Native GPU** or **GPU FX** in the viewer for supported media/timelines. **Advanced: Prepare GPU** uses an explicit hybrid FFmpeg-to-SDR-preview step for more complex timelines. Unsupported media, effects, drivers and failed native operations fall back to the existing FFmpeg preview; export continues to use FFmpeg. These paths are experimental, not guaranteed to accelerate every project.
 
 To compile and run the optional native decoder/compositor smoke tests on a real GPU, provide an existing compatible SDR video:

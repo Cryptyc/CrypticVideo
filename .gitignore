@@ -17,3 +17,6 @@ p010-sdr-test.mp4
 
 # Local Visual Studio solution file
 CrypticVideo.slnx
+
+# Visual Studio solution + CMake projects from scripts/New-VisualStudioSolution.ps1
+build/vs2022/
