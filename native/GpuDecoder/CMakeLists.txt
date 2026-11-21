@@ -45,3 +45,41 @@ if(BUILD_GPU_SMOKE)
     set_target_properties(GpuDecodeSmoke PROPERTIES
         OUTPUT_NAME "CrypticVideo.GpuDecodeSmoke")
 endif()
+
+# Optional deployment into the editor's output folder. Unset by default (and by
+# scripts/Build-GpuDecoder.ps1, which copies the DLL itself); the Visual Studio
+# solution from scripts/New-VisualStudioSolution.ps1 sets it so one Build in
+# Visual Studio leaves a complete gpu-native folder beside CrypticVideo.exe.
+# The deploy target has no outputs, so it runs on every build and restores the
+# folder even when bin\ was deleted while the DLL itself was up to date.
+set(CRYPTICVIDEO_GPU_DEPLOY_DIR "" CACHE STRING
+    "Folder to copy the native GPU module into after each build; may use generator expressions such as $<CONFIG>")
+set(CRYPTICVIDEO_GPU_RUNTIME_DIR "" CACHE PATH
+    "Staged pinned FFmpeg shared runtime (DLLs, version stamp, notices) deployed beside the module")
+if(CRYPTICVIDEO_GPU_DEPLOY_DIR)
+    set(_deploy_targets CrypticVideoGpuDecode)
+    if(BUILD_GPU_SMOKE)
+        list(APPEND _deploy_targets GpuCompositeSmoke GpuDecodeSmoke)
+    endif()
+    set(_deploy_files)
+    foreach(_target IN LISTS _deploy_targets)
+        list(APPEND _deploy_files "$<TARGET_FILE:${_target}>")
+    endforeach()
+    set(_runtime_copy)
+    if(CRYPTICVIDEO_GPU_RUNTIME_DIR)
+        if(CMAKE_VERSION VERSION_LESS 3.26)
+            set(_copy_directory copy_directory)
+        else()
+            set(_copy_directory copy_directory_if_different)
+        endif()
+        set(_runtime_copy COMMAND "${CMAKE_COMMAND}" -E ${_copy_directory}
+            "${CRYPTICVIDEO_GPU_RUNTIME_DIR}" "${CRYPTICVIDEO_GPU_DEPLOY_DIR}")
+    endif()
+    add_custom_target(CrypticVideoGpuDeploy ALL
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CRYPTICVIDEO_GPU_DEPLOY_DIR}"
+        ${_runtime_copy}
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${_deploy_files} "${CRYPTICVIDEO_GPU_DEPLOY_DIR}"
+        COMMENT "Deploying native GPU module to the editor's gpu-native folder"
+        VERBATIM)
+    add_dependencies(CrypticVideoGpuDeploy ${_deploy_targets})
+endif()

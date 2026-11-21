@@ -52,15 +52,17 @@
   <!-- Phase 3 uses a pinned *shared* FFmpeg SDK in a separate gpu-native
        folder. Native compilation requires Visual Studio C++ and CMake.
        It is opt-in so ordinary .NET builds and existing FFmpeg packaging
-       continue working on machines without a C++ toolchain. -->
+       continue working on machines without a C++ toolchain.
+       The trailing '\' is trimmed because '\"' would escape the closing quote
+       on powershell.exe's command line. -->
   <Target Name="BuildOptionalNativeGpuDecoder"
           AfterTargets="Build"
           Condition="'$(OS)' == 'Windows_NT' and '$(BuildNativeGpuDecoder)' == 'true' and '$(DesignTimeBuild)' != 'true'">
-    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\scripts\Build-GpuDecoder.ps1&quot; -TargetDirectory &quot;$(TargetDir)&quot;" />
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\scripts\Build-GpuDecoder.ps1&quot; -TargetDirectory &quot;$(TargetDir.TrimEnd('\'))&quot;" />
   </Target>
   <Target Name="PublishOptionalNativeGpuDecoder"
           AfterTargets="Publish"
           Condition="'$(OS)' == 'Windows_NT' and '$(BuildNativeGpuDecoder)' == 'true' and '$(DesignTimeBuild)' != 'true'">
-    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\scripts\Build-GpuDecoder.ps1&quot; -TargetDirectory &quot;$(PublishDir)&quot;" />
+    <Exec Command="powershell.exe -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\scripts\Build-GpuDecoder.ps1&quot; -TargetDirectory &quot;$(PublishDir.TrimEnd('\'))&quot;" />
   </Target>
 </Project>

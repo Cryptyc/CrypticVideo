@@ -13,9 +13,15 @@ never shipped to end users. SHA-256 verification is mandatory.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$TargetDirectory,
-    [string]$CacheDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'obj\ffmpeg-gpu-native-cache')
+    # Default: obj\ffmpeg-gpu-native-cache under the repository root.
+    [string]$CacheDirectory = ''
 )
 Set-StrictMode -Version Latest
+# Windows PowerShell 5.1 leaves $PSScriptRoot empty in an advanced script's
+# parameter defaults when started with -File, so resolve the default here.
+if (-not $CacheDirectory) {
+    $CacheDirectory = Join-Path (Split-Path -Parent $PSScriptRoot) 'obj\ffmpeg-gpu-native-cache'
+}
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
