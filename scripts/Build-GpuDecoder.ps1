@@ -10,8 +10,9 @@ No CI workflows or additional default .NET build checks.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string]$TargetDirectory,
-    [string]$BuildDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'obj\gpu-decoder-build'),
-    [string]$CacheDirectory = (Join-Path (Split-Path -Parent $PSScriptRoot) 'obj\ffmpeg-gpu-native-cache'),
+    # Defaults: obj\gpu-decoder-build and obj\ffmpeg-gpu-native-cache under the repository root.
+    [string]$BuildDirectory = '',
+    [string]$CacheDirectory = '',
     [switch]$SkipDownload,
     [switch]$SmokeTest,
     [string]$SmokeVideo = ''
@@ -19,6 +20,11 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = Split-Path -Parent $PSScriptRoot
+# Windows PowerShell 5.1 leaves $PSScriptRoot empty in an advanced script's
+# parameter defaults when started with -File (as the csproj does), so resolve
+# the defaults here.
+if (-not $BuildDirectory) { $BuildDirectory = Join-Path $root 'obj\gpu-decoder-build' }
+if (-not $CacheDirectory) { $CacheDirectory = Join-Path $root 'obj\ffmpeg-gpu-native-cache' }
 # Resolve relative paths against the PowerShell location, not the process
 # working directory ([IO.Path]::GetFullPath uses the latter).
 function Resolve-FullPath([string]$Path) {
