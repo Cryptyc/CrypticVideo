@@ -26,6 +26,7 @@ struct alignas(16) LayerConstants {
 static_assert(sizeof(LayerConstants)==352, "HLSL parameter layout must be stable");
 extern "C" {
 __declspec(dllimport) unsigned int __cdecl cv_composite_abi() noexcept;
+__declspec(dllimport) int __cdecl cv_composite_discard(void*,int) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_open(
     const wchar_t* const*, int, int, int, void**) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_render(
@@ -42,8 +43,8 @@ int wmain(int argc, wchar_t** argv) {
         std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4]\n",stderr);
         return 2;
     }
-    if(cv_composite_abi()!=5) {
-        std::fputs("Phase 5 native compositor ABI mismatch.\n",stderr);
+    if(cv_composite_abi()!=6) {
+        std::fputs("Phase 6 native compositor ABI mismatch.\n",stderr);
         return 3;
     }
     const wchar_t* paths[]={argv[1],argc==3?argv[2]:argv[1]};
