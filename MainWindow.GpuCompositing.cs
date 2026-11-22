@@ -61,6 +61,7 @@ public partial class MainWindow
             var wasGpuFirst = _activeGpuFirstPlayback;
             _activeGpuFirstPlayback = false;
             _gpuCompositePlan = null;
+            _gpuLiveSnapshot = null;
             _gpuCompositeRevision = -1;
             _gpuCompositeProxyRevision = -1;
             _gpuCompositeProject = null;
@@ -83,6 +84,7 @@ public partial class MainWindow
         };
         control.FrameSubmitted += (_, layers, frames) =>
         {
+            ObserveLiveGpuFrame();
             if (_gpuCompositeNotice is { } label)
                 label.Text = _gpuCompositePlan?.PreparedByFfmpeg == true
                     ? $"PREPARED FFMPEG → GPU • {frames} frames • 3 shared textures"
@@ -200,6 +202,7 @@ public partial class MainWindow
                     _gpuCompositeSequenceId = sequenceId;
                     _gpuCompositeRevision = revision;
                     _gpuCompositeProxyRevision = proxyRevision;
+                    _gpuLiveSnapshot = snapshot;
                     _gpuCompositeSurface.RequestStillTime(_project.PlayheadSeconds);
                 }
             }
@@ -282,6 +285,7 @@ public partial class MainWindow
             _gpuCompositeSequenceId = id;
             _gpuCompositeRevision = revision;
             _gpuCompositeProxyRevision = proxyRevision;
+            _gpuLiveSnapshot = null; // Pre-rendered hybrid input cannot live-update.
             // Explicit hybrid input is pre-rendered at 960x540. Do not
             // upscale that cache and claim genuine full-resolution quality.
             _gpuCompositeSurface.ConfigureQuality(PreviewResolutionMode.Performance,
@@ -330,6 +334,7 @@ public partial class MainWindow
 
     private async Task StopGpuCompositingAsync()
     {
+        _gpuLiveSnapshot = null;
         _gpuCompositePlan = null;
         _gpuCompositeProject = null;
         _gpuCompositeSequenceId = null;

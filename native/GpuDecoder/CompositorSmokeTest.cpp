@@ -26,6 +26,7 @@ struct alignas(16) LayerConstants {
 static_assert(sizeof(LayerConstants)==352, "HLSL parameter layout must be stable");
 extern "C" {
 __declspec(dllimport) unsigned int __cdecl cv_composite_abi() noexcept;
+__declspec(dllimport) int __cdecl cv_composite_discard(void*,int) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_open(
     const wchar_t* const*, int, int, int, void**) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_render(
@@ -42,8 +43,8 @@ int wmain(int argc, wchar_t** argv) {
         std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4]\n",stderr);
         return 2;
     }
-    if(cv_composite_abi()!=5) {
-        std::fputs("Phase 5 native compositor ABI mismatch.\n",stderr);
+    if(cv_composite_abi()!=6) {
+        std::fputs("Phase 6 native compositor ABI mismatch.\n",stderr);
         return 3;
     }
     const wchar_t* paths[]={argv[1],argc==3?argv[2]:argv[1]};
@@ -123,6 +124,30 @@ int wmain(int argc, wchar_t** argv) {
                 }
                 std::printf("HLSL frame %d: %d layers, shared BGRA8, GPU keyed present\n",
                     slot,active);
+            }
+            if(result==0) {
+                // Exercise stale edit epochs without Avalonia consuming the
+                // shared texture: both renders must reuse slot 0 after a
+                // native 1->0 discard rather than starving the ring.
+                LayerConstants uniforms[2]{};
+                for(auto& p:uniforms) {
+                    p.transform={0,0,1,0};
+                    p.colour={1,0,1,1};
+                    p.colour2={1,0,0,0};
+                    p.mask={.5f,.5f,1,1};
+                    p.transition={0,1,1,0};
+                }
+                for(int epoch=0;epoch<2;epoch++) {
+                    double times[2]{.7+epoch*.1,.7+epoch*.1};
+                    int active=0;
+                    if(cv_composite_render(compositor,times,uniforms,0,&active)!=0 ||
+                       cv_composite_discard(compositor,0)!=0) {
+                        std::fwprintf(stderr,L"Stale HLSL output discard failed: %ls\n",
+                            cv_composite_error(compositor));
+                        result=20;
+                        break;
+                    }
+                }
             }
         }
     }

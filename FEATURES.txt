@@ -2,6 +2,17 @@
 
 This file contains the detailed feature descriptions, editing workflows, implementation notes, and manual regression checklists previously kept in README.md. For building and running the editor, see README.md.
 
+## Persistent GPU Graph Updates — Preview PR 2
+
+Eligible GPU-first SDR timelines now update supported transform, opacity,
+basic grade, stack effects, masks, keyframes and blend shader parameters
+without restarting native decoders, shared textures or the existing
+audio-master clock. Immutable plan epochs discard stale native frames using
+the ABI 6 keyed-mutex recycle function; structural and audio changes continue
+through safe FFmpeg fallback. Native GPU module rebuild is required.
+See `docs/GPU_PERSISTENT_LIVE_UPDATES.md` for supported cases, limitations
+and Windows acceptance tests.
+
 ## Preview Engine 3.0 — High-Fidelity Monitoring
 
 Preview quality cycles through Auto, Balanced, Full and Fast. Realtime software

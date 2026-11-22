@@ -1,0 +1,70 @@
+namespace CrypticVideo.Services;
+
+/// <summary>
+/// The native compositor owns persistent decoders, source textures and a fixed
+/// ordering of HLSL stages. Only parameter changes can be substituted safely
+/// without reopening those resources or restarting the audio-master clock.
+/// This deliberately errs on the side of a full FFmpeg fallback.
+/// </summary>
+internal static class GpuLivePlanCompatibility
+{
+    internal static bool CanSwap(GpuCompositePlan? current, GpuCompositePlan? next)
+    {
+        if (current is null || next is null ||
+            current.PreparedByFfmpeg || next.PreparedByFfmpeg ||
+            current.Layers.Count != next.Layers.Count ||
+            current.SourcePaths.Count != next.SourcePaths.Count ||
+            current.VideoOutputNode != next.VideoOutputNode)
+            return false;
+
+        for (var index = 0; index < current.Layers.Count; index++)
+        {
+            var before = current.Layers[index];
+            var after = next.Layers[index];
+            if (before.IsAdjustment != after.IsAdjustment ||
+                !string.Equals(current.SourcePaths[index],
+                    next.SourcePaths[index], StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            var left = before.Clip;
+            var right = after.Clip;
+            // Source lifetime, position, duration, presentation format and
+            // stage ordering are NOT mutable GPU shader parameters.
+            if (!string.Equals(left.SourcePath, right.SourcePath,
+                    StringComparison.OrdinalIgnoreCase) ||
+                left.TrackIndex != right.TrackIndex ||
+                left.Start != right.Start ||
+                left.Duration != right.Duration ||
+                left.SourceIn != right.SourceIn ||
+                left.IsStillImage != right.IsStillImage ||
+                left.IsAdjustmentLayer != right.IsAdjustmentLayer ||
+                left.IsAudio != right.IsAudio ||
+                left.HasAudio != right.HasAudio ||
+                left.PreviewVideoPath != right.PreviewVideoPath ||
+                left.NestedSequence is not null || right.NestedSequence is not null ||
+                left.TimeRemap.Enabled || right.TimeRemap.Enabled ||
+                left.Fit != right.Fit ||
+                left.VideoTransition != right.VideoTransition ||
+                left.VideoFadeIn != right.VideoFadeIn ||
+                left.VideoFadeOut != right.VideoFadeOut ||
+                left.VideoFadeLead != right.VideoFadeLead ||
+                left.VideoFadeOutAt != right.VideoFadeOutAt ||
+                left.AudioTransition != right.AudioTransition ||
+                left.AudioFadeIn != right.AudioFadeIn ||
+                left.AudioFadeOut != right.AudioFadeOut ||
+                left.AudioFadeLead != right.AudioFadeLead ||
+                left.AudioFadeOutAt != right.AudioFadeOutAt ||
+                left.MaskLocalStart != right.MaskLocalStart ||
+                left.CaptionText != right.CaptionText ||
+                left.TransitionFullDuration != right.TransitionFullDuration ||
+                left.LinkGroupId != right.LinkGroupId ||
+                !Equals(left.ColourInfo, right.ColourInfo))
+                return false;
+        }
+        // Allowed: per-stage transforms, opacity, grade, supported effect
+        // constants, masks, keyframes, blend/transition shader settings and
+        // track opacity. GpuCompositePlan.Build already validates each new
+        // effect against the native subset.
+        return true;
+    }
+}
