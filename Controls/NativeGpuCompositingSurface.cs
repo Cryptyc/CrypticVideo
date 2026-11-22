@@ -353,9 +353,16 @@ internal sealed class NativeGpuCompositingSurface : Control
                 return (status, activeLayers);
             });
             if (generation != _generation || !_ready) return;
-            // The GPU operation can finish after a slider/undo/keyframe
-            // update. Discard its old texture before Avalonia import.
-            if (planEpoch != _planEpoch) return;
+            // The native renderer has released this texture with keyed
+            // mutex value 1. An obsolete edit epoch must explicitly return
+            // the slot to value 0; simply dropping it would permanently
+            // exhaust the three-texture pool.
+            if (planEpoch != _planEpoch)
+            {
+                if (result.status == NativeGpuCompositor.FrameStatus.Presented)
+                    await Task.Run(() => renderer.DiscardUnpresentedFrame(slot));
+                return;
+            }
             if (result.status == NativeGpuCompositor.FrameStatus.Busy)
             {
                 if (++_busyCount >= 24)
