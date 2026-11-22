@@ -37,6 +37,9 @@ internal sealed class NativeGpuCompositingSurface : Control
     private bool _pausedQuality;
     private int _slowWindows;
     private int _generation;
+    // Parameter epochs are independent of decoder/surface generations.
+    // A completed old render must never appear after a live graph swap.
+    private long _planEpoch;
     private int _nextSlot;
     private int _lastPresentedSlot = -1;
     private int _busyCount;
@@ -56,6 +59,21 @@ internal sealed class NativeGpuCompositingSurface : Control
     public event Action<double, int, long>? FrameSubmitted;
     public bool IsReady => _ready;
     public PixelSize OutputSize => _size;
+
+    /// <summary>Install new immutable shader parameters without touching the
+    /// native decoder, output textures, queued audio or playback scheduler.
+    /// Call on the UI thread; render requests snapshot one plan per frame.</summary>
+    public bool TrySwapPlan(GpuCompositePlan next)
+    {
+        if (!_ready || _plan is null || _compositor is null ||
+            !GpuLivePlanCompatibility.CanSwap(_plan, next))
+            return false;
+        _plan = next;
+        ++_planEpoch;
+        // A paused old request must not retry after the current edit.
+        CancelPendingStillTime();
+        return true;
+    }
 
     // Reconfiguration happens only on an explicit quality/seek/viewport
     // change. Telemetry is remembered but never tears down a GPU compositor
@@ -175,6 +193,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         var generation = ++_generation;
         _size = TargetSize();
         _plan = plan;
+        ++_planEpoch;
         IsVisible = true;
         NativeGpuCompositor? created = null;
         try
@@ -274,7 +293,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _renderStarted = Stopwatch.GetTimestamp();
             _lastAdmittedAt = _renderStarted;
             _worker = RenderAndPresentAsync(compositor, _generation,
-                timelineTime, slot, times, parameters);
+                _planEpoch, timelineTime, slot, times, parameters);
             return true;
         }
         // All output slots are busy. Drop this native frame, not the
@@ -320,7 +339,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     }
 
     private async Task RenderAndPresentAsync(NativeGpuCompositor renderer,
-        int generation, double timelineTime, int slot,
+        int generation, long planEpoch, double timelineTime, int slot,
         double[] times, GpuLayerConstants[] parameters)
     {
         try
@@ -334,6 +353,9 @@ internal sealed class NativeGpuCompositingSurface : Control
                 return (status, activeLayers);
             });
             if (generation != _generation || !_ready) return;
+            // The GPU operation can finish after a slider/undo/keyframe
+            // update. Discard its old texture before Avalonia import.
+            if (planEpoch != _planEpoch) return;
             if (result.status == NativeGpuCompositor.FrameStatus.Busy)
             {
                 if (++_busyCount >= 24)
@@ -423,6 +445,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     public Task StopAsync()
     {
         ++_generation;
+        ++_planEpoch;
         _ready = false;
         _resize.Stop();
         _stillRetry.Stop();
