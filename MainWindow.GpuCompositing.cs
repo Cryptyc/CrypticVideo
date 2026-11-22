@@ -401,6 +401,8 @@ public partial class MainWindow
             _project.SequenceSettings, paused: true);
         if (!_gpuCompositeSurface.RequestStillTime(time))
             return false;
+        // A GPU still supersedes any earlier software UHD bitmap and seek.
+        ClearHighFidelityStill();
         _seekCancellation?.Cancel();
         _seekBurstActive = false;
         if (_viewerImage is not null) _viewerImage.IsVisible = false;
