@@ -28,6 +28,8 @@ still-decoder gate. Rapid seeks cancel old work, and project/proxy revisions
 plus the exact requested frame guard against stale presentation. High-res pixels
 are held in only one preview bitmap, never inserted into the 960×540 LRU cache.
 
+HD 720p timelines stay at 1280×720 rather than being needlessly upscaled.
+
 Native D3D11VA/HLSL texture output now permits even dimensions up to
 3840×2160. Its existing three-texture shared-output pool remains bounded,
 with normal device-loss and allocation-failure fallback. GPU mode switches
