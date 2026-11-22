@@ -123,6 +123,20 @@ internal sealed class NativeGpuCompositingSurface : Control
         return new PixelSize(target.Width, target.Height);
     }
 
+    /// <summary>
+    /// Quality is applied before starting an audio-clock playback generation.
+    /// This avoids tearing down shared textures while audio is running.
+    /// </summary>
+    public async Task<bool> ApplyQualityNowAsync()
+    {
+        if (!_ready) return false;
+        if (TargetSize() == _size) return true;
+        var plan = _plan;
+        _resize.Stop();
+        await StopAsync();
+        return plan is not null && await StartAsync(plan);
+    }
+
     public async Task<bool> StartAsync(GpuCompositePlan plan)
     {
         await _teardown;
