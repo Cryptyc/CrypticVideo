@@ -605,6 +605,21 @@ public:
         }
     }
 
+    // A superseded shader-parameter epoch must be discarded without ever
+    // being displayed. The render released keyed mutex 1; consume that key
+    // and restore 0 so this bounded output slot can be reused safely.
+    void Discard(int slot) {
+        if(slot<0 ||slot>=kPoolSize)
+            throw std::runtime_error("Invalid stale compositor output slot.");
+        auto& dest=_outputs[slot];
+        const HRESULT acquired=dest.mutex->AcquireSync(1,40);
+        if(acquired==WAIT_TIMEOUT)
+            throw std::runtime_error("Stale GPU output mutex timed out.");
+        Check(acquired,"Cannot acquire stale GPU output for discard");
+        Check(dest.mutex->ReleaseSync(0),
+            "Cannot recycle stale GPU output texture");
+    }
+
     int Count() const {return static_cast<int>(_sources.size());}
     void* SharedHandle(int slot) const {
         return slot>=0 &&slot<kPoolSize?_outputs[slot].handle:nullptr;
@@ -710,7 +725,7 @@ public:
 
 extern "C" {
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
-    return 5;
+    return 6;
 }
 __declspec(dllexport) int __cdecl cv_composite_open(
     const wchar_t* const* paths,int count,int width,int height,
@@ -744,6 +759,16 @@ __declspec(dllexport) int __cdecl cv_composite_render(
     if(!handle)return -1;
     auto* compositor=reinterpret_cast<Compositor*>(handle);
     try {return compositor->Render(times,params,slot,activeLayers);}
+    catch(const std::exception& ex) {
+        compositor->SetError(ex);
+        return -1;
+    } catch(...) {return -1;}
+}
+__declspec(dllexport) int __cdecl cv_composite_discard(
+    void* handle,int slot) noexcept {
+    if(!handle) return -1;
+    auto* compositor=reinterpret_cast<Compositor*>(handle);
+    try {compositor->Discard(slot);return 0;}
     catch(const std::exception& ex) {
         compositor->SetError(ex);
         return -1;
