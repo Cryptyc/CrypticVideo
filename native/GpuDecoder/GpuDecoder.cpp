@@ -10,8 +10,13 @@
 // GPU output slot 0..2 MUST NOT be decoded again until the matching Avalonia
 // UpdateWithKeyedMutexAsync task completes and releases mutex key 0.
 // No libav* function or D3D11 texture is used by the application after Close.
+// CMakeLists.txt also defines these; guard to avoid C4005 redefinitions.
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -265,7 +270,8 @@ struct Decoder {
         if (rc < 0) Fail(std::string(name) + ": " + api.Describe(rc));
     }
 
-    static AVPixelFormat GetHardwareFormat(AVCodecContext* ctx,
+    // Signature fixed by AVCodecContext::get_format; the context is unused.
+    static AVPixelFormat GetHardwareFormat(AVCodecContext* /*context*/,
         const AVPixelFormat* formats) {
         // No silent system-memory decode: management explicitly falls back
         // to the existing FFmpeg subprocess if D3D11VA is not negotiated.
@@ -508,11 +514,11 @@ struct Decoder {
                 processor.Get(), TRUE, &outputRect);
             videoContext->VideoProcessorSetStreamDestRect(
                 processor.Get(), 0, TRUE, &destRect);
-            D3D11_VIDEO_PROCESSOR_STREAM stream{};
-            stream.Enable = TRUE;
-            stream.pInputSurface = inputView.Get();
+            D3D11_VIDEO_PROCESSOR_STREAM processorStream{};
+            processorStream.Enable = TRUE;
+            processorStream.pInputSurface = inputView.Get();
             CheckHr(videoContext->VideoProcessorBlt(
-                processor.Get(), s.view.Get(), 0, 1, &stream),
+                processor.Get(), s.view.Get(), 0, 1, &processorStream),
                 "NV12/P010 GPU video processor conversion failed");
             context->End(conversionFence.Get());
             context->Flush();

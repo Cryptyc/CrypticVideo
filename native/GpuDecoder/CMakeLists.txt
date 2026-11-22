@@ -17,7 +17,9 @@ add_library(CrypticVideoGpuDecode SHARED GpuDecoder.cpp GpuCompositor.cpp)
 target_compile_features(CrypticVideoGpuDecode PRIVATE cxx_std_20)
 target_compile_definitions(CrypticVideoGpuDecode PRIVATE
     WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
-target_include_directories(CrypticVideoGpuDecode PRIVATE "${FFMPEG_INCLUDE_DIR}")
+# SYSTEM: FFmpeg's own headers (e.g. libavutil/common.h C4244) are third-party
+# code; MSVC compiles them with /external:W0 so only our warnings are reported.
+target_include_directories(CrypticVideoGpuDecode SYSTEM PRIVATE "${FFMPEG_INCLUDE_DIR}")
 target_link_libraries(CrypticVideoGpuDecode PRIVATE d3d11 dxgi d3dcompiler windowscodecs ole32)
 set_target_properties(CrypticVideoGpuDecode PROPERTIES
     OUTPUT_NAME "CrypticVideo.GpuDecode"
