@@ -139,8 +139,6 @@ public partial class MainWindow
                         _previewPlaceholder.IsVisible = false;
                     SetViewerPreviewFeedback(
                         $"Paused • original-media quality • {width}×{height}");
-                    RendererProfiler.Observe("High-quality still pixels (MiB)",
-                        pixels.Length / (1024d * 1024d));
                 }
                 catch
                 {
