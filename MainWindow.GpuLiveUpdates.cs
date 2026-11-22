@@ -120,6 +120,7 @@ public partial class MainWindow
             _playbackEditStamp == 0) return;
         RendererProfiler.Observe("Edit → GPU frame (audio kept)",
             Stopwatch.GetElapsedTime(_playbackEditStamp).TotalMilliseconds);
+        SetViewerPreviewFeedback("GPU FX • live edit applied • audio uninterrupted");
         _playbackEditStamp = 0;
     }
 }
