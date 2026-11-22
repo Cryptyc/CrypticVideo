@@ -360,8 +360,13 @@ internal sealed class NativeGpuCompositingSurface : Control
         }
         finally
         {
-            _rendering = false;
-            _renderStarted = 0;
+            // A resize may already have installed a new compositor. The
+            // old worker must not clear its successor's in-flight state.
+            if (generation == _generation)
+            {
+                _rendering = false;
+                _renderStarted = 0;
+            }
         }
     }
 
