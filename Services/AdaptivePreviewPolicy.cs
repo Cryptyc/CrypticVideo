@@ -125,7 +125,8 @@ internal static class HighFidelityPreviewPolicy
 
         var height = desiredHeight > 1440 ? 2160
             : desiredHeight > 1080 ? 1440
-            : desiredHeight > 540 ? 1080 : 540;
+            : desiredHeight > 720 ? 1080
+            : desiredHeight > 540 ? 720 : 540;
         if (height <= 540) return (0, 0);
         return (height * 16 / 9, height);
     }
@@ -160,7 +161,8 @@ internal static class HighFidelityPreviewPolicy
             requested = Math.Min(requested, viewerHeight);
 
         var height = requested > 1440 ? 2160 :
-            requested > 1080 ? 1440 : requested > 540 ? 1080 : 540;
+            requested > 1080 ? 1440 : requested > 720 ? 1080 :
+            requested > 540 ? 720 : 540;
         // Explicit full-quality output is bounded by the actual source
         // height; avoid rendering a 4K texture for an HD-only timeline.
         if (mode == PreviewResolutionMode.Full || paused)
