@@ -6,7 +6,7 @@ namespace CrypticVideo.Services;
 /// Preview-only render policy. Final export and disk FFV1 render-cache segments
 /// always use their existing high-quality resolution settings.
 /// </summary>
-internal enum PreviewResolutionMode { Adaptive, Full, Performance }
+internal enum PreviewResolutionMode { Adaptive, Full, Performance, Balanced }
 
 internal static class PreviewEngine2Settings
 {
@@ -69,7 +69,7 @@ internal static class AdaptivePreviewPolicy
     internal static (int Width, int Height) Resolution(
         RenderSequence sequence, PreviewResolutionMode mode, int slowIntervals)
     {
-        if (mode == PreviewResolutionMode.Full)
+        if (mode is PreviewResolutionMode.Full or PreviewResolutionMode.Balanced)
             return (FullWidth, FullHeight);
         if (mode == PreviewResolutionMode.Performance ||
             HighMemoryPressure() || slowIntervals >= 2 ||
@@ -94,5 +94,81 @@ internal static class AdaptivePreviewPolicy
             crowded ? 12 :
             mode == PreviewResolutionMode.Performance ? 28 : 24;
         return Math.Min(remaining, target);
+    }
+}
+
+
+// Preview Engine 3.0: the live software pipe deliberately remains 960x540
+// (or 640x360 internally). Refined *paused* stills are rendered separately
+// at sequence resolution, without bloating the realtime queue or still LRU.
+internal static class HighFidelityPreviewPolicy
+{
+    internal const int MaximumWidth = 3840;
+    internal const int MaximumHeight = 2160;
+
+    // The viewer's software format is always 16:9. Other sequence aspects
+    // use the production graph's existing letterboxing, not a stretched image.
+    internal static (int Width, int Height) StillResolution(
+        int sequenceWidth, int sequenceHeight, PreviewResolutionMode mode)
+    {
+        if (mode == PreviewResolutionMode.Performance)
+            return (0, 0);
+
+        // Higher-resolution portrait, square and DCI canvases must retain
+        // their useful vertical resolution inside the 16:9 viewer canvas.
+        var desiredHeight = Math.Max(sequenceHeight,
+            (int)Math.Ceiling(sequenceWidth * 9d / 16d));
+        if (mode == PreviewResolutionMode.Balanced)
+            desiredHeight = Math.Min(desiredHeight, 1080);
+        else
+            desiredHeight = Math.Min(desiredHeight, MaximumHeight);
+
+        var height = desiredHeight > 1440 ? 2160
+            : desiredHeight > 1080 ? 1440
+            : desiredHeight > 540 ? 1080 : 540;
+        if (height <= 540) return (0, 0);
+        return (height * 16 / 9, height);
+    }
+
+    // Native GPU output is proportional to physical viewer size, with
+    // explicit quality caps. A paused full-quality still may use the whole
+    // source canvas even when the realtime viewport is much smaller.
+    internal static (int Width, int Height) NativeResolution(
+        int physicalWidth, int physicalHeight, int sequenceWidth,
+        int sequenceHeight, PreviewResolutionMode mode, bool paused,
+        int slowIntervals = 0)
+    {
+        var viewerHeight = Math.Max(2, Math.Min(MaximumHeight,
+            Math.Max(physicalHeight, (int)Math.Ceiling(physicalWidth * 9d / 16d))));
+        var requested = mode switch
+        {
+            PreviewResolutionMode.Performance => 540,
+            PreviewResolutionMode.Balanced => 1080,
+            PreviewResolutionMode.Full => 2160,
+            _ => slowIntervals >= 2 ? 540
+                : slowIntervals == 1 ? 1080 : 2160
+        };
+        if (paused && mode != PreviewResolutionMode.Performance)
+        {
+            var still = StillResolution(sequenceWidth, sequenceHeight,
+                mode == PreviewResolutionMode.Balanced
+                    ? PreviewResolutionMode.Balanced
+                    : PreviewResolutionMode.Full);
+            requested = Math.Max(requested, still.Height);
+        }
+        else if (mode == PreviewResolutionMode.Adaptive)
+            requested = Math.Min(requested, viewerHeight);
+
+        var height = requested > 1440 ? 2160 :
+            requested > 1080 ? 1440 : requested > 540 ? 1080 : 540;
+        // Explicit full-quality output is bounded by the actual source
+        // height; avoid rendering a 4K texture for an HD-only timeline.
+        if (mode == PreviewResolutionMode.Full || paused)
+        {
+            var source = StillResolution(sequenceWidth, sequenceHeight,
+                PreviewResolutionMode.Full);
+            height = Math.Min(height, source.Height == 0 ? 540 : source.Height);
+        }
+        return (height * 16 / 9, height);
     }
 }
