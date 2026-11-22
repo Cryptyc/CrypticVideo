@@ -42,8 +42,8 @@ Check("high-fidelity preview tiers are capped and preserve the software pipe", (
         PreviewResolutionMode.Performance) == (0, 0),
         "performance mode started a large still renderer");
     Expect(HighFidelityPreviewPolicy.StillResolution(1080, 1920,
-        PreviewResolutionMode.Full) == (1920, 1080),
-        "portrait monitoring should letterbox inside 16:9");
+        PreviewResolutionMode.Full) == (3840, 2160),
+        "portrait monitoring needs full height within a 16:9 canvas");
     Expect(AdaptivePreviewPolicy.Resolution(
         new RenderSequence(Array.Empty<RenderClip>(), 1,
             SequenceSettings.Default), PreviewResolutionMode.Full, 3) ==
