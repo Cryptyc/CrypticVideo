@@ -41,9 +41,9 @@ internal sealed class NativeGpuCompositor : IDisposable
                 "GPU HLSL constant layout does not match the native ABI.");
 
         var api = Api.Current;
-        if (api.Abi() != 5)
+        if (api.Abi() != 6)
             throw new NotSupportedException(
-                "GPU compositor ABI mismatch. Rebuild the native Phase 5 DLL.");
+                "GPU compositor ABI mismatch. Rebuild the native Phase 6 live-update DLL.");
 
         // Explicit UTF-16 argv array. The native API copies no pointer after
         // return; allocate/unwind every string even when an opener fails.
@@ -103,6 +103,19 @@ internal sealed class NativeGpuCompositor : IDisposable
         return FrameStatus.Presented;
     }
 
+    /// <summary>A rendered frame replaced by a newer graph epoch was never
+    /// imported by Avalonia. Return its keyed mutex to state 0 explicitly.</summary>
+    public void DiscardUnpresentedFrame(int slot)
+    {
+        if (_handle == IntPtr.Zero)
+            throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        if (slot is < 0 or >= MaximumSurfaces)
+            throw new ArgumentOutOfRangeException(nameof(slot));
+        if (_api.Discard(_handle, slot) != 0)
+            throw new InvalidOperationException(
+                "Unable to recycle obsolete GPU frame: " + _api.Error(_handle));
+    }
+
     public IntPtr SharedHandle(int slot)
     {
         if (_handle == IntPtr.Zero)
@@ -141,6 +154,7 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly AbiDelegate _abi;
         private readonly OpenDelegate _open;
         private readonly FrameDelegate _frame;
+        private readonly DiscardDelegate _discard;
         private readonly SharedDelegate _shared;
         private readonly CountDelegate _count;
         private readonly ErrorDelegate _error;
@@ -154,6 +168,8 @@ internal sealed class NativeGpuCompositor : IDisposable
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate int FrameDelegate(IntPtr handle, IntPtr times,
             IntPtr parameters, int slot, out int activeLayers);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate int DiscardDelegate(IntPtr handle, int slot);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate IntPtr SharedDelegate(IntPtr handle, int slot);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -171,6 +187,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             _abi = Get<AbiDelegate>("cv_composite_abi");
             _open = Get<OpenDelegate>("cv_composite_open");
             _frame = Get<FrameDelegate>("cv_composite_render");
+            _discard = Get<DiscardDelegate>("cv_composite_discard");
             _shared = Get<SharedDelegate>("cv_composite_shared_handle");
             _count = Get<CountDelegate>("cv_composite_surface_count");
             _error = Get<ErrorDelegate>("cv_composite_error");
@@ -195,6 +212,7 @@ internal sealed class NativeGpuCompositor : IDisposable
         public int Render(IntPtr handle, IntPtr times, IntPtr parameters,
             int slot, out int active) =>
             _frame(handle, times, parameters, slot, out active);
+        public int Discard(IntPtr handle, int slot) => _discard(handle, slot);
         public IntPtr SharedHandle(IntPtr handle, int slot) => _shared(handle, slot);
         public int SurfaceCount(IntPtr handle) => _count(handle);
         public string Error(IntPtr handle) =>
