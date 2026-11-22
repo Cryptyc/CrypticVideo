@@ -106,6 +106,7 @@ public partial class MainWindow : Window
     private bool _playbackEditKeptAudio;
     private long _stillSeekStamp;
     private bool _playingRequested;
+    private int _gpuQualityStartSerial;
     private bool _closing;
 
     public MainWindow()
@@ -312,6 +313,7 @@ public partial class MainWindow : Window
             _proxies.Dispose();
             _stillCache.Clear();
             _timelineMediaCache.Dispose();
+            ClearHighFidelityStill();
             _previewBitmap?.Dispose();
             _viewerComparison?.Dispose();
         };
@@ -1314,10 +1316,10 @@ public partial class MainWindow : Window
         };
         _previewQualityButton.Click += TogglePreviewQuality_Click;
         ToolTip.SetTip(_previewQualityButton,
-            "Playback Engine 2.0: Adaptive selects 640x360 internal " +
-            "compositing for busy timelines/slow playback and upscales to the " +
-            "existing viewer. Full uses 960x540; Fast forces 640x360. " +
-            "Delivery and lossless preview-cache quality never change.");
+            "Preview Engine 3.0: Auto adapts realtime quality and refines paused " +
+            "frames from original media. Balanced and Full control the native " +
+            "GPU resolution cap and paused monitoring fidelity. Performance " +
+            "prefers speed. Export quality is unchanged.");
         UpdatePreviewQualityButton();
         previewSettings.Children.Add(_previewQualityButton);
         previewSettings.Children.Add(_gpuDecodeButton);
@@ -1772,6 +1774,7 @@ public partial class MainWindow : Window
         StopReverseShuttle();
         CancelVstAudioPreparation();
         var wasPlaying = _playingRequested;
+        ClearHighFidelityStill();
         _playingRequested = false;
         _activeGpuFirstPlayback = false;
         // Do not let an earlier coalesced effects refresh restart playback
@@ -1930,12 +1933,28 @@ public partial class MainWindow : Window
         }
     }
 
-    private void PlayCurrentSegment()
+    private async void PlayCurrentSegment()
     {
         if (!_playingRequested || _closing) return;
+        var qualityStart = ++_gpuQualityStartSerial;
         _seekCancellation?.Cancel();
         try
         {
+            // After a full-resolution paused still, restore the selected
+            // realtime GPU output BEFORE the audio clock starts. A texture
+            // resize during playback would otherwise force an A/V fallback.
+            if (_gpuCompositePlan is not null &&
+                _gpuCompositeSurface?.IsReady == true)
+            {
+                _gpuCompositeSurface.ConfigureQuality(
+                    _gpuCompositePlan.PreparedByFfmpeg
+                        ? PreviewResolutionMode.Performance : _previewResolutionMode,
+                    _project.SequenceSettings, paused: false);
+                await _gpuCompositeSurface.ApplyQualityNowAsync();
+                if (_closing || !_playingRequested ||
+                    qualityStart != _gpuQualityStartSerial)
+                    return;
+            }
             // The same immutable edit graph supplies native playback and the
             // FFmpeg compatibility/export backend. Audio is always produced
             // by the existing sample-accurate FFmpeg mix on one master clock. It
@@ -1953,6 +1972,7 @@ public partial class MainWindow : Window
                 return;
             }
             _lastPlaybackUiFrame = -1;
+            ClearHighFidelityStill();
             // Capture the revision of the graph passed to the compositor.
             // Editing during playback can bump _revision before the old
             // decoder has emitted its last few buffered frames.
@@ -2114,6 +2134,7 @@ public partial class MainWindow : Window
         // GC / system memory pressure may change while the user plays a
         // sequence; a bounded queue alone does not bound the UI still LRU.
         _stillCache.SetCapacity(AdaptivePreviewPolicy.StillCacheFrames());
+        _gpuCompositeSurface?.ObservePlaybackPressure(_compositePlayer.SlowPreviewWindows);
         var observed = sample.Presented + sample.Dropped;
         var percentage = observed == 0 ? 0 : sample.Dropped * 100.0 / observed;
         var cacheMiB = _stillCache.EstimatedBytes / (1024.0 * 1024);
@@ -2121,7 +2142,8 @@ public partial class MainWindow : Window
             _compositePlayer.SlowPreviewWindows >= 2
             ? "Auto→Fast" : _previewResolutionMode.ToString();
         _viewerDetail.Text = _activeGpuFirstPlayback
-            ? $"{_previewBackendLabel} • dropped {sample.Dropped}/{observed} " +
+            ? $"{_previewBackendLabel} • {_gpuCompositeSurface?.OutputSize.Width}×" +
+              $"{_gpuCompositeSurface?.OutputSize.Height} • dropped {sample.Dropped}/{observed} " +
               $"({percentage:0.0}%) • late {sample.MaximumLatenessMs:0} ms" 
             : $"{_previewBackendLabel} • {quality} • dropped " +
               $"{sample.Dropped}/{observed} ({percentage:0.0}%) • " +
@@ -2151,6 +2173,10 @@ public partial class MainWindow : Window
                 frame.VideoGraph, _activePlaybackVideoGraph)))
             return;
         if (_previewBitmap is null || _viewerImage is null) return;
+        // Return to the fixed, bounded playback bitmap after an earlier
+        // full-quality paused frame; never copy 960x540 bytes into a 4K frame.
+        if (!ReferenceEquals(_viewerImage.Source, _previewBitmap))
+            _viewerImage.Source = _previewBitmap;
         ObservePreviewLatency(frame);
         using (RendererProfiler.Measure("Avalonia BGRA bitmap copy"))
         using (var framebuffer = _previewBitmap.Lock())
@@ -2282,6 +2308,7 @@ public partial class MainWindow : Window
             var frameTime = SequenceTimecode.SecondsAt(frame,
                 _project.SequenceSettings.FrameRate);
             var proxyRevision = _proxies.Revision;
+            ScheduleHighFidelityStill(frame, frameTime, revision, proxyRevision);
             var covered = _seekBurstActive &&
                 _seekCancellation is { IsCancellationRequested: false } &&
                 _seekBurstRevision == revision &&
@@ -2331,6 +2358,10 @@ public partial class MainWindow : Window
                 (sequence.DurationSeconds - frame / (double)_project.FrameRate) *
                 _project.FrameRate - .0001));
             var framesToWarm = Math.Min(maxFramesToWarm, remainingFrames);
+            // Allow the full-resolution refiner to claim the one-decoder
+            // slot promptly instead of waiting behind a long low-res burst.
+            if (HighFidelityStillAvailable())
+                framesToWarm = Math.Min(framesToWarm, 2);
             var cancellation = new CancellationTokenSource();
             _seekCancellation = cancellation;
             _seekBurstActive = true;

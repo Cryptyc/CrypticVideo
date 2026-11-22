@@ -7,6 +7,7 @@ using Avalonia.Rendering.Composition;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using CrypticVideo.Services;
+using CrypticVideo.Models;
 
 namespace CrypticVideo.Controls;
 
@@ -31,6 +32,10 @@ internal sealed class NativeGpuCompositingSurface : Control
     private Task _worker = Task.CompletedTask;
     private Task _teardown = Task.CompletedTask;
     private PixelSize _size;
+    private PreviewResolutionMode _qualityMode = PreviewResolutionMode.Adaptive;
+    private SequenceSettings _monitorSettings = SequenceSettings.Default;
+    private bool _pausedQuality;
+    private int _slowWindows;
     private int _generation;
     private int _nextSlot;
     private int _lastPresentedSlot = -1;
@@ -50,6 +55,26 @@ internal sealed class NativeGpuCompositingSurface : Control
     public event Action<string>? Failed;
     public event Action<double, int, long>? FrameSubmitted;
     public bool IsReady => _ready;
+    public PixelSize OutputSize => _size;
+
+    // Reconfiguration happens only on an explicit quality/seek/viewport
+    // change. Telemetry is remembered but never tears down a GPU compositor
+    // in the middle of an audio-clock playback generation.
+    public void ObservePlaybackPressure(int slowIntervals) =>
+        _slowWindows = Math.Clamp(slowIntervals, 0, 4);
+
+    public void ConfigureQuality(PreviewResolutionMode mode,
+        SequenceSettings settings, bool paused)
+    {
+        _qualityMode = mode;
+        _monitorSettings = settings;
+        _pausedQuality = paused;
+        if (_ready && TargetSize() != _size)
+        {
+            _resize.Stop();
+            _resize.Start();
+        }
+    }
 
     public NativeGpuCompositingSurface()
     {
@@ -73,10 +98,12 @@ internal sealed class NativeGpuCompositingSurface : Control
             _resize.Stop();
             var plan = _plan;
             if (!_ready || plan is null) return;
+            var pendingStill = _latestStillTime;
             try
             {
                 await StopAsync();
-                await StartAsync(plan);
+                if (await StartAsync(plan) && pendingStill is { } time)
+                    RequestStillTime(time);
             }
             catch (Exception ex)
             {
@@ -85,14 +112,47 @@ internal sealed class NativeGpuCompositingSurface : Control
         };
     }
 
+    private void UpdateVisualPlacement()
+    {
+        if (_visual is null) return;
+        // Match Image.Stretch=Uniform beneath this overlay. The native
+        // renderer has a 16:9 canvas; filling a freely resized dock would
+        // otherwise stretch the picture and change apparent geometry.
+        var width = Math.Min(Bounds.Width, Bounds.Height * 16d / 9d);
+        var height = Math.Min(Bounds.Height, Bounds.Width * 9d / 16d);
+        _visual.Size = new Vector(Math.Max(0, width), Math.Max(0, height));
+        _visual.Offset = new Vector3D(
+            Math.Max(0, (Bounds.Width - width) / 2),
+            Math.Max(0, (Bounds.Height - height) / 2), 0);
+    }
+
     private PixelSize TargetSize()
     {
         var scaling = this.GetVisualRoot()?.RenderScaling ?? 1;
-        var original = PixelSize.FromSize(Bounds.Size, scaling);
-        static int Even(int value, int maximum) =>
-            Math.Max(2, Math.Min(maximum, value & ~1));
-        return new PixelSize(Even(original.Width, 1920),
-            Even(original.Height, 1080));
+        var physical = PixelSize.FromSize(Bounds.Size, scaling);
+        var target = HighFidelityPreviewPolicy.NativeResolution(
+            physical.Width, physical.Height,
+            _monitorSettings.Width, _monitorSettings.Height,
+            _qualityMode, _pausedQuality, _slowWindows);
+        return new PixelSize(target.Width, target.Height);
+    }
+
+    /// <summary>
+    /// Quality is applied before starting an audio-clock playback generation.
+    /// This avoids tearing down shared textures while audio is running.
+    /// </summary>
+    public async Task<bool> ApplyQualityNowAsync()
+    {
+        // A previous paused frame may have queued a 4K resize. Always
+        // cancel that timer, even if the requested playback size matches
+        // the existing surface, or it would tear down live GPU playback.
+        _resize.Stop();
+        CancelPendingStillTime();
+        if (!_ready) return false;
+        if (TargetSize() == _size) return true;
+        var plan = _plan;
+        await StopAsync();
+        return plan is not null && await StartAsync(plan);
     }
 
     public async Task<bool> StartAsync(GpuCompositePlan plan)
@@ -142,7 +202,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _surface = engine.CreateDrawingSurface();
             _visual = engine.CreateSurfaceVisual();
             _visual.Surface = _surface;
-            _visual.Size = new Vector(Bounds.Width, Bounds.Height);
+            UpdateVisualPlacement();
             _interop = interop;
             ElementComposition.SetElementChildVisual(this, _visual);
             _ready = true;
@@ -234,6 +294,13 @@ internal sealed class NativeGpuCompositingSurface : Control
         if (!_ready || !double.IsFinite(timelineTime) || timelineTime < 0)
             return false;
         _latestStillTime = timelineTime;
+        if (TargetSize() != _size)
+        {
+            _stillRetry.Stop();
+            _resize.Stop();
+            _resize.Start();
+            return true;
+        }
         if (!_rendering && RequestTime(timelineTime))
         {
             _latestStillTime = null;
@@ -307,8 +374,13 @@ internal sealed class NativeGpuCompositingSurface : Control
         }
         finally
         {
-            _rendering = false;
-            _renderStarted = 0;
+            // A resize may already have installed a new compositor. The
+            // old worker must not clear its successor's in-flight state.
+            if (generation == _generation)
+            {
+                _rendering = false;
+                _renderStarted = 0;
+            }
         }
     }
 
@@ -316,8 +388,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     {
         base.OnPropertyChanged(change);
         if (change.Property != BoundsProperty) return;
-        if (_visual is not null)
-            _visual.Size = new Vector(Bounds.Width, Bounds.Height);
+        UpdateVisualPlacement();
         if (_ready && TargetSize() != _size)
         {
             _resize.Stop();

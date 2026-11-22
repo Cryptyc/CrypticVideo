@@ -2,6 +2,20 @@
 
 This file contains the detailed feature descriptions, editing workflows, implementation notes, and manual regression checklists previously kept in README.md. For building and running the editor, see README.md.
 
+## Preview Engine 3.0 — High-Fidelity Monitoring
+
+Preview quality cycles through Auto, Balanced, Full and Fast. Realtime software
+playback keeps its low-allocation 960×540 BGRA pipeline (Fast composites at
+640×360). Eligible native GPU FX now outputs 540p/1080p/1440p/4K UHD depending
+on quality, viewer size and playback pressure. A paused frame can be refined
+from original media at up to 4K, independently of the proxy source and the
+realtime still-frame cache; later seeks and edits cancel obsolete renders.
+No export, audio-clock, render-cache or project-format settings are changed.
+The prepared/hybrid GPU path remains sourced from its 960×540 cache.
+
+Full implementation notes and Windows regression checks:
+`docs/PREVIEW_ENGINE_3_HIGH_FIDELITY.md`.
+
 ## Advanced timeline editing — PR A (0.14)
 
 The timeline has a tool chooser beside **TIMELINE**; the standard Select tool

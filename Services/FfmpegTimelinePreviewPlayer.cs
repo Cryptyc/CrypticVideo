@@ -451,6 +451,62 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     }
 
     /// <summary>
+    /// Render exactly one paused frame at native monitoring resolution.
+    /// Unlike DecodeStillBurstAsync this bypasses both 960x540 caches and
+    /// proxy substitution (the caller captures the original media). The
+    /// returned BGRA array is short-lived and never enters the live queue.
+    /// </summary>
+    public static async Task<byte[]> DecodeHighQualityStillAsync(
+        RenderSequence sequence, double position, int width, int height,
+        CancellationToken token)
+    {
+        if (width is <= FfmpegMediaService.PreviewWidth or
+                > HighFidelityPreviewPolicy.MaximumWidth ||
+            height is <= FfmpegMediaService.PreviewHeight or
+                > HighFidelityPreviewPolicy.MaximumHeight ||
+            width * 9 != height * 16)
+            throw new ArgumentOutOfRangeException(nameof(width),
+                "High-quality preview must be a supported 16:9 output size.");
+
+        var slice = TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(
+            sequence, position, 1d / sequence.FramesPerSecond));
+        Process? process = null;
+        Task<string>? stderr = null;
+        string? script = null;
+        try
+        {
+            script = await WriteScriptAsync(TimelinePreviewGraph.VideoFilter(
+                slice, renderWidth: width, renderHeight: height,
+                outputWidth: width, outputHeight: height), token);
+            process = StartProcess(slice, script, video: true,
+                hardware: false, maxFrames: 1);
+            using var cancellation = token.Register(
+                () => FfmpegMediaService.Kill(process));
+            stderr = ReadLastErrorsAsync(process.StandardError);
+            var pixels = new byte[checked(width * height * 4)];
+            await process.StandardOutput.BaseStream.ReadExactlyAsync(pixels, token);
+            await process.WaitForExitAsync(token);
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException(
+                    "Full-quality paused preview failed: " +
+                    (stderr is null ? "" : await stderr));
+            return pixels;
+        }
+        finally
+        {
+            FfmpegMediaService.Kill(process);
+            if (stderr is not null)
+            {
+                try { await stderr; }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            }
+            process?.Dispose();
+            Delete(script);
+        }
+    }
+
+    /// <summary>
     /// A single FFmpeg seek can decode several adjacent timeline frames.
     /// Emit each completed frame immediately so scrubbing remains responsive
     /// while later frames warm the cache. The caller owns cached buffers;

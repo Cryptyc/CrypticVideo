@@ -283,9 +283,9 @@ struct Decoder {
 
     void Open(const std::wstring& path, int targetWidth, int targetHeight) {
         if (path.empty() || targetWidth < 2 || targetHeight < 2 ||
-            targetWidth > 1920 || targetHeight > 1080 ||
+            targetWidth > 3840 || targetHeight > 2160 ||
             (targetWidth & 1) || (targetHeight & 1))
-            Fail("Output dimensions must be even and no greater than 1920x1080.");
+            Fail("Output dimensions must be even and no greater than 3840x2160.");
         width = targetWidth;
         height = targetHeight;
         api.Load();

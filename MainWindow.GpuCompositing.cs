@@ -183,6 +183,8 @@ public partial class MainWindow
                 if (_nativeGpuSurface?.IsReady == true)
                     await StopNativeGpuVideoAsync();
 
+                _gpuCompositeSurface.ConfigureQuality(_previewResolutionMode,
+                    _project.SequenceSettings, paused: !_playingRequested);
                 if (await _gpuCompositeSurface.StartAsync(plan))
                 {
                     if (_closing || !ReferenceEquals(project, _project) ||
@@ -280,6 +282,10 @@ public partial class MainWindow
             _gpuCompositeSequenceId = id;
             _gpuCompositeRevision = revision;
             _gpuCompositeProxyRevision = proxyRevision;
+            // Explicit hybrid input is pre-rendered at 960x540. Do not
+            // upscale that cache and claim genuine full-resolution quality.
+            _gpuCompositeSurface.ConfigureQuality(PreviewResolutionMode.Performance,
+                _project.SequenceSettings, paused: false);
             if (await _gpuCompositeSurface.StartAsync(plan))
             {
                 cancel.Token.ThrowIfCancellationRequested();
@@ -389,8 +395,14 @@ public partial class MainWindow
             return false;
         var time = SequenceTimecode.SnapSeconds(_project.PlayheadSeconds,
             _project.SequenceSettings.FrameRate);
-        if (!_gpuCompositeSurface!.RequestStillTime(time))
+        _gpuCompositeSurface!.ConfigureQuality(
+            _gpuCompositePlan?.PreparedByFfmpeg == true
+                ? PreviewResolutionMode.Performance : _previewResolutionMode,
+            _project.SequenceSettings, paused: true);
+        if (!_gpuCompositeSurface.RequestStillTime(time))
             return false;
+        // A GPU still supersedes any earlier software UHD bitmap and seek.
+        ClearHighFidelityStill();
         _seekCancellation?.Cancel();
         _seekBurstActive = false;
         if (_viewerImage is not null) _viewerImage.IsVisible = false;

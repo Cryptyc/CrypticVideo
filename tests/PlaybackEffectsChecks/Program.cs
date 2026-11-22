@@ -31,6 +31,61 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("high-fidelity preview tiers are capped and preserve the software pipe", () =>
+{
+    Expect(HighFidelityPreviewPolicy.StillResolution(3840, 2160,
+        PreviewResolutionMode.Full) == (3840, 2160), "4K still was capped");
+    Expect(HighFidelityPreviewPolicy.StillResolution(2560, 1440,
+        PreviewResolutionMode.Balanced) == (1920, 1080),
+        "balanced still exceeded 1080p");
+    Expect(HighFidelityPreviewPolicy.StillResolution(1280, 720,
+        PreviewResolutionMode.Full) == (1280, 720),
+        "720p source should not be enlarged to 1080p");
+    Expect(HighFidelityPreviewPolicy.StillResolution(1920, 1080,
+        PreviewResolutionMode.Performance) == (0, 0),
+        "performance mode started a large still renderer");
+    Expect(HighFidelityPreviewPolicy.StillResolution(1080, 1920,
+        PreviewResolutionMode.Full) == (3840, 2160),
+        "portrait monitoring needs full height within a 16:9 canvas");
+    Expect(AdaptivePreviewPolicy.Resolution(
+        new RenderSequence(Array.Empty<RenderClip>(), 1,
+            SequenceSettings.Default), PreviewResolutionMode.Full, 3) ==
+            (960, 540), "realtime BGRA pipe changed size");
+});
+
+Check("native monitoring tiers adapt to viewer and quality mode", () =>
+{
+    Expect(HighFidelityPreviewPolicy.NativeResolution(
+        2560, 1440, 3840, 2160, PreviewResolutionMode.Full, false)
+        == (3840, 2160), "full GPU output did not reach UHD");
+    Expect(HighFidelityPreviewPolicy.NativeResolution(
+        1500, 844, 3840, 2160, PreviewResolutionMode.Balanced, false)
+        == (1920, 1080), "balanced GPU output not 1080p");
+    Expect(HighFidelityPreviewPolicy.NativeResolution(
+        2560, 1440, 3840, 2160, PreviewResolutionMode.Performance, false)
+        == (960, 540), "performance GPU exceeded 540p");
+    Expect(HighFidelityPreviewPolicy.NativeResolution(
+        2560, 1440, 3840, 2160, PreviewResolutionMode.Adaptive, false, 2)
+        == (960, 540), "slow GPU previews did not lower quality");
+    Expect(HighFidelityPreviewPolicy.NativeResolution(
+        1000, 562, 3840, 2160, PreviewResolutionMode.Adaptive, true, 2)
+        == (3840, 2160), "paused GPU still did not refine to 4K");
+});
+
+Check("full-quality FFmpeg filter graph retains high-resolution BGRA output", () =>
+{
+    var sequence = new RenderSequence(Array.Empty<RenderClip>(), 1,
+        SequenceSettings.Default);
+    var output = TimelinePreviewGraph.VideoFilter(sequence,
+        renderWidth: 3840, renderHeight: 2160,
+        outputWidth: 3840, outputHeight: 2160);
+    Expect(output.Contains("3840", StringComparison.Ordinal) &&
+        output.Contains("2160", StringComparison.Ordinal),
+        "UHD composition resolution was not used");
+    Expect(!output.Contains("scale=960:540", StringComparison.Ordinal),
+        "full-quality still was silently downscaled to software playback");
+});
+
 Check("reject old playback generations and old graph revisions", () =>
 {
     Expect(PreviewFrameConsistency.AcceptPlayback(5, true, 5, 42, 42),

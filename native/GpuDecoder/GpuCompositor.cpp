@@ -499,9 +499,9 @@ public:
     explicit Compositor(const wchar_t* const* paths,int count,
         int width,int height):_width(width),_height(height) {
         if(!paths || count<1 || count>kMaxStages ||
-            width<2 ||height<2 ||width>1920 ||height>1080 ||
+            width<2 ||height<2 ||width>3840 ||height>2160 ||
             (width&1)||(height&1))
-            throw std::runtime_error("GPU compositor supports 1-4 sources and even <=1920x1080 output.");
+            throw std::runtime_error("GPU compositor supports 1-4 sources and even <=3840x2160 output.");
         D3D_FEATURE_LEVEL level{};
         D3D_FEATURE_LEVEL requested[]={
             D3D_FEATURE_LEVEL_11_0,D3D_FEATURE_LEVEL_10_1};
