@@ -13,6 +13,7 @@ public partial class MainWindow
         _previewQualityButton.Content = _previewResolutionMode switch
         {
             PreviewResolutionMode.Full => "Preview: Full",
+            PreviewResolutionMode.Balanced => "Preview: Balanced",
             PreviewResolutionMode.Performance => "Preview: Fast",
             _ => "Preview: Auto"
         };
@@ -26,7 +27,8 @@ public partial class MainWindow
         _stillCache.Clear();
         _previewResolutionMode = _previewResolutionMode switch
         {
-            PreviewResolutionMode.Adaptive => PreviewResolutionMode.Full,
+            PreviewResolutionMode.Adaptive => PreviewResolutionMode.Balanced,
+            PreviewResolutionMode.Balanced => PreviewResolutionMode.Full,
             PreviewResolutionMode.Full => PreviewResolutionMode.Performance,
             _ => PreviewResolutionMode.Adaptive
         };
@@ -47,11 +49,13 @@ public partial class MainWindow
         SetStatus(_previewResolutionMode switch
         {
             PreviewResolutionMode.Full =>
-                "Full preview: composite at 960×540, original export unaffected.",
+                "Full preview: native GPU up to UHD 4K, paused originals at sequence quality; realtime software remains 960×540.",
+            PreviewResolutionMode.Balanced =>
+                "Balanced: GPU and paused original frames up to 1080p; realtime software remains 960×540.",
             PreviewResolutionMode.Performance =>
-                "Fast preview: composite at 640×360 and upscale to the viewer.",
+                "Fast: native GPU output up to 540p and software composition at 640×360.",
             _ =>
-                "Adaptive preview: full on simple edits, lower render cost for busy or slow playback."
+                "Auto preview: adaptive realtime output and high-quality original-media frames when paused."
         });
     }
 }
