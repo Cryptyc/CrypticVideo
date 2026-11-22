@@ -382,12 +382,13 @@ public partial class MainWindow : Window
     {
         if (_loadingProject || _closing) return;
         _revision++;
-        // An active native GPU plan captures immutable clip FX. Drop it
-        // immediately on edits, even while paused: otherwise the last
-        // composed texture could hide an updated FFmpeg still preview.
+        // A shader-parameter-only GPU edit swaps an immutable plan on a
+        // frame boundary without reopening decoders or restarting audio.
+        // Structural/audio/unsupported edits still invalidate native output.
         _gpuAdvancedPreparationCancel?.Cancel();
-        if (_gpuCompositeSurface?.IsReady == true)
-            _ = StopGpuCompositingAsync();
+        var liveGpuUpdate = TryApplyGpuLiveEdit();
+        if (!liveGpuUpdate)
+            InvalidateGpuPlanForEdit();
         _dirty = true;
         UpdateProjectTitle();
         RequestRenderCacheSchedule();
@@ -396,7 +397,8 @@ public partial class MainWindow : Window
         // edit: it would show stale effects and run against old audio settings.
         // A video-only edit keeps the audio running and replaces only the
         // video compositor once the edit settles.
-        if (_playingRequested && _activePlaybackGeneration >= 0)
+        if (_playingRequested && _activePlaybackGeneration >= 0 &&
+            !liveGpuUpdate)
         {
             InvalidatePlaybackForEdit();
             ScheduleCompositeRefresh();
@@ -1373,6 +1375,11 @@ public partial class MainWindow : Window
     private void QueueEffectRefresh(TimelineClip changedClip)
     {
         Timeline.Refresh();
+        // Live drag/keyframe callbacks frequently run before CommitEdit
+        // advances the project revision. Capture those intermediate values
+        // directly, without hiding the GPU preview or resetting the clock.
+        if (TryApplyGpuLiveEdit()) return;
+        InvalidateGpuPlanForEdit();
         _seekCancellation?.Cancel();
         _seekBurstActive = false;
         _stillCache.Clear();
@@ -1420,9 +1427,8 @@ public partial class MainWindow : Window
     /// audio that the active playback generation is already producing.</summary>
     private bool CanKeepPlaybackAudio()
     {
-        // GPU-first playback has no software video graph to swap (PR 2), and
-        // VST3 audio plays from offline-prepared stems whose cache key covers
-        // the whole render snapshot, video included.
+        // GPU-first audio continuity is managed by TryApplyGpuLiveEdit.
+        // VST3 stems remain snapshot-scoped and cannot use this fast path.
         if (_activeGpuFirstPlayback || _activePlaybackSequence is not { } playing ||
             Vst3AudioPreparation.HasEffects(playing))
             return false;
