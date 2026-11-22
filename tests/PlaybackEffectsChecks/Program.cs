@@ -38,6 +38,9 @@ Check("high-fidelity preview tiers are capped and preserve the software pipe", (
     Expect(HighFidelityPreviewPolicy.StillResolution(2560, 1440,
         PreviewResolutionMode.Balanced) == (1920, 1080),
         "balanced still exceeded 1080p");
+    Expect(HighFidelityPreviewPolicy.StillResolution(1280, 720,
+        PreviewResolutionMode.Full) == (1280, 720),
+        "720p source should not be enlarged to 1080p");
     Expect(HighFidelityPreviewPolicy.StillResolution(1920, 1080,
         PreviewResolutionMode.Performance) == (0, 0),
         "performance mode started a large still renderer");
