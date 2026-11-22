@@ -129,10 +129,14 @@ internal sealed class NativeGpuCompositingSurface : Control
     /// </summary>
     public async Task<bool> ApplyQualityNowAsync()
     {
+        // A previous paused frame may have queued a 4K resize. Always
+        // cancel that timer, even if the requested playback size matches
+        // the existing surface, or it would tear down live GPU playback.
+        _resize.Stop();
+        CancelPendingStillTime();
         if (!_ready) return false;
         if (TargetSize() == _size) return true;
         var plan = _plan;
-        _resize.Stop();
         await StopAsync();
         return plan is not null && await StartAsync(plan);
     }
