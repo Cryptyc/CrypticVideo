@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Avalonia.Threading;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
@@ -13,6 +14,45 @@ namespace CrypticVideo;
 public partial class MainWindow
 {
     private RenderSequence? _gpuLiveSnapshot;
+    // One coalesced live apply is pending for inspector drag callbacks.
+    private bool _gpuLiveEditQueued;
+
+    /// <summary>Cheap preconditions for a live plan swap; no snapshot.</summary>
+    private bool GpuLiveEditPossible() =>
+        !_closing && !_gpuCompositeChanging &&
+        _gpuCompositeSurface?.IsReady == true &&
+        _gpuCompositePlan is { PreparedByFfmpeg: false } &&
+        _gpuLiveSnapshot is not null &&
+        ReferenceEquals(_gpuCompositeProject, _project) &&
+        _gpuCompositeSequenceId == _project.ActiveSequenceId &&
+        _gpuCompositeProxyRevision == _proxies.Revision &&
+        _nativeGpuSurface?.IsReady != true &&
+        // Only the GPU-first audio-clock path supports uninterrupted live
+        // updates. A software playback generation has its own video graph
+        // replacement and is left to that established pipeline.
+        (!_playingRequested ||
+         (_activeGpuFirstPlayback && _activePlaybackGeneration >= 0 &&
+          _activePlaybackSequence is not null));
+
+    /// <summary>
+    /// Slider drags report a value on every pointer move, often faster than
+    /// the display refreshes. Capturing a snapshot, the audio identity and a
+    /// new plan for each one is wasted UI-thread work: apply once after the
+    /// queued input has been processed. A commit (MarkDirty) in between
+    /// applies the latest state itself and cancels this pass.
+    /// </summary>
+    private void QueueGpuLiveEdit()
+    {
+        if (_gpuLiveEditQueued) return;
+        _gpuLiveEditQueued = true;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!_gpuLiveEditQueued) return;
+            _gpuLiveEditQueued = false;
+            if (_closing) return;
+            if (!TryApplyGpuLiveEdit()) RefreshEffectsWithoutGpuLiveEdit();
+        }, DispatcherPriority.Background);
+    }
 
     private bool TryApplyGpuLiveEdit()
     {
@@ -20,21 +60,8 @@ public partial class MainWindow
         var surface = _gpuCompositeSurface;
         var previous = _gpuCompositePlan;
         var previousSnapshot = _gpuLiveSnapshot;
-        if (_closing || _gpuCompositeChanging ||
-            surface?.IsReady != true || previous is null ||
-            previousSnapshot is null || previous.PreparedByFfmpeg ||
-            !ReferenceEquals(_gpuCompositeProject, _project) ||
-            _gpuCompositeSequenceId != _project.ActiveSequenceId ||
-            _gpuCompositeProxyRevision != _proxies.Revision ||
-            _nativeGpuSurface?.IsReady == true)
-            return false;
-
-        // Only the GPU-first audio-clock path supports uninterrupted live
-        // updates. A software playback generation has its own video graph
-        // replacement and is left to that established pipeline.
-        if (_playingRequested &&
-            (!_activeGpuFirstPlayback || _activePlaybackGeneration < 0 ||
-             _activePlaybackSequence is null))
+        if (!GpuLiveEditPossible() || surface is null || previous is null ||
+            previousSnapshot is null)
             return false;
 
         try
@@ -64,6 +91,7 @@ public partial class MainWindow
                 !surface.TrySwapPlan(next))
                 return false;
 
+            _gpuLiveEditQueued = false;
             _effectRefreshCancellation?.Cancel();
             _gpuCompositePlan = next;
             _gpuCompositeRevision = _revision;
@@ -73,8 +101,8 @@ public partial class MainWindow
             {
                 // Updating this revision alongside the atomic surface swap
                 // lets the CURRENT audio-master generation continue to
-                // deliver frame deadlines. Old texture epochs are discarded
-                // by the surface before Avalonia ever sees them.
+                // deliver frame deadlines. A render already in flight still
+                // presents (one edit old); every later frame uses this plan.
                 _activePlaybackRevision = _revision;
                 _activePlaybackSequence = fresh;
                 _activePlaybackAudioIdentity = soundIdentity;
@@ -85,7 +113,9 @@ public partial class MainWindow
                     "GPU-first native D3D11VA/HLSL (persistent live graph)");
             }
             else
-                surface.RequestStillTime(_project.PlayheadSeconds);
+                // Same frame snapping, paused quality and software-still
+                // cleanup as an ordinary paused GPU seek.
+                TryPresentGpuStill();
 
             RendererProfiler.Observe("GPU live parameter plan swap",
                 Stopwatch.GetElapsedTime(planStart).TotalMilliseconds);

@@ -103,6 +103,9 @@ public partial class MainWindow : Window
     // paused seek → displayed still frame.
     private bool _playbackVideoStale;
     private long _playbackEditStamp;
+    // MarkDirty skipped the render-cache refresh for a live GPU edit made
+    // during playback; PausePlayback schedules it.
+    private bool _renderCacheDeferredForLiveGpu;
     private bool _playbackEditKeptAudio;
     private long _stillSeekStamp;
     private bool _playingRequested;
@@ -382,6 +385,9 @@ public partial class MainWindow : Window
     {
         if (_loadingProject || _closing) return;
         _revision++;
+        // Captured first: a rejected GPU live edit stops GPU-first playback
+        // itself, and that playback must still be restarted below.
+        var wasPlaying = _playingRequested && _activePlaybackGeneration >= 0;
         // A shader-parameter-only GPU edit swaps an immutable plan on a
         // frame boundary without reopening decoders or restarting audio.
         // Structural/audio/unsupported edits still invalidate native output.
@@ -392,18 +398,18 @@ public partial class MainWindow : Window
         _dirty = true;
         UpdateProjectTitle();
         // Keep the background FFmpeg render cache from competing with the
-        // native GPU while a compatible live edit is being played. The next
-        // paused/software preview will schedule its normal content-addressed
-        // cache refresh, with the new effect graph fingerprint.
+        // native GPU while a compatible live edit is being played. Pausing
+        // schedules the content-addressed refresh with the new fingerprint.
         if (!liveGpuUpdate || !_playingRequested)
             RequestRenderCacheSchedule();
+        else
+            _renderCacheDeferredForLiveGpu = true;
         // Some editing commands mutate the render graph without going through
         // the clip inspector. Never keep playing a snapshot from before an
         // edit: it would show stale effects and run against old audio settings.
         // A video-only edit keeps the audio running and replaces only the
         // video compositor once the edit settles.
-        if (_playingRequested && _activePlaybackGeneration >= 0 &&
-            !liveGpuUpdate)
+        if (wasPlaying && !liveGpuUpdate)
         {
             InvalidatePlaybackForEdit();
             ScheduleCompositeRefresh();
@@ -1383,7 +1389,18 @@ public partial class MainWindow : Window
         // Live drag/keyframe callbacks frequently run before CommitEdit
         // advances the project revision. Capture those intermediate values
         // directly, without hiding the GPU preview or resetting the clock.
-        if (TryApplyGpuLiveEdit()) return;
+        if (GpuLiveEditPossible())
+        {
+            QueueGpuLiveEdit();
+            return;
+        }
+        RefreshEffectsWithoutGpuLiveEdit();
+    }
+
+    /// <summary>The established effect refresh: drop native output, hide
+    /// the old picture and rebuild the preview from the new graph.</summary>
+    private void RefreshEffectsWithoutGpuLiveEdit()
+    {
         InvalidateGpuPlanForEdit();
         _seekCancellation?.Cancel();
         _seekBurstActive = false;
@@ -1801,6 +1818,12 @@ public partial class MainWindow : Window
         ResetAudioMeters();
         ResetAudioWorkspaceTelemetry();
         SetPlayButtons();
+        if (_renderCacheDeferredForLiveGpu)
+        {
+            // Live GPU edits during playback skipped the cache refresh.
+            _renderCacheDeferredForLiveGpu = false;
+            RequestRenderCacheSchedule();
+        }
         if (wasPlaying)
         {
             // Continuous video redraws the ruler at a lower cadence.

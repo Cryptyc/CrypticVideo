@@ -25,11 +25,14 @@ the audio device. This PR introduces a **parameter-only update path**:
    decoders, output surfaces, bounded presentation pool and audio producer
    are NOT recreated. The next audio-master frame deadline evaluates the new
    effect constants, transform, masks, blend and keyframes.
-5. Assign a monotonically increasing plan epoch. If an earlier native render
-   finishes after an edit, it is **not imported into Avalonia**. The new native
-   `cv_composite_discard` ABI 6 operation returns that completed frame's
-   keyed mutex from value 1 to 0, so the three-slot pool cannot deadlock
-   or permanently run out of textures.
+5. Assign a monotonically increasing plan epoch. A native render already in
+   flight when the plan is swapped is still presented: only one render runs
+   at a time, so it can never appear after a frame of the newer plan, and it
+   comes from one complete compatible plan. (Discarding it starved the
+   viewer while a slider was dragged faster than one native render.) The
+   epoch only marks which frame first shows the edit, for the latency
+   diagnostic. Inspector drag callbacks are coalesced to one plan swap per
+   dispatcher pass; a commit applies the latest state immediately.
 6. Atomically advance the project's active native revision and playback
    revision. The old audio continues, and render diagnostics report
    `GPU live parameter plan swap` and
@@ -64,8 +67,10 @@ shader effects qualify.
 ## Native bridge dependency
 
 The optional `CrypticVideo.GpuDecode.dll` must be rebuilt. Native compositor
-ABI changed from 5 to **6** to expose `cv_composite_discard`; an older DLL
-will not be treated as supporting live GPU compositing. The Phase 3
+ABI changed from 5 to **6** and exports `cv_composite_discard`, a keyed-mutex
+1 → 0 recycle for an unpresented output (exercised by the smoke test; the
+editor does not currently need it). The ABI is checked before any other
+export is bound, so an older DLL reports a clear "rebuild" message. The Phase 3
 single-source native decoder ABI is unchanged.
 
 ```powershell
@@ -87,15 +92,17 @@ dotnet run -c Debug --project tests/PlaybackEffectsChecks/PlaybackEffectsChecks.
    adjust opacity, add/remove supported keyframes, and undo/redo several
    times. The new shader state must replace the previous state immediately,
    including returning to neutral.
-4. Perform rapid successive slider edits during a GPU render. Old in-flight
-   renders must not be presented; the native output pool must still recycle
-   three slots. Stress more than 100 updates and seek the timeline afterward.
+4. Drag a slider continuously for several seconds during playback and while
+   paused. The picture must keep updating during the drag (not only after
+   release), never step back to an older value, and the three-slot output
+   pool must keep recycling. Stress more than 100 updates and seek afterward.
 5. Pause while GPU FX remains enabled. Adjust a supported shader parameter.
    The paused GPU still should refresh on the current exact frame, and
    pressing Play should resume with the latest parameters.
 6. Move, trim, slip, reorder or replace source media. Change the audio gain,
    mute a track or add a VST3 effect. These edits must reject live native
-   updates and use the existing full/safe restart path.
+   updates and use the existing full/safe restart path: playback must
+   resume by itself (software preview), never stay frozen in Play mode.
 7. Apply unsupported LUT/curves/keying or nest a sequence. The old GPU
    overlay must disappear, and FFmpeg must reproduce the edit. Check GPU
    reset, a simulated device loss and the advanced prepared hybrid path.

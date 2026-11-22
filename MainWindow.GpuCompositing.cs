@@ -82,9 +82,9 @@ public partial class MainWindow
                     QueueStillPreview();
             }
         };
-        control.FrameSubmitted += (_, layers, frames) =>
+        control.FrameSubmitted += (_, layers, frames, currentPlan) =>
         {
-            ObserveLiveGpuFrame();
+            if (currentPlan) ObserveLiveGpuFrame();
             if (_gpuCompositeNotice is { } label)
                 label.Text = _gpuCompositePlan?.PreparedByFfmpeg == true
                     ? $"PREPARED FFMPEG → GPU • {frames} frames • 3 shared textures"

@@ -7,9 +7,10 @@ This file contains the detailed feature descriptions, editing workflows, impleme
 Eligible GPU-first SDR timelines now update supported transform, opacity,
 basic grade, stack effects, masks, keyframes and blend shader parameters
 without restarting native decoders, shared textures or the existing
-audio-master clock. Immutable plan epochs discard stale native frames using
-the ABI 6 keyed-mutex recycle function; structural and audio changes continue
-through safe FFmpeg fallback. Native GPU module rebuild is required.
+audio-master clock. Rapid slider drags are coalesced to one plan swap per
+dispatcher pass, and a render already in flight still presents so the
+picture keeps moving; structural and audio changes continue through safe
+FFmpeg fallback. Native GPU module rebuild (ABI 6) is required.
 See `docs/GPU_PERSISTENT_LIVE_UPDATES.md` for supported cases, limitations
 and Windows acceptance tests.
 

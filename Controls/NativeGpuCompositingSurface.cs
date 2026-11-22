@@ -45,7 +45,8 @@ internal sealed class NativeGpuCompositingSurface : Control
     private double? _lastStillTime;
     private int _generation;
     // Parameter epochs are independent of decoder/surface generations.
-    // A completed old render must never appear after a live graph swap.
+    // They tell FrameSubmitted listeners whether a frame shows the plan
+    // installed by the latest live graph swap.
     private long _planEpoch;
     private int _nextSlot;
     private int _lastPresentedSlot = -1;
@@ -63,7 +64,10 @@ internal sealed class NativeGpuCompositingSurface : Control
 
     public event Action<string>? Ready;
     public event Action<string>? Failed;
-    public event Action<double, int, long>? FrameSubmitted;
+    /// <summary>(timeline time, active layers, frame count, rendered with
+    /// the current plan). The flag is false for a frame whose render began
+    /// before the latest <see cref="TrySwapPlan"/>.</summary>
+    public event Action<double, int, long, bool>? FrameSubmitted;
     public bool IsReady => _ready;
     public PixelSize OutputSize => _size;
     /// <summary>True when the configured quality needs a different output
@@ -406,16 +410,12 @@ internal sealed class NativeGpuCompositingSurface : Control
                 return (status, activeLayers);
             });
             if (generation != _generation || !_ready) return;
-            // The native renderer has released this texture with keyed
-            // mutex value 1. An obsolete edit epoch must explicitly return
-            // the slot to value 0; simply dropping it would permanently
-            // exhaust the three-texture pool.
-            if (planEpoch != _planEpoch)
-            {
-                if (result.status == NativeGpuCompositor.FrameStatus.Presented)
-                    await Task.Run(() => renderer.DiscardUnpresentedFrame(slot));
-                return;
-            }
+            // A frame from a superseded plan epoch is still presented. Only
+            // one render is ever in flight, so it can never appear after a
+            // frame of the newer plan, and it comes from one complete,
+            // compatible plan. Discarding it instead starves the viewer
+            // whenever slider edits arrive faster than a native render.
+            var currentPlan = planEpoch == _planEpoch;
             if (result.status == NativeGpuCompositor.FrameStatus.Busy)
             {
                 if (++_busyCount >= 24)
@@ -446,7 +446,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _imported[slot]!, 1, 0);
             _lastPresentedSlot = slot;
             FrameSubmitted?.Invoke(timelineTime, result.activeLayers,
-                ++_frames);
+                ++_frames, currentPlan);
         }
         catch (Exception ex)
         {
