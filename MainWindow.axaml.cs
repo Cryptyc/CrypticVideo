@@ -391,7 +391,12 @@ public partial class MainWindow : Window
             InvalidateGpuPlanForEdit();
         _dirty = true;
         UpdateProjectTitle();
-        RequestRenderCacheSchedule();
+        // Keep the background FFmpeg render cache from competing with the
+        // native GPU while a compatible live edit is being played. The next
+        // paused/software preview will schedule its normal content-addressed
+        // cache refresh, with the new effect graph fingerprint.
+        if (!liveGpuUpdate || !_playingRequested)
+            RequestRenderCacheSchedule();
         // Some editing commands mutate the render graph without going through
         // the clip inspector. Never keep playing a snapshot from before an
         // edit: it would show stale effects and run against old audio settings.
