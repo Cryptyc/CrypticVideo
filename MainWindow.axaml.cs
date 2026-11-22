@@ -106,6 +106,7 @@ public partial class MainWindow : Window
     private bool _playbackEditKeptAudio;
     private long _stillSeekStamp;
     private bool _playingRequested;
+    private int _gpuQualityStartSerial;
     private bool _closing;
 
     public MainWindow()
@@ -1932,12 +1933,28 @@ public partial class MainWindow : Window
         }
     }
 
-    private void PlayCurrentSegment()
+    private async void PlayCurrentSegment()
     {
         if (!_playingRequested || _closing) return;
+        var qualityStart = ++_gpuQualityStartSerial;
         _seekCancellation?.Cancel();
         try
         {
+            // After a full-resolution paused still, restore the selected
+            // realtime GPU output BEFORE the audio clock starts. A texture
+            // resize during playback would otherwise force an A/V fallback.
+            if (_gpuCompositePlan is not null &&
+                _gpuCompositeSurface?.IsReady == true)
+            {
+                _gpuCompositeSurface.ConfigureQuality(
+                    _gpuCompositePlan.PreparedByFfmpeg
+                        ? PreviewResolutionMode.Performance : _previewResolutionMode,
+                    _project.SequenceSettings, paused: false);
+                await _gpuCompositeSurface.ApplyQualityNowAsync();
+                if (_closing || !_playingRequested ||
+                    qualityStart != _gpuQualityStartSerial)
+                    return;
+            }
             // The same immutable edit graph supplies native playback and the
             // FFmpeg compatibility/export backend. Audio is always produced
             // by the existing sample-accurate FFmpeg mix on one master clock. It
@@ -2117,6 +2134,7 @@ public partial class MainWindow : Window
         // GC / system memory pressure may change while the user plays a
         // sequence; a bounded queue alone does not bound the UI still LRU.
         _stillCache.SetCapacity(AdaptivePreviewPolicy.StillCacheFrames());
+        _gpuCompositeSurface?.ObservePlaybackPressure(_compositePlayer.SlowPreviewWindows);
         var observed = sample.Presented + sample.Dropped;
         var percentage = observed == 0 ? 0 : sample.Dropped * 100.0 / observed;
         var cacheMiB = _stillCache.EstimatedBytes / (1024.0 * 1024);
@@ -2124,7 +2142,8 @@ public partial class MainWindow : Window
             _compositePlayer.SlowPreviewWindows >= 2
             ? "Auto→Fast" : _previewResolutionMode.ToString();
         _viewerDetail.Text = _activeGpuFirstPlayback
-            ? $"{_previewBackendLabel} • dropped {sample.Dropped}/{observed} " +
+            ? $"{_previewBackendLabel} • {_gpuCompositeSurface?.OutputSize.Width}×" +
+              $"{_gpuCompositeSurface?.OutputSize.Height} • dropped {sample.Dropped}/{observed} " +
               $"({percentage:0.0}%) • late {sample.MaximumLatenessMs:0} ms" 
             : $"{_previewBackendLabel} • {quality} • dropped " +
               $"{sample.Dropped}/{observed} ({percentage:0.0}%) • " +
