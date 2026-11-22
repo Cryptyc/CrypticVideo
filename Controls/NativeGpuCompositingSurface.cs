@@ -112,6 +112,20 @@ internal sealed class NativeGpuCompositingSurface : Control
         };
     }
 
+    private void UpdateVisualPlacement()
+    {
+        if (_visual is null) return;
+        // Match Image.Stretch=Uniform beneath this overlay. The native
+        // renderer has a 16:9 canvas; filling a freely resized dock would
+        // otherwise stretch the picture and change apparent geometry.
+        var width = Math.Min(Bounds.Width, Bounds.Height * 16d / 9d);
+        var height = Math.Min(Bounds.Height, Bounds.Width * 9d / 16d);
+        _visual.Size = new Vector(Math.Max(0, width), Math.Max(0, height));
+        _visual.Offset = new Vector3D(
+            Math.Max(0, (Bounds.Width - width) / 2),
+            Math.Max(0, (Bounds.Height - height) / 2), 0);
+    }
+
     private PixelSize TargetSize()
     {
         var scaling = this.GetVisualRoot()?.RenderScaling ?? 1;
@@ -188,7 +202,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _surface = engine.CreateDrawingSurface();
             _visual = engine.CreateSurfaceVisual();
             _visual.Surface = _surface;
-            _visual.Size = new Vector(Bounds.Width, Bounds.Height);
+            UpdateVisualPlacement();
             _interop = interop;
             ElementComposition.SetElementChildVisual(this, _visual);
             _ready = true;
@@ -374,8 +388,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     {
         base.OnPropertyChanged(change);
         if (change.Property != BoundsProperty) return;
-        if (_visual is not null)
-            _visual.Size = new Vector(Bounds.Width, Bounds.Height);
+        UpdateVisualPlacement();
         if (_ready && TargetSize() != _size)
         {
             _resize.Stop();
