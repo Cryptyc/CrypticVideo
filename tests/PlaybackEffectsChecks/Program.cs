@@ -43,7 +43,8 @@ Check("GPU live update preserves topology and changes shader parameters", () =>
             IsAdjustmentLayer: true);
 
     GpuCompositePlan Make(RenderClip clip) =>
-        GpuCompositePlan.Build(new RenderSequence(new[] { clip }, 5,
+        GpuCompositePlan.Build(new RenderSequence(new[] { clip },
+            Math.Max(5, clip.Start + clip.Duration),
             SequenceSettings.Default, Tracks: TimelineTrack.Defaults()),
             Array.Empty<MediaAsset>());
 
