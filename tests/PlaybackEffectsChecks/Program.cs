@@ -31,6 +31,60 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("GPU live update preserves topology and changes shader parameters", () =>
+{
+    // A source-free adjustment makes the plan testable without opening
+    // FFmpeg, a video file, a D3D device or a Windows display.
+    RenderClip Adjustment(ClipEffects fx) =>
+        new("Adjustment", "", 0, 0, 5, 0,
+            fx, false, false, "", Array.Empty<ClipKeyframe>(),
+            VideoTransitionKind.None, 0, 0,
+            AudioTransitionKind.None, 0, 0,
+            IsAdjustmentLayer: true);
+
+    GpuCompositePlan Make(RenderClip clip) =>
+        GpuCompositePlan.Build(new RenderSequence(new[] { clip }, 5,
+            SequenceSettings.Default, Tracks: TimelineTrack.Defaults()),
+            Array.Empty<MediaAsset>());
+
+    var baseClip = Adjustment(new ClipEffects());
+    var initial = Make(baseClip);
+    var opacity = Make(baseClip with
+    {
+        Effects = new ClipEffects(Opacity: .45,
+            EffectPreset: ClipEffectPreset.Grayscale)
+    });
+    Expect(GpuLivePlanCompatibility.CanSwap(initial, opacity),
+        "opacity and GPU grayscale should not recreate source decoders");
+    var animated = Make(baseClip with
+    {
+        Keyframes = new[]
+        {
+            new ClipKeyframe(ClipKeyframeProperty.AdjustmentStrength, 1, .5)
+        }
+    });
+    Expect(GpuLivePlanCompatibility.CanSwap(opacity, animated),
+        "keyframe edits must be shader parameter-only");
+    Expect(!GpuLivePlanCompatibility.CanSwap(initial,
+        Make(baseClip with { Duration = 4 })),
+        "trimming a clip was incorrectly accepted as a shader-only edit");
+    Expect(!GpuLivePlanCompatibility.CanSwap(initial,
+        Make(baseClip with { Start = 1 })),
+        "moving a clip was incorrectly accepted as a shader-only edit");
+    Expect(!GpuLivePlanCompatibility.CanSwap(initial,
+        Make(baseClip with { VideoFadeIn = .3 })),
+        "transition/fade topology was accepted without a full rebuild");
+    Expect(!GpuLivePlanCompatibility.CanSwap(initial,
+        Make(baseClip with { TrackIndex = 1 })),
+        "moving a clip to another track was accepted");
+    var hybrid = GpuCompositePlan.Build(
+        new RenderSequence(new[] { baseClip }, 5,
+            SequenceSettings.Default, Tracks: TimelineTrack.Defaults()),
+        Array.Empty<MediaAsset>(), preparedByFfmpeg: true);
+    Expect(!GpuLivePlanCompatibility.CanSwap(hybrid, initial),
+        "FFmpeg-prepared hybrid must never take the native live-update path");
+});
+
 Check("high-fidelity preview tiers are capped and preserve the software pipe", () =>
 {
     Expect(HighFidelityPreviewPolicy.StillResolution(3840, 2160,
