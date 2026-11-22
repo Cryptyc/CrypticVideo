@@ -125,6 +125,30 @@ int wmain(int argc, wchar_t** argv) {
                 std::printf("HLSL frame %d: %d layers, shared BGRA8, GPU keyed present\n",
                     slot,active);
             }
+            if(result==0) {
+                // Exercise stale edit epochs without Avalonia consuming the
+                // shared texture: both renders must reuse slot 0 after a
+                // native 1->0 discard rather than starving the ring.
+                LayerConstants uniforms[2]{};
+                for(auto& p:uniforms) {
+                    p.transform={0,0,1,0};
+                    p.colour={1,0,1,1};
+                    p.colour2={1,0,0,0};
+                    p.mask={.5f,.5f,1,1};
+                    p.transition={0,1,1,0};
+                }
+                for(int epoch=0;epoch<2;epoch++) {
+                    double times[2]{.7+epoch*.1,.7+epoch*.1};
+                    int active=0;
+                    if(cv_composite_render(compositor,times,uniforms,0,&active)!=0 ||
+                       cv_composite_discard(compositor,0)!=0) {
+                        std::fwprintf(stderr,L"Stale HLSL output discard failed: %ls\n",
+                            cv_composite_error(compositor));
+                        result=20;
+                        break;
+                    }
+                }
+            }
         }
     }
     cv_composite_close(compositor);
