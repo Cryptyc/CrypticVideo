@@ -31,10 +31,11 @@ internal sealed class NativeGpuCompositor : IDisposable
         if (plan.Layers.Count is < 1 or > GpuCompositePlan.MaximumStages)
             throw new ArgumentOutOfRangeException(nameof(plan));
         if (!OperatingSystem.IsWindows() || width < 2 || height < 2 ||
-            width > 1920 || height > 1080 || (width & 1) != 0 ||
+            width > HighFidelityPreviewPolicy.MaximumWidth ||
+            height > HighFidelityPreviewPolicy.MaximumHeight || (width & 1) != 0 ||
             (height & 1) != 0)
             throw new NotSupportedException(
-                "Native D3D11 compositing requires Windows and even ≤1920×1080 output.");
+                "Native D3D11 compositing requires Windows and even ≤3840×2160 output.");
         if (Marshal.SizeOf<GpuLayerConstants>() != 352)
             throw new InvalidOperationException(
                 "GPU HLSL constant layout does not match the native ABI.");
