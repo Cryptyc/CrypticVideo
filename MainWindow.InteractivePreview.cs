@@ -476,6 +476,9 @@ public partial class MainWindow
         _seekCancellation?.Cancel();
         _seekBurstActive = false;
         _stillCache.Clear();
+        // Bypass/comparison changes the rendered graph without a new
+        // project revision, so a refined paused frame is stale too.
+        ClearHighFidelityStill();
         _viewerDisplayedFrameValid = false;
         SetViewerPreviewFeedback("Refreshing composite…");
         if (_playingRequested) PlayCurrentSegment();

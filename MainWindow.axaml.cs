@@ -313,7 +313,7 @@ public partial class MainWindow : Window
             _proxies.Dispose();
             _stillCache.Clear();
             _timelineMediaCache.Dispose();
-            ClearHighFidelityStill();
+            ClearHighFidelityStill(releaseMemory: true);
             _previewBitmap?.Dispose();
             _viewerComparison?.Dispose();
         };
@@ -1961,6 +1961,17 @@ public partial class MainWindow : Window
                     _gpuCompositePlan.PreparedByFfmpeg
                         ? PreviewResolutionMode.Performance : _previewResolutionMode,
                     _project.SequenceSettings, paused: false);
+                // Some callers (mixer refresh, viewer bypass) restart while a
+                // generation is still running. Stop it BEFORE the surface is
+                // torn down: otherwise its GPU-first deadlines see an
+                // ineligible plan and switch GPU FX off.
+                if (_gpuCompositeSurface.NeedsResize && _activePlaybackGeneration >= 0)
+                {
+                    _activePlaybackGeneration = -1;
+                    _activePlaybackRevision = -1;
+                    _activeGpuFirstPlayback = false;
+                    _compositePlayer.Stop();
+                }
                 await _gpuCompositeSurface.ApplyQualityNowAsync();
                 if (_closing || !_playingRequested ||
                     qualityStart != _gpuQualityStartSerial)
@@ -1983,7 +1994,7 @@ public partial class MainWindow : Window
                 return;
             }
             _lastPlaybackUiFrame = -1;
-            ClearHighFidelityStill();
+            ClearHighFidelityStill(releaseMemory: true);
             // Capture the revision of the graph passed to the compositor.
             // Editing during playback can bump _revision before the old
             // decoder has emitted its last few buffered frames.
@@ -2186,7 +2197,10 @@ public partial class MainWindow : Window
         if (_previewBitmap is null || _viewerImage is null) return;
         // Return to the fixed, bounded playback bitmap after an earlier
         // full-quality paused frame; never copy 960x540 bytes into a 4K frame.
-        if (!ReferenceEquals(_viewerImage.Source, _previewBitmap))
+        // A low-res still of the SAME frame that is already refined (e.g. a
+        // still-cache hit on a repeat refresh) must not cover the sharp one.
+        var keepRefined = frame.Generation < 0 && RefinedStillCovers(frame.TimelineTime);
+        if (!keepRefined && !ReferenceEquals(_viewerImage.Source, _previewBitmap))
             _viewerImage.Source = _previewBitmap;
         ObservePreviewLatency(frame);
         using (RendererProfiler.Measure("Avalonia BGRA bitmap copy"))
@@ -2319,7 +2333,7 @@ public partial class MainWindow : Window
             var frameTime = SequenceTimecode.SecondsAt(frame,
                 _project.SequenceSettings.FrameRate);
             var proxyRevision = _proxies.Revision;
-            ScheduleHighFidelityStill(frame, frameTime, revision, proxyRevision);
+            ScheduleHighFidelityStill(frame, frameTime, revision);
             var covered = _seekBurstActive &&
                 _seekCancellation is { IsCancellationRequested: false } &&
                 _seekBurstRevision == revision &&
@@ -2369,10 +2383,9 @@ public partial class MainWindow : Window
                 (sequence.DurationSeconds - frame / (double)_project.FrameRate) *
                 _project.FrameRate - .0001));
             var framesToWarm = Math.Min(maxFramesToWarm, remainingFrames);
-            // Allow the full-resolution refiner to claim the one-decoder
-            // slot promptly instead of waiting behind a long low-res burst.
-            if (HighFidelityStillAvailable())
-                framesToWarm = Math.Min(framesToWarm, 2);
+            // Keep the full adaptive prefetch: frame stepping relies on it.
+            // The full-resolution refiner waits 220 ms for the cursor to
+            // settle and then takes the decoder slot after this burst.
             var cancellation = new CancellationTokenSource();
             _seekCancellation = cancellation;
             _seekBurstActive = true;

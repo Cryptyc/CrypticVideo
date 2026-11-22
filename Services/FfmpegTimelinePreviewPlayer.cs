@@ -456,9 +456,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     /// proxy substitution (the caller captures the original media). The
     /// returned BGRA array is short-lived and never enters the live queue.
     /// </summary>
-    public static async Task<byte[]> DecodeHighQualityStillAsync(
+    /// <param name="destination">Receives width × height × 4 BGRA bytes;
+    /// may be larger (for example a pooled array).</param>
+    public static async Task DecodeHighQualityStillAsync(
         RenderSequence sequence, double position, int width, int height,
-        CancellationToken token)
+        byte[] destination, CancellationToken token)
     {
         if (width is <= FfmpegMediaService.PreviewWidth or
                 > HighFidelityPreviewPolicy.MaximumWidth ||
@@ -467,6 +469,10 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             width * 9 != height * 16)
             throw new ArgumentOutOfRangeException(nameof(width),
                 "High-quality preview must be a supported 16:9 output size.");
+        var length = checked(width * height * 4);
+        if (destination.Length < length)
+            throw new ArgumentException("Destination buffer is too small.",
+                nameof(destination));
 
         var slice = TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(
             sequence, position, 1d / sequence.FramesPerSecond));
@@ -483,14 +489,26 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             using var cancellation = token.Register(
                 () => FfmpegMediaService.Kill(process));
             stderr = ReadLastErrorsAsync(process.StandardError);
-            var pixels = new byte[checked(width * height * 4)];
-            await process.StandardOutput.BaseStream.ReadExactlyAsync(pixels, token);
+            try
+            {
+                await process.StandardOutput.BaseStream.ReadExactlyAsync(
+                    destination.AsMemory(0, length), token);
+            }
+            catch (EndOfStreamException)
+            {
+                // FFmpeg stopped before writing a whole frame (bad filter,
+                // missing codec or file). Report its own error, not EOF.
+                await process.WaitForExitAsync(token);
+                var detail = await stderr;
+                throw new InvalidOperationException(
+                    "Full-quality paused preview produced no frame: " +
+                    (string.IsNullOrWhiteSpace(detail)
+                        ? $"FFmpeg exited with code {process.ExitCode}." : detail));
+            }
             await process.WaitForExitAsync(token);
             if (process.ExitCode != 0)
                 throw new InvalidOperationException(
-                    "Full-quality paused preview failed: " +
-                    (stderr is null ? "" : await stderr));
-            return pixels;
+                    "Full-quality paused preview failed: " + await stderr);
         }
         finally
         {

@@ -36,6 +36,13 @@ internal sealed class NativeGpuCompositingSurface : Control
     private SequenceSettings _monitorSettings = SequenceSettings.Default;
     private bool _pausedQuality;
     private int _slowWindows;
+    // Largest output height this device has actually opened after a larger
+    // size failed (0 = no known limit). Keeps a 4K attempt that runs out of
+    // texture memory from turning GPU FX off on every pause.
+    private int _heightCap;
+    // Last paused still time, kept after it was presented so a deferred
+    // quality upgrade can re-render the same frame at the new size.
+    private double? _lastStillTime;
     private int _generation;
     // Parameter epochs are independent of decoder/surface generations.
     // A completed old render must never appear after a live graph swap.
@@ -59,6 +66,9 @@ internal sealed class NativeGpuCompositingSurface : Control
     public event Action<double, int, long>? FrameSubmitted;
     public bool IsReady => _ready;
     public PixelSize OutputSize => _size;
+    /// <summary>True when the configured quality needs a different output
+    /// size, i.e. ApplyQualityNowAsync would rebuild the native session.</summary>
+    public bool NeedsResize => _ready && TargetSize() != _size;
 
     /// <summary>Install new immutable shader parameters without touching the
     /// native decoder, output textures, queued audio or playback scheduler.
@@ -115,12 +125,14 @@ internal sealed class NativeGpuCompositingSurface : Control
         {
             _resize.Stop();
             var plan = _plan;
-            if (!_ready || plan is null) return;
-            var pendingStill = _latestStillTime;
+            if (!_ready || plan is null || TargetSize() == _size) return;
+            // Re-render the paused frame at the new size; during playback
+            // only a still that was still waiting is carried over.
+            var pendingStill = _latestStillTime ??
+                (_pausedQuality ? _lastStillTime : null);
             try
             {
-                await StopAsync();
-                if (await StartAsync(plan) && pendingStill is { } time)
+                if (await RestartAtTargetSizeAsync(plan) && pendingStill is { } time)
                     RequestStillTime(time);
             }
             catch (Exception ex)
@@ -152,7 +164,31 @@ internal sealed class NativeGpuCompositingSurface : Control
             physical.Width, physical.Height,
             _monitorSettings.Width, _monitorSettings.Height,
             _qualityMode, _pausedQuality, _slowWindows);
+        if (_heightCap > 0 && target.Height > _heightCap)
+            return new PixelSize(_heightCap * 16 / 9, _heightCap);
         return new PixelSize(target.Width, target.Height);
+    }
+
+    /// <summary>
+    /// Rebuild the native session at TargetSize. When a LARGER size than the
+    /// working one fails to open (texture memory, video-processor limits),
+    /// remember that limit and reopen at the previous size instead of
+    /// reporting a failure that would switch GPU FX off.
+    /// </summary>
+    private async Task<bool> RestartAtTargetSizeAsync(GpuCompositePlan plan)
+    {
+        var previous = _size;
+        await StopAsync();
+        var target = TargetSize();
+        var larger = previous.Height > 0 && target.Height > previous.Height;
+        if (await StartCoreAsync(plan, target, reportFailure: !larger))
+            return true;
+        if (!larger) return false;
+        _heightCap = previous.Height;
+        DiagnosticsLog.Write($"Native GPU output {target.Width}×{target.Height} " +
+            $"could not be opened; limited to {previous.Width}×{previous.Height}.");
+        await StopAsync();
+        return await StartCoreAsync(plan, previous, reportFailure: true);
     }
 
     /// <summary>
@@ -169,11 +205,14 @@ internal sealed class NativeGpuCompositingSurface : Control
         if (!_ready) return false;
         if (TargetSize() == _size) return true;
         var plan = _plan;
-        await StopAsync();
-        return plan is not null && await StartAsync(plan);
+        return plan is not null && await RestartAtTargetSizeAsync(plan);
     }
 
-    public async Task<bool> StartAsync(GpuCompositePlan plan)
+    public Task<bool> StartAsync(GpuCompositePlan plan) =>
+        StartCoreAsync(plan, null, reportFailure: true);
+
+    private async Task<bool> StartCoreAsync(GpuCompositePlan plan,
+        PixelSize? forcedSize, bool reportFailure)
     {
         await _teardown;
         if (_ready) return true;
@@ -191,7 +230,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         }
 
         var generation = ++_generation;
-        _size = TargetSize();
+        _size = forcedSize ?? TargetSize();
         _plan = plan;
         ++_planEpoch;
         IsVisible = true;
@@ -239,7 +278,17 @@ internal sealed class NativeGpuCompositingSurface : Control
         }
         catch (Exception ex)
         {
-            Fail("Native GPU compositor unavailable: " + ex.Message);
+            if (reportFailure)
+                Fail("Native GPU compositor unavailable: " + ex.Message);
+            else
+            {
+                // The caller retries at a smaller size; don't announce a
+                // failure that would make the window drop the GPU plan.
+                DiagnosticsLog.LogIgnored("Native GPU compositor open at " +
+                    _size.Width + "×" + _size.Height, ex);
+                _ready = false;
+                IsVisible = false;
+            }
             return false;
         }
         finally { created?.Dispose(); }
@@ -313,12 +362,15 @@ internal sealed class NativeGpuCompositingSurface : Control
         if (!_ready || !double.IsFinite(timelineTime) || timelineTime < 0)
             return false;
         _latestStillTime = timelineTime;
+        _lastStillTime = timelineTime;
+        // Present at the CURRENT size immediately, so pausing or seeking
+        // never blanks the viewer or reopens every decoder. A larger paused
+        // tier is applied once the cursor settles (the resize timer restarts
+        // on every request), then this frame is re-rendered at that size.
         if (TargetSize() != _size)
         {
-            _stillRetry.Stop();
             _resize.Stop();
             _resize.Start();
-            return true;
         }
         if (!_rendering && RequestTime(timelineTime))
         {
@@ -335,6 +387,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     public void CancelPendingStillTime()
     {
         _latestStillTime = null;
+        _lastStillTime = null;
         _stillRetry.Stop();
     }
 

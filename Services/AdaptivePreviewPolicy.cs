@@ -163,14 +163,11 @@ internal static class HighFidelityPreviewPolicy
         var height = requested > 1440 ? 2160 :
             requested > 1080 ? 1440 : requested > 720 ? 1080 :
             requested > 540 ? 720 : 540;
-        // Explicit full-quality output is bounded by the actual source
-        // height; avoid rendering a 4K texture for an HD-only timeline.
-        if (mode == PreviewResolutionMode.Full || paused)
-        {
-            var source = StillResolution(sequenceWidth, sequenceHeight,
-                PreviewResolutionMode.Full);
-            height = Math.Min(height, source.Height == 0 ? 540 : source.Height);
-        }
+        // Every mode is bounded by the actual sequence height: never render
+        // (and upscale into) a 1440p/4K texture for an HD-only timeline.
+        var source = StillResolution(sequenceWidth, sequenceHeight,
+            PreviewResolutionMode.Full);
+        height = Math.Min(height, source.Height == 0 ? 540 : source.Height);
         return (height * 16 / 9, height);
     }
 }
