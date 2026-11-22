@@ -260,15 +260,19 @@ internal static class TimelinePreviewGraph
 
     public static string VideoFilter(RenderSequence slice,
         bool hardwareDecoding = false, bool cudaCompositing = false,
-        int renderWidth = PreviewWidth, int renderHeight = PreviewHeight)
+        int renderWidth = PreviewWidth, int renderHeight = PreviewHeight,
+        int outputWidth = PreviewWidth, int outputHeight = PreviewHeight)
     {
         using var timing = RendererProfiler.Measure("Preview graph build");
-        // Composite at the selected internal resolution; retain the fixed
-        // BGRA viewer dimensions after a single final upsample. The cache
-        // and export paths still call this method at full resolution.
-        if (renderWidth is < 320 or > PreviewWidth ||
-            renderHeight is < 180 or > PreviewHeight ||
-            renderWidth * 9 != renderHeight * 16)
+        // Realtime callers retain the fixed BGRA pipe size. A separate
+        // paused still-render path can request full output resolution without
+        // altering any playback queue, cache frame size or export settings.
+        if (renderWidth is < 320 or > HighFidelityPreviewPolicy.MaximumWidth ||
+            renderHeight is < 180 or > HighFidelityPreviewPolicy.MaximumHeight ||
+            renderWidth * 9 != renderHeight * 16 ||
+            outputWidth is < 320 or > HighFidelityPreviewPolicy.MaximumWidth ||
+            outputHeight is < 180 or > HighFidelityPreviewPolicy.MaximumHeight ||
+            outputWidth * 9 != outputHeight * 16)
             throw new ArgumentOutOfRangeException(nameof(renderWidth),
                 "Preview render size must be 16:9 and at least 320x180.");
         var settings = new ExportSettings("preview.mp4", "mpeg4",
@@ -289,7 +293,7 @@ internal static class TimelinePreviewGraph
                 StringComparison.Ordinal)
             : graph.Replace("format=yuv420p[vout]", "format=bgra[vout]",
                 StringComparison.Ordinal);
-        if (renderWidth == PreviewWidth && renderHeight == PreviewHeight)
+        if (renderWidth == outputWidth && renderHeight == outputHeight)
             return result;
         // The full graph must end in packed BGRA. Keep exactly one named
         // output pad [vout] so existing FFmpeg -map and player strides work.
@@ -298,7 +302,7 @@ internal static class TimelinePreviewGraph
             throw new InvalidOperationException(
                 "Unexpected FFmpeg preview output format during scaling.");
         return result.Replace(output,
-            $"format=bgra,scale={PreviewWidth}:{PreviewHeight}:flags=fast_bilinear,format=bgra[vout]",
+            $"format=bgra,scale={outputWidth}:{outputHeight}:flags=fast_bilinear,format=bgra[vout]",
             StringComparison.Ordinal);
     }
 
