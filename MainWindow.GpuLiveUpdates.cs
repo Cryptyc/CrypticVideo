@@ -16,6 +16,7 @@ public partial class MainWindow
 
     private bool TryApplyGpuLiveEdit()
     {
+        var planStart = Stopwatch.GetTimestamp();
         var surface = _gpuCompositeSurface;
         var previous = _gpuCompositePlan;
         var previousSnapshot = _gpuLiveSnapshot;
@@ -85,7 +86,8 @@ public partial class MainWindow
             else
                 surface.RequestStillTime(_project.PlayheadSeconds);
 
-            RendererProfiler.Observe("GPU live parameter plan swap", 0);
+            RendererProfiler.Observe("GPU live parameter plan swap",
+                Stopwatch.GetElapsedTime(planStart).TotalMilliseconds);
             return true;
         }
         catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
