@@ -64,6 +64,7 @@ public partial class MainWindow
                 !surface.TrySwapPlan(next))
                 return false;
 
+            _effectRefreshCancellation?.Cancel();
             _gpuCompositePlan = next;
             _gpuCompositeRevision = _revision;
             _gpuLiveSnapshot = fresh;
