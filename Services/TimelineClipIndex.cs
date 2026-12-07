@@ -22,6 +22,10 @@ internal sealed class TimelineClipIndex
     private readonly HashSet<TimelineClip> _changed = new();
     private Edge[] _edges = Array.Empty<Edge>();
     private bool _built;
+    private int _liveEditDepth;
+    // Keep index rebuilds deferred while a multi-clip gesture changes many clips.
+    // The overlay remains authoritative until the gesture ends.
+    internal long BuildCount { get; private set; }
     private const int MaxOverlay = 64;
     private readonly record struct Entry(TimelineClip Clip, double Start, double End);
     private readonly record struct Edge(double Time, TimelineClip Clip);
@@ -78,7 +82,7 @@ internal sealed class TimelineClipIndex
 
     private void Ensure()
     {
-        if (_built && _changed.Count <= MaxOverlay) return;
+        if (_built && (_liveEditDepth > 0 || _changed.Count <= MaxOverlay)) return;
         Reset();
         var edges = new List<Edge>(_clips.Count * 2);
         var groups = new Dictionary<int, List<Entry>>();
@@ -109,9 +113,23 @@ internal sealed class TimelineClipIndex
         }
         _edges = edges.OrderBy(edge => edge.Time).ToArray();
         _built = true;
+        BuildCount++;
     }
 
-    internal void CommitEdits() { if (_changed.Count > 0) Reset(); }
+    /// <summary>Defer full index rebuilds through a live multi-clip drag.
+    /// Changed clips are queried from the overlay in their current positions;
+    /// the immutable snapshot is rebuilt once after the gesture completes.</summary>
+    internal void BeginLiveEdits()
+    {
+        Ensure();
+        _liveEditDepth++;
+    }
+
+    internal void CommitEdits()
+    {
+        if (_liveEditDepth > 0) _liveEditDepth--;
+        if (_liveEditDepth == 0 && _changed.Count > 0) Reset();
+    }
 
     internal List<TimelineClip> Visible(double first, double last, int? track = null)
     {
