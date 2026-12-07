@@ -357,7 +357,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         if (_rendering)
         {
             if (_renderStarted != 0 &&
-                Stopwatch.GetElapsedTime(_renderStarted) > TimeSpan.FromSeconds(5))
+                PreviewSchedulingPolicy.StalledGpuRender(true,
+                    Stopwatch.GetElapsedTime(_renderStarted)))
                 Fail("Native GPU compositor stopped responding for 5 seconds.");
             return false; // Not yet submitted to Avalonia.
         }
