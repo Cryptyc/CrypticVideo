@@ -103,6 +103,10 @@ internal static class PreviewSchedulingPolicy
     internal static bool StalledGpuRender(bool rendering, TimeSpan elapsed) =>
         rendering && elapsed > TimeSpan.FromSeconds(5);
 
+    internal static bool StalledGpuImport(bool importPending,
+        TimeSpan elapsedSinceSubmission) =>
+        importPending && elapsedSinceSubmission > TimeSpan.FromSeconds(3);
+
     internal static int GpuFrame(double seconds, SequenceFrameRate rate) =>
         GpuFirstFrameSchedule.FrameAt(seconds, rate);
 }
