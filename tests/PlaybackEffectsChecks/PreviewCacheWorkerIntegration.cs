@@ -123,8 +123,9 @@ internal static class PreviewCacheWorkerIntegration
         finally
         {
             cache.BeforeRenderAsync = null;
-            // Dispose cancels the worker; leave the sandbox if Windows still
-            // holds an FFmpeg handle rather than deleting user data.
+            cache.Dispose();
+            // Dispose first; leave the isolated sandbox only if Windows
+            // still holds an FFmpeg handle while cancellation completes.
             try { Directory.Delete(folder, recursive: true); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
