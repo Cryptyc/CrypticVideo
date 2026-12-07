@@ -166,6 +166,10 @@ public partial class MainWindow
             }
             else
             {
+                if (IsCurrentFidelityRejected())
+                    throw new NotSupportedException(
+                        "GPU FX is blocked by a failed fidelity audit for this " +
+                        "edit revision. Correct the mismatch, then rerun parity validation.");
                 var snapshot = CapturePreviewSequence();
                 var project = _project;
                 var sequenceId = _project.ActiveSequenceId;
@@ -357,6 +361,7 @@ public partial class MainWindow
             _gpuCompositeSequenceId == _project.ActiveSequenceId,
             _gpuCompositeRevision, _revision,
             _gpuCompositeProxyRevision, _proxies.Revision) &&
+        !IsCurrentFidelityRejected() &&
         _nativeGpuSurface?.IsReady != true;
 
     /// <summary>Called once per audio-master frame deadline by the shared
