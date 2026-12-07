@@ -33,6 +33,8 @@ public partial class MainWindow
     {
         var control = new NativeGpuCompositingSurface();
         _gpuCompositeSurface = control;
+        control.ConfigureMonitoring(_professionalSignal,
+            _professionalZebraThreshold);
 
         control.Ready += device =>
         {
@@ -55,6 +57,7 @@ public partial class MainWindow
                 ? "FFmpeg prepared advanced hybrid GPU display"
                 : "Native D3D11 HLSL advanced compositor");
             UpdateGpuCompositeButton();
+            RefreshProfessionalViewerTools();
         };
         control.Failed += error =>
         {
@@ -69,6 +72,7 @@ public partial class MainWindow
             if (_gpuCompositeNotice is not null)
                 _gpuCompositeNotice.IsVisible = false;
             UpdateGpuCompositeButton();
+            RefreshProfessionalViewerTools();
             if (!_closing)
             {
                 SetStatus(error + " Falling back to the complete FFmpeg compositor.");
@@ -150,6 +154,7 @@ public partial class MainWindow
         button.Content = _gpuCompositeSurface?.IsReady == true
             ? "GPU FX: On" : "GPU FX: Off";
         button.IsEnabled = !_gpuCompositeChanging;
+        RefreshProfessionalViewerTools();
     }
 
     private async void ToggleGpuCompositing_Click(object? sender, RoutedEventArgs e)
