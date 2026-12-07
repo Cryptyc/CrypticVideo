@@ -93,9 +93,12 @@ public partial class MainWindow
         var throttle = _cachePlaybackPressure.Observe(
             presented, dropped, sample.MaximumLatenessMs);
         _renderCache.SetPlaybackPressure(throttle);
+        // This hysteretic signal is derived from the CURRENT playback
+        // intervals. The player's cumulative slow-window history may
+        // represent an earlier effect graph, so never reintroduce stale
+        // load immediately after a live GPU plan swap.
         _gpuCompositeSurface?.ObservePlaybackPressure(
-            Math.Max(_compositePlayer.SlowPreviewWindows,
-                _cachePlaybackPressure.SlowWindows));
+            _cachePlaybackPressure.SlowWindows);
         RendererProfiler.Observe("Cache throttle due to preview pressure",
             throttle ? 1 : 0);
     }
