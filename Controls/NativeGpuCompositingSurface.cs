@@ -56,6 +56,9 @@ internal sealed class NativeGpuCompositingSurface : Control
     // audio deadlines behind are discarded without touching Avalonia.
     private int _latestAudioFrame = -1;
     private int _lastSubmittedAudioFrame = -1;
+    // Actual last native image queued for Avalonia, NOT the latest audio
+    // deadline and not a frame which was discarded before presentation.
+    private int _lastPresentedAudioFrame = -1;
     private long _lastSubmittedPlanEpoch = -1;
     private bool _ready;
     private bool _rendering;
@@ -96,6 +99,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         _plan = next;
         ++_planEpoch;
         _lastSubmittedAudioFrame = -1;
+        _lastPresentedAudioFrame = -1;
         // A paused old request must not retry after the current edit.
         CancelPendingStillTime();
         return true;
@@ -293,6 +297,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _busyCount = 0;
             _latestAudioFrame = -1;
             _lastSubmittedAudioFrame = -1;
+            _lastPresentedAudioFrame = -1;
             _lastSubmittedPlanEpoch = -1;
             _frames = 0;
             Ready?.Invoke("HLSL native GPU composition · " + plan.Layers.Count +
@@ -343,27 +348,37 @@ internal sealed class NativeGpuCompositingSurface : Control
         var frame = PreviewSchedulingPolicy.GpuFrame(timelineTime,
             _monitorSettings.FrameRate);
         if (audioDeadline)
-        {
-            // Stamp the audio clock even if native rendering is still
-            // working; an older completion can then be safely discarded.
+            // Stamp the audio clock even when native rendering is busy.
             _latestAudioFrame = frame;
-            if (PreviewSchedulingPolicy.DuplicateGpuDeadline(frame,
-                _lastSubmittedAudioFrame,
-                _lastSubmittedPlanEpoch == _planEpoch))
-            {
-                RendererProfiler.Observe("Native GPU duplicate deadline coalesced", 1);
-                return true; // Already rendering or presented this frame.
-            }
-        }
 
+        // The native timeout MUST run before duplicate coalescing. A stuck
+        // render for a repeatedly requested audio frame would otherwise
+        // return true forever, bypassing the five-second device watchdog.
         if (_rendering)
         {
-            // An unresponsive driver must not strand GPU-first playback on
-            // a permanently in-flight texture operation.
             if (_renderStarted != 0 &&
                 Stopwatch.GetElapsedTime(_renderStarted) > TimeSpan.FromSeconds(5))
                 Fail("Native GPU compositor stopped responding for 5 seconds.");
-            return false;
+            return false; // Not yet submitted to Avalonia.
+        }
+        if (audioDeadline && PreviewSchedulingPolicy.DuplicateGpuDeadline(
+                frame, _lastSubmittedAudioFrame,
+                _lastSubmittedPlanEpoch == _planEpoch))
+        {
+            // A matching completed submission is reusable, but a failed
+            // keyed-mutex import must not be hidden behind a duplicate hit.
+            var pending = _lastPresentedSlot >= 0
+                ? _pending[_lastPresentedSlot] : null;
+            if (pending is { IsFaulted: true } ||
+                pending is { IsCanceled: true } ||
+                _lastPresentedSlot >= 0 &&
+                _imported[_lastPresentedSlot]?.IsLost == true)
+            {
+                Fail("Avalonia lost a native GPU compositing texture.");
+                return false;
+            }
+            RendererProfiler.Observe("Native GPU duplicate deadline coalesced", 1);
+            return true; // Already queued for the viewer.
         }
         for (var count = 0; count < PoolSize; count++)
         {
@@ -440,6 +455,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         ++_stillRequestEpoch;
         _latestAudioFrame = -1;
         _lastSubmittedAudioFrame = -1;
+        _lastPresentedAudioFrame = -1;
         _latestStillTime = null;
         _lastStillTime = null;
         _stillRetry.Stop();
@@ -482,12 +498,15 @@ internal sealed class NativeGpuCompositingSurface : Control
             var staleGeneration =
                 ScrubDecoderSession.IsSupersededNativeFrame(
                     stillEpoch, _stillRequestEpoch);
+            // There is only ONE active native render. An audio deadline
+            // advancing does not create a newer completed texture. Dropping
+            // the only available output turns a slow 10-fps GPU into a
+            // ~3-fps viewer. Reject only if a newer image has actually
+            // already been submitted to Avalonia (e.g. future pipeline
+            // scheduling changes), otherwise present the best available.
             var staleDeadline = audioDeadline &&
                 PreviewSchedulingPolicy.DiscardLateGpuFrame(scheduledFrame,
-                    _latestAudioFrame,
-                    _lastGpuPresentationAt != 0 &&
-                    Stopwatch.GetElapsedTime(_lastGpuPresentationAt) <
-                        TimeSpan.FromMilliseconds(300));
+                    _latestAudioFrame, _lastPresentedAudioFrame);
             if (staleGeneration || staleDeadline)
             {
                 // A later pause/seek invalidates all old transport output;
@@ -523,6 +542,8 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _imported[slot]!, 1, 0);
             _lastPresentedSlot = slot;
             _lastGpuPresentationAt = Stopwatch.GetTimestamp();
+            if (audioDeadline)
+                _lastPresentedAudioFrame = scheduledFrame;
             FrameSubmitted?.Invoke(timelineTime, result.activeLayers,
                 ++_frames, currentPlan);
         }
@@ -641,6 +662,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         _lastGpuPresentationAt = 0;
         _latestAudioFrame = -1;
         _lastSubmittedAudioFrame = -1;
+        _lastPresentedAudioFrame = -1;
         _lastSubmittedPlanEpoch = -1;
         _rendering = false;
     }
