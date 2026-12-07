@@ -266,14 +266,21 @@ internal static class FfmpegMediaService
     public static Process StartVideo(string path, double seekSeconds, double durationSeconds,
         bool singleFrame, ClipEffects? effects = null,
         VideoDecodeBackend backend = VideoDecodeBackend.Software,
-        PreviewAnimation? animation = null, bool exactSource = false)
+        PreviewAnimation? animation = null, bool exactSource = false,
+        int? verifiedSourceFrames = null)
     {
         if (backend == VideoDecodeBackend.Direct3D11 && !OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("D3D11 video decoding requires Windows.");
 
         var info = NewProcess(FindTool("ffmpeg"));
-        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin" })
+        foreach (var arg in new[] { "-hide_banner", "-loglevel",
+            verifiedSourceFrames.HasValue ? "info" : "error", "-nostdin" })
             info.ArgumentList.Add(arg);
+        if (verifiedSourceFrames.HasValue)
+        {
+            info.ArgumentList.Add("-copyts");
+            info.ArgumentList.Add("-start_at_zero");
+        }
 
         if (backend == VideoDecodeBackend.Direct3D11)
         {
@@ -290,13 +297,20 @@ internal static class FfmpegMediaService
         foreach (var arg in new[] { "-ss", Format(seekSeconds), "-i", path, "-an", "-sn", "-dn" })
             info.ArgumentList.Add(arg);
 
+        if (verifiedSourceFrames.HasValue)
+        {
+            info.ArgumentList.Add("-map");
+            info.ArgumentList.Add("0:v:0");
+        }
+
         // D3D11 hardware frames need a transfer before software filters can
         // apply clip transforms, letterboxing and BGRA conversion. NV12 and
         // P010 cover ordinary 8-bit and 10-bit Windows hardware-decoded video.
         var download = backend == VideoDecodeBackend.Direct3D11 ?
             "hwdownload,format=nv12|p010le," : "";
-        var normalise = $"{download}{(exactSource ? "" : $"fps={PreviewFps},")}scale={PreviewWidth}:{PreviewHeight}:force_original_aspect_ratio=decrease," +
+        var normalise = $"{download}{(exactSource || verifiedSourceFrames.HasValue ? "" : $"fps={PreviewFps},")}scale={PreviewWidth}:{PreviewHeight}:force_original_aspect_ratio=decrease," +
                         $"pad={PreviewWidth}:{PreviewHeight}:(ow-iw)/2:(oh-ih)/2";
+        if (verifiedSourceFrames.HasValue) normalise += ",showinfo";
         var animatedVideo = animation is not null && animation.VideoKeyframes.Any(
             k => k.Property != ClipKeyframeProperty.VolumeDb);
         if ((effects is not null && effects.HasVideoTransform) || animatedVideo ||
@@ -377,7 +391,7 @@ internal static class FfmpegMediaService
             info.ArgumentList.Add("-vf");
             info.ArgumentList.Add(normalise);
         }
-        if (exactSource && !singleFrame)
+        if (verifiedSourceFrames.HasValue || exactSource && !singleFrame)
         {
             info.ArgumentList.Add("-fps_mode");
             info.ArgumentList.Add("passthrough");
@@ -386,10 +400,10 @@ internal static class FfmpegMediaService
         info.ArgumentList.Add("bgra");
         info.ArgumentList.Add("-f");
         info.ArgumentList.Add("rawvideo");
-        if (singleFrame)
+        if (verifiedSourceFrames.HasValue || singleFrame)
         {
             info.ArgumentList.Add("-frames:v");
-            info.ArgumentList.Add("1");
+            info.ArgumentList.Add((verifiedSourceFrames ?? 1).ToString(CultureInfo.InvariantCulture));
         }
         else
         {
@@ -483,6 +497,64 @@ internal static class FfmpegMediaService
             Kill(process);
             try { await stderr; }
             catch (IOException) { /* A canceled decoder may close its error pipe. */ }
+        }
+    }
+
+    // Probe real video samples, including files whose audio outlasts video.
+    internal static async Task<double?> ProbeVideoFrameTimeAsync(MediaAsset media,
+        double desired, CancellationToken cancellation)
+    {
+        if (media.IsStillImage) return 0;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        deadline.CancelAfter(TimeSpan.FromSeconds(12));
+        var token = deadline.Token;
+        async Task<JsonDocument> Probe(params string[] arguments)
+        {
+            var info = NewProcess(FindTool("ffprobe"));
+            foreach (var arg in new[] { "-v", "error", "-select_streams", "v:0", "-of", "json" })
+                info.ArgumentList.Add(arg);
+            foreach (var arg in arguments) info.ArgumentList.Add(arg);
+            info.ArgumentList.Add(media.FilePath);
+            using var child = ChildProcess.Start(info, "Video frame timestamp probe", token);
+            var read = child.Process.StandardOutput.ReadToEndAsync(token);
+            await child.WaitForSuccessAsync("Video frame timestamp probe failed", token);
+            return JsonDocument.Parse(await read);
+        }
+        string N(double t) => t.ToString("0.######", CultureInfo.InvariantCulture);
+        try
+        {
+            using var header = await Probe("-show_entries", "format=start_time:stream=start_time,duration");
+            var root = header.RootElement;
+            var origin = root.TryGetProperty("format", out var format) ? GetNumber(format, "start_time") : 0;
+            var target = Math.Max(0, desired);
+            if (root.TryGetProperty("streams", out var streams) && streams.GetArrayLength() > 0)
+            {
+                var stream = streams[0];
+                var duration = GetNumber(stream, "duration");
+                var start = GetNumber(stream, "start_time");
+                if (duration > 0) target = Math.Min(target, Math.Max(0, start - origin + duration));
+            }
+            foreach (var back in new[] { 2d, 30d, 120d })
+            {
+                var begin = Math.Max(origin, origin + target - back);
+                var end = origin + target + 2;
+                using var frames = await Probe("-read_intervals", N(begin) + "%" + N(end),
+                    "-show_frames", "-show_entries", "frame=best_effort_timestamp_time");
+                if (!frames.RootElement.TryGetProperty("frames", out var samples)) continue;
+                var times = samples.EnumerateArray().Select(frame =>
+                    double.TryParse(GetString(frame, "best_effort_timestamp_time"),
+                        NumberStyles.Float, CultureInfo.InvariantCulture, out var pts)
+                        ? pts - origin : double.NaN)
+                    .Where(t => double.IsFinite(t) && t >= -1e-6).OrderBy(t => t).ToArray();
+                var preceding = times.Where(t => t <= target + 1e-6).DefaultIfEmpty(double.NaN).Max();
+                if (double.IsFinite(preceding)) return Math.Max(0, preceding);
+                if (target < .01 && times.Length > 0) return Math.Max(0, times[0]);
+            }
+            return null;
+        }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+        {
+            throw new TimeoutException("Video frame timestamp probe timed out.");
         }
     }
 
