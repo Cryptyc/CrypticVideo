@@ -91,7 +91,7 @@ internal static class RenderingFidelityService
         var mse = totalSquared / (double)samples;
         var severePercent = 100d * severe / pixels;
         return new Difference(mean, Math.Sqrt(mse),
-            mse == 0 ? double.PositiveInfinity : 10 * Math.Log10(255d * 255d / mse),
+            mse == 0 ? 100d : 10 * Math.Log10(255d * 255d / mse),
             p95, max, severePercent,
             red / (double)pixels, green / (double)pixels, blue / (double)pixels,
             mean <= limits.MaxMeanAbsoluteError &&
@@ -386,7 +386,7 @@ internal static class RenderingFidelityService
                 if (diff is null) return;
                 lines.Add($"{f.Frame,6}   {name,-17} " +
                     $"{diff.MeanAbsoluteError,5:0.00} " +
-                    $"{(double.IsInfinity(diff.PsnrDb) ? "  inf" : diff.PsnrDb.ToString("0.0").PadLeft(5)),5} " +
+                    $"{diff.PsnrDb.ToString("0.0").PadLeft(5),5} " +
                     $"{diff.P95ChannelError,6} {diff.MaximumChannelError,5} " +
                     $"{diff.SeverePixelPercent,6:0.0}% " +
                     (diff.Passed ? "PASS" : "FAIL"));
