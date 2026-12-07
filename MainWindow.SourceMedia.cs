@@ -278,6 +278,7 @@ public partial class MainWindow
         if (string.IsNullOrWhiteSpace(path)) return;
         try
         {
+            var stamp = MediaSourceFileStamp.Capture(path);
             var replacement = await FfmpegMediaService.ProbeAsync(path);
             if (!ReferenceEquals(project, _project) || !project.Media.Contains(asset)) return;
             if (string.Equals(Path.GetFullPath(asset.FilePath), Path.GetFullPath(replacement.FilePath),
@@ -285,6 +286,7 @@ public partial class MainWindow
                 throw new InvalidOperationException("Choose a different source file.");
             string? Problem()
             {
+                if (!stamp.Matches(replacement.FilePath)) return "Replacement changed since inspection; choose it again.";
                 // Conservative: require the entire original source span, not just
                 // the active sequence, so prior trims and undo snapshots remain valid.
                 if (!MediaLibraryService.IsSuitableReplacement(asset, replacement, asset.DurationSeconds) ||

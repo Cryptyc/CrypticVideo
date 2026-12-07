@@ -797,13 +797,14 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(path)) return;
         try
         {
+            var stamp = MediaSourceFileStamp.Capture(path);
             var probed = await FfmpegMediaService.ProbeAsync(path);
+            if (!_project.Media.Contains(original) || !original.IsMissing || !stamp.Matches(probed.FilePath))
+                throw new InvalidOperationException("Source or destination changed during relink.");
             // Include every inactive sequence and multicam reference when
             // validating replacements; keep the original stable media ID,
             // bin, tags, rating and notes.
-            var longestUsed = _project.Sequences.SelectMany(s => s.Clips)
-                .Where(c => c.MediaId == original.Id)
-                .Select(c => c.SourceRange().Maximum).DefaultIfEmpty(0).Max();
+            var longestUsed = MediaLibraryService.RequiredSourceEnd(_project, original);
             if (!MediaLibraryService.IsSuitableReplacement(original,
                     probed, longestUsed))
                 throw new InvalidDataException(
@@ -819,6 +820,7 @@ public partial class MainWindow : Window
             _project.Media[index] = updated;
             _timelineMediaCache.Clear();
             _stillCache.Clear();
+            _sourceWindow?.Refresh();
             Timeline.Refresh();
             if (_mediaList is not null) _mediaList.SelectedItem = updated;
             QueueStillPreview();

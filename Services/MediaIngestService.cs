@@ -375,9 +375,7 @@ internal static class MediaIngestService
             problem="Streams or dimensions aren't compatible with existing clips.";
             return false;
         }
-        var usedEnd=project.Sequences.SelectMany(s=>s.Clips)
-            .Where(c=>c.MediaId==old.Id)
-            .Select(c=>c.SourceRange().Maximum).DefaultIfEmpty(0).Max();
+        var usedEnd=MediaLibraryService.RequiredSourceEnd(project,old);
         if(!SourceMediaSettings.IsValid(old.SourceSettings,candidate.DurationSeconds,
                 candidate.HasVideo,candidate.HasAudio,candidate.AudioChannelLayout) ||
            candidate.DurationSeconds+.025<usedEnd ||

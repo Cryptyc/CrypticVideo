@@ -793,12 +793,9 @@ public partial class MainWindow
             });
         var root = folders.FirstOrDefault()?.TryGetLocalPath();
         if (string.IsNullOrWhiteSpace(root)) return;
-        var required = project.Sequences.SelectMany(sequence => sequence.Clips)
-            .Where(clip => !string.IsNullOrEmpty(clip.MediaId))
-            .GroupBy(clip => clip.MediaId)
-            .ToDictionary(group => group.Key,
-                group => group.Max(clip => clip.SourceRange().Maximum),
-                StringComparer.Ordinal);
+        if (!ReferenceEquals(project, _project)) return;
+        var required = missing.ToDictionary(asset => asset.Id,
+            asset => MediaLibraryService.RequiredSourceEnd(project, asset), StringComparer.Ordinal);
         var cts = new CancellationTokenSource();
         _mediaOperationCancellation = cts;
         var (dialog, status, meter) = OpenMediaProgress("Search missing media", cts);
@@ -837,12 +834,19 @@ public partial class MainWindow
                 "with matching filenames and compatible streams. " +
                 "Relink them now? No source files will be moved or modified.",
                 "Relink", "Cancel");
+            cts.Token.ThrowIfCancellationRequested();
             if (answer != "Relink" || !ReferenceEquals(project, _project)) return;
             var updated = 0;
+            var changed = 0;
             foreach (var suggestion in suggestions)
             {
                 var existing = project.Media.FirstOrDefault(a => a.Id == suggestion.AssetId);
-                if (existing is null || !existing.IsMissing) continue;
+                if (existing is null || !existing.IsMissing ||
+                    !suggestion.Stamp.Matches(suggestion.Probe.FilePath) ||
+                    MediaLibraryService.HasConflictingPath(project, existing, suggestion.Path) ||
+                    !MediaLibraryService.IsSuitableReplacement(existing, suggestion.Probe,
+                        MediaLibraryService.RequiredSourceEnd(project, existing), strictDuration: true))
+                { changed++; continue; }
                 var i = project.Media.IndexOf(existing);
                 project.Media[i] =
                     MediaLibraryService.WithRelinkedFile(existing, suggestion.Probe);
@@ -855,7 +859,8 @@ public partial class MainWindow
                 QueueStillPreview();
             }
             SetStatus($"Relinked {updated}/{missing.Length} missing sources. " +
-                "Unmatched or ambiguous files remain offline.");
+                "Unmatched or ambiguous files remain offline." +
+                (changed > 0 ? $" {changed} candidate(s) changed or were no longer compatible at commit." : ""));
         }
         catch (OperationCanceledException)
         {

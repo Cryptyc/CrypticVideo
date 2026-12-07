@@ -220,7 +220,7 @@ public partial class MainWindow
                     includeVideo.IsChecked==true,includeAudio.IsChecked==true);
                 var changed=0;var skipped=0;var errors=new List<string>();
                 var ready=new List<(MediaAsset Existing, MediaAsset Probe,
-                    string Source, string Output)>();
+                    string Source, string Output, MediaSourceFileStamp Stamp)>();
                 try
                 {
                 for(var i=0;i<selected.Length;i++)
@@ -249,7 +249,9 @@ public partial class MainWindow
                         });
                         var output=await MediaIngestService.ConformAsync(current,
                             folder,options,progressForFile,token);
+                        var stamp=MediaSourceFileStamp.Capture(output);
                         var probed=await FfmpegMediaService.ProbeAsync(output,token);
+                        if(!stamp.Matches(probed.FilePath)) throw new IOException("Conformed output changed while probing.");
                         if(!MediaIngestService.Compatible(originProject,current,
                             probed,out var reason))
                         {
@@ -258,7 +260,7 @@ public partial class MainWindow
                             catch(IOException) { } catch(UnauthorizedAccessException) { }
                             continue;
                         }
-                        ready.Add((current,probed,source,output));
+                        ready.Add((current,probed,source,output,stamp));
                     }
                     catch(OperationCanceledException){throw;}
                     catch(Exception ex)
@@ -294,6 +296,11 @@ public partial class MainWindow
                             "conformed file remains on disk but wasn't activated.");
                         continue;
                     }
+                    if(!item.Stamp.Matches(item.Probe.FilePath) ||
+                        MediaLibraryService.HasConflictingPath(originProject,item.Existing,item.Probe.FilePath))
+                    { errors.Add(item.Existing.Name+": destination changed or is already imported."); continue; }
+                    if(!MediaIngestService.Compatible(originProject,item.Existing,item.Probe,out var latestProblem))
+                    { errors.Add(item.Existing.Name+": "+latestProblem); continue; }
                     if(changed==0) PausePlayback();
                     var active=MediaIngestService.WithActivePath(item.Existing,
                         item.Probe,item.Source,item.Output);
@@ -332,7 +339,13 @@ public partial class MainWindow
                         continue;
                     try
                     {
+                        var stamp=MediaSourceFileStamp.Capture(target);
                         var probe=await FfmpegMediaService.ProbeAsync(target,token);
+                        token.ThrowIfCancellationRequested();
+                        if(!ReferenceEquals(originProject,_project) || !originProject.Media.Contains(current) ||
+                            !stamp.Matches(probe.FilePath) ||
+                            MediaLibraryService.HasConflictingPath(originProject,current,probe.FilePath))
+                        { errors.Add(current.Name+": source or destination changed while probing."); continue; }
                         if(!MediaIngestService.Compatible(originProject,current,
                             probe,out var problem))
                         {

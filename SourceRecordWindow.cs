@@ -276,11 +276,13 @@ internal sealed class SourceRecordWindow : Window
         try
         {
             var id = preferred?.Id ?? (_source.SelectedItem as MediaAsset)?.Id;
-            var sources = project.Media.Where(m =>
-                (m.HasVideo || m.HasAudio) && !m.IsMissing).ToArray();
+            // Offline sources retain their annotations and remain explicitly
+            // selectable. Never substitute unrelated footage for a requested ID.
+            var sources = project.Media.Where(m => m.HasVideo || m.HasAudio).ToArray();
             _source.ItemsSource = sources;
-            _source.SelectedItem = sources.FirstOrDefault(m => m.Id == id) ??
-                sources.FirstOrDefault();
+            _source.SelectedItem = id is null
+                ? sources.FirstOrDefault(m => !m.IsMissing) ?? sources.FirstOrDefault()
+                : sources.FirstOrDefault(m => m.Id == id);
             RefreshTrackList(project);
             if (_sequenceId != project.ActiveSequenceId || preferred is not null)
             {
@@ -290,9 +292,15 @@ internal sealed class SourceRecordWindow : Window
             }
             if (_source.SelectedItem is MediaAsset source)
             {
+                _seek.Value = 0;
                 _seek.Maximum = Math.Max(.001, source.DurationSeconds - .001);
                 _sourceIn.Text = SourceMark(0);
                 _sourceOut.Text = SourceMark(Math.Min(5, source.DurationSeconds));
+            }
+            else
+            {
+                _sourceIn.Text = _sourceOut.Text = "";
+                _feedback.Text = "Requested source is not in this project; select a source explicitly.";
             }
         }
         finally { _updating = false; }
@@ -410,9 +418,11 @@ internal sealed class SourceRecordWindow : Window
             $"{media.Name}   {Format(_seek.Value)} / {Format(media.DurationSeconds)}";
         _image.IsVisible = false;
         _frameStatus.Text = "Loading source frame…";
-        if (media is null || !media.HasVideo)
+        if (media is null || media.IsMissing || !media.HasVideo)
         {
-            _frameStatus.Text = "No video source available.";
+            _frameStatus.Text = media?.IsMissing == true
+                ? "Source offline — markers and subclips remain editable; relink to preview or insert."
+                : "No video source available.";
             _sourceScrub?.Complete();
             _decode?.Cancel();
             return;
@@ -661,6 +671,8 @@ internal sealed class SourceRecordWindow : Window
         try
         {
             var current = _project();
+            if (!current.Media.Contains(media) || media.IsMissing)
+                throw new InvalidOperationException("Source is offline or changed; refresh and relink before placing media.");
             if (_sequenceId != current.ActiveSequenceId)
                 throw new InvalidOperationException("Sequence changed; refresh the source monitor before placing media.");
             var index = current.Tracks.FindIndex(t => t.Id == track.Id && t.Targeted);

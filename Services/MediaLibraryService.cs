@@ -9,7 +9,7 @@ internal sealed record MediaFingerprint(
     string Id, string FilePath, string Sha256, long Size, long LastWriteTicks);
 internal sealed record MediaLibraryProgress(int Completed, int Total, string Detail);
 internal sealed record MediaRelinkSuggestion(string AssetId, string Path,
-    MediaAsset Probe);
+    MediaAsset Probe, MediaSourceFileStamp Stamp);
 
 /// <summary>Queries over project-owned media metadata. Saved smart collections
 /// reuse the exact same matcher as the free-text Media Bin search.</summary>
@@ -285,12 +285,13 @@ internal static class MediaLibraryService
                 token.ThrowIfCancellationRequested();
                 try
                 {
+                    var stamp = MediaSourceFileStamp.Capture(path);
                     var probe = await FfmpegMediaService.ProbeAsync(path, token);
-                    if (!IsSuitableReplacement(source, probe,
+                    if (!stamp.Matches(probe.FilePath) || !IsSuitableReplacement(source, probe,
                             maxSourceEnd.GetValueOrDefault(source.Id),
                             strictDuration: true))
                         continue;
-                    valid.Add(new MediaRelinkSuggestion(source.Id, path, probe));
+                    valid.Add(new MediaRelinkSuggestion(source.Id, path, probe, stamp));
                 }
                 catch (Exception ex) when (ex is IOException or InvalidDataException
                     or InvalidOperationException or UnauthorizedAccessException) { }
@@ -302,6 +303,24 @@ internal static class MediaLibraryService
             "Relink search complete"));
         return suggestions;
     }
+
+    /// <summary>Current bounds across every sequence. Preserve the full old
+    /// span for alternate multicam angles even when not currently cut in.</summary>
+    public static double RequiredSourceEnd(EditorProject project, MediaAsset asset)
+    {
+        var end = project.Sequences.SelectMany(s => s.Clips)
+            .Where(c => c.MediaId == asset.Id)
+            .Select(c => c.SourceRange().Maximum).DefaultIfEmpty(0).Max();
+        end = Math.Max(end, asset.SourceSettings.RequiredEnd);
+        if (project.Sequences.Any(s => s.MulticamGroups.Any(g =>
+            g.AudioMediaId == asset.Id || g.Angles.Any(a => a.MediaId == asset.Id))))
+            end = Math.Max(end, asset.DurationSeconds);
+        return end;
+    }
+
+    public static bool HasConflictingPath(EditorProject project, MediaAsset asset, string path) =>
+        project.Media.Any(m => m.Id != asset.Id &&
+            string.Equals(Path.GetFullPath(m.FilePath), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase));
 
     public static bool IsSuitableReplacement(MediaAsset original, MediaAsset probe,
         double requiredEnd, bool strictDuration = false)

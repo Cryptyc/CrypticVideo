@@ -13,6 +13,7 @@ internal static partial class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
     public const int CurrentVersion = 23;
+    internal const long MaximumProjectBytes = 32L * 1024 * 1024;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -193,7 +194,14 @@ internal static partial class ProjectFileService
         try
         {
             var json = JsonSerializer.Serialize(project, JsonOptions);
+            // Refuse oversized snapshots before touching existing recovery copies
+            // or replacing the previously readable document. Count UTF-8 bytes,
+            // not characters; check the actual on-disk size as well.
+            if (System.Text.Encoding.UTF8.GetByteCount(json) > MaximumProjectBytes)
+                throw new InvalidDataException("Project exceeds the supported 32 MB limit; previous save retained. Reduce source annotations or split the project.");
             await AtomicFile.WriteFlushedAsync(temporary, json, token);
+            if (new FileInfo(temporary).Length > MaximumProjectBytes)
+                throw new InvalidDataException("Project exceeds the supported 32 MB limit; previous save retained.");
             token.ThrowIfCancellationRequested();
             // Rotate only fully readable project snapshots. A failed save
             // never changes the previous target, nor its recovery versions.
@@ -223,7 +231,7 @@ internal static partial class ProjectFileService
     {
         var info = new FileInfo(path);
         if (!info.Exists) throw new FileNotFoundException("The project file was not found.", path);
-        if (info.Length > 32 * 1024 * 1024)
+        if (info.Length > MaximumProjectBytes)
             throw new InvalidDataException("Project file is unexpectedly large (maximum 32 MB).");
 
         var json = await File.ReadAllTextAsync(path, token);
