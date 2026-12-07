@@ -1694,6 +1694,30 @@ if (args.Length > 0 && args[0] == "--scrub-smoke")
     }
 }
 
+// Optional real FFV1 cache-worker integration (never executed in CI).
+// Existing deterministic Phase 0 media recommended.
+// Usage: --cache-worker-smoke <source.mp4>
+if (args.Length > 0 && args[0] == "--cache-worker-smoke")
+{
+    if (args.Length != 2 || !File.Exists(args[1]))
+    {
+        Console.Error.WriteLine("Usage: --cache-worker-smoke <source.mp4>");
+        Environment.ExitCode = 2;
+        return;
+    }
+    try
+    {
+        await CrypticVideo.Tests.PreviewCacheWorkerIntegration.RunAsync(
+            Path.GetFullPath(args[1]));
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine(
+            "FAIL real FFV1 background cache worker: " + ex);
+        Environment.ExitCode = 1;
+    }
+}
+
 // Opt-in measurable before/after scrub benchmark, rather than a synthetic
 // timer or an invented FPS gain. Each baseline seek opens FFmpeg once;
 // the reuse path requests three frames from a single decoder session.
