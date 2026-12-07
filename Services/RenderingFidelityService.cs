@@ -46,7 +46,12 @@ internal static class RenderingFidelityService
         string OutputFormat, string GpuStatus, string? GpuError,
         bool SoftwarePassed, bool NativeAttempted, bool NativeCompared, bool NativePassed,
         int RequestedFrames, IReadOnlyList<FrameResult> Frames,
-        string? Warning);
+        string? Warning)
+    {
+        // Hash the actual FFmpeg executable to identify codec/filter
+        // changes across machines without disclosing local file paths.
+        public string FfmpegSha256 { get; init; } = "";
+    }
 
     internal static Difference Compare(
         ReadOnlySpan<byte> reference, ReadOnlySpan<byte> actual, Limits limits)
@@ -298,6 +303,9 @@ internal static class RenderingFidelityService
         var fingerprint = Fingerprint(TimelineRenderService.BuildFilterGraph(
             firstSlice, export, includeAudio: false));
         var mediaFingerprint = MediaFingerprint(snapshot);
+        using var ffmpegBinary = File.OpenRead(FfmpegMediaService.FindTool("ffmpeg"));
+        var ffmpegSha256 = Convert.ToHexString(
+            SHA256.HashData(ffmpegBinary)).ToLowerInvariant();
         var results = new List<FrameResult>(frames.Count);
         string? gpuError = null;
         var gpuAttempted = false;
@@ -379,7 +387,8 @@ internal static class RenderingFidelityService
             "Export reference is the exact production VIDEO FILTER GRAPH " +
             "captured before encoding, not a decoded H.264 delivery file. " +
             "Native comparison is opt-in, uses a separate diagnostic GPU " +
-            "compositor and does not establish HDR or encoded-delivery parity.");
+            "compositor and does not establish HDR or encoded-delivery parity.")
+        { FfmpegSha256 = ffmpegSha256 };
     }
 
     /// <summary>Only a real native attempt can blacklist a revision. An
@@ -405,6 +414,7 @@ internal static class RenderingFidelityService
             "Format: " + report.OutputFormat,
             "Graph SHA-256: " + report.GraphSha256,
             "Media fingerprint: " + report.MediaFingerprint,
+            "FFmpeg binary SHA-256: " + report.FfmpegSha256,
             "Thresholds (MAE / P95 / >30 channel delta pixels):",
             $"  Preview: {Limits.Software.MaxMeanAbsoluteError:0.0} / " +
                 $"{Limits.Software.MaxP95ChannelError:0} / " +
