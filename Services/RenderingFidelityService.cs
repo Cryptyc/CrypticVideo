@@ -114,29 +114,42 @@ internal static class RenderingFidelityService
             (long)Math.Ceiling(sequence.DurationSeconds * fps - 1e-7) - 1);
         var first = Math.Clamp(SequenceTimecode.FrameAt(start,
             sequence.FrameRate), 0, last);
-        var candidates = new SortedSet<long> { first };
-        // Consecutive/nearby frames detect decode alignment, animation and
-        // temporal errors that a single still-frame comparison would miss.
-        foreach (var delta in new[] { 1L, 2L, 6L, 15L, 30L, 45L })
-            if (first + delta <= last) candidates.Add(first + delta);
-        // Add at least one transition/fade midpoint when relevant and near
-        // the requested area, so this is not only a static-frame validator.
+        var ordered = new List<long>(samples);
+        void Add(long frame)
+        {
+            if (ordered.Count < samples && frame >= first && frame <= last &&
+                !ordered.Contains(frame))
+                ordered.Add(frame);
+        }
+        Add(first);
+        // Prefer actual fade/transition moments before generic intervals.
+        // Otherwise a five-frame run sampling the first 15 frames can
+        // completely miss a wipe, dissolve or fade beginning at +0.8s.
+        var transitions = new SortedSet<long>();
         foreach (var clip in sequence.Clips.Where(c => !c.IsAudio))
         {
-            foreach (var at in new[]
+            if (clip.VideoFadeIn > 0)
             {
-                clip.Start + clip.VideoFadeIn * .5,
-                clip.Start + clip.Duration - clip.VideoFadeOut * .5
-            })
+                var at = clip.Start + clip.VideoFadeIn * .5;
+                if (at >= start && at <= start + 2)
+                    transitions.Add(SequenceTimecode.FrameAt(at,
+                        sequence.FrameRate));
+            }
+            if (clip.VideoFadeOut > 0)
             {
-                if (at >= start && at <= start + 2 &&
-                    at < sequence.DurationSeconds &&
-                    (clip.VideoFadeIn > 0 || clip.VideoFadeOut > 0))
-                    candidates.Add(Math.Clamp(SequenceTimecode.FrameAt(at,
-                        sequence.FrameRate), 0, last));
+                var at = clip.Start + clip.Duration -
+                    clip.VideoFadeOut * .5;
+                if (at >= start && at <= start + 2)
+                    transitions.Add(SequenceTimecode.FrameAt(at,
+                        sequence.FrameRate));
             }
         }
-        return candidates.Take(samples).ToArray();
+        foreach (var frame in transitions) Add(frame);
+        // Consecutive frames detect PTS misalignment and keyframe curves;
+        // spaced frames detect temporal flicker and persistent colour casts.
+        foreach (var delta in new[] { 1L, 2L, 6L, 15L, 30L, 45L })
+            Add(first + delta);
+        return ordered.OrderBy(x => x).ToArray();
     }
 
     private static string Fingerprint(string value) =>
@@ -207,6 +220,10 @@ internal static class RenderingFidelityService
                 throw new InvalidOperationException(reference
                     ? "Export reference produced an incomplete BGRA frame."
                     : "Software preview produced an incomplete BGRA frame.");
+            }
+            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+            {
+                throw new TimeoutException("Parity frame render exceeded 45 seconds.");
             }
             await process.WaitForExitAsync(timeout.Token);
             if (process.ExitCode != 0)
