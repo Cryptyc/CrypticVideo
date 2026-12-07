@@ -13,6 +13,10 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <wrl/client.h>
+#include <wincodec.h>
+#include <algorithm>
+#include <cstdint>
+#include <string>
 #include <cstdio>
 #include <cwchar>
 #include <vector>
@@ -41,6 +45,69 @@ __declspec(dllimport) const wchar_t* __cdecl cv_composite_error(
 __declspec(dllimport) int __cdecl cv_composite_surface_count(void*) noexcept;
 __declspec(dllimport) void __cdecl cv_composite_close(void*) noexcept;
 }
+// A known four-quadrant image makes the diagnostic test sensitive to
+// BGRA channel order, vertical flipping, row pitch and shader sampling.
+// Generate the pattern locally with WIC so the test has no external assets.
+static bool WriteParityPattern(const std::wstring& path) {
+    const HRESULT init=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+    if(FAILED(init) &&init!=RPC_E_CHANGED_MODE)return false;
+    const auto run=[&]()->bool {
+        ComPtr<IWICImagingFactory> factory;
+        if(FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,
+            CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))))return false;
+        ComPtr<IWICStream> stream;
+        if(FAILED(factory->CreateStream(&stream)) ||
+            FAILED(stream->InitializeFromFilename(path.c_str(),GENERIC_WRITE)))
+            return false;
+        ComPtr<IWICBitmapEncoder> encoder;
+        if(FAILED(factory->CreateEncoder(GUID_ContainerFormatPng,
+            nullptr,&encoder)) ||
+            FAILED(encoder->Initialize(stream.Get(),WICBitmapEncoderNoCache)))
+            return false;
+        ComPtr<IWICBitmapFrameEncode> frame;
+        ComPtr<IPropertyBag2> options;
+        if(FAILED(encoder->CreateNewFrame(&frame,&options)) ||
+            FAILED(frame->Initialize(options.Get())) ||
+            FAILED(frame->SetSize(960,540)))return false;
+        WICPixelFormatGUID format=GUID_WICPixelFormat32bppBGRA;
+        if(FAILED(frame->SetPixelFormat(&format)) ||
+            format!=GUID_WICPixelFormat32bppBGRA)return false;
+        std::vector<uint8_t> pixels(960u*540u*4u);
+        for(int y=0;y<540;y++) {
+            for(int x=0;x<960;x++) {
+                const size_t pos=(static_cast<size_t>(y)*960+x)*4;
+                const bool right=x>=480,bottom=y>=270;
+                pixels[pos+0]=bottom&&!right?255:0; // BLUE in bottom left
+                pixels[pos+1]=right?255:0;           // GREEN on right
+                pixels[pos+2]=!right||bottom?255:0; // RED top left/yellow bottom right
+                pixels[pos+3]=255;
+            }
+        }
+        return SUCCEEDED(frame->WritePixels(540,960*4,
+            static_cast<UINT>(pixels.size()),pixels.data())) &&
+            SUCCEEDED(frame->Commit()) &&
+            SUCCEEDED(encoder->Commit());
+    };
+    const bool success=run();
+    if(SUCCEEDED(init))CoUninitialize();
+    return success;
+}
+
+static bool PatternPixelsMatch(const std::vector<unsigned char>& pixels) {
+    if(pixels.size()!=960u*540u*4u)return false;
+    const auto check=[&](int x,int y,int b,int g,int r)->bool {
+        const size_t p=(static_cast<size_t>(y)*960+x)*4;
+        return std::abs(static_cast<int>(pixels[p+0])-b)<=4 &&
+            std::abs(static_cast<int>(pixels[p+1])-g)<=4 &&
+            std::abs(static_cast<int>(pixels[p+2])-r)<=4 &&
+            pixels[p+3]==255;
+    };
+    // Quarter centres are far from WIC scaler/filter edge interpolation.
+    return check(240,135,0,0,255) && check(720,135,0,255,0) &&
+        check(240,405,255,0,255) && check(720,405,0,255,255) &&
+        check(480,135,0,255,0) && check(240,270,255,0,255);
+}
+
 int wmain(int argc, wchar_t** argv) {
     if(argc<2 || argc>3) {
         std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4]\n",stderr);
