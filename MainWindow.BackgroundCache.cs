@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Avalonia.Threading;
+using CrypticVideo.Models;
 using CrypticVideo.Services;
 
 namespace CrypticVideo;
@@ -14,16 +15,24 @@ public partial class MainWindow
     private readonly PreviewRenderPressure _cachePlaybackPressure = new();
     private double _cacheLastSeekSeconds = double.NaN;
     private readonly PreviewNavigationPredictor _cacheNavigation = new();
+    private EditorProject? _cacheNavigationProject;
     private string? _cacheNavigationSequenceId;
+    private SequenceFrameRate? _cacheNavigationFrameRate;
     private int _cacheLastPresented = 0;
     private int _cacheLastDropped = 0;
 
     private void EnsureCachePredictionSequence()
     {
-        if (string.Equals(_cacheNavigationSequenceId,
-                _project.ActiveSequenceId, StringComparison.Ordinal)) return;
+        var rate = _project.SequenceSettings.FrameRate;
+        if (ReferenceEquals(_cacheNavigationProject, _project) &&
+            string.Equals(_cacheNavigationSequenceId,
+                _project.ActiveSequenceId, StringComparison.Ordinal) &&
+            Equals(_cacheNavigationFrameRate, rate)) return;
+        _cacheNavigationProject = _project;
         _cacheNavigationSequenceId = _project.ActiveSequenceId;
+        _cacheNavigationFrameRate = rate;
         _cacheNavigation.Reset();
+        _lastCachePlaybackTile = -1;
         _cacheLastSeekSeconds = double.NaN;
         _rapidCacheSeekCount = 0;
         _lastCacheGestureTicks = 0;
