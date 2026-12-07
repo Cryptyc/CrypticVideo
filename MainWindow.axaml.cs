@@ -87,6 +87,12 @@ public partial class MainWindow : Window
     private int _seekBurstEndFrame = -1;
     private long _seekBurstRevision = -1;
     private int _seekBurstProxyRevision = -1;
+    // PR 4: one live demand-driven FFmpeg decoder per scrub window. Its
+    // target may change repeatedly without relaunching the filter graph.
+    private ScrubDecoderSession? _scrubDecoderSession;
+    private int _previousScrubFrame = -1;
+    private long _previousScrubRevision = -1;
+    private int _previousScrubProxyRevision = -1;
     private int _lastPlaybackUiFrame = -1;
     private int _activePlaybackGeneration = -1;
     // A playback generation renders an immutable clip/effect graph. Its
@@ -2356,6 +2362,12 @@ public partial class MainWindow : Window
             var frameTime = SequenceTimecode.SecondsAt(frame,
                 _project.SequenceSettings.FrameRate);
             var proxyRevision = _proxies.Revision;
+            var previousScrubFrame = _previousScrubRevision == revision &&
+                _previousScrubProxyRevision == proxyRevision
+                ? _previousScrubFrame : -1;
+            _previousScrubFrame = frame;
+            _previousScrubRevision = revision;
+            _previousScrubProxyRevision = proxyRevision;
             ScheduleHighFidelityStill(frame, frameTime, revision);
             var covered = _seekBurstActive &&
                 _seekCancellation is { IsCancellationRequested: false } &&
@@ -2366,17 +2378,30 @@ public partial class MainWindow : Window
 
             if (_stillCache.TryGet(revision, frame, proxyRevision, out var cached))
             {
-                if (!covered)
+                // A cached backward frame can be displayed instantly even
+                // while the forward decoder stays hot. If the cursor moves
+                // ahead again, the session resumes from the same process.
+                if (covered)
+                    _scrubDecoderSession?.TryRetarget(frame);
+                else
+                {
+                    _scrubDecoderSession?.Complete();
                     _seekCancellation?.Cancel();
+                }
                 DisplayFrame(new PreviewFrame(-1, cached, frameTime));
                 return;
             }
 
-            // One FFmpeg seek is already decoding this range. Keep it
-            // alive when the user advances a frame or two instead of
-            // killing it and launching another process on each step.
-            if (covered) return;
+            // A live FFmpeg process can satisfy the newest target even if
+            // it has not decoded that frame yet. Retarget without
+            // starting another process or queueing stale presentation.
+            if (covered && _scrubDecoderSession?.TryRetarget(frame) == true)
+            {
+                RendererProfiler.Observe("Paused scrub decoder reused", 1);
+                return;
+            }
 
+            _scrubDecoderSession?.Complete();
             _seekCancellation?.Cancel();
             _seekBurstActive = false;
             var sequence = CapturePreviewSequence();
@@ -2392,31 +2417,28 @@ public partial class MainWindow : Window
                 return;
             }
 
-            // A reusable seek-decoder session progressively warms the next
-            // fraction of a second. A nearby second seek attaches to the
-            // same active process rather than relaunching a new FFmpeg graph.
-            // Bound the prefetch size by complexity and memory pressure.
-            var warmWindow = TimelinePreviewGraph.VideoWindowSeconds(
-                sequence, frame / (double)_project.FrameRate);
-            var maxFramesToWarm = Math.Min(
-                AdaptivePreviewPolicy.PrefetchFrames(sequence,
-                    frame / (double)_project.FrameRate, _previewResolutionMode),
-                Math.Max(1, (int)Math.Ceiling(warmWindow * _project.FrameRate)));
-            var remainingFrames = Math.Max(1, (int)Math.Ceiling(
-                (sequence.DurationSeconds - frame / (double)_project.FrameRate) *
-                _project.FrameRate - .0001));
-            var framesToWarm = Math.Min(maxFramesToWarm, remainingFrames);
-            // Keep the full adaptive prefetch: frame stepping relies on it.
-            // The full-resolution refiner waits 220 ms for the cursor to
-            // settle and then takes the decoder slot after this burst.
+            // Demand-driven process reuse: a bounded FFmpeg window follows
+            // the current direction. Reverse seeks include a small prior
+            // frame region; forward scrubs retain an ahead window. Neither
+            // path eagerly decodes all frames. Idle reads backpressure.
+            var prefetch = AdaptivePreviewPolicy.PrefetchFrames(
+                sequence, frameTime, _previewResolutionMode);
+            var lastPlayable = Math.Max(frame, (int)Math.Min(
+                int.MaxValue, Math.Ceiling(
+                    sequence.DurationSeconds * sequence.FramesPerSecond - 1e-7) - 1));
+            var window = ScrubDecoderSession.Plan(frame,
+                previousScrubFrame, lastPlayable, prefetch,
+                AdaptivePreviewPolicy.HighMemoryPressure());
+            var session = new ScrubDecoderSession(window, frame);
             var cancellation = new CancellationTokenSource();
             _seekCancellation = cancellation;
+            _scrubDecoderSession = session;
             _seekBurstActive = true;
-            _seekBurstStartFrame = frame;
-            _seekBurstEndFrame = frame + framesToWarm - 1;
+            _seekBurstStartFrame = window.FirstFrame;
+            _seekBurstEndFrame = window.LastFrame;
             _seekBurstRevision = revision;
             _seekBurstProxyRevision = proxyRevision;
-            _ = WarmCompositeStillsAsync(sequence, frame, framesToWarm,
+            _ = WarmCompositeStillsAsync(sequence, session,
                 revision, proxyRevision, cancellation);
         }
         catch (Exception ex)
@@ -2433,7 +2455,7 @@ public partial class MainWindow : Window
     }
 
     private async Task WarmCompositeStillsAsync(RenderSequence sequence,
-        int firstFrame, int frameCount, long revision, int proxyRevision,
+        ScrubDecoderSession session, long revision, int proxyRevision,
         CancellationTokenSource cancellation)
     {
         var token = cancellation.Token;
@@ -2441,16 +2463,18 @@ public partial class MainWindow : Window
         {
             // Wait for the seek gesture to settle, but do not postpone
             // the first frame until all ten frames have decoded.
-            await Task.Delay(55, token);
-            var start = firstFrame / (double)sequence.FramesPerSecond;
+            await Task.Delay(20, token);
+            var start = SequenceTimecode.SecondsAt(
+                session.FirstFrame, sequence.FrameRate);
+            var count = session.LastFrame - session.FirstFrame + 1;
             await _stillDecodeGate.WaitAsync(token);
             try
             {
             token.ThrowIfCancellationRequested();
             await Task.Run(() => FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(
-                sequence, start, frameCount, _decodeMode, async (offset, pixels) =>
+                sequence, start, count, _decodeMode, async (offset, pixels) =>
                 {
-                    var frameNumber = firstFrame + offset;
+                    var frameNumber = session.FirstFrame + offset;
                     await Dispatcher.UIThread.InvokeAsync(() =>
                     {
                         if (_closing || !PreviewFrameConsistency.AcceptStill(
@@ -2465,7 +2489,8 @@ public partial class MainWindow : Window
                             DisplayFrame(new PreviewFrame(-1, pixels,
                                 frameNumber / (double)_project.FrameRate));
                     }).GetTask();
-                }, token, _renderCache, _previewResolutionMode), token);
+                }, token, _renderCache, _previewResolutionMode,
+                session.BeforeReadAsync, session.ShouldRetain), token);
             }
             finally { _stillDecodeGate.Release(); }
         }
@@ -2484,12 +2509,14 @@ public partial class MainWindow : Window
         }
         finally
         {
+            session.Complete();
             Dispatcher.UIThread.Post(() =>
             {
                 if (ReferenceEquals(_seekCancellation, cancellation))
                 {
                     _seekBurstActive = false;
                     _seekCancellation = null;
+                    _scrubDecoderSession = null;
                 }
                 // A completed burst no longer owns a native process or
                 // cancellation registration. Dispose each CTS even when
