@@ -12,7 +12,9 @@
 param(
     [string]$MediaDirectory = (Join-Path $PSScriptRoot '..\benchmark-media'),
     [string]$FfmpegDirectory = '',
-    [switch]$GenerateMedia
+    [switch]$GenerateMedia,
+    [switch]$Benchmark,
+    [string]$BenchmarkReport = (Join-Path $PSScriptRoot '..\benchmark-reports\scrub-pr4-comparison.json')
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -59,6 +61,16 @@ try {
         throw "FFmpeg scrub decoder reuse smoke failed (exit $LASTEXITCODE)."
     }
     Write-Host 'Decoder reuse smoke succeeded.' -ForegroundColor Green
+    if ($Benchmark) {
+        $report = [System.IO.Path]::GetFullPath($BenchmarkReport)
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $report) | Out-Null
+        Write-Host 'Running actual baseline-versus-reuse FFmpeg timing and allocation matrix...'
+        & dotnet run -c Debug --project $project -- --scrub-bench $source $report
+        if ($LASTEXITCODE -ne 0) {
+            throw "Scrub benchmark failed; inspect $report for scenario errors."
+        }
+        Write-Host "Comparison report: $report" -ForegroundColor Green
+    }
 }
 finally {
     $env:CRYPTICVIDEO_FFMPEG_DIR = $prior
