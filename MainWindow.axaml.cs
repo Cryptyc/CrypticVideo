@@ -1197,7 +1197,8 @@ public partial class MainWindow : Window
 
     private void UpdateTimelineViewport()
     {
-        Timeline.SetViewport(TimelineScroll.Offset.X, TimelineScroll.Viewport.Width);
+        Timeline.SetViewport(TimelineScroll.Offset.X, TimelineScroll.Viewport.Width,
+            TimelineScroll.Offset.Y, TimelineScroll.Viewport.Height);
     }
 
     private void DockAll()
