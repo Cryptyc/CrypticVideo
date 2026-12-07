@@ -383,9 +383,26 @@ public sealed class TimelineClip
     public string MediaId { get; init; } = "";
     /// <summary>A sequence reference is independent of MediaId and Title.</summary>
     public string? SourceSequenceId { get; init; }
-    public int TrackIndex { get; set; }
-    public double Start { get; set; }
-    public double Duration { get; set; }
+    // Only index-relevant edits notify the active sequence's spatial index.
+    // Source/effect changes remain live on the original clip objects.
+    internal event Action<TimelineClip, bool>? TimelineIndexChanged;
+    private int _trackIndex;
+    private double _start, _duration;
+    public int TrackIndex
+    {
+        get => _trackIndex;
+        set { if (_trackIndex == value) return; _trackIndex = value; TimelineIndexChanged?.Invoke(this, false); }
+    }
+    public double Start
+    {
+        get => _start;
+        set { if (_start.Equals(value)) return; _start = value; TimelineIndexChanged?.Invoke(this, false); }
+    }
+    public double Duration
+    {
+        get => _duration;
+        set { if (_duration.Equals(value)) return; _duration = value; TimelineIndexChanged?.Invoke(this, false); }
+    }
     public double SourceIn { get; set; }
     public ClipTimeRemap TimeRemap { get; set; } = new();
     public double SourceAt(double clipSeconds) =>
@@ -428,7 +445,12 @@ public sealed class TimelineClip
     /// playing a second time. This persists even if the audio clip moves
     /// or is deleted.</summary>
     public bool SuppressEmbeddedAudio { get; set; }
-    public string LinkGroupId { get; set; } = "";
+    private string _linkGroupId = "";
+    public string LinkGroupId
+    {
+        get => _linkGroupId;
+        set { if (_linkGroupId == value) return; _linkGroupId = value; TimelineIndexChanged?.Invoke(this, true); }
+    }
     public string MulticamGroupId { get; set; } = "";
     public string MulticamAngleId { get; set; } = "";
     public TitleGraphic? Title { get; set; }
