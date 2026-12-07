@@ -315,13 +315,7 @@ public partial class MainWindow
 
     private void RollBackAttributeEdit()
     {
-        if (_pendingEdit is { } previous)
-        {
-            _pendingEdit = null;
-            _effectHistoryTimer.Stop();
-            RestoreTimelineState(previous, restoreSelection: true);
-        }
-        RefreshClipViews();
+        RollbackPendingTimelineEdit();
     }
 
     private void RefreshAfterBatchAttributes()

@@ -733,6 +733,46 @@ Check("editing transaction rejects invalid timing and does not replace unaffecte
     Expect(!noOp, "successful no-op published an edit");
 });
 
+Check("rollback recovers a clip whose keyframes cannot be serialized", () =>
+{
+    var project = new EditorProject();
+    var clip = new TimelineClip { TrackIndex = 2, Duration = 4 };
+    project.Clips.Add(clip);
+    var before = TimelineState.Capture(project, Array.Empty<string>());
+    var ok = TimelineEditTransaction.TryApply(project, before, () => before.Selection, () =>
+    {
+        // A malformed nested payload is rejected by System.Text.Json.
+        clip.Keyframes.Add(new ClipKeyframe(ClipKeyframeProperty.Zoom, 0, double.NaN));
+        return true;
+    }, out var after, out var error, out var restored);
+    Expect(!ok && restored && after is null && error is not null, "serialization failure escaped rollback");
+    Expect(before.SameClips(TimelineState.Capture(project, before.Selection)), "rollback lost original clip");
+});
+
+Check("history rejection leaves cursor intact and render-only rollback stays clean", () =>
+{
+    var project = new EditorProject();
+    var asset = new MediaAsset { FilePath = "deleted.mov", HasVideo = true, DurationSeconds = 5 };
+    project.Media.Add(asset);
+    var clip = project.AddToTimeline(asset, 2, 0);
+    var before = TimelineState.Capture(project, Array.Empty<string>());
+    project.Clips.Remove(clip);
+    var after = TimelineState.Capture(project, Array.Empty<string>());
+    var history = new TimelineEditHistory();
+    history.Record(before, after);
+    project.Media.Remove(asset);
+    var target = history.Peek(false)!;
+    bool rejected = false;
+    try { TimelineEditValidation.Validate(project, after, target); }
+    catch (InvalidOperationException) { rejected = true; }
+    Expect(rejected && history.CanUndo && !history.CanRedo && ReferenceEquals(target, history.Peek(false)),
+        "rejected undo moved history or accepted missing source");
+    var state = new ProjectEditState();
+    state.InvalidateRender();
+    Expect(state.RenderRevision == 1 && state.DocumentRevision == 0 && !state.IsDirty,
+        "rollback dirtied document");
+});
+
 Check("timeline history shares unchanged payloads and preserves unrelated clip identity", () =>
 {
     var project = new EditorProject();

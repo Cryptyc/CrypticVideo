@@ -213,7 +213,7 @@ public partial class MainWindow
         }
         catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
         {
-            CommitEdit();
+            RollbackPendingTimelineEdit();
             SetStatus($"Cannot nest sequence: {ex.Message}");
         }
     }

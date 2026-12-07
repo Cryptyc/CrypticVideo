@@ -525,6 +525,7 @@ public partial class MainWindow : Window
             document.ProjectName = Path.GetFileNameWithoutExtension(path!);
             var savedRevision = _documentRevision;
             await ProjectFileService.SaveAsync(document, path!);
+            if (!ReferenceEquals(savingProject, _project)) return false;
             _projectEditState.Saved(savedRevision);
             _projectPath = path;
             _project.ProjectName = document.ProjectName;
@@ -585,10 +586,24 @@ public partial class MainWindow : Window
 
     private async Task<bool> ConfirmReplaceProjectAsync()
     {
+        // Dirty publication is deferred until the gesture commits. Never
+        // interpret an open edit as a clean document when replacing/closing.
+        if (_effectHistoryTimer.IsEnabled) CommitEdit();
+        if (_pendingEdit is not null)
+        {
+            SetStatus("Finish the active timeline edit before closing or replacing the project.");
+            return false;
+        }
         if (!_dirty) return true;
+        var confirmedProject = _project;
+        var confirmedRevision = _documentRevision;
         var answer = await AskAsync("Unsaved changes",
             "Save your changes before replacing this project?", "Save", "Discard", "Cancel");
-        if (answer == "Save") return await SaveProjectAsync(choosePath: false);
+        if (!ReferenceEquals(confirmedProject, _project) || _pendingEdit is not null ||
+            confirmedRevision != _documentRevision) return false;
+        if (answer == "Save")
+            return await SaveProjectAsync(choosePath: false) &&
+                ReferenceEquals(confirmedProject, _project) && !_dirty && _pendingEdit is null;
         return answer == "Discard";
     }
 
@@ -911,7 +926,7 @@ public partial class MainWindow : Window
     private async void MainWindow_Closing(object? sender, WindowClosingEventArgs e)
     {
         CancelVoiceoverTake();
-        if (_allowClose || !_dirty)
+        if (_allowClose || (!_dirty && _pendingEdit is null))
         {
             // Mark the editor as shutting down before Avalonia closes
             // owned floating windows, so the detached timeline's Closed
@@ -961,7 +976,7 @@ public partial class MainWindow : Window
 
     private void BeginEdit()
     {
-        if (_replayingEdit || _loadingProject) return;
+        if (_replayingEdit || _loadingProject || _closing) return;
         if (_pendingEdit is not null) CommitEdit();
         _pendingEditPlayhead = _project.PlayheadSeconds;
         _pendingEditPrimary = Timeline.SelectedClipId;
@@ -989,8 +1004,9 @@ public partial class MainWindow : Window
         {
             RollbackPendingTimelineEdit();
             DiagnosticsLog.Write("Timeline edit rejected", ex);
-            SetStatus(ex.Message);
-            return;
+            // Abort the calling command too, rather than report success or
+            // continue with clip references that rollback just replaced.
+            throw new InvalidOperationException("Timeline edit rejected: " + ex.Message, ex);
         }
         PublishTimelineEdit(original, current);
     }
@@ -1028,8 +1044,22 @@ public partial class MainWindow : Window
         finally { _replayingEdit = false; }
         _project.PlayheadSeconds = _pendingEditPlayhead;
         // Intermediate effect/drag frames may already have been displayed.
+        RefreshAfterTimelineRollback();
+    }
+
+    private void RefreshAfterTimelineRollback()
+    {
+        // Cancel in-flight preview work and advance the render generation
+        // without marking the restored document dirty. Otherwise an old
+        // speculative frame can be accepted under the pre-edit revision.
+        _projectEditState.InvalidateRender();
+        _seekCancellation?.Cancel();
+        _effectRefreshCancellation?.Cancel();
+        _seekBurstActive = false;
         _stillCache.Clear();
         InvalidateGpuPlanForEdit();
+        CancelRenderCachePlanning();
+        RequestRenderCacheSchedule();
         RebuildTrackDependentPanels();
         RefreshClipViews();
         RefreshReviewWorkspace();
@@ -1038,11 +1068,32 @@ public partial class MainWindow : Window
         QueueStillPreview();
     }
 
-    private void ApplyHistoryState(TimelineState state, TimelineState current)
+    private void ReplayTimelineHistory(bool redo)
     {
+        CommitEdit();
+        var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
+        var state = _editHistory.Peek(redo);
+        if (state is null) { SetStatus(redo ? "Nothing to redo." : "Nothing to undo."); return; }
+        try { TimelineEditValidation.Validate(_project, current, state); }
+        catch (InvalidOperationException ex)
+        {
+            SetStatus("Timeline history blocked: " + ex.Message);
+            return;
+        }
         PausePlayback();
         var settingsBefore = _project.SequenceSettings;
-        RestoreTimelineState(state, restoreSelection: true);
+        var primary = Timeline.SelectedClipId;
+        try { RestoreTimelineState(state, restoreSelection: true); }
+        catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
+        {
+            RestoreTimelineState(current, restoreSelection: false);
+            _replayingEdit = true;
+            try { Timeline.SelectClips(current.Selection, primary); }
+            finally { _replayingEdit = false; }
+            RefreshAfterTimelineRollback();
+            throw;
+        }
+        _editHistory.Complete(redo, current, state);
         _sourceWindow?.RefreshTracks();
         if (settingsBefore != _project.SequenceSettings) OnSequenceSettingsChanged();
         PublishTimelineChange(current, state);
@@ -1050,27 +1101,12 @@ public partial class MainWindow : Window
         RefreshClipViews();
         RefreshReviewWorkspace();
         QueueStillPreview();
+        SetStatus(redo ? "Redid timeline edit." : "Undid timeline edit.");
     }
 
-    private void Undo_Click(object? sender, RoutedEventArgs e)
-    {
-        CommitEdit();
-        var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
-        var previous = _editHistory.Undo(current);
-        if (previous is null) { SetStatus("Nothing to undo."); return; }
-        ApplyHistoryState(previous, current);
-        SetStatus("Undid timeline edit.");
-    }
+    private void Undo_Click(object? sender, RoutedEventArgs e) => ReplayTimelineHistory(false);
 
-    private void Redo_Click(object? sender, RoutedEventArgs e)
-    {
-        CommitEdit();
-        var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
-        var next = _editHistory.Redo(current);
-        if (next is null) { SetStatus("Nothing to redo."); return; }
-        ApplyHistoryState(next, current);
-        SetStatus("Redid timeline edit.");
-    }
+    private void Redo_Click(object? sender, RoutedEventArgs e) => ReplayTimelineHistory(true);
 
     private void ToggleSnapping_Click(object? sender, RoutedEventArgs e)
     {
@@ -1113,11 +1149,8 @@ public partial class MainWindow : Window
             }
             if (restored)
             {
-                RefreshClipViews();
-                RefreshReviewWorkspace();
-                _sourceWindow?.RefreshTracks();
-                _stillCache.Clear();
-                QueueStillPreview();
+                PausePlayback();
+                RefreshAfterTimelineRollback();
             }
             return false;
         }

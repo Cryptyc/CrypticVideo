@@ -38,3 +38,10 @@ Manual regression checklist (Windows):
 - Exercise the opt-in PlaybackEffectsChecks console harness (new checks cover
   validation/rollback, no-op, old/new ranges, identity and save generations).
 No CI workflow or build automation added.
+
+Review hardening: rollback tolerates unserializable live clip data, invalidates
+speculative render work without marking the document dirty, and history is
+validated and advanced only after successful restoration. Explorer drops stage
+probes before a synchronous batch transaction, pinning sequence/track identity.
+Imported media intentionally remains in the library if placement is undone.
+Close/replacement checks refuse an open gesture and recheck save completion.

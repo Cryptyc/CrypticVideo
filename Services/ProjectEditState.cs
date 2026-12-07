@@ -21,6 +21,10 @@ internal sealed class ProjectEditState
 
     public void SetTimelineChange(TimelineEditImpact impact) => LastTimelineChange = impact;
 
+    // Discard speculative render work after rollback without inventing a
+    // document edit or clearing a previous unsaved change.
+    public void InvalidateRender() => RenderRevision++;
+
     public void Replace(bool recovered)
     {
         RenderRevision++;
@@ -59,6 +63,8 @@ internal sealed record TimelineEditImpact(string SequenceId, bool FullSequence,
         var ranges = changed.GroupBy(c => c.TrackIndex)
             .Select(g => new TimelineAffectedRange(g.Key, g.Min(c => c.Start),
                 g.Max(c => c.Start + c.Duration))).OrderBy(r => r.Track).ToArray();
+        var commonBefore = before.Clips.Where(c => next.ContainsKey(c.Id)).Select(c => c.Id);
+        var commonAfter = after.Clips.Where(c => old.ContainsKey(c.Id)).Select(c => c.Id);
         var full = before.SequenceId != after.SequenceId ||
             !before.Tracks.SequenceEqual(after.Tracks) ||
             !before.AudioTracks.SequenceEqual(after.AudioTracks) ||
@@ -66,8 +72,7 @@ internal sealed record TimelineEditImpact(string SequenceId, bool FullSequence,
             !before.MulticamGroups.SequenceEqual(after.MulticamGroups) ||
             before.Settings != after.Settings ||
             // A pure reordering can affect the overlap/compositing order.
-            (!before.Clips.Select(c => c.Id).SequenceEqual(after.Clips.Select(c => c.Id)) &&
-             before.Clips.Length == after.Clips.Length && old.Keys.All(next.ContainsKey));
+            !commonBefore.SequenceEqual(commonAfter);
         return new(after.SequenceId, full, Array.AsReadOnly(ranges), full || ranges.Length > 0);
     }
 }
@@ -83,6 +88,10 @@ internal static class TimelineEditValidation
             throw new InvalidOperationException("The active sequence changed during the edit.");
         if (after.Tracks.Length != after.LockedTracks.Length ||
             after.Tracks.Length != after.AudioTracks.Length ||
+            after.Tracks.Length > EditorProject.MaxTracks ||
+            !after.Tracks.Any(t => t.Kind == TimelineTrackKind.Video) ||
+            !after.Tracks.Any(t => t.Kind == TimelineTrackKind.Audio) ||
+            after.Tracks.Select(t => t.Id).Distinct(StringComparer.Ordinal).Count() != after.Tracks.Length ||
             !SequenceSettings.IsValid(after.Settings))
             throw new InvalidOperationException("Invalid track layout or sequence settings.");
         var old = before.Clips.GroupBy(c => c.Id).ToDictionary(g => g.Key, g => g.First());

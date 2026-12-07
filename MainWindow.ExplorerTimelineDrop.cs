@@ -3,141 +3,108 @@ using CrypticVideo.Services;
 
 namespace CrypticVideo;
 
-/// <summary>
-/// Native Explorer file drops go directly from the OS to a chosen timeline
-/// track and frame. The Media Bin still imports normally when dropped
-/// elsewhere, and the original Media Bin -> Timeline drag remains unchanged.
-/// </summary>
 public partial class MainWindow
 {
-    private async Task AddExplorerFilesToTimelineAsync(string[] droppedPaths,
-        int track, double start)
+    private async Task AddExplorerFilesToTimelineAsync(string[] droppedPaths, int track, double start)
     {
-        // Capture the project identity before the first await. If the user
-        // opens a different project while media is probing, never place the
-        // finished result into that other project.
         var targetProject = _project;
+        var sequenceId = targetProject.ActiveSequenceId;
+        if (!targetProject.TrackExists(track)) return;
+        var trackId = targetProject.Tracks[track].Id;
+        var video = targetProject.IsVideoTrack(track);
+        bool SameTarget() => !_closing && ReferenceEquals(_project, targetProject) &&
+            targetProject.ActiveSequenceId == sequenceId;
         await _importGate.WaitAsync();
         try
         {
-            if (_closing || !ReferenceEquals(_project, targetProject)) return;
-            if (!targetProject.TrackExists(track) || targetProject.LockedTracks[track])
-            {
-                SetStatus("Unlock the destination track before dropping media.");
-                return;
-            }
-
-            var paths = droppedPaths.Distinct(StringComparer.OrdinalIgnoreCase)
-                .ToArray();
-            var placed = new List<TimelineClip>();
+            if (!SameTarget()) return;
+            var prepared = new List<MediaAsset>();
             var failures = new List<string>();
-            var imported = 0;
-            var reused = 0;
-            var time = TimelineEditing.Quantize(targetProject, Math.Max(0, start));
-            var editStarted = false;
-
-            foreach (var originalPath in paths)
+            // Probe everything first. No transaction or project mutation
+            // spans an await; a user can continue editing during probing.
+            foreach (var originalPath in droppedPaths.Distinct(StringComparer.OrdinalIgnoreCase))
             {
-                if (_closing || !ReferenceEquals(_project, targetProject)) break;
-                string path;
+                if (!SameTarget()) return;
                 try
                 {
-                    path = Path.GetFullPath(originalPath);
-                }
-                catch (Exception ex)
-                {
-                    failures.Add($"Invalid path: {ex.Message}");
-                    continue;
-                }
-
-                if (!File.Exists(path) || !MediaFileTypes.CanPlaceOnTrack(path, targetProject.IsVideoTrack(track)))
-                {
-                    failures.Add($"{Path.GetFileName(path)}: unsupported file or destination track");
-                    continue;
-                }
-
-                var asset = targetProject.Media.FirstOrDefault(item =>
-                    string.Equals(item.FilePath, path, StringComparison.OrdinalIgnoreCase));
-                var existing = asset is not null;
-                if (asset is null)
-                {
-                    try
+                    var path = Path.GetFullPath(originalPath);
+                    if (!File.Exists(path) || !MediaFileTypes.CanPlaceOnTrack(path, video))
+                        throw new InvalidOperationException("Unsupported or missing file.");
+                    var asset = targetProject.Media.FirstOrDefault(m =>
+                        string.Equals(m.FilePath, path, StringComparison.OrdinalIgnoreCase));
+                    if (asset is null)
                     {
                         SetStatus($"Reading media: {Path.GetFileName(path)}…");
                         asset = await FfmpegMediaService.ProbeAsync(path);
+                        if (!SameTarget()) return;
                         asset.BinId = SelectedImportBinId();
                     }
-                    catch (Exception ex)
-                    {
-                        failures.Add($"{Path.GetFileName(path)}: {ex.Message}");
-                        continue;
-                    }
+                    if (video ? !asset.HasVideo : !asset.HasAudio)
+                        throw new InvalidOperationException("No compatible stream.");
+                    prepared.Add(asset);
                 }
-
-                if (_closing || !ReferenceEquals(_project, targetProject)) break;
-                // The selected track and the matching audio track must both
-                // remain unlocked. A video with embedded audio creates two
-                // linked clips, so never insert only the video half.
-                if (targetProject.LockedTracks[track] ||
-                    (targetProject.IsVideoTrack(track) && asset.HasAudio &&
-                     targetProject.LockedTracks[targetProject.LinkedAudioTrackForVideo(track)]))
+                catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
                 {
-                    failures.Add($"{asset.Name}: unlock the destination and linked audio tracks");
-                    continue;
+                    failures.Add($"{Path.GetFileName(originalPath)}: {ex.Message}");
                 }
-                if (targetProject.IsVideoTrack(track) ? !asset.HasVideo : !asset.HasAudio)
+            }
+            if (!SameTarget()) return;
+            track = targetProject.Tracks.FindIndex(t => t.Id == trackId);
+            if (track < 0 || targetProject.IsVideoTrack(track) != video ||
+                targetProject.LockedTracks[track] ||
+                (video && prepared.Any(a => a.HasAudio) &&
+                    targetProject.LockedTracks[targetProject.LinkedAudioTrackForVideo(track)]))
+            {
+                SetStatus("Destination or linked track changed or is locked; nothing placed.");
+                return;
+            }
+            if (prepared.Count == 0)
+            {
+                SetStatus(failures.Count == 0 ? "No files placed." : failures[0]);
+                return;
+            }
+            // Imports are project-library operations, intentionally retained
+            // even when the single timeline placement transaction is undone.
+            CommitEdit();
+            var imported = 0;
+            var assets = new List<MediaAsset>();
+            foreach (var candidate in prepared)
+            {
+                var asset = targetProject.Media.FirstOrDefault(m =>
+                    string.Equals(m.FilePath, candidate.FilePath, StringComparison.OrdinalIgnoreCase));
+                if (asset is null)
                 {
-                    failures.Add($"{asset.Name}: no compatible video/audio stream for this track");
-                    continue;
+                    asset = candidate;
+                    targetProject.AddImportedMedia(asset);
+                    imported++;
                 }
-
-                try
+                if (video ? asset.HasVideo : asset.HasAudio) assets.Add(asset);
+                else failures.Add($"{asset.Name}: source changed during probing.");
+            }
+            PausePlayback();
+            var placed = new List<TimelineClip>();
+            var time = TimelineEditing.Quantize(targetProject, Math.Max(0, start));
+            if (!TryTimelineEdit(() =>
+            {
+                foreach (var asset in assets)
                 {
-                    if (!editStarted)
-                    {
-                        BeginEdit();
-                        editStarted = true;
-                    }
-                    if (!existing)
-                    {
-                        targetProject.AddImportedMedia(asset);
-                        imported++;
-                    }
-                    else reused++;
                     var clip = targetProject.AddLinkedToTimeline(asset, track, time);
                     placed.Add(clip);
-                    time = TimelineEditing.Quantize(targetProject,
-                        time + clip.Duration);
+                    time = TimelineEditing.Quantize(targetProject, time + clip.Duration);
                 }
-                catch (Exception ex)
-                {
-                    failures.Add($"{asset.Name}: {ex.Message}");
-                }
-            }
-
-            if (_closing || !ReferenceEquals(_project, targetProject)) return;
-            if (placed.Count > 0)
-            {
+                if (placed.Count == 0) return false;
                 Timeline.SelectClips(placed.Select(c => c.Id), placed[0].Id);
-                CommitEdit();
-                SeekTo(placed[0].Start);
+                return true;
+            }, out var error))
+            {
+                SetStatus((error ?? "No files placed.") +
+                    (imported > 0 ? $" {imported} imported asset(s) remain in the media bin." : ""));
+                return;
             }
-            else if (editStarted)
-                CommitEdit();
-
-            var summary = placed.Count > 0
-                ? $"Placed {placed.Count} file(s) on {targetProject.Tracks[track].Name} at {start:0.00}s"
-                : "No files placed on the timeline";
-            if (imported > 0) summary += $"; imported {imported} new asset(s)";
-            if (reused > 0) summary += $"; reused {reused} existing asset(s)";
-            if (failures.Count > 0)
-                summary += $"; {failures.Count} skipped — {failures[0]}";
-            else summary += ".";
-            SetStatus(summary);
+            SeekTo(placed[0].Start);
+            SetStatus($"Placed {placed.Count} file(s) in one edit; imported {imported} asset(s)." +
+                (failures.Count > 0 ? $" {failures.Count} skipped — {failures[0]}" : ""));
         }
-        finally
-        {
-            _importGate.Release();
-        }
+        finally { _importGate.Release(); }
     }
 }

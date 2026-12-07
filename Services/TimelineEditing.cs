@@ -548,8 +548,20 @@ internal sealed class TimelineState
         // Prepare all changed objects before touching the live collection.
         // Unchanged clips retain their identity, subscriptions and UI caches.
         var existing = project.Clips.GroupBy(c => c.Id).ToDictionary(g => g.Key, g => g.First());
-        var desired = Clips.Select(state => existing.TryGetValue(state.Id, out var clip) &&
-            TimelineClipState.Capture(clip) == state ? clip : state.Restore()).ToArray();
+        var unique = existing.Count == project.Clips.Count &&
+            Clips.Select(c => c.Id).Distinct(StringComparer.Ordinal).Count() == Clips.Length;
+        var desired = Clips.Select(state =>
+        {
+            if (unique && existing.TryGetValue(state.Id, out var clip))
+            {
+                // The failed mutation may have made the live clip impossible
+                // to serialize (e.g. a non-finite keyframe). Never require a
+                // valid live capture in order to restore a known-good snapshot.
+                try { if (TimelineClipState.Capture(clip) == state) return clip; }
+                catch (Exception ex) when (!UiErrorGuard.IsFatal(ex)) { }
+            }
+            return state.Restore();
+        }).ToArray();
         // Restore row metadata before raising collection-change callbacks.
         // Undoing a deletion may reintroduce clips on indices that did not
         // exist in the current (smaller) track layout.
@@ -559,7 +571,7 @@ internal sealed class TimelineState
         project.MasterAudio = MasterAudio;
         project.LockedTracks = LockedTracks.ToArray();
         var ids = desired.Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
-        if (ids.Count != desired.Length || existing.Count != project.Clips.Count)
+        if (!unique)
         {
             // Recovery of a legacy malformed snapshot must still be exact.
             project.Clips.Clear();
@@ -611,6 +623,11 @@ internal static class TimelineEditTransaction
         after = null;
         error = null;
         restored = false;
+        if (project.ActiveSequenceId != before.SequenceId)
+        {
+            error = new InvalidOperationException("Timeline transaction belongs to another sequence.");
+            return false;
+        }
         try
         {
             var changed = mutate();
@@ -626,7 +643,10 @@ internal static class TimelineEditTransaction
             if (before.SameClips(current) && before.Selection.SequenceEqual(current.Selection) &&
                 Math.Abs(project.PlayheadSeconds - playhead) <= 1e-7) return false;
         }
-        catch (Exception ex) { error = ex; }
+        catch (Exception ex) when (!UiErrorGuard.IsFatal(ex)) { error = ex; }
+        // A synchronous caller must not switch the active sequence; restore
+        // the original sequence rather than overwrite the newly active one.
+        if (project.ActiveSequenceId != before.SequenceId) project.SelectSequence(before.SequenceId);
         before.Restore(project);
         project.PlayheadSeconds = playhead;
         restored = true;
@@ -687,27 +707,28 @@ internal sealed class TimelineEditHistory
         return true;
     }
 
-    public TimelineState? Undo(TimelineState current)
+    public TimelineState? Peek(bool redo) => (redo ? _redo : _undo).LastOrDefault();
+
+    // Move the cursor only after successful model restoration. A rejected
+    // undo/redo must not consume history or change the opposite stack.
+    public TimelineState? Undo(TimelineState current) => Complete(false, current, Peek(false));
+    public TimelineState? Redo(TimelineState current) => Complete(true, current, Peek(true));
+
+    public TimelineState? Complete(bool redo, TimelineState current, TimelineState? expected)
     {
-        if (!CanUndo) return null;
-        var previous = _undo[^1];
+        if (expected is null) return null;
+        var from = redo ? _redo : _undo;
+        var to = redo ? _undo : _redo;
+        if (!ReferenceEquals(from.LastOrDefault(), expected) ||
+            current.SequenceId != expected.SequenceId)
+            throw new InvalidOperationException("Timeline history changed or belongs to another sequence.");
+        var previous = expected;
         if (_lastState is not null) current.ShareUnchangedClips(_lastState);
         current.ShareUnchangedClips(previous);
-        _redo.Add(current);
+        to.Add(current);
+        if (to.Count > MaxSteps) to.RemoveAt(0);
         _lastState = previous;
-        _undo.RemoveAt(_undo.Count - 1);
+        from.RemoveAt(from.Count - 1);
         return previous;
-    }
-
-    public TimelineState? Redo(TimelineState current)
-    {
-        if (!CanRedo) return null;
-        var next = _redo[^1];
-        if (_lastState is not null) current.ShareUnchangedClips(_lastState);
-        current.ShareUnchangedClips(next);
-        _undo.Add(current);
-        _lastState = next;
-        _redo.RemoveAt(_redo.Count - 1);
-        return next;
     }
 }
