@@ -189,7 +189,7 @@ internal static class RenderingFidelityService
                 "Reference sample frame numbers must be unique, ordered and bounded.");
         var graph = TimelineRenderService.BuildFilterGraph(
             sequence, ReferenceSettings, includeAudio: false);
-        const string output = "format=yuv420p[vout];";
+        const string output = "format=yuv420p[vout]";
         if (!graph.EndsWith(output, StringComparison.Ordinal))
             throw new InvalidOperationException(
                 "Unexpected production SDR export format; parity cannot " +
@@ -200,7 +200,7 @@ internal static class RenderingFidelityService
         return graph[..^output.Length] + conversion +
             "[cv_fidelity_full];[cv_fidelity_full]select='" + selection +
             "',setpts=N/(" + sequence.FrameRate.Ffmpeg +
-            "*TB),format=bgra[vout];";
+            "*TB),format=bgra[vout]";
     }
 
     private static async Task<IReadOnlyDictionary<long, byte[]>>
