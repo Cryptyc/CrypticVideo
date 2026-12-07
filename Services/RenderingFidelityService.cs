@@ -409,7 +409,9 @@ internal static class RenderingFidelityService
             }
             catch (Exception ex) when (
                 ex is NotSupportedException or InvalidOperationException or
-                ArgumentException or DllNotFoundException)
+                ArgumentException or DllNotFoundException or
+                BadImageFormatException or EntryPointNotFoundException or
+                TypeInitializationException or FileLoadException)
             {
                 // Planning and device initialisation are availability tests,
                 // not evidence of a *rendered pixel* mismatch.
