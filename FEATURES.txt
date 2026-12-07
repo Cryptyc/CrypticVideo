@@ -20,7 +20,9 @@ stale frames or reading them back to the CPU. Native compositor ABI 7,
 the audio-master clock, export and project files are unchanged.
 
 See `docs/PREVIEW_PR4_SCRUB_DECODER_REUSE.md` for architecture, resource
-bounds, manual Windows tests and limitations. No CI/build checks were added.
+bounds, manual Windows tests and limitations, and run
+`scripts/Test-ScrubDecoderReuse.ps1 -GenerateMedia` for an opt-in real FFmpeg
+process reuse smoke test. No CI/build checks were added.
 
 ## Rendering Fidelity and Parity Validation — Preview PR 3
 
