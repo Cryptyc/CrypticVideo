@@ -3,10 +3,11 @@ using System.Diagnostics;
 namespace CrypticVideo.Services;
 
 /// <summary>
-/// Bounded, ephemeral model of the editor's actual navigation. Unlike a
-/// fixed forward-only tile queue this detects sustained shuttles, repeat
-/// jumps and short A/B loops. No media data or long-lived user history
-/// is retained. Call from the UI dispatcher only.
+/// Bounded, ephemeral timeline navigation predictor. An A/B revisit is only
+/// promoted after A -> B -> A, never after an ordinary one-way tile crossing.
+/// Time-based decay prevents old guesses being reused on an unrelated edit.
+/// All methods are called on the editor's UI thread; tests can supply a
+/// deterministic Stopwatch timestamp.
 /// </summary>
 internal sealed class PreviewNavigationPredictor
 {
@@ -15,6 +16,9 @@ internal sealed class PreviewNavigationPredictor
     private long _lastStamp;
     private int _lastDelta;
     private int _run;
+    private int _previousDistinctTile = -1;
+    private int _abTileA = -1;
+    private int _abTileB = -1;
     private int _returnTile = -1;
     private int _predictedFrame = -1;
     private double _confidence;
@@ -29,6 +33,9 @@ internal sealed class PreviewNavigationPredictor
         _lastStamp = 0;
         _lastDelta = 0;
         _run = 0;
+        _previousDistinctTile = -1;
+        _abTileA = -1;
+        _abTileB = -1;
         _returnTile = -1;
         _predictedFrame = -1;
         _confidence = 0;
@@ -45,15 +52,39 @@ internal sealed class PreviewNavigationPredictor
             if (delta != 0)
             {
                 var direction = Math.Sign(delta);
-                var sameDirection = direction == _direction;
+                var sameDirection = direction == _direction &&
+                    elapsed <= TimeSpan.FromSeconds(2);
                 _run = sameDirection ? Math.Min(_run + 1, 6) : 1;
                 _direction = direction;
-                var previousTile = _lastFrame / TileFrames;
-                if (previousTile != frame / TileFrames)
-                    _returnTile = previousTile;
+                var oldTile = _lastFrame / TileFrames;
+                var newTile = frame / TileFrames;
+                if (oldTile != newTile)
+                {
+                    if (playback)
+                    {
+                        // A monotonically playing timeline is never an
+                        // interactive A/B comparison.
+                        _abTileA = _abTileB = _returnTile = -1;
+                    }
+                    else if ((_abTileA == oldTile && _abTileB == newTile) ||
+                             (_abTileB == oldTile && _abTileA == newTile))
+                    {
+                        _returnTile = oldTile;
+                    }
+                    else if (_previousDistinctTile == newTile)
+                    {
+                        // Completed a confirmed A -> B -> A round-trip.
+                        _abTileA = newTile;
+                        _abTileB = oldTile;
+                        _returnTile = oldTile;
+                    }
+                    else
+                    {
+                        _abTileA = _abTileB = _returnTile = -1;
+                    }
+                    _previousDistinctTile = oldTile;
+                }
 
-                // A repeated, reasonably sized jump is more predictive
-                // than extrapolating a dragging velocity across the project.
                 var repetitiveJump = !playback && Math.Abs(delta) >= TileFrames &&
                     Math.Abs((long)delta - _lastDelta) <= TileFrames / 2 &&
                     sameDirection;
@@ -63,13 +94,10 @@ internal sealed class PreviewNavigationPredictor
                         0, int.MaxValue);
                     _confidence = .9;
                 }
-                else if (sameDirection && _run >= 2 && elapsed <=
-                         TimeSpan.FromSeconds(2))
+                else if (sameDirection && _run >= 2)
                 {
-                    // No assumption about future FFmpeg seek speeds. The
-                    // planned lead is capped to six tiles even for fast drags.
-                    var lead = Math.Clamp(Math.Abs(delta) * 3L, 1,
-                        TileFrames * 6L);
+                    var lead = Math.Clamp(Math.Abs((long)delta) * 3,
+                        1, TileFrames * 6L);
                     _predictedFrame = (int)Math.Clamp(
                         (long)frame + direction * lead, 0, int.MaxValue);
                     _confidence = Math.Min(.85, .50 + .1 * _run);
@@ -85,6 +113,8 @@ internal sealed class PreviewNavigationPredictor
             {
                 _confidence = 0;
                 _predictedFrame = -1;
+                _returnTile = -1;
+                _abTileA = _abTileB = -1;
             }
         }
         _lastFrame = frame;
@@ -92,20 +122,50 @@ internal sealed class PreviewNavigationPredictor
     }
 
     internal PreviewSchedulingPolicy.CacheHints Hints(
-        bool playing, bool highMemoryPressure, int segmentCount)
+        bool playing, bool highMemoryPressure, int segmentCount,
+        double framesPerSecond = 30, double tileRenderSeconds = 0,
+        long? nowTicks = null)
     {
-        var predictedTile = _predictedFrame >= 0
-            ? _predictedFrame / TileFrames : -1;
+        var now = nowTicks ?? Stopwatch.GetTimestamp();
+        var age = _lastStamp != 0 && now >= _lastStamp
+            ? Stopwatch.GetElapsedTime(_lastStamp, now)
+            : TimeSpan.Zero;
+        // No new navigation event is needed for confidence to expire.
+        var confidence = age > TimeSpan.FromSeconds(5) ? 0 :
+            age > TimeSpan.FromSeconds(2) ? _confidence * .3 : _confidence;
         var center = Math.Max(0, _lastFrame / TileFrames);
-        if (segmentCount <= 0 || predictedTile >= segmentCount ||
+        var predictedTile = confidence >= .65 && _predictedFrame >= 0
+            ? _predictedFrame / TileFrames : -1;
+
+        if (playing && _run >= 2 && age <= TimeSpan.FromSeconds(2) &&
+            double.IsFinite(framesPerSecond) && framesPerSecond > 0)
+        {
+            // A few frames of playback progress should NOT predict just
+            // nine frames inside the current 180-frame tile. Promote the
+            // tile likely to be needed when a cache render finishes.
+            // Use actual completed FFV1 job cost when known, conservative
+            // half-tile fallback otherwise. Bound lead to two..five tiles.
+            var tileSeconds = TileFrames / framesPerSecond;
+            var renderSeconds = double.IsFinite(tileRenderSeconds) &&
+                tileRenderSeconds > 0 ? tileRenderSeconds : tileSeconds / 2;
+            var lead = Math.Clamp(
+                (int)Math.Ceiling(Math.Min(renderSeconds,
+                    tileSeconds * 5) / tileSeconds) + 1, 2, 5);
+            predictedTile = center + (_direction < 0 ? -lead : lead);
+            confidence = .8;
+        }
+        if (segmentCount <= 0 || predictedTile < 0 ||
+            predictedTile >= segmentCount ||
             Math.Abs((long)predictedTile - center) > 6)
             predictedTile = -1;
         return new PreviewSchedulingPolicy.CacheHints(
             Direction: _direction, Playing: playing,
             HighMemoryPressure: highMemoryPressure,
             PredictedTile: predictedTile,
-            PredictionConfidence: _confidence,
-            RevisitTile: !playing && _returnTile >= 0 &&
-                _returnTile < segmentCount ? _returnTile : -1);
+            PredictionConfidence: confidence,
+            RevisitTile: !playing && age <= TimeSpan.FromSeconds(5) &&
+                _abTileA >= 0 && _abTileB >= 0 &&
+                _returnTile >= 0 && _returnTile < segmentCount
+                    ? _returnTile : -1);
     }
 }
