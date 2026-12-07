@@ -29,14 +29,16 @@ public partial class MainWindow : Window
     private bool _replayingEdit;
     private readonly DispatcherTimer _effectHistoryTimer = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private string? _projectPath;
-    private bool _dirty;
+    private readonly ProjectEditState _projectEditState = new();
+    private bool _dirty => _projectEditState.IsDirty;
+    private double _pendingEditPlayhead;
+    private string? _pendingEditPrimary;
     private bool _loadingProject;
     private bool _allowClose;
     private bool _closeDialogActive;
-    private long _revision;
-    // Document metadata has its own save generation; it must not evict rendered frames.
-    private long _documentRevision;
-    private long _lastAutosavedRevision = -1;
+    private long _revision => _projectEditState.RenderRevision;
+    private long _documentRevision => _projectEditState.DocumentRevision;
+    private long _lastAutosavedRevision => _projectEditState.LastAutosavedRevision;
     private readonly SemaphoreSlim _saveGate = new(1, 1);
     private readonly DispatcherTimer _autosaveTimer = new() { Interval = TimeSpan.FromSeconds(45) };
     private RecoverySession? _recoverySession;
@@ -365,7 +367,7 @@ public partial class MainWindow : Window
     {
         // A restore replaces every clip one at a time; the views are
         // refreshed once it has finished (see RestoreTimelineState).
-        if (_replayingEdit) return;
+        if (_replayingEdit || _pendingEdit is not null) return;
         RefreshClipViews();
         RefreshReviewWorkspace();
         MarkDirty();
@@ -417,16 +419,15 @@ public partial class MainWindow : Window
     private void MarkDocumentDirty()
     {
         if (_loadingProject || _closing) return;
-        _documentRevision++;
-        _dirty = true;
+        _projectEditState.Changed(render: false);
         UpdateProjectTitle();
     }
 
     private void MarkDirty()
     {
         if (_loadingProject || _closing) return;
-        _revision++;
-        MarkDocumentDirty();
+        _projectEditState.Changed(render: true);
+        UpdateProjectTitle();
         CancelRenderCachePlanning();
         var activeSequence = _project.ActiveSequence;
         var normalizedRegions = ManualPrerenderRange.Normalize(activeSequence.PrerenderRegions,
@@ -486,6 +487,7 @@ public partial class MainWindow : Window
 
     private async Task<bool> SaveProjectAsync(bool choosePath)
     {
+        var savingProject = _project;
         var previousPath = _projectPath;
         var path = previousPath;
         if (choosePath || path is null)
@@ -509,6 +511,13 @@ public partial class MainWindow : Window
         await _saveGate.WaitAsync();
         try
         {
+            if (!ReferenceEquals(savingProject, _project)) return false;
+            if (_effectHistoryTimer.IsEnabled) CommitEdit();
+            if (_pendingEdit is not null)
+            {
+                SetStatus("Finish the active timeline edit before saving.");
+                return false;
+            }
             // All mutable editor state is captured on the UI thread before I/O.
             var document = ProjectFileService.Capture(_project, path!, _swapped,
                 WorkspaceGrid.ColumnDefinitions[0].Width.Value,
@@ -516,10 +525,9 @@ public partial class MainWindow : Window
             document.ProjectName = Path.GetFileNameWithoutExtension(path!);
             var savedRevision = _documentRevision;
             await ProjectFileService.SaveAsync(document, path!);
-            if (_documentRevision == savedRevision) _dirty = false;
+            _projectEditState.Saved(savedRevision);
             _projectPath = path;
             _project.ProjectName = document.ProjectName;
-            _lastAutosavedRevision = savedRevision;
             // Save As is a copy: never delete recovery data for the original
             // saved project. Only clear the old untitled autosave or the
             // current project's recovered sidecar.
@@ -716,10 +724,7 @@ public partial class MainWindow : Window
             RefreshCaptionWorkspace();
         RefreshReviewWorkspace();
             _sourceWindow?.Refresh();
-            _revision++;
-            _documentRevision++;
-            _dirty = isRecovery;
-            _lastAutosavedRevision = isRecovery ? _documentRevision : -1;
+            _projectEditState.Replace(isRecovery);
             UpdateProjectTitle();
             QueueStillPreview();
         }
@@ -761,7 +766,7 @@ public partial class MainWindow : Window
 
     private async Task AutosaveAsync()
     {
-        if (_closing || !_dirty || _documentRevision == _lastAutosavedRevision) return;
+        if (_closing || _pendingEdit is not null || !_dirty || _documentRevision == _lastAutosavedRevision) return;
         if (!_saveGate.Wait(0)) return;
         try
         {
@@ -771,7 +776,7 @@ public partial class MainWindow : Window
                 WorkspaceGrid.ColumnDefinitions[4].Width.Value);
             var version = _documentRevision;
             await ProjectFileService.SaveAsync(snapshot, path);
-            _lastAutosavedRevision = version;
+            _projectEditState.Autosaved(version);
             RefreshRecoveryJournal();
         }
         catch (Exception ex)
@@ -958,6 +963,8 @@ public partial class MainWindow : Window
     {
         if (_replayingEdit || _loadingProject) return;
         if (_pendingEdit is not null) CommitEdit();
+        _pendingEditPlayhead = _project.PlayheadSeconds;
+        _pendingEditPrimary = Timeline.SelectedClipId;
         _pendingEdit = TimelineState.Capture(_project, Timeline.SelectedClipIds);
     }
 
@@ -972,7 +979,19 @@ public partial class MainWindow : Window
     {
         if (_pendingEdit is null) return;
         var original = _pendingEdit;
-        var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
+        TimelineState current;
+        try
+        {
+            current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
+            TimelineEditValidation.Validate(_project, original, current);
+        }
+        catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
+        {
+            RollbackPendingTimelineEdit();
+            DiagnosticsLog.Write("Timeline edit rejected", ex);
+            SetStatus(ex.Message);
+            return;
+        }
         PublishTimelineEdit(original, current);
     }
 
@@ -980,22 +999,53 @@ public partial class MainWindow : Window
     {
         _effectHistoryTimer.Stop();
         _pendingEdit = null;
-        if (_editHistory.Record(original, current)) MarkDirty();
+        if (_editHistory.Record(original, current)) PublishTimelineChange(original, current);
         if (!original.Tracks.SequenceEqual(current.Tracks) ||
             !original.LockedTracks.SequenceEqual(current.LockedTracks)) _sourceWindow?.RefreshTracks();
-        Timeline.Refresh();
-        UpdateInspector();
+        RefreshClipViews();
+        RefreshReviewWorkspace();
         if (_reviewWindow is not null) UpdateReviewComparison();
     }
 
-    private void ApplyHistoryState(TimelineState state)
+    private void PublishTimelineChange(TimelineState before, TimelineState after)
+    {
+        var impact = TimelineEditImpact.Between(before, after);
+        _projectEditState.SetTimelineChange(impact);
+        if (impact.RenderChanged) MarkDirty();
+        else MarkDocumentDirty();
+    }
+
+    private void RollbackPendingTimelineEdit()
+    {
+        var before = _pendingEdit;
+        _pendingEdit = null;
+        _effectHistoryTimer.Stop();
+        if (before is null || before.SequenceId != _project.ActiveSequenceId) return;
+        PausePlayback();
+        RestoreTimelineState(before, restoreSelection: false);
+        _replayingEdit = true;
+        try { Timeline.SelectClips(before.Selection, _pendingEditPrimary); }
+        finally { _replayingEdit = false; }
+        _project.PlayheadSeconds = _pendingEditPlayhead;
+        // Intermediate effect/drag frames may already have been displayed.
+        _stillCache.Clear();
+        InvalidateGpuPlanForEdit();
+        RebuildTrackDependentPanels();
+        RefreshClipViews();
+        RefreshReviewWorkspace();
+        _sourceWindow?.RefreshTracks();
+        UpdateTimecode();
+        QueueStillPreview();
+    }
+
+    private void ApplyHistoryState(TimelineState state, TimelineState current)
     {
         PausePlayback();
         var settingsBefore = _project.SequenceSettings;
         RestoreTimelineState(state, restoreSelection: true);
         _sourceWindow?.RefreshTracks();
         if (settingsBefore != _project.SequenceSettings) OnSequenceSettingsChanged();
-        MarkDirty();
+        PublishTimelineChange(current, state);
         RebuildTrackDependentPanels();
         RefreshClipViews();
         RefreshReviewWorkspace();
@@ -1008,7 +1058,7 @@ public partial class MainWindow : Window
         var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
         var previous = _editHistory.Undo(current);
         if (previous is null) { SetStatus("Nothing to undo."); return; }
-        ApplyHistoryState(previous);
+        ApplyHistoryState(previous, current);
         SetStatus("Undid timeline edit.");
     }
 
@@ -1018,7 +1068,7 @@ public partial class MainWindow : Window
         var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
         var next = _editHistory.Redo(current);
         if (next is null) { SetStatus("Nothing to redo."); return; }
-        ApplyHistoryState(next);
+        ApplyHistoryState(next, current);
         SetStatus("Redid timeline edit.");
     }
 
@@ -1055,6 +1105,7 @@ public partial class MainWindow : Window
         if (!changed)
         {
             _pendingEdit = null;
+            _effectHistoryTimer.Stop();
             if (failure is not null)
             {
                 error = failure.Message;
@@ -1071,8 +1122,6 @@ public partial class MainWindow : Window
             return false;
         }
         PublishTimelineEdit(before, after!);
-        RefreshClipViews();
-        RefreshReviewWorkspace();
         _stillCache.Clear();
         return true;
     }
@@ -1659,19 +1708,19 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// A UI action failed but the editor kept running (see UiErrorGuard).
-    /// Close any half-finished edit first: otherwise its partial change would
-    /// be folded into the next, unrelated undo step instead of its own.
+    /// Roll back any half-finished timeline edit instead of recording a
+    /// partially executed action as an intentional undo step.
     /// </summary>
     private void OnUiActionFailed(string action, Exception error)
     {
         if (_closing) return;
         if (_pendingEdit is not null)
         {
-            try { CommitEdit(); }
+            try { RollbackPendingTimelineEdit(); }
             catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
             {
                 _pendingEdit = null;
-                DiagnosticsLog.Write("Could not close the edit of a failed action", ex,
+                DiagnosticsLog.Write("Could not roll back the edit of a failed action", ex,
                     includeStack: true);
             }
         }

@@ -1,0 +1,110 @@
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>UI-thread-owned revisions. Document-only edits never evict
+/// rendered frames; async saves can acknowledge only the revision captured.</summary>
+internal sealed class ProjectEditState
+{
+    public long RenderRevision { get; private set; }
+    public long DocumentRevision { get; private set; }
+    public long LastAutosavedRevision { get; private set; } = -1;
+    public bool IsDirty { get; private set; }
+    public TimelineEditImpact? LastTimelineChange { get; private set; }
+
+    public void Changed(bool render)
+    {
+        if (render) RenderRevision++;
+        DocumentRevision++;
+        IsDirty = true;
+    }
+
+    public void SetTimelineChange(TimelineEditImpact impact) => LastTimelineChange = impact;
+
+    public void Replace(bool recovered)
+    {
+        RenderRevision++;
+        DocumentRevision++;
+        IsDirty = recovered;
+        LastAutosavedRevision = recovered ? DocumentRevision : -1;
+        LastTimelineChange = null;
+    }
+
+    public void Saved(long revision)
+    {
+        if (revision == DocumentRevision) IsDirty = false;
+        LastAutosavedRevision = revision;
+    }
+
+    public void Autosaved(long revision) => LastAutosavedRevision = revision;
+}
+
+internal sealed record TimelineAffectedRange(int Track, double Start, double End);
+
+/// <summary>Conservative old/new range union. FullSequence is set when
+/// track layout, mixer, multicam or sequence settings can affect any frame.
+/// Metadata-only edits are still saved and undoable.</summary>
+internal sealed record TimelineEditImpact(string SequenceId, bool FullSequence,
+    IReadOnlyList<TimelineAffectedRange> Ranges, bool RenderChanged)
+{
+    public static TimelineEditImpact Between(TimelineState before, TimelineState after)
+    {
+        var old = before.Clips.GroupBy(c => c.Id).ToDictionary(g => g.Key, g => g.First());
+        var next = after.Clips.GroupBy(c => c.Id).ToDictionary(g => g.Key, g => g.First());
+        var changed = new List<TimelineClipState>();
+        foreach (var c in before.Clips)
+            if (!next.TryGetValue(c.Id, out var n) || n != c) changed.Add(c);
+        foreach (var c in after.Clips)
+            if (!old.TryGetValue(c.Id, out var p) || p != c) changed.Add(c);
+        var ranges = changed.GroupBy(c => c.TrackIndex)
+            .Select(g => new TimelineAffectedRange(g.Key, g.Min(c => c.Start),
+                g.Max(c => c.Start + c.Duration))).OrderBy(r => r.Track).ToArray();
+        var full = before.SequenceId != after.SequenceId ||
+            !before.Tracks.SequenceEqual(after.Tracks) ||
+            !before.AudioTracks.SequenceEqual(after.AudioTracks) ||
+            before.MasterAudio != after.MasterAudio ||
+            !before.MulticamGroups.SequenceEqual(after.MulticamGroups) ||
+            before.Settings != after.Settings ||
+            // A pure reordering can affect the overlap/compositing order.
+            (!before.Clips.Select(c => c.Id).SequenceEqual(after.Clips.Select(c => c.Id)) &&
+             before.Clips.Length == after.Clips.Length && old.Keys.All(next.ContainsKey));
+        return new(after.SequenceId, full, Array.AsReadOnly(ranges), full || ranges.Length > 0);
+    }
+}
+
+/// <summary>Shared commit boundary, not a replacement for tool-specific
+/// collision/lock/source-range rules. Legacy invalid clips may be repaired
+/// incrementally: do not reject an unrelated edit for a pre-existing issue.</summary>
+internal static class TimelineEditValidation
+{
+    public static void Validate(EditorProject project, TimelineState before, TimelineState after)
+    {
+        if (before.SequenceId != after.SequenceId || after.SequenceId != project.ActiveSequenceId)
+            throw new InvalidOperationException("The active sequence changed during the edit.");
+        if (after.Tracks.Length != after.LockedTracks.Length ||
+            after.Tracks.Length != after.AudioTracks.Length ||
+            !SequenceSettings.IsValid(after.Settings))
+            throw new InvalidOperationException("Invalid track layout or sequence settings.");
+        var old = before.Clips.GroupBy(c => c.Id).ToDictionary(g => g.Key, g => g.First());
+        var media = project.Media.Select(m => m.Id).ToHashSet(StringComparer.Ordinal);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var clip in after.Clips)
+        {
+            if (string.IsNullOrWhiteSpace(clip.Id) || !ids.Add(clip.Id))
+                throw new InvalidOperationException("Duplicate or missing clip identifier.");
+            if (clip.TrackIndex < 0 || clip.TrackIndex >= after.Tracks.Length ||
+                !double.IsFinite(clip.Start) || clip.Start < 0 ||
+                !double.IsFinite(clip.Duration) || clip.Duration <= 0 ||
+                !double.IsFinite(clip.Start + clip.Duration) || !double.IsFinite(clip.SourceIn))
+                throw new InvalidOperationException("Invalid clip timing or track.");
+            old.TryGetValue(clip.Id, out var prior);
+            if (!string.IsNullOrEmpty(clip.MediaId) && prior?.MediaId != clip.MediaId &&
+                !media.Contains(clip.MediaId))
+                throw new InvalidOperationException("Referenced media is no longer in the project.");
+            if (!string.IsNullOrEmpty(clip.SourceSequenceId) &&
+                prior?.SourceSequenceId != clip.SourceSequenceId &&
+                !project.CanNest(clip.SourceSequenceId, after.SequenceId))
+                throw new InvalidOperationException("Nested sequence is missing or would create a cycle.");
+        }
+    }
+}

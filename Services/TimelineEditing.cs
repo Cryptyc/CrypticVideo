@@ -470,6 +470,7 @@ internal sealed record TimelineClipState(
 
 internal sealed class TimelineState
 {
+    public string SequenceId { get; }
     public TimelineClipState[] Clips { get; }
     public string[] Selection { get; }
     public AudioTrackSettings[] AudioTracks { get; }
@@ -483,13 +484,14 @@ internal sealed class TimelineState
     public ReviewSignoff[] ReviewSignoffs { get; }
     public SequenceSettings Settings { get; }
 
-    private TimelineState(TimelineClipState[] clips, string[] selection,
+    private TimelineState(string sequenceId, TimelineClipState[] clips, string[] selection,
         AudioTrackSettings[] audioTracks, TimelineTrack[] tracks,
         MasterAudioSettings masterAudio, bool[] lockedTracks,
         TimelineMarker[] markers, MulticamGroup[] multicamGroups,
         ReviewComment[] reviewComments, ReviewVersion[] reviewVersions,
         ReviewSignoff[] reviewSignoffs, SequenceSettings settings)
     {
+        SequenceId = sequenceId;
         Settings = settings;
         Clips = clips;
         Selection = selection;
@@ -505,7 +507,7 @@ internal sealed class TimelineState
     }
 
     public static TimelineState Capture(EditorProject project, IEnumerable<string> selection) =>
-        new(project.Clips.Select(TimelineClipState.Capture).ToArray(),
+        new(project.ActiveSequenceId, project.Clips.Select(TimelineClipState.Capture).ToArray(),
             selection.ToArray(), project.AudioTracks.ToArray(),
             project.Tracks.ToArray(), project.MasterAudio,
             project.LockedTracks.ToArray(), project.Markers.ToArray(),
@@ -516,7 +518,7 @@ internal sealed class TimelineState
             project.ActiveSequence.Settings);
 
     public bool SameClips(TimelineState other) =>
-        Clips.SequenceEqual(other.Clips) &&
+        SequenceId == other.SequenceId && Clips.SequenceEqual(other.Clips) &&
         AudioTracks.SequenceEqual(other.AudioTracks) &&
         Tracks.SequenceEqual(other.Tracks) &&
         MasterAudio == other.MasterAudio &&
@@ -528,8 +530,26 @@ internal sealed class TimelineState
         ReviewSignoffs.SequenceEqual(other.ReviewSignoffs) &&
         Settings == other.Settings;
 
+    // Intern equal immutable clip records across adjacent history snapshots.
+    // The snapshot order/selection remain independent; large serialized effects
+    // and keyframe payloads are retained only when they actually change.
+    internal void ShareUnchangedClips(TimelineState previous)
+    {
+        if (SequenceId != previous.SequenceId) return;
+        var old = previous.Clips.GroupBy(c => c.Id).ToDictionary(g => g.Key, g => g.First());
+        for (var i = 0; i < Clips.Length; i++)
+            if (old.TryGetValue(Clips[i].Id, out var prior) && prior == Clips[i]) Clips[i] = prior;
+    }
+
     public void Restore(EditorProject project)
     {
+        if (project.ActiveSequenceId != SequenceId)
+            throw new InvalidOperationException("Timeline state belongs to another sequence.");
+        // Prepare all changed objects before touching the live collection.
+        // Unchanged clips retain their identity, subscriptions and UI caches.
+        var existing = project.Clips.GroupBy(c => c.Id).ToDictionary(g => g.Key, g => g.First());
+        var desired = Clips.Select(state => existing.TryGetValue(state.Id, out var clip) &&
+            TimelineClipState.Capture(clip) == state ? clip : state.Restore()).ToArray();
         // Restore row metadata before raising collection-change callbacks.
         // Undoing a deletion may reintroduce clips on indices that did not
         // exist in the current (smaller) track layout.
@@ -538,8 +558,34 @@ internal sealed class TimelineState
         project.AudioTracks = AudioTracks.ToArray();
         project.MasterAudio = MasterAudio;
         project.LockedTracks = LockedTracks.ToArray();
-        project.Clips.Clear();
-        foreach (var clip in Clips) project.Clips.Add(clip.Restore());
+        var ids = desired.Select(c => c.Id).ToHashSet(StringComparer.Ordinal);
+        if (ids.Count != desired.Length || existing.Count != project.Clips.Count)
+        {
+            // Recovery of a legacy malformed snapshot must still be exact.
+            project.Clips.Clear();
+            foreach (var clip in desired) project.Clips.Add(clip);
+        }
+        else
+        {
+            for (var i = project.Clips.Count - 1; i >= 0; i--)
+                if (!ids.Contains(project.Clips[i].Id)) project.Clips.RemoveAt(i);
+            for (var i = 0; i < desired.Length; i++)
+            {
+                if (i < project.Clips.Count && project.Clips[i].Id == desired[i].Id)
+                {
+                    if (!ReferenceEquals(project.Clips[i], desired[i])) project.Clips[i] = desired[i];
+                    continue;
+                }
+                var index = i;
+                while (index < project.Clips.Count && project.Clips[index].Id != desired[i].Id) index++;
+                if (index < project.Clips.Count)
+                {
+                    project.Clips.Move(index, i);
+                    if (!ReferenceEquals(project.Clips[i], desired[i])) project.Clips[i] = desired[i];
+                }
+                else project.Clips.Insert(i, desired[i]);
+            }
+        }
         project.Markers.Clear();
         project.Markers.AddRange(Markers);
         project.MulticamGroups.Clear();
@@ -571,6 +617,9 @@ internal static class TimelineEditTransaction
             var current = TimelineState.Capture(project, selection());
             if (changed)
             {
+                TimelineEditValidation.Validate(project, before, current);
+                if (before.SameClips(current) && before.Selection.SequenceEqual(current.Selection) &&
+                    Math.Abs(project.PlayheadSeconds - playhead) <= 1e-7) return false;
                 after = current;
                 return true;
             }
@@ -591,6 +640,7 @@ internal sealed class TimelineEditHistory
     private const int MaxSteps = 100;
     private readonly List<TimelineState> _undo = new();
     private readonly List<TimelineState> _redo = new();
+    private TimelineState? _lastState;
 
     public bool CanUndo => _undo.Count > 0;
     public bool CanRedo => _redo.Count > 0;
@@ -599,11 +649,15 @@ internal sealed class TimelineEditHistory
     {
         _undo.Clear();
         _redo.Clear();
+        _lastState = null;
     }
 
-    public int PruneForSource(MediaAsset replacement, bool recordingChanged = true) =>
-        TruncateAtBoundary(_undo, replacement, recordingChanged) +
-        TruncateAtBoundary(_redo, replacement, recordingChanged);
+    public int PruneForSource(MediaAsset replacement, bool recordingChanged = true)
+    {
+        _lastState = null;
+        return TruncateAtBoundary(_undo, replacement, recordingChanged) +
+            TruncateAtBoundary(_redo, replacement, recordingChanged);
+    }
 
     private static int TruncateAtBoundary(List<TimelineState> stack, MediaAsset replacement, bool recordingChanged)
     {
@@ -624,6 +678,9 @@ internal sealed class TimelineEditHistory
     public bool Record(TimelineState before, TimelineState after)
     {
         if (before.SameClips(after)) return false;
+        if (_lastState is not null) before.ShareUnchangedClips(_lastState);
+        after.ShareUnchangedClips(before);
+        _lastState = after;
         _undo.Add(before);
         if (_undo.Count > MaxSteps) _undo.RemoveAt(0);
         _redo.Clear();
@@ -633,8 +690,11 @@ internal sealed class TimelineEditHistory
     public TimelineState? Undo(TimelineState current)
     {
         if (!CanUndo) return null;
-        _redo.Add(current);
         var previous = _undo[^1];
+        if (_lastState is not null) current.ShareUnchangedClips(_lastState);
+        current.ShareUnchangedClips(previous);
+        _redo.Add(current);
+        _lastState = previous;
         _undo.RemoveAt(_undo.Count - 1);
         return previous;
     }
@@ -642,8 +702,11 @@ internal sealed class TimelineEditHistory
     public TimelineState? Redo(TimelineState current)
     {
         if (!CanRedo) return null;
-        _undo.Add(current);
         var next = _redo[^1];
+        if (_lastState is not null) current.ShareUnchangedClips(_lastState);
+        current.ShareUnchangedClips(next);
+        _undo.Add(current);
+        _lastState = next;
         _redo.RemoveAt(_redo.Count - 1);
         return next;
     }

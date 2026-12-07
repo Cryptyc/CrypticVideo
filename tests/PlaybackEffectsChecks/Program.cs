@@ -712,6 +712,72 @@ Check("shared timeline transaction restores failed mutation and leaves no histor
     Near(project.PlayheadSeconds, 1, "rollback did not restore playhead");
 });
 
+Check("editing transaction rejects invalid timing and does not replace unaffected clips", () =>
+{
+    var project = new EditorProject();
+    var first = new TimelineClip { TrackIndex = 2, Duration = 4 };
+    var second = new TimelineClip { TrackIndex = 1, Start = 8, Duration = 3 };
+    project.Clips.Add(first); project.Clips.Add(second);
+    var before = TimelineState.Capture(project, new[] { first.Id });
+    var ok = TimelineEditTransaction.TryApply(project, before, () => before.Selection, () =>
+    {
+        first.Duration = -1;
+        return true;
+    }, out var after, out var error, out var restored);
+    Expect(!ok && restored && after is null && error is InvalidOperationException,
+        "invalid edit was committed");
+    Expect(ReferenceEquals(project.Clips[1], second), "rollback replaced unrelated clip");
+    Expect(before.SameClips(TimelineState.Capture(project, before.Selection)), "rollback lost state");
+    var noOp = TimelineEditTransaction.TryApply(project, before, () => before.Selection,
+        () => true, out _, out _, out _);
+    Expect(!noOp, "successful no-op published an edit");
+});
+
+Check("timeline history shares unchanged payloads and preserves unrelated clip identity", () =>
+{
+    var project = new EditorProject();
+    var first = new TimelineClip { TrackIndex = 2, Duration = 4 };
+    var second = new TimelineClip { TrackIndex = 1, Start = 8, Duration = 3 };
+    project.Clips.Add(first); project.Clips.Add(second);
+    var before = TimelineState.Capture(project, new[] { first.Id });
+    first.Start = 5; first.TrackIndex = 0;
+    var after = TimelineState.Capture(project, new[] { first.Id });
+    var impact = TimelineEditImpact.Between(before, after);
+    Expect(impact.RenderChanged && !impact.FullSequence && impact.Ranges.Count == 2 &&
+        impact.Ranges.Any(r => r.Track == 2 && r.Start == 0 && r.End == 4) &&
+        impact.Ranges.Any(r => r.Track == 0 && r.Start == 5 && r.End == 9), "old/new range lost");
+    var history = new TimelineEditHistory();
+    Expect(history.Record(before, after), "edit not recorded");
+    Expect(ReferenceEquals(before.Clips[1], after.Clips[1]), "unchanged payload duplicated");
+    history.Undo(after)!.Restore(project);
+    Expect(ReferenceEquals(project.Clips[1], second), "undo replaced unrelated clip");
+    history.Redo(before)!.Restore(project);
+    Expect(ReferenceEquals(project.Clips[1], second), "redo replaced unrelated clip");
+    Expect(after.SameClips(TimelineState.Capture(project, after.Selection)), "redo lost state");
+});
+
+Check("document revisions distinguish metadata, renders and stale save completion", () =>
+{
+    var state = new ProjectEditState();
+    state.Changed(render: false);
+    var saved = state.DocumentRevision;
+    Expect(state.RenderRevision == 0 && state.IsDirty, "metadata invalidated render revision");
+    state.Changed(render: true);
+    state.Saved(saved);
+    Expect(state.IsDirty && state.RenderRevision == 1, "stale save cleared a later edit");
+    state.Saved(state.DocumentRevision);
+    Expect(!state.IsDirty, "current save did not clear dirty state");
+    var project = new EditorProject();
+    var before = TimelineState.Capture(project, Array.Empty<string>());
+    project.Markers.Add(new TimelineMarker("m", 1, "Marker"));
+    var after = TimelineState.Capture(project, Array.Empty<string>());
+    var impact = TimelineEditImpact.Between(before, after);
+    Expect(!before.SameClips(after) && !impact.RenderChanged, "marker edit invalidated render");
+    state.Replace(recovered: true);
+    Expect(state.IsDirty && state.LastAutosavedRevision == state.DocumentRevision,
+        "recovery revision not initialized");
+});
+
 Check("bounded native-deadline playback completes at Out without truncating snapshot", () =>
 {
     var sequence = new RenderSequence(Array.Empty<RenderClip>(), 4, SequenceSettings.Default);
