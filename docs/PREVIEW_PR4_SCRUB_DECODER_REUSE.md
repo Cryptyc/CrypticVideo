@@ -25,10 +25,11 @@ frame rate**, including 24000/1001, 30000/1001 and 60000/1001.
   ahead of the current target are consumed but are **not published** to the
   viewer or stored in the LRU. Obsolete frames use pooled transient
   buffers rather than new permanent 2 MiB arrays.
-- **Small reverse lookbehind.** Reverse gesture windows may begin up to
-  **8 frames before** the requested one, warming already-decoded backward
-  frames for shuttle and frame-step operations. The first visible frame
-  retains exact sequence-frame alignment.
+- **Immediate reverse target, optional lookbehind.** Every decoder window
+  starts at the requested frame, even while stepping backwards. After that
+  exact frame is visible, a cancellable, lower-priority job may prefetch up
+  to **8 prior frames** into the LRU, behind the full-quality refiner.
+  Reverse speculation never delays the user's first visible target.
 - **Predictable seek/reopen.** A target outside the decoder window, behind
   stdout's cursor with no matching cached image, or more than **24 frames**
   ahead of the unread cursor starts a new, directly seeked process instead
@@ -39,29 +40,49 @@ frame rate**, including 24000/1001, 30000/1001 and 60000/1001.
   memory pressure), one foreground decode gate, one active scrub
   generation, and **650 ms of idle waiting** before the process exits.
   Cancelling or changing revision/proxies ends the old FFmpeg child.
-- **Keep lossless disk caches useful.** A ready FFV1 composite cache tile
-  is streamed a frame at a time with the same demand backpressure,
-  instead of staging a multi-second tile entirely in RAM. Incomplete
-  tiles are invalidated and composed afresh; valid frames published before
-  a later failure remain safe to overwrite by the fallback.
-- **High-quality paused preview still wins.** After the playhead settles,
-  the existing original-media 1080p/4K still refiner gets the single
-  decoder gate. A low-res session is preempted early **only if its exact
-  requested frame was already shown**. Slow sources are not left
-  without an initial preview image due to premature cancellation.
+- **Keep lossless disk caches useful across boundaries.** Ready FFV1
+  composite tiles are streamed one frame at a time with the same demand
+  backpressure. The decoder follows **successive 180-frame cache tiles**;
+  when one is absent or corrupt it composes only the uncached *suffix*,
+  retaining all preceding valid frames. It never materialises a whole
+  120-frame burst in RAM.
+- **Event-driven high-quality refinement.** After the playhead settles,
+  the existing original-media 1080p/4K refiner registers a request to
+  inherit the decoder gate. The low-res session relinquishes it **as soon
+  as the exact requested frame is displayed**, even when the refiner
+  registered before presentation. The refiner does not wait for ten
+  speculative frames or a 650 ms idle timeout.
+- **Stalled reads are bounded.** FFmpeg has a **15-second per-frame read
+  deadline** and a **10-second process-exit deadline**, independently of
+  the 650 ms idle timeout. Expired children are killed and the gate
+  released, with a visible error or software fallback.
 
 ### GPU-first scrubbing
 
 The pre-existing GPU-first compositor keeps its persistent FFmpeg D3D11VA
 decoder and three imported D3D11 output slots. PR 4 adds an independent
-**paused-still request epoch**. A native render for an older playhead
-position, completed after a more recent paused request, is discarded
+**transport-wide scrub/seek epoch**. A native render for an older playhead
+position, including one originally **submitted during live playback**
+before the user paused, is discarded when a newer seek supersedes it
 using the already-supported `cv_composite_discard` keyed mutex transition
 **1 → 0**, without CPU pixel readback or Avalonia presentation.
 
-The native discard is performed outside the UI thread and cannot invalidate
-a live audio-clock playback frame. The native ABI stays **7**, so PR 4 does
+The native discard is performed outside the UI thread; frames belonging to
+the *current* audio-clock generation are never discarded just because
+they are live playback rather than paused stills. The native ABI stays
+**7**, so PR 4 does
 not require new C++ exports or changes to codec dependencies.
+
+### Source/Record monitor
+
+The independent Source/Record window now uses the **same
+`ScrubDecoderSession` latest-target policy** for ordinary videos. It
+retains a single FFmpeg source decoder across nearby slider positions,
+with a **12-frame 960×540 LRU (~24 MiB)**, software decode watchdog and
+generation/path cancellation. Process launch and reads run on a worker,
+not the Avalonia input dispatcher. Static images retain their original
+one-frame decode path. The viewer's source-preview cadence is the
+existing 30 fps; Source In/Out editing values are not rounded or changed.
 
 ## Automatic invalidation
 
@@ -75,8 +96,10 @@ revision rules remain in place.
 ## Monitoring and manual validation on Windows
 
 The existing **Render Diagnostics / Profiler** now records
-`Paused scrub decoder reused` and `Native stale scrub frame discarded`
-observations alongside `Paused seek → displayed frame`. Compare these
+`Paused scrub decoder reused`, `Paused reverse frames warmed`,
+`Source monitor decoder reused` and
+`Native stale scrub frame discarded` observations alongside
+`Paused seek → displayed frame`. Compare these
 counts and seek-to-visible latency before and after PR 4 using the same
 source/project and preview-quality settings; no unverified speedup
 percentage is claimed.
@@ -88,8 +111,8 @@ Suggested reproducible checks:
    active while the cursor is within the session and that every displayed
    frame matches the playhead.
 2. Hold Left Arrow / run the J reverse shuttle. Verify the eight-frame
-   reverse lookbehind provides cached backward images and no negative
-   source seek is issued at frame 0.
+   reverse lookbehind is speculative *after* the selected target appears,
+   and no negative source seek is issued at frame 0.
 3. Drag quickly across a cut, masks, stacked effects and an animated
    transition; skip far forward and back. Confirm the old decoder cancels
    cleanly on distant jumps and no superseded image flashes.
@@ -103,24 +126,41 @@ Suggested reproducible checks:
 6. Enable GPU FX on a supported timeline. Drag the playhead repeatedly
    while one D3D11 frame is in flight. The old frame must be discarded,
    its keyed mutex returned, and the newest target eventually shown.
-   Start audio-clock playback and confirm the live frame scheduler does
-   **not** use the paused-still discard rule.
+   Start audio-clock playback, pause while a GPU frame is in flight,
+   then seek elsewhere. Confirm the old playback frame is discarded and
+   current-generation audio-clock frames remain visible.
 7. Use a resource-heavy four-layer source and trigger high-memory
    pressure. Verify bounded decoder windows/LRU storage and that
    cancellation does not strand FFmpeg, the D3D11 texture ring or the
    full-quality still refiner.
+8. Move the Source/Record slider repeatedly over ordinary video, then
+   select another source or close the monitor. Confirm decoder reuse,
+   immediate latest-frame presentation and source-specific cache invalidation.
+9. Prepare a ready lossless FFV1 tile and scrub across its 180-frame
+   boundary into an adjacent tile or an uncached region. Confirm no
+   duplicate/dropped frame and that only the uncached suffix is composed.
+10. Temporarily stall/damage an FFmpeg source. Confirm its 15-second read
+    watchdog releases the decoder gate and returns an error, rather than
+    blocking the next seek or original-media still refinement.
 
 Run opt-in managed logic checks:
 
 ```powershell
 dotnet run -c Debug --project tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj
-.\\scripts\\Test-ScrubDecoderReuse.ps1 -GenerateMedia
+.\\scripts\\Test-ScrubDecoderReuse.ps1 -GenerateMedia -Benchmark
 ```
 
 The optional PowerShell smoke runs **actual FFmpeg software compositing**:
 it requests one frame, lets the same open decoder pause at its lookahead,
-retargets to another frame, validates both complete BGRA outputs and
-verifies clean shutdown from the same invocation. The logic-only checks
+retargets to another frame, verifies **different moving-source pixels**
+and compares the resulting frame against an independent direct seek,
+then verifies clean shutdown from the same invocation. With
+`-Benchmark` it also writes actual FFmpeg baseline/reuse timing and
+managed allocation measurements to
+`benchmark-reports/scrub-pr4-comparison.json` across 24, 29.97, 30, 59.94
+and 60 fps, both one-layer and two-layer compositions, including sample
+ranges crossing FFV1 segment-frame boundaries. The file notes explicitly
+that frame-boundary geometry does not prove a ready disk tile exists. The logic-only checks
 remain free of media and hardware dependencies.
 
 Tests cover rational/boundary window planning, reverse lookbehind,
@@ -135,9 +175,9 @@ The FFmpeg subprocess filter graph cannot efficiently seek backwards in
 place. Backward frames must come from the bounded LRU or a new process;
 the *reused decoder* refers to one open forward FFmpeg output session,
 not a new reusable libavcodec C# binding. The native path already uses
-persistent libavcodec/D3D11VA decoders. The first frame after a reverse
-direction change can require decoding the eight-frame lookbehind before
-appearing. The software still cache remains fixed 960×540; 1080p/4K
+persistent libavcodec/D3D11VA decoders. Reverse lookbehind is never a prerequisite to displaying its target,
+but can be skipped under busy decoder/refiner conditions. The software
+still cache remains fixed 960×540; 1080p/4K
 inspection is rendered separately after the cursor settles. Audio
 scrubbing with pitched snippets, bidirectional decode pre-roll, and
 hardware-specific cache scheduling may be considered later.
