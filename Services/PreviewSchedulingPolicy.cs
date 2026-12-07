@@ -56,6 +56,13 @@ internal static class PreviewSchedulingPolicy
         renderedFrame >= 0 && latestAudioFrame >= 0 &&
         (long)latestAudioFrame - renderedFrame > permittedLag;
 
+    /// <summary>Repeated audio-clock callbacks for the exact same
+    /// rational frame are coalesced; a plan swap or surface reinitialization
+    /// resets the accepted frame and allows a fresh render.</summary>
+    internal static bool DuplicateGpuDeadline(int frame,
+        int lastSubmittedFrame, bool samePlan) =>
+        samePlan && frame >= 0 && frame == lastSubmittedFrame;
+
     internal static int GpuFrame(double seconds, SequenceFrameRate rate) =>
         GpuFirstFrameSchedule.FrameAt(seconds, rate);
 }
