@@ -76,6 +76,8 @@ Check("scrub decoder retains latest target and pauses stdout read until retarget
         scrub.Snapshot().Target == 110 &&
         scrub.TryRetarget(145),
         "cached reverse scrub destroyed a still-usable forward decoder");
+    Expect(!scrub.TryRetarget(160),
+        "distant mouse jump was decoded sequentially instead of seeking");
     Expect(!scrub.TryRetarget(170),
         "decoder reused a process beyond its bounded output window");
     scrub.Complete();
