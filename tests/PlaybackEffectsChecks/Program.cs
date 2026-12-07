@@ -1578,7 +1578,7 @@ if (args.Length > 0 && args[0] == "--scrub-bench")
                         clipA,
                         clipA with
                         {
-                            Id = "benchmark-B", TrackIndex = 1,
+                            Name = "benchmark-B", TrackIndex = 1,
                             Effects = new ClipEffects(
                                 Opacity: .55, RotationDegrees: 8,
                                 Zoom: 1.08)
