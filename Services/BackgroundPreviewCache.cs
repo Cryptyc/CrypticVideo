@@ -341,9 +341,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
             bool Affected(int tile)
             {
                 if (impact is not { CanReuseStills: true } || rate is null) return true;
-                var start = (double)tile * SegmentFrames / rate.Value.Value;
-                var end = ((double)tile + 1) * SegmentFrames / rate.Value.Value;
-                var margin = 1d / rate.Value.Value;
+                var start = (double)tile * SegmentFrames / rate.Value;
+                var end = ((double)tile + 1) * SegmentFrames / rate.Value;
+                var margin = 1d / rate.Value;
                 return impact.Ranges.Any(r => start-margin <= r.End && end+margin >= r.Start);
             }
             // Ready tiles are still checked against the fresh graph identity

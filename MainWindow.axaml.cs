@@ -1156,8 +1156,8 @@ public partial class MainWindow : Window
         _editHistory.Complete(redo, current, state);
         TrimProjectHistory();
         _sourceWindow?.RefreshTracks();
-        if (settingsBefore != _project.SequenceSettings) OnSequenceSettingsChanged();
         PublishTimelineChange(current, state);
+        if (settingsBefore != _project.SequenceSettings) OnSequenceSettingsChanged();
         RebuildTrackDependentPanels();
         RefreshClipViews();
         RefreshReviewWorkspace();

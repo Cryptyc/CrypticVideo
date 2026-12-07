@@ -61,3 +61,6 @@ revision in Render In Place, protected pre-render requests from speculative
 normalization, added cross-domain eviction cutoffs and detached title shapes.
 Selective still/manual-tile reuse is limited to simple local graphs, and all
 ready manual tiles continue to be checked against fresh graph identities.
+
+Final static checks also removed redundant sequence-settings revision publication
+and added targeted still-cache and mixed source/timeline ordering regressions.

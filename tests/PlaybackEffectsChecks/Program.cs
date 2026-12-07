@@ -820,6 +820,50 @@ Check("title snapshot detaches mutable shape lists", () =>
         before==TimelineClipState.Capture(before.Restore()),"title shape history aliased");
 });
 
+Check("selective still cache promotes only unaffected current-proxy frames", () =>
+{
+    var project = new EditorProject();
+    var clip = new TimelineClip { TrackIndex=2, Start=1, Duration=2 };
+    project.Clips.Add(clip);
+    var before = TimelineState.Capture(project,Array.Empty<string>());
+    clip.Start=2;
+    var after=TimelineState.Capture(project,Array.Empty<string>());
+    var impact=TimelineEditImpact.Between(before,after);
+    Expect(impact.CanReuseStills,"plain local edit not eligible");
+    var stills=new CompositeStillCache();
+    var rate=project.SequenceSettings.FrameRate;
+    var affected=PreviewFrameConsistency.FrameAt(2,rate);
+    var outside=PreviewFrameConsistency.FrameAt(8,rate);
+    stills.Store(10,affected,4,new byte[FfmpegMediaService.FrameByteCount]);
+    stills.Store(10,outside,4,new byte[FfmpegMediaService.FrameByteCount]);
+    stills.Store(10,outside,3,new byte[FfmpegMediaService.FrameByteCount]);
+    stills.AdvanceRevision(10,11,4,rate,impact);
+    Expect(stills.Count==1 && stills.TryGet(11,outside,4,out _) &&
+        !stills.TryGet(11,affected,4,out _) && !stills.TryGet(11,outside,3,out _),
+        "stale/affected still promoted or unaffected still lost");
+});
+
+Check("timeline and source histories preserve one chronological replay order", () =>
+{
+    var project = new EditorProject();
+    var before=TimelineState.Capture(project,Array.Empty<string>());
+    project.Markers.Add(new TimelineMarker("ordered",1,"marker"));
+    var after=TimelineState.Capture(project,Array.Empty<string>());
+    var timeline=new TimelineEditHistory();
+    timeline.Record(before,after);
+    var asset=new MediaAsset { FilePath="ordered.mov", HasVideo=true, DurationSeconds=5 };
+    var sources=new SourceEditHistory();
+    var entry=new SourceEdit(asset,asset,new SourceMediaSettings(),new SourceMediaSettings(),
+        "source",Array.Empty<SourceCleanupChange>());
+    sources.Record(entry);
+    Expect(EditHistoryOrder.Prefer(sources.Order(false),timeline.Order(false),false),
+        "newest source edit not preferred");
+    sources.Complete(false,entry);
+    timeline.Complete(false,after,before);
+    Expect(EditHistoryOrder.Prefer(timeline.Order(true),sources.Order(true),true),
+        "oldest timeline redo not preferred");
+});
+
 Check("save point equality includes project edits but excludes navigation", () =>
 {
     var project = new EditorProject();
