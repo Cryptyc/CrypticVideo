@@ -34,6 +34,82 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("predictive cache recognizes repeated jumps without expanding tile budgets", () =>
+{
+    var predictor = new PreviewNavigationPredictor();
+    var ticks = Stopwatch.GetTimestamp();
+    var interval = Stopwatch.Frequency / 10; // Deterministic 100 ms gestures
+    predictor.ObserveFrame(0, ticks);
+    predictor.ObserveFrame(180, ticks + interval);
+    predictor.ObserveFrame(360, ticks + interval * 2);
+    var hints = predictor.Hints(playing: false,
+        highMemoryPressure: false, segmentCount: 30);
+    Expect(hints.Direction == 1 && hints.PredictedTile == 3 &&
+        hints.PredictionConfidence >= .65,
+        "repeat forward jumps did not predict the next tile");
+    var predicted = PreviewSchedulingPolicy.CachePriority(2, 30, hints);
+    Expect(predicted[0] == 2 && predicted[1] == 3 &&
+        predicted.Count <= 7 && predicted.Distinct().Count() == predicted.Count,
+        "cache prediction displaced current tile, duplicated work or exceeded budget");
+
+    // A regular 3-tile jump should be prioritised over the usual
+    // immediately adjacent tile, without ever jumping beyond bounds.
+    predictor.Reset();
+    predictor.ObserveFrame(0, ticks);
+    predictor.ObserveFrame(540, ticks + interval);
+    predictor.ObserveFrame(1080, ticks + interval * 2);
+    var jump = predictor.Hints(playing: false,
+        highMemoryPressure: false, segmentCount: 20);
+    var priority = PreviewSchedulingPolicy.CachePriority(6, 20, jump);
+    Expect(jump.PredictedTile == 9 && priority[0] == 6 &&
+        priority[1] == 9, "repeat long-range jumps were not promoted");
+
+    var limited = PreviewSchedulingPolicy.CachePriority(6, 20,
+        jump with { HighMemoryPressure = true });
+    Expect(limited.Count <= 3 && limited[0] == 6 &&
+        !limited.Contains(9),
+        "prediction ignored memory pressure and scheduled speculative long seek");
+
+    predictor.ObserveFrame(540, ticks + interval * 3);
+    var back = predictor.Hints(playing: false,
+        highMemoryPressure: false, segmentCount: 20);
+    Expect(back.Direction == -1 && back.RevisitTile == 6,
+        "A/B navigation lost the previous editing location");
+    predictor.Reset();
+    var reset = predictor.Hints(false, false, 20);
+    Expect(reset.PredictedTile == -1 && reset.RevisitTile == -1,
+        "project change reused stale prediction from a previous timeline");
+});
+
+Check("native GPU workload predicts render pressure without quality flapping", () =>
+{
+    var workload = new GpuPreviewWorkloadBudget();
+    Expect(workload.SampleCount == 0 && workload.SlowWindows == 0,
+        "new native workload estimator inherited stale render cost");
+    workload.ObserveRender(double.NaN, 30);
+    workload.ObserveRender(-1, 30);
+    Expect(workload.SampleCount == 0, "invalid GPU timings changed the budget");
+    workload.ObserveRender(52, 30);
+    Expect(workload.SlowWindows == 0,
+        "one slow native frame downgraded adaptive quality prematurely");
+    workload.ObserveRender(50, 30);
+    Expect(workload.SlowWindows > 0 &&
+        GpuPreviewWorkloadBudget.EffectiveSlowWindows(0, workload.SlowWindows) > 0,
+        "consecutive 50ms compositor frames did not detect 30fps pressure");
+    for (var i = 0; i < 30; i++) workload.ObserveRender(8, 30);
+    Expect(workload.SlowWindows == 0,
+        "sustained healthy render durations did not restore adaptive headroom");
+    workload.ObserveBusy();
+    workload.ObserveBusy();
+    Expect(workload.SlowWindows > 0,
+        "native busy responses did not register workload pressure");
+    Expect(GpuPreviewWorkloadBudget.EffectiveSlowWindows(3, 1) == 3,
+        "native cost predictor could override the worse audio transport pressure");
+    workload.Reset();
+    Expect(workload.EstimatedRenderMs == 0 && workload.SlowWindows == 0 &&
+        workload.SampleCount == 0, "a new source plan retained old workload");
+});
+
 Check("smart preview cache prioritizes current tile and scrub direction", () =>
 {
     var forward = PreviewSchedulingPolicy.CachePriority(
