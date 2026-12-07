@@ -26,6 +26,14 @@ internal static class GpuAdvancedPreparationService
     private const int MonitorBitrateKbps = 35000;
     public const double MaximumPreviewSeconds = 300; // 5 minutes, bounded output
     private const long MaxCacheBytes = 2L * 1024 * 1024 * 1024;
+    internal readonly record struct MonitoringProfile(
+        int Width, int Height, int BitrateKbps);
+
+    internal static MonitoringProfile ProfileFor(bool highQualityMonitor) =>
+        highQualityMonitor
+            ? new(MonitorWidth, MonitorHeight, MonitorBitrateKbps)
+            : new(DefaultWidth, DefaultHeight, DefaultBitrateKbps);
+
     private static readonly SemaphoreSlim Gate = new(1, 1);
     private static readonly string CacheDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -51,10 +59,9 @@ internal static class GpuAdvancedPreparationService
             throw new NotSupportedException(
                 "The native prepared preview currently supports 16:9 timelines.");
 
-        var width = highQualityMonitor ? MonitorWidth : DefaultWidth;
-        var height = highQualityMonitor ? MonitorHeight : DefaultHeight;
-        var bitrate = highQualityMonitor ? MonitorBitrateKbps :
-            DefaultBitrateKbps;
+        var profile = ProfileFor(highQualityMonitor);
+        var (width, height, bitrate) =
+            (profile.Width, profile.Height, profile.BitrateKbps);
         await Gate.WaitAsync(cancellation);
         try
         {
