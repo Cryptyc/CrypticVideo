@@ -27,6 +27,7 @@ internal sealed class SourceRecordWindow : Window
     private readonly Slider _seek = new() { Minimum = 0, Maximum = 1 };
     private readonly Image _image = new() { Stretch = Stretch.Uniform };
     private readonly TextBlock _time = new();
+    private readonly TextBlock _frameStatus = new() { TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _feedback = new() { TextWrapping = TextWrapping.Wrap };
     private readonly TextBox _sourceIn = new() { Watermark = "source in" };
     private readonly TextBox _sourceOut = new() { Watermark = "source out" };
@@ -119,6 +120,7 @@ internal sealed class SourceRecordWindow : Window
         root.Children.Add(_seek);
         _time.Foreground = Brush.Parse("#C7DDF5");
         root.Children.Add(_time);
+        root.Children.Add(_frameStatus);
 
         var markRow = new StackPanel
         {
@@ -244,8 +246,11 @@ internal sealed class SourceRecordWindow : Window
         var media = _source.SelectedItem as MediaAsset;
         _time.Text = media is null ? "Select a source" :
             $"{media.Name}   {Format(_seek.Value)} / {Format(media.DurationSeconds)}";
+        _image.IsVisible = false;
+        _frameStatus.Text = "Loading source frame…";
         if (media is null || !media.HasVideo)
         {
+            _frameStatus.Text = "No video source available.";
             _sourceScrub?.Complete();
             _decode?.Cancel();
             return;
@@ -326,6 +331,8 @@ internal sealed class SourceRecordWindow : Window
         for (var y = 0; y < FfmpegMediaService.PreviewHeight; y++)
             Marshal.Copy(pixels, y * rowWidth,
                 IntPtr.Add(locked.Address, y * locked.RowBytes), rowWidth);
+        _image.IsVisible = true;
+        _frameStatus.Text = "Source frame ready";
         _image.InvalidateVisual();
     }
 
@@ -351,17 +358,20 @@ internal sealed class SourceRecordWindow : Window
             {
                 var pixels = await FfmpegMediaService.DecodeStillAsync(path,
                     seconds, token, exactSource: true);
-                if (!_closing && !token.IsCancellationRequested &&
-                    ReferenceEquals(_decode, cancel) && pixels is not null)
-                    PresentSourcePixels(pixels);
+                if (!_closing && !token.IsCancellationRequested && ReferenceEquals(_decode, cancel))
+                {
+                    if (pixels is not null && pixels.Length >= FfmpegMediaService.FrameByteCount)
+                        PresentSourcePixels(pixels);
+                    else _frameStatus.Text = "Source frame unavailable.";
+                }
             }
             finally { _decodeGate.Release(); }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            if (!_closing && !token.IsCancellationRequested)
-                _feedback.Text = "Source preview: " + ex.Message;
+            if (!_closing && !token.IsCancellationRequested && ReferenceEquals(_decode, cancel))
+                _frameStatus.Text = "Source preview failed: " + ex.Message;
         }
         finally
         {
@@ -444,9 +454,15 @@ internal sealed class SourceRecordWindow : Window
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            if (!_closing && !token.IsCancellationRequested)
+            if (!token.IsCancellationRequested)
                 Dispatcher.UIThread.Post(() =>
-                    _feedback.Text = "Source scrub preview: " + ex.Message);
+                {
+                    if (!_closing && !token.IsCancellationRequested && ReferenceEquals(_decode, cancel))
+                    {
+                        _image.IsVisible = false;
+                        _frameStatus.Text = "Source scrub preview failed: " + ex.Message;
+                    }
+                });
         }
         finally
         {
@@ -462,6 +478,9 @@ internal sealed class SourceRecordWindow : Window
             {
                 if (ReferenceEquals(_decode, cancel))
                 {
+                    if (!_closing && !token.IsCancellationRequested && !_image.IsVisible &&
+                        _frameStatus.Text == "Loading source frame…")
+                        _frameStatus.Text = "Requested source frame unavailable.";
                     _decode = null;
                     _sourceScrub = null;
                 }

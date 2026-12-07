@@ -84,7 +84,9 @@ public partial class MainWindow
         var succeeded = false;
         TimelineKeyboardEdit(() =>
         {
-            succeeded = TimelineEditing.RippleDeleteRange(_project, start, end);
+            var tracks = ProfessionalTrimEditing.MarkedRippleTracks(_project, start);
+            if (tracks.Count == 0) return false;
+            succeeded = TimelineEditing.RippleDeleteRange(_project, start, end, tracks);
             if (succeeded)
             {
                 var old = _project.PlayheadSeconds;

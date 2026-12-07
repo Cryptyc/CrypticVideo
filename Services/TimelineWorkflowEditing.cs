@@ -36,25 +36,36 @@ internal static class TimelineWorkflowEditing
             throw new ArgumentException("Mark exactly three endpoints; clear the fourth.");
         if (provided.Any(t => t.HasValue && (!double.IsFinite(t.Value) || t < 0)))
             throw new ArgumentException("Edit marks must be nonnegative finite times.");
+        // Record positions are sequence-frame aligned; source timestamps
+        // retain their independent timebase, especially matched VFR/CFR frames.
         double Q(double t) => Math.Round(t * fps, MidpointRounding.AwayFromZero) / fps;
-        var si = sourceIn.HasValue ? Q(sourceIn.Value) : (double?)null;
-        var so = sourceOut.HasValue ? Q(sourceOut.Value) : (double?)null;
+        var si = sourceIn;
+        var so = sourceOut;
         var ri = recordIn.HasValue ? Q(recordIn.Value) : (double?)null;
         var ro = recordOut.HasValue ? Q(recordOut.Value) : (double?)null;
-        var duration = si.HasValue && so.HasValue ? so.Value - si.Value :
-            ri.HasValue && ro.HasValue ? ro.Value - ri.Value :
-            si.HasValue && ri.HasValue && ro.HasValue ? ro.Value - ri.Value :
-            so.HasValue && ri.HasValue && ro.HasValue ? ro.Value - ri.Value :
-            throw new ArgumentException("Source and record marks are incomplete.");
-        if (duration < 1 / fps - 1e-7)
+        double duration;
+        if (si.HasValue && so.HasValue)
+        {
+            // Fit complete sequence frames inside the explicitly marked
+            // source interval; never silently move its In or exceed its Out.
+            duration = Math.Floor((so.Value - si.Value) * fps + 1e-7) / fps;
+            so = si.Value + duration;
+        }
+        else if (ri.HasValue && ro.HasValue) duration = ro.Value - ri.Value;
+        else throw new ArgumentException("Source and record marks are incomplete.");
+        if (!double.IsFinite(duration) || duration < 1 / fps - 1e-7)
             throw new ArgumentException("The edit must be at least one frame long.");
         si ??= so!.Value - duration;
         so ??= si.Value + duration;
         ri ??= ro!.Value - duration;
         ro ??= ri.Value + duration;
-        if (si.Value < -1e-6 || ri.Value < -1e-6 ||
-            so.Value > sourceDuration + .00001 || ro.Value > 24 * 3600)
+        if (!double.IsFinite(si.Value) || !double.IsFinite(so.Value) ||
+            !double.IsFinite(ri.Value) || !double.IsFinite(ro.Value) ||
+            si.Value < -1e-7 || ri.Value < -1e-7 ||
+            so.Value > sourceDuration + 1e-7 || ro.Value > 24 * 3600)
             throw new ArgumentException("The edit extends outside the source or sequence.");
+        si = Math.Max(0, si.Value);
+        ri = Math.Max(0, ri.Value);
         return new Placement(si.Value, so.Value, ri.Value, ro.Value);
     }
 
@@ -127,7 +138,8 @@ internal static class TimelineWorkflowEditing
         var at = placement.RecordIn;
         var length = placement.Duration;
         if (mode == PlacementMode.Insert && !ProfessionalTrimEditing.CanRipple(project,
-            project.Clips.Where(c => impacted.Contains(c.TrackIndex) && c.Start + c.Duration > at + 1e-7)))
+            project.Clips.Where(c => impacted.Contains(c.TrackIndex) && c.Start + c.Duration > at + 1e-6),
+            c => c.Start + 1e-6 >= at ? ProfessionalTrimEditing.RippleAction.Move : ProfessionalTrimEditing.RippleAction.Split))
             throw new InvalidOperationException("Insert would partially move a linked group.");
         if (mode == PlacementMode.Insert)
         {
@@ -149,6 +161,7 @@ internal static class TimelineWorkflowEditing
                 right.KeepKeyframesInRange(leftDuration, clip.Duration);
                 right.ClampTransitionsToDuration(right.Duration);
                 clip.KeepKeyframesInRange(0, leftDuration);
+                clip.KeepCaptionWordsInRange(0, leftDuration);
                 clip.Duration = leftDuration;
                 clip.ClampTransitionsToDuration(leftDuration);
                 project.Clips.Add(right);
@@ -218,7 +231,8 @@ internal static class TimelineWorkflowEditing
         }
         var offset = at - first;
         if (mode == PlacementMode.Insert && !ProfessionalTrimEditing.CanRipple(project,
-            project.Clips.Where(c => impacted.Contains(c.TrackIndex) && c.Start + c.Duration > at + 1e-7)))
+            project.Clips.Where(c => impacted.Contains(c.TrackIndex) && c.Start + c.Duration > at + 1e-7),
+            c => c.Start + 1e-7 >= at ? ProfessionalTrimEditing.RippleAction.Move : ProfessionalTrimEditing.RippleAction.Split))
             throw new InvalidOperationException("Paste insert would partially move a linked group.");
         if (mode == PlacementMode.Insert)
         {
@@ -239,6 +253,7 @@ internal static class TimelineWorkflowEditing
                 right.KeepKeyframesInRange(left, clip.Duration);
                 right.ClampTransitionsToDuration(right.Duration);
                 clip.KeepKeyframesInRange(0, left);
+                clip.KeepCaptionWordsInRange(0, left);
                 clip.Duration = left;
                 clip.ClampTransitionsToDuration(left);
                 project.Clips.Add(right);

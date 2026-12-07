@@ -237,6 +237,7 @@ public partial class TimelineView : Control
             // One lookup table per redraw, instead of searching the media list for every clip.
             var mediaById = new Dictionary<string, MediaAsset>(StringComparer.Ordinal);
             foreach (var media in Project.Media) mediaById.TryAdd(media.Id, media);
+            var syncOffsets = ProfessionalTrimEditing.SyncOffsets(Project);
             foreach (var clip in Project.Clips)
             {
                 var x = XAt(clip.Start);
@@ -357,8 +358,7 @@ public partial class TimelineView : Control
                                 clip.TimeRemap.SpeedAt(0).ToString("0.#") + "×")
                         : "";
                     var title = label.Length > 24 ? label[..21] + "…" : label;
-                    var sync = ProfessionalTrimEditing.SyncOffset(Project, clip);
-                    var syncTag = sync is long offset && offset != 0 ? $"  [{offset:+#;-#}f]" : "";
+                    var syncTag = syncOffsets.TryGetValue(clip.Id, out var offset) ? $"  [{offset:+#;-#}f]" : "";
                     Label(context, title + speedTag + syncTag, x + 8, y + 6, 11,
                         syncTag.Length > 0 ? Brushes.Orange : Brushes.White);
                     if (asset is { IsMissing: true })

@@ -188,6 +188,62 @@ internal sealed class AdvancedTimelineEdit
                 !all.ContainsKey(c.Id)))
                 return null;
         }
+        // A linked group must receive the same geometry/source operation,
+        // not merely appear in the affected set.
+        var roles = new Dictionary<string, (int Start, int Duration, int Source)>(StringComparer.Ordinal);
+        bool Role(Baseline b, int start, int duration, int source)
+        {
+            if (roles.ContainsKey(b.Clip.Id)) return false;
+            roles[b.Clip.Id] = (start, duration, source);
+            return true;
+        }
+        foreach (var target in targets)
+        {
+            if (tool == TimelineTool.Roll) continue;
+            var roleOk = tool switch
+            {
+                TimelineTool.Ripple => leftEdge ? Role(target, 0, -1, 1) : Role(target, 0, 1, 0),
+                TimelineTool.Slip => Role(target, 0, 0, 1),
+                TimelineTool.Slide => Role(target, 1, 0, 0),
+                _ => false
+            };
+            if (!roleOk) return null;
+        }
+        foreach (var follower in followers)
+            if (!Role(follower, leftEdge ? -1 : 1, 0, 0)) return null;
+        foreach (var pair in pairs)
+            if (!Role(pair.Left, 0, 1, 0) || !Role(pair.Right, 1, -1, 1)) return null;
+        foreach (var linked in all.Values.Where(b => !string.IsNullOrEmpty(b.Clip.LinkGroupId))
+            .GroupBy(b => b.Clip.LinkGroupId, StringComparer.Ordinal))
+            if (linked.Select(b => roles[b.Clip.Id]).Distinct().Count() != 1) return null;
+
+        // Restrict ripple deltas so moving/extended clips cannot overlap
+        // stationary clips across the ripple boundary. Existing overlap is
+        // allowed, but its ordered edge penetration must not increase.
+        if (tool == TimelineTool.Ripple)
+        {
+            var lanes = all.Values.Select(b => b.Clip.TrackIndex).ToHashSet();
+            foreach (var lane in project.Clips.Where(c => lanes.Contains(c.TrackIndex))
+                .GroupBy(c => c.TrackIndex))
+            {
+                var ordered = lane.OrderBy(c => c.Start).ThenBy(c => c.Id, StringComparer.Ordinal).ToArray();
+                for (var i = 0; i < ordered.Length; i++)
+                {
+                    var a = ordered[i];
+                    var ar = roles.GetValueOrDefault(a.Id);
+                    for (var j = i + 1; j < ordered.Length; j++)
+                    {
+                        var b = ordered[j];
+                        var br = roles.GetValueOrDefault(b.Id);
+                        var coefficient = ar.Start + ar.Duration - br.Start;
+                        if (coefficient == 0) continue;
+                        var gap = Math.Max(0, b.Start - a.Start - a.Duration);
+                        if (coefficient > 0) Upper(gap / coefficient);
+                        else Lower(gap / coefficient);
+                    }
+                }
+            }
+        }
         if (min > max || min > 0 || max < 0)
             return null;
         var plan = new AdvancedTimelineEdit(project, tool, leftEdge, targets,
@@ -264,6 +320,7 @@ internal sealed class AdvancedTimelineEdit
             // Rebase only once after release so drag-preview doesn't destroy
             // the original curve/keyframe data during subsequent pointer moves.
             c.Clip.KeepKeyframesInRange(offset, offset + c.Clip.Duration);
+            c.Clip.KeepCaptionWordsInRange(offset, offset + c.Clip.Duration);
             c.Clip.ClampTransitionsToDuration(c.Clip.Duration);
         }
     }

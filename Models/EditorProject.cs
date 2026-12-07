@@ -395,20 +395,21 @@ public sealed class TimelineClip
     {
         var copy = Copy(newStart, newDuration, SourceAt(skippedSeconds));
         copy.TimeRemap = TimeRemap.Slice(skippedSeconds).DeepCopy();
-        // Caption word timing is clip-relative; never keep out-of-range
-        // annotations after a timeline split or a ripple trim.
-        if (Title?.Layout == TitleLayout.Caption)
-        {
-            copy.CaptionWords.Clear();
-            copy.CaptionWords.AddRange(CaptionWords.Where(w =>
-                w.End > skippedSeconds && w.Start < skippedSeconds + newDuration)
-                .Select(w => w with
-                {
-                    Start = Math.Max(0, w.Start - skippedSeconds),
-                    End = Math.Min(newDuration, w.End - skippedSeconds)
-                }));
-        }
+        copy.KeepCaptionWordsInRange(skippedSeconds, skippedSeconds + newDuration);
         return copy;
+    }
+
+    /// <summary>Crop caption timing once, using the original clip-local interval.</summary>
+    public void KeepCaptionWordsInRange(double from, double to)
+    {
+        if (CaptionWords.Count == 0) return;
+        var duration = Math.Max(0, to - from);
+        var words = CaptionWords.Where(w => w.End > from && w.Start < to)
+            .Select(w => w with { Start = Math.Max(0, w.Start - from),
+                End = Math.Min(duration, w.End - from) })
+            .Where(w => w.End > w.Start).ToArray();
+        CaptionWords.Clear();
+        CaptionWords.AddRange(words);
     }
 
     public bool IsAudio { get; init; }

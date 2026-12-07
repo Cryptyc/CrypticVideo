@@ -91,7 +91,8 @@ internal static class TimelineEditing
         if (to - from < Frame(project) * .5) return false;
         var affected = project.Clips.Where(c => c.Start + c.Duration > from + 1e-7 &&
             (project.Tracks[c.TrackIndex].SyncLocked || requiredTracks?.Contains(c.TrackIndex) == true)).ToArray();
-        if (!ProfessionalTrimEditing.CanRipple(project, affected)) return false;
+        if (affected.Length == 0 || !ProfessionalTrimEditing.CanRipple(project, affected,
+            c => ProfessionalTrimEditing.DeleteAction(c, from, to))) return false;
         var amount = to - from;
         foreach (var marker in project.Markers.ToArray())
         {
@@ -127,6 +128,7 @@ internal static class TimelineEditing
                 var tail = clip.CopyTrimmed(from, end - to, to - start);
                 tail.KeepKeyframesInRange(to - start, end - start);
                 clip.KeepKeyframesInRange(0, from - start);
+                clip.KeepCaptionWordsInRange(0, from - start);
                 ProfessionalTransitionLibrary.PreserveOuterEdgesAfterSplit(clip, tail);
                 clip.ClampTransitionsToDuration(from - start);
                 tail.ClampTransitionsToDuration(end - to);
@@ -142,6 +144,7 @@ internal static class TimelineEditing
             else if (start < from)
             {
                 clip.KeepKeyframesInRange(0, from - start);
+                clip.KeepCaptionWordsInRange(0, from - start);
                 if (ProfessionalTransitionLibrary.IsProfessional(
                     clip.VideoTransition))
                     clip.VideoFadeOut = 0;
@@ -154,6 +157,7 @@ internal static class TimelineEditing
                 // advance its source by the removed left portion.
                 var skipped = to - start;
                 clip.KeepKeyframesInRange(skipped, clip.Duration);
+                clip.KeepCaptionWordsInRange(skipped, clip.Duration);
                 clip.Start = from;
                 clip.Duration = end - to;
                 clip.SourceIn = clip.SourceAt(skipped);

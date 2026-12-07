@@ -2160,6 +2160,7 @@ public partial class MainWindow : Window
         // after the actual audio output clock reaches the sequence end.
         // Do not restart the player at a window boundary.
         PausePlayback();
+        _professionalTrimLoopEnded?.Invoke(generation, end);
         SetStatus("Playback reached the end of the complete timeline.");
     }
 

@@ -15,6 +15,38 @@ namespace CrypticVideo;
 
 public partial class MainWindow
 {
+    private Action<int, double>? _professionalTrimLoopEnded;
+
+    // Suppress collection-change callbacks while a linked edit is applied.
+    // The existing history snapshot is restored on an application exception.
+    private bool TryProfessionalTimelineEdit(Func<bool> apply, out string? error)
+    {
+        error = null;
+        BeginEdit();
+        if (_pendingEdit is not { } before) { error = "Editor is busy."; return false; }
+        var originalPlayhead = _project.PlayheadSeconds;
+        bool changed;
+        _replayingEdit = true;
+        try { changed = apply(); }
+        catch (Exception ex)
+        {
+            _pendingEdit = null;
+            RestoreTimelineState(before, restoreSelection: true);
+            _project.PlayheadSeconds = originalPlayhead;
+            DiagnosticsLog.Write("Professional timeline edit rolled back", ex);
+            error = ex.Message;
+            RefreshClipViews();
+            QueueStillPreview();
+            return false;
+        }
+        finally { _replayingEdit = false; }
+        if (!changed) { _pendingEdit = null; return false; }
+        CommitEdit();
+        RefreshClipViews();
+        _stillCache.Clear();
+        return true;
+    }
+
     private async void ProfessionalTrackSettings_Click(object? sender, RoutedEventArgs e)
     {
         var project = _project;
@@ -83,15 +115,13 @@ public partial class MainWindow
                 !double.TryParse(sourceIn.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var time))
             { feedback.Text = "Choose a valid source and source In."; return; }
             PausePlayback();
-            BeginEdit();
-            var ok = ProfessionalTrimEditing.Replace(project, selected, sources[picker.SelectedIndex], time);
-            CommitEdit();
-            if (!ok) { feedback.Text = "Replacement blocked by source duration, stream compatibility, linked alignment or locks."; return; }
-            _stillCache.Clear(); RefreshClipViews(); Timeline.SelectClips(new[] { selected.Id }, selected.Id);
+            var ok = TryProfessionalTimelineEdit(() =>
+                ProfessionalTrimEditing.Replace(project, selected, sources[picker.SelectedIndex], time), out var error);
+            if (!ok) { feedback.Text = error ?? "Replacement blocked by source duration, stream compatibility, ambiguous linked media or locks."; return; }
             QueueStillPreview(); dialog.Close(); SetStatus("Replaced clip without changing timeline duration.");
         };
         dialog.Content = new StackPanel { Margin = new Thickness(16), Spacing = 10,
-            Children = { new TextBlock { Text = "Replace media without shifting the edit or changing its duration. Source-specific effects and analysis are reset.", TextWrapping = TextWrapping.Wrap },
+            Children = { new TextBlock { Text = "Replace media without shifting the edit or changing its duration. Editorial attributes are retained. Source tracking and stabilisation are invalidated when the source changes; independently linked media is retained.", TextWrapping = TextWrapping.Wrap },
                 picker, new TextBlock { Text = "Source In (seconds)" }, sourceIn, apply, feedback } };
         await dialog.ShowDialog(this);
     }
@@ -120,32 +150,71 @@ public partial class MainWindow
         var bitmaps = new List<WriteableBitmap>();
         bool closed = false, looping = false;
         double loopStart = 0, loopEnd = 0;
-        bool Valid() => !closed && ReferenceEquals(_project, project) && sequence == project.ActiveSequenceId && project.Clips.Contains(clip);
+        bool Valid() => !closed && !_closing && ReferenceEquals(_project, project) && sequence == project.ActiveSequenceId && project.Clips.Contains(clip);
         TimelineTool Tool() => mode.SelectedIndex switch { 0 or 1 => TimelineTool.Ripple, 2 or 3 => TimelineTool.Roll, 4 => TimelineTool.Slip, _ => TimelineTool.Slide };
         bool Left() => mode.SelectedIndex is 0 or 2;
         double Cut() => Left() || Tool() is TimelineTool.Slip or TimelineTool.Slide ? clip.Start : clip.Start + clip.Duration;
+        int loopGeneration = -1, loopStartSerial = -1;
+        bool naturalEnd = false;
+        var startup = new System.Diagnostics.Stopwatch();
+        void StopLoop(string? reason = null, bool pause = true)
+        {
+            looping = false;
+            timer.Stop();
+            _professionalTrimLoopEnded = null;
+            loop.Content = "Loop cut in program viewer";
+            if (pause && Valid()) PausePlayback();
+            if (reason is not null) info.Text = reason;
+        }
         void RestartLoop()
         {
-            if (!Valid()) return;
+            if (!Valid()) { StopLoop(pause: false); return; }
+            if (_renderInPlaceHandover) { StopLoop("Renderer is busy."); return; }
             var cut = Cut();
             loopStart = Math.Max(0, cut - 1.5);
             loopEnd = Math.Min(project.ActiveSequence.DurationSeconds, cut + 1.5);
-            if (loopEnd - loopStart < TimelineEditing.Frame(project)) { looping = false; timer.Stop(); loop.Content = "Loop cut in program viewer"; return; }
+            if (loopEnd - loopStart < TimelineEditing.Frame(project))
+            { StopLoop("Loop range is too short."); return; }
+            naturalEnd = false;
+            loopGeneration = -1;
             SeekTo(loopStart);
+            startup.Restart();
             _playingRequested = true;
-            SetPlayButtons(); PlayCurrentSegment();
+            SetPlayButtons();
+            PlayCurrentSegment();
+            loopStartSerial = _gpuQualityStartSerial;
+            _professionalTrimLoopEnded = (generation, end) =>
+            {
+                if (looping && Valid() && _gpuQualityStartSerial == loopStartSerial &&
+                    (loopGeneration < 0 || loopGeneration == generation) &&
+                    end >= loopEnd - TimelineEditing.Frame(project) * .5)
+                    naturalEnd = true;
+            };
         }
         timer.Tick += (_, _) =>
         {
-            if (!Valid()) { timer.Stop(); PausePlayback(); return; }
-            if (looping && (!_playingRequested || project.PlayheadSeconds >= loopEnd)) RestartLoop();
+            if (!looping || !Valid()) { StopLoop(pause: false); return; }
+            if (naturalEnd) { RestartLoop(); return; }
+            if (!_playingRequested || _gpuQualityStartSerial != loopStartSerial)
+            { StopLoop("Loop stopped: playback ended unexpectedly or was interrupted.", pause: false); return; }
+            if (_activePlaybackGeneration < 0)
+            {
+                if (startup.Elapsed > TimeSpan.FromSeconds(10))
+                    StopLoop("Loop stopped: playback did not start.");
+                return;
+            }
+            if (loopGeneration < 0) loopGeneration = _activePlaybackGeneration;
+            if (loopGeneration != _activePlaybackGeneration)
+            { StopLoop("Loop stopped: playback generation changed.", pause: false); return; }
+            if (project.PlayheadSeconds >= loopEnd) RestartLoop();
         };
         loop.Click += (_, _) =>
         {
-            looping = !looping;
-            loop.Content = looping ? "Stop loop" : "Loop cut in program viewer";
-            if (looping) { RestartLoop(); if (looping) timer.Start(); }
-            else { timer.Stop(); PausePlayback(); }
+            if (looping) { StopLoop(); return; }
+            looping = true;
+            loop.Content = "Stop loop";
+            RestartLoop();
+            if (looping) timer.Start();
         };
         async Task RefreshFrames()
         {
@@ -211,12 +280,13 @@ public partial class MainWindow
             {
                 if (!Valid()) return;
                 PausePlayback();
-                BeginEdit();
-                var ok = TimelinePrecisionEditing.ApplyAdvancedFrames(project, clip, Tool(), Left(), delta, out var applied);
-                CommitEdit();
+                var applied = 0;
+                var ok = TryProfessionalTimelineEdit(() =>
+                    TimelinePrecisionEditing.ApplyAdvancedFrames(project, clip, Tool(), Left(), delta, out applied), out var error);
                 info.Text = ok ? $"Applied {applied:+#;-#;0} frames • cut {Cut():0.000}s" :
-                    "Trim blocked by source handles, track locks, linked clips or missing adjacent edits.";
-                if (ok) { _stillCache.Clear(); _ = RefreshFrames(); }
+                    error ?? "Trim blocked by source handles, track locks, linked clips or missing adjacent edits.";
+                if (!Valid()) { StopLoop(pause: false); dialog.Close(); return; }
+                if (ok) _ = RefreshFrames();
                 if (looping) RestartLoop(); else SeekTo(Cut());
             };
             controls.Children.Add(button);
@@ -225,10 +295,10 @@ public partial class MainWindow
         mode.SelectionChanged += (_, _) => { if (Valid()) { _ = RefreshFrames(); if (looping) RestartLoop(); } };
         dialog.Closed += (_, _) =>
         {
-            closed = true; timer.Stop(); looping = false; request?.Cancel();
+            closed = true; StopLoop(pause: false); request?.Cancel();
             frames.Children.Clear(); foreach (var bitmap in bitmaps) bitmap.Dispose(); bitmaps.Clear();
-            PausePlayback();
-            if (ReferenceEquals(_project, project) && sequence == project.ActiveSequenceId) SeekTo(Math.Min(originalPlayhead, project.ActiveSequence.DurationSeconds));
+            if (!_closing && ReferenceEquals(_project, project) && sequence == project.ActiveSequenceId)
+                SeekTo(Math.Min(originalPlayhead, project.ActiveSequence.DurationSeconds));
         };
         dialog.Content = new ScrollViewer { Content = new StackPanel { Margin = new Thickness(16), Spacing = 10,
             Children = { new TextBlock { Text = clip.Name, FontSize = 18, FontWeight = FontWeight.Bold },
