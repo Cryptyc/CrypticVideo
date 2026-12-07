@@ -15,6 +15,7 @@ param(
     [switch]$GenerateMedia,
     [switch]$Benchmark,
     [switch]$CacheWorker,
+    [switch]$PredictiveBenchmark,
     [string]$BenchmarkReport = (Join-Path $PSScriptRoot '..\benchmark-reports\scrub-pr4-comparison.json')
 )
 Set-StrictMode -Version Latest
@@ -69,6 +70,15 @@ try {
             throw "FFV1 cache worker integration failed (exit $LASTEXITCODE)."
         }
         Write-Host 'FFV1 cache worker integration succeeded.' -ForegroundColor Green
+    }
+    if ($PredictiveBenchmark) {
+        $modelReport = Join-Path $repo 'benchmark-reports\predictive-preview-trace-comparison.json'
+        Write-Host 'Running deterministic PR116-vs-PR117 cache trace comparison (modeled results)...'
+        & dotnet run -c Debug --project $project -- --cache-prediction-bench $modelReport
+        if ($LASTEXITCODE -ne 0) {
+            throw "Predictive cache trace comparison failed."
+        }
+        Write-Host "Modeled predictive cache comparison: $modelReport" -ForegroundColor Green
     }
     if ($Benchmark) {
         $report = [System.IO.Path]::GetFullPath($BenchmarkReport)
