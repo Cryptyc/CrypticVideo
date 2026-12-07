@@ -299,7 +299,10 @@ internal sealed class SourceRecordWindow : Window
         var cancel = new CancellationTokenSource();
         _sourceScrub = session;
         _decode = cancel;
-        _ = StreamSourceFramesAsync(path, session, cancel);
+        // FFmpeg process startup, pipe reads and backpressure run away
+        // from Avalonia's input dispatcher during continuous slider drags.
+        _ = Task.Run(() => StreamSourceFramesAsync(path, session, cancel),
+            cancel.Token);
     }
 
     private void PresentSourcePixels(byte[] pixels)
