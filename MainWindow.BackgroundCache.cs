@@ -14,14 +14,31 @@ public partial class MainWindow
     private readonly PreviewRenderPressure _cachePlaybackPressure = new();
     private double _cacheLastSeekSeconds = double.NaN;
     private int _cacheSeekDirection = 1;
+    private readonly PreviewNavigationPredictor _cacheNavigation = new();
+    private string? _cacheNavigationSequenceId;
     private int _cacheLastPresented = 0;
     private int _cacheLastDropped = 0;
+
+    private void EnsureCachePredictionSequence()
+    {
+        if (string.Equals(_cacheNavigationSequenceId,
+                _project.ActiveSequenceId, StringComparison.Ordinal)) return;
+        _cacheNavigationSequenceId = _project.ActiveSequenceId;
+        _cacheNavigation.Reset();
+        _cacheLastSeekSeconds = double.NaN;
+        _rapidCacheSeekCount = 0;
+        _lastCacheGestureTicks = 0;
+    }
 
     /// <summary>Foreground responsiveness outranks cache generation.
     /// Cursor direction is sampled on the UI thread before the preview
     /// debounce, not inferred from a possibly obsolete background plan.</summary>
     private void NoteCacheSeek(double seconds)
     {
+        EnsureCachePredictionSequence();
+        _cacheNavigation.ObserveFrame(PreviewFrameConsistency.FrameAt(
+            seconds, _project.SequenceSettings.FrameRate),
+            Stopwatch.GetTimestamp());
         var moved = double.IsFinite(_cacheLastSeekSeconds) &&
             Math.Abs(seconds - _cacheLastSeekSeconds) >
                 0.4 / Math.Max(1, _project.FrameRate);
@@ -116,9 +133,13 @@ public partial class MainWindow
                 // project never blocks pointer drags or the playhead.
                 var snapshot = CapturePreviewSequence();
                 var playhead = _project.PlayheadSeconds;
-                var hints = new PreviewSchedulingPolicy.CacheHints(
-                    _cacheSeekDirection, _playingRequested,
-                    AdaptivePreviewPolicy.HighMemoryPressure());
+                EnsureCachePredictionSequence();
+                var tiles = Math.Max(1, (int)Math.Ceiling(
+                    snapshot.DurationSeconds * snapshot.FramesPerSecond /
+                        BackgroundPreviewCache.SegmentFrames));
+                var hints = _cacheNavigation.Hints(
+                    _playingRequested,
+                    AdaptivePreviewPolicy.HighMemoryPressure(), tiles);
                 CancellationTokenSource cancellation;
                 long generation;
                 // The completion of an older snapshot must not resume the
@@ -203,6 +224,9 @@ public partial class MainWindow
         var frame = PreviewFrameConsistency.FrameAt(
             seconds, _project.SequenceSettings.FrameRate);
         var tile = frame / BackgroundPreviewCache.SegmentFrames;
+        EnsureCachePredictionSequence();
+        _cacheNavigation.ObserveFrame(frame, Stopwatch.GetTimestamp(),
+            playback: true);
         _cacheSeekDirection = 1;
         if (tile == _lastCachePlaybackTile) return;
         _lastCachePlaybackTile = tile;
