@@ -15,6 +15,7 @@
 #include <wrl/client.h>
 #include <wincodec.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cstdint>
 #include <string>
 #include <cstdio>
@@ -71,7 +72,7 @@ static bool WriteParityPattern(const std::wstring& path) {
             FAILED(frame->SetSize(960,540)))return false;
         WICPixelFormatGUID format=GUID_WICPixelFormat32bppBGRA;
         if(FAILED(frame->SetPixelFormat(&format)) ||
-            format!=GUID_WICPixelFormat32bppBGRA)return false;
+            !IsEqualGUID(format,GUID_WICPixelFormat32bppBGRA))return false;
         std::vector<uint8_t> pixels(960u*540u*4u);
         for(int y=0;y<540;y++) {
             for(int x=0;x<960;x++) {
@@ -79,7 +80,7 @@ static bool WriteParityPattern(const std::wstring& path) {
                 const bool right=x>=480,bottom=y>=270;
                 pixels[pos+0]=bottom&&!right?255:0; // BLUE in bottom left
                 pixels[pos+1]=right?255:0;           // GREEN on right
-                pixels[pos+2]=!right||bottom?255:0; // RED top left/yellow bottom right
+                pixels[pos+2]=(!right&&!bottom)||(right&&bottom)?255:0; // RED top left/yellow bottom right
                 pixels[pos+3]=255;
             }
         }
@@ -104,8 +105,8 @@ static bool PatternPixelsMatch(const std::vector<unsigned char>& pixels) {
     };
     // Quarter centres are far from WIC scaler/filter edge interpolation.
     return check(240,135,0,0,255) && check(720,135,0,255,0) &&
-        check(240,405,255,0,255) && check(720,405,0,255,255) &&
-        check(480,135,0,255,0) && check(240,270,255,0,255);
+        check(240,405,255,0,0) && check(720,405,0,255,255) &&
+        check(120,210,0,0,255) && check(840,465,0,255,255);
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -249,6 +250,71 @@ int wmain(int argc, wchar_t** argv) {
         }
     }
     cv_composite_close(compositor);
+
+    if(result==0) {
+        // Independently construct a known image. Check exact corners in BGRA
+        // order after GPU readback, twice on the same output slot. Invalid
+        // buffer calls must not consume key 1 or deadlock a subsequent capture.
+        wchar_t folder[MAX_PATH]{};
+        wchar_t stub[MAX_PATH]{};
+        if(GetTempPathW(MAX_PATH,folder)==0 ||
+            GetTempFileNameW(folder,L"cvp",0,stub)==0) {
+            std::fputs("Cannot create temporary parity fixture path.\n",stderr);
+            result=23;
+        } else {
+            DeleteFileW(stub);
+            const std::wstring png=std::wstring(stub)+L".png";
+            if(!WriteParityPattern(png)) {
+                std::fputs("Cannot encode known WIC parity pattern.\n",stderr);
+                result=24;
+            } else {
+                const wchar_t* paths[]={png.c_str()};
+                void* known=nullptr;
+                if(cv_composite_open(paths,1,960,540,&known)!=0) {
+                    std::fwprintf(stderr,L"Cannot open known GPU PNG: %ls\n",
+                        cv_composite_error(nullptr));
+                    result=25;
+                } else {
+                    LayerConstants neutral{};
+                    neutral.transform={0,0,1,0};
+                    neutral.colour={1,0,1,1};
+                    neutral.colour2={1,0,0,0};
+                    neutral.mask={.5f,.5f,1,1};
+                    neutral.transition={0,1,1,0};
+                    double sourceTime[]{0};
+                    std::vector<unsigned char> bgra(960u*540u*4u);
+                    for(int repeat=0;repeat<2;repeat++) {
+                        int active=0;
+                        if(cv_composite_render(known,sourceTime,&neutral,0,&active)!=0 ||
+                            active!=1) {
+                            std::fwprintf(stderr,L"Known PNG GPU render failed: %ls\n",
+                                cv_composite_error(known));
+                            result=26;
+                            break;
+                        }
+                        if(repeat==0 &&
+                            cv_composite_capture(known,0,bgra.data(),
+                                static_cast<int>(bgra.size())-1)==0) {
+                            std::fputs("Undersized GPU readback was accepted.\n",stderr);
+                            result=27;
+                            break;
+                        }
+                        std::fill(bgra.begin(),bgra.end(),0);
+                        if(cv_composite_capture(known,0,bgra.data(),
+                                static_cast<int>(bgra.size()))!=0 ||
+                            !PatternPixelsMatch(bgra)) {
+                            std::fwprintf(stderr,L"Native BGRA pixels wrong at repeat %d: %ls\n",
+                                repeat,cv_composite_error(known));
+                            result=28;
+                            break;
+                        }
+                    }
+                    cv_composite_close(known);
+                }
+            }
+            DeleteFileW(png.c_str());
+        }
+    }
     if(result==0) {
         // GPU adjustment stage has NO FFmpeg decoder and MUST operate on
         // the accumulated HLSL composition. Polygon and effect uniform
