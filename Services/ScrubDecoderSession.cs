@@ -19,9 +19,11 @@ internal sealed class ScrubDecoderSession
     internal const int MaximumSequentialCatchUp = 24;
     internal static readonly TimeSpan IdleLimit = TimeSpan.FromMilliseconds(650);
 
-    internal static bool IsStaleNativeStill(bool pausedStill,
+    // Pausing or seeking also supersedes GPU frames that originally came
+    // from live playback. The epoch is transport-wide, not paused-only.
+    internal static bool IsSupersededNativeFrame(
         long submittedEpoch, long latestEpoch) =>
-        pausedStill && submittedEpoch != latestEpoch;
+        submittedEpoch != latestEpoch;
 
     internal readonly record struct Window(int FirstFrame, int FrameCount)
     {
@@ -29,24 +31,21 @@ internal sealed class ScrubDecoderSession
     }
 
     /// <summary>
-    /// A reverse gesture gets a small decoded lookbehind so stepping back
-    /// can reuse pixels rather than reopening FFmpeg at every arrow press.
-    /// Memory pressure and complex scenes reduce the *process window*
-    /// without reducing source frame accuracy.
+    /// Start at the EXACT requested frame, including when moving backwards.
+    /// Decoding a lookbehind before the wanted image makes one reverse
+    /// arrow press wait for several expensive effects frames. Lookbehind
+    /// work is separately scheduled after the requested frame is visible.
+    /// Memory pressure and complex scenes reduce the process window.
     /// </summary>
     internal static Window Plan(int frame, int previousFrame, int lastFrame,
         int prefetchFrames, bool lowMemory)
     {
         if (frame < 0 || lastFrame < frame || prefetchFrames < 1)
             throw new ArgumentOutOfRangeException(nameof(frame));
-        var reverse = previousFrame >= 0 && frame < previousFrame;
-        var lookbehind = reverse
-            ? Math.Min(BacktrackFrames, Math.Max(0, frame)) : 0;
-        var first = frame - lookbehind;
+        var first = frame;
         var size = Math.Clamp(prefetchFrames * 3, 24,
             lowMemory ? 36 : MaximumFrames);
-        var count = (int)Math.Min((long)lastFrame - first + 1,
-            Math.Max(size, lookbehind + LookAheadFrames + 1));
+        var count = (int)Math.Min((long)lastFrame - first + 1, size);
         return new Window(first, count);
     }
 
@@ -56,6 +55,7 @@ internal sealed class ScrubDecoderSession
     private int _nextUnread;
     private int _latestTarget;
     private int _lastPresented = -1;
+    private int _refinerYieldFrame = -1;
     private bool _finished;
     private TaskCompletionSource<bool> _updated = NewUpdate();
 
@@ -84,16 +84,31 @@ internal sealed class ScrubDecoderSession
         lock (_gate)
         {
             if (!_finished && frame == _latestTarget)
+            {
                 _lastPresented = frame;
+                if (_refinerYieldFrame == frame)
+                    CompleteLocked();
+            }
         }
     }
 
-    internal bool CanYieldToRefiner(int frame)
+    /// <summary>Register the settled full-resolution refiner without
+    /// holding the decoder gate. If a matching low-res frame is still
+    /// decoding, that frame is published first; its presentation then
+    /// closes the low-res pipe immediately, not after the idle timeout.</summary>
+    internal void RequestRefinerYield(int frame)
     {
         lock (_gate)
-            return !_finished && _latestTarget == frame &&
-                _lastPresented == frame;
+        {
+            if (_finished || frame != _latestTarget) return;
+            _refinerYieldFrame = frame;
+            if (_lastPresented == frame)
+                CompleteLocked();
+        }
     }
+
+    internal static int ReversePrefetchStart(int frame, int previousFrame) =>
+        previousFrame > frame ? Math.Max(0, frame - BacktrackFrames) : frame;
 
     /// <summary>When the caller already has the frame in the LRU it can
     /// move *backwards* behind stdout's read cursor without restarting the
@@ -114,6 +129,7 @@ internal sealed class ScrubDecoderSession
                     frame - (long)_nextUnread > MaximumSequentialCatchUp)))
                 return false;
             _latestTarget = frame;
+            _refinerYieldFrame = -1;
             var changed = _updated;
             _updated = NewUpdate();
             changed.TrySetResult(true);
@@ -176,11 +192,13 @@ internal sealed class ScrubDecoderSession
     /// <summary>Stop accepting re-targets and release any paused read.</summary>
     internal void Complete()
     {
-        lock (_gate)
-        {
-            _finished = true;
-            _updated.TrySetResult(true);
-        }
+        lock (_gate) CompleteLocked();
+    }
+
+    private void CompleteLocked()
+    {
+        _finished = true;
+        _updated.TrySetResult(true);
     }
 
     /// <summary>Diagnostic counters, not a promise that FFmpeg can seek
