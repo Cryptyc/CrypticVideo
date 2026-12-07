@@ -1068,3 +1068,127 @@ Check("voiceover rejects locked tracks and truncated take ranges", () =>
 
 Console.WriteLine($"Playback/GPU-first/inspector/interchange/voiceover checks: {passed}/{total} passed.");
 if (passed != total) Environment.ExitCode = 1;
+
+// Optional Windows integration matrix: uses the SAME fidelity service as
+// Rendering Diagnostics and generated Phase 0 sources. Never runs during
+// ordinary tests, editor startup, or CI. Usage:
+//   dotnet run --project tests/PlaybackEffectsChecks --
+//       --fidelity-matrix path-to-a.mp4 path-to-b.mp4 report-directory
+if (args.Length > 0 && args[0] == "--fidelity-matrix")
+{
+    if (args.Length != 4 || !File.Exists(args[1]) ||
+        !File.Exists(args[2]))
+    {
+        Console.Error.WriteLine(
+            "Usage: --fidelity-matrix <1080p30-A.mp4> " +
+            "<1080p30-B.mp4> <report-directory>");
+        Environment.ExitCode = 2;
+        return;
+    }
+    var fileA = Path.GetFullPath(args[1]);
+    var fileB = Path.GetFullPath(args[2]);
+    Directory.CreateDirectory(args[3]);
+    var assets = new[]
+    {
+        new MediaAsset
+        {
+            FilePath = fileA, HasVideo = true, Width = 1920, Height = 1080,
+            DurationSeconds = 10, FramesPerSecond = 30
+        },
+        new MediaAsset
+        {
+            FilePath = fileB, HasVideo = true, Width = 1920, Height = 1080,
+            DurationSeconds = 10, FramesPerSecond = 30
+        }
+    };
+    var normal = new ClipEffects();
+    RenderClip Source(string name, string file, int track,
+        ClipEffects? effects = null) =>
+        new(name, file, track, 0, 4, 0, effects ?? normal,
+            false, false, "", Array.Empty<ClipKeyframe>(),
+            VideoTransitionKind.None, 0, 0,
+            AudioTransitionKind.None, 0, 0);
+    var bottom = Source("base", fileA, 2);
+    var top = Source("top", fileB, 1);
+    RenderSequence Sequence(params RenderClip[] clips) =>
+        new(clips, 4, SequenceSettings.Default,
+            Tracks: TimelineTrack.Defaults());
+
+    var suite = new (string Name, RenderSequence Sequence)[]
+    {
+        ("baseline", Sequence(bottom)),
+        ("transform-keyframes", Sequence(bottom with
+        {
+            Effects = new ClipEffects(RotationDegrees: 12,
+                Zoom: 1.1, PositionX: 22, PositionY: -12),
+            Keyframes = new[]
+            {
+                new ClipKeyframe(ClipKeyframeProperty.Rotation, 0, 0),
+                new ClipKeyframe(ClipKeyframeProperty.Rotation, 2, 45)
+            }
+        })),
+        ("basic-colour", Sequence(bottom with
+        {
+            Effects = new ClipEffects(Grade: new ColorGrade(
+                Exposure: .2, Contrast: 1.12, Saturation: .83))
+        })),
+        ("stacked-colour", Sequence(bottom with
+        {
+            Effects = new ClipEffects(EffectStack: new[]
+            {
+                new StackEffect("parity-exposure", StackEffectKind.Exposure, .25),
+                new StackEffect("parity-saturation", StackEffectKind.Saturation, 1.2)
+            })
+        })),
+        ("opacity-overlay", Sequence(bottom, top with
+        {
+            Effects = new ClipEffects(Opacity: .65)
+        })),
+        ("wipe-fade", Sequence(bottom, top with
+        {
+            VideoTransition = VideoTransitionKind.WipeLeft,
+            VideoFadeIn = 1.1, VideoFadeOut = .7
+        })),
+        ("tracked-mask", Sequence(bottom, top with
+        {
+            Effects = new ClipEffects(Masks: new[]
+            {
+                new ClipMask("parity-ellipse", ClipMaskShape.Ellipse,
+                    Width: .6, Height: .7, Feather: .02,
+                    Track: new[]
+                    {
+                        new MaskTrackPoint(0, .5, .5),
+                        new MaskTrackPoint(2, .65, .5)
+                    })
+            })
+        })),
+        ("spatial-blur", Sequence(bottom with
+        {
+            Effects = new ClipEffects(EffectPreset: ClipEffectPreset.Blur)
+        }))
+    };
+    var errors = 0;
+    foreach (var (name, sequence) in suite)
+    {
+        try
+        {
+            Console.WriteLine("CHECK parity " + name);
+            var report = await RenderingFidelityService.RunAsync(
+                sequence, assets, .5, 5, null, CancellationToken.None);
+            await File.WriteAllTextAsync(
+                Path.Combine(args[3], "parity-" + name + ".json"),
+                RenderingFidelityService.ToJson(report));
+            Console.WriteLine(name + ": " + report.Status);
+            if (report.Status != "Passed") errors++;
+        }
+        catch (Exception ex)
+        {
+            errors++;
+            Console.Error.WriteLine(name + " parity failed: " + ex.Message);
+        }
+    }
+    Console.WriteLine("GPU parity matrix: " +
+        (suite.Length - errors) + "/" + suite.Length + " scenarios passed.");
+    if (errors > 0) Environment.ExitCode = 1;
+}
+
