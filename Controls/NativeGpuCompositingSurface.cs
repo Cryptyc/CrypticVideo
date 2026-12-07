@@ -51,6 +51,12 @@ internal sealed class NativeGpuCompositingSurface : Control
     private int _nextSlot;
     private int _lastPresentedSlot = -1;
     private int _busyCount;
+    // Latest rational audio-clock frame is updated even when the native
+    // worker is busy. Once that worker completes, frames more than two
+    // audio deadlines behind are discarded without touching Avalonia.
+    private int _latestAudioFrame = -1;
+    private int _lastSubmittedAudioFrame = -1;
+    private long _lastSubmittedPlanEpoch = -1;
     private bool _ready;
     private bool _rendering;
     private long _renderStarted;
@@ -88,6 +94,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             return false;
         _plan = next;
         ++_planEpoch;
+        _lastSubmittedAudioFrame = -1;
         // A paused old request must not retry after the current edit.
         CancelPendingStillTime();
         return true;
@@ -123,7 +130,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _stillRetry.Stop();
                 return;
             }
-            if (RequestTimeCore(latest))
+            if (RequestTimeCore(latest, audioDeadline: false))
             {
                 _latestStillTime = null;
                 _stillRetry.Stop();
@@ -278,6 +285,9 @@ internal sealed class NativeGpuCompositingSurface : Control
             _nextSlot = 0;
             _lastPresentedSlot = -1;
             _busyCount = 0;
+            _latestAudioFrame = -1;
+            _lastSubmittedAudioFrame = -1;
+            _lastSubmittedPlanEpoch = -1;
             _frames = 0;
             Ready?.Invoke("HLSL native GPU composition · " + plan.Layers.Count +
                 " source(s) · " + size.Width + "×" + size.Height +
@@ -314,15 +324,32 @@ internal sealed class NativeGpuCompositingSurface : Control
     /// background worker. No decode queue can grow beyond one pending frame.
     /// </summary>
     public bool RequestTime(double timelineTime) =>
-        RequestTimeCore(timelineTime);
+        RequestTimeCore(timelineTime, audioDeadline: !_pausedQuality);
 
-    private bool RequestTimeCore(double timelineTime)
+    private bool RequestTimeCore(double timelineTime, bool audioDeadline)
     {
         var plan = _plan;
         var compositor = _compositor;
         if (!_ready || plan is null || compositor is null ||
             !double.IsFinite(timelineTime) || timelineTime < 0)
             return false;
+
+        var frame = PreviewSchedulingPolicy.GpuFrame(timelineTime,
+            _monitorSettings.FrameRate);
+        if (audioDeadline)
+        {
+            // Stamp the audio clock even if native rendering is still
+            // working; an older completion can then be safely discarded.
+            _latestAudioFrame = frame;
+            if (PreviewSchedulingPolicy.DuplicateGpuDeadline(frame,
+                _lastSubmittedAudioFrame,
+                _lastSubmittedPlanEpoch == _planEpoch))
+            {
+                RendererProfiler.Observe("Native GPU duplicate deadline coalesced", 1);
+                return true; // Already rendering or presented this frame.
+            }
+        }
+
         if (_rendering)
         {
             // An unresponsive driver must not strand GPU-first playback on
@@ -352,9 +379,14 @@ internal sealed class NativeGpuCompositingSurface : Control
             _rendering = true;
             _renderStarted = Stopwatch.GetTimestamp();
             _lastAdmittedAt = _renderStarted;
+            if (audioDeadline)
+            {
+                _lastSubmittedAudioFrame = frame;
+                _lastSubmittedPlanEpoch = _planEpoch;
+            }
             _worker = RenderAndPresentAsync(compositor, _generation,
                 _planEpoch, timelineTime, slot, times, parameters,
-                _stillRequestEpoch);
+                _stillRequestEpoch, audioDeadline, frame);
             return true;
         }
         // All output slots are busy. Drop this native frame, not the
@@ -385,7 +417,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _resize.Stop();
             _resize.Start();
         }
-        if (!_rendering && RequestTimeCore(timelineTime))
+        if (!_rendering && RequestTimeCore(timelineTime, audioDeadline: false))
         {
             _latestStillTime = null;
             _stillRetry.Stop();
@@ -400,6 +432,8 @@ internal sealed class NativeGpuCompositingSurface : Control
     public void CancelPendingStillTime()
     {
         ++_stillRequestEpoch;
+        _latestAudioFrame = -1;
+        _lastSubmittedAudioFrame = -1;
         _latestStillTime = null;
         _lastStillTime = null;
         _stillRetry.Stop();
@@ -408,7 +442,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     private async Task RenderAndPresentAsync(NativeGpuCompositor renderer,
         int generation, long planEpoch, double timelineTime, int slot,
         double[] times, GpuLayerConstants[] parameters,
-        long stillEpoch)
+        long stillEpoch, bool audioDeadline, int scheduledFrame)
     {
         try
         {
@@ -429,6 +463,10 @@ internal sealed class NativeGpuCompositingSurface : Control
             var currentPlan = planEpoch == _planEpoch;
             if (result.status == NativeGpuCompositor.FrameStatus.Busy)
             {
+                // Busy is not a successfully submitted frame. A future
+                // deadline may safely retry the same rational frame.
+                if (audioDeadline && _lastSubmittedAudioFrame == scheduledFrame)
+                    _lastSubmittedAudioFrame = -1;
                 if (++_busyCount >= 24)
                     throw new TimeoutException(
                         "Native GPU compositor produced no frame in 24 requests.");
@@ -436,14 +474,21 @@ internal sealed class NativeGpuCompositingSurface : Control
             }
             _busyCount = 0;
             if (ScrubDecoderSession.IsSupersededNativeFrame(
-                stillEpoch, _stillRequestEpoch))
+                stillEpoch, _stillRequestEpoch) ||
+                audioDeadline &&
+                PreviewSchedulingPolicy.ObsoleteGpuDeadline(scheduledFrame,
+                    _latestAudioFrame))
             {
                 // A newer paused seek or playback-generation transition
                 // superseded this frame, including a frame *submitted by
                 // live playback before pause*. Release keyed mutex 1→0
                 // without presenting stale pixels over the new playhead.
                 await Task.Run(() => renderer.DiscardFrame(slot));
-                RendererProfiler.Observe("Native stale scrub frame discarded", 1);
+                RendererProfiler.Observe(audioDeadline
+                    ? "Native GPU obsolete audio deadline discarded"
+                    : "Native stale scrub frame discarded", 1);
+                if (audioDeadline && _lastSubmittedAudioFrame == scheduledFrame)
+                    _lastSubmittedAudioFrame = -1;
                 return;
             }
             if (_surface is null || _interop is null)
@@ -582,6 +627,9 @@ internal sealed class NativeGpuCompositingSurface : Control
         _compositor?.Dispose();
         _compositor = null;
         _lastPresentedSlot = -1;
+        _latestAudioFrame = -1;
+        _lastSubmittedAudioFrame = -1;
+        _lastSubmittedPlanEpoch = -1;
         _rendering = false;
     }
 
