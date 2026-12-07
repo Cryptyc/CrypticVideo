@@ -4,22 +4,26 @@ This file contains the detailed feature descriptions, editing workflows, impleme
 
 ## Predictive Preview Cache and GPU Workload Management — Follow-on
 
-Extends the previous direction-aware FFV1 cache scheduler with an ephemeral,
-bounded navigation predictor. Repeated jumps, stable shuttles and A/B revisits
-can raise a likely next tile in the queue without expanding the existing
-memory/process budget or compromising current-tile priority. Prediction is
-reset on sequence changes and disabled for distant guesses or high memory
-pressure. All completed preview tiles remain lossless and content-addressed.
+Extends the previous direction-aware lossless FFV1 cache scheduler with
+bounded in-memory navigation history. Repeated jumps and *confirmed*
+A→B→A round trips can promote likely next cache tiles without increasing
+the FFmpeg worker or memory budget. Confidence expires after inactivity;
+project, sequence and timebase changes reset prediction. During playback
+the predictor advances by cache tiles using measured completed FFV1
+render duration rather than extrapolating a few frames.
 
-The native GPU-first compositor measures an EWMA of rendering wall time and
-Busy responses against the rational sequence frame budget. A hysteretic
-workload estimate combines with presentation-drop pressure to choose
-adaptive preview quality at the NEXT safe quality/restart boundary.
-No live D3D11 texture resizing, additional frame queues, audio timing
-changes or GPU-to-CPU texture readbacks are introduced.
+The GPU-first compositor observes native D3D11VA/HLSL wall-time cost
+and applies hysteretic frame-budget pressure only at safe quality
+transitions. New GPU plans reset old transport pressure; compatible
+live effect edits rebase the cost estimator without restarting audio
+or training from in-flight old-plan frames. No mid-playback texture
+resizing, additional GPU frame queues or CPU pixel readbacks.
 
-See `docs/PREDICTIVE_PREVIEW_CACHE_GPU_WORKLOAD.md` for implementation
-boundaries, regression tests and manual Windows/GPU acceptance checks.
+See `docs/PREDICTIVE_PREVIEW_CACHE_GPU_WORKLOAD.md` for the opt-in
+`-PredictiveBenchmark` paired PR116-vs-PR117 trace comparison, including
+modeled hits, cancellations, cold waits and GPU frame budget, and for
+separate Windows hardware validation steps. No changes to final export,
+project serialization, native ABI or CI/build workflows.
 
 ## Smarter Preview Caching and GPU Scheduling — Preview PR 5
 
