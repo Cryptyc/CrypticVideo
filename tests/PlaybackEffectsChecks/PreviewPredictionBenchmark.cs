@@ -32,14 +32,20 @@ internal static class PreviewPredictionBenchmark
         const int fps = 30;
         TraceEvent[] Jumps() =>
         [
-            new(0, 0), new(6, 3 * 180), new(12, 6 * 180),
-            new(20, 9 * 180), new(28, 12 * 180),
-            new(36, 15 * 180)
+            // Establish a repeated direction within the predictor's
+            // short-gesture window, then give a real cache worker time
+            // to finish one prioritized lookahead tile before return.
+            new(0, 0), new(1, 3 * 180), new(2, 6 * 180),
+            new(8, 9 * 180), new(9, 12 * 180),
+            new(15, 15 * 180)
         ];
         TraceEvent[] AB() =>
         [
-            new(0, 0), new(7, 3 * 180), new(14, 0),
-            new(22, 3 * 180), new(30, 0), new(38, 3 * 180)
+            // A -> B -> A confirms the return target by t=2s.
+            // The next seek is late enough for one 2.5s tile render
+            // but not long enough to finish all ordinary nearby tiles.
+            new(0, 0), new(1, 3 * 180), new(2, 0),
+            new(8, 3 * 180), new(9, 0), new(15, 3 * 180)
         ];
         TraceEvent[] Playback() =>
         [
@@ -52,8 +58,8 @@ internal static class PreviewPredictionBenchmark
         ];
         var cases = new (string Name, TraceEvent[] Events, double TileSeconds)[]
         {
-            ("repeated 3-tile jumps", Jumps(), 3.5),
-            ("A-B-A revisits", AB(), 3.5),
+            ("repeated 3-tile jumps", Jumps(), 2.5),
+            ("A-B-A revisits", AB(), 2.5),
             ("continuous 30fps playback", Playback(), 8.0),
         };
         var cache = new List<Result>();
