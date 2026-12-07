@@ -9,8 +9,8 @@ public partial class MainWindow
     private readonly SourceEditHistory _sourceHistory = new();
     private bool _applyingSourceReplacement;
 
-    private void UndoSourceEdit_Click(object? sender, RoutedEventArgs e) => ReplaySourceEdit(false);
-    private void RedoSourceEdit_Click(object? sender, RoutedEventArgs e) => ReplaySourceEdit(true);
+    private void UndoSourceEdit_Click(object? sender, RoutedEventArgs e) => ReplayProjectHistory(false, sourceOnly: true);
+    private void RedoSourceEdit_Click(object? sender, RoutedEventArgs e) => ReplayProjectHistory(true, sourceOnly: true);
     private async void DiscardSourceUndo_Click(object? sender, RoutedEventArgs e) => await DiscardSourceHistoryAsync(false);
     private async void DiscardSourceRedo_Click(object? sender, RoutedEventArgs e) => await DiscardSourceHistoryAsync(true);
 
@@ -34,6 +34,7 @@ public partial class MainWindow
         if (!_project.Media.Contains(asset) || !SourceMediaSettings.IsValid(next, asset.DurationSeconds,
             asset.HasVideo, asset.HasAudio, asset.AudioChannelLayout))
             throw new InvalidOperationException("Source changed or settings are invalid.");
+        CommitEdit();
         var before = asset.SourceSettings;
         if (SourceEditHistory.SameSettings(before, next)) return;
         var changes = new List<SourceCleanupChange>();
@@ -53,6 +54,8 @@ public partial class MainWindow
         var edit = new SourceEdit(asset, asset, before, next, label, changes);
         ApplySourceSettings(edit, redo: true);
         _sourceHistory.Record(edit);
+        ClearProjectRedo();
+        TrimProjectHistory();
     }
 
     private static bool SameCleanup(DialogueCleanupSettings a, DialogueCleanupSettings b) =>
@@ -109,6 +112,8 @@ public partial class MainWindow
             "Replace source media", Array.Empty<SourceCleanupChange>(), oldStamp, stamp);
         ApplySourceReplacement(edit, redo: true);
         _sourceHistory.Record(edit);
+        ClearProjectRedo();
+        TrimProjectHistory();
     }
 
     private void ApplySourceReplacement(SourceEdit edit, bool redo)
@@ -183,6 +188,8 @@ public partial class MainWindow
             if (edit.IsReplacement) ApplySourceReplacement(edit, redo);
             else ApplySourceSettings(edit, redo);
             _sourceHistory.Complete(redo, edit);
+            TrimProjectHistory();
+            ReconcileSavedState();
             if (!edit.IsReplacement) SetStatus((redo ? "Redid " : "Undid ") + edit.Label + ".");
         }
         catch (Exception ex)

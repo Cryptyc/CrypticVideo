@@ -10,6 +10,14 @@ internal sealed class ProjectEditState
     public long DocumentRevision { get; private set; }
     public long LastAutosavedRevision { get; private set; } = -1;
     public bool IsDirty { get; private set; }
+    private string? _savedFingerprint;
+    public void SetSavedFingerprint(string fingerprint) => _savedFingerprint = fingerprint;
+    public bool ReconcileSavedFingerprint(string fingerprint)
+    {
+        if (_savedFingerprint is null) return false;
+        IsDirty = !string.Equals(_savedFingerprint, fingerprint, StringComparison.Ordinal);
+        return !IsDirty;
+    }
     public TimelineEditImpact? LastTimelineChange { get; private set; }
 
     public void Changed(bool render)
@@ -32,10 +40,12 @@ internal sealed class ProjectEditState
         IsDirty = recovered;
         LastAutosavedRevision = recovered ? DocumentRevision : -1;
         LastTimelineChange = null;
+        _savedFingerprint = null;
     }
 
-    public void Saved(long revision)
+    public void Saved(long revision, string? fingerprint = null)
     {
+        if (fingerprint is not null) _savedFingerprint = fingerprint;
         if (revision == DocumentRevision) IsDirty = false;
         LastAutosavedRevision = revision;
     }
@@ -115,5 +125,28 @@ internal static class TimelineEditValidation
                 !project.CanNest(clip.SourceSequenceId, after.SequenceId))
                 throw new InvalidOperationException("Nested sequence is missing or would create a cycle.");
         }
+    }
+}
+
+internal static class ProjectSaveFingerprint
+{
+    // The complete persisted editing content is compared, not just the
+    // history cursor. Navigation (playhead, zoom, active sequence) is not
+    // an edit. Legacy active-sequence duplicates are deliberately omitted.
+    public static string Of(ProjectFile document)
+    {
+        var bytes = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            document.ProjectName, document.ColourSettings, document.Media,
+            document.MediaBins, document.SmartCollections, document.MediaInspectorSwapped,
+            document.LeftDockWidth, document.RightDockWidth,
+            Sequences = document.Sequences.Select(s => new
+            {
+                s.Id,s.Name,s.Settings,s.LockedTracks,s.Tracks,s.Markers,s.AudioTracks,
+                s.MasterAudio,s.Clips,s.MulticamGroups,s.ReviewComments,s.ReviewVersions,
+                s.ReviewSignoffs,s.PrerenderRegions
+            })
+        });
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
     }
 }

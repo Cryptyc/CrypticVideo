@@ -773,6 +773,48 @@ Check("history rejection leaves cursor intact and render-only rollback stays cle
         "rollback dirtied document");
 });
 
+Check("snapshot cache detects in-place nested edits and preserves prior payload", () =>
+{
+    var clip = new TimelineClip { TrackIndex = 2, Duration = 4 };
+    var bands = new double[15];
+    clip.DialogueCleanup = new DialogueCleanupSettings(NoiseBands: bands);
+    var before = TimelineClipState.Capture(clip);
+    var unchanged = TimelineClipState.Capture(clip);
+    Expect(ReferenceEquals(before.DialogueCleanupJson, unchanged.DialogueCleanupJson), "unchanged payload serialized");
+    bands[0] = -17;
+    var after = TimelineClipState.Capture(clip);
+    Expect(before.DialogueCleanupJson != after.DialogueCleanupJson &&
+        before.Restore().DialogueCleanup.NoiseBands![0] == 0, "nested edit missed or history aliased");
+});
+
+Check("bounded history keeps contiguous ordered entries", () =>
+{
+    var stack = new BoundedEditStack<object>(10);
+    var first = new object(); var second = new object(); var third = new object();
+    stack.Push(first,1,4); stack.Push(second,2,4); stack.Push(third,3,4);
+    Expect(stack.Count == 2 && stack.Bytes == 8 && stack.OldestOrder == 2 && ReferenceEquals(stack.Peek,third),
+        "history did not evict the far end");
+    Expect(EditHistoryOrder.Prefer(3,2,false) && EditHistoryOrder.Prefer(2,3,true),
+        "mixed undo/redo ordering incorrect");
+});
+
+Check("save point equality includes project edits but excludes navigation", () =>
+{
+    var project = new EditorProject();
+    var path = Path.Combine(Path.GetTempPath(),"savepoint.crypticvideo");
+    string Fingerprint() => ProjectSaveFingerprint.Of(ProjectFileService.Capture(project,path,false,310,290));
+    var original = Fingerprint();
+    project.PlayheadSeconds = 2;
+    Expect(Fingerprint() == original,"navigation changed save point");
+    project.Markers.Add(new TimelineMarker("save-marker",1,"marker"));
+    var state = new ProjectEditState();
+    state.SetSavedFingerprint(original);
+    state.Changed(false);
+    Expect(!state.ReconcileSavedFingerprint(Fingerprint()) && state.IsDirty,"modified project marked clean");
+    project.Markers.Clear();
+    Expect(state.ReconcileSavedFingerprint(Fingerprint()) && !state.IsDirty,"undo to save point still dirty");
+});
+
 Check("timeline history shares unchanged payloads and preserves unrelated clip identity", () =>
 {
     var project = new EditorProject();

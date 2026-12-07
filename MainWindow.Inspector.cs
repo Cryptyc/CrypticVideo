@@ -88,7 +88,7 @@ public partial class MainWindow : IClipEditHost
     void IClipEditHost.BeginEdit() => BeginEdit();
     void IClipEditHost.BeginEffectEdit() => BeginEffectEdit();
     void IClipEditHost.CommitEdit() => CommitEdit();
-    void IClipEditHost.MarkDirty() => MarkDirty();
+    void IClipEditHost.MarkDirty() => MarkLiveTimelineDirty();
     void IClipEditHost.RefreshInspector() => UpdateInspector();
     void IClipEditHost.BrowseMotionTemplates() =>
         MotionTemplates_Click(null, new RoutedEventArgs());

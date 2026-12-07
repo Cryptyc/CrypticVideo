@@ -405,7 +405,10 @@ internal sealed record TimelineClipState(
     bool IsAdjustmentLayer, double AdjustmentStrength, CanvasFit Fit,
     ClipBlendMode BlendMode, string Vst3EffectsJson)
 {
-    public static TimelineClipState Capture(TimelineClip c) => new(
+    public static TimelineClipState Capture(TimelineClip c)
+    {
+        var payload = TimelinePayloadCache.Of(c);
+        return new(
         c.Id, c.Name, c.MediaId, c.SourceSequenceId, c.LinkGroupId,
         c.TrackIndex, c.Start,
         c.Duration, c.SourceIn, c.IsAudio, c.SuppressEmbeddedAudio,
@@ -414,15 +417,22 @@ internal sealed record TimelineClipState(
         c.EffectPreset, c.Opacity, c.Grade, c.VideoTransition, c.VideoFadeIn, c.VideoFadeOut,
         c.VideoTransitionSoftness, c.VideoTransitionEasing,
         c.AudioTransition, c.AudioFadeIn, c.AudioFadeOut,
-        JsonSerializer.Serialize(c.Keyframes.OrderBy(k => k.Property).ThenBy(k => k.Time)),
-        c.Title, JsonSerializer.Serialize(c.EffectStack),
-        JsonSerializer.Serialize(c.Masks), c.Stabilization, c.VideoKey,
+        payload.Keys(c),
+        c.Title, payload.Effects(c),
+        payload.Masks(c), c.Stabilization, c.VideoKey,
         c.MulticamGroupId, c.MulticamAngleId,
-        JsonSerializer.Serialize(c.TimeRemap),
-        JsonSerializer.Serialize(c.DialogueCleanup),
-        JsonSerializer.Serialize(c.CaptionWords), c.CaptionSpeaker, c.CaptionGroupId,
+        payload.Remap(c),
+        payload.Cleanup(c),
+        payload.Captions(c), c.CaptionSpeaker, c.CaptionGroupId,
         c.CaptionPreset, c.IsAdjustmentLayer, c.AdjustmentStrength, c.Fit,
-        c.BlendMode, JsonSerializer.Serialize(c.Vst3Effects));
+        c.BlendMode, payload.Vst(c));
+    }
+
+    internal long EstimatedBytes => 1024L + 2L * (Id.Length + Name.Length + MediaId.Length +
+        (SourceSequenceId?.Length ?? 0) + LinkGroupId.Length + KeyframesJson.Length +
+        EffectStackJson.Length + MasksJson.Length + TimeRemapJson.Length +
+        DialogueCleanupJson.Length + CaptionWordsJson.Length + Vst3EffectsJson.Length +
+        CaptionSpeaker.Length + CaptionGroupId.Length + (Title?.Text?.Length ?? 0));
 
     public TimelineClip Restore()
     {
@@ -516,6 +526,10 @@ internal sealed class TimelineState
             project.ActiveSequence.ReviewVersions.ToArray(),
             project.ActiveSequence.ReviewSignoffs.ToArray(),
             project.ActiveSequence.Settings);
+
+    internal long EstimatedBytes => 1024L + Clips.Sum(c => c.EstimatedBytes) +
+        2L * JsonSerializer.Serialize(new { AudioTracks, Tracks, MasterAudio, LockedTracks,
+            Markers, MulticamGroups, ReviewComments, ReviewVersions, ReviewSignoffs, Settings, Selection }).Length;
 
     public bool SameClips(TimelineState other) =>
         SequenceId == other.SequenceId && Clips.SequenceEqual(other.Clips) &&
@@ -657,20 +671,28 @@ internal static class TimelineEditTransaction
 /// <summary>Bounded one-step-per-edit undo/redo stack.</summary>
 internal sealed class TimelineEditHistory
 {
-    private const int MaxSteps = 100;
-    private readonly List<TimelineState> _undo = new();
-    private readonly List<TimelineState> _redo = new();
+    private readonly BoundedEditStack<TimelineState> _undo;
+    private readonly BoundedEditStack<TimelineState> _redo;
     private TimelineState? _lastState;
 
+    public TimelineEditHistory(long budget = BoundedEditStack<TimelineState>.DefaultBudget)
+    {
+        _undo = new(budget/2);
+        _redo = new(budget/2);
+    }
     public bool CanUndo => _undo.Count > 0;
     public bool CanRedo => _redo.Count > 0;
-
-    public void Clear()
+    public long EstimatedBytes => _undo.Bytes + _redo.Bytes;
+    public long Order(bool redo) => (redo ? _redo : _undo).Order;
+    public void ClearRedo() => _redo.Clear();
+    public long OldestOrder(bool redo) => (redo ? _redo : _undo).OldestOrder;
+    public void EvictOldest(bool redo)
     {
-        _undo.Clear();
-        _redo.Clear();
+        var stack = redo ? _redo : _undo;
+        if (stack.Count > 0) stack.RemovePrefix(1);
         _lastState = null;
     }
+    public void Clear() { _undo.Clear(); _redo.Clear(); _lastState = null; }
 
     public int PruneForSource(MediaAsset replacement, bool recordingChanged = true)
     {
@@ -678,57 +700,44 @@ internal sealed class TimelineEditHistory
         return TruncateAtBoundary(_undo, replacement, recordingChanged) +
             TruncateAtBoundary(_redo, replacement, recordingChanged);
     }
-
-    private static int TruncateAtBoundary(List<TimelineState> stack, MediaAsset replacement, bool recordingChanged)
+    private static int TruncateAtBoundary(BoundedEditStack<TimelineState> stack, MediaAsset replacement, bool recordingChanged)
     {
-        // These are complete snapshots, not independent commands. A gap in
-        // either stack would turn a single undo/redo into several edits.
-        // Retain only the contiguous compatible suffix nearest the cursor;
-        // discard the first incompatible snapshot and everything beyond it.
-        for (var index = stack.Count - 1; index >= 0; index--)
+        for (var i = stack.Count - 1; i >= 0; i--)
         {
-            if (SourceReplacementPolicy.StateCompatible(stack[index], replacement, recordingChanged)) continue;
-            var count = index + 1;
-            stack.RemoveRange(0, count);
-            return count;
+            if (SourceReplacementPolicy.StateCompatible(stack.At(i), replacement, recordingChanged)) continue;
+            stack.RemovePrefix(i + 1);
+            return i + 1;
         }
         return 0;
     }
-
     public bool Record(TimelineState before, TimelineState after)
     {
         if (before.SameClips(after)) return false;
         if (_lastState is not null) before.ShareUnchangedClips(_lastState);
         after.ShareUnchangedClips(before);
-        _lastState = after;
-        _undo.Add(before);
-        if (_undo.Count > MaxSteps) _undo.RemoveAt(0);
+        _undo.Push(before, EditHistoryOrder.Next(), before.EstimatedBytes);
+        _lastState = _undo.Count == 0 ? null : before;
         _redo.Clear();
         return true;
     }
-
-    public TimelineState? Peek(bool redo) => (redo ? _redo : _undo).LastOrDefault();
-
-    // Move the cursor only after successful model restoration. A rejected
-    // undo/redo must not consume history or change the opposite stack.
-    public TimelineState? Undo(TimelineState current) => Complete(false, current, Peek(false));
-    public TimelineState? Redo(TimelineState current) => Complete(true, current, Peek(true));
-
+    public TimelineState? Peek(bool redo) => (redo ? _redo : _undo).Peek;
+    public TimelineState? Undo(TimelineState current) => Complete(false,current,Peek(false));
+    public TimelineState? Redo(TimelineState current) => Complete(true,current,Peek(true));
     public TimelineState? Complete(bool redo, TimelineState current, TimelineState? expected)
     {
         if (expected is null) return null;
         var from = redo ? _redo : _undo;
         var to = redo ? _undo : _redo;
-        if (!ReferenceEquals(from.LastOrDefault(), expected) ||
-            current.SequenceId != expected.SequenceId)
+        if (!ReferenceEquals(from.Peek,expected) || current.SequenceId != expected.SequenceId)
             throw new InvalidOperationException("Timeline history changed or belongs to another sequence.");
-        var previous = expected;
         if (_lastState is not null) current.ShareUnchangedClips(_lastState);
-        current.ShareUnchangedClips(previous);
-        to.Add(current);
-        if (to.Count > MaxSteps) to.RemoveAt(0);
-        _lastState = previous;
-        from.RemoveAt(from.Count - 1);
-        return previous;
+        current.ShareUnchangedClips(expected);
+        var order = from.Order;
+        // Compute the charge before changing either stack.
+        var bytes = current.EstimatedBytes;
+        from.Pop();
+        to.Push(current,order,bytes);
+        _lastState = to.Count == 0 ? null : current;
+        return expected;
     }
 }

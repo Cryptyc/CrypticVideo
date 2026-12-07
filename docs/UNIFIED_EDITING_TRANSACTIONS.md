@@ -45,3 +45,13 @@ validated and advanced only after successful restoration. Explorer drops stage
 probes before a synchronous batch transaction, pinning sequence/track identity.
 Imported media intentionally remains in the library if placement is undone.
 Close/replacement checks refuse an open gesture and recheck save completion.
+
+P2 improvements: the ordinary Undo/Redo commands select the newest undo or
+oldest redo across the sequence and source histories. Explicit source commands
+respect that same ordering. History is count- and estimated-byte-bounded, with
+conservative per-stack and project-wide limits. A blocked sequence chain can
+be discarded with confirmation. Snapshot payloads compare detached nested
+values before serializing; simple unchanged clips do not reserialize effects.
+Save-point comparison hashes persisted content, excluding transport/navigation.
+Affected-range cache promotion is limited to committed still frames; background
+segments remain content-addressed and are revalidated by their existing planner.

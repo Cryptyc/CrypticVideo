@@ -33,6 +33,8 @@ public partial class MainWindow : Window
     private bool _dirty => _projectEditState.IsDirty;
     private double _pendingEditPlayhead;
     private string? _pendingEditPrimary;
+    private bool _liveTimelineDirty;
+    private bool _liveTimelineRefreshQueued;
     private bool _loadingProject;
     private bool _allowClose;
     private bool _closeDialogActive;
@@ -423,11 +425,43 @@ public partial class MainWindow : Window
         UpdateProjectTitle();
     }
 
-    private void MarkDirty()
+    private void MarkDirty() => MarkDirtyCore(null);
+
+    private void MarkDirtyCore(TimelineEditImpact? impact)
     {
         if (_loadingProject || _closing) return;
+        var previous = _revision;
         _projectEditState.Changed(render: true);
         UpdateProjectTitle();
+        if (impact is not null && !_liveTimelineDirty && !_playingRequested)
+            _stillCache.AdvanceRevision(previous, _revision, _proxies.Revision,
+                _project.SequenceSettings.FrameRate, impact);
+        else _stillCache.Clear();
+        RefreshRenderAfterEdit();
+    }
+
+    // Live edits are speculative until CommitEdit. Cancel stale work now
+    // and coalesce expensive graph/cache publication to one dispatcher pass.
+    private void MarkLiveTimelineDirty()
+    {
+        if (_pendingEdit is null) { MarkDirty(); return; }
+        _liveTimelineDirty = true;
+        _seekCancellation?.Cancel();
+        _seekBurstActive = false;
+        _stillCache.Clear();
+        if (_liveTimelineRefreshQueued) return;
+        _liveTimelineRefreshQueued = true;
+        _projectEditState.InvalidateRender();
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!_liveTimelineRefreshQueued) return;
+            _liveTimelineRefreshQueued = false;
+            if (!_closing && _pendingEdit is not null) RefreshRenderAfterEdit();
+        }, DispatcherPriority.Background);
+    }
+
+    private void RefreshRenderAfterEdit()
+    {
         CancelRenderCachePlanning();
         var activeSequence = _project.ActiveSequence;
         var normalizedRegions = ManualPrerenderRange.Normalize(activeSequence.PrerenderRegions,
@@ -524,9 +558,10 @@ public partial class MainWindow : Window
                 WorkspaceGrid.ColumnDefinitions[4].Width.Value);
             document.ProjectName = Path.GetFileNameWithoutExtension(path!);
             var savedRevision = _documentRevision;
+            var savedFingerprint = ProjectSaveFingerprint.Of(document);
             await ProjectFileService.SaveAsync(document, path!);
             if (!ReferenceEquals(savingProject, _project)) return false;
-            _projectEditState.Saved(savedRevision);
+            _projectEditState.Saved(savedRevision, savedFingerprint);
             _projectPath = path;
             _project.ProjectName = document.ProjectName;
             // Save As is a copy: never delete recovery data for the original
@@ -688,6 +723,8 @@ public partial class MainWindow : Window
         _maskTrackingCancellation?.Cancel();
         _effectHistoryTimer.Stop();
         _pendingEdit = null;
+        _liveTimelineDirty = false;
+        _liveTimelineRefreshQueued = false;
         _editHistory.Clear();
         _sequenceHistories.Clear();
         _sourceHistory.Clear();
@@ -740,6 +777,8 @@ public partial class MainWindow : Window
         RefreshReviewWorkspace();
             _sourceWindow?.Refresh();
             _projectEditState.Replace(isRecovery);
+            if (!isRecovery && path is not null)
+                _projectEditState.SetSavedFingerprint(CaptureSaveFingerprint());
             UpdateProjectTitle();
             QueueStillPreview();
         }
@@ -792,6 +831,7 @@ public partial class MainWindow : Window
             var version = _documentRevision;
             await ProjectFileService.SaveAsync(snapshot, path);
             _projectEditState.Autosaved(version);
+            if (!_dirty && _pendingEdit is null) RemoveAutosave(_projectPath);
             RefreshRecoveryJournal();
         }
         catch (Exception ex)
@@ -978,6 +1018,8 @@ public partial class MainWindow : Window
     {
         if (_replayingEdit || _loadingProject || _closing) return;
         if (_pendingEdit is not null) CommitEdit();
+        _liveTimelineDirty = false;
+        _liveTimelineRefreshQueued = false;
         _pendingEditPlayhead = _project.PlayheadSeconds;
         _pendingEditPrimary = Timeline.SelectedClipId;
         _pendingEdit = TimelineState.Capture(_project, Timeline.SelectedClipIds);
@@ -1015,7 +1057,15 @@ public partial class MainWindow : Window
     {
         _effectHistoryTimer.Stop();
         _pendingEdit = null;
-        if (_editHistory.Record(original, current)) PublishTimelineChange(original, current);
+        _liveTimelineRefreshQueued = false;
+        if (_editHistory.Record(original, current))
+        {
+            ClearProjectRedo();
+            TrimProjectHistory();
+            PublishTimelineChange(original, current);
+        }
+        else if (_liveTimelineDirty) RefreshAfterTimelineRollback();
+        _liveTimelineDirty = false;
         if (!original.Tracks.SequenceEqual(current.Tracks) ||
             !original.LockedTracks.SequenceEqual(current.LockedTracks)) _sourceWindow?.RefreshTracks();
         RefreshClipViews();
@@ -1027,7 +1077,7 @@ public partial class MainWindow : Window
     {
         var impact = TimelineEditImpact.Between(before, after);
         _projectEditState.SetTimelineChange(impact);
-        if (impact.RenderChanged) MarkDirty();
+        if (impact.RenderChanged) MarkDirtyCore(impact);
         else MarkDocumentDirty();
     }
 
@@ -1035,6 +1085,8 @@ public partial class MainWindow : Window
     {
         var before = _pendingEdit;
         _pendingEdit = null;
+        _liveTimelineRefreshQueued = false;
+        _liveTimelineDirty = false;
         _effectHistoryTimer.Stop();
         if (before is null || before.SequenceId != _project.ActiveSequenceId) return;
         PausePlayback();
@@ -1077,7 +1129,8 @@ public partial class MainWindow : Window
         try { TimelineEditValidation.Validate(_project, current, state); }
         catch (InvalidOperationException ex)
         {
-            SetStatus("Timeline history blocked: " + ex.Message);
+            SetStatus("Timeline history blocked: " + ex.Message +
+                " Use Edit > Discard blocked timeline history… to recover.");
             return;
         }
         PausePlayback();
@@ -1094,6 +1147,7 @@ public partial class MainWindow : Window
             throw;
         }
         _editHistory.Complete(redo, current, state);
+        TrimProjectHistory();
         _sourceWindow?.RefreshTracks();
         if (settingsBefore != _project.SequenceSettings) OnSequenceSettingsChanged();
         PublishTimelineChange(current, state);
@@ -1101,12 +1155,13 @@ public partial class MainWindow : Window
         RefreshClipViews();
         RefreshReviewWorkspace();
         QueueStillPreview();
+        ReconcileSavedState();
         SetStatus(redo ? "Redid timeline edit." : "Undid timeline edit.");
     }
 
-    private void Undo_Click(object? sender, RoutedEventArgs e) => ReplayTimelineHistory(false);
+    private void Undo_Click(object? sender, RoutedEventArgs e) => ReplayProjectHistory(false);
 
-    private void Redo_Click(object? sender, RoutedEventArgs e) => ReplayTimelineHistory(true);
+    private void Redo_Click(object? sender, RoutedEventArgs e) => ReplayProjectHistory(true);
 
     private void ToggleSnapping_Click(object? sender, RoutedEventArgs e)
     {
@@ -1155,7 +1210,6 @@ public partial class MainWindow : Window
             return false;
         }
         PublishTimelineEdit(before, after!);
-        _stillCache.Clear();
         return true;
     }
 
@@ -1595,6 +1649,7 @@ public partial class MainWindow : Window
 
     private void QueueEffectRefresh(TimelineClip changedClip)
     {
+        if (_pendingEdit is not null) _liveTimelineDirty = true;
         Timeline.Refresh();
         // Live drag/keyframe callbacks frequently run before CommitEdit
         // advances the project revision. Capture those intermediate values
