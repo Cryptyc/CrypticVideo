@@ -171,6 +171,60 @@ public partial class MainWindow
             MinHeight = 160, Height = 210
         };
         root.Children.Add(benchmarkText);
+
+        root.Children.Add(new TextBlock
+        {
+            Text = "RENDERING FIDELITY & PREVIEW/EXPORT PARITY",
+            FontSize = 13, FontWeight = FontWeight.SemiBold,
+            Foreground = EditorTheme.Text
+        });
+        root.Children.Add(new TextBlock
+        {
+            Text = "Opt-in audit at the current playhead. Compare the original-media " +
+                "production export video graph, software preview, and actual native " +
+                "D3D11/HLSL pixels on a frozen SDR 960×540 frame set. Reports include " +
+                "RGB error distributions, PSNR and per-frame pass/fail. A measured " +
+                "GPU mismatch disables GPU FX for this edit revision; FFmpeg remains " +
+                "available. The reference is unencoded, not a delivery-codec test.",
+            FontSize = 11, TextWrapping = TextWrapping.Wrap,
+            Foreground = EditorTheme.Secondary
+        });
+        var parityActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 8
+        };
+        var parityRun = new Button
+        {
+            Content = "Validate preview fidelity", Classes = { "accent" }
+        };
+        var parityCancel = new Button
+        {
+            Content = "Cancel validation", IsEnabled = false
+        };
+        var parityExport = new Button
+        {
+            Content = "Export fidelity report (.json)…", IsEnabled = false
+        };
+        parityActions.Children.Add(parityRun);
+        parityActions.Children.Add(parityCancel);
+        parityActions.Children.Add(parityExport);
+        root.Children.Add(parityActions);
+        var parityStatus = new TextBlock
+        {
+            Text = "Fidelity has not been measured for this timeline.",
+            FontSize = 11, TextWrapping = TextWrapping.Wrap,
+            Foreground = EditorTheme.Secondary
+        };
+        root.Children.Add(parityStatus);
+        var parityText = new TextBox
+        {
+            Text = "Run validation to compare actual pixels from each renderer.",
+            IsReadOnly = true, AcceptsReturn = true,
+            TextWrapping = TextWrapping.NoWrap,
+            FontFamily = new FontFamily("Consolas"), FontSize = 11,
+            MinHeight = 180, Height = 250
+        };
+        root.Children.Add(parityText);
         window.Content = new ScrollViewer
         {
             Content = root,
@@ -389,13 +443,108 @@ public partial class MainWindow
             }
         };
 
+        parityExport.Click += async (_, _) =>
+        {
+            if (_lastFidelityReport is { } report)
+                await SaveJsonAsync("Export preview fidelity report",
+                    "crypticvideo-render-fidelity.json",
+                    RenderingFidelityService.ToJson(report));
+        };
+        parityCancel.Click += (_, _) => _rendererFidelityCancel?.Cancel();
+        parityRun.Click += async (_, _) =>
+        {
+            if (_rendererFidelityCancel is not null ||
+                _rendererBenchmarkCancel is not null) return;
+            var generation = new CancellationTokenSource();
+            _rendererFidelityCancel = generation;
+            parityRun.IsEnabled = false;
+            parityCancel.IsEnabled = true;
+            parityExport.IsEnabled = false;
+            run.IsEnabled = false;
+            _lastFidelityReport = null;
+            try
+            {
+                PausePlayback();
+                _seekCancellation?.Cancel();
+                // Reference comparison must always use the originals, even
+                // when editing proxies or viewer-only FX bypass are enabled.
+                var source = TimelineRenderService.Capture(_project);
+                var assets = _project.Media.ToArray();
+                var project = _project;
+                var sequenceId = project.ActiveSequenceId;
+                var revision = _revision;
+                var at = _project.PlayheadSeconds;
+                parityStatus.Text = "Capturing production and preview graphs…";
+                var progress = new Progress<string>(message =>
+                {
+                    if (_rendererDiagnosticsWindow == window)
+                        parityStatus.Text = message;
+                });
+                var report = await Task.Run(() =>
+                    RenderingFidelityService.RunAsync(source, assets,
+                        at, 5, progress, generation.Token), generation.Token);
+                if (_rendererDiagnosticsWindow != window || _closing)
+                    return;
+                _lastFidelityReport = report;
+                parityText.Text = RenderingFidelityService.Format(report);
+                parityExport.IsEnabled = true;
+                if (ReferenceEquals(_project, project) &&
+                    _project.ActiveSequenceId == sequenceId &&
+                    _revision == revision)
+                {
+                    await ApplyFidelityFallbackAsync(report);
+                    parityStatus.Text = report.Status switch
+                    {
+                        "Passed" => "Measured parity passed on all sampled frames.",
+                        "NativeMismatch" => "Native GPU fidelity mismatch: " +
+                            "GPU FX disabled for this revision; FFmpeg restored.",
+                        "NativeCaptureFailed" => "Native GPU capture failed: " +
+                            "GPU FX disabled for this revision; FFmpeg restored.",
+                        "SoftwareMismatch" => "Software preview differs from " +
+                            "the export graph; inspect frame error metrics.",
+                        _ => "FFmpeg comparison complete; native parity " +
+                            "could not be verified on this device/sequence."
+                    };
+                }
+                else
+                    parityStatus.Text = "Report completed for an older edit " +
+                        "snapshot. No fallback decision applied to the new project.";
+            }
+            catch (OperationCanceledException)
+            {
+                if (_rendererDiagnosticsWindow == window)
+                    parityStatus.Text = "Fidelity validation cancelled; " +
+                        "temporary FFmpeg processes have been stopped.";
+            }
+            catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
+            {
+                if (_rendererDiagnosticsWindow == window)
+                    parityStatus.Text = "Fidelity validation failed: " +
+                        ex.Message;
+            }
+            finally
+            {
+                if (ReferenceEquals(_rendererFidelityCancel, generation))
+                    _rendererFidelityCancel = null;
+                generation.Dispose();
+                if (_rendererDiagnosticsWindow == window)
+                {
+                    parityRun.IsEnabled = true;
+                    parityCancel.IsEnabled = false;
+                    run.IsEnabled = true;
+                }
+            }
+        };
+
         cancel.Click += (_, _) => _rendererBenchmarkCancel?.Cancel();
         run.Click += async (_, _) =>
         {
-            if (_rendererBenchmarkCancel is not null) return;
+            if (_rendererBenchmarkCancel is not null ||
+                _rendererFidelityCancel is not null) return;
             var generation = new CancellationTokenSource();
             _rendererBenchmarkCancel = generation;
             run.IsEnabled = false;
+            parityRun.IsEnabled = false;
             cancel.IsEnabled = true;
             export.IsEnabled = false;
             _lastRenderingBenchmark = null;
@@ -443,6 +592,7 @@ public partial class MainWindow
                 if (_rendererDiagnosticsWindow == window)
                 {
                     run.IsEnabled = true;
+                    parityRun.IsEnabled = true;
                     cancel.IsEnabled = false;
                 }
             }
@@ -452,6 +602,7 @@ public partial class MainWindow
         {
             updates.Stop();
             _rendererBenchmarkCancel?.Cancel();
+            _rendererFidelityCancel?.Cancel();
             _rendererDiagnosticsWindow = null;
             RendererProfiler.Stop();
         };
