@@ -1534,3 +1534,179 @@ if (args.Length > 0 && args[0] == "--scrub-smoke")
         Environment.ExitCode = 1;
     }
 }
+
+// Opt-in measurable before/after scrub benchmark, rather than a synthetic
+// timer or an invented FPS gain. Each baseline seek opens FFmpeg once;
+// the reuse path requests three frames from a single decoder session.
+// Include 24/29.97/30/59.94/60 fps, multi-layer compositing and a window
+// crossing the 180-frame lossless render-cache tile geometry.
+// Usage: --scrub-bench <source.mp4> <report.json>
+if (args.Length > 0 && args[0] == "--scrub-bench")
+{
+    if (args.Length != 3 || !File.Exists(args[1]))
+    {
+        Console.Error.WriteLine("Usage: --scrub-bench <source.mp4> <report.json>");
+        Environment.ExitCode = 2;
+        return;
+    }
+
+    var file = Path.GetFullPath(args[1]);
+    var rates = new[] { SequenceFrameRate.Fps24,
+        SequenceFrameRate.Fps29_97, SequenceFrameRate.Fps30,
+        SequenceFrameRate.Fps59_94, SequenceFrameRate.Fps60 };
+    var observations = new List<object>();
+    var failures = 0;
+    using var budget = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+    foreach (var rate in rates)
+    {
+        foreach (var multiLayer in new[] { false, true })
+        {
+            var name = rate.Ffmpeg + (multiLayer ? " 2-layer" : " 1-layer");
+            try
+            {
+                // 171,183,195 deliberately straddle the original 180-frame
+                // FFV1 segment boundary even at fractional frame rates.
+                const int start = 171;
+                var targets = new[] { start, start + 12, start + 24 };
+                var clipA = new RenderClip("benchmark-A", file, 2, 0, 9, 0,
+                    new ClipEffects(), false, false, "",
+                    Array.Empty<ClipKeyframe>(), VideoTransitionKind.None,
+                    0, 0, AudioTransitionKind.None, 0, 0);
+                var clips = multiLayer
+                    ? new[]
+                    {
+                        clipA,
+                        clipA with
+                        {
+                            Id = "benchmark-B", TrackIndex = 1,
+                            Effects = new ClipEffects(
+                                Opacity: .55, RotationDegrees: 8,
+                                Zoom: 1.08)
+                        }
+                    }
+                    : new[] { clipA };
+                var sequence = new RenderSequence(clips, 9,
+                    SequenceSettings.Default with { FrameRate = rate },
+                    Tracks: TimelineTrack.Defaults());
+
+                // Three independent baseline launches, no reused decoder.
+                var baseline = new Dictionary<int, byte[]>();
+                var baselineAllocated = GC.GetTotalAllocatedBytes();
+                var baselineTimer = Stopwatch.StartNew();
+                foreach (var target in targets)
+                {
+                    var image = await FfmpegTimelinePreviewPlayer.DecodeStillAsync(
+                        sequence, SequenceTimecode.SecondsAt(target, rate),
+                        PreviewDecodeMode.Software, budget.Token);
+                    if (image is null) throw new InvalidOperationException(
+                        "Baseline FFmpeg still returned no pixels.");
+                    baseline.Add(target, image);
+                }
+                baselineTimer.Stop();
+                baselineAllocated = GC.GetTotalAllocatedBytes() - baselineAllocated;
+
+                var session = new ScrubDecoderSession(
+                    new ScrubDecoderSession.Window(start, 40), start);
+                var reused = new Dictionary<int, byte[]>();
+                var allocated = GC.GetTotalAllocatedBytes();
+                var timer = Stopwatch.StartNew();
+                try
+                {
+                    await FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(
+                        sequence, SequenceTimecode.SecondsAt(start, rate),
+                        40, PreviewDecodeMode.Software,
+                        (index, pixels) =>
+                        {
+                            var frame = start + index;
+                            var ordinal = Array.IndexOf(targets, frame);
+                            if (ordinal >= 0)
+                            {
+                                reused[frame] = pixels;
+                                if (ordinal + 1 < targets.Length &&
+                                    !session.TryRetarget(targets[ordinal + 1]))
+                                    throw new InvalidOperationException(
+                                        "Session unexpectedly reopened inside a 24-frame jump.");
+                            }
+                            return Task.CompletedTask;
+                        }, budget.Token, cache: null,
+                        resolution: PreviewResolutionMode.Balanced,
+                        beforeRead: session.BeforeReadAsync,
+                        shouldRetain: session.ShouldRetain);
+                }
+                finally { session.Complete(); timer.Stop(); }
+                allocated = GC.GetTotalAllocatedBytes() - allocated;
+                double highestMae = 0;
+                foreach (var target in targets)
+                {
+                    if (!reused.TryGetValue(target, out var pixels))
+                        throw new InvalidOperationException(
+                            "Reused decoder missed frame " + target);
+                    var truth = baseline[target];
+                    long absolute = 0;
+                    for (var i = 0; i < truth.Length; i += 4)
+                        absolute += Math.Abs(truth[i] - pixels[i]) +
+                            Math.Abs(truth[i + 1] - pixels[i + 1]) +
+                            Math.Abs(truth[i + 2] - pixels[i + 2]);
+                    highestMae = Math.Max(highestMae,
+                        absolute / (double)(truth.Length / 4 * 3));
+                }
+
+                // A rate-specific result includes actual wall-time, managed
+                // allocations and observed pixel delta. These are *measurements*
+                // on the reviewer's hardware, not presumed improvement.
+                observations.Add(new
+                {
+                    Rate = rate.Ffmpeg,
+                    Scenario = multiLayer ? "stacked-two-layer" : "single-layer",
+                    StartFrame = start,
+                    CrossesFfv1TileFrame = 180,
+                    RequestedFrames = targets,
+                    BaselineProcessStarts = targets.Length,
+                    ReuseProcessStarts = 1,
+                    BaselineMilliseconds = baselineTimer.Elapsed.TotalMilliseconds,
+                    ReuseMilliseconds = timer.Elapsed.TotalMilliseconds,
+                    BaselineManagedAllocatedBytes = baselineAllocated,
+                    ReuseManagedAllocatedBytes = allocated,
+                    HighestRgbMae = highestMae,
+                    Passed = highestMae <= 10
+                });
+                if (highestMae > 10)
+                    throw new InvalidOperationException(
+                        "Reused decoder produced different pixels (MAE " +
+                        highestMae.ToString("0.##") + ").");
+                Console.WriteLine("BENCH " + name +
+                    ": separate=" + baselineTimer.Elapsed.TotalMilliseconds.ToString("0") +
+                    "ms, reused=" + timer.Elapsed.TotalMilliseconds.ToString("0") +
+                    "ms, RGB MAE=" + highestMae.ToString("0.##"));
+            }
+            catch (Exception ex)
+            {
+                failures++;
+                observations.Add(new { Rate = rate.Ffmpeg,
+                    Scenario = multiLayer ? "stacked-two-layer" : "single-layer",
+                    Error = ex.Message });
+                Console.Error.WriteLine("BENCH FAILED " + name + ": " + ex);
+            }
+        }
+    }
+
+    var report = new
+    {
+        Version = "preview-pr4-after-review",
+        RunAtUtc = DateTimeOffset.UtcNow,
+        Source = Path.GetFileName(file),
+        Notes = "Actual FFmpeg wall-time/managed-allocation comparison; " +
+            "software-only and no prebuilt FFV1 cache. Frame 180 is the " +
+            "disk-cache boundary coordinate, not proof of a ready disk tile.",
+        Measurements = observations
+    };
+    var reportPath = Path.GetFullPath(args[2]);
+    Directory.CreateDirectory(Path.GetDirectoryName(reportPath)!);
+    await File.WriteAllTextAsync(reportPath,
+        JsonSerializer.Serialize(report, new JsonSerializerOptions
+        {
+            WriteIndented = true
+        }));
+    Console.WriteLine("Scrub comparison JSON: " + reportPath);
+    if (failures > 0) Environment.ExitCode = 1;
+}
