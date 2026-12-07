@@ -140,10 +140,11 @@ public partial class MainWindow
                             cancellation.Token, hints);
                         lock (_cachePlanningGate)
                         {
-                            if (generation == _cachePlanGeneration &&
+                            if (PreviewSchedulingPolicy.CurrentCachePlan(
+                                    generation, _cachePlanGeneration,
+                                    cancellation.IsCancellationRequested) &&
                                 ReferenceEquals(_cachePlanningCancel,
-                                    cancellation) &&
-                                !cancellation.IsCancellationRequested)
+                                    cancellation))
                                 _renderCache.SetForegroundDemand(false,
                                     gpuFirstPlayback);
                         }
@@ -156,10 +157,11 @@ public partial class MainWindow
                         // cache rendering suspended until another gesture.
                         lock (_cachePlanningGate)
                         {
-                            if (generation == _cachePlanGeneration &&
+                            if (PreviewSchedulingPolicy.CurrentCachePlan(
+                                    generation, _cachePlanGeneration,
+                                    cancellation.IsCancellationRequested) &&
                                 ReferenceEquals(_cachePlanningCancel,
-                                    cancellation) &&
-                                !cancellation.IsCancellationRequested)
+                                    cancellation))
                                 _renderCache.SetForegroundDemand(false,
                                     gpuFirstPlayback);
                         }
