@@ -62,25 +62,27 @@ internal sealed class SourceEditHistory
 /// not sampled motion, and are safe to retain.</summary>
 internal static class SourceReplacementPolicy
 {
-    public static bool HasSourceDependentAnalysis(TimelineClip clip) =>
-        clip.Stabilization.Enabled || clip.Masks.Any(m => m.Track is { Count: > 0 }) ||
-        SourceProcessingService.HasSampledAnalysis(clip.DialogueCleanup);
+    public static bool HasSourceDependentVideoAnalysis(TimelineClip clip) =>
+        clip.Stabilization.Enabled || clip.Masks.Any(m => m.Track is { Count: > 0 } || m.PolygonKeys is { Count: > 0 });
 
-    public static bool ClipCompatible(TimelineClip clip, MediaAsset replacement) =>
+    public static bool HasSourceDependentAnalysis(TimelineClip clip) =>
+        HasSourceDependentVideoAnalysis(clip) || SourceProcessingService.HasSampledAnalysis(clip.DialogueCleanup);
+
+    public static bool ClipCompatible(TimelineClip clip, MediaAsset replacement, bool recordingChanged = true) =>
         clip.MediaId != replacement.Id ||
-        (!HasSourceDependentAnalysis(clip) &&
+        ((!recordingChanged || !HasSourceDependentAnalysis(clip)) &&
          (replacement.IsStillImage || (clip.SourceRange().Minimum >= -.02 &&
             clip.SourceRange().Maximum <= replacement.DurationSeconds + .05)) &&
          (clip.IsAudio ? replacement.HasAudio : replacement.HasVideo) &&
-         string.IsNullOrEmpty(clip.MulticamGroupId));
+         (!recordingChanged || string.IsNullOrEmpty(clip.MulticamGroupId)));
 
-    public static bool SnapshotCompatible(TimelineClipState state, MediaAsset replacement) =>
-        state.MediaId != replacement.Id || ClipCompatible(state.Restore(), replacement);
+    public static bool SnapshotCompatible(TimelineClipState state, MediaAsset replacement, bool recordingChanged = true) =>
+        state.MediaId != replacement.Id || ClipCompatible(state.Restore(), replacement, recordingChanged);
 
-    public static bool StateCompatible(TimelineState state, MediaAsset replacement) =>
-        !state.MulticamGroups.Any(g => g.AudioMediaId == replacement.Id ||
-            g.Angles.Any(a => a.MediaId == replacement.Id)) &&
-        state.Clips.All(c => SnapshotCompatible(c, replacement));
+    public static bool StateCompatible(TimelineState state, MediaAsset replacement, bool recordingChanged = true) =>
+        (!recordingChanged || !state.MulticamGroups.Any(g => g.AudioMediaId == replacement.Id ||
+            g.Angles.Any(a => a.MediaId == replacement.Id))) &&
+        state.Clips.All(c => SnapshotCompatible(c, replacement, recordingChanged));
 
     public static string? Problem(EditorProject project, MediaAsset current, MediaAsset candidate)
     {

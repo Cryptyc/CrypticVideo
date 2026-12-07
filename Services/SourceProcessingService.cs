@@ -68,14 +68,18 @@ internal static class SourceProcessingService
     public static string AudioAnalysisPrefix(SourceMediaSettings settings) =>
         AudioMapping(settings.AudioMapping) + AudioAfterTiming(settings.EffectList);
 
-    // Path-independent so save-as, archive and relink to the same recording
-    // retain analysis. Physical replacement is separately guarded by the UI.
-    public static string AudioIdentity(MediaAsset asset) =>
-        AudioIdentity(asset.Id, asset.SourceSettings);
+    internal static bool ValidGeneration(string? generation) =>
+        string.IsNullOrEmpty(generation) || Guid.TryParseExact(generation, "N", out _);
 
-    internal static string AudioIdentity(string id, SourceMediaSettings settings) =>
+    // Path-independent for save-as and verified byte-identical copies; a
+    // different recording with the same stable media ID gets a new generation.
+    public static string AudioIdentity(MediaAsset asset) =>
+        AudioIdentity(asset.Id, asset.SourceSettings, asset.SourceGeneration);
+
+    internal static string AudioIdentity(string id, SourceMediaSettings settings, string generation = "") =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-            "source-audio-v1\n" + id + "\n" + AudioAnalysisPrefix(settings))));
+            (generation.Length == 0 ? "source-audio-v1\n" + id + "\n" :
+                "source-audio-v2\n" + id + "\n" + generation + "\n") + AudioAnalysisPrefix(settings))));
 
     public static bool SameAudioProcessing(SourceMediaSettings a, SourceMediaSettings b) =>
         AudioAnalysisPrefix(a) == AudioAnalysisPrefix(b);
@@ -85,7 +89,8 @@ internal static class SourceProcessingService
         // Pre-v23 analysis sampled the original signal; only neutral source
         // routing/FX can safely use a legacy untagged result.
         if (string.IsNullOrEmpty(stamp))
-            return SameAudioProcessing(asset.SourceSettings, new SourceMediaSettings());
+            return asset.SourceGeneration.Length == 0 &&
+                SameAudioProcessing(asset.SourceSettings, new SourceMediaSettings());
         return string.Equals(stamp, AudioIdentity(asset), StringComparison.Ordinal);
     }
 

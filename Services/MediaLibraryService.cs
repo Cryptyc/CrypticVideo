@@ -291,7 +291,9 @@ internal static class MediaLibraryService
                             maxSourceEnd.GetValueOrDefault(source.Id),
                             strictDuration: true))
                         continue;
-                    valid.Add(new MediaRelinkSuggestion(source.Id, path, probe, stamp));
+                    await VerifyEquivalentRecordingAsync(source, probe, stamp, token);
+                    if (stamp.Matches(probe.FilePath))
+                        valid.Add(new MediaRelinkSuggestion(source.Id, path, probe, stamp));
                 }
                 catch (Exception ex) when (ex is IOException or InvalidDataException
                     or InvalidOperationException or UnauthorizedAccessException) { }
@@ -350,6 +352,27 @@ internal static class MediaLibraryService
         return true;
     }
 
+    internal static bool VerifiedEquivalentRecording(MediaAsset original, MediaAsset replacement) =>
+        original.ContentSha256.Length == 64 && original.FingerprintSize == replacement.FingerprintSize &&
+        string.Equals(original.ContentSha256, replacement.ContentSha256, StringComparison.OrdinalIgnoreCase) &&
+        (original.IsMissing || FingerprintCurrent(original)) && FingerprintCurrent(replacement);
+
+    internal static async Task VerifyEquivalentRecordingAsync(MediaAsset original, MediaAsset candidate,
+        MediaSourceFileStamp stamp, CancellationToken token = default)
+    {
+        // Only hash candidates when we have a previously recorded digest to
+        // compare. An unknown or transcoded recording is never assumed equal.
+        if (original.ContentSha256.Length != 64 || original.FingerprintSize != stamp.Size ||
+            (!original.IsMissing && !FingerprintCurrent(original))) return;
+        await using var stream = new FileStream(candidate.FilePath, FileMode.Open, FileAccess.Read,
+            FileShare.Read, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, token)).ToLowerInvariant();
+        if (!stamp.Matches(candidate.FilePath)) return;
+        candidate.ContentSha256 = hash;
+        candidate.FingerprintSize = stamp.Size;
+        candidate.FingerprintWriteTicks = stamp.LastWriteTicks;
+    }
+
     public static MediaAsset WithRelinkedFile(MediaAsset original, MediaAsset replacement) =>
         new()
         {
@@ -368,10 +391,15 @@ internal static class MediaLibraryService
             BinId = original.BinId, Tags = original.Tags, Rating = original.Rating,
             Notes = original.Notes,
             SourceSettings = original.SourceSettings, Camera = replacement.Camera,
+            SourceGeneration = VerifiedEquivalentRecording(original, replacement)
+                ? original.SourceGeneration : Guid.NewGuid().ToString("N"),
+            ContentSha256 = FingerprintCurrent(replacement) ? replacement.ContentSha256 : "",
+            FingerprintSize = FingerprintCurrent(replacement) ? replacement.FingerprintSize : 0,
+            FingerprintWriteTicks = FingerprintCurrent(replacement) ? replacement.FingerprintWriteTicks : 0,
             // Reprobe the source tags/bit depth; retain intentional user
             // overrides, which are project annotations rather than file tags.
             ColourInfo = replacement.ColourInfo with
             { Override = original.ColourInfo.Override }
-            // Do not carry fingerprints across a path change.
+            // Only the freshly verified candidate fingerprint is carried.
         };
 }

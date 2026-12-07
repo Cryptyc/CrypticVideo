@@ -70,7 +70,7 @@ internal static partial class ProjectFileService
                 AudioChannelLayout = m.AudioChannelLayout,
                 RotationDegrees = m.RotationDegrees,
                 SourceTimecode = m.SourceTimecode,
-                SourceSettings = m.SourceSettings, Camera = m.Camera,
+                SourceSettings = m.SourceSettings, Camera = m.Camera, SourceGeneration = m.SourceGeneration,
                 ColourInfo = m.ColourInfo,
                 BinId = m.BinId, Tags = m.Tags, Rating = m.Rating,
                 Notes = m.Notes, ContentSha256 = m.ContentSha256,
@@ -298,6 +298,7 @@ internal static partial class ProjectFileService
                 RotationDegrees = item.RotationDegrees,
                 SourceTimecode = item.SourceTimecode ?? "",
                 SourceSettings = item.SourceSettings ?? new(), Camera = item.Camera ?? new(),
+                SourceGeneration = item.SourceGeneration ?? "",
                 ColourInfo = item.ColourInfo ?? new MediaColourInfo(),
                 BinId = item.BinId ?? "", Tags = item.Tags ?? "",
                 Rating = item.Rating, Notes = item.Notes ?? "",
@@ -487,6 +488,7 @@ internal sealed class MediaEntry
     public int RotationDegrees { get; set; }
     public string SourceTimecode { get; set; } = "";
     public SourceMediaSettings? SourceSettings { get; set; } = new();
+    public string? SourceGeneration { get; set; } = "";
     public CameraMetadata? Camera { get; set; } = new();
     public MediaColourInfo? ColourInfo { get; set; } = new();
     public string BinId { get; set; } = "";

@@ -354,6 +354,8 @@ internal static partial class ProjectFileService
         item.PixelFormat = Short(item.PixelFormat);
         item.AudioChannelLayout = Short(item.AudioChannelLayout);
         item.SourceTimecode = Short(item.SourceTimecode);
+        if (!SourceProcessingService.ValidGeneration(item.SourceGeneration))
+        { item.SourceGeneration = Guid.NewGuid().ToString("N"); Fix("source recording generation"); }
         if (!SourceMediaSettings.IsValid(item.SourceSettings, item.DurationSeconds,
                 item.HasVideo, item.HasAudio, item.AudioChannelLayout))
             item.SourceSettings = SourceMediaSettings.Repair(item.SourceSettings, item.DurationSeconds,

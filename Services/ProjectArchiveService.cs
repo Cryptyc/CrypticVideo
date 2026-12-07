@@ -145,7 +145,8 @@ internal static class ProjectArchiveService
                     (entry.SourceSettings?.MarkerList.Count ?? 0) == 0 &&
                     (entry.SourceSettings?.AudioMapping ?? SourceAudioMapping.Original) == SourceAudioMapping.Original &&
                     !assetClips.Any(c => c.TimeRemap?.Enabled == true ||
-                        c.Stabilization?.Enabled == true) &&
+                        c.Stabilization?.Enabled == true || c.Masks?.Any(m => m.Track is { Count: > 0 } || m.PolygonKeys is { Count: > 0 }) == true ||
+                        (c.DialogueCleanup is { } cleanup && SourceProcessingService.HasSampledAnalysis(cleanup))) &&
                     entry.ColourInfo is { BitDepth: <= 8, Rgb: false } &&
                     entry.ColourInfo?.Profile == VideoColourSpace.Rec709 &&
                     entry.DurationSeconds > 0;
@@ -192,6 +193,7 @@ internal static class ProjectArchiveService
                     // Clip positions remain the same; only source offsets
                     // shift to account for the new beginning of the file.
                     foreach (var clip in assetClips) clip.SourceIn -= from;
+                    entry.SourceGeneration = Guid.NewGuid().ToString("N");
                     entry.DurationSeconds = info.DurationSeconds;
                     entry.FramesPerSecond = info.FramesPerSecond;
                     entry.Width = info.Width;

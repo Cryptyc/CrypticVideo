@@ -361,7 +361,10 @@ internal static class MediaIngestService
                 { Override=previous.ColourInfo.Override },
             BinId=previous.BinId,Tags=previous.Tags,Rating=previous.Rating,
             Notes=previous.Notes,
-            SourceSettings=previous.SourceSettings, Camera=previous.Camera
+            SourceSettings=previous.SourceSettings, Camera=previous.Camera,
+            // Transcoding/resampling can change the measured signal even when
+            // time ranges agree. Never reuse analysis by stable ID alone.
+            SourceGeneration=Guid.NewGuid().ToString("N")
         };
     }
 
