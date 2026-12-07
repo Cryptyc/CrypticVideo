@@ -2,6 +2,33 @@
 
 This file contains the detailed feature descriptions, editing workflows, implementation notes, and manual regression checklists previously kept in README.md. For building and running the editor, see README.md.
 
+## GPU HDR Monitoring and Professional Viewer Tools — Preview PR 6
+
+An explicit HDR → GPU SDR monitor command prepares a bounded,
+content-addressed 1920×1080 Rec.709 reference through the existing
+FFmpeg colour-managed HDR pipeline, and displays it through the
+persistent D3D11VA/HLSL native GPU compositor. Ordinary advanced
+GPU preparation retains 960×540. Neither mode pretends to offer a
+native HDR10 swapchain, calibrated HDR nits or 10-bit desktop display;
+all monitoring is explicitly labelled tone-mapped SDR.
+
+New GPU-only display-referred zebra warning (configurable luma
+threshold) and seven-band false-colour diagnostics use the reserved
+GPU shader constant buffer on the final active composition stage.
+No extra GPU texture copies, decoder workers, output format changes,
+native ABI changes, or export effects are introduced.
+
+Five non-destructive viewer guide modes offer 90% action-safe and 80%
+title-safe rectangles, rule-of-thirds, centre crosshair and 2.39:1
+cinema matting over both software and GPU previews. Existing split
+compare, transform editing and keying remain available. Professional
+monitor status reports working profile, HDR tone-map curve and source
+peak settings without conflating them with calibrated measurements.
+
+See `docs/PREVIEW_PR6_GPU_HDR_MONITORING_VIEWER.md` for the explicit
+limitations, Windows HDR/GPU test matrix and viewer workflow.
+No CI/build workflows have been added.
+
 ## Predictive Preview Cache and GPU Workload Management — Follow-on
 
 Extends the previous direction-aware lossless FFV1 cache scheduler with
