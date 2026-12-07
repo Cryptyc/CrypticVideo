@@ -49,6 +49,15 @@ internal sealed class PreviewNavigationPredictor
         {
             var delta = frame - _lastFrame;
             var elapsed = Stopwatch.GetElapsedTime(_lastStamp, nowTicks);
+            if (elapsed > TimeSpan.FromSeconds(5))
+            {
+                // An old endpoint must not create a new A-B-A prediction
+                // when the editor resumes after a long unrelated pause.
+                _previousDistinctTile = -1;
+                _abTileA = _abTileB = _returnTile = -1;
+                _lastDelta = 0;
+                _run = 0;
+            }
             if (delta != 0)
             {
                 var direction = Math.Sign(delta);
