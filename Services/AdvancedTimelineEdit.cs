@@ -181,13 +181,8 @@ internal sealed class AdvancedTimelineEdit
         if (all.Values.Any(b => project.LockedTracks[b.Clip.TrackIndex] ||
             b.Clip.TimeRemap.Enabled))
             return null;
-        foreach (var entry in all.Values)
-        {
-            if (string.IsNullOrEmpty(entry.Clip.LinkGroupId)) continue;
-            if (project.Clips.Any(c => c.LinkGroupId == entry.Clip.LinkGroupId &&
-                !all.ContainsKey(c.Id)))
-                return null;
-        }
+        if (TimelineEditing.WithLinkedClips(project, all.Keys).Any(c => !all.ContainsKey(c.Id)))
+            return null;
         // A linked group must receive the same geometry/source operation,
         // not merely appear in the affected set.
         var roles = new Dictionary<string, (int Start, int Duration, int Source)>(StringComparer.Ordinal);
@@ -226,21 +221,25 @@ internal sealed class AdvancedTimelineEdit
             foreach (var lane in project.Clips.Where(c => lanes.Contains(c.TrackIndex))
                 .GroupBy(c => c.TrackIndex))
             {
-                var ordered = lane.OrderBy(c => c.Start).ThenBy(c => c.Id, StringComparer.Ordinal).ToArray();
-                for (var i = 0; i < ordered.Length; i++)
+                // A ripple edge's motion coefficient is -1, 0 or +1.
+                // For each coefficient only the latest prior end supplies the
+                // tightest constraint, so no quadratic pair scan is required.
+                var priorEnd = new[] { double.NegativeInfinity,
+                    double.NegativeInfinity, double.NegativeInfinity };
+                foreach (var b in lane.OrderBy(c => c.Start).ThenBy(c => c.Id, StringComparer.Ordinal))
                 {
-                    var a = ordered[i];
-                    var ar = roles.GetValueOrDefault(a.Id);
-                    for (var j = i + 1; j < ordered.Length; j++)
+                    var br = roles.GetValueOrDefault(b.Id);
+                    for (var motion = -1; motion <= 1; motion++)
                     {
-                        var b = ordered[j];
-                        var br = roles.GetValueOrDefault(b.Id);
-                        var coefficient = ar.Start + ar.Duration - br.Start;
-                        if (coefficient == 0) continue;
-                        var gap = Math.Max(0, b.Start - a.Start - a.Duration);
+                        var coefficient = motion - br.Start;
+                        var end = priorEnd[motion + 1];
+                        if (coefficient == 0 || double.IsNegativeInfinity(end)) continue;
+                        var gap = Math.Max(0, b.Start - end);
                         if (coefficient > 0) Upper(gap / coefficient);
                         else Lower(gap / coefficient);
                     }
+                    var index = br.Start + br.Duration + 1;
+                    priorEnd[index] = Math.Max(priorEnd[index], b.Start + b.Duration);
                 }
             }
         }

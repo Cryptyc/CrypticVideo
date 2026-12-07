@@ -4,7 +4,7 @@ Open Workflow > Professional trim monitor with a clip selected. Choose Ripple In
 
 Track targeting and sync lock are configured in Workflow > Track targeting / sync lock. Track metadata follows stable track IDs, is saved by the existing track serializer and participates in undo. Targeting limits edit-point navigation, select-at-playhead and source/record destinations. Sync lock controls followers in ripple trims, range deletion, insert and paste-insert; explicitly edited lanes follow regardless. Mixed linked groups are refused rather than partly moved. Sequence-wide gap closing remains global.
 
-Match Frame opens direct source media at the mapped source timestamp, including speed mapping; VFR and conform precision depend on FFmpeg timestamp seeking. Replace Edit preserves placement, duration, IDs and linked lanes; it preserves editorial attributes and independent linked media, retaining source-anchor offsets for genuine A/V partners. Changed source anchors invalidate stabilisation and mask tracking. Nested, multicam, generated and retimed replacements are rejected. Linked sync badges report signed frame displacement for unretimed same-media A/V pairs only.
+Match Frame opens direct source media at the mapped source timestamp, including speed mapping; VFR and conform precision depend on FFmpeg timestamp seeking. Replace Edit preserves placement, duration, IDs and linked lanes; it preserves editorial attributes and independent linked media, retaining source-anchor offsets for genuine A/V partners. Changed source anchors invalidate stabilisation, mask tracking, sampled noise profiles and measured loudness gain. Resetting editorial attributes is optional and off by default. Nested, multicam, generated and retimed replacements are rejected. Linked sync badges report signed frame displacement for unretimed same-media A/V pairs only.
 
 ## Manual regression checklist
 - Two adjoining video/audio pairs: roll both edges ±1 frame, check source handles, sequence duration and undo/redo.
@@ -18,8 +18,8 @@ Match Frame opens direct source media at the mapped source timestamp, including 
 - Windows/Avalonia visual layout and real FFmpeg playback require manual validation.
 
 ## P1 regression scenarios
-- A sync-locked audio lane spans the ripple boundary and has a downstream clip: shorten only as far as the existing gap permits; do not create an overlap. Existing overlaps must not deepen.
-- Marked ripple delete with targeted but sync-unlocked tracks: explicit lanes and linked partners follow; no affected clips means no marker edits or success.
+- A sync-locked audio lane spans the ripple boundary and has a downstream clip: shorten only as far as the existing gap permits; do not create an overlap. Existing overlaps must not deepen. The bounds are computed using a sorted per-lane sweep, rather than pairwise checks.
+- Marked ripple delete with targeted but sync-unlocked tracks: explicit lanes and linked partners follow; no targeted lanes or no affected clips means no marker edits or success.
 - Insert/delete with linked clips that straddle different boundaries: reject before any mutation; aligned linked splits retain matching groups.
 - Replace a graded, transformed clip with fades, keyframes, plugins and masks: preserve editorial attributes, disable source-specific stabilisation and clear tracking only when source/anchor changes. Preserve separate linked audio and relative source anchors.
 - Match 60 fps source at 61/60 seconds on a 25 fps sequence: the exact source In survives three-point resolution; only record times and duration are sequence-frame aligned. When both source marks are provided, use whole sequence frames inside the marked interval.

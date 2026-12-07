@@ -36,6 +36,8 @@ internal static class TimelineWorkflowEditing
             throw new ArgumentException("Mark exactly three endpoints; clear the fourth.");
         if (provided.Any(t => t.HasValue && (!double.IsFinite(t.Value) || t < 0)))
             throw new ArgumentException("Edit marks must be nonnegative finite times.");
+        if (sourceIn > sourceDuration || sourceOut > sourceDuration)
+            throw new ArgumentException("Source marks must be inside the selected media.");
         // Record positions are sequence-frame aligned; source timestamps
         // retain their independent timebase, especially matched VFR/CFR frames.
         double Q(double t) => Math.Round(t * fps, MidpointRounding.AwayFromZero) / fps;

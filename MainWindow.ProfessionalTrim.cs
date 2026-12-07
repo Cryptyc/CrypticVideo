@@ -22,6 +22,8 @@ public partial class MainWindow
     private bool TryProfessionalTimelineEdit(Func<bool> apply, out string? error)
     {
         error = null;
+        if (_replayingEdit || _loadingProject || _closing)
+        { error = "Editor is busy."; return false; }
         BeginEdit();
         if (_pendingEdit is not { } before) { error = "Editor is busy."; return false; }
         var originalPlayhead = _project.PlayheadSeconds;
@@ -36,6 +38,7 @@ public partial class MainWindow
             DiagnosticsLog.Write("Professional timeline edit rolled back", ex);
             error = ex.Message;
             RefreshClipViews();
+            RefreshReviewWorkspace();
             QueueStillPreview();
             return false;
         }
@@ -43,6 +46,7 @@ public partial class MainWindow
         if (!changed) { _pendingEdit = null; return false; }
         CommitEdit();
         RefreshClipViews();
+        RefreshReviewWorkspace();
         _stillCache.Clear();
         return true;
     }
@@ -101,11 +105,12 @@ public partial class MainWindow
         var sequence = project.ActiveSequenceId;
         var selected = SelectedClip();
         if (selected is null) { SetStatus("Select a clip to replace."); return; }
-        var dialog = new Window { Title = "Replace edit", Width = 520, Height = 320,
+        var dialog = new Window { Title = "Replace edit", Width = 560, Height = 380,
             WindowStartupLocation = WindowStartupLocation.CenterOwner };
         var sources = project.Media.Where(m => !m.IsMissing && (selected.IsAudio ? m.HasAudio : m.HasVideo)).ToArray();
         var picker = new ComboBox { ItemsSource = sources.Select(m => m.Name).ToArray(), SelectedIndex = sources.Length > 0 ? 0 : -1 };
         var sourceIn = new TextBox { Text = "0", Watermark = "Source In (seconds)" };
+        var reset = new CheckBox { Content = "Reset editorial attributes (optional)", IsChecked = false };
         var feedback = new TextBlock { TextWrapping = TextWrapping.Wrap };
         var apply = new Button { Content = "Replace" };
         apply.Click += (_, _) =>
@@ -116,13 +121,19 @@ public partial class MainWindow
             { feedback.Text = "Choose a valid source and source In."; return; }
             PausePlayback();
             var ok = TryProfessionalTimelineEdit(() =>
-                ProfessionalTrimEditing.Replace(project, selected, sources[picker.SelectedIndex], time), out var error);
-            if (!ok) { feedback.Text = error ?? "Replacement blocked by source duration, stream compatibility, ambiguous linked media or locks."; return; }
+                ProfessionalTrimEditing.Replace(project, selected, sources[picker.SelectedIndex], time,
+                    reset.IsChecked == true), out var error);
+            if (!ok)
+            {
+                if (error is not null) { SetStatus("Replacement failed: " + error); dialog.Close(); return; }
+                feedback.Text = "Replacement blocked by source duration, stream compatibility, ambiguous linked media or locks.";
+                return;
+            }
             QueueStillPreview(); dialog.Close(); SetStatus("Replaced clip without changing timeline duration.");
         };
         dialog.Content = new StackPanel { Margin = new Thickness(16), Spacing = 10,
-            Children = { new TextBlock { Text = "Replace media without shifting the edit or changing its duration. Editorial attributes are retained. Source tracking and stabilisation are invalidated when the source changes; independently linked media is retained.", TextWrapping = TextWrapping.Wrap },
-                picker, new TextBlock { Text = "Source In (seconds)" }, sourceIn, apply, feedback } };
+            Children = { new TextBlock { Text = "Replace media without shifting the edit or changing its duration. Editorial attributes are retained. Source tracking, stabilisation and sampled audio analysis are invalidated when the source changes; independently linked media is retained.", TextWrapping = TextWrapping.Wrap },
+                picker, new TextBlock { Text = "Source In (seconds)" }, sourceIn, reset, apply, feedback } };
         await dialog.ShowDialog(this);
     }
 
@@ -156,7 +167,8 @@ public partial class MainWindow
         double Cut() => Left() || Tool() is TimelineTool.Slip or TimelineTool.Slide ? clip.Start : clip.Start + clip.Duration;
         int loopGeneration = -1, loopStartSerial = -1;
         bool naturalEnd = false;
-        var startup = new System.Diagnostics.Stopwatch();
+        var progressWatch = new System.Diagnostics.Stopwatch();
+        double lastProgress = 0;
         void StopLoop(string? reason = null, bool pause = true)
         {
             looping = false;
@@ -178,7 +190,8 @@ public partial class MainWindow
             naturalEnd = false;
             loopGeneration = -1;
             SeekTo(loopStart);
-            startup.Restart();
+            lastProgress = project.PlayheadSeconds;
+            progressWatch.Restart();
             _playingRequested = true;
             SetPlayButtons();
             PlayCurrentSegment();
@@ -199,14 +212,21 @@ public partial class MainWindow
             { StopLoop("Loop stopped: playback ended unexpectedly or was interrupted.", pause: false); return; }
             if (_activePlaybackGeneration < 0)
             {
-                if (startup.Elapsed > TimeSpan.FromSeconds(10))
+                if (progressWatch.Elapsed > TimeSpan.FromSeconds(10))
                     StopLoop("Loop stopped: playback did not start.");
                 return;
             }
             if (loopGeneration < 0) loopGeneration = _activePlaybackGeneration;
             if (loopGeneration != _activePlaybackGeneration)
             { StopLoop("Loop stopped: playback generation changed.", pause: false); return; }
-            if (project.PlayheadSeconds >= loopEnd) RestartLoop();
+            if (project.PlayheadSeconds >= loopEnd) { RestartLoop(); return; }
+            if (project.PlayheadSeconds > lastProgress + 1e-7)
+            {
+                lastProgress = project.PlayheadSeconds;
+                progressWatch.Restart();
+            }
+            else if (progressWatch.Elapsed > TimeSpan.FromSeconds(10))
+                StopLoop("Loop stopped: playback stopped advancing.");
         };
         loop.Click += (_, _) =>
         {
@@ -285,7 +305,7 @@ public partial class MainWindow
                     TimelinePrecisionEditing.ApplyAdvancedFrames(project, clip, Tool(), Left(), delta, out applied), out var error);
                 info.Text = ok ? $"Applied {applied:+#;-#;0} frames • cut {Cut():0.000}s" :
                     error ?? "Trim blocked by source handles, track locks, linked clips or missing adjacent edits.";
-                if (!Valid()) { StopLoop(pause: false); dialog.Close(); return; }
+                if (!Valid()) { if (error is not null) SetStatus("Trim failed: " + error); StopLoop(pause: false); dialog.Close(); return; }
                 if (ok) _ = RefreshFrames();
                 if (looping) RestartLoop(); else SeekTo(Cut());
             };

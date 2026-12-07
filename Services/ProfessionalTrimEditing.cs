@@ -48,6 +48,7 @@ internal static class ProfessionalTrimEditing
     {
         var tracks = Enumerable.Range(0, project.Tracks.Count)
             .Where(i => project.Tracks[i].Targeted).ToHashSet();
+        if (tracks.Count == 0) return tracks;
         bool changed;
         do
         {
@@ -97,7 +98,7 @@ internal static class ProfessionalTrimEditing
     internal static double SourceTime(EditorProject project, TimelineClip clip, double local)
     {
         var media = Source(project, clip);
-        if (media is null) return 0;
+        if (media is null || media.IsStillImage) return 0;
         var fps = media.FramesPerSecond > 0 ? media.FramesPerSecond : project.FrameRate;
         return Math.Clamp(clip.SourceAt(Math.Clamp(local, 0, clip.Duration)),
             0, Math.Max(0, media.DurationSeconds - 1 / fps));
@@ -122,7 +123,8 @@ internal static class ProfessionalTrimEditing
             new[] { Edge("Outgoing", clip, true), Edge("Incoming", next, false) };
     }
 
-    internal static bool Replace(EditorProject project, TimelineClip primary, MediaAsset media, double sourceIn)
+    internal static bool Replace(EditorProject project, TimelineClip primary, MediaAsset media, double sourceIn,
+        bool resetEditorial = false)
     {
         if (!project.Clips.Contains(primary) || media.IsMissing ||
             !project.Media.Any(m => ReferenceEquals(m, media)) ||
@@ -154,11 +156,19 @@ internal static class ProfessionalTrimEditing
             {
                 MediaId = media.Id, Name = media.Name, SourceIn = anchor
             }).Restore();
-            if (c.MediaId != media.Id || Math.Abs(anchor - c.SourceIn) > 1e-7)
+            if (resetEditorial)
+            {
+                replacement.ResetEffects();
+                replacement.Fit = c.IsAudio ? CanvasFit.Fit :
+                    EditorProject.DefaultCanvasFit(media, project.SequenceSettings);
+            }
+            else if (c.MediaId != media.Id || Math.Abs(anchor - c.SourceIn) > 1e-7)
             {
                 // Preserve editorial transforms, grading, effects, fades and
                 // static/hand-authored mask shapes; invalidate source tracking.
                 replacement.Stabilization = replacement.Stabilization with { Enabled = false };
+                replacement.DialogueCleanup = replacement.DialogueCleanup with
+                { NoiseBands = null, LoudnessMatchGainDb = 0 };
                 for (var i = 0; i < replacement.Masks.Count; i++)
                     replacement.Masks[i] = replacement.Masks[i] with { Track = null };
             }

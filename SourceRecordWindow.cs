@@ -322,7 +322,7 @@ internal sealed class SourceRecordWindow : Window
         _ = Task.Run(() => StreamSourceFramesAsync(path, session, cancel));
     }
 
-    private void PresentSourcePixels(byte[] pixels)
+    private void PresentSourcePixels(byte[] pixels, bool exact = false)
     {
         if (_closing || pixels.Length < FfmpegMediaService.FrameByteCount)
             return;
@@ -332,7 +332,7 @@ internal sealed class SourceRecordWindow : Window
             Marshal.Copy(pixels, y * rowWidth,
                 IntPtr.Add(locked.Address, y * locked.RowBytes), rowWidth);
         _image.IsVisible = true;
-        _frameStatus.Text = "Source frame ready";
+        _frameStatus.Text = exact ? "Source frame ready" : "Source preview ready (30 fps sampling)";
         _image.InvalidateVisual();
     }
 
@@ -361,7 +361,7 @@ internal sealed class SourceRecordWindow : Window
                 if (!_closing && !token.IsCancellationRequested && ReferenceEquals(_decode, cancel))
                 {
                     if (pixels is not null && pixels.Length >= FfmpegMediaService.FrameByteCount)
-                        PresentSourcePixels(pixels);
+                        PresentSourcePixels(pixels, exact: true);
                     else _frameStatus.Text = "Source frame unavailable.";
                 }
             }

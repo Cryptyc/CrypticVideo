@@ -97,7 +97,7 @@ public partial class MainWindow
             }
             return succeeded;
         }, "Ripple deleted the marked range.",
-            "Ripple delete blocked by locked tracks or invalid marked interval.");
+            "Ripple delete blocked: no targeted content, incompatible links, locked tracks or invalid interval.");
         if (succeeded)
         {
             _keyboardMarkIn = null;
