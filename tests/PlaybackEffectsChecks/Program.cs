@@ -31,6 +31,89 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("parity measurements detect pixel errors and produce finite JSON", () =>
+{
+    const int pixels = 16;
+    var reference = new byte[pixels * 4];
+    for (var i = 0; i < pixels; i++)
+    {
+        reference[i * 4] = 32;
+        reference[i * 4 + 1] = 96;
+        reference[i * 4 + 2] = 192;
+        reference[i * 4 + 3] = 255;
+    }
+    var exact = RenderingFidelityService.Compare(reference,
+        reference, RenderingFidelityService.Limits.Native);
+    Expect(exact.Passed && exact.MeanAbsoluteError == 0 &&
+        exact.PsnrDb == 100 && exact.SeverePixelPercent == 0,
+        "identical frames must have zero RGB error and JSON-safe PSNR");
+    var damaged = (byte[])reference.Clone();
+    damaged[0] = 100; // One severely mismatched blue pixel.
+    var measured = RenderingFidelityService.Compare(reference,
+        damaged, RenderingFidelityService.Limits.Native);
+    Expect(!measured.Passed && measured.MaximumChannelError == 68 &&
+        measured.SeverePixelPercent == 6.25,
+        "significant local mismatch was not detected");
+    Near(measured.BlueBias, 68 / 16d, "signed blue-channel bias");
+    Expect(measured.RedBias == 0 && measured.GreenBias == 0,
+        "unmodified channels were assigned a colour cast");
+
+    var threw = false;
+    try
+    {
+        RenderingFidelityService.Compare(new byte[4], new byte[8],
+            RenderingFidelityService.Limits.Software);
+    }
+    catch (ArgumentException) { threw = true; }
+    Expect(threw, "mismatched pixel buffer sizes were compared silently");
+});
+
+Check("parity sample selection uses exact rational frames and fade times", () =>
+{
+    var rate = SequenceFrameRate.Fps29_97;
+    var clip = new RenderClip("fade", "fixture.mp4", 0, 0, 4, 0,
+        new ClipEffects(), false, false, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.Dissolve, 1, 0.8,
+        AudioTransitionKind.None, 0, 0);
+    var sequence = new RenderSequence(new[] { clip }, 4,
+        SequenceSettings.Default with { FrameRate = rate });
+    var samples = RenderingFidelityService.SelectFrames(sequence, 0, 8);
+    Expect(samples.Count <= RenderingFidelityService.MaximumSamples &&
+        samples.Count == samples.Distinct().Count(),
+        "parity sample list was unbounded or duplicated frames");
+    Expect(samples.Contains(SequenceTimecode.FrameAt(.5, rate)),
+        "fade-in midpoint was not sampled");
+    Expect(samples.All(x => x >= 0 && x < 4 * rate.Value),
+        "parity sample escaped source duration");
+    var end = RenderingFidelityService.SelectFrames(sequence, 3.98, 8);
+    Expect(end.Count == 1, "tail-end parity sample should clamp to last frame");
+});
+
+Check("parity failure decisions require an actual GPU comparison attempt", () =>
+{
+    RenderingFidelityService.Report Result(bool attempted,
+        bool compared, bool nativePassed, bool softwarePassed) =>
+        new("Test", "graph", "media", "BGRA", compared ? "Compared" : "Unavailable",
+            null, softwarePassed, attempted, compared, nativePassed, 1,
+            Array.Empty<RenderingFidelityService.FrameResult>(), null);
+    Expect(!RenderingFidelityService.MustFallback(Result(
+        attempted: false, compared: false, nativePassed: false, softwarePassed: true)),
+        "unsupported GPU was treated as failed parity evidence");
+    Expect(RenderingFidelityService.MustFallback(Result(
+        attempted: true, compared: true, nativePassed: false, softwarePassed: true)),
+        "a measured GPU mismatch did not request FFmpeg fallback");
+    Expect(RenderingFidelityService.MustFallback(Result(
+        attempted: true, compared: false, nativePassed: false, softwarePassed: true)),
+        "incomplete native readback was accepted as verified fidelity");
+    Expect(!RenderingFidelityService.MustFallback(Result(
+        attempted: true, compared: true, nativePassed: true, softwarePassed: true)),
+        "passing parity incorrectly blacklisted the current GPU revision");
+    var report = Result(true, true, true, true);
+    Expect(RenderingFidelityService.ToJson(report).Contains(
+        "\\"NativePassed\\": true", StringComparison.Ordinal),
+        "JSON export dropped the measured native parity verdict");
+});
+
 Check("GPU live plan changes transform/keyframe uniforms without replacing image source", () =>
 {
     // Build-only: this test does not decode the file, open a graphics
