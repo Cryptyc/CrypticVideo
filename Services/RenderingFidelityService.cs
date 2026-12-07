@@ -171,6 +171,14 @@ internal static class RenderingFidelityService
         return Fingerprint(builder.ToString());
     }
 
+    /// <summary>Detect files changed outside the editor while a parity
+    /// comparison was running. Project revision checks alone do not catch
+    /// an external transcode or overwrite of the same source path.</summary>
+    internal static bool InputsUnchanged(RenderSequence snapshot,
+        string expectedFingerprint) =>
+        string.Equals(MediaFingerprint(snapshot), expectedFingerprint,
+            StringComparison.Ordinal);
+
     private static async Task<byte[]> RenderSoftwareAsync(
         RenderSequence sequence, double time, bool reference,
         CancellationToken cancellation)
