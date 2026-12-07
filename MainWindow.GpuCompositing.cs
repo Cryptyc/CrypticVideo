@@ -64,6 +64,7 @@ public partial class MainWindow
         {
             var wasGpuFirst = _activeGpuFirstPlayback;
             _activeGpuFirstPlayback = false;
+            _gpuPreparedMonitorHighQuality = false;
             _gpuCompositePlan = null;
             _gpuLiveSnapshot = null;
             _gpuCompositeRevision = -1;
@@ -257,7 +258,7 @@ public partial class MainWindow
         }
         _gpuCompositeChanging = true;
         var installedByThisRequest = false;
-        var interruptedPlaybackForSwap = false;
+        var handoverStarted = false;
         var cancel = new CancellationTokenSource();
         _gpuAdvancedPreparationCancel = cancel;
         if (_gpuAdvancedPrepareButton is not null)
@@ -279,25 +280,23 @@ public partial class MainWindow
             var prepared = await GpuAdvancedPreparationService.PrepareAsync(
                 snapshot, progress, cancel.Token,
                 highQualityMonitor: highQualityMonitor);
-            cancel.Token.ThrowIfCancellationRequested();
-            if (_closing || !ReferenceEquals(project, _project) ||
-                id != _project.ActiveSequenceId || revision != _revision ||
-                proxyRevision != _proxies.Revision)
-                throw new OperationCanceledException(
-                    "Project changed while advanced GPU preview was preparing.");
+            void ValidateHandover()
+            {
+                cancel.Token.ThrowIfCancellationRequested();
+                if (_closing || !ReferenceEquals(project, _project) ||
+                    id != _project.ActiveSequenceId || revision != _revision ||
+                    proxyRevision != _proxies.Revision || IsCurrentFidelityRejected())
+                    throw new OperationCanceledException(
+                        "Project, proxies or fidelity changed during GPU preparation.");
+            }
+            ValidateHandover();
             var plan = GpuCompositePlan.Build(prepared.Sequence,
                 prepared.Media, preparedByFfmpeg: true);
             // Native GPU output is being replaced. Stop the old
             // audio-master generation BEFORE invalidating its textures;
             // otherwise its frame callbacks race with the new device.
-            if (_playingRequested)
-            {
-                interruptedPlaybackForSwap = true;
-                _activePlaybackGeneration = -1;
-                _activePlaybackRevision = -1;
-                _activeGpuFirstPlayback = false;
-                _compositePlayer.Stop();
-            }
+            handoverStarted = true;
+            StopViewerTransportForGpuHandover();
             // Never overlap the previous Phase 1 pattern/Phase 3 decoder.
             if (_d3dInteropPreview?.IsReady == true)
             {
@@ -305,11 +304,20 @@ public partial class MainWindow
                 if (_d3dInteropNotice is not null)
                     _d3dInteropNotice.IsVisible = false;
                 UpdateD3D11InteropButton();
+                ValidateHandover();
             }
             if (_nativeGpuSurface?.IsReady == true)
+            {
                 await StopNativeGpuVideoAsync();
+                ValidateHandover();
+            }
             if (_gpuCompositeSurface.IsReady)
+            {
                 await StopGpuCompositingAsync();
+                ValidateHandover();
+            }
+            ValidateHandover();
+            StopViewerTransportForGpuHandover();
 
             _gpuPreparedMonitorHighQuality = highQualityMonitor;
             _gpuCompositePlan = plan;
@@ -327,30 +335,25 @@ public partial class MainWindow
                 _project.SequenceSettings, paused: false);
             if (await _gpuCompositeSurface.StartAsync(plan))
             {
-                cancel.Token.ThrowIfCancellationRequested();
-                if (_closing || !ReferenceEquals(project, _project) ||
-                    id != _project.ActiveSequenceId || revision != _revision ||
-                    proxyRevision != _proxies.Revision)
-                {
-                    await StopGpuCompositingAsync();
-                    throw new OperationCanceledException(
-                        "Project or proxies changed while GPU preview was starting.");
-                }
-                _gpuCompositeSurface.RequestStillTime(_project.PlayheadSeconds);
+                ValidateHandover();
+                StopViewerTransportForGpuHandover();
                 if (_playingRequested) PlayCurrentSegment();
+                else if (!TryPresentGpuStill()) QueueStillPreview();
                 SetStatus((highQualityMonitor
                     ? "HDR GPU monitor · 1920×1080 SDR reference prepared ("
                     : "Advanced GPU preview prepared (") +
                     (prepared.CacheHit ? "cache reused" : "FFmpeg new render") +
-                    "). Native D3D11VA/HLSL playback is active; " +
-                    "HDR tone mapping occurred in FFmpeg, not raw HDR output.");
+                    "). D3D11VA/HLSL SDR reference; GPU output " +
+                    _gpuCompositeSurface.OutputSize.Width + "×" +
+                    _gpuCompositeSurface.OutputSize.Height +
+                    (ProfessionalViewerPolicy.IsHdr(snapshot)
+                        ? ". HDR converted in FFmpeg." : ". SDR source."));
             }
             else
             {
                 await StopGpuCompositingAsync();
                 installedByThisRequest = false;
-                if (interruptedPlaybackForSwap && _playingRequested && !_closing)
-                    PlayCurrentSegment();
+                RestoreViewerAfterGpuHandover();
                 SetStatus("GPU monitoring unavailable; continuing with " +
                     "the colour-managed FFmpeg viewer.");
             }
@@ -359,8 +362,7 @@ public partial class MainWindow
         {
             if (installedByThisRequest)
                 await StopGpuCompositingAsync();
-            if (interruptedPlaybackForSwap && _playingRequested && !_closing)
-                PlayCurrentSegment();
+            if (handoverStarted) RestoreViewerAfterGpuHandover();
             if (!_closing) SetStatus(
                 "Advanced GPU preparation cancelled; colour-managed FFmpeg preview is available.");
         }
@@ -368,8 +370,7 @@ public partial class MainWindow
         {
             if (installedByThisRequest)
                 await StopGpuCompositingAsync();
-            if (interruptedPlaybackForSwap && _playingRequested && !_closing)
-                PlayCurrentSegment();
+            if (handoverStarted) RestoreViewerAfterGpuHandover();
             if (!_closing) SetStatus(
                 "Advanced GPU preparation unavailable: " + ex.Message +
                 ". Colour-managed FFmpeg preview remains available.");
@@ -384,6 +385,26 @@ public partial class MainWindow
             _gpuCompositeChanging = false;
             UpdateGpuCompositeButton();
         }
+    }
+
+    private void StopViewerTransportForGpuHandover()
+    {
+        ++_gpuQualityStartSerial;
+        _seekCancellation?.Cancel();
+        _seekBurstActive = false;
+        _activePlaybackGeneration = -1;
+        _activePlaybackRevision = -1;
+        _activeGpuFirstPlayback = false;
+        _compositePlayer.Stop();
+        ClearHighFidelityStill(releaseMemory: true);
+    }
+
+    private void RestoreViewerAfterGpuHandover()
+    {
+        if (_closing) return;
+        if (_playingRequested) PlayCurrentSegment();
+        else QueueStillPreview();
+        RefreshProfessionalViewerTools();
     }
 
     private async Task StopGpuCompositingAsync()

@@ -22,7 +22,7 @@ internal sealed class ProfessionalViewerOverlay : Control
     internal ViewerGuideMode Guide
     {
         get => _guide;
-        set { _guide = value; InvalidateVisual(); }
+        set { if (_guide == value) return; _guide = value; InvalidateVisual(); }
     }
 
     internal double CanvasAspect
@@ -30,8 +30,10 @@ internal sealed class ProfessionalViewerOverlay : Control
         get => _aspect;
         set
         {
-            _aspect = double.IsFinite(value) && value > 0
+            var aspect = double.IsFinite(value) && value > 0
                 ? value : ViewerCanvas.FrameAspect;
+            if (_aspect == aspect) return;
+            _aspect = aspect;
             InvalidateVisual();
         }
     }
@@ -95,8 +97,14 @@ internal sealed class ProfessionalViewerOverlay : Control
                 }
                 else
                 {
-                    context.DrawRectangle(null, new Pen(TitleBrush, 1),
-                        area);
+                    var targetWidth = area.Height * cinemaAspect;
+                    var bar = Math.Max(0, (area.Width - targetWidth) / 2);
+                    context.FillRectangle(MatteBrush, new Rect(
+                        area.X, area.Y, bar, area.Height));
+                    context.FillRectangle(MatteBrush, new Rect(
+                        area.Right - bar, area.Y, bar, area.Height));
+                    Line(area.X + bar, area.Y, area.X + bar, area.Bottom, TitleBrush);
+                    Line(area.Right - bar, area.Y, area.Right - bar, area.Bottom, TitleBrush);
                 }
                 break;
         }

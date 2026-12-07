@@ -18,6 +18,42 @@ internal static class ProfessionalViewerPolicy
         VideoColourManagement.Hdr(colour.WorkingSpace) ||
         sourceProfiles?.Any(s => VideoColourManagement.Hdr(s.Profile)) == true;
 
+    // Match the renderer's resolved media IDs and visible video branches,
+    // without creating title files or requiring all media to be online.
+    internal static bool HasHdrSource(EditorProject project)
+    {
+        var visited = new HashSet<string>(StringComparer.Ordinal);
+        var assets = project.Media.ToDictionary(asset => asset.Id, StringComparer.Ordinal);
+        bool Visit(EditorSequence sequence)
+        {
+            if (!visited.Add(sequence.Id)) return false;
+            foreach (var clip in sequence.Clips)
+            {
+                if (clip.IsAudio || clip.IsAdjustmentLayer ||
+                    (clip.TrackIndex >= 0 && clip.TrackIndex < sequence.Tracks.Count &&
+                        !sequence.Tracks[clip.TrackIndex].Visible)) continue;
+                if (!string.IsNullOrEmpty(clip.SourceSequenceId))
+                {
+                    var child = project.Sequences.FirstOrDefault(s => s.Id == clip.SourceSequenceId);
+                    if (child is not null && Visit(child)) return true;
+                }
+                else if (assets.TryGetValue(clip.MediaId, out var asset) &&
+                    asset.ColourInfo is { } info && VideoColourManagement.Hdr(info.Profile))
+                    return true;
+            }
+            return false;
+        }
+        return Visit(project.ActiveSequence);
+    }
+
+    internal static bool IsHdr(RenderSequence sequence) =>
+        VideoColourManagement.Hdr((sequence.ColourSettings ?? new ColourManagementSettings()).WorkingSpace) ||
+        sequence.Clips.Any(clip => !clip.IsAudio &&
+            (sequence.Tracks is null || clip.TrackIndex < 0 ||
+                clip.TrackIndex >= sequence.Tracks.Count || sequence.Tracks[clip.TrackIndex].Visible) &&
+            (clip.NestedSequence is { } child ? IsHdr(child) :
+                clip.ColourInfo is { } info && VideoColourManagement.Hdr(info.Profile)));
+
     internal static string MonitoringLabel(ColourManagementSettings colour,
         bool gpuPrepared, bool gpuNative, bool hasHdrSource = false)
     {
@@ -29,7 +65,9 @@ internal static class ProfessionalViewerPolicy
         };
         if (!VideoColourManagement.Hdr(colour.WorkingSpace) &&
             !hasHdrSource)
-            return "SDR Rec.709 monitor · display-referred";
+            return gpuNative
+                ? "SDR Rec.709 monitor · D3D11 GPU presentation · display-referred"
+                : "SDR Rec.709 monitor · display-referred";
         var path = gpuPrepared && gpuNative
             ? "FFmpeg HDR → SDR tone map · D3D11 GPU presentation"
             : "FFmpeg HDR → SDR tone map";

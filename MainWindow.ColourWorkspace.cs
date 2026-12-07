@@ -505,7 +505,9 @@ public partial class MainWindow
 
     private void UpdateVideoScopes(PreviewFrame frame)
     {
-        if (!_colourWorkspaceVisible || _videoScopes is null) return;
+        RefreshProfessionalScopesStatus();
+        if (ProfessionalGpuDisplayActive() ||
+            !_colourWorkspaceVisible || _videoScopes is null) return;
         var current = (int)Math.Round(frame.TimelineTime * _project.FrameRate);
         if (frame.Generation >= 0)
         {

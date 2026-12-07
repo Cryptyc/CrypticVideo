@@ -25,13 +25,41 @@ public partial class MainWindow
     private ViewerSignalMode _professionalSignal = ViewerSignalMode.Clean;
     private double _professionalZebraThreshold = .90;
 
+    private EditorProject? _professionalHdrProject;
+    private string? _professionalHdrSequenceId;
+    private long _professionalHdrRevision = -1;
+    private bool _professionalHasHdrSource;
+
     private bool CurrentSequenceContainsHdrSource()
     {
-        var ids = _project.Clips.Where(clip => !clip.IsAudio)
-            .Select(clip => clip.MediaId).ToHashSet();
-        return _project.Media.Any(asset => ids.Contains(asset.Id) &&
-            asset.ColourInfo is { } info &&
-            VideoColourManagement.Hdr(info.Profile));
+        if (!ReferenceEquals(_professionalHdrProject, _project) ||
+            _professionalHdrSequenceId != _project.ActiveSequenceId ||
+            _professionalHdrRevision != _revision)
+        {
+            _professionalHasHdrSource = ProfessionalViewerPolicy.HasHdrSource(_project);
+            _professionalHdrProject = _project;
+            _professionalHdrSequenceId = _project.ActiveSequenceId;
+            _professionalHdrRevision = _revision;
+        }
+        return _professionalHasHdrSource;
+    }
+
+    private bool ProfessionalGpuDisplayActive() =>
+        _gpuCompositeSurface?.IsVisible == true && HasEligibleGpuFirstPlan();
+
+    private static void SetProfessionalText(TextBlock control, string value)
+    {
+        if (control.Text != value) control.Text = value;
+    }
+
+    private static void SetProfessionalButton(Button control, string value)
+    {
+        if (!Equals(control.Content, value)) control.Content = value;
+    }
+
+    private static void SetProfessionalTip(Control control, string value)
+    {
+        if (!Equals(ToolTip.GetTip(control), value)) ToolTip.SetTip(control, value);
     }
 
     private void AddProfessionalViewerTools(StackPanel tools)
@@ -118,9 +146,8 @@ public partial class MainWindow
     private void RefreshProfessionalScopesStatus()
     {
         if (_professionalScopesNote is null) return;
-        var gpuDisplay = _gpuCompositeSurface?.IsReady == true &&
-            HasEligibleGpuFirstPlan();
-        if (gpuDisplay && !_professionalGpuScopesSuspended)
+        var gpuDisplay = ProfessionalGpuDisplayActive();
+        if (gpuDisplay != _professionalGpuScopesSuspended)
         {
             // No CPU BGRA frame exists for the native presentation path.
             // Clear old plots rather than presenting stale SDR scopes as
@@ -129,12 +156,12 @@ public partial class MainWindow
             _lastScopeFrame = -1;
         }
         _professionalGpuScopesSuspended = gpuDisplay;
-        _professionalScopesNote.Text = gpuDisplay
+        SetProfessionalText(_professionalScopesNote, gpuDisplay
             ? "GPU monitor active: software scopes are unavailable for " +
               "this output (no GPU readback). Zebra/false colour analyse " +
               "the display-referred GPU signal; not calibrated HDR nits."
             : "Analysing composited SDR BGRA8 preview (Rec.709 chroma " +
-              "approximation), up to 10×/s. Not HDR mastering scopes.";
+              "approximation), up to 10×/s. Not HDR mastering scopes.");
     }
 
     private void RefreshProfessionalViewerTools()
@@ -145,43 +172,43 @@ public partial class MainWindow
             _professionalViewerOverlay.CanvasAspect =
                 _project.SequenceSettings.AspectRatio;
         }
-        var native = _gpuCompositeSurface?.IsReady == true;
+        var native = ProfessionalGpuDisplayActive();
         _gpuCompositeSurface?.ConfigureMonitoring(
             _professionalSignal, _professionalZebraThreshold);
 
         if (_professionalGuidesButton is not null)
-            _professionalGuidesButton.Content = _professionalGuide switch
+            SetProfessionalButton(_professionalGuidesButton, _professionalGuide switch
             {
                 ViewerGuideMode.ActionTitleSafe => "Safe: 90%/80%",
                 ViewerGuideMode.Thirds => "Guides: Thirds",
                 ViewerGuideMode.Centre => "Guides: Centre",
                 ViewerGuideMode.Cinema239 => "Guide: 2.39:1",
                 _ => "Safe guides: Off"
-            };
+            });
         if (_professionalSignalButton is not null)
         {
-            _professionalSignalButton.Content = _professionalSignal switch
+            SetProfessionalButton(_professionalSignalButton, _professionalSignal switch
             {
                 ViewerSignalMode.Zebra => "Signal: Zebra",
                 ViewerSignalMode.FalseColour => "Signal: False colour",
                 _ => "Signal: Clean"
-            };
+            });
             _professionalSignalButton.IsEnabled = native;
             if (_professionalSignal == ViewerSignalMode.FalseColour)
-                ToolTip.SetTip(_professionalSignalButton,
+                SetProfessionalTip(_professionalSignalButton,
                     "SDR luma false-colour legend: <8% purple; 8–20% blue; " +
                     "20–40% cyan; 40–60% green; 60–80% yellow; " +
                     "80–92% orange; above 92% red. Display-referred Rec.709 " +
                     "only—not HDR nits or clipping.");
             else
-                ToolTip.SetTip(_professionalSignalButton,
+                SetProfessionalTip(_professionalSignalButton,
                     "GPU HLSL monitor: Clean / SDR zebras / false colour. " +
                     "No changes to the timeline, cache or final export.");
         }
         if (_professionalZebraButton is not null)
         {
-            _professionalZebraButton.Content =
-                "Zebra: " + (_professionalZebraThreshold * 100).ToString("0") + "%";
+            SetProfessionalButton(_professionalZebraButton,
+                "Zebra: " + (_professionalZebraThreshold * 100).ToString("0") + "%");
             _professionalZebraButton.IsEnabled =
                 native && _professionalSignal == ViewerSignalMode.Zebra;
         }
@@ -191,27 +218,30 @@ public partial class MainWindow
         if (_professionalHdrButton is not null)
         {
             _professionalHdrButton.IsEnabled =
-                (VideoColourManagement.Hdr(colour.WorkingSpace) || hdrSource) &&
-                (!_gpuCompositeChanging ||
-                    _gpuAdvancedPreparationCancel is not null);
-            _professionalHdrButton.Content = _gpuAdvancedPreparationCancel is null
-                ? "HDR → GPU SDR" : "Cancel HDR GPU";
+                _gpuAdvancedPreparationCancel is not null ||
+                (!_gpuCompositeChanging &&
+                    (VideoColourManagement.Hdr(colour.WorkingSpace) || hdrSource));
+            SetProfessionalButton(_professionalHdrButton, _gpuAdvancedPreparationCancel is null
+                ? "HDR → GPU SDR" : "Cancel GPU preparation");
         }
         RefreshProfessionalScopesStatus();
         if (_professionalMonitorStatus is not null)
         {
             var prepared = _gpuCompositePlan?.PreparedByFfmpeg == true &&
                 native;
-            _professionalMonitorStatus.Text =
-                ProfessionalViewerPolicy.MonitoringLabel(colour,
+            var label = ProfessionalViewerPolicy.MonitoringLabel(colour,
                     prepared, native, hdrSource) +
+                (prepared ? (_gpuPreparedMonitorHighQuality
+                    ? " · reference 1920×1080" : " · reference 960×540") : "") +
+                (native && _gpuCompositeSurface is { } surface
+                    ? $" · GPU output {surface.OutputSize.Width}×{surface.OutputSize.Height}" : "") +
                 (VideoColourManagement.Hdr(colour.WorkingSpace) || hdrSource
                     ? " · " + ProfessionalViewerPolicy.ToneMapLabel(
                         colour.PreviewToneMap) +
                       " · peak " + colour.HdrPeakNits + " nits (source setting)"
                     : "");
-            ToolTip.SetTip(_professionalMonitorStatus,
-                _professionalMonitorStatus.Text);
+            SetProfessionalText(_professionalMonitorStatus, label);
+            SetProfessionalTip(_professionalMonitorStatus, label);
         }
     }
 }
