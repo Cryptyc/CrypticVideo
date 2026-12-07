@@ -389,6 +389,7 @@ public partial class MainWindow
     {
         switch (command)
         {
+            case "ProfessionalTrim": ProfessionalTrim_Click(null, new RoutedEventArgs()); break;
             case "StepFiveBack": StepKeyboardFrames(-5); break;
             case "StepFiveForward": StepKeyboardFrames(5); break;
             case "StepSecondBack": StepKeyboardFrames(-_project.SequenceSettings.FrameRate.TimecodeBase); break;

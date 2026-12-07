@@ -193,6 +193,27 @@ internal sealed class SourceRecordWindow : Window
         Refresh(initial);
     }
 
+    private void RefreshTrackList(EditorProject project)
+    {
+        var current = _track.SelectedItem as TimelineTrack;
+        var tracks = project.Tracks.Where(t => t.Targeted).ToArray();
+        _track.ItemsSource = tracks;
+        _track.SelectedItem = tracks.FirstOrDefault(t => t.Id == current?.Id) ??
+            tracks.FirstOrDefault(t => t.Kind == TimelineTrackKind.Video) ??
+            tracks.FirstOrDefault();
+    }
+
+    internal void RefreshTracks()
+    {
+        if (_closing) return;
+        var project = _project();
+        if (_sequenceId != project.ActiveSequenceId) { Refresh(); return; }
+        var updating = _updating;
+        _updating = true;
+        try { RefreshTrackList(project); }
+        finally { _updating = updating; }
+    }
+
     internal void Refresh(MediaAsset? preferred = null)
     {
         if (_closing) return;
@@ -206,12 +227,7 @@ internal sealed class SourceRecordWindow : Window
             _source.ItemsSource = sources;
             _source.SelectedItem = sources.FirstOrDefault(m => m.Id == id) ??
                 sources.FirstOrDefault();
-            var current = _track.SelectedItem as TimelineTrack;
-            var tracks = project.Tracks.Where(t => t.Targeted).ToArray();
-            _track.ItemsSource = tracks;
-            _track.SelectedItem = tracks.FirstOrDefault(t => t.Id == current?.Id) ??
-                tracks.FirstOrDefault(t => t.Kind == TimelineTrackKind.Video) ??
-                tracks.FirstOrDefault();
+            RefreshTrackList(project);
             if (_sequenceId != project.ActiveSequenceId || preferred is not null)
             {
                 _recordIn.Text = Format(project.PlayheadSeconds);
@@ -499,7 +515,10 @@ internal sealed class SourceRecordWindow : Window
         try
         {
             var current = _project();
+            if (_sequenceId != current.ActiveSequenceId)
+                throw new InvalidOperationException("Sequence changed; refresh the source monitor before placing media.");
             var index = current.Tracks.FindIndex(t => t.Id == track.Id && t.Targeted);
+            if (index < 0) throw new InvalidOperationException("Choose a currently targeted destination track.");
             var placement = TimelineWorkflowEditing.ResolveThreePoint(
                 Read(_sourceIn), Read(_sourceOut), Read(_recordIn), Read(_recordOut),
                 media.DurationSeconds, current.FrameRate);

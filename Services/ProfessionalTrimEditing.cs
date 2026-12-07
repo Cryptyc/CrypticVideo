@@ -86,8 +86,21 @@ internal static class ProfessionalTrimEditing
     {
         var t = project.PlayheadSeconds;
         return project.Clips.Where(c => project.Tracks[c.TrackIndex].Targeted &&
-            !c.IsAudio && c.Start <= t + 1e-7 && c.Start + c.Duration > t + 1e-7)
-            .OrderByDescending(c => c.Id == preferred).ThenBy(c => c.TrackIndex).FirstOrDefault();
+            !c.IsAudio && project.Tracks[c.TrackIndex].Visible &&
+            c.Start <= t + 1e-7 && c.Start + c.Duration > t + 1e-7 &&
+            Source(project, c) is not null)
+            .OrderByDescending(c => c.Id == preferred).ThenBy(c => c.TrackIndex)
+            .ThenByDescending(c => project.Clips.IndexOf(c)).FirstOrDefault();
+    }
+
+    internal static (double Start, double End) LoopRange(double cut, double duration, double fps)
+    {
+        if (!double.IsFinite(cut) || !double.IsFinite(duration) || !double.IsFinite(fps) ||
+            duration <= 0 || fps <= 0) return (0, 0);
+        var last = Math.Floor(duration * fps + 1e-7);
+        var start = Math.Clamp(Math.Round((cut - 1.5) * fps), 0, last);
+        var end = Math.Clamp(Math.Round((cut + 1.5) * fps), start, last);
+        return (start / fps, end / fps);
     }
 
     internal static MediaAsset? Source(EditorProject project, TimelineClip clip) =>

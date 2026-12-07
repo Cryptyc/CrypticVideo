@@ -86,10 +86,20 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     public int Generation => Volatile.Read(ref _generation);
     public bool IsPlaying { get { lock (_gate) return _playing; } }
 
+    private bool _boundedPlayback;
+
     public int Play(RenderSequence sequence, double start,
-        PreviewDecodeMode mode, bool gpuFirst = false)
+        PreviewDecodeMode mode, bool gpuFirst = false, double? endAt = null)
     {
         Stop();
+        // Keep all original clip geometry for source mapping, transitions
+        // and linked audio suppression; only bound the worker's end cursor.
+        if (endAt is double end)
+        {
+            if (!double.IsFinite(end) || end <= start || end > sequence.DurationSeconds + 1e-7)
+                throw new ArgumentOutOfRangeException(nameof(endAt));
+            sequence = sequence with { DurationSeconds = Math.Min(end, sequence.DurationSeconds) };
+        }
         Interlocked.Exchange(ref _slowPreviewWindows, 0);
         var cancellation = new CancellationTokenSource();
         int generation;
@@ -100,6 +110,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             _cancel = cancellation;
             _playing = true;
             _gpuFirst = gpuFirst;
+            _boundedPlayback = endAt.HasValue;
         }
         _ = Task.Run(async () =>
         {
@@ -128,7 +139,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         videoGraph = -1;
         lock (_gate)
         {
-            if (!_playing || _gpuFirst || _cancel is null ||
+            if (!_playing || _gpuFirst || _boundedPlayback || _cancel is null ||
                 at >= sequence.DurationSeconds - 1.0 / sequence.FramesPerSecond) return false;
             videoGraph = ++_videoGraph;
             _videoSwitch = new VideoSwitchRequest(sequence,

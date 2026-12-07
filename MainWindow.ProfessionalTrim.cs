@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
+using Avalonia.Input;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
@@ -16,6 +17,20 @@ namespace CrypticVideo;
 public partial class MainWindow
 {
     private Action<int, double>? _professionalTrimLoopEnded;
+    private double? _professionalTrimPlaybackEnd;
+
+    private void ChangeProfessionalTrackPolicy(int track, bool? target = null, bool? sync = null)
+    {
+        if (!_project.TrackExists(track)) return;
+        var current = _project.Tracks[track];
+        var updated = current with { Targeted = target ?? current.Targeted,
+            SyncLocked = sync ?? current.SyncLocked };
+        if (updated == current) return;
+        BeginEdit();
+        _project.Tracks[track] = updated;
+        CommitEdit();
+        SetStatus($"{updated.Name}: target {(updated.Targeted ? "on" : "off")}, sync lock {(updated.SyncLocked ? "on" : "off")}.");
+    }
 
     // Suppress collection-change callbacks while a linked edit is applied.
     // The existing history snapshot is restored on an application exception.
@@ -80,7 +95,6 @@ public partial class MainWindow
                     SyncLocked = row.Sync.IsChecked == true };
             }
             CommitEdit();
-            _sourceWindow?.Refresh();
             dialog.Close();
         };
         panel.Children.Add(apply);
@@ -174,6 +188,7 @@ public partial class MainWindow
             looping = false;
             timer.Stop();
             _professionalTrimLoopEnded = null;
+            _professionalTrimPlaybackEnd = null;
             loop.Content = "Loop cut in program viewer";
             if (pause && Valid()) PausePlayback();
             if (reason is not null) info.Text = reason;
@@ -183,13 +198,14 @@ public partial class MainWindow
             if (!Valid()) { StopLoop(pause: false); return; }
             if (_renderInPlaceHandover) { StopLoop("Renderer is busy."); return; }
             var cut = Cut();
-            loopStart = Math.Max(0, cut - 1.5);
-            loopEnd = Math.Min(project.ActiveSequence.DurationSeconds, cut + 1.5);
+            (loopStart, loopEnd) = ProfessionalTrimEditing.LoopRange(cut,
+                project.ActiveSequence.DurationSeconds, project.FrameRate);
             if (loopEnd - loopStart < TimelineEditing.Frame(project))
             { StopLoop("Loop range is too short."); return; }
             naturalEnd = false;
             loopGeneration = -1;
             SeekTo(loopStart);
+            _professionalTrimPlaybackEnd = loopEnd;
             lastProgress = project.PlayheadSeconds;
             progressWatch.Restart();
             _playingRequested = true;
@@ -219,7 +235,6 @@ public partial class MainWindow
             if (loopGeneration < 0) loopGeneration = _activePlaybackGeneration;
             if (loopGeneration != _activePlaybackGeneration)
             { StopLoop("Loop stopped: playback generation changed.", pause: false); return; }
-            if (project.PlayheadSeconds >= loopEnd) { RestartLoop(); return; }
             if (project.PlayheadSeconds > lastProgress + 1e-7)
             {
                 lastProgress = project.PlayheadSeconds;
@@ -228,14 +243,15 @@ public partial class MainWindow
             else if (progressWatch.Elapsed > TimeSpan.FromSeconds(10))
                 StopLoop("Loop stopped: playback stopped advancing.");
         };
-        loop.Click += (_, _) =>
+        void ToggleLoop()
         {
             if (looping) { StopLoop(); return; }
             looping = true;
             loop.Content = "Stop loop";
             RestartLoop();
             if (looping) timer.Start();
-        };
+        }
+        loop.Click += (_, _) => ToggleLoop();
         async Task RefreshFrames()
         {
             if (!Valid()) return;
@@ -292,25 +308,47 @@ public partial class MainWindow
             catch (OperationCanceledException) { }
             finally { if (ReferenceEquals(request, cancel)) request = null; cancel.Dispose(); }
         }
+        void ApplyTrim(int delta)
+        {
+        if (!Valid()) return;
+        PausePlayback();
+        var applied = 0;
+        var ok = TryProfessionalTimelineEdit(() =>
+            TimelinePrecisionEditing.ApplyAdvancedFrames(project, clip, Tool(), Left(), delta, out applied), out var error);
+        info.Text = ok ? $"Applied {applied:+#;-#;0} frames • cut {Cut():0.000}s" :
+            error ?? "Trim blocked by source handles, track locks, linked clips or missing adjacent edits.";
+        if (!Valid()) { if (error is not null) SetStatus("Trim failed: " + error); StopLoop(pause: false); dialog.Close(); return; }
+        if (ok) _ = RefreshFrames();
+        if (looping) RestartLoop(); else SeekTo(Cut());
+        }
         var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         foreach (var delta in new[] { -5, -1, 1, 5 })
         {
             var button = new Button { Content = $"{delta:+#;-#} frame(s)" };
-            button.Click += (_, _) =>
-            {
-                if (!Valid()) return;
-                PausePlayback();
-                var applied = 0;
-                var ok = TryProfessionalTimelineEdit(() =>
-                    TimelinePrecisionEditing.ApplyAdvancedFrames(project, clip, Tool(), Left(), delta, out applied), out var error);
-                info.Text = ok ? $"Applied {applied:+#;-#;0} frames • cut {Cut():0.000}s" :
-                    error ?? "Trim blocked by source handles, track locks, linked clips or missing adjacent edits.";
-                if (!Valid()) { if (error is not null) SetStatus("Trim failed: " + error); StopLoop(pause: false); dialog.Close(); return; }
-                if (ok) _ = RefreshFrames();
-                if (looping) RestartLoop(); else SeekTo(Cut());
-            };
+            button.Click += (_, _) => ApplyTrim(delta);
             controls.Children.Add(button);
         }
+        dialog.AddHandler(InputElement.KeyDownEvent, (_, e) =>
+        {
+            if (e.Handled || !Valid()) return;
+            var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
+            switch (command)
+            {
+                case "TrimMonitorBack": ApplyTrim(-1); break;
+                case "TrimMonitorForward": ApplyTrim(1); break;
+                case "TrimMonitorFiveBack": ApplyTrim(-5); break;
+                case "TrimMonitorFiveForward": ApplyTrim(5); break;
+                case "TrimMonitorRippleIn": mode.SelectedIndex = 0; break;
+                case "TrimMonitorRippleOut": mode.SelectedIndex = 1; break;
+                case "TrimMonitorRollIn": mode.SelectedIndex = 2; break;
+                case "TrimMonitorRollOut": mode.SelectedIndex = 3; break;
+                case "TrimMonitorSlip": mode.SelectedIndex = 4; break;
+                case "TrimMonitorSlide": mode.SelectedIndex = 5; break;
+                case "TrimMonitorLoop": ToggleLoop(); break;
+                default: return;
+            }
+            e.Handled = true;
+        }, RoutingStrategies.Tunnel);
         controls.Children.Add(loop);
         mode.SelectionChanged += (_, _) => { if (Valid()) { _ = RefreshFrames(); if (looping) RestartLoop(); } };
         dialog.Closed += (_, _) =>

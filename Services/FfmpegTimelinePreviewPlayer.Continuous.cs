@@ -266,7 +266,13 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             }
 
             if (!token.IsCancellationRequested && generation == Generation)
+            {
+                // PCM is bounded to the requested end; stop the output before
+                // notifying the UI, rather than waiting for its dispatcher.
+                try { output?.Stop(); }
+                catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline audio boundary stop", ex); }
                 SegmentFinished?.Invoke(generation, sequence.DurationSeconds);
+            }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)

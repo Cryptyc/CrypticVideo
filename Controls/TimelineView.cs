@@ -110,6 +110,8 @@ public partial class TimelineView : Control
     public event Action<int, bool>? TrackMuteChanged;
     public event Action<int, bool>? TrackSoloChanged;
     public event Action<int, bool>? TrackLockChanged;
+    public event Action<int, bool>? TrackTargetChanged;
+    public event Action<int, bool>? TrackSyncLockChanged;
     public event Action<TimelineMarker>? MarkerEditRequested;
     public event Action<string, double>? SequenceClipOpened;
     public event Action<string>? EditRejected;
@@ -220,16 +222,12 @@ public partial class TimelineView : Control
                 Label(context, "HIDDEN", 77, y + 14, 9, _playhead);
             // M/S are real hit-tested track controls, not decorative symbols.
             var strip = Project.AudioTracks[i];
-            context.FillRectangle(strip.Mute ? _playhead : _border,
-                new Rect(8, y + 34, 32, 22));
-            context.FillRectangle(strip.Solo ? _greenTop : _border,
-                new Rect(45, y + 34, 32, 22));
-            Label(context, "M", 18, y + 36, 12, strip.Mute ? _header : _text);
-            Label(context, "S", 55, y + 36, 12, strip.Solo ? _header : _text);
-            DrawTrackLock(context, i, y);
-            Label(context, (definition.Targeted ? "T" : "–") + " / " +
-                (definition.SyncLocked ? "SYNC" : "–"), 11, y + TrackHeight - 15, 9,
-                definition.Targeted ? _text : _muted);
+            DrawTrackHeaderButton(context, y, 0, "M", strip.Mute, _playhead);
+            DrawTrackHeaderButton(context, y, 1, "S", strip.Solo, _greenTop);
+            DrawTrackHeaderButton(context, y, 2, Project.LockedTracks[i] ? "X" : "L",
+                Project.LockedTracks[i], _lockActive);
+            DrawTrackHeaderButton(context, y, 3, "T", definition.Targeted, _greenTop);
+            DrawTrackHeaderButton(context, y, 4, "SY", definition.SyncLocked, _greenTop);
         }
 
         using (context.PushClip(new Rect(HeaderWidth, RulerHeight, Math.Max(0, Bounds.Width - HeaderWidth), TrackHeight * TrackCount)))
@@ -955,27 +953,9 @@ public partial class TimelineView : Control
         if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
         Focus();
         var point = e.GetPosition(this);
-        if (TryHandleLockPress(e, point) ||
+        if (TryHandleTrackHeaderPress(e, point) ||
             TryHandleReviewPress(e, point) || TryHandleMarkerPress(e, point))
             return;
-        if (point.X >= 8 && point.X <= 77 &&
-            point.Y >= RulerHeight &&
-            point.Y < RulerHeight + TrackCount * TrackHeight)
-        {
-            var track = (int)((point.Y - RulerHeight) / TrackHeight);
-            var insideRow = (point.Y - RulerHeight) % TrackHeight;
-            if (insideRow >= 34 && insideRow < 56 &&
-                (point.X <= 40 || point.X >= 45))
-            {
-                if (point.X <= 40)
-                    TrackMuteChanged?.Invoke(track, !Project.AudioTracks[track].Mute);
-                else
-                    TrackSoloChanged?.Invoke(track, !Project.AudioTracks[track].Solo);
-                InvalidateVisual();
-                e.Handled = true;
-                return;
-            }
-        }
         _dragOrigin = point;
         _activeClip = null;
         _draggingKeyframe = null;

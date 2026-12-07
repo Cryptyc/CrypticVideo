@@ -227,6 +227,8 @@ public partial class MainWindow : Window
         Timeline.TrackSoloChanged += (track, value) =>
             UpdateTrackMix(track, settings => settings with { Solo = value });
         Timeline.TrackLockChanged += ToggleTrackLock;
+        Timeline.TrackTargetChanged += (track, value) => ChangeProfessionalTrackPolicy(track, target: value);
+        Timeline.TrackSyncLockChanged += (track, value) => ChangeProfessionalTrackPolicy(track, sync: value);
         Timeline.MarkerEditRequested += marker => _ = RenameMarkerAsync(marker);
         Timeline.ReviewCommentRequested += OpenReviewNote;
         Timeline.SequenceClipOpened += OpenNestedSequence;
@@ -936,6 +938,7 @@ public partial class MainWindow : Window
         _pendingEdit = null;
         var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
         if (_editHistory.Record(original, current)) MarkDirty();
+        if (!original.Tracks.SequenceEqual(current.Tracks)) _sourceWindow?.RefreshTracks();
         Timeline.Refresh();
         UpdateInspector();
         if (_reviewWindow is not null) UpdateReviewComparison();
@@ -946,6 +949,7 @@ public partial class MainWindow : Window
         PausePlayback();
         var settingsBefore = _project.SequenceSettings;
         RestoreTimelineState(state, restoreSelection: true);
+        _sourceWindow?.RefreshTracks();
         if (settingsBefore != _project.SequenceSettings) OnSequenceSettingsChanged();
         MarkDirty();
         RebuildTrackDependentPanels();
@@ -2119,7 +2123,8 @@ public partial class MainWindow : Window
                 RequestRenderCacheSchedule();
 
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
-                _project.PlayheadSeconds, _decodeMode, gpuFirst: _activeGpuFirstPlayback);
+                _project.PlayheadSeconds, _decodeMode, gpuFirst: _activeGpuFirstPlayback,
+                endAt: _professionalTrimPlaybackEnd);
             _activePlaybackRevision = graphRevision;
             _activePlaybackVideoGraph = 0;
             _activePlaybackSequence = captured;
@@ -2724,7 +2729,7 @@ public partial class MainWindow : Window
         // save/open/delivery shortcuts remain accessible while editing text.
         var editingText = e.Source is TextBox or ComboBox or Slider or NumericUpDown;
         var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
-        if (command is null) return;
+        if (command is null || command.StartsWith("TrimMonitor", StringComparison.Ordinal)) return;
         if (editingText && command is not ("Save" or "SaveAs" or "Open" or "New" or "Export"))
             return;
         DispatchShortcut(command, new RoutedEventArgs());

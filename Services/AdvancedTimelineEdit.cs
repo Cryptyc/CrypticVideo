@@ -178,8 +178,7 @@ internal sealed class AdvancedTimelineEdit
 
         // Reject changes that would silently detach linked partners or touch
         // a locked track, including downstream ripple followers and neighbors.
-        if (all.Values.Any(b => project.LockedTracks[b.Clip.TrackIndex] ||
-            b.Clip.TimeRemap.Enabled))
+        if (all.Values.Any(b => project.LockedTracks[b.Clip.TrackIndex]))
             return null;
         if (TimelineEditing.WithLinkedClips(project, all.Keys).Any(c => !all.ContainsKey(c.Id)))
             return null;
@@ -208,6 +207,11 @@ internal sealed class AdvancedTimelineEdit
             if (!Role(follower, leftEdge ? -1 : 1, 0, 0)) return null;
         foreach (var pair in pairs)
             if (!Role(pair.Left, 0, 1, 0) || !Role(pair.Right, 1, -1, 1)) return null;
+        // Moving a clip without changing its source anchor or length is safe
+        // even when its time-remap curve is active.
+        if (all.Values.Any(b => b.Clip.TimeRemap.Enabled &&
+            (roles[b.Clip.Id].Duration != 0 || roles[b.Clip.Id].Source != 0)))
+            return null;
         foreach (var linked in all.Values.Where(b => !string.IsNullOrEmpty(b.Clip.LinkGroupId))
             .GroupBy(b => b.Clip.LinkGroupId, StringComparer.Ordinal))
             if (linked.Select(b => roles[b.Clip.Id]).Distinct().Count() != 1) return null;
