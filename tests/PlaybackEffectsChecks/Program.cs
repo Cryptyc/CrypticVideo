@@ -155,6 +155,120 @@ Check("professional trim decoder reuses only aligned conformed frames and bounds
     Expect(EditingShortcuts.Validate(EditingShortcuts.Defaults(), out _), "trim shortcuts collide");
 });
 
+Check("one-frame and mixed-rate source marks retain exact precision", () =>
+{
+    var fps = 30d;
+    foreach (var frames in new[] { 1, 2, 4, 30 })
+    {
+        var p = TimelineWorkflowEditing.ResolveThreePoint(0, frames / fps, 0, null, 10, fps);
+        Near(p.Duration * fps, frames, "source duration lost a frame");
+        Near(p.RecordOut * fps, frames, "record duration lost a frame");
+    }
+    var matched = TimelineWorkflowEditing.ResolveThreePoint(61d / 60, null, 2, 3, 10, 25);
+    Near(matched.SourceIn, 61d / 60, "matched PTS changed");
+});
+
+Check("video-only overwrite preserves independent linked audio without duplicated sound", () =>
+{
+    var project = new EditorProject();
+    var original = new MediaAsset { HasVideo = true, HasAudio = true, DurationSeconds = 10 };
+    var silent = new MediaAsset { HasVideo = true, DurationSeconds = 10 };
+    project.Media.Add(original); project.Media.Add(silent);
+    var video = new TimelineClip { MediaId = original.Id, TrackIndex = 2, Duration = 8, LinkGroupId = "pair" };
+    var audio = new TimelineClip { MediaId = original.Id, TrackIndex = 3, IsAudio = true, Duration = 8, LinkGroupId = "pair" };
+    project.Clips.Add(video); project.Clips.Add(audio);
+    TimelineWorkflowEditing.PlaceMedia(project, silent, 2,
+        new TimelineWorkflowEditing.Placement(0, 2, 2, 4),
+        TimelineWorkflowEditing.PlacementMode.Overwrite);
+    var remaining = project.Clips.Where(c => !c.IsAudio && c.MediaId == original.Id).OrderBy(c => c.Start).ToArray();
+    Expect(remaining.Length == 2 && remaining.All(c => c.SuppressEmbeddedAudio && c.LinkGroupId == ""),
+        "retained original video would double the original audio");
+    Expect(project.Clips.Contains(audio) && audio.Duration == 8 && audio.Start == 0,
+        "video-only overwrite damaged original audio");
+});
+
+Check("joint paste overwrite retains matching split link groups", () =>
+{
+    var project = new EditorProject();
+    var media = new MediaAsset { HasVideo = true, HasAudio = true, DurationSeconds = 10 };
+    project.Media.Add(media);
+    var video = new TimelineClip { MediaId = media.Id, TrackIndex = 2, Duration = 8, LinkGroupId = "pair" };
+    var audio = new TimelineClip { MediaId = media.Id, TrackIndex = 3, Duration = 8, IsAudio = true, LinkGroupId = "pair" };
+    project.Clips.Add(video); project.Clips.Add(audio);
+    var clipboard = new[] {
+        TimelineClipState.Capture(new TimelineClip { MediaId = media.Id, TrackIndex = 2, Duration = 2, LinkGroupId = "new" }),
+        TimelineClipState.Capture(new TimelineClip { MediaId = media.Id, TrackIndex = 3, Duration = 2, IsAudio = true, LinkGroupId = "new" })
+    };
+    TimelineWorkflowEditing.Paste(project, clipboard, 2, TimelineWorkflowEditing.PlacementMode.Overwrite);
+    var tail = project.Clips.Where(c => c.Start == 4).ToArray();
+    Expect(tail.Length == 2 && tail[0].LinkGroupId != "" && tail[0].LinkGroupId == tail[1].LinkGroupId,
+        "joint overwrite split A/V into different groups");
+});
+
+Check("ordinary caption split crops both halves", () =>
+{
+    var project = new EditorProject();
+    var c = new TimelineClip { TrackIndex = 2, Duration = 4 };
+    c.CaptionWords.AddRange(new[] { new CaptionWordTiming("one", 0, 1),
+        new CaptionWordTiming("two", 1.5, 2.5), new CaptionWordTiming("three", 3, 4) });
+    project.Clips.Add(c);
+    Expect(TimelineEditing.Split(project, new[] { c.Id }, 2), "split rejected");
+    var parts = project.Clips.OrderBy(x => x.Start).ToArray();
+    Expect(parts.Length == 2 && parts.All(x => CaptionWordTiming.Valid(x.CaptionWords, x.Duration)),
+        "caption words outside split clip");
+    Near(parts[0].CaptionWords.Last().End, 2, "left crossing word not cropped");
+    Near(parts[1].CaptionWords.First().Start, 0, "right crossing word not rebased");
+});
+
+Check("shared timeline transaction restores failed mutation and leaves no history entry", () =>
+{
+    var project = new EditorProject();
+    var clip = new TimelineClip { TrackIndex = 2, Duration = 4 };
+    project.Clips.Add(clip);
+    project.PlayheadSeconds = 1;
+    var selected = new[] { clip.Id };
+    var before = TimelineState.Capture(project, selected);
+    var history = new TimelineEditHistory();
+    var changed = TimelineEditTransaction.TryApply(project, before, () => selected, () =>
+    {
+        clip.Duration = 1;
+        project.Clips.Add(new TimelineClip { TrackIndex = 2, Start = 1, Duration = 1 });
+        project.PlayheadSeconds = 2;
+        throw new InvalidOperationException("injected failure");
+    }, out var after, out var error, out var restored);
+    Expect(!changed && restored && after is null && error is InvalidOperationException && !history.CanUndo,
+        "failed edit published a transaction");
+    Expect(before.SameClips(TimelineState.Capture(project, selected)), "rollback changed timeline");
+    Near(project.PlayheadSeconds, 1, "rollback did not restore playhead");
+});
+
+Check("bounded native-deadline playback completes at Out without truncating snapshot", () =>
+{
+    var sequence = new RenderSequence(Array.Empty<RenderClip>(), 4, SequenceSettings.Default);
+    var frame = 1d / sequence.FramesPerSecond;
+    var start = 10 * frame;
+    var end = 14 * frame;
+    var shown = new List<double>();
+    using var player = new FfmpegTimelinePreviewPlayer();
+    var complete = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
+    player.GpuFrameDue += (_, time) => { shown.Add(time); return Task.FromResult(true); };
+    player.SegmentFinished += (_, time) => complete.TrySetResult(time);
+    player.PlaybackFailed += (_, error) => complete.TrySetException(new InvalidOperationException(error));
+    player.Play(sequence, start, PreviewDecodeMode.Software, gpuFirst: true, endAt: end);
+    Near(complete.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult(), end,
+        "bounded playback completed at the wrong cursor");
+    Expect(shown.Count > 0 && shown.All(t => t >= start - 1e-7 && t < end - 1e-7),
+        "bounded playback presented out-of-range frames");
+    Near(sequence.DurationSeconds, 4, "canonical snapshot duration was changed");
+});
+
+Check("professional trim timestamp validation rejects neighboring frames", () =>
+{
+    var fps = 30000d / 1001;
+    Expect(TrimSourceFrameCache.MatchesGrid(1.034, 31, fps), "container PTS rounding rejected");
+    Expect(!TrimSourceFrameCache.MatchesGrid(1.068, 31, fps), "adjacent frame accepted");
+});
+
 Check("PR6 HDR monitor mode and GPU viewer-only shader constants", () =>
 {
     var pq = new ColourManagementSettings(WorkingSpace:
