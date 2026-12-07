@@ -2,6 +2,25 @@
 
 This file contains the detailed feature descriptions, editing workflows, implementation notes, and manual regression checklists previously kept in README.md. For building and running the editor, see README.md.
 
+## Predictive Preview Cache and GPU Workload Management — Follow-on
+
+Extends the previous direction-aware FFV1 cache scheduler with an ephemeral,
+bounded navigation predictor. Repeated jumps, stable shuttles and A/B revisits
+can raise a likely next tile in the queue without expanding the existing
+memory/process budget or compromising current-tile priority. Prediction is
+reset on sequence changes and disabled for distant guesses or high memory
+pressure. All completed preview tiles remain lossless and content-addressed.
+
+The native GPU-first compositor measures an EWMA of rendering wall time and
+Busy responses against the rational sequence frame budget. A hysteretic
+workload estimate combines with presentation-drop pressure to choose
+adaptive preview quality at the NEXT safe quality/restart boundary.
+No live D3D11 texture resizing, additional frame queues, audio timing
+changes or GPU-to-CPU texture readbacks are introduced.
+
+See `docs/PREDICTIVE_PREVIEW_CACHE_GPU_WORKLOAD.md` for implementation
+boundaries, regression tests and manual Windows/GPU acceptance checks.
+
 ## Smarter Preview Caching and GPU Scheduling — Preview PR 5
 
 Cache generation follows the playhead and scrub direction, prioritising
