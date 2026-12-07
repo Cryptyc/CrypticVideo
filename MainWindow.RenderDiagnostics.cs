@@ -499,7 +499,9 @@ public partial class MainWindow
                 if (ReferenceEquals(_project, project) &&
                     _project.ActiveSequenceId == sequenceId &&
                     _revision == revision &&
-                    _proxies.Revision == proxyRevision)
+                    _proxies.Revision == proxyRevision &&
+                    RenderingFidelityService.InputsUnchanged(
+                        source, report.MediaFingerprint))
                 {
                     await ApplyFidelityFallbackAsync(report);
                     parityStatus.Text = report.Status switch
@@ -519,8 +521,9 @@ public partial class MainWindow
                     };
                 }
                 else
-                    parityStatus.Text = "Report completed for an older edit " +
-                        "snapshot. No fallback decision applied to the new project.";
+                    parityStatus.Text = "Report completed for a changed project, " +
+                        "proxy generation or external media file. No fallback " +
+                        "decision was applied to the newer contents.";
             }
             catch (OperationCanceledException)
             {
