@@ -10,8 +10,11 @@ clip's preset/grade/stack and effects-mask split. Source audio channel mapping
 precedes time remap, stereo resampling and source/clip/track audio filters.
 The existing FFmpeg preview/export graph is authoritative. Unsupported native
 HLSL/direct-decode source corrections and video effects are explicitly rejected
-from those paths to use the established fallback. The source monitor intentionally
-shows raw footage, not the record composite. Automatic colour matching now
+from those paths to use the established fallback. The ordinary source monitor shows raw footage, not the record composite.
+The source workflow dialog provides debounced, cancellable draft stills using
+the production composite graph, the active canvas and working colour space.
+Before shows the saved source processing; bypass shows unprocessed source.
+Apply commits once; Cancel does not modify the asset. Preview is visual only. Automatic colour matching now
 uses the same ordered source video filters before its existing isolated clip
 appearance analysis. Loudness/noise analysis uses the same mapping, stereo
 normalization and source audio FX as rendering.
@@ -44,16 +47,21 @@ mapping and camera metadata. Older projects receive neutral defaults. Relink
 and conform retain the source settings and reject incompatible layouts/ranges.
 Archive trim preserves the full asset when source annotations or a non-default
 channel mapping require it. Source replacement preflights stream compatibility,
-rotation, full original duration, affected track locks, multicam and
-source-dependent analysis. It requires explicit confirmation, preserves the
-asset ID, and clears timeline history and clipboard rather than reintroduce
-stale analysis through old snapshots. Project-level source metadata edits are
-not timeline undo entries.
+rotation, actual used source ranges (including retiming and annotations),
+affected track locks, multicam and source-dependent analysis. Shorter files
+and static masks are allowed if all retained ranges fit. Replacement requires
+confirmation and preserves the asset ID. Edit > Undo source edit / Redo source
+edit provide a separate project-scoped history for annotations, processing and
+replacement; ordinary timeline undo remains sequence-scoped. Only incompatible
+timeline snapshots and clipboard groups are removed when a physical source
+changes; source history replays revalidate ranges, source files and locks.
+Metadata-only edits update the document/save generation and search without
+invalidating preview caches.
 
 Templates use a separate .crypticvideo-template file and the existing portable
 project serializer. Layout-only templates retain sequence and track settings,
 bins, smart collections and mixer settings but omit clips, media, time
-automation, markers and multicam definitions. Content templates retain source
+automation (including track/master VST3 parameter keys), markers and multicam definitions. Content templates retain source
 references and edits. Both omit review records and manual pre-render ranges.
 Creating from a template opens an untitled project; the template itself is
 never the target of ordinary Save. Templates are not media archives.
@@ -81,5 +89,14 @@ never the target of ordinary Save. Templates are not media archives.
 Opt-in graph/model regression cases cover source settings, shared audio/video
 filters, stale sampled analysis, partial repair, offline selection, destination
 identity and rejection of oversized saves without replacing the previous
-valid project. Project save/read share the same 32 MB limit. No CI/build workflow is added; compile and
-run the checks on the Windows development machine before merging.
+valid project, independent source history, shorter replacement compatibility,
+GPU fallback planning, inherited preview workload and layout template round-trip.
+Project save/read share the same 32 MB limit. For actual FFmpeg coverage run:
+
+`dotnet run --project tests/PlaybackEffectsChecks -- --source-workflow-smoke`
+
+This explicitly generates a four-second stereo/SDR fixture, checks channel
+routing and gain, loudness/colour analysis, software preview versus production
+export graph and encoded delivery, and nested source effects. No CI/build
+workflow is added; compile and run the checks on the Windows development
+machine before merging.

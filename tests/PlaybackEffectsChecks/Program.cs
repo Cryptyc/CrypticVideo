@@ -232,6 +232,104 @@ Check("oversized source metadata cannot replace a readable project", () =>
     finally { Directory.Delete(folder, recursive: true); }
 });
 
+Check("source edits have independent bounded history and shorter replacements retain static masks", () =>
+{
+    var project = new EditorProject();
+    var source = new MediaAsset { Id = "source", FilePath = "original.mov",
+        DurationSeconds = 20, HasVideo = true, Width = 1920, Height = 1080, FramesPerSecond = 30 };
+    var replacement = new MediaAsset { Id = source.Id, FilePath = "replacement.mov",
+        DurationSeconds = 8, HasVideo = true, Width = 1920, Height = 1080, FramesPerSecond = 30 };
+    project.Media.Add(source);
+    var clip = project.AddToTimeline(source, 2, 0);
+    clip.Duration = 4; clip.SourceIn = 1;
+    clip.Masks.Add(new ClipMask("static"));
+    Expect(SourceReplacementPolicy.Problem(project, source, replacement) is null,
+        "valid shorter source or static mask rejected");
+    var history = new TimelineEditHistory();
+    var safe = TimelineState.Capture(project, Array.Empty<string>());
+    clip.Duration = 12;
+    var unsafeState = TimelineState.Capture(project, Array.Empty<string>());
+    Expect(history.Record(safe, unsafeState), "compatible history entry missing");
+    clip.Duration = 4;
+    var after = TimelineState.Capture(project, Array.Empty<string>());
+    Expect(history.Record(unsafeState, after), "incompatible history entry missing");
+    Expect(history.PruneForSource(replacement) == 1 && history.CanUndo &&
+        ReferenceEquals(history.Undo(after), safe), "safe history was discarded with unsafe range");
+    clip.Masks[0] = clip.Masks[0] with { Track = new[] { new MaskTrackPoint(0, .5, .5) } };
+    Expect(SourceReplacementPolicy.Problem(project, source, replacement) is not null &&
+        !SourceReplacementPolicy.SnapshotCompatible(TimelineClipState.Capture(clip), replacement),
+        "old source tracking could be restored");
+    clip.Masks.Clear();
+    source.SourceSettings = new SourceMediaSettings(Subclips: new[] { new SourceSubclip("late", "Late", 7, 9) });
+    Expect(SourceReplacementPolicy.Problem(project, source, replacement) is not null,
+        "replacement cut off a named subclip");
+    var before = new SourceMediaSettings();
+    var next = before with { Markers = new[] { new SourceMarker("marker", "Action", 2) } };
+    var other = new MediaAsset();
+    var edits = new SourceEditHistory();
+    var first = new SourceEdit(source, source, before, next, "marker", Array.Empty<SourceCleanupChange>());
+    var second = new SourceEdit(other, other, before, next, "other marker", Array.Empty<SourceCleanupChange>());
+    edits.Record(first); edits.Record(second);
+    Expect(ReferenceEquals(edits.Peek(false), second), "wrong source undo order");
+    edits.Complete(false, second);
+    Expect(ReferenceEquals(edits.Peek(true), second) && ReferenceEquals(edits.Peek(false), first),
+        "source redo/undo did not preserve history");
+    edits.ForgetAsset(source.Id);
+    Expect(edits.Peek(false) is null && ReferenceEquals(edits.Peek(true), second),
+        "external source switch removed unrelated source edits");
+});
+
+Check("source draft preview and adaptive workload include inherited effects without mutation", () =>
+{
+    var asset = new MediaAsset { FilePath = "draft.mov", HasVideo = true, DurationSeconds = 180 };
+    var draft = new SourceMediaSettings(new SourceCorrection(.25), Effects:
+        Enumerable.Range(0, 20).Select(i => new StackEffect("fx" + i, StackEffectKind.Blur, 2)).ToArray());
+    var sequence = SourceProcessingService.PreviewSequence(asset, draft,
+        SequenceSettings.Default, new ColourManagementSettings(), 1);
+    var render = sequence.Clips.Single();
+    Expect(asset.SourceSettings.Correction is null && asset.SourceSettings.EffectList.Count == 0,
+        "draft preview mutated project source");
+    Expect(render.SourceCorrection == draft.Correction && render.SourceEffects?.Count == 20 &&
+        AdaptivePreviewPolicy.EffectiveVideoEffects(render) == 21, "inherited workload missing");
+    var heavy = sequence with { DurationSeconds = 180,
+        Clips = new[] { render with { Duration = 180, SourceIn = 0 } } };
+    var neutral = heavy with { Clips = new[] { heavy.Clips[0] with {
+        SourceCorrection = null, SourceEffects = null } } };
+    Expect(TimelinePreviewGraph.VideoWindowSeconds(heavy, 0) <
+        TimelinePreviewGraph.VideoWindowSeconds(neutral, 0), "source FX did not shorten decoder window");
+    var refused = false;
+    try { GpuCompositePlan.Build(heavy, new[] { asset }); }
+    catch (NotSupportedException) { refused = true; }
+    Expect(refused, "native backend accepted unsupported source effects");
+});
+
+Check("layout templates strip all VST3 automation and round trip without mutating plugin settings", () =>
+{
+    var folder = Path.Combine(Path.GetTempPath(), "cv-template-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        var path = Path.Combine(folder, "layout" + ProjectTemplateService.Extension);
+        var project = new EditorProject();
+        var plug = new Vst3EffectInstance("fx", Path.Combine(folder, "test.vst3"),
+            new string('A', 32), "Test plugin", Parameters: new[]
+            { new Vst3ParameterSetting(1, .4, new[] { new Vst3AutomationPoint(0, .2), new Vst3AutomationPoint(3, .8) }) });
+        project.AudioTracks = project.AudioTracks.Select(a => a with { Vst3Effects = new[] { plug } }).ToArray();
+        project.MasterAudio = project.MasterAudio with { Vst3Effects = new[] { plug } };
+        var template = ProjectFileService.Capture(project, path, false, 300, 300);
+        ProjectTemplateService.Prepare(template, layoutOnly: true);
+        ProjectFileService.SaveAsync(template, path).GetAwaiter().GetResult();
+        var reopened = ProjectFileService.ToModel(ProjectFileService.ReadAsync(path).GetAwaiter().GetResult(), path);
+        var tracks = reopened.AudioTracks.SelectMany(t => t.Vst3Effects ?? Array.Empty<Vst3EffectInstance>()).ToArray();
+        var master = reopened.MasterAudio.Vst3Effects!.Single();
+        Expect(tracks.Length == project.AudioTracks.Length && tracks.Append(master).All(f =>
+            f.Parameters!.Single().Keys is null && f.Parameters.Single().Value == .4),
+            "layout template retained plugin automation or lost default values");
+        Expect(plug.Parameters!.Single().Keys?.Count == 2, "template mutated live plugin automation");
+    }
+    finally { Directory.Delete(folder, recursive: true); }
+});
+
 Check("professional trim range follows rational sequence frames", () =>
 {
     var fps = 30000d / 1001;
@@ -2321,6 +2419,21 @@ Check("voiceover rejects locked tracks and truncated take ranges", () =>
 
 Console.WriteLine($"Playback/GPU-first/inspector/interchange/voiceover checks: {passed}/{total} passed.");
 if (passed != total) Environment.ExitCode = 1;
+
+// Optional generated-source rendering, audio, colour and nested-sequence parity smoke.
+if (args.Length > 0 && args[0] == "--source-workflow-smoke")
+{
+    try
+    {
+        await CrypticVideo.Tests.SourceWorkflowSmoke.RunAsync();
+        Console.WriteLine("PASS real source workflow video/audio, analysis, nesting and delivery parity.");
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine("FAIL source workflow smoke: " + ex);
+        Environment.ExitCode = 1;
+    }
+}
 
 // Optional Windows integration matrix: uses the SAME fidelity service as
 // Rendering Diagnostics and generated Phase 0 sources. Never runs during

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 

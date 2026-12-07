@@ -448,8 +448,6 @@ public partial class MainWindow : Window
         var liveGpuUpdate = TryApplyGpuLiveEdit();
         if (!liveGpuUpdate)
             InvalidateGpuPlanForEdit();
-        _dirty = true;
-        UpdateProjectTitle();
         // Keep the background FFmpeg render cache from competing with the
         // native GPU while a compatible live edit is being played. Pausing
         // schedules the content-addressed refresh with the new fingerprint.

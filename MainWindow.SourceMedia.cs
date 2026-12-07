@@ -250,7 +250,11 @@ public partial class MainWindow
                     image.IsVisible = true;
                     previewStatus.Text = label + " — isolated source, current sequence colour space";
                 }
-                catch (OperationCanceledException) { }
+                catch (OperationCanceledException)
+                {
+                    if (!closed && ReferenceEquals(pending, request))
+                        previewStatus.Text = "Preview timed out; adjust the source position to retry.";
+                }
                 catch (Exception ex)
                 {
                     if (!closed && ReferenceEquals(pending, request))
