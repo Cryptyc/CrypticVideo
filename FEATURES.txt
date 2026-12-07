@@ -5,19 +5,24 @@ This file contains the detailed feature descriptions, editing workflows, impleme
 ## Rendering Fidelity and Parity Validation — Preview PR 3
 
 Rendering Diagnostics has an opt-in **Validate preview fidelity** action. It
-compares actual SDR BGRA pixels from the unencoded production export graph,
+compares actual SDR BGRA pixels from the complete, unsliced export effects graph,
 FFmpeg software preview and independent native D3D11VA/HLSL composition at
 identical frame times. Per-frame MAE, PSNR, P95/channel bias and severe-pixel
-rates are shown and can be exported as JSON. A measured native mismatch or
-failed native diagnostic capture temporarily blocks GPU FX for the current
-project/edit revision and restores the FFmpeg preview.
+rates are shown and can be exported as JSON. Only a measured native-versus-complete-export effect mismatch blocks GPU FX
+for the current project/edit revision and restores the FFmpeg preview. An
+incomplete readback, unavailable GPU, software-only mismatch or export YUV420p
+colour-format difference never creates a false native-fidelity rejection.
 
 The optional native GPU compositor has **ABI 7** for a diagnostic-only
 keyed-mutex-safe staging readback. Rebuild the native GPU DLL. The standard
 audio clock, export and playback paths have no ongoing readback overhead.
 Manual test media, eight scene scenarios, thresholds, and explicit
 limitations are documented in `docs/RENDERING_FIDELITY_PARITY.md`.
-No CI/build-check workflows have been added.
+Native pixel-pattern tests verify BGRA channel order, orientation and slot
+recycling; media content hashes and a forced end-of-audit recheck protect
+report provenance. The report explicitly limits its scope to sampled 960×540
+SDR effects, not 4K/HDR/encoded delivery. No CI/build-check workflows have
+been added.
 
 ## Persistent GPU Graph Updates — Preview PR 2
 
