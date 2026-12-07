@@ -113,7 +113,10 @@ internal sealed class NativeGpuCompositingSurface : Control
         _qualityMode = mode;
         _monitorSettings = settings;
         _pausedQuality = paused;
-        if (_ready && TargetSize() != _size)
+        // Live audio-clock playback must never tear down its D3D11
+        // textures for a size change. ApplyQualityNowAsync runs before
+        // playback starts; paused output may resize after the debounce.
+        if (_ready && paused && TargetSize() != _size)
         {
             _resize.Stop();
             _resize.Start();
@@ -141,7 +144,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         {
             _resize.Stop();
             var plan = _plan;
-            if (!_ready || plan is null || TargetSize() == _size) return;
+            if (!_ready || !_pausedQuality || plan is null ||
+                TargetSize() == _size) return;
             // Re-render the paused frame at the new size; during playback
             // only a still that was still waiting is carried over.
             var pendingStill = _latestStillTime ??
@@ -545,7 +549,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         base.OnPropertyChanged(change);
         if (change.Property != BoundsProperty) return;
         UpdateVisualPlacement();
-        if (_ready && TargetSize() != _size)
+        if (_ready && _pausedQuality && TargetSize() != _size)
         {
             _resize.Stop();
             _resize.Start();
