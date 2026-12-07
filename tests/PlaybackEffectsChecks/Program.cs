@@ -1377,3 +1377,69 @@ if (args.Length > 0 && args[0] == "--fidelity-matrix")
     if (errors > 0) Environment.ExitCode = 1;
 }
 
+
+// Optional real FFmpeg process smoke: verify that one still decoder can
+// deliver two distinct seek targets after a pause/wake, and that it exits
+// without waiting for every frame in the bounded output window.
+// Usage: --scrub-smoke <ten-second-h264-or-compatible-source.mp4>
+if (args.Length > 0 && args[0] == "--scrub-smoke")
+{
+    if (args.Length != 2 || !File.Exists(args[1]))
+    {
+        Console.Error.WriteLine("Usage: --scrub-smoke <source-video.mp4>");
+        Environment.ExitCode = 2;
+        return;
+    }
+    var file = Path.GetFullPath(args[1]);
+    var clip = new RenderClip("scrub-test", file, 0, 0, 4, 0,
+        new ClipEffects(), false, false, "",
+        Array.Empty<ClipKeyframe>(), VideoTransitionKind.None,
+        0, 0, AudioTransitionKind.None, 0, 0);
+    var sequence = new RenderSequence(new[] { clip }, 4,
+        SequenceSettings.Default);
+    var window = ScrubDecoderSession.Plan(5, 4, 119, 28, false);
+    var session = new ScrubDecoderSession(window, 5);
+    var initial = new TaskCompletionSource<bool>(
+        TaskCreationOptions.RunContinuationsAsynchronously);
+    var advanced = new TaskCompletionSource<bool>(
+        TaskCreationOptions.RunContinuationsAsynchronously);
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+    var read = FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(sequence,
+        SequenceTimecode.SecondsAt(window.FirstFrame, sequence.FrameRate),
+        window.FrameCount, PreviewDecodeMode.Software,
+        (index, pixels) =>
+        {
+            var frame = window.FirstFrame + index;
+            if (pixels.Length != FfmpegMediaService.FrameByteCount)
+                throw new InvalidOperationException(
+                    "Scrub FFmpeg output is not one complete BGRA still.");
+            if (frame == 5) initial.TrySetResult(true);
+            if (frame == 25) advanced.TrySetResult(true);
+            return Task.CompletedTask;
+        }, deadline.Token, cache: null,
+        resolution: PreviewResolutionMode.Performance,
+        beforeRead: session.BeforeReadAsync,
+        shouldRetain: session.ShouldRetain);
+    try
+    {
+        await initial.Task.WaitAsync(TimeSpan.FromSeconds(20),
+            deadline.Token);
+        if (!session.TryRetarget(25))
+            throw new InvalidOperationException(
+                "Decoder could not retarget another seek within its open output window.");
+        await advanced.Task.WaitAsync(TimeSpan.FromSeconds(20),
+            deadline.Token);
+        session.Complete();
+        await read.WaitAsync(TimeSpan.FromSeconds(10), deadline.Token);
+        Console.WriteLine("PASS real FFmpeg scrub: frames 5 and 25 " +
+            "from one decoder invocation; paused read resumed then exited cleanly.");
+    }
+    catch (Exception ex)
+    {
+        session.Complete();
+        deadline.Cancel();
+        try { await read; } catch (OperationCanceledException) { }
+        Console.Error.WriteLine("FAIL real FFmpeg decoder reuse: " + ex);
+        Environment.ExitCode = 1;
+    }
+}
