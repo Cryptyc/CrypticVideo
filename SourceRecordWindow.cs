@@ -27,6 +27,7 @@ internal sealed class SourceRecordWindow : Window
     private readonly Slider _seek = new() { Minimum = 0, Maximum = 1 };
     private readonly Image _image = new() { Stretch = Stretch.Uniform };
     private readonly TextBlock _time = new();
+    private readonly TextBlock _frameStatus = new() { TextWrapping = TextWrapping.Wrap };
     private readonly TextBlock _feedback = new() { TextWrapping = TextWrapping.Wrap };
     private readonly TextBox _sourceIn = new() { Watermark = "source in" };
     private readonly TextBox _sourceOut = new() { Watermark = "source out" };
@@ -46,6 +47,10 @@ internal sealed class SourceRecordWindow : Window
 
     private static string Format(double t) => TimeSpan.FromSeconds(Math.Max(0,t))
         .ToString(@"hh\:mm\:ss\.fff", CultureInfo.InvariantCulture);
+
+    // Editable source marks use round-trip seconds, independent of the display timecode.
+    private static string SourceMark(double seconds) =>
+        seconds.ToString("R", CultureInfo.InvariantCulture);
 
     private static double? Read(TextBox box)
     {
@@ -93,8 +98,8 @@ internal sealed class SourceRecordWindow : Window
             _seek.Minimum = 0;
             _seek.Maximum = Math.Max(.001, media.DurationSeconds - .001);
             _seek.Value = 0;
-            _sourceIn.Text = Format(0);
-            _sourceOut.Text = Format(Math.Min(5, media.DurationSeconds));
+            _sourceIn.Text = SourceMark(0);
+            _sourceOut.Text = SourceMark(Math.Min(5, media.DurationSeconds));
             _recordIn.Text = Format(_project().PlayheadSeconds);
             _recordOut.Text = "";
             RequestFrame();
@@ -119,6 +124,7 @@ internal sealed class SourceRecordWindow : Window
         root.Children.Add(_seek);
         _time.Foreground = Brush.Parse("#C7DDF5");
         root.Children.Add(_time);
+        root.Children.Add(_frameStatus);
 
         var markRow = new StackPanel
         {
@@ -130,8 +136,8 @@ internal sealed class SourceRecordWindow : Window
             b.Click += (_, _) => action();
             markRow.Children.Add(b);
         }
-        Mark("Set source In", () => _sourceIn.Text = Format(_seek.Value));
-        Mark("Set source Out", () => _sourceOut.Text = Format(_seek.Value));
+        Mark("Set source In", () => _sourceIn.Text = SourceMark(_seek.Value));
+        Mark("Set source Out", () => _sourceOut.Text = SourceMark(_seek.Value));
         Mark("Set record In", () =>
             _recordIn.Text = Format(_project().PlayheadSeconds));
         Mark("Set record Out", () =>
@@ -191,6 +197,31 @@ internal sealed class SourceRecordWindow : Window
         Refresh(initial);
     }
 
+    private void RefreshTrackList(EditorProject project)
+    {
+        var current = _track.SelectedItem as TimelineTrack;
+        var initial = _sequenceId is null;
+        var tracks = project.Tracks.Where((t, i) => t.Targeted && !project.LockedTracks[i]).ToArray();
+        _track.ItemsSource = tracks;
+        _track.SelectedItem = _sequenceId == project.ActiveSequenceId
+            ? tracks.FirstOrDefault(t => t.Id == current?.Id)
+            : initial ? tracks.FirstOrDefault(t => t.Kind == TimelineTrackKind.Video) ??
+                tracks.FirstOrDefault() : null;
+        if (_track.SelectedItem is null && !initial)
+            _feedback.Text = "Destination unavailable. Explicitly choose a targeted unlocked track.";
+    }
+
+    internal void RefreshTracks()
+    {
+        if (_closing) return;
+        var project = _project();
+        if (_sequenceId != project.ActiveSequenceId) { Refresh(); return; }
+        var updating = _updating;
+        _updating = true;
+        try { RefreshTrackList(project); }
+        finally { _updating = updating; }
+    }
+
     internal void Refresh(MediaAsset? preferred = null)
     {
         if (_closing) return;
@@ -204,12 +235,7 @@ internal sealed class SourceRecordWindow : Window
             _source.ItemsSource = sources;
             _source.SelectedItem = sources.FirstOrDefault(m => m.Id == id) ??
                 sources.FirstOrDefault();
-            var current = _track.SelectedItem as TimelineTrack;
-            var tracks = project.Tracks.ToArray();
-            _track.ItemsSource = tracks;
-            _track.SelectedItem = tracks.FirstOrDefault(t => t.Id == current?.Id) ??
-                tracks.FirstOrDefault(t => t.Kind == TimelineTrackKind.Video) ??
-                tracks.FirstOrDefault();
+            RefreshTrackList(project);
             if (_sequenceId != project.ActiveSequenceId || preferred is not null)
             {
                 _recordIn.Text = Format(project.PlayheadSeconds);
@@ -219,22 +245,50 @@ internal sealed class SourceRecordWindow : Window
             if (_source.SelectedItem is MediaAsset source)
             {
                 _seek.Maximum = Math.Max(.001, source.DurationSeconds - .001);
-                _sourceIn.Text = Format(0);
-                _sourceOut.Text = Format(Math.Min(5, source.DurationSeconds));
+                _sourceIn.Text = SourceMark(0);
+                _sourceOut.Text = SourceMark(Math.Min(5, source.DurationSeconds));
             }
         }
         finally { _updating = false; }
         RequestFrame();
     }
 
-    private void RequestFrame()
+    internal void MatchSource(MediaAsset media, double sourceTime, byte[]? verifiedPixels = null)
+    {
+        Refresh(media);
+        _updating = true;
+        try
+        {
+            _seek.Maximum = Math.Max(_seek.Maximum, sourceTime);
+            _seek.Value = Math.Clamp(sourceTime, 0, _seek.Maximum);
+        }
+        finally { _updating = false; }
+        _sourceIn.Text = sourceTime.ToString("R", CultureInfo.InvariantCulture);
+        _sourceOut.Text = "";
+        if (verifiedPixels is not null && verifiedPixels.Length == FfmpegMediaService.FrameByteCount)
+        {
+            _sourceScrub?.Complete();
+            _decode?.Cancel();
+            _decode = null;
+            _sourceScrub = null;
+            _time.Text = $"{media.Name}   {Format(sourceTime)} / {Format(media.DurationSeconds)}";
+            PresentSourcePixels(verifiedPixels, exact: true);
+            _frameStatus.Text = $"Verified source frame: {sourceTime:0.000000}s";
+        }
+        else RequestFrame(exact: true);
+    }
+
+    private void RequestFrame(bool exact = false)
     {
         if (_closing) return;
         var media = _source.SelectedItem as MediaAsset;
         _time.Text = media is null ? "Select a source" :
             $"{media.Name}   {Format(_seek.Value)} / {Format(media.DurationSeconds)}";
+        _image.IsVisible = false;
+        _frameStatus.Text = "Loading source frame…";
         if (media is null || !media.HasVideo)
         {
+            _frameStatus.Text = "No video source available.";
             _sourceScrub?.Complete();
             _decode?.Cancel();
             return;
@@ -259,7 +313,7 @@ internal sealed class SourceRecordWindow : Window
 
         // A static-image source never benefits from a persistent video
         // pipe. Retain the established exact single-frame decoder.
-        if (GraphicOverlayService.IsImageFile(path))
+        if (exact || GraphicOverlayService.IsImageFile(path))
         {
             _sourceScrub?.Complete();
             _decode?.Cancel();
@@ -306,7 +360,7 @@ internal sealed class SourceRecordWindow : Window
         _ = Task.Run(() => StreamSourceFramesAsync(path, session, cancel));
     }
 
-    private void PresentSourcePixels(byte[] pixels)
+    private void PresentSourcePixels(byte[] pixels, bool exact = false)
     {
         if (_closing || pixels.Length < FfmpegMediaService.FrameByteCount)
             return;
@@ -315,6 +369,8 @@ internal sealed class SourceRecordWindow : Window
         for (var y = 0; y < FfmpegMediaService.PreviewHeight; y++)
             Marshal.Copy(pixels, y * rowWidth,
                 IntPtr.Add(locked.Address, y * locked.RowBytes), rowWidth);
+        _image.IsVisible = true;
+        _frameStatus.Text = exact ? "Source frame ready" : "Source preview ready (30 fps sampling)";
         _image.InvalidateVisual();
     }
 
@@ -339,18 +395,21 @@ internal sealed class SourceRecordWindow : Window
             try
             {
                 var pixels = await FfmpegMediaService.DecodeStillAsync(path,
-                    seconds, token);
-                if (!_closing && !token.IsCancellationRequested &&
-                    ReferenceEquals(_decode, cancel) && pixels is not null)
-                    PresentSourcePixels(pixels);
+                    seconds, token, exactSource: true);
+                if (!_closing && !token.IsCancellationRequested && ReferenceEquals(_decode, cancel))
+                {
+                    if (pixels is not null && pixels.Length >= FfmpegMediaService.FrameByteCount)
+                        PresentSourcePixels(pixels, exact: true);
+                    else _frameStatus.Text = "Source frame unavailable.";
+                }
             }
             finally { _decodeGate.Release(); }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            if (!_closing && !token.IsCancellationRequested)
-                _feedback.Text = "Source preview: " + ex.Message;
+            if (!_closing && !token.IsCancellationRequested && ReferenceEquals(_decode, cancel))
+                _frameStatus.Text = "Source preview failed: " + ex.Message;
         }
         finally
         {
@@ -433,9 +492,15 @@ internal sealed class SourceRecordWindow : Window
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            if (!_closing && !token.IsCancellationRequested)
+            if (!token.IsCancellationRequested)
                 Dispatcher.UIThread.Post(() =>
-                    _feedback.Text = "Source scrub preview: " + ex.Message);
+                {
+                    if (!_closing && !token.IsCancellationRequested && ReferenceEquals(_decode, cancel))
+                    {
+                        _image.IsVisible = false;
+                        _frameStatus.Text = "Source scrub preview failed: " + ex.Message;
+                    }
+                });
         }
         finally
         {
@@ -451,6 +516,9 @@ internal sealed class SourceRecordWindow : Window
             {
                 if (ReferenceEquals(_decode, cancel))
                 {
+                    if (!_closing && !token.IsCancellationRequested && !_image.IsVisible &&
+                        _frameStatus.Text == "Loading source frame…")
+                        _frameStatus.Text = "Requested source frame unavailable.";
                     _decode = null;
                     _sourceScrub = null;
                 }
@@ -469,7 +537,11 @@ internal sealed class SourceRecordWindow : Window
         try
         {
             var current = _project();
-            var index = current.Tracks.FindIndex(t => t.Id == track.Id);
+            if (_sequenceId != current.ActiveSequenceId)
+                throw new InvalidOperationException("Sequence changed; refresh the source monitor before placing media.");
+            var index = current.Tracks.FindIndex(t => t.Id == track.Id && t.Targeted);
+            if (index < 0 || current.LockedTracks[index])
+                throw new InvalidOperationException("Choose a currently targeted unlocked destination track.");
             var placement = TimelineWorkflowEditing.ResolveThreePoint(
                 Read(_sourceIn), Read(_sourceOut), Read(_recordIn), Read(_recordOut),
                 media.DurationSeconds, current.FrameRate);

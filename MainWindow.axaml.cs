@@ -227,6 +227,8 @@ public partial class MainWindow : Window
         Timeline.TrackSoloChanged += (track, value) =>
             UpdateTrackMix(track, settings => settings with { Solo = value });
         Timeline.TrackLockChanged += ToggleTrackLock;
+        Timeline.TrackTargetChanged += (track, value) => ChangeProfessionalTrackPolicy(track, target: value);
+        Timeline.TrackSyncLockChanged += (track, value) => ChangeProfessionalTrackPolicy(track, sync: value);
         Timeline.MarkerEditRequested += marker => _ = RenameMarkerAsync(marker);
         Timeline.ReviewCommentRequested += OpenReviewNote;
         Timeline.SequenceClipOpened += OpenNestedSequence;
@@ -283,6 +285,7 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _closing = true;
+            _matchFrameCancel?.Cancel();
             _ = CleanupVstAudioPreviewAsync();
             _autosaveTimer.Stop();
             _effectHistoryTimer.Stop();
@@ -931,11 +934,18 @@ public partial class MainWindow : Window
     private void CommitEdit()
     {
         if (_pendingEdit is null) return;
-        _effectHistoryTimer.Stop();
         var original = _pendingEdit;
-        _pendingEdit = null;
         var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
+        PublishTimelineEdit(original, current);
+    }
+
+    private void PublishTimelineEdit(TimelineState original, TimelineState current)
+    {
+        _effectHistoryTimer.Stop();
+        _pendingEdit = null;
         if (_editHistory.Record(original, current)) MarkDirty();
+        if (!original.Tracks.SequenceEqual(current.Tracks) ||
+            !original.LockedTracks.SequenceEqual(current.LockedTracks)) _sourceWindow?.RefreshTracks();
         Timeline.Refresh();
         UpdateInspector();
         if (_reviewWindow is not null) UpdateReviewComparison();
@@ -946,6 +956,7 @@ public partial class MainWindow : Window
         PausePlayback();
         var settingsBefore = _project.SequenceSettings;
         RestoreTimelineState(state, restoreSelection: true);
+        _sourceWindow?.RefreshTracks();
         if (settingsBefore != _project.SequenceSettings) OnSequenceSettingsChanged();
         MarkDirty();
         RebuildTrackDependentPanels();
@@ -983,19 +994,64 @@ public partial class MainWindow : Window
             : "Magnetic snapping disabled (edits remain frame-aligned).");
     }
 
+    // Shared transaction for timeline, keyboard, source placement, paste and
+    // professional trims. Drag gestures retain their own history lifecycle.
+    private bool TryTimelineEdit(Func<bool> apply, out string? error)
+    {
+        error = null;
+        if (_replayingEdit || _loadingProject || _closing)
+        { error = "Editor is busy."; return false; }
+        BeginEdit();
+        if (_pendingEdit is not { } before) { error = "Editor is busy."; return false; }
+        var primary = Timeline.SelectedClipId;
+        bool changed, restored;
+        TimelineState? after;
+        Exception? failure;
+        _replayingEdit = true;
+        try
+        {
+            changed = TimelineEditTransaction.TryApply(_project, before,
+                () => Timeline.SelectedClipIds, apply, out after, out failure, out restored);
+            if (restored) Timeline.SelectClips(before.Selection, primary);
+        }
+        finally { _replayingEdit = false; }
+        if (!changed)
+        {
+            _pendingEdit = null;
+            if (failure is not null)
+            {
+                error = failure.Message;
+                DiagnosticsLog.Write("Timeline edit rolled back", failure);
+            }
+            if (restored)
+            {
+                RefreshClipViews();
+                RefreshReviewWorkspace();
+                _sourceWindow?.RefreshTracks();
+                _stillCache.Clear();
+                QueueStillPreview();
+            }
+            return false;
+        }
+        PublishTimelineEdit(before, after!);
+        RefreshClipViews();
+        RefreshReviewWorkspace();
+        _stillCache.Clear();
+        return true;
+    }
+
     private void ExecuteTimelineCommand(Func<bool> edit, string success, string failure,
         bool clearSelection = false)
     {
-        BeginEdit();
-        var changed = edit();
-        if (changed && clearSelection) Timeline.ClearSelection();
-        CommitEdit();
-        if (changed)
+        PausePlayback();
+        var changed = TryTimelineEdit(() =>
         {
-            PausePlayback();
-            QueueStillPreview();
-        }
-        SetStatus(changed ? success : failure);
+            if (!edit()) return false;
+            if (clearSelection) Timeline.ClearSelection();
+            return true;
+        }, out var error);
+        if (changed) QueueStillPreview();
+        SetStatus(changed ? success : error ?? failure);
     }
 
     private void CopyClips_Click(object? sender, RoutedEventArgs e)
@@ -2119,7 +2175,10 @@ public partial class MainWindow : Window
                 RequestRenderCacheSchedule();
 
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
-                _project.PlayheadSeconds, _decodeMode, gpuFirst: _activeGpuFirstPlayback);
+                _project.PlayheadSeconds, _decodeMode, gpuFirst: _activeGpuFirstPlayback,
+                endAt: _professionalTrimPlaybackEnd);
+            if (_professionalTrimPlaybackEnd.HasValue)
+                _professionalTrimLoopStarted?.Invoke(_activePlaybackGeneration, qualityStart);
             _activePlaybackRevision = graphRevision;
             _activePlaybackVideoGraph = 0;
             _activePlaybackSequence = captured;
@@ -2159,8 +2218,11 @@ public partial class MainWindow : Window
         // The player owns all internal FFmpeg windows. This callback occurs
         // after the actual audio output clock reaches the sequence end.
         // Do not restart the player at a window boundary.
+        var trimLoop = _professionalTrimLoopEnded;
         PausePlayback();
-        SetStatus("Playback reached the end of the complete timeline.");
+        trimLoop?.Invoke(generation, end);
+        SetStatus(trimLoop is null ? "Playback reached the end of the complete timeline." :
+            "Trim loop reached its frame-aligned Out.");
     }
 
     private void UpdateGpuButton()
@@ -2281,6 +2343,13 @@ public partial class MainWindow : Window
     private void OnPlaybackFailure(int generation, string error)
     {
         if (_closing || generation != _activePlaybackGeneration) return;
+        if (_professionalTrimPlaybackEnd.HasValue && _professionalTrimLoopFailed is { } loopFailed)
+        {
+            loopFailed(error);
+            SetViewerPreviewFeedback("Trim loop failed · see status bar");
+            SetStatus(error);
+            return;
+        }
         if (error.StartsWith("Audio preview:", StringComparison.Ordinal))
         {
             SetStatus(error);
@@ -2723,7 +2792,7 @@ public partial class MainWindow : Window
         // save/open/delivery shortcuts remain accessible while editing text.
         var editingText = e.Source is TextBox or ComboBox or Slider or NumericUpDown;
         var command = EditingShortcuts.Match(_editingShortcuts, e.Key, e.KeyModifiers);
-        if (command is null) return;
+        if (command is null || command.StartsWith("TrimMonitor", StringComparison.Ordinal)) return;
         if (editingText && command is not ("Save" or "SaveAs" or "Open" or "New" or "Export"))
             return;
         DispatchShortcut(command, new RoutedEventArgs());

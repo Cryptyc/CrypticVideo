@@ -34,6 +34,241 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("professional trim range follows rational sequence frames", () =>
+{
+    var fps = 30000d / 1001;
+    var range = ProfessionalTrimEditing.LoopRange(5, 10, fps);
+    Near(range.Start * fps, Math.Round(range.Start * fps), "unaligned loop In");
+    Near(range.End * fps, Math.Round(range.End * fps), "unaligned loop Out");
+    Expect(range.End > range.Start && range.End <= 10, "invalid bounded loop");
+    var tail = ProfessionalTrimEditing.LoopRange(10, 10, fps);
+    Expect(tail.End <= 10 && tail.Start < tail.End, "tail range escaped duration");
+});
+
+Check("professional trim preserves moved retime and blocks retimed source changes", () =>
+{
+    var project = new EditorProject();
+    project.Clips.Clear();
+    var media = new MediaAsset { HasVideo = true, DurationSeconds = 30 };
+    project.Media.Add(media);
+    var first = new TimelineClip { MediaId = media.Id, Start = 0, Duration = 3, TrackIndex = 2 };
+    var follower = new TimelineClip { MediaId = media.Id, Start = 3, Duration = 2,
+        TrackIndex = 2, TimeRemap = new ClipTimeRemap(Enabled: true, Points: new[] { new SpeedRampPoint(0, 2) }) };
+    project.Clips.Add(first); project.Clips.Add(follower);
+    var curve = follower.TimeRemap;
+    Expect(TimelinePrecisionEditing.ApplyAdvancedFrames(project, first, TimelineTool.Ripple,
+        false, -1, out var applied) && applied == -1, "retimed follower blocked ripple");
+    Near(follower.Start, 3 - 1 / project.FrameRate, "retimed follower start");
+    Expect(follower.TimeRemap == curve && follower.SourceIn == 0 && follower.Duration == 2,
+        "moving retimed clip changed source geometry");
+    Expect(!TimelinePrecisionEditing.ApplyAdvancedFrames(project, follower, TimelineTool.Ripple,
+        false, -1, out _), "retimed source geometry was altered");
+});
+
+Check("professional trim blocks incompatible linked split and preserves exact source marks", () =>
+{
+    var project = new EditorProject();
+    project.Clips.Clear();
+    var a = new TimelineClip { Start = 0, Duration = 4, TrackIndex = 2, LinkGroupId = "pair" };
+    var b = new TimelineClip { Start = 2, Duration = 2, TrackIndex = 4, IsAudio = true, LinkGroupId = "pair" };
+    project.Clips.Add(a); project.Clips.Add(b);
+    Expect(!ProfessionalTrimEditing.CanRipple(project, project.Clips,
+        c => c.Start < 1 ? ProfessionalTrimEditing.RippleAction.Split :
+            ProfessionalTrimEditing.RippleAction.Move), "incompatible split accepted");
+    var placement = TimelineWorkflowEditing.ResolveThreePoint(61d / 60, null, 2, 3, 10, 25);
+    Near(placement.SourceIn, 61d / 60, "matched source timestamp was quantised");
+    Near(placement.Duration, 1, "wrong duration");
+});
+
+Check("professional trim track targeting and sync lock survive history and project save", () =>
+{
+    var project = new EditorProject();
+    project.Clips.Clear();
+    var before = TimelineState.Capture(project, Array.Empty<string>());
+    var id = project.Tracks[0].Id;
+    project.Tracks[0] = project.Tracks[0] with { Targeted = false, SyncLocked = false };
+    var after = TimelineState.Capture(project, Array.Empty<string>());
+    before.Restore(project);
+    Expect(project.Tracks[0].Targeted && project.Tracks[0].SyncLocked, "undo did not restore track policies");
+    after.Restore(project);
+    Expect(!project.Tracks[0].Targeted && !project.Tracks[0].SyncLocked, "redo did not restore policies");
+    var path = Path.Combine(Path.GetTempPath(), "cv-trim-" + Guid.NewGuid().ToString("N") + ".crypticvideo");
+    try
+    {
+        ProjectFileService.SaveAsync(ProjectFileService.Capture(project, path, false, 300, 300), path)
+            .GetAwaiter().GetResult();
+        var restored = ProjectFileService.ToModel(ProjectFileService.ReadAsync(path).GetAwaiter().GetResult(), path);
+        var track = restored.Tracks.Single(t => t.Id == id);
+        Expect(!track.Targeted && !track.SyncLocked, "track policies lost during project round-trip");
+    }
+    finally { if (File.Exists(path)) File.Delete(path); }
+});
+
+Check("professional trim Match Frame skips unsupported and hidden sources", () =>
+{
+    var project = new EditorProject();
+    project.Clips.Clear();
+    var path = Path.Combine(Path.GetTempPath(), "cv-match-" + Guid.NewGuid().ToString("N") + ".mp4");
+    try
+    {
+        File.WriteAllBytes(path, new byte[] { 0 });
+        var asset = new MediaAsset { FilePath = path, HasVideo = true, DurationSeconds = 5 };
+        project.Media.Add(asset);
+        var adjustment = new TimelineClip { IsAdjustmentLayer = true, TrackIndex = 0, Start = 0, Duration = 4 };
+        var hidden = new TimelineClip { MediaId = asset.Id, TrackIndex = 1, Start = 0, Duration = 4 };
+        var direct = new TimelineClip { MediaId = asset.Id, TrackIndex = 2, Start = 0, Duration = 4 };
+        project.Clips.Add(adjustment); project.Clips.Add(hidden); project.Clips.Add(direct);
+        project.Tracks[1] = project.Tracks[1] with { Visible = false };
+        project.PlayheadSeconds = 1;
+        Expect(ProfessionalTrimEditing.MatchCandidates(project, adjustment.Id).SequenceEqual(new[] { direct }),
+            "unsupported or hidden media obscured direct source");
+        project.Tracks[1] = project.Tracks[1] with { Visible = true };
+        Expect(ProfessionalTrimEditing.MatchCandidates(project, direct.Id).First() == direct,
+            "selected eligible source did not win");
+        project.Tracks[2] = project.Tracks[2] with { Targeted = false };
+        Expect(ProfessionalTrimEditing.AtPlayhead(project, direct.Id) == hidden,
+            "untargeted source remained selectable");
+    }
+    finally { File.Delete(path); }
+});
+
+Check("legacy timeline tracks default to targeted and sync locked", () =>
+{
+    var legacy = JsonSerializer.Deserialize<TimelineTrack>(
+        "{\"Id\":\"old-track\",\"Name\":\"Video\",\"Kind\":0}");
+    Expect(legacy is { Targeted: true, SyncLocked: true },
+        "older project track defaults changed");
+});
+
+Check("professional trim decoder reuses only aligned conformed frames and bounds resources", () =>
+{
+    var cfr = new MediaAsset { FilePath = "cfr.mp4", ConformedFilePath = "cfr.mp4",
+        HasVideo = true, FramesPerSecond = 60, DurationSeconds = 10 };
+    Expect(TrimSourceFrameCache.CanStream(cfr, 61d / 60, out var index) && index == 61,
+        "aligned conformed source was not reusable");
+    Expect(!TrimSourceFrameCache.CanStream(cfr, 1.01, out _), "off-grid seek used synthetic index");
+    var camera = new MediaAsset { FilePath = "camera.mp4", FramesPerSecond = 60,
+        HasVideo = true, DurationSeconds = 10 };
+    Expect(!TrimSourceFrameCache.CanStream(camera, 1, out _), "unknown cadence assumed CFR");
+    Expect(TrimSourceFrameCache.MaximumFrames <= 16 && TrimSourceFrameCache.MaximumPipes <= 4,
+        "unbounded trim cache");
+    Expect(EditingShortcuts.Validate(EditingShortcuts.Defaults(), out _), "trim shortcuts collide");
+});
+
+Check("one-frame and mixed-rate source marks retain exact precision", () =>
+{
+    var fps = 30d;
+    foreach (var frames in new[] { 1, 2, 4, 30 })
+    {
+        var p = TimelineWorkflowEditing.ResolveThreePoint(0, frames / fps, 0, null, 10, fps);
+        Near(p.Duration * fps, frames, "source duration lost a frame");
+        Near(p.RecordOut * fps, frames, "record duration lost a frame");
+    }
+    var matched = TimelineWorkflowEditing.ResolveThreePoint(61d / 60, null, 2, 3, 10, 25);
+    Near(matched.SourceIn, 61d / 60, "matched PTS changed");
+});
+
+Check("video-only overwrite preserves independent linked audio without duplicated sound", () =>
+{
+    var project = new EditorProject();
+    var original = new MediaAsset { HasVideo = true, HasAudio = true, DurationSeconds = 10 };
+    var silent = new MediaAsset { HasVideo = true, DurationSeconds = 10 };
+    project.Media.Add(original); project.Media.Add(silent);
+    var video = new TimelineClip { MediaId = original.Id, TrackIndex = 2, Duration = 8, LinkGroupId = "pair" };
+    var audio = new TimelineClip { MediaId = original.Id, TrackIndex = 3, IsAudio = true, Duration = 8, LinkGroupId = "pair" };
+    project.Clips.Add(video); project.Clips.Add(audio);
+    TimelineWorkflowEditing.PlaceMedia(project, silent, 2,
+        new TimelineWorkflowEditing.Placement(0, 2, 2, 4),
+        TimelineWorkflowEditing.PlacementMode.Overwrite);
+    var remaining = project.Clips.Where(c => !c.IsAudio && c.MediaId == original.Id).OrderBy(c => c.Start).ToArray();
+    Expect(remaining.Length == 2 && remaining.All(c => c.SuppressEmbeddedAudio && c.LinkGroupId == ""),
+        "retained original video would double the original audio");
+    Expect(project.Clips.Contains(audio) && audio.Duration == 8 && audio.Start == 0,
+        "video-only overwrite damaged original audio");
+});
+
+Check("joint paste overwrite retains matching split link groups", () =>
+{
+    var project = new EditorProject();
+    var media = new MediaAsset { HasVideo = true, HasAudio = true, DurationSeconds = 10 };
+    project.Media.Add(media);
+    var video = new TimelineClip { MediaId = media.Id, TrackIndex = 2, Duration = 8, LinkGroupId = "pair" };
+    var audio = new TimelineClip { MediaId = media.Id, TrackIndex = 3, Duration = 8, IsAudio = true, LinkGroupId = "pair" };
+    project.Clips.Add(video); project.Clips.Add(audio);
+    var clipboard = new[] {
+        TimelineClipState.Capture(new TimelineClip { MediaId = media.Id, TrackIndex = 2, Duration = 2, LinkGroupId = "new" }),
+        TimelineClipState.Capture(new TimelineClip { MediaId = media.Id, TrackIndex = 3, Duration = 2, IsAudio = true, LinkGroupId = "new" })
+    };
+    TimelineWorkflowEditing.Paste(project, clipboard, 2, TimelineWorkflowEditing.PlacementMode.Overwrite);
+    var tail = project.Clips.Where(c => c.Start == 4).ToArray();
+    Expect(tail.Length == 2 && tail[0].LinkGroupId != "" && tail[0].LinkGroupId == tail[1].LinkGroupId,
+        "joint overwrite split A/V into different groups");
+});
+
+Check("ordinary caption split crops both halves", () =>
+{
+    var project = new EditorProject();
+    var c = new TimelineClip { TrackIndex = 2, Duration = 4 };
+    c.CaptionWords.AddRange(new[] { new CaptionWordTiming("one", 0, 1),
+        new CaptionWordTiming("two", 1.5, 2.5), new CaptionWordTiming("three", 3, 4) });
+    project.Clips.Add(c);
+    Expect(TimelineEditing.Split(project, new[] { c.Id }, 2), "split rejected");
+    var parts = project.Clips.OrderBy(x => x.Start).ToArray();
+    Expect(parts.Length == 2 && parts.All(x => CaptionWordTiming.Valid(x.CaptionWords, x.Duration)),
+        "caption words outside split clip");
+    Near(parts[0].CaptionWords.Last().End, 2, "left crossing word not cropped");
+    Near(parts[1].CaptionWords.First().Start, 0, "right crossing word not rebased");
+});
+
+Check("shared timeline transaction restores failed mutation and leaves no history entry", () =>
+{
+    var project = new EditorProject();
+    var clip = new TimelineClip { TrackIndex = 2, Duration = 4 };
+    project.Clips.Add(clip);
+    project.PlayheadSeconds = 1;
+    var selected = new[] { clip.Id };
+    var before = TimelineState.Capture(project, selected);
+    var history = new TimelineEditHistory();
+    var changed = TimelineEditTransaction.TryApply(project, before, () => selected, () =>
+    {
+        clip.Duration = 1;
+        project.Clips.Add(new TimelineClip { TrackIndex = 2, Start = 1, Duration = 1 });
+        project.PlayheadSeconds = 2;
+        throw new InvalidOperationException("injected failure");
+    }, out var after, out var error, out var restored);
+    Expect(!changed && restored && after is null && error is InvalidOperationException && !history.CanUndo,
+        "failed edit published a transaction");
+    Expect(before.SameClips(TimelineState.Capture(project, selected)), "rollback changed timeline");
+    Near(project.PlayheadSeconds, 1, "rollback did not restore playhead");
+});
+
+Check("bounded native-deadline playback completes at Out without truncating snapshot", () =>
+{
+    var sequence = new RenderSequence(Array.Empty<RenderClip>(), 4, SequenceSettings.Default);
+    var frame = 1d / sequence.FramesPerSecond;
+    var start = 10 * frame;
+    var end = 14 * frame;
+    var shown = new List<double>();
+    using var player = new FfmpegTimelinePreviewPlayer();
+    var complete = new TaskCompletionSource<double>(TaskCreationOptions.RunContinuationsAsynchronously);
+    player.GpuFrameDue += (_, time) => { shown.Add(time); return Task.FromResult(true); };
+    player.SegmentFinished += (_, time) => complete.TrySetResult(time);
+    player.PlaybackFailed += (_, error) => complete.TrySetException(new InvalidOperationException(error));
+    player.Play(sequence, start, PreviewDecodeMode.Software, gpuFirst: true, endAt: end);
+    Near(complete.Task.WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult(), end,
+        "bounded playback completed at the wrong cursor");
+    Expect(shown.Count > 0 && shown.All(t => t >= start - 1e-7 && t < end - 1e-7),
+        "bounded playback presented out-of-range frames");
+    Near(sequence.DurationSeconds, 4, "canonical snapshot duration was changed");
+});
+
+Check("professional trim timestamp validation rejects neighboring frames", () =>
+{
+    var fps = 30000d / 1001;
+    Expect(TrimSourceFrameCache.MatchesGrid(1.034, 31, fps), "container PTS rounding rejected");
+    Expect(!TrimSourceFrameCache.MatchesGrid(1.068, 31, fps), "adjacent frame accepted");
+});
+
 Check("PR6 HDR monitor mode and GPU viewer-only shader constants", () =>
 {
     var pq = new ColourManagementSettings(WorkingSpace:
@@ -2012,6 +2247,53 @@ if (args.Length > 0 && args[0] == "--fidelity-matrix")
     if (errors > 0) Environment.ExitCode = 1;
 }
 
+
+// Optional actual source decoder integration. Supply a moving conformed CFR
+// fixture at least four seconds long; see the workflow documentation.
+if (args.Length > 0 && args[0] == "--trim-smoke")
+{
+    if (args.Length != 2 || !File.Exists(args[1]))
+    {
+        Console.Error.WriteLine("Usage: --trim-smoke <conformed-cfr.mkv>");
+        Environment.ExitCode = 2;
+        return;
+    }
+    try
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var path = Path.GetFullPath(args[1]);
+        var probed = await FfmpegMediaService.ProbeAsync(path, deadline.Token);
+        var media = new MediaAsset { FilePath = path, ConformedFilePath = path,
+            HasVideo = probed.HasVideo, FramesPerSecond = probed.FramesPerSecond,
+            DurationSeconds = probed.DurationSeconds };
+        Expect(media.HasVideo && media.FramesPerSecond >= 15 && media.DurationSeconds >= 4,
+            "use a moving CFR source at least four seconds long");
+        using var decoder = new TrimSourceFrameCache();
+        var fps = media.FramesPerSecond;
+        var distant = (long)Math.Round(2 * fps);
+        foreach (var index in new long[] { 5, distant, 6, distant + 1, 7, distant + 2 })
+        {
+            var frame = await decoder.ReadFrameAsync(media, index / fps, deadline.Token);
+            Expect(frame is not null && TrimSourceFrameCache.MatchesGrid(frame.Time, index, fps),
+                "stream returned incorrect PTS");
+            var reference = await FfmpegMediaService.DecodeStillAsync(path, Math.Max(0, frame!.Time - .000002),
+                deadline.Token, mode: PreviewDecodeMode.Software, exactSource: true);
+            Expect(reference is not null && reference.SequenceEqual(frame.Pixels),
+                "verified stream differs from independent still");
+        }
+        Expect(decoder.ReusedWindows >= 4 && decoder.VerifiedStreamFrames >= 6 &&
+            decoder.OpenWindowCount >= 2 && decoder.OpenWindowCount <= TrimSourceFrameCache.MaximumPipes,
+            "distant boundaries did not reuse independent decoder windows");
+        var last = await decoder.ReadFrameAsync(media, media.DurationSeconds, deadline.Token);
+        Expect(last is not null && last.Time <= media.DurationSeconds, "last video timestamp unavailable");
+        Console.WriteLine("PASS verified source PTS, independent reference pixels, distant windows and last video frame.");
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine("FAIL real trim decoder: " + ex);
+        Environment.ExitCode = 1;
+    }
+}
 
 // Optional real FFmpeg process smoke: verify that one still decoder can
 // deliver two distinct seek targets after a pause/wake, and that it exits

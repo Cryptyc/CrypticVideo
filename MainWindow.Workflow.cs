@@ -34,33 +34,17 @@ public partial class MainWindow
         TimelineWorkflowEditing.Placement placement,
         TimelineWorkflowEditing.PlacementMode mode)
     {
-        CommitEdit();
         PausePlayback();
-        BeginEdit();
-        try
+        if (!TryTimelineEdit(() =>
         {
-            var inserted = TimelineWorkflowEditing.PlaceMedia(_project,
-                media, track, placement, mode);
+            var inserted = TimelineWorkflowEditing.PlaceMedia(_project, media, track, placement, mode);
             Timeline.SelectClips(inserted.Select(c => c.Id), inserted[0].Id);
-            CommitEdit();
-            _stillCache.Clear();
-            QueueStillPreview();
-            SetStatus($"{mode}: {media.Name} at {placement.RecordIn:0.###}s, " +
-                $"{placement.Duration:0.###}s source duration.");
-        }
-        catch
-        {
-            // The workflow engine validates before modifying the timeline.
-            // If an unforeseen failure occurs, restore the transaction
-            // rather than leaving a partial ripple edit.
-            if (_pendingEdit is { } before)
-            {
-                _pendingEdit = null;
-                RestoreTimelineState(before);
-                RefreshClipViews();
-            }
-            throw;
-        }
+            return true;
+        }, out var error))
+            throw new InvalidOperationException(error ?? "Source edit rejected.");
+        QueueStillPreview();
+        SetStatus($"{mode}: {media.Name} at {placement.RecordIn:0.###}s, " +
+            $"{placement.Duration:0.###}s source duration.");
     }
 
     private void PasteInsert_Click(object? sender, RoutedEventArgs e) =>
@@ -76,33 +60,20 @@ public partial class MainWindow
             SetStatus("Copy clips before using paste insert or paste overwrite.");
             return;
         }
-        CommitEdit();
-        // Run all semantic validation before taking a history transaction.
-        // Existing clipboard states retain all effects, masks and keyframes.
+        PausePlayback();
         var playhead = TimelineEditing.Quantize(_project, _project.PlayheadSeconds);
-        BeginEdit();
-        try
+        var count = 0;
+        var changed = TryTimelineEdit(() =>
         {
-            var clips = TimelineWorkflowEditing.Paste(
-                _project, _clipClipboard, playhead, mode);
-            Timeline.SelectClips(clips.Select(c => c.Id),
-                clips.FirstOrDefault()?.Id);
-            CommitEdit();
-            PausePlayback();
-            _stillCache.Clear();
-            QueueStillPreview();
-            SetStatus($"Pasted {clips.Count} clip(s) using {mode.ToString().ToLowerInvariant()}.");
-        }
-        catch (Exception ex)
-        {
-            if (_pendingEdit is { } before)
-            {
-                _pendingEdit = null;
-                RestoreTimelineState(before);
-            }
-            RefreshClipViews();
-            SetStatus("Paste failed: " + ex.Message);
-        }
+            var clips = TimelineWorkflowEditing.Paste(_project, _clipClipboard, playhead, mode);
+            count = clips.Count;
+            if (count == 0) return false;
+            Timeline.SelectClips(clips.Select(c => c.Id), clips[0].Id);
+            return true;
+        }, out var error);
+        if (changed) QueueStillPreview();
+        SetStatus(changed ? $"Pasted {count} clip(s) using {mode.ToString().ToLowerInvariant()}." :
+            "Paste failed: " + (error ?? "Edit rejected."));
     }
 
     private void NextGap_Click(object? sender, RoutedEventArgs e) =>
@@ -139,14 +110,12 @@ public partial class MainWindow
             SetStatus("Move the playhead into an empty gap before removing it.");
             return;
         }
-        BeginEdit();
-        if (!TimelineWorkflowEditing.RemoveGap(_project, gap))
+        PausePlayback();
+        if (!TryTimelineEdit(() => TimelineWorkflowEditing.RemoveGap(_project, gap), out var error))
         {
-            CommitEdit();
-            SetStatus("Unlock all tracks before removing a sequence-wide gap.");
+            SetStatus(error ?? "Unlock all tracks before removing a sequence-wide gap.");
             return;
         }
-        CommitEdit();
         SeekTo(gap.Start);
         SetStatus($"Removed {gap.Duration:0.###}s of empty sequence time.");
     }
@@ -162,12 +131,17 @@ public partial class MainWindow
         {
             SetStatus("There are no empty timeline gaps."); return;
         }
-        BeginEdit();
-        // Closing from right to left preserves the original gap coordinates,
-        // and records the whole operation as a single undo step.
-        foreach (var gap in gaps.Reverse())
-            TimelineWorkflowEditing.RemoveGap(_project, gap);
-        CommitEdit();
+        PausePlayback();
+        if (!TryTimelineEdit(() =>
+        {
+            foreach (var gap in gaps.Reverse())
+                if (!TimelineWorkflowEditing.RemoveGap(_project, gap)) return false;
+            return true;
+        }, out var error))
+        {
+            SetStatus(error ?? "Could not close all gaps.");
+            return;
+        }
         SeekTo(Math.Min(_project.PlayheadSeconds, _project.ActiveSequence.DurationSeconds));
         SetStatus($"Closed {gaps.Count} empty interval(s) in one undoable edit.");
     }
@@ -295,21 +269,19 @@ public partial class MainWindow
             {
                 feedback.Text = "Use seconds or hh:mm:ss.fff timestamps."; return;
             }
-            try
+            PausePlayback();
+            if (!TryTimelineEdit(() =>
             {
-                BeginEdit();
                 TimelineWorkflowEditing.Trim(_project, target.Id, from, to);
-                CommitEdit();
-                PausePlayback(); QueueStillPreview();
-                Timeline.Refresh();
-                dialog.Close();
-                SetStatus("Applied frame-aligned precise trim.");
-            }
-            catch (Exception ex)
+                return true;
+            }, out var error))
             {
-                CommitEdit();
-                feedback.Text = ex.Message;
+                feedback.Text = error ?? "Trim rejected.";
+                return;
             }
+            QueueStillPreview();
+            dialog.Close();
+            SetStatus("Applied frame-aligned precise trim.");
         };
         panel.Children.Add(apply);
         dialog.Content = panel;

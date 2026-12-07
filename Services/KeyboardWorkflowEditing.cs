@@ -90,6 +90,7 @@ internal static class KeyboardWorkflowEditing
             playhead >= clip.Start + clip.Duration -
                 TimelineEditing.Frame(project) * .5)
             return false;
-        return TimelineEditing.RippleDeleteRange(project, from, to);
+        return TimelineEditing.RippleDeleteRange(project, from, to,
+            TimelineEditing.WithLinkedClips(project, new[] { clip.Id }).Select(c => c.TrackIndex).ToHashSet());
     }
 }

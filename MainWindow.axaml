@@ -72,6 +72,10 @@
           <Menu Background="Transparent" VerticalAlignment="Center">
             <MenuItem Header="Workflow">
               <MenuItem Header="Source / Record monitor…" Click="SourceRecord_Click"/>
+              <MenuItem Header="Professional trim monitor…" Click="ProfessionalTrim_Click"/>
+              <MenuItem Header="Match frame at playhead" Click="ProfessionalMatchFrame_Click"/>
+              <MenuItem Header="Replace selected clip…" Click="ProfessionalReplace_Click"/>
+              <MenuItem Header="Track targeting / sync lock…" Click="ProfessionalTrackSettings_Click"/>
                <MenuItem Header="Voiceover Recording &amp; Punch-In…" Click="Voiceover_Click"/>
               <MenuItem Header="Adjustment Layers &amp; Presets…" Click="EffectPresets_Click"/>
                <Separator/>

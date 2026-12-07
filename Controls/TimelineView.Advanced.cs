@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Input;
+using Avalonia.Controls;
 using Avalonia.Media;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
@@ -17,14 +18,46 @@ public partial class TimelineView
     private double _dragMarkerStart;
     private double _advancedAnchor;
 
-    private void DrawTrackLock(DrawingContext context, int track, double y)
+    // Five controls share a dedicated row within the 136px header.
+    private static Rect TrackHeaderButtonRect(double y, int index) =>
+        new(5 + index * 26, y + 34, 24, 22);
+
+    private string? _trackHeaderTooltip;
+    private void UpdateTrackHeaderTooltip(Point point)
     {
-        if (Project is null) return;
-        var locked = Project.LockedTracks[track];
-        context.FillRectangle(locked ? _lockActive : _border,
-            new Rect(83, y + 34, 34, 22));
-        Label(context, locked ? "X" : "L", 94, y + 36, 12,
-            locked ? Brushes.White : _text);
+        string? tip = null;
+        if (Project is not null && point.X >= 0 && point.X < HeaderWidth &&
+            point.Y >= RulerHeight && point.Y < RulerHeight + TrackCount * TrackHeight)
+        {
+            var track = (int)((point.Y - RulerHeight) / TrackHeight);
+            var y = RulerHeight + track * TrackHeight;
+            var lane = Project.Tracks[track];
+            for (var i = 0; i < 5; i++)
+                if (TrackHeaderButtonRect(y, i).Contains(point))
+                {
+                    tip = lane.Name + ": " + (i switch
+                    {
+                        0 => "Mute track",
+                        1 => "Solo track",
+                        2 => Project.LockedTracks[track] ? "Unlock track" : "Lock track",
+                        3 => lane.Targeted ? "Remove edit target (T)" : "Target for source edits and navigation (T)",
+                        _ => lane.SyncLocked ? "Disable ripple sync lock (SY)" : "Enable ripple sync lock (SY)"
+                    });
+                    break;
+                }
+        }
+        if (tip == _trackHeaderTooltip) return;
+        _trackHeaderTooltip = tip;
+        ToolTip.SetTip(this, tip);
+    }
+
+    private void DrawTrackHeaderButton(DrawingContext context, double y, int index,
+        string label, bool active, IBrush activeBrush)
+    {
+        var rect = TrackHeaderButtonRect(y, index);
+        context.FillRectangle(active ? activeBrush : _border, rect);
+        Label(context, label, rect.X + (label.Length == 1 ? 7 : 4), rect.Y + 2,
+            11, active ? Brushes.White : _text);
     }
 
     private void DrawMarkers(DrawingContext context, double viewLeft, double viewRight)
@@ -66,19 +99,29 @@ public partial class TimelineView
         }
     }
 
-    private bool TryHandleLockPress(PointerPressedEventArgs e, Point point)
+    private bool TryHandleTrackHeaderPress(PointerPressedEventArgs e, Point point)
     {
-        if (Project is null || point.X < 83 || point.X > 117 ||
-            point.Y < RulerHeight ||
-            point.Y >= RulerHeight + TrackCount * TrackHeight)
+        if (Project is null || point.X < 0 || point.X >= HeaderWidth ||
+            point.Y < RulerHeight || point.Y >= RulerHeight + TrackCount * TrackHeight)
             return false;
         var track = (int)((point.Y - RulerHeight) / TrackHeight);
-        var rowY = (point.Y - RulerHeight) % TrackHeight;
-        if (rowY < 34 || rowY >= 56) return false;
-        TrackLockChanged?.Invoke(track, !Project.LockedTracks[track]);
-        InvalidateVisual();
-        e.Handled = true;
-        return true;
+        var y = RulerHeight + track * TrackHeight;
+        for (var i = 0; i < 5; i++)
+        {
+            if (!TrackHeaderButtonRect(y, i).Contains(point)) continue;
+            switch (i)
+            {
+                case 0: TrackMuteChanged?.Invoke(track, !Project.AudioTracks[track].Mute); break;
+                case 1: TrackSoloChanged?.Invoke(track, !Project.AudioTracks[track].Solo); break;
+                case 2: TrackLockChanged?.Invoke(track, !Project.LockedTracks[track]); break;
+                case 3: TrackTargetChanged?.Invoke(track, !Project.Tracks[track].Targeted); break;
+                case 4: TrackSyncLockChanged?.Invoke(track, !Project.Tracks[track].SyncLocked); break;
+            }
+            InvalidateVisual();
+            e.Handled = true;
+            return true;
+        }
+        return false;
     }
 
     private TimelineMarker? FindMarker(Point point)

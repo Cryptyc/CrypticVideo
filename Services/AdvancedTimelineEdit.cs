@@ -120,7 +120,8 @@ internal sealed class AdvancedTimelineEdit
         {
             var end = active.Start + active.Duration;
             foreach (var clip in project.Clips.Where(c => !all.ContainsKey(c.Id) &&
-                c.Start >= end - epsilon))
+                c.Start >= end - epsilon &&
+                (group.Any(g => g.TrackIndex == c.TrackIndex) || project.Tracks[c.TrackIndex].SyncLocked)))
                 followers.Add(Add(clip));
             foreach (var target in targets)
             {
@@ -177,15 +178,74 @@ internal sealed class AdvancedTimelineEdit
 
         // Reject changes that would silently detach linked partners or touch
         // a locked track, including downstream ripple followers and neighbors.
-        if (all.Values.Any(b => project.LockedTracks[b.Clip.TrackIndex] ||
-            b.Clip.TimeRemap.Enabled))
+        if (all.Values.Any(b => project.LockedTracks[b.Clip.TrackIndex]))
             return null;
-        foreach (var entry in all.Values)
+        if (TimelineEditing.WithLinkedClips(project, all.Keys).Any(c => !all.ContainsKey(c.Id)))
+            return null;
+        // A linked group must receive the same geometry/source operation,
+        // not merely appear in the affected set.
+        var roles = new Dictionary<string, (int Start, int Duration, int Source)>(StringComparer.Ordinal);
+        bool Role(Baseline b, int start, int duration, int source)
         {
-            if (string.IsNullOrEmpty(entry.Clip.LinkGroupId)) continue;
-            if (project.Clips.Any(c => c.LinkGroupId == entry.Clip.LinkGroupId &&
-                !all.ContainsKey(c.Id)))
-                return null;
+            if (roles.ContainsKey(b.Clip.Id)) return false;
+            roles[b.Clip.Id] = (start, duration, source);
+            return true;
+        }
+        foreach (var target in targets)
+        {
+            if (tool == TimelineTool.Roll) continue;
+            var roleOk = tool switch
+            {
+                TimelineTool.Ripple => leftEdge ? Role(target, 0, -1, 1) : Role(target, 0, 1, 0),
+                TimelineTool.Slip => Role(target, 0, 0, 1),
+                TimelineTool.Slide => Role(target, 1, 0, 0),
+                _ => false
+            };
+            if (!roleOk) return null;
+        }
+        foreach (var follower in followers)
+            if (!Role(follower, leftEdge ? -1 : 1, 0, 0)) return null;
+        foreach (var pair in pairs)
+            if (!Role(pair.Left, 0, 1, 0) || !Role(pair.Right, 1, -1, 1)) return null;
+        // Moving a clip without changing its source anchor or length is safe
+        // even when its time-remap curve is active.
+        if (all.Values.Any(b => b.Clip.TimeRemap.Enabled &&
+            (roles[b.Clip.Id].Duration != 0 || roles[b.Clip.Id].Source != 0)))
+            return null;
+        foreach (var linked in all.Values.Where(b => !string.IsNullOrEmpty(b.Clip.LinkGroupId))
+            .GroupBy(b => b.Clip.LinkGroupId, StringComparer.Ordinal))
+            if (linked.Select(b => roles[b.Clip.Id]).Distinct().Count() != 1) return null;
+
+        // Restrict ripple deltas so moving/extended clips cannot overlap
+        // stationary clips across the ripple boundary. Existing overlap is
+        // allowed, but its ordered edge penetration must not increase.
+        if (tool == TimelineTool.Ripple)
+        {
+            var lanes = all.Values.Select(b => b.Clip.TrackIndex).ToHashSet();
+            foreach (var lane in project.Clips.Where(c => lanes.Contains(c.TrackIndex))
+                .GroupBy(c => c.TrackIndex))
+            {
+                // A ripple edge's motion coefficient is -1, 0 or +1.
+                // For each coefficient only the latest prior end supplies the
+                // tightest constraint, so no quadratic pair scan is required.
+                var priorEnd = new[] { double.NegativeInfinity,
+                    double.NegativeInfinity, double.NegativeInfinity };
+                foreach (var b in lane.OrderBy(c => c.Start).ThenBy(c => c.Id, StringComparer.Ordinal))
+                {
+                    var br = roles.GetValueOrDefault(b.Id);
+                    for (var motion = -1; motion <= 1; motion++)
+                    {
+                        var coefficient = motion - br.Start;
+                        var end = priorEnd[motion + 1];
+                        if (coefficient == 0 || double.IsNegativeInfinity(end)) continue;
+                        var gap = Math.Max(0, b.Start - end);
+                        if (coefficient > 0) Upper(gap / coefficient);
+                        else Lower(gap / coefficient);
+                    }
+                    var index = br.Start + br.Duration + 1;
+                    priorEnd[index] = Math.Max(priorEnd[index], b.Start + b.Duration);
+                }
+            }
         }
         if (min > max || min > 0 || max < 0)
             return null;
@@ -263,6 +323,7 @@ internal sealed class AdvancedTimelineEdit
             // Rebase only once after release so drag-preview doesn't destroy
             // the original curve/keyframe data during subsequent pointer moves.
             c.Clip.KeepKeyframesInRange(offset, offset + c.Clip.Duration);
+            c.Clip.KeepCaptionWordsInRange(offset, offset + c.Clip.Duration);
             c.Clip.ClampTransitionsToDuration(c.Clip.Duration);
         }
     }

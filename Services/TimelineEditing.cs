@@ -53,6 +53,7 @@ internal static class TimelineEditing
             var right = clip.CopyTrimmed(time, length - offset, offset);
             right.KeepKeyframesInRange(offset, length);
             clip.KeepKeyframesInRange(0, offset);
+            clip.KeepCaptionWordsInRange(0, offset);
             ProfessionalTransitionLibrary.PreserveOuterEdgesAfterSplit(clip, right);
             clip.ClampTransitionsToDuration(offset);
             right.ClampTransitionsToDuration(length - offset);
@@ -75,12 +76,13 @@ internal static class TimelineEditing
         if (selected.Count == 0) return false;
         var from = selected.Min(c => c.Start);
         var to = selected.Max(c => c.Start + c.Duration);
-        return RippleDeleteRange(project, from, to);
+        return RippleDeleteRange(project, from, to, selected.Select(c => c.TrackIndex).ToHashSet());
     }
 
     /// <summary>Ripple-remove a timeline interval across all tracks.
     /// Refuses to alter any locked downstream clip or track.</summary>
-    public static bool RippleDeleteRange(EditorProject project, double from, double to)
+    public static bool RippleDeleteRange(EditorProject project, double from, double to,
+        IReadOnlySet<int>? requiredTracks = null)
     {
         from = Quantize(project, from);
         to = Quantize(project, to);
@@ -88,8 +90,10 @@ internal static class TimelineEditing
             from < 0 || to > project.ActiveSequence.DurationSeconds + .0001)
             return false;
         if (to - from < Frame(project) * .5) return false;
-        if (project.Clips.Any(c => project.LockedTracks[c.TrackIndex] &&
-            c.Start + c.Duration > from + 1e-7)) return false;
+        var affected = project.Clips.Where(c => c.Start + c.Duration > from + 1e-7 &&
+            (project.Tracks[c.TrackIndex].SyncLocked || requiredTracks?.Contains(c.TrackIndex) == true)).ToArray();
+        if (affected.Length == 0 || !ProfessionalTrimEditing.CanRipple(project, affected,
+            c => ProfessionalTrimEditing.DeleteAction(c, from, to))) return false;
         var amount = to - from;
         foreach (var marker in project.Markers.ToArray())
         {
@@ -103,7 +107,7 @@ internal static class TimelineEditing
         var removed = new List<TimelineClip>();
         var newGroups = new Dictionary<string, string>(StringComparer.Ordinal);
 
-        foreach (var clip in project.Clips.ToArray())
+        foreach (var clip in affected)
         {
             var start = clip.Start;
             var end = clip.Start + clip.Duration;
@@ -125,6 +129,7 @@ internal static class TimelineEditing
                 var tail = clip.CopyTrimmed(from, end - to, to - start);
                 tail.KeepKeyframesInRange(to - start, end - start);
                 clip.KeepKeyframesInRange(0, from - start);
+                clip.KeepCaptionWordsInRange(0, from - start);
                 ProfessionalTransitionLibrary.PreserveOuterEdgesAfterSplit(clip, tail);
                 clip.ClampTransitionsToDuration(from - start);
                 tail.ClampTransitionsToDuration(end - to);
@@ -140,6 +145,7 @@ internal static class TimelineEditing
             else if (start < from)
             {
                 clip.KeepKeyframesInRange(0, from - start);
+                clip.KeepCaptionWordsInRange(0, from - start);
                 if (ProfessionalTransitionLibrary.IsProfessional(
                     clip.VideoTransition))
                     clip.VideoFadeOut = 0;
@@ -152,6 +158,7 @@ internal static class TimelineEditing
                 // advance its source by the removed left portion.
                 var skipped = to - start;
                 clip.KeepKeyframesInRange(skipped, clip.Duration);
+                clip.KeepCaptionWordsInRange(skipped, clip.Duration);
                 clip.Start = from;
                 clip.Duration = end - to;
                 clip.SourceIn = clip.SourceAt(skipped);
@@ -360,7 +367,7 @@ internal static class TimelineEditing
         double position)
     {
         var frame = Frame(project);
-        var boundaries = project.Clips.SelectMany(c =>
+        var boundaries = project.Clips.Where(c => project.Tracks[c.TrackIndex].Targeted).SelectMany(c =>
             new[] { c.Start, c.Start + c.Duration })
             .Concat(project.Markers.Select(m => m.Time)).Append(0)
             .Distinct().OrderBy(t => t).ToArray();
@@ -543,6 +550,38 @@ internal sealed class TimelineState
         project.ActiveSequence.ReviewVersions.AddRange(ReviewVersions);
         project.ActiveSequence.ReviewSignoffs.Clear();
         project.ActiveSequence.ReviewSignoffs.AddRange(ReviewSignoffs);
+    }
+}
+
+/// <summary>Shared mutation/rollback policy. The host suppresses UI callbacks
+/// while this runs, and publishes history only after successful capture.</summary>
+internal static class TimelineEditTransaction
+{
+    internal static bool TryApply(EditorProject project, TimelineState before,
+        Func<IEnumerable<string>> selection, Func<bool> mutate,
+        out TimelineState? after, out Exception? error, out bool restored)
+    {
+        var playhead = project.PlayheadSeconds;
+        after = null;
+        error = null;
+        restored = false;
+        try
+        {
+            var changed = mutate();
+            var current = TimelineState.Capture(project, selection());
+            if (changed)
+            {
+                after = current;
+                return true;
+            }
+            if (before.SameClips(current) && before.Selection.SequenceEqual(current.Selection) &&
+                Math.Abs(project.PlayheadSeconds - playhead) <= 1e-7) return false;
+        }
+        catch (Exception ex) { error = ex; }
+        before.Restore(project);
+        project.PlayheadSeconds = playhead;
+        restored = true;
+        return false;
     }
 }
 

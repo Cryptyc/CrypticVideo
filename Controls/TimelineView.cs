@@ -110,6 +110,8 @@ public partial class TimelineView : Control
     public event Action<int, bool>? TrackMuteChanged;
     public event Action<int, bool>? TrackSoloChanged;
     public event Action<int, bool>? TrackLockChanged;
+    public event Action<int, bool>? TrackTargetChanged;
+    public event Action<int, bool>? TrackSyncLockChanged;
     public event Action<TimelineMarker>? MarkerEditRequested;
     public event Action<string, double>? SequenceClipOpened;
     public event Action<string>? EditRejected;
@@ -220,13 +222,12 @@ public partial class TimelineView : Control
                 Label(context, "HIDDEN", 77, y + 14, 9, _playhead);
             // M/S are real hit-tested track controls, not decorative symbols.
             var strip = Project.AudioTracks[i];
-            context.FillRectangle(strip.Mute ? _playhead : _border,
-                new Rect(8, y + 34, 32, 22));
-            context.FillRectangle(strip.Solo ? _greenTop : _border,
-                new Rect(45, y + 34, 32, 22));
-            Label(context, "M", 18, y + 36, 12, strip.Mute ? _header : _text);
-            Label(context, "S", 55, y + 36, 12, strip.Solo ? _header : _text);
-            DrawTrackLock(context, i, y);
+            DrawTrackHeaderButton(context, y, 0, "M", strip.Mute, _playhead);
+            DrawTrackHeaderButton(context, y, 1, "S", strip.Solo, _greenTop);
+            DrawTrackHeaderButton(context, y, 2, Project.LockedTracks[i] ? "X" : "L",
+                Project.LockedTracks[i], _lockActive);
+            DrawTrackHeaderButton(context, y, 3, "T", definition.Targeted, _greenTop);
+            DrawTrackHeaderButton(context, y, 4, "SY", definition.SyncLocked, _greenTop);
         }
 
         using (context.PushClip(new Rect(HeaderWidth, RulerHeight, Math.Max(0, Bounds.Width - HeaderWidth), TrackHeight * TrackCount)))
@@ -234,6 +235,7 @@ public partial class TimelineView : Control
             // One lookup table per redraw, instead of searching the media list for every clip.
             var mediaById = new Dictionary<string, MediaAsset>(StringComparer.Ordinal);
             foreach (var media in Project.Media) mediaById.TryAdd(media.Id, media);
+            var syncOffsets = ProfessionalTrimEditing.SyncOffsets(Project);
             foreach (var clip in Project.Clips)
             {
                 var x = XAt(clip.Start);
@@ -354,7 +356,9 @@ public partial class TimelineView : Control
                                 clip.TimeRemap.SpeedAt(0).ToString("0.#") + "×")
                         : "";
                     var title = label.Length > 24 ? label[..21] + "…" : label;
-                    Label(context, title + speedTag, x + 8, y + 6, 11, Brushes.White);
+                    var syncTag = syncOffsets.TryGetValue(clip.Id, out var offset) ? $"  [{offset:+#;-#}f]" : "";
+                    Label(context, title + speedTag + syncTag, x + 8, y + 6, 11,
+                        syncTag.Length > 0 ? Brushes.Orange : Brushes.White);
                     if (asset is { IsMissing: true })
                         Label(context, "SOURCE OFFLINE", x + 8, y + 31, 10, _waveBright);
                     else if (asset is null && !string.IsNullOrEmpty(clip.MediaId))
@@ -949,27 +953,9 @@ public partial class TimelineView : Control
         if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
         Focus();
         var point = e.GetPosition(this);
-        if (TryHandleLockPress(e, point) ||
+        if (TryHandleTrackHeaderPress(e, point) ||
             TryHandleReviewPress(e, point) || TryHandleMarkerPress(e, point))
             return;
-        if (point.X >= 8 && point.X <= 77 &&
-            point.Y >= RulerHeight &&
-            point.Y < RulerHeight + TrackCount * TrackHeight)
-        {
-            var track = (int)((point.Y - RulerHeight) / TrackHeight);
-            var insideRow = (point.Y - RulerHeight) % TrackHeight;
-            if (insideRow >= 34 && insideRow < 56 &&
-                (point.X <= 40 || point.X >= 45))
-            {
-                if (point.X <= 40)
-                    TrackMuteChanged?.Invoke(track, !Project.AudioTracks[track].Mute);
-                else
-                    TrackSoloChanged?.Invoke(track, !Project.AudioTracks[track].Solo);
-                InvalidateVisual();
-                e.Handled = true;
-                return;
-            }
-        }
         _dragOrigin = point;
         _activeClip = null;
         _draggingKeyframe = null;
@@ -1120,6 +1106,10 @@ public partial class TimelineView : Control
         else if (row >= 0 && position.X < HeaderWidth)
         {
             Add("Select all clips on this track", $"SelectTrack:{row}");
+            Add(Project.Tracks[row].Targeted ? "Remove track edit target" : "Target track for editing",
+                $"ToggleTrackTarget:{row}");
+            Add(Project.Tracks[row].SyncLocked ? "Disable track sync lock" : "Enable track sync lock",
+                $"ToggleTrackSync:{row}");
             Add("Manage tracks…", "ManageTracks");
             Add("Add video track", "AddVideoTrack");
             Add("Add audio track", "AddAudioTrack");
@@ -1175,6 +1165,7 @@ public partial class TimelineView : Control
         var point = e.GetPosition(this);
         if (_gesture == Gesture.None)
         {
+            UpdateTrackHeaderTooltip(point);
             UpdateHoverFeedback(point);
             return;
         }
@@ -1397,6 +1388,7 @@ public partial class TimelineView : Control
                 var from = _gesture == Gesture.TrimStart ?
                     clip.Start - initial.Start : 0;
                 clip.KeepKeyframesInRange(from, from + clip.Duration);
+                clip.KeepCaptionWordsInRange(from, from + clip.Duration);
                 clip.ClampTransitionsToDuration(clip.Duration);
             }
         }

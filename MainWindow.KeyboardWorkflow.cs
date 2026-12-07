@@ -84,7 +84,9 @@ public partial class MainWindow
         var succeeded = false;
         TimelineKeyboardEdit(() =>
         {
-            succeeded = TimelineEditing.RippleDeleteRange(_project, start, end);
+            var tracks = ProfessionalTrimEditing.MarkedRippleTracks(_project, start);
+            if (tracks.Count == 0) return false;
+            succeeded = TimelineEditing.RippleDeleteRange(_project, start, end, tracks);
             if (succeeded)
             {
                 var old = _project.PlayheadSeconds;
@@ -95,7 +97,7 @@ public partial class MainWindow
             }
             return succeeded;
         }, "Ripple deleted the marked range.",
-            "Ripple delete blocked by locked tracks or invalid marked interval.");
+            "Ripple delete blocked: no targeted content, incompatible links, locked tracks or invalid interval.");
         if (succeeded)
         {
             _keyboardMarkIn = null;
@@ -165,7 +167,7 @@ public partial class MainWindow
     private void SelectClipAtPlayheadKeyboard()
     {
         var time = _project.PlayheadSeconds;
-        var clip = _project.Clips.Where(c => c.Start <= time + 1e-7 &&
+        var clip = _project.Clips.Where(c => _project.Tracks[c.TrackIndex].Targeted && c.Start <= time + 1e-7 &&
                 c.Start + c.Duration > time + 1e-7)
             .OrderBy(c => c.TrackIndex).FirstOrDefault();
         if (clip is null)
@@ -215,7 +217,7 @@ public partial class MainWindow
                     start ? clipStart : _project.PlayheadSeconds,
                     0, _project.ActiveSequence.DurationSeconds);
             return changed;
-        }, "Ripple trimmed to playhead across all tracks.",
+        }, "Ripple trimmed to playhead on the edit and sync-locked tracks.",
             "Place playhead inside selected clip; all affected tracks must be unlocked.");
         if (changed)
         {
@@ -387,6 +389,7 @@ public partial class MainWindow
     {
         switch (command)
         {
+            case "ProfessionalTrim": ProfessionalTrim_Click(null, new RoutedEventArgs()); break;
             case "StepFiveBack": StepKeyboardFrames(-5); break;
             case "StepFiveForward": StepKeyboardFrames(5); break;
             case "StepSecondBack": StepKeyboardFrames(-_project.SequenceSettings.FrameRate.TimecodeBase); break;
