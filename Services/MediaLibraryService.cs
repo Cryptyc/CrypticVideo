@@ -309,7 +309,7 @@ internal static class MediaLibraryService
     public static double RequiredSourceEnd(EditorProject project, MediaAsset asset)
     {
         var end = project.Sequences.SelectMany(s => s.Clips)
-            .Where(c => c.MediaId == asset.Id)
+            .Where(c => c.MediaId == asset.Id && !asset.IsStillImage)
             .Select(c => c.SourceRange().Maximum).DefaultIfEmpty(0).Max();
         end = Math.Max(end, asset.SourceSettings.RequiredEnd);
         if (project.Sequences.Any(s => s.MulticamGroups.Any(g =>

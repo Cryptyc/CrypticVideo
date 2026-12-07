@@ -11,11 +11,8 @@ namespace CrypticVideo;
 
 public partial class MainWindow
 {
-    private void SourceAnnotationsChanged()
-    {
-        MarkDocumentDirty();
-        RefreshMediaBin();
-    }
+    private void SourceAnnotationsChanged(MediaAsset asset, SourceMediaSettings next) =>
+        CommitSourceSettings(asset, next, "Source annotation edit");
 
     private async Task OpenSourceWorkflowAsync()
     {
@@ -169,20 +166,8 @@ public partial class MainWindow
             if (!SourceMediaSettings.IsValid(next, asset.DurationSeconds, asset.HasVideo,
                     asset.HasAudio, asset.AudioChannelLayout))
             { feedback.Text = "Check correction ranges and audio mapping."; return; }
-            PausePlayback();
             var audioChanged = !SourceProcessingService.SameAudioProcessing(asset.SourceSettings, next);
-            if (audioChanged)
-            {
-                _dialogueAnalysisCancellation?.Cancel();
-                CommitEdit();
-                foreach (var clip in project.Sequences.SelectMany(s => s.Clips).Where(c => c.MediaId == asset.Id))
-                    if (SourceProcessingService.HasSampledAnalysis(clip.DialogueCleanup))
-                        clip.DialogueCleanup = SourceProcessingService.ClearSampledAnalysis(clip.DialogueCleanup);
-            }
-            asset.SourceSettings = next;
-            _stillCache.Clear();
-            MarkDirty();
-            QueueStillPreview();
+            CommitSourceSettings(asset, next, "Source processing edit");
             SetStatus(audioChanged
                 ? "Source settings applied. Sampled dialogue noise profiles and loudness matches were cleared; analyse again."
                 : "Source settings applied to all timeline instances.");
@@ -287,54 +272,17 @@ public partial class MainWindow
             string? Problem()
             {
                 if (!stamp.Matches(replacement.FilePath)) return "Replacement changed since inspection; choose it again.";
-                // Conservative: require the entire original source span, not just
-                // the active sequence, so prior trims and undo snapshots remain valid.
-                if (!MediaLibraryService.IsSuitableReplacement(asset, replacement, asset.DurationSeconds) ||
-                    replacement.DurationSeconds < asset.DurationSeconds ||
-                    replacement.RotationDegrees != asset.RotationDegrees)
-                    return "Replacement must retain compatible streams, dimensions, frame rate, rotation and the full original duration.";
-                if (project.Media.Any(m => m.Id != asset.Id &&
-                    string.Equals(m.FilePath, replacement.FilePath, StringComparison.OrdinalIgnoreCase)))
-                    return "That file already belongs to another media ID.";
-                if (project.Sequences.Any(s => s.MulticamGroups.Any(g =>
-                    g.AudioMediaId == asset.Id || g.Angles.Any(a => a.MediaId == asset.Id))))
-                    return "Multicam replacements require explicit angle re-conform.";
-                if (project.Sequences.Any(s => s.Clips.Any(c => c.MediaId == asset.Id &&
-                    (c.Stabilization.Enabled || c.Masks.Count > 0 ||
-                     c.DialogueCleanup.NoiseBands is not null || Math.Abs(c.DialogueCleanup.LoudnessMatchGainDb) > 1e-6))))
-                    return "Remove source-dependent stabilization, masks and sampled dialogue analysis before replacement.";
-                if (project.Sequences.Any(s => s.Clips.Any(c => c.MediaId == asset.Id &&
-                    (c.TrackIndex < 0 || c.TrackIndex >= s.Tracks.Count || c.TrackIndex >= s.LockedTracks.Length || s.LockedTracks[c.TrackIndex]))))
-                    return "Unlock all affected tracks before replacement.";
-                return null;
+                return SourceReplacementPolicy.Problem(project, asset, replacement);
             }
             if (Problem() is { } problem) throw new InvalidOperationException(problem);
             var answer = await AskAsync("Replace source media",
                 "Every instance of this asset will use the new file, keeping edits and source annotations. " +
-                "The source file is not modified. This project-level operation is not timeline-undoable and clears timeline undo/redo histories.",
+                "The source file is not modified. Undo/redo source edits from the Edit menu. Only incompatible timeline history or clipboard entries are removed.",
                 "Replace", "Cancel");
             if (answer != "Replace" || !ReferenceEquals(project, _project) || !project.Media.Contains(asset)) return;
             if (Problem() is { } changed) throw new InvalidOperationException(changed);
-            PausePlayback();
-            CommitEdit();
-            _maskTrackingCancellation?.Cancel();
-            _stabilizationCancellation?.Cancel();
-            _dialogueAnalysisCancellation?.Cancel();
-            var index = project.Media.IndexOf(asset);
             var updated = MediaLibraryService.WithRelinkedFile(asset, replacement);
-            project.Media[index] = updated;
-            // History snapshots may contain source-dependent analysis. Do not
-            // allow an undo into tracking data for a different physical file.
-            _editHistory.Clear();
-            _sequenceHistories.Clear();
-            _clipClipboard = Array.Empty<TimelineClipState>();
-            _timelineMediaCache.Clear();
-            _stillCache.Clear();
-            _sourceWindow?.Refresh(updated);
-            if (_mediaList is not null) _mediaList.SelectedItem = updated;
-            MarkDirty();
-            QueueStillPreview();
-            SetStatus("Replaced source for all instances: " + updated.Name);
+            CommitSourceReplacement(asset, updated, stamp);
         }
         catch (Exception ex)
         {

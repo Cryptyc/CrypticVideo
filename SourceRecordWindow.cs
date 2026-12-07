@@ -20,7 +20,7 @@ namespace CrypticVideo;
 internal sealed class SourceRecordWindow : Window
 {
     private readonly Func<EditorProject> _project;
-    private readonly Action _annotationsChanged;
+    private readonly Action<MediaAsset, SourceMediaSettings> _annotationsChanged;
     private readonly ComboBox _sourceMarkers = new();
     private readonly ComboBox _subclips = new();
     private readonly TextBox _annotationName = new() { Watermark = "Marker or subclip name", MaxLength = 128 };
@@ -71,7 +71,7 @@ internal sealed class SourceRecordWindow : Window
     internal SourceRecordWindow(Func<EditorProject> project,
         Action<MediaAsset, int, TimelineWorkflowEditing.Placement,
             TimelineWorkflowEditing.PlacementMode> place,
-        MediaAsset? initial, Action annotationsChanged)
+        MediaAsset? initial, Action<MediaAsset, SourceMediaSettings> annotationsChanged)
     {
         _project = project; _place = place; _annotationsChanged = annotationsChanged;
         Title = "Source / Record — CrypticVideo";
@@ -405,8 +405,7 @@ internal sealed class SourceRecordWindow : Window
             _feedback.Text = "Invalid range, name or annotation limit. Ranges must be within the source.";
             return;
         }
-        media.SourceSettings = settings;
-        _annotationsChanged();
+        _annotationsChanged(media, settings);
         RefreshAnnotations();
         _feedback.Text = delete ? "Source annotation deleted." : "Source annotation saved with the project.";
     }

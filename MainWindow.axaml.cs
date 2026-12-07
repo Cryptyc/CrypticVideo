@@ -398,7 +398,15 @@ public partial class MainWindow : Window
     private void ProjectMediaChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
         if (e.Action is NotifyCollectionChangedAction.Replace or NotifyCollectionChangedAction.Remove or NotifyCollectionChangedAction.Reset)
+        {
             _dialogueAnalysisCancellation?.Cancel();
+            if (!_applyingSourceReplacement)
+            {
+                if (e.Action == NotifyCollectionChangedAction.Reset) _sourceHistory.Clear();
+                else if (e.OldItems is not null)
+                    foreach (var old in e.OldItems.OfType<MediaAsset>()) _sourceHistory.ForgetAsset(old.Id);
+            }
+        }
         RefreshMediaBin();
         _sourceWindow?.RefreshMediaSources();
         Timeline.Refresh();
@@ -661,6 +669,7 @@ public partial class MainWindow : Window
         _pendingEdit = null;
         _editHistory.Clear();
         _sequenceHistories.Clear();
+        _sourceHistory.Clear();
         _editHistory = new TimelineEditHistory();
         _clipClipboard = Array.Empty<TimelineClipState>();
         _loadingProject = true;

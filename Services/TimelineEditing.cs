@@ -601,6 +601,10 @@ internal sealed class TimelineEditHistory
         _redo.Clear();
     }
 
+    public int PruneForSource(MediaAsset replacement) =>
+        _undo.RemoveAll(s => !SourceReplacementPolicy.StateCompatible(s, replacement)) +
+        _redo.RemoveAll(s => !SourceReplacementPolicy.StateCompatible(s, replacement));
+
     public bool Record(TimelineState before, TimelineState after)
     {
         if (before.SameClips(after)) return false;

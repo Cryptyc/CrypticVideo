@@ -1,0 +1,107 @@
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+internal sealed record SourceCleanupChange(string SequenceId, string ClipId,
+    DialogueCleanupSettings Before, DialogueCleanupSettings After);
+
+internal sealed record SourceEdit(MediaAsset BeforeAsset, MediaAsset AfterAsset,
+    SourceMediaSettings BeforeSettings, SourceMediaSettings AfterSettings,
+    string Label, IReadOnlyList<SourceCleanupChange> Cleanup,
+    MediaSourceFileStamp? BeforeStamp = null, MediaSourceFileStamp? AfterStamp = null)
+{
+    public bool IsReplacement => !ReferenceEquals(BeforeAsset, AfterAsset);
+    public string AssetId => BeforeAsset.Id;
+}
+
+/// <summary>Project-scoped source edits are independent of sequence-local
+/// timeline histories. An external relink/removal invalidates only that asset's
+/// entries. Failed replays leave both stacks unchanged.</summary>
+internal sealed class SourceEditHistory
+{
+    private readonly List<SourceEdit> _undo = new();
+    private readonly List<SourceEdit> _redo = new();
+    private const int MaxSteps = 100;
+
+    public void Record(SourceEdit edit)
+    {
+        _undo.Add(edit);
+        if (_undo.Count > MaxSteps) _undo.RemoveAt(0);
+        _redo.Clear();
+    }
+
+    public SourceEdit? Peek(bool redo) => (redo ? _redo : _undo).LastOrDefault();
+
+    public void Complete(bool redo, SourceEdit edit)
+    {
+        var from = redo ? _redo : _undo;
+        var to = redo ? _undo : _redo;
+        if (!ReferenceEquals(from.LastOrDefault(), edit))
+            throw new InvalidOperationException("Source edit history changed.");
+        from.RemoveAt(from.Count - 1);
+        to.Add(edit);
+        if (to.Count > MaxSteps) to.RemoveAt(0);
+    }
+
+    public void ForgetAsset(string id)
+    {
+        _undo.RemoveAll(e => e.AssetId == id);
+        _redo.RemoveAll(e => e.AssetId == id);
+    }
+
+    public void Clear() { _undo.Clear(); _redo.Clear(); }
+
+    public static bool SameSettings(SourceMediaSettings a, SourceMediaSettings b) =>
+        a.Correction == b.Correction && a.AudioMapping == b.AudioMapping &&
+        a.MarkerList.SequenceEqual(b.MarkerList) && a.SubclipList.SequenceEqual(b.SubclipList) &&
+        a.EffectList.SequenceEqual(b.EffectList);
+}
+
+/// <summary>Never restore ranges or source-dependent analysis from an old
+/// physical file onto a different replacement. Static masks are geometry,
+/// not sampled motion, and are safe to retain.</summary>
+internal static class SourceReplacementPolicy
+{
+    public static bool HasSourceDependentAnalysis(TimelineClip clip) =>
+        clip.Stabilization.Enabled || clip.Masks.Any(m => m.Track is { Count: > 0 }) ||
+        SourceProcessingService.HasSampledAnalysis(clip.DialogueCleanup);
+
+    public static bool ClipCompatible(TimelineClip clip, MediaAsset replacement) =>
+        clip.MediaId != replacement.Id ||
+        (!HasSourceDependentAnalysis(clip) &&
+         (replacement.IsStillImage || (clip.SourceRange().Minimum >= -.02 &&
+            clip.SourceRange().Maximum <= replacement.DurationSeconds + .05)) &&
+         (clip.IsAudio ? replacement.HasAudio : replacement.HasVideo) &&
+         string.IsNullOrEmpty(clip.MulticamGroupId));
+
+    public static bool SnapshotCompatible(TimelineClipState state, MediaAsset replacement) =>
+        state.MediaId != replacement.Id || ClipCompatible(state.Restore(), replacement);
+
+    public static bool StateCompatible(TimelineState state, MediaAsset replacement) =>
+        !state.MulticamGroups.Any(g => g.AudioMediaId == replacement.Id ||
+            g.Angles.Any(a => a.MediaId == replacement.Id)) &&
+        state.Clips.All(c => SnapshotCompatible(c, replacement));
+
+    public static string? Problem(EditorProject project, MediaAsset current, MediaAsset candidate)
+    {
+        var required = MediaLibraryService.RequiredSourceEnd(project, current);
+        if (!MediaLibraryService.IsSuitableReplacement(current, candidate, required) ||
+            candidate.RotationDegrees != current.RotationDegrees)
+            return "Replacement must retain compatible streams, dimensions, frame rate, rotation and all used source ranges.";
+        if (MediaLibraryService.HasConflictingPath(project, current, candidate.FilePath))
+            return "That file already belongs to another media ID.";
+        if (project.Sequences.Any(s => s.MulticamGroups.Any(g =>
+            g.AudioMediaId == current.Id || g.Angles.Any(a => a.MediaId == current.Id))))
+            return "Multicam replacements require explicit angle re-conform.";
+        foreach (var sequence in project.Sequences)
+        foreach (var clip in sequence.Clips.Where(c => c.MediaId == current.Id))
+        {
+            if (HasSourceDependentAnalysis(clip))
+                return "Remove source-dependent stabilization, tracked masks and sampled dialogue analysis before replacement.";
+            if (clip.TrackIndex < 0 || clip.TrackIndex >= sequence.Tracks.Count ||
+                clip.TrackIndex >= sequence.LockedTracks.Length || sequence.LockedTracks[clip.TrackIndex])
+                return "Unlock all affected tracks before replacement.";
+        }
+        return null;
+    }
+}
