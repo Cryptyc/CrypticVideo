@@ -83,7 +83,7 @@ cbuffer Params : register(b0) {
     float4 MaskControl;     // mask feather, reserved
     float4 AdvancedColour;  // temperature, tint, vibrance, reserved
     float4 SpatialEffects;  // preset blur, sharpen, grayscale, sepia
-    float4 Additional;      // reserved
+    float4 Additional;      // viewer-only monitor mode, SDR threshold; final active stage
     float4 Operation;       // 0 media / 1 adjustment, polygon count
     float4 Polygon[8];     // 16 vertices (x,y pairs)
     float4 Effects[4];     // kind, animated amount, reserved
@@ -269,6 +269,30 @@ float3 SpatialSample(float2 uv,float radius,float sharpen,bool adjustment) {
         (center.rgb-blur)*sharpen);
     return blur;
 }
+// Display-referred Rec.709 monitoring overlays. Additional is populated
+// only on the FINAL ACTIVE stage by C#, so effects, compositing and export
+// parity stay unchanged. BGRA8 cannot represent raw HDR luminance in nits;
+// false colour and zebra operate on the actual tone-mapped SDR output.
+float3 MonitorSignal(float3 rgb,float2 uv) {
+    int mode=(int)Additional.x;
+    if(mode==0)return rgb;
+    float y=dot(saturate(rgb),float3(.2126,.7152,.0722));
+    if(mode==1) {
+        float stripes=frac((uv.x*1920+uv.y*1080)/16.0);
+        return y>=Additional.y && stripes<.5
+            ? lerp(rgb,float3(1.0,.72,.05),.85) : rgb;
+    }
+    if(mode==2) {
+        if(y<.08)return float3(.28,.06,.46);
+        if(y<.20)return float3(.08,.16,.82);
+        if(y<.40)return float3(.06,.70,.85);
+        if(y<.60)return float3(.11,.77,.29);
+        if(y<.80)return float3(.82,.79,.13);
+        if(y<.92)return float3(1.0,.48,.08);
+        return float3(.98,.13,.19);
+    }
+    return rgb;
+}
 float4 PSMain(VSOut i) : SV_TARGET {
     float2 uv=i.uv;
     float4 base=BaseImage.Sample(LinearSampler,uv);
@@ -283,7 +307,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float2 sourceUV=float2(c*offset.x+s*offset.y,
         -s*offset.x+c*offset.y)/zoom+.5;
     if(!adjust&&(any(sourceUV<0)||any(sourceUV>1)))
-        return base;
+        return float4(MonitorSignal(base.rgb,uv),base.a);
 
     float4 image=adjust?base:LayerImage.Sample(LinearSampler,sourceUV);
     float blur=SpatialEffects.x;
@@ -297,14 +321,15 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float weight=saturate(Grade.x)*MaskCoverage(adjust?uv:sourceUV)
         *TransitionCoverage(uv);
     if(adjust)
-        return float4(lerp(base.rgb,rgb,weight),base.a);
+        return float4(MonitorSignal(lerp(base.rgb,rgb,weight),uv),base.a);
 
     weight*=image.a; // preserve transparent Skia motion graphic alpha
     float3 mixed=Blend(base.rgb,rgb,(int)Grade2.y);
     float resultAlpha=weight+base.a*(1-weight);
     float3 combined=(mixed*weight+base.rgb*base.a*(1-weight))/
         max(.000001,resultAlpha);
-    return float4(saturate(combined),saturate(resultAlpha));
+    return float4(MonitorSignal(saturate(combined),uv),
+        saturate(resultAlpha));
 }
 )HLSL";
 
