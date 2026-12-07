@@ -120,7 +120,37 @@ Check("native GPU scheduler coalesces duplicate audio deadlines and drops stale 
             PreviewSchedulingPolicy.ObsoleteGpuDeadline(frame, frame + 3) &&
             !PreviewSchedulingPolicy.ObsoleteGpuDeadline(frame + 1, frame),
             "GPU presentation accepted excessively late or future audio frames");
+        Expect(PreviewSchedulingPolicy.DiscardLateGpuFrame(
+                   frame, frame + 4, recentlyPresented: true) &&
+               !PreviewSchedulingPolicy.DiscardLateGpuFrame(
+                   frame, frame + 4, recentlyPresented: false),
+            "late-frame admission starved GPU output after a presentation gap");
     }
+});
+
+Check("background cache suspension never discards completed render data", () =>
+{
+    using var cache = new BackgroundPreviewCache(enabled: false);
+    cache.SetForegroundDemand(interactiveSeek: true,
+        gpuFirstPlayback: false);
+    Expect(cache.RenderingSuspended,
+        "foreground seek did not suspend low-priority FFV1 rendering");
+    cache.SetPlaybackPressure(true);
+    cache.SetForegroundDemand(interactiveSeek: false,
+        gpuFirstPlayback: false);
+    Expect(cache.RenderingSuspended,
+        "cache resumed despite sustained missed playback deadlines");
+    cache.SetPlaybackPressure(false);
+    Expect(!cache.RenderingSuspended,
+        "cache stayed paused after seek and playback pressure recovered");
+    cache.SetForegroundDemand(interactiveSeek: false,
+        gpuFirstPlayback: true);
+    Expect(cache.RenderingSuspended,
+        "GPU-first playback competed with FFV1 cache background work");
+    cache.SetForegroundDemand(interactiveSeek: false,
+        gpuFirstPlayback: false);
+    Expect(!cache.RenderingSuspended,
+        "cache failed to resume after GPU-first playback ended");
 });
 
 Check("scrub decoder windows are bounded, rational and direction-aware", () =>
