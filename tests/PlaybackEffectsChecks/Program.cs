@@ -34,6 +34,95 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("smart preview cache prioritizes current tile and scrub direction", () =>
+{
+    var forward = PreviewSchedulingPolicy.CachePriority(
+        8, 20, new PreviewSchedulingPolicy.CacheHints(
+            Direction: 1, Playing: true));
+    var reverse = PreviewSchedulingPolicy.CachePriority(
+        8, 20, new PreviewSchedulingPolicy.CacheHints(
+            Direction: -1, Playing: true));
+    Expect(forward[0] == 8 && forward[1] == 9 &&
+        forward.Contains(13) && !forward.Contains(6),
+        "forward playback did not prioritize ahead of the playhead");
+    Expect(reverse[0] == 8 && reverse[1] == 7 &&
+        reverse.Contains(3) && !reverse.Contains(10),
+        "reverse playback still planned forward-heavy tiles");
+
+    var stationary = PreviewSchedulingPolicy.CachePriority(
+        8, 20, new PreviewSchedulingPolicy.CacheHints(
+            Direction: -1, Playing: false));
+    Expect(stationary.Contains(7) && stationary.Contains(9) &&
+        stationary.Distinct().Count() == stationary.Count,
+        "stationary edit cache omitted neighbours or duplicated a tile");
+    var pressure = PreviewSchedulingPolicy.CachePriority(
+        8, 20, new PreviewSchedulingPolicy.CacheHints(
+            Direction: 1, Playing: true, HighMemoryPressure: true));
+    Expect(pressure.Count == 3 && pressure[0] == 8,
+        "memory pressure retained excessive cache generation targets");
+    var first = PreviewSchedulingPolicy.CachePriority(
+        0, 20, new PreviewSchedulingPolicy.CacheHints());
+    var last = PreviewSchedulingPolicy.CachePriority(
+        19, 20, new PreviewSchedulingPolicy.CacheHints());
+    Expect(first.All(x => x >= 0 && x < 20) &&
+        last.All(x => x >= 0 && x < 20),
+        "cache schedule planned out-of-sequence segment");
+    Expect(!PreviewSchedulingPolicy.PreemptCacheTile(7, 8) &&
+        PreviewSchedulingPolicy.PreemptCacheTile(7, 11),
+        "cache job preemption thrashes on adjacent playhead movements");
+    foreach (var count in new[] { 1, 2, 5, 50 })
+        for (var center = 0; center < count; center++)
+        {
+            var indices = PreviewSchedulingPolicy.CachePriority(center,
+                count, new PreviewSchedulingPolicy.CacheHints(-1, true));
+            Expect(indices[0] == center &&
+                indices.All(i => i >= 0 && i < count) &&
+                indices.Distinct().Count() == indices.Count,
+                "cache priority contains invalid or duplicate tiles");
+        }
+});
+
+Check("preview pressure throttles only after sustained misses and recovers", () =>
+{
+    var pressure = new PreviewRenderPressure();
+    Expect(!pressure.Observe(90, 10, 45),
+        "one uneven interval incorrectly suspended background rendering");
+    Expect(pressure.Observe(80, 20, 120) &&
+        pressure.SlowWindows == 2,
+        "sustained playback drops failed to throttle FFV1 background work");
+    Expect(pressure.Observe(100, 0, 0) &&
+        pressure.Observe(100, 0, 0),
+        "throttle recovered before stable playback");
+    Expect(!pressure.Observe(100, 0, 0),
+        "cache was never re-enabled after three healthy intervals");
+    pressure.Reset();
+    Expect(!pressure.ThrottleCache && pressure.SlowWindows == 0 &&
+        !pressure.Observe(0, 0, 120),
+        "empty telemetry or new playback generation inherited stale throttling");
+});
+
+Check("native GPU scheduler coalesces duplicate audio deadlines and drops stale output", () =>
+{
+    foreach (var rate in new[] { SequenceFrameRate.Fps24,
+                 SequenceFrameRate.Fps29_97, SequenceFrameRate.Fps30,
+                 SequenceFrameRate.Fps59_94, SequenceFrameRate.Fps60 })
+    {
+        var frame = 241;
+        var time = SequenceTimecode.SecondsAt(frame, rate);
+        Expect(PreviewSchedulingPolicy.GpuFrame(time, rate) == frame,
+            "GPU deadline roundtrip drifted for an exact rational timebase");
+        Expect(PreviewSchedulingPolicy.DuplicateGpuDeadline(
+            frame, frame, samePlan: true) &&
+            !PreviewSchedulingPolicy.DuplicateGpuDeadline(
+                frame, frame, samePlan: false),
+            "native duplicated new plan frames or rendered redundant callbacks");
+        Expect(!PreviewSchedulingPolicy.ObsoleteGpuDeadline(frame, frame + 2) &&
+            PreviewSchedulingPolicy.ObsoleteGpuDeadline(frame, frame + 3) &&
+            !PreviewSchedulingPolicy.ObsoleteGpuDeadline(frame + 1, frame),
+            "GPU presentation accepted excessively late or future audio frames");
+    }
+});
+
 Check("scrub decoder windows are bounded, rational and direction-aware", () =>
 {
     var forward = ScrubDecoderSession.Plan(100, 99, 999, 24, false);
