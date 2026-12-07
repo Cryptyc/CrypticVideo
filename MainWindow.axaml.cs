@@ -285,6 +285,7 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _closing = true;
+            _matchFrameCancel?.Cancel();
             _ = CleanupVstAudioPreviewAsync();
             _autosaveTimer.Stop();
             _effectHistoryTimer.Stop();
@@ -933,10 +934,15 @@ public partial class MainWindow : Window
     private void CommitEdit()
     {
         if (_pendingEdit is null) return;
-        _effectHistoryTimer.Stop();
         var original = _pendingEdit;
-        _pendingEdit = null;
         var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
+        PublishTimelineEdit(original, current);
+    }
+
+    private void PublishTimelineEdit(TimelineState original, TimelineState current)
+    {
+        _effectHistoryTimer.Stop();
+        _pendingEdit = null;
         if (_editHistory.Record(original, current)) MarkDirty();
         if (!original.Tracks.SequenceEqual(current.Tracks) ||
             !original.LockedTracks.SequenceEqual(current.LockedTracks)) _sourceWindow?.RefreshTracks();
@@ -997,28 +1003,28 @@ public partial class MainWindow : Window
         { error = "Editor is busy."; return false; }
         BeginEdit();
         if (_pendingEdit is not { } before) { error = "Editor is busy."; return false; }
-        var playhead = _project.PlayheadSeconds;
         var primary = Timeline.SelectedClipId;
-        bool changed;
+        bool changed, restored;
+        TimelineState? after;
+        Exception? failure;
         _replayingEdit = true;
-        try { changed = apply(); }
-        catch (Exception ex)
+        try
         {
-            error = ex.Message;
-            DiagnosticsLog.Write("Timeline edit rolled back", ex);
-            changed = false;
+            changed = TimelineEditTransaction.TryApply(_project, before,
+                () => Timeline.SelectedClipIds, apply, out after, out failure, out restored);
+            if (restored) Timeline.SelectClips(before.Selection, primary);
         }
         finally { _replayingEdit = false; }
         if (!changed)
         {
             _pendingEdit = null;
-            var after = TimelineState.Capture(_project, Timeline.SelectedClipIds);
-            if (!before.SameClips(after) || !before.Selection.SequenceEqual(after.Selection) ||
-                Math.Abs(_project.PlayheadSeconds - playhead) > 1e-7)
+            if (failure is not null)
             {
-                RestoreTimelineState(before, restoreSelection: true);
-                Timeline.SelectClips(before.Selection, primary);
-                _project.PlayheadSeconds = playhead;
+                error = failure.Message;
+                DiagnosticsLog.Write("Timeline edit rolled back", failure);
+            }
+            if (restored)
+            {
                 RefreshClipViews();
                 RefreshReviewWorkspace();
                 _sourceWindow?.RefreshTracks();
@@ -1027,7 +1033,7 @@ public partial class MainWindow : Window
             }
             return false;
         }
-        CommitEdit();
+        PublishTimelineEdit(before, after!);
         RefreshClipViews();
         RefreshReviewWorkspace();
         _stillCache.Clear();

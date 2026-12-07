@@ -114,7 +114,8 @@ public partial class MainWindow
             });
             if (_closing || serial != _matchFrameSerial || !ReferenceEquals(project, _project) ||
                 sequence != project.ActiveSequenceId || Math.Abs(at - project.PlayheadSeconds) > 1e-7 ||
-                !project.Clips.Contains(clip) || !ReferenceEquals(media, ProfessionalTrimEditing.Source(project, clip)) ||
+                !ProfessionalTrimEditing.MatchCandidates(project, clip.Id).Contains(clip) ||
+                !ReferenceEquals(media, ProfessionalTrimEditing.Source(project, clip)) ||
                 Math.Abs(time - ProfessionalTrimEditing.SourceTime(project, clip, at - clip.Start)) > 1e-7) return;
             if (frame is null) { SetStatus("Match Frame: video timestamp unavailable."); return; }
             SourceRecord_Click(sender, e);

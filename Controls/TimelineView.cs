@@ -1106,6 +1106,10 @@ public partial class TimelineView : Control
         else if (row >= 0 && position.X < HeaderWidth)
         {
             Add("Select all clips on this track", $"SelectTrack:{row}");
+            Add(Project.Tracks[row].Targeted ? "Remove track edit target" : "Target track for editing",
+                $"ToggleTrackTarget:{row}");
+            Add(Project.Tracks[row].SyncLocked ? "Disable track sync lock" : "Enable track sync lock",
+                $"ToggleTrackSync:{row}");
             Add("Manage tracks…", "ManageTracks");
             Add("Add video track", "AddVideoTrack");
             Add("Add audio track", "AddAudioTrack");

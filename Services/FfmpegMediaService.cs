@@ -546,6 +546,12 @@ internal static class FfmpegMediaService
                         NumberStyles.Float, CultureInfo.InvariantCulture, out var pts)
                         ? pts - origin : double.NaN)
                     .Where(t => double.IsFinite(t) && t >= -1e-6).OrderBy(t => t).ToArray();
+                if (TrimSourceFrameCache.CanStream(media, desired, out var grid))
+                {
+                    var aligned = times.Where(t => TrimSourceFrameCache.MatchesGrid(t, grid, media.FramesPerSecond))
+                        .OrderBy(t => Math.Abs(t - desired)).DefaultIfEmpty(double.NaN).First();
+                    if (double.IsFinite(aligned)) return Math.Max(0, aligned);
+                }
                 var preceding = times.Where(t => t <= target + 1e-6).DefaultIfEmpty(double.NaN).Max();
                 if (double.IsFinite(preceding)) return Math.Max(0, preceding);
                 if (target < .01 && times.Length > 0) return Math.Max(0, times[0]);

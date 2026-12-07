@@ -25,6 +25,20 @@ public partial class MainWindow
 
     private void TimelineContextCommand(string command)
     {
+        if (command.StartsWith("ToggleTrackTarget:", StringComparison.Ordinal) &&
+            int.TryParse(command["ToggleTrackTarget:".Length..], out var targetRow))
+        {
+            if (_project.TrackExists(targetRow))
+                ChangeProfessionalTrackPolicy(targetRow, target: !_project.Tracks[targetRow].Targeted);
+            return;
+        }
+        if (command.StartsWith("ToggleTrackSync:", StringComparison.Ordinal) &&
+            int.TryParse(command["ToggleTrackSync:".Length..], out var syncRow))
+        {
+            if (_project.TrackExists(syncRow))
+                ChangeProfessionalTrackPolicy(syncRow, sync: !_project.Tracks[syncRow].SyncLocked);
+            return;
+        }
         if (command.StartsWith("SelectTrack:", StringComparison.Ordinal) &&
             int.TryParse(command["SelectTrack:".Length..], out var track))
         {

@@ -32,6 +32,9 @@ internal sealed class TrimSourceFrameCache : IDisposable
     private readonly HashSet<SourceKey> _failedPipes = new();
     private long _access;
     private bool _disposed;
+    internal int VerifiedStreamFrames { get; private set; }
+    internal int ReusedWindows { get; private set; }
+    internal int OpenWindowCount => _pipes.Count;
 
     internal static bool CanStream(MediaAsset media, double seconds, out long frame)
     {
@@ -161,7 +164,11 @@ internal sealed class TrimSourceFrameCache : IDisposable
                     pipe = OpenPipe(source, Math.Max(0, (target - .25) / fps), fps, target, WindowFrames);
                     _pipes.Add(pipe);
                 }
-                else RendererProfiler.Observe("Trim monitor decoder reused", 1);
+                else
+                {
+                    ReusedWindows++;
+                    RendererProfiler.Observe("Trim monitor decoder reused", 1);
+                }
 
                 DecodedSourceFrame? frame = null;
                 while (pipe.Next <= target)
@@ -171,6 +178,7 @@ internal sealed class TrimSourceFrameCache : IDisposable
                         throw new InvalidDataException("Decoded PTS does not match the expected CFR frame.");
                     token.ThrowIfCancellationRequested();
                     Store(Key(source, pipe.Next / fps), frame);
+                    VerifiedStreamFrames++;
                     pipe.Next++;
                 }
                 pipe.Used = ++_access;

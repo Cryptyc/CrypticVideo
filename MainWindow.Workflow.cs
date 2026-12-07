@@ -110,14 +110,12 @@ public partial class MainWindow
             SetStatus("Move the playhead into an empty gap before removing it.");
             return;
         }
-        BeginEdit();
-        if (!TimelineWorkflowEditing.RemoveGap(_project, gap))
+        PausePlayback();
+        if (!TryTimelineEdit(() => TimelineWorkflowEditing.RemoveGap(_project, gap), out var error))
         {
-            CommitEdit();
-            SetStatus("Unlock all tracks before removing a sequence-wide gap.");
+            SetStatus(error ?? "Unlock all tracks before removing a sequence-wide gap.");
             return;
         }
-        CommitEdit();
         SeekTo(gap.Start);
         SetStatus($"Removed {gap.Duration:0.###}s of empty sequence time.");
     }
@@ -133,12 +131,17 @@ public partial class MainWindow
         {
             SetStatus("There are no empty timeline gaps."); return;
         }
-        BeginEdit();
-        // Closing from right to left preserves the original gap coordinates,
-        // and records the whole operation as a single undo step.
-        foreach (var gap in gaps.Reverse())
-            TimelineWorkflowEditing.RemoveGap(_project, gap);
-        CommitEdit();
+        PausePlayback();
+        if (!TryTimelineEdit(() =>
+        {
+            foreach (var gap in gaps.Reverse())
+                if (!TimelineWorkflowEditing.RemoveGap(_project, gap)) return false;
+            return true;
+        }, out var error))
+        {
+            SetStatus(error ?? "Could not close all gaps.");
+            return;
+        }
         SeekTo(Math.Min(_project.PlayheadSeconds, _project.ActiveSequence.DurationSeconds));
         SetStatus($"Closed {gaps.Count} empty interval(s) in one undoable edit.");
     }
@@ -266,21 +269,19 @@ public partial class MainWindow
             {
                 feedback.Text = "Use seconds or hh:mm:ss.fff timestamps."; return;
             }
-            try
+            PausePlayback();
+            if (!TryTimelineEdit(() =>
             {
-                BeginEdit();
                 TimelineWorkflowEditing.Trim(_project, target.Id, from, to);
-                CommitEdit();
-                PausePlayback(); QueueStillPreview();
-                Timeline.Refresh();
-                dialog.Close();
-                SetStatus("Applied frame-aligned precise trim.");
-            }
-            catch (Exception ex)
+                return true;
+            }, out var error))
             {
-                CommitEdit();
-                feedback.Text = ex.Message;
+                feedback.Text = error ?? "Trim rejected.";
+                return;
             }
+            QueueStillPreview();
+            dialog.Close();
+            SetStatus("Applied frame-aligned precise trim.");
         };
         panel.Children.Add(apply);
         dialog.Content = panel;

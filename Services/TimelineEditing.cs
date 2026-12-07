@@ -553,6 +553,38 @@ internal sealed class TimelineState
     }
 }
 
+/// <summary>Shared mutation/rollback policy. The host suppresses UI callbacks
+/// while this runs, and publishes history only after successful capture.</summary>
+internal static class TimelineEditTransaction
+{
+    internal static bool TryApply(EditorProject project, TimelineState before,
+        Func<IEnumerable<string>> selection, Func<bool> mutate,
+        out TimelineState? after, out Exception? error, out bool restored)
+    {
+        var playhead = project.PlayheadSeconds;
+        after = null;
+        error = null;
+        restored = false;
+        try
+        {
+            var changed = mutate();
+            var current = TimelineState.Capture(project, selection());
+            if (changed)
+            {
+                after = current;
+                return true;
+            }
+            if (before.SameClips(current) && before.Selection.SequenceEqual(current.Selection) &&
+                Math.Abs(project.PlayheadSeconds - playhead) <= 1e-7) return false;
+        }
+        catch (Exception ex) { error = ex; }
+        before.Restore(project);
+        project.PlayheadSeconds = playhead;
+        restored = true;
+        return false;
+    }
+}
+
 /// <summary>Bounded one-step-per-edit undo/redo stack.</summary>
 internal sealed class TimelineEditHistory
 {
