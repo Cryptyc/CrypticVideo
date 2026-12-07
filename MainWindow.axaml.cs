@@ -2013,7 +2013,10 @@ public partial class MainWindow : Window
             {
                 _gpuCompositeSurface.ConfigureQuality(
                     _gpuCompositePlan.PreparedByFfmpeg
-                        ? PreviewResolutionMode.Performance : _previewResolutionMode,
+                        ? _gpuPreparedMonitorHighQuality
+                            ? PreviewResolutionMode.Balanced
+                            : PreviewResolutionMode.Performance
+                        : _previewResolutionMode,
                     _project.SequenceSettings, paused: false);
                 // Some callers (mixer refresh, viewer bypass) restart while a
                 // generation is still running. Stop it BEFORE the surface is
