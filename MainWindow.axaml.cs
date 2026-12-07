@@ -2335,6 +2335,7 @@ public partial class MainWindow : Window
     private void QueueStillPreview()
     {
         if (_playingRequested || _closing) return;
+        _reverseScrubWarmCancellation?.Cancel();
         // A paused GPU-first-compatible timeline seeks directly on native
         // decoder textures. Avoid an unnecessary FFmpeg BGRA still render.
         if (TryPresentGpuStill()) return;
