@@ -35,19 +35,29 @@ The foreground interaction recorder captures seek direction before
 the editor's existing **320 ms cache-planning debounce**; plans are
 created from immutable snapshots on a worker thread.
 
-For each new seek, the previous planner is canceled. Its result must
-never unsuspend the cache worker while the user is still dragging. The
-worker's existing single-job queue receives the updated priorities;
-nearby (within two tiles) in-progress jobs are allowed to finish to
-avoid losing expensive work to one-frame playhead movements. A distant
-jump preempts the obsolete job immediately.
+Each seek, playback restart and new debounce request invalidates the
+previous planner using an explicit **planning generation** and cancels
+its token. The old planner cannot resume the worker in the debounce
+gap. Jobs are compared by both **tile index and content-addressed
+graph key**: effect, proxy or source changes cancel obsolete FFV1
+renders even when the playhead has not moved. Only an unchanged nearby
+tile can continue rendering across a short frame-step.
+
+A run of at least three rapidly successive seeks (within 250 ms of
+one another) is treated as a sustained scrub and preempts an active
+FFV1 job. A single short step in the same or neighbouring tile
+preserves useful work while preventing NEW background cache jobs
+from starting until the gesture settles. Distant jumps and GPU-first
+playback preempt immediately.
 
 ### Priority inversion and resource pressure
 
-A foreground seek **suspends and cancels** any active low-priority FFV1
-render process. New disk-cache jobs cannot begin until the user settles
-and a fresh snapshot has been planned. Already completed files remain
-available to playback and PR 4's cross-tile scrub reader.
+A foreground seek **suspends new FFV1 jobs**. Existing jobs are cancelled
+only when distant, graph-obsolete, GPU-conflicting or part of a
+sustained drag; brief nearby steps do not throw away useful tile work.
+A fresh immutable snapshot must be installed before the worker resumes.
+Already completed files remain available to playback and PR 4's
+cross-tile scrub reader.
 
 During GPU-first playback, background FFV1 composition is suspended,
 preventing simultaneous FFmpeg cache rendering from competing for
@@ -58,11 +68,13 @@ permanent cache suspension after the playback clock stops.
 
 The normal playback path reports presentation statistics in intervals.
 The new `PreviewRenderPressure` controller requires **two consecutive
-bad intervals** (at least 12% dropped frames or severe observed
-lateness) to pause the cache, and **three consecutive healthy
+bad intervals** (at least 12% dropped frames or at least 90 ms of
+late video) to pause the cache, and **three consecutive healthy
 intervals** to resume it. The native GPU's adaptive-quality pressure
-hint uses the same hysteretic decision. The cumulative maximum-lateness
-statistic is not reused to poison a later healthy interval.
+hint uses the same hysteretic decision. In the current FFmpeg player,
+`MaximumLatenessMs` resets after every telemetry callback, so its
+value is **already per-interval**; it must never be compared against
+a synthetic all-time maximum.
 
 An empty telemetry interval does not change the decision. New playback
 generations reset the cache pressure state. Playback never waits for
@@ -80,16 +92,20 @@ native GPU worker is busy.
 - **Duplicate deadline coalescing:** callbacks requesting the same
   frame and shader plan do not launch redundant HLSL work. Plan changes,
   device restarts and transport transitions reset the identity.
-- **Latest timestamp wins:** once a native render finishes, it is
-  discarded with the existing keyed-mutex `1 → 0` operation if the
-  current audio deadline is more than two frames ahead, provided a
-  frame has already been presented recently. Such output is never
-  imported into Avalonia or read back to CPU RAM.
-- **Liveness guard:** if no GPU image has been submitted for display
-  within **300 ms**, the next otherwise-late result is allowed to
-  present. A permanently overloaded GPU must not display a frozen or
-  black viewer forever. Audio remains the master clock; the next
-  submitted render evaluates the current timeline time.
+- **No artificial frame starvation:** a frame whose render takes
+  100 ms may be three frames behind the audio clock at 30 fps, but it
+  is still the **newest completed frame** in the current single-flight
+  renderer. Discarding it merely for elapsed audio deadlines would
+  reduce an already slow ~10-fps GPU to approximately 3 fps.
+- **True obsolescence only:** an old completed frame is discarded
+  if the viewer has already received a genuinely **newer GPU frame**,
+  or if a pause/seek generation made it invalid. Keyed-mutex discard
+  remains GPU-resident; no CPU pixel readback. The audio clock owns
+  the next request, not the previous render's completion deadline.
+- **Hang recovery before de-duplication:** a five-second in-flight
+  native render watchdog runs **before** the duplicate-frame fast
+  path. A repeated request for a stalled frame cannot mask a device
+  hang indefinitely. Failed keyed-mutex imports remain visible.
 - **Seek/edit generation safety:** PR 4's transport-wide stale-request
   epoch still takes precedence over the deadline rule. An old frame
   crossing a pause or seek cannot be accepted just to satisfy liveness.
@@ -119,14 +135,14 @@ The opt-in headless checks in
   behavior
 - Rational timestamps at 24, 29.97, 30, 59.94 and 60 fps
 - Same-frame GPU deadline de-duplication, current-plan invalidation,
-  obsolete frame detection and the 300 ms liveness exception
+  actual newer-frame detection and five-second hang watchdog
 
 On Windows:
 
 ```powershell
 dotnet build CrypticVideo.csproj -c Debug -p:BuildNativeGpuDecoder=true
 dotnet run -c Debug --project tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj
-.\scripts\Test-ScrubDecoderReuse.ps1 -GenerateMedia -Benchmark
+.\scripts\Test-ScrubDecoderReuse.ps1 -GenerateMedia -CacheWorker -Benchmark
 ```
 
 Recommended manual scenarios:
@@ -145,14 +161,34 @@ Recommended manual scenarios:
    simultaneous FFV1 tile-render process competes with it
 5. Drive repeated rationally identical GPU audio deadlines and ensure
    duplicate shader renders are suppressed. Under a heavy HLSL stack,
-   verify late GPU output is discarded but at least one frame can still
-   reach the viewer after a prolonged presentation gap
+   verify the **only completed frame is presented** even if late, and
+   repetitive same-frame requests still hit the five-second watchdog
 6. Pause, scrub and resume while GPU output is in flight. Confirm PR 4
    stale-generation rules still reject old playback pixels
 7. Toggle cache, change proxy quality, switch sequences and edit
    clip effects. Verify the stored FFV1 content hash is authoritative,
    no stale renderer resumes after a new seek, and normal fallback
    preserves an accurate preview
+
+### Opt-in real FFV1 worker cancellation test
+
+Use `-CacheWorker` in the manual PowerShell command above, or invoke
+`--cache-worker-smoke <source.mp4>` directly through the
+PlaybackEffectsChecks console project. This spins up the **actual**
+background cache worker, uses real FFmpeg to render two different
+content-addressed tiles in an isolated temporary folder, and verifies
+that the first is still readable afterward.
+
+A cancellable test-only job barrier makes cancellation deterministic
+rather than racing source file/CPU speed. The test verifies that a
+single near-tile step **does not** cancel a valid in-flight render,
+that a new effect graph **does** cancel its obsolete same-tile worker,
+and that sustained scrubbing cancels a relevant active job. It also
+ensures the canceled graph is never published and ready tiles survive.
+
+A full Windows/D3D11 playback smoke remains necessary: the headless
+test harness cannot measure real GPU throughput or Avalonia surface
+import timing.
 
 **Validation status:** This implementation includes source-level
 checks and an opt-in headless test suite, not a completed hardware
