@@ -74,6 +74,36 @@ Check("timeline interval index agrees with linear queries on 10,000 clips and li
     Expect(TimelineClipIndex.For(project).Visible(0, 3600).Count == 0, "sequence index leaked");
 });
 
+Check("large multi-clip drags keep a live index overlay without rebuilding on every pointer event", () =>
+{
+    var project = new EditorProject();
+    for (var i = 0; i < 256; i++)
+        project.Clips.Add(new TimelineClip { TrackIndex = 0, Start = i, Duration = .6 });
+    var index = TimelineClipIndex.For(project);
+    Expect(index.Visible(0, 256, 0).Count == 256, "initial spatial index incomplete");
+    var builds = index.BuildCount;
+    index.BeginLiveEdits();
+    try
+    {
+        for (var tick = 0; tick < 30; tick++)
+        {
+            for (var i = 0; i < 128; i++)
+                project.Clips[i].Start = 1000 + i + tick / 10d;
+            var nearOld = index.Visible(0, 10, 0);
+            var nearNew = index.Visible(1000, 1010, 0);
+            Expect(nearOld.Count == 0 && nearNew.Count > 0, "live changes leaked old clip bounds");
+            Expect(index.NearEdges(1000 + tick / 10d, null, .1).Any(),
+                "live snap candidates did not follow moved clips");
+            Expect(index.BuildCount == builds,
+                "index rebuilt repeatedly during a multi-clip pointer gesture");
+        }
+    }
+    finally { index.CommitEdits(); }
+    var actual = index.Visible(1000, 1150, 0);
+    Expect(actual.Count == 128 && index.BuildCount == builds + 1,
+        "gesture completion did not rebuild spatial snapshot exactly once");
+});
+
 Check("indexed snap candidates preserve exclusions, secondary edges and tie order", () =>
 {
     var project = new EditorProject();
