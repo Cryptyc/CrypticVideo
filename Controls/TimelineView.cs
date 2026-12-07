@@ -577,33 +577,52 @@ public partial class TimelineView : Control
         if (audioTrack)
             context.DrawLine(new Pen(_greenTop, .6),
                 new Point(fromX, center), new Point(toX, center));
-        var currentChunk = -1;
-        float[]? peaks = null;
-
-        // One vertical bar every two UI pixels avoids drawing thousands of
-        // hidden waveform samples at high timeline zoom.
-        for (var x = Math.Ceiling(fromX / 2) * 2; x < toX; x += 2)
+        // Decode only visible source chunks. Max-pooling across each pixel
+        // footprint preserves narrow transients when zoomed out (also for
+        // monotonic reverse/ramped source mappings). One path per clip
+        // replaces hundreds of independent drawing commands.
+        var chunks = new Dictionary<int, WaveformPeakPyramid?>();
+        var geometry = new StreamGeometry();
+        using (var path = geometry.Open())
         {
-            var sourceTime = clip.SourceAt((x - clipX) / Pps);
-            if (sourceTime < 0 || sourceTime >= asset.DurationSeconds) continue;
-            var chunk = (int)Math.Floor(sourceTime /
-                TimelineMediaDecoder.WaveformChunkSeconds);
-            if (chunk != currentChunk)
+            for (var x = Math.Ceiling(fromX / 2) * 2; x < toX; x += 2)
             {
-                currentChunk = chunk;
-                peaks = MediaCache.GetAudio(asset, chunk);
+                var sourceA = clip.SourceAt((x - clipX) / Pps);
+                var sourceB = clip.SourceAt((Math.Min(toX, x + 2) - clipX) / Pps);
+                var low = Math.Max(0, Math.Min(sourceA, sourceB));
+                var high = Math.Min(asset.DurationSeconds, Math.Max(sourceA, sourceB));
+                if (!double.IsFinite(low) || !double.IsFinite(high) ||
+                    low > high || low >= asset.DurationSeconds) continue;
+                var first = (int)Math.Floor(low / TimelineMediaDecoder.WaveformChunkSeconds);
+                var last = (int)Math.Floor(high / TimelineMediaDecoder.WaveformChunkSeconds);
+                var peak = 0f;
+                var measured = false;
+                for (var chunk = first; chunk <= last; chunk++)
+                {
+                    var origin = chunk * (double)TimelineMediaDecoder.WaveformChunkSeconds;
+                    if (origin >= asset.DurationSeconds) break;
+                    if (!chunks.TryGetValue(chunk, out var peaks))
+                    {
+                        peaks = MediaCache.GetAudioPyramid(asset, chunk);
+                        chunks.Add(chunk, peaks);
+                    }
+                    if (peaks is null || peaks.Count == 0) continue;
+                    var begin = (int)Math.Floor(Math.Max(0, low - origin) *
+                        TimelineMediaDecoder.PeaksPerSecond);
+                    var end = (int)Math.Floor(Math.Max(0, high - origin) *
+                        TimelineMediaDecoder.PeaksPerSecond);
+                    if (begin >= peaks.Count) continue;
+                    peak = Math.Max(peak, peaks.Max(begin, end));
+                    measured = true;
+                }
+                if (!measured) continue;
+                var height = Math.Pow(Math.Clamp(peak * gain, 0, 1), 0.65) * availableHeight;
+                path.BeginFigure(new Point(x, center - height), isFilled: false);
+                path.LineTo(new Point(x, center + height));
+                path.EndFigure(isClosed: false);
             }
-            if (peaks is null) continue;
-            var within = sourceTime - chunk * TimelineMediaDecoder.WaveformChunkSeconds;
-            var sample = Math.Clamp((int)Math.Floor(
-                within * TimelineMediaDecoder.PeaksPerSecond), 0, peaks.Length - 1);
-            // Gamma only changes how the authentic measured peak is displayed;
-            // the waveform itself is decoded from the source PCM.
-            var amplitude = Math.Pow(Math.Clamp(peaks[sample] * gain, 0, 1), 0.65);
-            var height = amplitude * availableHeight;
-            context.DrawLine(pen, new Point(x, center - height),
-                new Point(x, center + height));
         }
+        context.DrawGeometry(null, pen, geometry);
     }
 
     private static readonly double[] RulerSecondSteps =
