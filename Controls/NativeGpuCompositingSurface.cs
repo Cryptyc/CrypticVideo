@@ -32,6 +32,18 @@ internal sealed class NativeGpuCompositingSurface : Control
     private Task _worker = Task.CompletedTask;
     private Task _teardown = Task.CompletedTask;
     private PixelSize _size;
+    private ViewerSignalMode _signalMode = ViewerSignalMode.Clean;
+    private float _zebraThreshold = .90f;
+    /// <summary>Viewer-only D3D11 shader monitoring, NEVER stored in the
+    /// project, rendered cache or export. Values describe the BGRA8
+    /// display-referred output, including tone-mapped HDR preparation.</summary>
+    internal void ConfigureMonitoring(ViewerSignalMode mode, double zebraThreshold)
+    {
+        _signalMode = Enum.IsDefined(mode) ? mode : ViewerSignalMode.Clean;
+        _zebraThreshold = ProfessionalViewerPolicy.ClampZebraThreshold(
+            zebraThreshold);
+    }
+
     private PreviewResolutionMode _qualityMode = PreviewResolutionMode.Adaptive;
     private SequenceSettings _monitorSettings = SequenceSettings.Default;
     private bool _pausedQuality;
@@ -430,6 +442,8 @@ internal sealed class NativeGpuCompositingSurface : Control
                 continue;
 
             var (times, parameters) = plan.Evaluate(timelineTime);
+            ProfessionalViewerPolicy.ApplyGpuMonitor(parameters, times,
+                _signalMode, _zebraThreshold);
             _nextSlot = (slot + 1) % PoolSize;
             _rendering = true;
             _renderStarted = Stopwatch.GetTimestamp();
