@@ -834,12 +834,14 @@ public partial class MainWindow
             var answer = await AskAsync("Relink found media",
                 $"Found {suggestions.Length} of {missing.Length} missing files " +
                 "with matching filenames and compatible streams. " +
-                "Relink them now? No source files will be moved or modified.",
+                "Relink them now? No source files will be moved or modified. Unverified recordings invalidate sampled audio analysis and incompatible history.",
                 "Relink", "Cancel");
             cts.Token.ThrowIfCancellationRequested();
             if (answer != "Relink" || !ReferenceEquals(project, _project)) return;
             var updated = 0;
             var changed = 0;
+            var removedHistory = 0;
+            var invalidatedAudio = 0;
             foreach (var suggestion in suggestions)
             {
                 var existing = project.Media.FirstOrDefault(a => a.Id == suggestion.AssetId);
@@ -849,21 +851,22 @@ public partial class MainWindow
                     !MediaLibraryService.IsSuitableReplacement(existing, suggestion.Probe,
                         MediaLibraryService.RequiredSourceEnd(project, existing), strictDuration: true))
                 { changed++; continue; }
-                var i = project.Media.IndexOf(existing);
-                project.Media[i] =
-                    MediaLibraryService.WithRelinkedFile(existing, suggestion.Probe);
-                updated++;
+                try
+                {
+                    var result = PublishMediaSourceSwitch(existing,
+                        MediaLibraryService.WithRelinkedFile(existing, suggestion.Probe));
+                    removedHistory += result.RemovedHistory;
+                    invalidatedAudio += result.InvalidatedAudio;
+                    updated++;
+                }
+                catch (InvalidOperationException ex)
+                { changed++; DiagnosticsLog.Write("Relink candidate rejected: " + ex.Message); }
             }
-            if (updated > 0)
-            {
-                _timelineMediaCache.Clear();
-                _stillCache.Clear();
-                _sourceWindow?.Refresh();
-                QueueStillPreview();
-            }
+            if (updated > 0) RefreshAfterMediaSourceSwitch();
             SetStatus($"Relinked {updated}/{missing.Length} missing sources. " +
                 "Unmatched or ambiguous files remain offline." +
-                (changed > 0 ? $" {changed} candidate(s) changed or were no longer compatible at commit." : ""));
+                (changed > 0 ? $" {changed} candidate(s) changed or were no longer compatible at commit." : "") +
+                SourceSwitchNotice(removedHistory, invalidatedAudio));
         }
         catch (OperationCanceledException)
         {

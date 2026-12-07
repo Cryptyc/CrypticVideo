@@ -103,30 +103,15 @@ public partial class MainWindow
             throw new InvalidOperationException("Saved source file changed; relink or replace it explicitly.");
         if (SourceReplacementPolicy.Problem(_project, current, target) is { } problem)
             throw new InvalidOperationException(problem);
-        PausePlayback();
-        CommitEdit();
-        _maskTrackingCancellation?.Cancel();
-        _stabilizationCancellation?.Cancel();
-        _dialogueAnalysisCancellation?.Cancel();
-        _colourMatchCancellation?.Cancel();
         // Preserve independent metadata edits made after this replacement.
         target.BinId = current.BinId; target.Tags = current.Tags;
         target.Rating = current.Rating; target.Notes = current.Notes;
         target.ColourInfo = target.ColourInfo with { Override = current.ColourInfo.Override };
         target.SourceSettings = redo ? edit.AfterSettings : edit.BeforeSettings;
 
-        // Preserve all compatible timeline history. Only states that would
-        // restore invalid ranges or old source-specific analysis are dropped.
-        var removed = _sequenceHistories.Values.Append(_editHistory).Distinct()
-            .Sum(h => h.PruneForSource(target));
-        var unsafeCopies = _clipClipboard.Where(c => !SourceReplacementPolicy.SnapshotCompatible(c, target)).ToArray();
-        var unsafeGroups = unsafeCopies.Where(c => c.LinkGroupId.Length > 0)
-            .Select(c => c.LinkGroupId).ToHashSet(StringComparer.Ordinal);
-        _clipClipboard = _clipClipboard.Where(c => !unsafeCopies.Contains(c) &&
-            !unsafeGroups.Contains(c.LinkGroupId)).ToArray();
-        _applyingSourceReplacement = true;
-        try { _project.Media[_project.Media.IndexOf(current)] = target; }
-        finally { _applyingSourceReplacement = false; }
+        var result = PublishMediaSourceSwitch(current, target, preserveSourceHistory: true);
+        var removed = result.RemovedHistory;
+        RefreshAfterMediaSourceSwitch();
         _timelineMediaCache.Clear();
         _stillCache.Clear();
         CancelRenderCachePlanning();
@@ -138,6 +123,41 @@ public partial class MainWindow
         SetStatus("Source switched: " + target.Name + (removed > 0
             ? $". Removed {removed} incompatible timeline history snapshot(s); other edits retained." : "."));
     }
+
+    // All four workflows use this commit path after workflow-specific probe
+    // validation. No async work occurs between final validation and publication.
+    private (int RemovedHistory, int InvalidatedAudio) PublishMediaSourceSwitch(
+        MediaAsset current, MediaAsset target, bool preserveSourceHistory = false)
+    {
+        if (MediaSourceTransaction.Problem(_project, current, target) is { } problem)
+            throw new InvalidOperationException(problem);
+        PausePlayback();
+        CommitEdit();
+        _maskTrackingCancellation?.Cancel();
+        _stabilizationCancellation?.Cancel();
+        _dialogueAnalysisCancellation?.Cancel();
+        _colourMatchCancellation?.Cancel();
+        var changed = MediaSourceTransaction.RecordingChanged(current, target);
+        var removed = _sequenceHistories.Values.Append(_editHistory).Distinct()
+            .Sum(h => h.PruneForSource(target, changed));
+        var unsafeCopies = _clipClipboard.Where(c => !SourceReplacementPolicy.SnapshotCompatible(c, target, changed)).ToArray();
+        var unsafeGroups = unsafeCopies.Where(c => c.LinkGroupId.Length > 0)
+            .Select(c => c.LinkGroupId).ToHashSet(StringComparer.Ordinal);
+        _clipClipboard = _clipClipboard.Where(c => !unsafeCopies.Contains(c) &&
+            !unsafeGroups.Contains(c.LinkGroupId)).ToArray();
+        if (changed && _attributeClipboard is { } attributes && attributes.Values.MediaId == current.Id)
+            _attributeClipboard = attributes.WithoutSourceAnalysis();
+        var invalidated = MediaSourceTransaction.InvalidateAudioAnalysis(_project, current, target);
+        _applyingSourceReplacement = preserveSourceHistory;
+        try { _project.Media[_project.Media.IndexOf(current)] = target; }
+        finally { _applyingSourceReplacement = false; }
+        if (invalidated > 0) UpdateInspector();
+        return (removed, invalidated);
+    }
+
+    private static string SourceSwitchNotice(int removed, int invalidated) =>
+        (removed > 0 ? $" Removed {removed} incompatible timeline history snapshot(s)." : "") +
+        (invalidated > 0 ? $" Cleared sampled dialogue analysis on {invalidated} clip(s); analyse again." : "");
 
     private void ReplaySourceEdit(bool redo)
     {

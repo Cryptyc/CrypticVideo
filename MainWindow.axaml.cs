@@ -670,6 +670,7 @@ public partial class MainWindow : Window
         _sourceHistory.Clear();
         _editHistory = new TimelineEditHistory();
         _clipClipboard = Array.Empty<TimelineClipState>();
+        _attributeClipboard = null;
         _loadingProject = true;
         try
         {
@@ -819,6 +820,7 @@ public partial class MainWindow : Window
         {
             var stamp = MediaSourceFileStamp.Capture(path);
             var probed = await FfmpegMediaService.ProbeAsync(path);
+            await MediaLibraryService.VerifyEquivalentRecordingAsync(original, probed, stamp);
             if (!_project.Media.Contains(original) || !original.IsMissing || !stamp.Matches(probed.FilePath))
                 throw new InvalidOperationException("Source or destination changed during relink.");
             // Include every inactive sequence and multicam reference when
@@ -834,17 +836,12 @@ public partial class MainWindow : Window
                 string.Equals(asset.FilePath, path, StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidDataException(
                     "This replacement file is already imported under another media ID.");
-            var index = _project.Media.IndexOf(original);
-            if (index < 0) return;
             var updated = MediaLibraryService.WithRelinkedFile(original, probed);
-            _project.Media[index] = updated;
-            _timelineMediaCache.Clear();
-            _stillCache.Clear();
-            _sourceWindow?.Refresh();
-            Timeline.Refresh();
+            var result = PublishMediaSourceSwitch(original, updated);
+            RefreshAfterMediaSourceSwitch();
             if (_mediaList is not null) _mediaList.SelectedItem = updated;
             QueueStillPreview();
-            SetStatus($"Relinked {original.Name} to {path}");
+            SetStatus($"Relinked {original.Name} to {path}." + SourceSwitchNotice(result.RemovedHistory, result.InvalidatedAudio));
         }
         catch (Exception ex)
         {

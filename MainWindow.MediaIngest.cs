@@ -23,7 +23,9 @@ public partial class MainWindow
         CancelRenderCachePlanning();
         _renderCache.ResetProject();
         _lastCachePlaybackTile = -1;
-        _sourceWindow?.Refresh();
+        _sourceWindow?.RefreshMediaSources();
+        RestoreSavedPrerenderRegions();
+        RequestRenderCacheSchedule();
         Timeline.Refresh();
         QueueStillPreview();
     }
@@ -287,6 +289,8 @@ public partial class MainWindow
                     }
                     throw;
                 }
+                var removedHistory=0;
+                var invalidatedAudio=0;
                 foreach(var item in ready)
                 {
                     var latest=originProject.Media.FirstOrDefault(a=>a.Id==item.Existing.Id);
@@ -301,16 +305,21 @@ public partial class MainWindow
                     { errors.Add(item.Existing.Name+": destination changed or is already imported."); continue; }
                     if(!MediaIngestService.Compatible(originProject,item.Existing,item.Probe,out var latestProblem))
                     { errors.Add(item.Existing.Name+": "+latestProblem); continue; }
-                    if(changed==0) PausePlayback();
-                    var active=MediaIngestService.WithActivePath(item.Existing,
-                        item.Probe,item.Source,item.Output);
-                    originProject.Media[originProject.Media.IndexOf(item.Existing)]=active;
-                    changed++;
+                    try
+                    {
+                        var active=MediaIngestService.WithActivePath(item.Existing,
+                            item.Probe,item.Source,item.Output);
+                        var result=PublishMediaSourceSwitch(item.Existing,active);
+                        removedHistory+=result.RemovedHistory;
+                        invalidatedAudio+=result.InvalidatedAudio;
+                        changed++;
+                    }
+                    catch(InvalidOperationException ex) { errors.Add(item.Existing.Name+": "+ex.Message); }
                 }
                 if(changed>0) RefreshAfterMediaSourceSwitch();
                 status.Text=$"Activated {changed} conformed editing copy/copies; " +
                     $"{skipped} skipped, {errors.Count} error(s)." +
-                    (errors.Count>0?" "+errors[0]:"");
+                    (errors.Count>0?" "+errors[0]:"") + SourceSwitchNotice(removedHistory,invalidatedAudio);
                 report.Text+= "\n\n"+status.Text;
                 SetStatus(status.Text);
             });
@@ -323,6 +332,8 @@ public partial class MainWindow
                 if(!ReferenceEquals(originProject,_project))
                     throw new InvalidOperationException("Project changed; reopen Ingest & Conform.");
                 var changed=0;
+                var removedHistory=0;
+                var invalidatedAudio=0;
                 var errors=new List<string>();
                 foreach(var snapshot in selected)
                 {
@@ -351,10 +362,11 @@ public partial class MainWindow
                         {
                             errors.Add(current.Name+": "+problem);continue;
                         }
-                        if(changed==0) PausePlayback();
                         var updated=MediaIngestService.WithActivePath(current,probe,
                             current.OriginalFilePath,current.ConformedFilePath);
-                        originProject.Media[originProject.Media.IndexOf(current)]=updated;
+                        var result=PublishMediaSourceSwitch(current,updated);
+                        removedHistory+=result.RemovedHistory;
+                        invalidatedAudio+=result.InvalidatedAudio;
                         changed++;
                     }
                     catch(OperationCanceledException){throw;}
@@ -363,7 +375,7 @@ public partial class MainWindow
                 if(changed>0) RefreshAfterMediaSourceSwitch();
                 status.Text=$"Switched {changed} source(s) to "+
                     (conformed?"conformed copies":"original footage")+
-                    (errors.Count>0?$"; {errors.Count} issue(s): {errors[0]}":".");
+                    (errors.Count>0?$"; {errors.Count} issue(s): {errors[0]}":".") + SourceSwitchNotice(removedHistory,invalidatedAudio);
                 SetStatus(status.Text);
             });
         }
