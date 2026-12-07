@@ -362,6 +362,7 @@ public partial class MainWindow
         try
         {
             await _renderCache.ClearAsync();
+            if (_closing) return;
             RestoreSavedPrerenderRegions();
             InvalidateRenderCacheStills();
             RequestRenderCacheSchedule();

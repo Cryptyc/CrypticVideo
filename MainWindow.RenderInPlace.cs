@@ -35,6 +35,9 @@ public partial class MainWindow
         {
             saved.Clear();
             saved.AddRange(next);
+            // Save/autosave captures use the revision to detect edits made
+            // while a previous asynchronous save is in progress.
+            ++_revision;
             _dirty = true;
             _lastAutosavedRevision = -1;
             UpdateProjectTitle();
@@ -46,7 +49,9 @@ public partial class MainWindow
 
     private ManualPrerenderRange[] AddPrerenderRegion(ManualPrerenderRange request)
     {
-        var existing = _project.ActiveSequence.PrerenderRegions;
+        var sequence = _project.ActiveSequence;
+        var existing = ManualPrerenderRange.Normalize(sequence.PrerenderRegions,
+            sequence.DurationSeconds, sequence.Settings.FrameRate);
         // Exact same frame bounds replace quality or retry that region.
         var next = existing.Where(r => r.FirstFrame != request.FirstFrame ||
             r.EndFrame != request.EndFrame).Append(request).OrderBy(r => r.FirstFrame).ToArray();
@@ -189,7 +194,7 @@ public partial class MainWindow
                 SavePrerenderRegions(AddPrerenderRegion(request), request);
                 SetStatus($"Pre-render requested: {request.Width}×{request.Height}, " +
                     $"{request.LastTile - request.FirstTile + 1} cache tiles. " +
-                    "Use Workflow → Pre-render Status or Restore Original.");
+                    "Use Workflow → Manage Pre-render Regions.");
             }
             finally
             {
@@ -210,16 +215,38 @@ public partial class MainWindow
         window.Content = new ScrollViewer { Content = panel };
         bool Current() => !_closing && ReferenceEquals(project, _project) &&
             ReferenceEquals(sequence, _project.ActiveSequence);
+        ManualPrerenderRange[] displayed = Array.Empty<ManualPrerenderRange>();
+        var controls = new Dictionary<ManualPrerenderRange, (ProgressBar Progress, TextBlock State, Button Retry)>();
+        bool initialized = false;
         void Refresh()
         {
             if (!Current()) { window.Close(); return; }
+            var regions = sequence.PrerenderRegions.ToArray();
+            var statuses = _renderCache.ManualRegionStatuses.ToDictionary(s => s.Range);
+            void Update(ManualPrerenderRange range, ProgressBar progress, TextBlock state, Button retry)
+            {
+                statuses.TryGetValue(range, out var status);
+                int ready = status?.Ready ?? 0;
+                progress.Value = ready;
+                retry.IsEnabled = _renderCache.Enabled;
+                state.Text = !_renderCache.Enabled ? "Cache disabled" :
+                    $"{ready}/{range.LastTile - range.FirstTile + 1} ready · {status?.Rendering ?? 0} rendering · {status?.Failed ?? 0} failed" +
+                    (status?.Failure is { } failure ? "\n" + failure : "");
+            }
+            if (initialized && displayed.SequenceEqual(regions))
+            {
+                foreach (var pair in controls)
+                    Update(pair.Key, pair.Value.Progress, pair.Value.State, pair.Value.Retry);
+                return;
+            }
+            initialized = true;
+            displayed = regions;
+            controls.Clear();
             panel.Children.Clear();
             panel.Children.Add(new TextBlock { Text = "PRE-RENDER REGIONS — " + sequence.Name,
                 FontWeight = FontWeight.Bold, FontSize = 17 });
-            var statuses = _renderCache.ManualRegionStatuses.ToDictionary(s => s.Range);
-            foreach (var range in sequence.PrerenderRegions.ToArray())
+            foreach (var range in regions)
             {
-                statuses.TryGetValue(range, out var status);
                 var row = new StackPanel { Spacing = 5 };
                 row.Children.Add(new TextBlock
                 {
@@ -227,11 +254,10 @@ public partial class MainWindow
                     FontWeight = FontWeight.Bold
                 });
                 int total = range.LastTile - range.FirstTile + 1;
-                int ready = status?.Ready ?? 0;
-                row.Children.Add(new ProgressBar { Minimum = 0, Maximum = total, Value = ready, Height = 8 });
-                row.Children.Add(new TextBlock { Text = !_renderCache.Enabled ? "Cache disabled" :
-                    $"{ready}/{total} ready · {status?.Rendering ?? 0} rendering · {status?.Failed ?? 0} failed" +
-                    (status?.Failure is { } failure ? "\n" + failure : ""), TextWrapping = TextWrapping.Wrap });
+                var progress = new ProgressBar { Minimum = 0, Maximum = total, Height = 8 };
+                var state = new TextBlock { TextWrapping = TextWrapping.Wrap };
+                row.Children.Add(progress);
+                row.Children.Add(state);
                 var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
                 var restore = new Button { Content = "Restore original" };
                 restore.Click += (_, _) =>
@@ -249,6 +275,8 @@ public partial class MainWindow
                     SavePrerenderRegions(sequence.PrerenderRegions, range);
                     Refresh();
                 };
+                controls.Add(range, (progress, state, retry));
+                Update(range, progress, state, retry);
                 actions.Children.Add(restore); actions.Children.Add(retry); row.Children.Add(actions);
                 panel.Children.Add(new Border { Padding = new Thickness(10), BorderThickness = new Thickness(1),
                     BorderBrush = Brush.Parse("#556070"), Child = row });

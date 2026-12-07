@@ -44,7 +44,8 @@ public sealed record ManualPrerenderRange(int FirstFrame, int EndFrame,
         double duration, SequenceFrameRate rate)
     {
         var result = new List<ManualPrerenderRange>();
-        if (!double.IsFinite(duration) || duration <= 0 || duration * rate.Value >= int.MaxValue - 1000)
+        if (!double.IsFinite(duration) || duration <= 0 || rate is null ||
+            !double.IsFinite(rate.Value) || rate.Value <= 0 || duration * rate.Value >= int.MaxValue - 1000)
             return result.ToArray();
         var total = Math.Max(1, (int)Math.Ceiling(duration * rate.Value - .0001));
         var tiles = 0;
@@ -294,6 +295,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
             if (_disposed) return;
             var next = ranges.OrderBy(r => r.FirstFrame).ToArray();
             if (next.Length > ManualPrerenderRange.MaximumRegions ||
+                next.Any(r => r.FirstFrame < 0 || r.EndFrame <= r.FirstFrame ||
+                    r.Width is not (960 or 1920 or 3840) || r.Height != r.Width * 9 / 16 ||
+                    r.LastTile - r.FirstTile + 1 > 32) ||
                 next.Sum(r => r.LastTile - r.FirstTile + 1) > ManualPrerenderRange.MaximumTotalTiles ||
                 next.Zip(next.Skip(1)).Any(p => ManualPrerenderRange.Overlaps(p.First, p.Second)))
                 throw new ArgumentException("Pre-render regions must own distinct tiles and fit the region limits.");

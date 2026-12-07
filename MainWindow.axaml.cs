@@ -403,6 +403,15 @@ public partial class MainWindow : Window
         if (_loadingProject || _closing) return;
         _revision++;
         CancelRenderCachePlanning();
+        var activeSequence = _project.ActiveSequence;
+        var normalizedRegions = ManualPrerenderRange.Normalize(activeSequence.PrerenderRegions,
+            activeSequence.DurationSeconds, activeSequence.Settings.FrameRate);
+        if (!activeSequence.PrerenderRegions.SequenceEqual(normalizedRegions))
+        {
+            activeSequence.PrerenderRegions.Clear();
+            activeSequence.PrerenderRegions.AddRange(normalizedRegions);
+            if (_renderCache.Enabled) _renderCache.SetManualRanges(normalizedRegions);
+        }
         _renderCache.InvalidateManualPlan();
         // Captured first: a rejected GPU live edit stops GPU-first playback
         // itself, and that playback must still be restarted below.

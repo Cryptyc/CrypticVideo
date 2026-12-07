@@ -66,3 +66,5 @@ The opt-in worker integration also compares decoded 540p playback and HD/4K insp
 
 ## Multiple regions and management
 Use the clip context menu or Workflow → Render in Place, then Workflow → Manage Pre-render Regions to see each region's resolution, progress, rendering/failure counts and diagnostics. Retry or restore regions individually; Restore All removes every request in the active sequence. Exact frame bounds replace/retry an existing region; otherwise overlaps at 180-frame tile granularity are rejected. Each request is limited to 32 tiles, eight requests and 64 distinct tiles per sequence. Optional project JSON stores only validated frame ranges and quality; changing sequence frame rate removes incompatible regions. Cache files are always disposable and revalidated. No new CI/build checks.
+
+The headless tests include independent range ownership, overlap validation and project-file round-trip coverage. The manager updates progress in place rather than rebuilding buttons every polling interval. Region bounds are normalized on project edits and save/load.

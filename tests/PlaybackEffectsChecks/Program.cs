@@ -669,6 +669,31 @@ Check("independent pre-render regions preserve other requests and reject tile ov
     Expect(cache.ManualRanges.Count == 0, "region ownership leaked into another project");
 });
 
+Check("pre-render region definitions round trip through project persistence", () =>
+{
+    var project = new EditorProject();
+    var sequence = project.ActiveSequence;
+    var media = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "prerender-source.mp4"),
+        DurationSeconds = 30, HasVideo = true };
+    project.Media.Add(media);
+    sequence.Clips.Add(new TimelineClip { Name = "source", MediaId = media.Id,
+        Start = 0, Duration = 30, TrackIndex = 2 });
+    var rate = sequence.Settings.FrameRate;
+    sequence.PrerenderRegions.Add(ManualPrerenderRange.Create(0, 3, 30, rate, 0, 960));
+    sequence.PrerenderRegions.Add(ManualPrerenderRange.Create(12, 15, 30, rate, 0, 1920));
+    var path = Path.Combine(Path.GetTempPath(), "cv-prerender-" + Guid.NewGuid().ToString("N") + ".crypticvideo");
+    try
+    {
+        var doc = ProjectFileService.Capture(project, path, false, 300, 300);
+        ProjectFileService.SaveAsync(doc, path).GetAwaiter().GetResult();
+        var restored = ProjectFileService.ToModel(
+            ProjectFileService.ReadAsync(path).GetAwaiter().GetResult(), path);
+        Expect(restored.ActiveSequence.PrerenderRegions.SequenceEqual(sequence.PrerenderRegions),
+            "saved pre-render regions were lost or changed");
+    }
+    finally { if (File.Exists(path)) File.Delete(path); }
+});
+
 Check("strong manual source identity detects metadata-identical replacement", () =>
 {
     var file = Path.Combine(Path.GetTempPath(), "cv-content-" + Guid.NewGuid().ToString("N"));
