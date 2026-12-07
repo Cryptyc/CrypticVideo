@@ -2385,7 +2385,7 @@ public partial class MainWindow : Window
                 // while the forward decoder stays hot. If the cursor moves
                 // ahead again, the session resumes from the same process.
                 if (!covered ||
-                    _scrubDecoderSession?.TryRetarget(frame) != true)
+                    _scrubDecoderSession?.RetargetCached(frame) != true)
                 {
                     _scrubDecoderSession?.Complete();
                     _seekCancellation?.Cancel();
