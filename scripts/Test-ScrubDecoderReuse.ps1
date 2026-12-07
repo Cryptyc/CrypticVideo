@@ -1,0 +1,58 @@
+#requires -Version 5.1
+<#
+.SYNOPSIS
+    Opt-in FFmpeg-backed seek decoder reuse smoke check (no CI).
+.DESCRIPTION
+    Reuses generated Phase 0 media and verifies that one decoder invocation
+    emits initial and retargeted BGRA frames after a paused read resumes.
+.EXAMPLE
+    .\scripts\Test-ScrubDecoderReuse.ps1 -GenerateMedia
+#>
+[CmdletBinding()]
+param(
+    [string]$MediaDirectory = (Join-Path $PSScriptRoot '..\benchmark-media'),
+    [string]$FfmpegDirectory = '',
+    [switch]$GenerateMedia
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if (-not $FfmpegDirectory) {
+    $binary = Get-Command ffmpeg.exe -ErrorAction SilentlyContinue
+    if ($binary) { $FfmpegDirectory = Split-Path -Parent $binary.Source }
+    else {
+        $candidate = Join-Path $repo 'ffmpeg'
+        if (Test-Path (Join-Path $candidate 'ffmpeg.exe')) {
+            $FfmpegDirectory = $candidate
+        }
+    }
+}
+if (-not $FfmpegDirectory) {
+    throw 'FFmpeg not found. Supply -FfmpegDirectory or add ffmpeg.exe to PATH.'
+}
+$FfmpegDirectory = (Resolve-Path $FfmpegDirectory).Path
+$ffmpeg = Join-Path $FfmpegDirectory 'ffmpeg.exe'
+if (-not (Test-Path $ffmpeg -PathType Leaf)) {
+    throw "FFmpeg binary is missing: $ffmpeg"
+}
+if ($GenerateMedia) {
+    & (Join-Path $PSScriptRoot 'Generate-RenderBenchmarkMedia.ps1') -Output $MediaDirectory -Ffmpeg $ffmpeg
+    if ($LASTEXITCODE -ne 0) { throw 'Media generator failed.' }
+}
+$source = Join-Path $MediaDirectory 'phase0-a-1080p30.mp4'
+if (-not (Test-Path -LiteralPath $source -PathType Leaf)) {
+    throw 'Run with -GenerateMedia or supply previously generated Phase 0 media.'
+}
+$project = Join-Path $repo 'tests\PlaybackEffectsChecks\PlaybackEffectsChecks.csproj'
+$prior = $env:CRYPTICVIDEO_FFMPEG_DIR
+try {
+    $env:CRYPTICVIDEO_FFMPEG_DIR = $FfmpegDirectory
+    & dotnet run -c Debug --project $project -- --scrub-smoke $source
+    if ($LASTEXITCODE -ne 0) {
+        throw "FFmpeg scrub decoder reuse smoke failed (exit $LASTEXITCODE)."
+    }
+    Write-Host 'Decoder reuse smoke succeeded.' -ForegroundColor Green
+}
+finally {
+    $env:CRYPTICVIDEO_FFMPEG_DIR = $prior
+}
