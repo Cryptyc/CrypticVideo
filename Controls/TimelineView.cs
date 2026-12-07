@@ -1272,6 +1272,8 @@ public partial class TimelineView : Control
             return;
         }
         if (!_original.TryGetValue(_activeClip.Id, out var active)) return;
+        var movingClips = _original.Keys.Select(id => ClipIndex.ById(id)).OfType<TimelineClip>().ToArray();
+        if (movingClips.Length == 0) return;
         var delta = (point.X - _dragOrigin.X) / Pps;
         var snap = SnappingEnabled && (e.KeyModifiers & KeyModifiers.Shift) == 0;
         var excluded = _original.Keys;
@@ -1312,14 +1314,13 @@ public partial class TimelineView : Control
 
             // A vertical move must not shift *any* linked component onto a
             // locked destination. Reject the entire drag, not just that clip.
-            var blockedDestination = validTrack && Project.Clips
-                .Where(c => _original.ContainsKey(c.Id))
+            var blockedDestination = validTrack && movingClips
                 .Any(c =>
                 {
                     return Project.LockedTracks[TargetLane(c)];
                 });
             if (blockedDestination) offset = 0;
-            foreach (var clip in Project.Clips.Where(c => _original.ContainsKey(c.Id)))
+            foreach (var clip in movingClips)
             {
                 var baseline = _original[clip.Id];
                 clip.Start = Math.Max(0, baseline.Start + offset);
@@ -1335,8 +1336,7 @@ public partial class TimelineView : Control
             {
                 // Never read before source time zero or create a clip shorter
                 // than one sequence frame, across *all* linked pieces.
-                var lower = Project.Clips
-                    .Where(c => _original.ContainsKey(c.Id))
+                var lower = movingClips
                     .Max(c =>
                     {
                         var baseline = _original[c.Id];
@@ -1351,7 +1351,7 @@ public partial class TimelineView : Control
                     enabled: snap);
                 adjusted = Math.Clamp(TimelineEditing.Quantize(Project, aligned) -
                     active.Start, lower, upper);
-                foreach (var clip in Project.Clips.Where(c => _original.ContainsKey(c.Id)))
+                foreach (var clip in movingClips)
                 {
                     var c = _original[clip.Id];
                     clip.Start = c.Start + adjusted;
@@ -1365,10 +1365,10 @@ public partial class TimelineView : Control
             {
                 var lower = _original.Values.Max(c => frame - c.Duration);
                 var upper = double.PositiveInfinity;
-                foreach (var clip in Project.Clips.Where(c => _original.ContainsKey(c.Id)))
+                foreach (var clip in movingClips)
                 {
                     var c = _original[clip.Id];
-                    var asset = Project.Media.FirstOrDefault(m => m.Id == clip.MediaId);
+                    var asset = TimelineMediaLookup.For(Project.Media).GetValueOrDefault(clip.MediaId);
                     if (asset is not null)
                     {
                         var map = _originalRemaps[clip.Id];
@@ -1396,7 +1396,7 @@ public partial class TimelineView : Control
                     enabled: snap);
                 adjusted = Math.Clamp(TimelineEditing.Quantize(Project, aligned -
                     (active.Start + active.Duration)), lower, upper);
-                foreach (var clip in Project.Clips.Where(c => _original.ContainsKey(c.Id)))
+                foreach (var clip in movingClips)
                 {
                     var c = _original[clip.Id];
                     clip.Duration = c.Duration + adjusted;
@@ -1404,7 +1404,7 @@ public partial class TimelineView : Control
             }
         }
 
-        _editChanged = Project.Clips.Any(c => _original.TryGetValue(c.Id, out var original) &&
+        _editChanged = movingClips.Any(c => _original.TryGetValue(c.Id, out var original) &&
             (Math.Abs(c.Start - original.Start) > 0.00001 ||
              Math.Abs(c.Duration - original.Duration) > 0.00001 ||
              Math.Abs(c.SourceIn - original.SourceIn) > 0.00001 ||
