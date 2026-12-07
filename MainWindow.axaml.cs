@@ -1834,9 +1834,13 @@ public partial class MainWindow : Window
             // pressure-throttled background cache and release the
             // GPU-first suspension only after the current settled
             // playhead has been replanned.
-            ResetCachePlaybackPressure();
+            // Establish foreground ownership BEFORE resetting pressure.
+            // Otherwise clearing a previous throttle could briefly wake an
+            // old FFV1 job between pause and replanning.
+            CancelRenderCachePlanning();
             _renderCache.SetForegroundDemand(
                 interactiveSeek: true, gpuFirstPlayback: false);
+            ResetCachePlaybackPressure();
             RequestRenderCacheSchedule();
         }
         if (_renderCacheDeferredForLiveGpu)
