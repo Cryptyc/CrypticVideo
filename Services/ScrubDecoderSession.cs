@@ -52,6 +52,7 @@ internal sealed class ScrubDecoderSession
     private readonly int _last;
     private int _nextUnread;
     private int _latestTarget;
+    private int _lastPresented = -1;
     private bool _finished;
     private TaskCompletionSource<bool> _updated = NewUpdate();
 
@@ -71,6 +72,25 @@ internal sealed class ScrubDecoderSession
 
     internal int FirstFrame => _first;
     internal int LastFrame => _last;
+
+    /// <summary>Record that the exact requested still reached the viewer.
+    /// High-quality refinement may then retire the low-resolution decoder
+    /// without ever cancelling the first visible frame of a slow seek.</summary>
+    internal void MarkPresented(int frame)
+    {
+        lock (_gate)
+        {
+            if (!_finished && frame == _latestTarget)
+                _lastPresented = frame;
+        }
+    }
+
+    internal bool CanYieldToRefiner(int frame)
+    {
+        lock (_gate)
+            return !_finished && _latestTarget == frame &&
+                _lastPresented == frame;
+    }
 
     /// <summary>False when the requested frame was already passed without
     /// being cached or is outside the retained decoder window. The caller
