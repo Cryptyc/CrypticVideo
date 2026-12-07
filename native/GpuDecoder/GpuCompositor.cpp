@@ -1,6 +1,7 @@
 // Phase 4 native Direct3D11 GPU compositor. This builds into the Phase 3
 // CrypticVideo.GpuDecode.dll and consumes its persistent libavcodec
-// D3D11VA decoder instances. All pixels remain on the GPU.
+// D3D11VA decoder instances. Normal playback stays entirely GPU-resident;
+// an opt-in parity tool can read back an isolated diagnostic frame.
 //
 // The stream operations are planned by RenderExecutionGraph (C#).
 // This native module only receives a bounded, explicitly validated set of
