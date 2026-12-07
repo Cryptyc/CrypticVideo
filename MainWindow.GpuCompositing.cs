@@ -25,6 +25,7 @@ public partial class MainWindow
     private int _gpuCompositeProxyRevision = -1;
     private bool _activeGpuFirstPlayback;
     private bool _gpuPreparedMonitorHighQuality;
+    private string? _gpuPreparedCachePath;
     private bool _gpuCompositeChanging;
     private Button? _gpuAdvancedPrepareButton;
     private CancellationTokenSource? _gpuAdvancedPreparationCancel;
@@ -279,7 +280,8 @@ public partial class MainWindow
             });
             var prepared = await GpuAdvancedPreparationService.PrepareAsync(
                 snapshot, progress, cancel.Token,
-                highQualityMonitor: highQualityMonitor);
+                highQualityMonitor: highQualityMonitor,
+                protectedPath: _gpuPreparedCachePath);
             void ValidateHandover()
             {
                 cancel.Token.ThrowIfCancellationRequested();
@@ -320,6 +322,7 @@ public partial class MainWindow
             StopViewerTransportForGpuHandover();
 
             _gpuPreparedMonitorHighQuality = highQualityMonitor;
+            _gpuPreparedCachePath = prepared.CachedPath;
             _gpuCompositePlan = plan;
             installedByThisRequest = true;
             _gpuCompositeProject = project;
@@ -420,6 +423,7 @@ public partial class MainWindow
             _gpuCompositeNotice.IsVisible = false;
         if (_gpuCompositeSurface is not null)
             await _gpuCompositeSurface.StopAsync();
+        _gpuPreparedCachePath = null;
         UpdateGpuCompositeButton();
     }
 

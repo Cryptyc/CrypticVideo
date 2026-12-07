@@ -340,12 +340,32 @@ int wmain(int argc, wchar_t** argv) {
                             } else {
                                 // Yellow source patch has luma ~.928 and the
                                 // chosen coordinate hits an amber zebra stripe.
-                                const size_t yellow=(465u*960u+840u)*4u;
+                                const size_t yellow=(465u*960u+846u)*4u;
                                 if(bgra[yellow+1]>240) {
                                     std::fputs("GPU zebra hatch did not mark bright patch.\n",stderr);
                                     result=32;
                                 }
                             }
+                        }
+                    }
+                    if(result==0) {
+                        const double gap[]={-1};
+                        neutral.additional={2,.90f,0,0};
+                        int active=-1;
+                        if(cv_composite_render(known,gap,&neutral,0,&active)!=0 ||
+                            active!=0 || cv_composite_capture(known,0,bgra.data(),
+                                static_cast<int>(bgra.size()))!=0 ||
+                            bgra[0]<110 || bgra[0]>125 || bgra[1]>20 ||
+                            bgra[2]<65 || bgra[2]>80) {
+                            std::fputs("GPU gap false-colour band incorrect.\n",stderr);
+                            result=33;
+                        }
+                        neutral.additional={};
+                        if(result==0 && (cv_composite_render(known,sourceTime,&neutral,0,&active)!=0 ||
+                            cv_composite_capture(known,0,bgra.data(),static_cast<int>(bgra.size()))!=0 ||
+                            !PatternPixelsMatch(bgra))) {
+                            std::fputs("GPU clean mode did not restore parity.\n",stderr);
+                            result=34;
                         }
                     }
                     cv_composite_close(known);

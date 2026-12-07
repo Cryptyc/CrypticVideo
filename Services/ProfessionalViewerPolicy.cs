@@ -114,5 +114,9 @@ internal static class ProfessionalViewerPolicy
                 (int)mode, ClampZebraThreshold(zebraThreshold), 0, 0);
             return;
         }
+        // No active layer: reserve the first inactive stage's monitor flag
+        // for the native background-only clear. No ABI or extra pass.
+        constants[0].Additional = new Vector4(
+            (int)mode, ClampZebraThreshold(zebraThreshold), 0, 0);
     }
 }

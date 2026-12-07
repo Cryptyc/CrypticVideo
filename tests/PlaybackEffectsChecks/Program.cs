@@ -78,6 +78,12 @@ Check("PR6 HDR monitor mode and GPU viewer-only shader constants", () =>
         "GPU analysis was applied to an intermediate or inactive stage");
     Near(layerConstants[2].Additional.Y, .95f,
         "GPU zebra threshold lost float precision");
+    var gapConstants = new GpuLayerConstants[3];
+    ProfessionalViewerPolicy.ApplyGpuMonitor(gapConstants,
+        new[] { -1d, -1d, -1d }, ViewerSignalMode.FalseColour, .90);
+    Expect(gapConstants[0].Additional.X == (int)ViewerSignalMode.FalseColour &&
+        gapConstants[1].Additional == default && gapConstants[2].Additional == default,
+        "background-only GPU monitor was not encoded");
     var unchanged = new GpuLayerConstants[1];
     ProfessionalViewerPolicy.ApplyGpuMonitor(unchanged,
         new[] { 0d }, ViewerSignalMode.Clean, .90);
@@ -90,6 +96,32 @@ Check("PR6 HDR monitor mode and GPU viewer-only shader constants", () =>
         hdrMonitor.Width == 1920 && hdrMonitor.Height == 1080 &&
         hdrMonitor.BitrateKbps > baseline.BitrateKbps,
         "HDR monitor profile changed standard advanced preview or failed to prepare 1080p");
+
+    var project = new EditorProject();
+    var child = new EditorSequence();
+    var asset = new MediaAsset { HasVideo = true, ColourInfo = hdrMedia };
+    project.Media.Add(asset);
+    project.Sequences.Add(child);
+    child.Clips.Add(new TimelineClip { MediaId = asset.Id, TrackIndex = 0, Duration = 1 });
+    project.Clips.Add(new TimelineClip { SourceSequenceId = child.Id, TrackIndex = 0, Duration = 1 });
+    Expect(ProfessionalViewerPolicy.HasHdrSource(project), "nested PQ media not classified");
+    asset.ColourInfo = hdrMedia with { Detected = SourceColourOverride.Rec2020Hlg };
+    Expect(ProfessionalViewerPolicy.HasHdrSource(project), "nested HLG media not classified");
+    asset.ColourInfo = hdrMedia with { Override = SourceColourOverride.Rec709 };
+    Expect(!ProfessionalViewerPolicy.HasHdrSource(project), "manual SDR override ignored");
+
+    var reference = new MediaAsset { HasVideo = true, Width = 1920, Height = 1080,
+        DurationSeconds = 10, VideoCodec = "h264", PixelFormat = "yuv420p",
+        ColourInfo = new MediaColourInfo(Detected: SourceColourOverride.Rec709) };
+    Expect(GpuAdvancedPreparationService.MatchesProfile(reference, 10, 30, hdrMonitor) &&
+        !GpuAdvancedPreparationService.MatchesProfile(reference, 10, 30, baseline) &&
+        !GpuAdvancedPreparationService.MatchesProfile(reference, 20, 30, hdrMonitor),
+        "prepared cache accepted the wrong resolution or duration");
+    reference.ColourInfo = hdrMedia;
+    Expect(!GpuAdvancedPreparationService.MatchesProfile(reference, 10, 30, hdrMonitor),
+        "HDR-tagged file accepted as prepared SDR reference");
+    Expect(GpuAdvancedPreparationService.EstimatedPreparationBytes(300, hdrMonitor) >
+        1_312_500_000L, "insufficient space reservation for a five-minute HDR reference");
 });
 
 Check("predictive cache recognizes repeated jumps without expanding tile budgets", () =>

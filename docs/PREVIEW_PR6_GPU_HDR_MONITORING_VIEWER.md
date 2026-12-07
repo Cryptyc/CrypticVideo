@@ -117,3 +117,12 @@ This PR does not implement a true HDR output swapchain, hardware
 metadata signalling, 10-bit final display or calibrated HDR scopes.
 Those require a separate OS/DXGI/colour-managed presentation project.
 No CI/build workflows are added.
+
+## Review corrections
+
+- Handover stops obsolete audio and software seek generations, validates the request after native teardown and restores the paused still or active transport on failure/cancellation.
+- HDR classification walks visible nested video branches and honours effective source interpretation, cached by project/sequence/edit revision. Actual GPU output and prepared resolution are distinct status values.
+- Scope updates and late software presentation are gated by current native eligibility. Returning to software clears the old sample state.
+- False colour includes empty native frames, zebra hatching uses output pixels, and monitoring changes invalidate duplicate deadline identity without restarting the audio clock.
+- Cinema guides support both horizontal and vertical mattes. Prepared cache reuse probes stream format, dimensions, duration and SDR tags, reserves disk space and protects the current prepared path during pruning.
+- Windows validation: test paused cancellation after teardown, project changes during startup, late software stills, gap and multilayer diagnostics, repeated deadlines, ultrawide guides and deliberately damaged cache files. Validate end-to-end PQ/HLG tone-map colour parity on actual GPU hardware; headless checks alone cannot establish that parity.

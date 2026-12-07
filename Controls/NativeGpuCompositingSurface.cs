@@ -34,14 +34,20 @@ internal sealed class NativeGpuCompositingSurface : Control
     private PixelSize _size;
     private ViewerSignalMode _signalMode = ViewerSignalMode.Clean;
     private float _zebraThreshold = .90f;
+    private long _monitorEpoch;
+    private long _lastSubmittedMonitorEpoch = -1;
     /// <summary>Viewer-only D3D11 shader monitoring, NEVER stored in the
     /// project, rendered cache or export. Values describe the BGRA8
     /// display-referred output, including tone-mapped HDR preparation.</summary>
     internal void ConfigureMonitoring(ViewerSignalMode mode, double zebraThreshold)
     {
-        _signalMode = Enum.IsDefined(mode) ? mode : ViewerSignalMode.Clean;
-        _zebraThreshold = ProfessionalViewerPolicy.ClampZebraThreshold(
-            zebraThreshold);
+        var nextMode = Enum.IsDefined(mode) ? mode : ViewerSignalMode.Clean;
+        var nextThreshold = ProfessionalViewerPolicy.ClampZebraThreshold(zebraThreshold);
+        if (_signalMode == nextMode && _zebraThreshold == nextThreshold) return;
+        _signalMode = nextMode;
+        _zebraThreshold = nextThreshold;
+        ++_monitorEpoch;
+        _lastSubmittedAudioFrame = -1;
     }
 
     private PreviewResolutionMode _qualityMode = PreviewResolutionMode.Adaptive;
@@ -401,7 +407,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         }
         if (audioDeadline && PreviewSchedulingPolicy.DuplicateGpuDeadline(
                 frame, _lastSubmittedAudioFrame,
-                _lastSubmittedPlanEpoch == _planEpoch))
+                _lastSubmittedPlanEpoch == _planEpoch &&
+                _lastSubmittedMonitorEpoch == _monitorEpoch))
         {
             // A matching completed submission is reusable, but a failed
             // keyed-mutex import must not be hidden behind a duplicate hit.
@@ -452,6 +459,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             {
                 _lastSubmittedAudioFrame = frame;
                 _lastSubmittedPlanEpoch = _planEpoch;
+                _lastSubmittedMonitorEpoch = _monitorEpoch;
             }
             _worker = RenderAndPresentAsync(compositor, _generation,
                 _planEpoch, timelineTime, slot, times, parameters,

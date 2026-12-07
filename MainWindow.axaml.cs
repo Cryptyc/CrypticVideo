@@ -2269,6 +2269,9 @@ public partial class MainWindow : Window
                 _activePlaybackRevision, _revision,
                 frame.VideoGraph, _activePlaybackVideoGraph)))
             return;
+        // An already-dispatched software still must not repopulate the
+        // image, comparison state or scopes after a native handover.
+        if (ProfessionalGpuDisplayActive()) return;
         if (_previewBitmap is null || _viewerImage is null) return;
         // Return to the fixed, bounded playback bitmap after an earlier
         // full-quality paused frame; never copy 960x540 bytes into a 4K frame.

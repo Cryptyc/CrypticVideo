@@ -273,12 +273,12 @@ float3 SpatialSample(float2 uv,float radius,float sharpen,bool adjustment) {
 // only on the FINAL ACTIVE stage by C#, so effects, compositing and export
 // parity stay unchanged. BGRA8 cannot represent raw HDR luminance in nits;
 // false colour and zebra operate on the actual tone-mapped SDR output.
-float3 MonitorSignal(float3 rgb,float2 uv) {
+float3 MonitorSignal(float3 rgb,float2 pixel) {
     int mode=(int)Additional.x;
     if(mode==0)return rgb;
     float y=dot(saturate(rgb),float3(.2126,.7152,.0722));
     if(mode==1) {
-        float stripes=frac((uv.x*1920+uv.y*1080)/16.0);
+        float stripes=frac((pixel.x+pixel.y)/16.0);
         return y>=Additional.y && stripes<.5
             ? lerp(rgb,float3(1.0,.72,.05),.85) : rgb;
     }
@@ -307,7 +307,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float2 sourceUV=float2(c*offset.x+s*offset.y,
         -s*offset.x+c*offset.y)/zoom+.5;
     if(!adjust&&(any(sourceUV<0)||any(sourceUV>1)))
-        return float4(MonitorSignal(base.rgb,uv),base.a);
+        return float4(MonitorSignal(base.rgb,i.position.xy),base.a);
 
     float4 image=adjust?base:LayerImage.Sample(LinearSampler,sourceUV);
     float blur=SpatialEffects.x;
@@ -321,14 +321,14 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float weight=saturate(Grade.x)*MaskCoverage(adjust?uv:sourceUV)
         *TransitionCoverage(uv);
     if(adjust)
-        return float4(MonitorSignal(lerp(base.rgb,rgb,weight),uv),base.a);
+        return float4(MonitorSignal(lerp(base.rgb,rgb,weight),i.position.xy),base.a);
 
     weight*=image.a; // preserve transparent Skia motion graphic alpha
     float3 mixed=Blend(base.rgb,rgb,(int)Grade2.y);
     float resultAlpha=weight+base.a*(1-weight);
     float3 combined=(mixed*weight+base.rgb*base.a*(1-weight))/
         max(.000001,resultAlpha);
-    return float4(MonitorSignal(saturate(combined),uv),
+    return float4(MonitorSignal(saturate(combined),i.position.xy),
         saturate(resultAlpha));
 }
 )HLSL";
@@ -769,6 +769,11 @@ public:
                 Draw(*_sources[i],layers[i],
                     _pingpong[current],_pingpong[1-current]);
                 current=1-current;
+            }
+            if(count==0 && Count()>0 && layers[0].additional.x==2.0f) {
+                // The displayed black background is in false-colour band 0.
+                const FLOAT darkBand[]={.28f,.06f,.46f,1};
+                _context->ClearRenderTargetView(_pingpong[0].target.Get(),darkBand);
             }
             _context->CopyResource(dest.texture.Get(),
                 _pingpong[current].texture.Get());

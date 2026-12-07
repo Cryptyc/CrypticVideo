@@ -45,7 +45,8 @@ internal static class GpuAdvancedPreparationService
 
     public static async Task<Prepared> PrepareAsync(
         RenderSequence source, IProgress<RenderProgress>? progress,
-        CancellationToken cancellation, bool highQualityMonitor = false)
+        CancellationToken cancellation, bool highQualityMonitor = false,
+        string? protectedPath = null)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException(
@@ -69,10 +70,21 @@ internal static class GpuAdvancedPreparationService
             Directory.CreateDirectory(CacheDirectory);
             var fingerprint = HashSnapshot(source, width, height, bitrate);
             var output = Path.Combine(CacheDirectory, fingerprint + ".mp4");
-            var cached = File.Exists(output) &&
-                new FileInfo(output).Length >= 1024;
+            var cached = await ValidateCacheAsync(output, source, profile, cancellation);
             if (!cached)
             {
+                if (File.Exists(output))
+                {
+                    if (string.Equals(output, protectedPath, StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("Invalid prepared file is still in use; disable GPU FX and retry.");
+                    File.Delete(output);
+                }
+                var reserve = EstimatedPreparationBytes(source.DurationSeconds, profile);
+                PruneCache(output, protectedPath, reserve);
+                var root = Path.GetPathRoot(Path.GetFullPath(CacheDirectory));
+                if (root is not null && new DriveInfo(root).AvailableFreeSpace < reserve)
+                    throw new IOException("Not enough free disk space for the prepared GPU reference.");
+
                 using var timing = RendererProfiler.Measure(
                     "Phase 5 FFmpeg advanced subgraph preparation");
                 progress?.Report(new RenderProgress(0,
@@ -89,16 +101,52 @@ internal static class GpuAdvancedPreparationService
                     SdrPreview: true);
                 await TimelineRenderService.RenderAsync(source, settings,
                     progress, cancellation, background: true);
-                if (!File.Exists(output) ||
-                    new FileInfo(output).Length < 1024)
+                if (!await ValidateCacheAsync(output, source, profile, cancellation))
+                {
+                    if (File.Exists(output)) File.Delete(output);
                     throw new IOException(
-                        "Prepared GPU video was not written by the FFmpeg render backend.");
+                        "Prepared GPU video did not match the expected SDR reference profile.");
+                }
             }
             cancellation.ThrowIfCancellationRequested();
-            PruneCache(output);
+            // Touch on successful reuse so pruning is based on actual use.
+            try { File.SetLastWriteTimeUtc(output, DateTime.UtcNow); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            PruneCache(output, protectedPath);
             return FromFile(source, output, cached, width, height);
         }
         finally { Gate.Release(); }
+    }
+
+    internal static long EstimatedPreparationBytes(double seconds, MonitoringProfile profile) =>
+        checked((long)Math.Ceiling(seconds * (profile.BitrateKbps + 320) * 1000 / 8 * 1.25)
+            + 128L * 1024 * 1024);
+
+    internal static bool MatchesProfile(MediaAsset media, double duration,
+        double fps, MonitoringProfile profile) =>
+        media.HasVideo && media.Width == profile.Width && media.Height == profile.Height &&
+        string.Equals(media.VideoCodec, "h264", StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(media.PixelFormat, "yuv420p", StringComparison.OrdinalIgnoreCase) &&
+        media.ColourInfo.Detected == SourceColourOverride.Rec709 &&
+        !media.ColourInfo.FullRange && !media.ColourInfo.Rgb &&
+        double.IsFinite(media.DurationSeconds) &&
+        Math.Abs(media.DurationSeconds - duration) <= Math.Max(.25, 2 / Math.Max(1, fps));
+
+    private static async Task<bool> ValidateCacheAsync(string path, RenderSequence source,
+        MonitoringProfile profile, CancellationToken cancellation)
+    {
+        if (!File.Exists(path) || new FileInfo(path).Length < 1024) return false;
+        try
+        {
+            var media = await FfmpegMediaService.ProbeAsync(path, cancellation);
+            return MatchesProfile(media, source.DurationSeconds, source.FramesPerSecond, profile);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or JsonException)
+        {
+            return false;
+        }
     }
 
     private static Prepared FromFile(RenderSequence original,
@@ -167,7 +215,7 @@ internal static class GpuAdvancedPreparationService
         return Convert.ToHexString(digest).ToLowerInvariant();
     }
 
-    private static void PruneCache(string inUse)
+    private static void PruneCache(string inUse, string? protectedPath, long reserve = 0)
     {
         try
         {
@@ -178,11 +226,12 @@ internal static class GpuAdvancedPreparationService
             long total = paths.Sum(f => f.Length);
             foreach (var file in paths)
             {
-                if (total <= MaxCacheBytes &&
+                if (total <= Math.Max(0, MaxCacheBytes - reserve) &&
                     file.LastWriteTimeUtc >= DateTime.UtcNow.AddDays(-7))
                     continue;
                 if (string.Equals(file.FullName, inUse,
-                    StringComparison.OrdinalIgnoreCase))
+                    StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(file.FullName, protectedPath, StringComparison.OrdinalIgnoreCase))
                     continue;
                 try
                 {
