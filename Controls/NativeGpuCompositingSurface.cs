@@ -123,7 +123,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _stillRetry.Stop();
                 return;
             }
-            if (RequestTime(latest))
+            if (RequestTimeCore(latest, pausedStill: true))
             {
                 _latestStillTime = null;
                 _stillRetry.Stop();
@@ -313,7 +313,10 @@ internal sealed class NativeGpuCompositingSurface : Control
     /// device. Evaluates immutable keyframes now, then does GPU work on a
     /// background worker. No decode queue can grow beyond one pending frame.
     /// </summary>
-    public bool RequestTime(double timelineTime)
+    public bool RequestTime(double timelineTime) =>
+        RequestTimeCore(timelineTime, pausedStill: false);
+
+    private bool RequestTimeCore(double timelineTime, bool pausedStill)
     {
         var plan = _plan;
         var compositor = _compositor;
@@ -351,7 +354,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _lastAdmittedAt = _renderStarted;
             _worker = RenderAndPresentAsync(compositor, _generation,
                 _planEpoch, timelineTime, slot, times, parameters,
-                _pausedQuality, _stillRequestEpoch);
+                pausedStill, _stillRequestEpoch);
             return true;
         }
         // All output slots are busy. Drop this native frame, not the
@@ -382,7 +385,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _resize.Stop();
             _resize.Start();
         }
-        if (!_rendering && RequestTime(timelineTime))
+        if (!_rendering && RequestTimeCore(timelineTime, pausedStill: true))
         {
             _latestStillTime = null;
             _stillRetry.Stop();
