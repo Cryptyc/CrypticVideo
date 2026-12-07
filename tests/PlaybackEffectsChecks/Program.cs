@@ -1458,6 +1458,8 @@ if (args.Length > 0 && args[0] == "--scrub-smoke")
         TaskCreationOptions.RunContinuationsAsynchronously);
     var advanced = new TaskCompletionSource<bool>(
         TaskCreationOptions.RunContinuationsAsynchronously);
+    byte[]? frameFive = null;
+    byte[]? frameTwentyFive = null;
     using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
     var read = FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(sequence,
         SequenceTimecode.SecondsAt(window.FirstFrame, sequence.FrameRate),
@@ -1468,8 +1470,16 @@ if (args.Length > 0 && args[0] == "--scrub-smoke")
             if (pixels.Length != FfmpegMediaService.FrameByteCount)
                 throw new InvalidOperationException(
                     "Scrub FFmpeg output is not one complete BGRA still.");
-            if (frame == 5) initial.TrySetResult(true);
-            if (frame == 25) advanced.TrySetResult(true);
+            if (frame == 5)
+            {
+                frameFive = pixels;
+                initial.TrySetResult(true);
+            }
+            if (frame == 25)
+            {
+                frameTwentyFive = pixels;
+                advanced.TrySetResult(true);
+            }
             return Task.CompletedTask;
         }, deadline.Token, cache: null,
         resolution: PreviewResolutionMode.Performance,
@@ -1486,8 +1496,34 @@ if (args.Length > 0 && args[0] == "--scrub-smoke")
             deadline.Token);
         session.Complete();
         await read.WaitAsync(TimeSpan.FromSeconds(10), deadline.Token);
-        Console.WriteLine("PASS real FFmpeg scrub: frames 5 and 25 " +
-            "from one decoder invocation; paused read resumed then exited cleanly.");
+        if (frameFive is null || frameTwentyFive is null ||
+            SHA256.HashData(frameFive).SequenceEqual(
+                SHA256.HashData(frameTwentyFive)))
+            throw new InvalidOperationException(
+                "The scrub stream returned identical pixels at distinct moving-source times.");
+
+        // Independently seek frame 25 using the established one-frame
+        // production preview. Verify actual image identity rather than
+        // only callback indices and raw byte counts.
+        var independent = await FfmpegTimelinePreviewPlayer.DecodeStillAsync(
+            sequence, SequenceTimecode.SecondsAt(25, sequence.FrameRate),
+            PreviewDecodeMode.Software, deadline.Token);
+        if (independent is null ||
+            independent.Length != frameTwentyFive.Length)
+            throw new InvalidOperationException(
+                "Independent direct-seek frame was incomplete.");
+        long rgbDifference = 0;
+        for (var i = 0; i < independent.Length; i += 4)
+            rgbDifference += Math.Abs(independent[i] - frameTwentyFive[i]) +
+                Math.Abs(independent[i + 1] - frameTwentyFive[i + 1]) +
+                Math.Abs(independent[i + 2] - frameTwentyFive[i + 2]);
+        var mae = rgbDifference / (double)(independent.Length / 4 * 3);
+        if (mae > 10)
+            throw new InvalidOperationException(
+                $"Retargeted frame differs from independent seek (RGB MAE={mae:0.##}).");
+        Console.WriteLine("PASS real FFmpeg scrub: distinct moving pixels, " +
+            "independent frame-25 comparison MAE=" + mae.ToString("0.##") +
+            "; one decoder invocation paused, resumed and exited cleanly.");
     }
     catch (Exception ex)
     {
