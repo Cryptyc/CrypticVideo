@@ -14,6 +14,7 @@ param(
     [string]$FfmpegDirectory = '',
     [switch]$GenerateMedia,
     [switch]$Benchmark,
+    [switch]$CacheWorker,
     [string]$BenchmarkReport = (Join-Path $PSScriptRoot '..\benchmark-reports\scrub-pr4-comparison.json')
 )
 Set-StrictMode -Version Latest
@@ -61,6 +62,14 @@ try {
         throw "FFmpeg scrub decoder reuse smoke failed (exit $LASTEXITCODE)."
     }
     Write-Host 'Decoder reuse smoke succeeded.' -ForegroundColor Green
+    if ($CacheWorker) {
+        Write-Host 'Running real FFV1 background-cache worker, hash-change and cancellation integration...'
+        & dotnet run -c Debug --project $project -- --cache-worker-smoke $source
+        if ($LASTEXITCODE -ne 0) {
+            throw "FFV1 cache worker integration failed (exit $LASTEXITCODE)."
+        }
+        Write-Host 'FFV1 cache worker integration succeeded.' -ForegroundColor Green
+    }
     if ($Benchmark) {
         $report = [System.IO.Path]::GetFullPath($BenchmarkReport)
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $report) | Out-Null

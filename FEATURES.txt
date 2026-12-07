@@ -2,6 +2,37 @@
 
 This file contains the detailed feature descriptions, editing workflows, implementation notes, and manual regression checklists previously kept in README.md. For building and running the editor, see README.md.
 
+## Smarter Preview Caching and GPU Scheduling — Preview PR 5
+
+Cache generation follows the playhead and scrub direction, prioritising
+nearby FFV1 tiles while limiting work under memory pressure. Changed
+effect/proxy/source graph hashes cancel obsolete jobs even when the
+playhead remains in the same tile. A short frame-step retains a useful
+nearby in-progress render; a sustained drag, distant jump or GPU-first
+playback preempts background work. Completed, content-addressed tiles
+remain available throughout these scheduling changes.
+
+Consecutive slow playback intervals throttle speculative FFV1 work,
+which resumes after stable playback. Telemetry uses the FFmpeg player's
+actual per-interval maximum lateness rather than a synthetic cumulative
+maximum; every new planner has its own generation and only the latest
+can release foreground suspension.
+
+The native GPU-first compositor coalesces duplicate rational audio-clock
+deadlines and continues presenting the newest completed frame even when
+a heavily loaded GPU falls behind. It discards output only when another
+newer image is already available or a transport seek invalidated it;
+otherwise an artificial late-frame drop would worsen smoothness.
+The five-second native render watchdog executes before duplicate
+deadline coalescing. Live playback retains the existing D3D11 texture
+pool and avoids resize-induced device recreation.
+
+See `docs/PREVIEW_PR5_SMART_CACHE_GPU_SCHEDULING.md`. The opt-in
+`scripts/Test-ScrubDecoderReuse.ps1 -GenerateMedia -CacheWorker -Benchmark`
+validates actual FFmpeg cache rendering/cancellation, retained ready
+tiles and software benchmark output on Windows. Final export, project
+serialization, GPU DLL ABI and CI/build workflows remain unchanged.
+
 ## High-Performance Scrubbing and Decoder Reuse — Preview PR 4
 
 Paused FFmpeg preview uses a retargetable, demand-driven decoder session.

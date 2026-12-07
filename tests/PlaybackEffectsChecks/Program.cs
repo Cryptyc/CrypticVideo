@@ -34,6 +34,186 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("smart preview cache prioritizes current tile and scrub direction", () =>
+{
+    var forward = PreviewSchedulingPolicy.CachePriority(
+        8, 20, new PreviewSchedulingPolicy.CacheHints(
+            Direction: 1, Playing: true));
+    var reverse = PreviewSchedulingPolicy.CachePriority(
+        8, 20, new PreviewSchedulingPolicy.CacheHints(
+            Direction: -1, Playing: true));
+    Expect(forward[0] == 8 && forward[1] == 9 &&
+        forward.Contains(13) && !forward.Contains(6),
+        "forward playback did not prioritize ahead of the playhead");
+    Expect(reverse[0] == 8 && reverse[1] == 7 &&
+        reverse.Contains(3) && !reverse.Contains(10),
+        "reverse playback still planned forward-heavy tiles");
+
+    var stationary = PreviewSchedulingPolicy.CachePriority(
+        8, 20, new PreviewSchedulingPolicy.CacheHints(
+            Direction: -1, Playing: false));
+    Expect(stationary.Contains(7) && stationary.Contains(9) &&
+        stationary.Distinct().Count() == stationary.Count,
+        "stationary edit cache omitted neighbours or duplicated a tile");
+    var pressure = PreviewSchedulingPolicy.CachePriority(
+        8, 20, new PreviewSchedulingPolicy.CacheHints(
+            Direction: 1, Playing: true, HighMemoryPressure: true));
+    Expect(pressure.Count == 3 && pressure[0] == 8,
+        "memory pressure retained excessive cache generation targets");
+    var first = PreviewSchedulingPolicy.CachePriority(
+        0, 20, new PreviewSchedulingPolicy.CacheHints());
+    var last = PreviewSchedulingPolicy.CachePriority(
+        19, 20, new PreviewSchedulingPolicy.CacheHints());
+    Expect(first.All(x => x >= 0 && x < 20) &&
+        last.All(x => x >= 0 && x < 20),
+        "cache schedule planned out-of-sequence segment");
+    Expect(!PreviewSchedulingPolicy.PreemptCacheTile(7, 8) &&
+        PreviewSchedulingPolicy.PreemptCacheTile(7, 11),
+        "cache job preemption thrashes on adjacent playhead movements");
+    foreach (var count in new[] { 1, 2, 5, 50 })
+        for (var center = 0; center < count; center++)
+        {
+            var indices = PreviewSchedulingPolicy.CachePriority(center,
+                count, new PreviewSchedulingPolicy.CacheHints(-1, true));
+            Expect(indices[0] == center &&
+                indices.All(i => i >= 0 && i < count) &&
+                indices.Distinct().Count() == indices.Count,
+                "cache priority contains invalid or duplicate tiles");
+        }
+});
+
+Check("background cache preemption honours graph hash and short frame steps", () =>
+{
+    Expect(!PreviewSchedulingPolicy.PreemptChangedCacheJob(
+            8, 8, "graph-a", "graph-a") &&
+        PreviewSchedulingPolicy.PreemptChangedCacheJob(
+            8, 8, "graph-a", "graph-b") &&
+        PreviewSchedulingPolicy.PreemptChangedCacheJob(
+            8, 8, "graph-a", null) &&
+        PreviewSchedulingPolicy.PreemptChangedCacheJob(
+            8, 12, "graph-a", "graph-a"),
+        "same-tile visual edit or distant seek failed to preempt obsolete FFV1 job");
+    Expect(!PreviewSchedulingPolicy.PreemptForForeground(
+            activeTile: 8, targetTile: 8, sustainedScrub: false) &&
+        !PreviewSchedulingPolicy.PreemptForForeground(
+            activeTile: 9, targetTile: 8, sustainedScrub: false) &&
+        PreviewSchedulingPolicy.PreemptForForeground(
+            activeTile: 8, targetTile: 8, sustainedScrub: true) &&
+        PreviewSchedulingPolicy.PreemptForForeground(
+            activeTile: 12, targetTile: 8, sustainedScrub: false),
+        "nearby one-frame seek destroyed relevant tile or sustained drag failed to cancel it");
+});
+
+Check("cache planning generation and GPU hang checks retain recovery ownership", () =>
+{
+    Expect(PreviewSchedulingPolicy.CurrentCachePlan(8, 8, cancelled: false) &&
+        !PreviewSchedulingPolicy.CurrentCachePlan(7, 8, cancelled: false) &&
+        !PreviewSchedulingPolicy.CurrentCachePlan(8, 8, cancelled: true),
+        "obsolete cache snapshot could resume worker during a new seek");
+    Expect(!PreviewSchedulingPolicy.StalledGpuRender(
+            rendering: false, TimeSpan.FromSeconds(12)) &&
+        !PreviewSchedulingPolicy.StalledGpuRender(
+            rendering: true, TimeSpan.FromSeconds(4.9)) &&
+        PreviewSchedulingPolicy.StalledGpuRender(
+            rendering: true, TimeSpan.FromSeconds(5.1)) &&
+        !PreviewSchedulingPolicy.StalledGpuImport(
+            importPending: false, TimeSpan.FromSeconds(4)) &&
+        !PreviewSchedulingPolicy.StalledGpuImport(
+            importPending: true, TimeSpan.FromSeconds(2.9)) &&
+        PreviewSchedulingPolicy.StalledGpuImport(
+            importPending: true, TimeSpan.FromSeconds(3.1)),
+        "duplicate GPU frame requests could bypass a hung render or texture import");
+});
+
+Check("per-interval playback lateness catches persistent slow playback", () =>
+{
+    var pressure = new PreviewRenderPressure();
+    // The FFmpeg player resets maxLatenessMs after each telemetry event;
+    // no new-all-time-maximum filter should mask subsequent slow ticks.
+    Expect(!pressure.Observe(100, 0, 130) &&
+        pressure.Observe(100, 0, 115),
+        "two successive slow intervals failed to suspend FFV1 cache");
+    Expect(pressure.Observe(100, 0, 120),
+        "a third slow interval incorrectly resumed the cache");
+    Expect(pressure.Observe(100, 0, 0) &&
+        pressure.Observe(100, 0, 0) &&
+        !pressure.Observe(100, 0, 0),
+        "background cache did not resume after three healthy intervals");
+});
+
+Check("preview pressure throttles only after sustained misses and recovers", () =>
+{
+    var pressure = new PreviewRenderPressure();
+    Expect(!pressure.Observe(90, 10, 95),
+        "one high-lateness interval incorrectly suspended background rendering");
+    Expect(pressure.Observe(80, 20, 120) &&
+        pressure.SlowWindows == 2,
+        "sustained playback drops failed to throttle FFV1 background work");
+    Expect(pressure.Observe(100, 0, 0) &&
+        pressure.Observe(100, 0, 0),
+        "throttle recovered before stable playback");
+    Expect(!pressure.Observe(100, 0, 0),
+        "cache was never re-enabled after three healthy intervals");
+    pressure.Reset();
+    Expect(!pressure.ThrottleCache && pressure.SlowWindows == 0 &&
+        !pressure.Observe(0, 0, 120),
+        "empty telemetry or new playback generation inherited stale throttling");
+});
+
+Check("native GPU scheduler coalesces duplicate audio deadlines and drops stale output", () =>
+{
+    foreach (var rate in new[] { SequenceFrameRate.Fps24,
+                 SequenceFrameRate.Fps29_97, SequenceFrameRate.Fps30,
+                 SequenceFrameRate.Fps59_94, SequenceFrameRate.Fps60 })
+    {
+        var frame = 241;
+        var time = SequenceTimecode.SecondsAt(frame, rate);
+        Expect(PreviewSchedulingPolicy.GpuFrame(time, rate) == frame,
+            "GPU deadline roundtrip drifted for an exact rational timebase");
+        Expect(PreviewSchedulingPolicy.DuplicateGpuDeadline(
+            frame, frame, samePlan: true) &&
+            !PreviewSchedulingPolicy.DuplicateGpuDeadline(
+                frame, frame, samePlan: false),
+            "native duplicated new plan frames or rendered redundant callbacks");
+        Expect(!PreviewSchedulingPolicy.ObsoleteGpuDeadline(frame, frame + 2) &&
+            PreviewSchedulingPolicy.ObsoleteGpuDeadline(frame, frame + 3) &&
+            !PreviewSchedulingPolicy.ObsoleteGpuDeadline(frame + 1, frame),
+            "GPU presentation accepted excessively late or future audio frames");
+        Expect(!PreviewSchedulingPolicy.DiscardLateGpuFrame(
+                   frame, frame + 4, latestSubmittedFrame: frame - 1) &&
+               !PreviewSchedulingPolicy.DiscardLateGpuFrame(
+                   frame, frame + 4, latestSubmittedFrame: frame) &&
+               PreviewSchedulingPolicy.DiscardLateGpuFrame(
+                   frame, frame + 4, latestSubmittedFrame: frame + 1),
+            "native GPU discarded the only completed frame under overload");
+    }
+});
+
+Check("background cache suspension never discards completed render data", () =>
+{
+    using var cache = new BackgroundPreviewCache(enabled: false);
+    cache.SetForegroundDemand(interactiveSeek: true,
+        gpuFirstPlayback: false);
+    Expect(cache.RenderingSuspended,
+        "foreground seek did not suspend low-priority FFV1 rendering");
+    cache.SetPlaybackPressure(true);
+    cache.SetForegroundDemand(interactiveSeek: false,
+        gpuFirstPlayback: false);
+    Expect(cache.RenderingSuspended,
+        "cache resumed despite sustained missed playback deadlines");
+    cache.SetPlaybackPressure(false);
+    Expect(!cache.RenderingSuspended,
+        "cache stayed paused after seek and playback pressure recovered");
+    cache.SetForegroundDemand(interactiveSeek: false,
+        gpuFirstPlayback: true);
+    Expect(cache.RenderingSuspended,
+        "GPU-first playback competed with FFV1 cache background work");
+    cache.SetForegroundDemand(interactiveSeek: false,
+        gpuFirstPlayback: false);
+    Expect(!cache.RenderingSuspended,
+        "cache failed to resume after GPU-first playback ended");
+});
+
 Check("scrub decoder windows are bounded, rational and direction-aware", () =>
 {
     var forward = ScrubDecoderSession.Plan(100, 99, 999, 24, false);
@@ -1531,6 +1711,30 @@ if (args.Length > 0 && args[0] == "--scrub-smoke")
         deadline.Cancel();
         try { await read; } catch (Exception) { /* Original failure is reported below. */ }
         Console.Error.WriteLine("FAIL real FFmpeg decoder reuse: " + ex);
+        Environment.ExitCode = 1;
+    }
+}
+
+// Optional real FFV1 cache-worker integration (never executed in CI).
+// Existing deterministic Phase 0 media recommended.
+// Usage: --cache-worker-smoke <source.mp4>
+if (args.Length > 0 && args[0] == "--cache-worker-smoke")
+{
+    if (args.Length != 2 || !File.Exists(args[1]))
+    {
+        Console.Error.WriteLine("Usage: --cache-worker-smoke <source.mp4>");
+        Environment.ExitCode = 2;
+        return;
+    }
+    try
+    {
+        await CrypticVideo.Tests.PreviewCacheWorkerIntegration.RunAsync(
+            Path.GetFullPath(args[1]));
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine(
+            "FAIL real FFV1 background cache worker: " + ex);
         Environment.ExitCode = 1;
     }
 }

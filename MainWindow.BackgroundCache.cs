@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Avalonia.Threading;
 using CrypticVideo.Services;
 
@@ -7,11 +8,79 @@ public partial class MainWindow
 {
     private readonly object _cachePlanningGate = new();
     private CancellationTokenSource? _cachePlanningCancel;
+    private long _cachePlanGeneration;
+    private long _lastCacheGestureTicks;
+    private int _rapidCacheSeekCount;
+    private readonly PreviewRenderPressure _cachePlaybackPressure = new();
+    private double _cacheLastSeekSeconds = double.NaN;
+    private int _cacheSeekDirection = 1;
+    private int _cacheLastPresented = 0;
+    private int _cacheLastDropped = 0;
+
+    /// <summary>Foreground responsiveness outranks cache generation.
+    /// Cursor direction is sampled on the UI thread before the preview
+    /// debounce, not inferred from a possibly obsolete background plan.</summary>
+    private void NoteCacheSeek(double seconds)
+    {
+        var moved = double.IsFinite(_cacheLastSeekSeconds) &&
+            Math.Abs(seconds - _cacheLastSeekSeconds) >
+                0.4 / Math.Max(1, _project.FrameRate);
+        if (moved)
+        {
+            _cacheSeekDirection = seconds > _cacheLastSeekSeconds ? 1 : -1;
+            var now = Stopwatch.GetTimestamp();
+            _rapidCacheSeekCount = _lastCacheGestureTicks != 0 &&
+                Stopwatch.GetElapsedTime(_lastCacheGestureTicks, now) <
+                    TimeSpan.FromMilliseconds(250)
+                ? Math.Min(_rapidCacheSeekCount + 1, 4) : 1;
+            _lastCacheGestureTicks = now;
+        }
+        else _rapidCacheSeekCount = 0;
+        _cacheLastSeekSeconds = seconds;
+        // Invalidate a planner already hashing the previous viewport.
+        // Otherwise it could finish later and unsuspend the FFV1 worker
+        // during the newest drag gesture.
+        CancelRenderCachePlanning();
+        _renderCache.SetForegroundDemand(interactiveSeek: true,
+            gpuFirstPlayback: HasEligibleGpuFirstPlan(),
+            foregroundTile: PreviewFrameConsistency.FrameAt(seconds,
+                _project.SequenceSettings.FrameRate) /
+                    BackgroundPreviewCache.SegmentFrames,
+            sustainedScrub: _rapidCacheSeekCount >= 3);
+    }
+
+    private void ResetCachePlaybackPressure()
+    {
+        _cachePlaybackPressure.Reset();
+        _cacheLastPresented = 0;
+        _cacheLastDropped = 0;
+        _renderCache.SetPlaybackPressure(false);
+    }
+
+    private void UpdateCachePlaybackPressure(PreviewPlaybackTelemetry sample)
+    {
+        var presented = Math.Max(0, sample.Presented - _cacheLastPresented);
+        var dropped = Math.Max(0, sample.Dropped - _cacheLastDropped);
+        _cacheLastPresented = sample.Presented;
+        _cacheLastDropped = sample.Dropped;
+        // FfmpegTimelinePreviewPlayer.Continuous resets its maximum lateness
+        // after EACH telemetry tick; this is already interval data. Taking
+        // a new all-time maximum masked consecutive 115/120 ms slow ticks.
+        var throttle = _cachePlaybackPressure.Observe(
+            presented, dropped, sample.MaximumLatenessMs);
+        _renderCache.SetPlaybackPressure(throttle);
+        _gpuCompositeSurface?.ObservePlaybackPressure(
+            Math.Max(_compositePlayer.SlowPreviewWindows,
+                _cachePlaybackPressure.SlowWindows));
+        RendererProfiler.Observe("Cache throttle due to preview pressure",
+            throttle ? 1 : 0);
+    }
 
     private void CancelRenderCachePlanning()
     {
         lock (_cachePlanningGate)
         {
+            ++_cachePlanGeneration;
             _cachePlanningCancel?.Cancel();
             _cachePlanningCancel = null;
         }
@@ -37,6 +106,7 @@ public partial class MainWindow
             {
                 CancelRenderCachePlanning();
                 _renderCache.ResetProject();
+                _renderCache.SetForegroundDemand(false, false);
                 return;
             }
             try
@@ -46,18 +116,56 @@ public partial class MainWindow
                 // project never blocks pointer drags or the playhead.
                 var snapshot = CapturePreviewSequence();
                 var playhead = _project.PlayheadSeconds;
+                var hints = new PreviewSchedulingPolicy.CacheHints(
+                    _cacheSeekDirection, _playingRequested,
+                    AdaptivePreviewPolicy.HighMemoryPressure());
                 CancellationTokenSource cancellation;
+                long generation;
+                // The completion of an older snapshot must not resume the
+                // worker or change GPU-first status after a newer seek.
+                var gpuFirstPlayback = _playingRequested &&
+                    _activeGpuFirstPlayback;
                 lock (_cachePlanningGate)
                 {
                     _cachePlanningCancel?.Cancel();
+                    generation = ++_cachePlanGeneration;
                     cancellation = new CancellationTokenSource();
                     _cachePlanningCancel = cancellation;
                 }
                 _ = Task.Run(() =>
                 {
-                    try { _renderCache.Schedule(snapshot, playhead, cancellation.Token); }
+                    try
+                    {
+                        _renderCache.Schedule(snapshot, playhead,
+                            cancellation.Token, hints);
+                        lock (_cachePlanningGate)
+                        {
+                            if (PreviewSchedulingPolicy.CurrentCachePlan(
+                                    generation, _cachePlanGeneration,
+                                    cancellation.IsCancellationRequested) &&
+                                ReferenceEquals(_cachePlanningCancel,
+                                    cancellation))
+                                _renderCache.SetForegroundDemand(false,
+                                    gpuFirstPlayback);
+                        }
+                    }
                     catch (OperationCanceledException) { }
-                    catch (Exception ex) { DiagnosticsLog.LogIgnored("Background cache scheduling", ex); }
+                    catch (Exception ex)
+                    {
+                        DiagnosticsLog.LogIgnored("Background cache scheduling", ex);
+                        // Recover from a planning exception; avoid leaving
+                        // cache rendering suspended until another gesture.
+                        lock (_cachePlanningGate)
+                        {
+                            if (PreviewSchedulingPolicy.CurrentCachePlan(
+                                    generation, _cachePlanGeneration,
+                                    cancellation.IsCancellationRequested) &&
+                                ReferenceEquals(_cachePlanningCancel,
+                                    cancellation))
+                                _renderCache.SetForegroundDemand(false,
+                                    gpuFirstPlayback);
+                        }
+                    }
                     finally
                     {
                         lock (_cachePlanningGate)
@@ -74,6 +182,8 @@ public partial class MainWindow
                 // A temporarily invalid edit or missing source is diagnosed
                 // by the foreground preview, not by low-priority caching.
                 DiagnosticsLog.LogIgnored("Background cache planning", ex);
+                _renderCache.SetForegroundDemand(false,
+                    _playingRequested && _activeGpuFirstPlayback);
             }
         };
     }
@@ -81,14 +191,19 @@ public partial class MainWindow
     private void RequestRenderCacheSchedule()
     {
         if (_closing || !_renderCache.Enabled) return;
+        // A new debounce request supersedes the old *planner now*, not
+        // 320 ms later when its replacement finally starts hashing.
+        CancelRenderCachePlanning();
         _renderCacheDebounce.Stop();
         _renderCacheDebounce.Start();
     }
 
     private void OnRenderCachePlaybackFrame(double seconds)
     {
-        var frame = (int)Math.Round(seconds * _project.FrameRate);
+        var frame = PreviewFrameConsistency.FrameAt(
+            seconds, _project.SequenceSettings.FrameRate);
         var tile = frame / BackgroundPreviewCache.SegmentFrames;
+        _cacheSeekDirection = 1;
         if (tile == _lastCachePlaybackTile) return;
         _lastCachePlaybackTile = tile;
         RequestRenderCacheSchedule();
