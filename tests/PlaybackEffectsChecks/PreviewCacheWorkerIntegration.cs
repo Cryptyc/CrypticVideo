@@ -1,0 +1,152 @@
+using CrypticVideo.Models;
+using CrypticVideo.Services;
+
+namespace CrypticVideo.Tests;
+
+/// <summary>
+/// Explicit opt-in, real-FFmpeg background cache worker smoke. The isolated
+/// temp cache folder and cancellable test barrier make hash-change and
+/// foreground cancellation reproducible on fast/slow Windows machines.
+/// Requires existing benchmark MP4; never runs as an ordinary headless test.
+/// </summary>
+internal static class PreviewCacheWorkerIntegration
+{
+    internal static async Task RunAsync(string source)
+    {
+        if (!File.Exists(source))
+            throw new FileNotFoundException("Cache integration input not found", source);
+
+        var folder = Path.Combine(Path.GetTempPath(),
+            "crypticvideo-cache-pr5-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        using var cache = new BackgroundPreviewCache(
+            enabled: true, limitMb: 256, folder: folder);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(4));
+        var token = timeout.Token;
+        try
+        {
+            var basic = new RenderClip("cache-integration", source, 2,
+                0, 6, 0, new ClipEffects(), false, false, "",
+                Array.Empty<ClipKeyframe>(), VideoTransitionKind.None,
+                0, 0, AudioTransitionKind.None, 0, 0);
+            RenderSequence Scene(ClipEffects effects) =>
+                new(new[] { basic with { Effects = effects } }, 6,
+                    SequenceSettings.Default, Tracks: TimelineTrack.Defaults());
+
+            var baseScene = Scene(new ClipEffects());
+            var changedScene = Scene(new ClipEffects(Zoom: 1.10));
+            var finalScene = Scene(new ClipEffects(RotationDegrees: 13));
+            cache.Schedule(baseScene, 0, token);
+            var readyA = await AwaitReadyAsync(cache, baseScene, token);
+            if (!File.Exists(readyA.FilePath))
+                throw new InvalidOperationException(
+                    "FFmpeg did not atomically publish the first ready cache tile.");
+
+            var started = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancelled = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            cache.BeforeRenderAsync = async (_, jobToken) =>
+            {
+                using var cancellation = jobToken.Register(() =>
+                    cancelled.TrySetResult(true));
+                started.TrySetResult(true);
+                await Task.Delay(Timeout.InfiniteTimeSpan, jobToken);
+            };
+
+            // The second graph's FFmpeg task is held *after* the worker
+            // claims it but *before* spawning a child, making cancellation
+            // deterministic regardless of source complexity or CPU speed.
+            cache.Schedule(changedScene, 0, token);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(15), token);
+
+            cache.SetForegroundDemand(interactiveSeek: true,
+                gpuFirstPlayback: false,
+                foregroundTile: 0, sustainedScrub: false);
+            await Task.Delay(75, token);
+            if (cancelled.Task.IsCompleted)
+                throw new InvalidOperationException(
+                    "One-frame seek killed a relevant same-tile FFV1 render.");
+
+            cache.SetForegroundDemand(interactiveSeek: false,
+                gpuFirstPlayback: false);
+            cache.BeforeRenderAsync = null;
+            cache.Schedule(finalScene, 0, token);
+            await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+
+            var readyC = await AwaitReadyAsync(cache, finalScene, token);
+            if (readyA.Key == readyC.Key)
+                throw new InvalidOperationException(
+                    "Changed effects did not alter content-addressed graph key.");
+            if (!cache.TryGet(baseScene, 0, out var preserved, out _) ||
+                preserved?.Key != readyA.Key ||
+                !File.Exists(readyA.FilePath))
+                throw new InvalidOperationException(
+                    "Graph change or worker cancellation deleted a completed FFV1 tile.");
+            if (cache.TryGet(changedScene, 0, out _, out _))
+                throw new InvalidOperationException(
+                    "Canceled obsolete graph was incorrectly published as a ready tile.");
+
+            // A second deterministic active job verifies that sustained
+            // dragging can preempt a matching tile even at the same index.
+            var dragScene = Scene(new ClipEffects(PositionX: 14));
+            var dragStarted = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            var dragCancelled = new TaskCompletionSource<bool>(
+                TaskCreationOptions.RunContinuationsAsynchronously);
+            cache.BeforeRenderAsync = async (_, jobToken) =>
+            {
+                using var cancellation = jobToken.Register(() =>
+                    dragCancelled.TrySetResult(true));
+                dragStarted.TrySetResult(true);
+                await Task.Delay(Timeout.InfiniteTimeSpan, jobToken);
+            };
+            cache.Schedule(dragScene, 0, token);
+            await dragStarted.Task.WaitAsync(TimeSpan.FromSeconds(15), token);
+            cache.SetForegroundDemand(interactiveSeek: true,
+                gpuFirstPlayback: false, foregroundTile: 0,
+                sustainedScrub: true);
+            await dragCancelled.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+            cache.BeforeRenderAsync = null;
+            cache.SetForegroundDemand(interactiveSeek: false,
+                gpuFirstPlayback: false);
+            cache.Schedule(finalScene, 0, token);
+            if (!cache.TryGet(finalScene, 0, out _, out _) ||
+                !cache.TryGet(baseScene, 0, out _, out _))
+                throw new InvalidOperationException(
+                    "Sustained drag evicted completed cache tiles.");
+
+            Console.WriteLine("PASS real FFV1 cache worker: rendered A and C, " +
+                "preempted obsolete same-tile B by graph hash, preserved A, " +
+                "retained B across a single frame-step and canceled D on drag.");
+        }
+        finally
+        {
+            cache.BeforeRenderAsync = null;
+            // Dispose cancels the worker; leave the sandbox if Windows still
+            // holds an FFmpeg handle rather than deleting user data.
+            try { Directory.Delete(folder, recursive: true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private static async Task<BackgroundPreviewCache.Segment> AwaitReadyAsync(
+        BackgroundPreviewCache cache, RenderSequence sequence,
+        CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(90));
+        while (true)
+        {
+            deadline.Token.ThrowIfCancellationRequested();
+            if (cache.TryGet(sequence, 0, out var segment, out _) &&
+                segment is not null)
+                return segment;
+            if (cache.Ranges.Any(r => r.State == PreviewCacheState.Failed))
+                throw new InvalidOperationException(
+                    "An FFmpeg cache render failed during worker integration.");
+            await Task.Delay(100, deadline.Token);
+        }
+    }
+}
