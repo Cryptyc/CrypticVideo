@@ -333,6 +333,8 @@ public partial class MainWindow
         };
         Grid.SetRow(note, 3);
         root.Children.Add(note);
+        _professionalScopesNote = note;
+        RefreshProfessionalScopesStatus();
         return PanelFrame("scopes", root);
     }
 
