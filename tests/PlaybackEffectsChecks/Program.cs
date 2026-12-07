@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text.Json;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
@@ -38,9 +41,10 @@ Check("scrub decoder windows are bounded, rational and direction-aware", () =>
         forward.FrameCount <= ScrubDecoderSession.MaximumFrames,
         "forward scrub did not start at requested frame or exceeded bound");
     var backward = ScrubDecoderSession.Plan(100, 105, 999, 24, false);
-    Expect(backward.FirstFrame == 100 - ScrubDecoderSession.BacktrackFrames &&
-        backward.LastFrame >= 100,
-        "reverse scrub did not retain a bounded lookbehind");
+    Expect(backward.FirstFrame == 100 &&
+        backward.LastFrame >= 100 &&
+        ScrubDecoderSession.ReversePrefetchStart(100, 105) == 92,
+        "reverse scrub decoded lookbehind before the target or lost background policy");
     var memory = ScrubDecoderSession.Plan(200, 199, 999, 40, true);
     Expect(memory.FrameCount <= 36, "memory pressure did not shrink decoder window");
     var ending = ScrubDecoderSession.Plan(998, 990, 999, 24, false);
@@ -99,10 +103,61 @@ Check("idle scrub decoder exits, and native stale epochs never flash old stills"
     Expect(session.Snapshot().Finished &&
         !session.TryRetarget(21),
         "expired decoder was reused after its lifetime ended");
-    Expect(ScrubDecoderSession.IsStaleNativeStill(true, 2, 3) &&
-        !ScrubDecoderSession.IsStaleNativeStill(true, 4, 4) &&
-        !ScrubDecoderSession.IsStaleNativeStill(false, 2, 3),
-        "native paused still discard affected matching frames or live playback");
+    Expect(ScrubDecoderSession.IsSupersededNativeFrame(2, 3) &&
+        !ScrubDecoderSession.IsSupersededNativeFrame(4, 4),
+        "native frame discard ignored a later seek or rejected a current frame");
+});
+
+Check("refiner receives immediate event when first low-res target appears", () =>
+{
+    var session = new ScrubDecoderSession(
+        new ScrubDecoderSession.Window(200, 32), 200);
+    session.RequestRefinerYield(200);
+    Expect(!session.Snapshot().Finished,
+        "refiner prematurely stopped decoder before first low-res presentation");
+    session.MarkPresented(199);
+    Expect(!session.Snapshot().Finished,
+        "refiner released decoder on the wrong frame");
+    session.MarkPresented(200);
+    Expect(session.Snapshot().Finished,
+        "refiner did not release decoder immediately after exact first still");
+    var earlier = new ScrubDecoderSession(
+        new ScrubDecoderSession.Window(200, 32), 200);
+    earlier.MarkPresented(200);
+    earlier.RequestRefinerYield(200);
+    Expect(earlier.Snapshot().Finished,
+        "refiner missed presentation that happened just before registration");
+    Expect(ScrubDecoderSession.ReversePrefetchStart(200, 199) == 200 &&
+        ScrubDecoderSession.ReversePrefetchStart(0, 1) == 0,
+        "background lookbehind incorrectly runs for forward/frame-zero seeks");
+});
+
+Check("FFV1 cache boundary math preserves absolute frame identity", () =>
+{
+    foreach (var rate in new[] { SequenceFrameRate.Fps24,
+                 SequenceFrameRate.Fps29_97, SequenceFrameRate.Fps30,
+                 SequenceFrameRate.Fps59_94, SequenceFrameRate.Fps60 })
+    {
+        const long start = 171;
+        var roundTrip = SequenceTimecode.FrameAt(
+            SequenceTimecode.SecondsAt(start, rate), rate);
+        Expect(roundTrip == start, "fractional frame rate drift at FFV1 boundary");
+        var chunks = new List<(long Start, int Count)>();
+        var current = start;
+        var remaining = 42;
+        while (remaining > 0)
+        {
+            var tileEnd = ((current / BackgroundPreviewCache.SegmentFrames) + 1) *
+                BackgroundPreviewCache.SegmentFrames;
+            var count = (int)Math.Min(remaining, tileEnd - current);
+            chunks.Add((current, count));
+            current += count;
+            remaining -= count;
+        }
+        Expect(chunks.Count == 2 && chunks[0] == (171, 9) &&
+            chunks[1] == (180, 33) && current == 213,
+            "segment streaming skips/duplicates a cached scrub frame");
+    }
 });
 
 Check("parity measurements detect pixel errors and produce finite JSON", () =>
