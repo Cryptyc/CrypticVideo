@@ -72,6 +72,10 @@ Check("scrub decoder retains latest target and pauses stdout read until retarget
         "retarget did not skip obsolete frames");
     Expect(!scrub.TryRetarget(110),
         "decoder incorrectly promised to reread an already consumed frame");
+    Expect(scrub.RetargetCached(110) &&
+        scrub.Snapshot().Target == 110 &&
+        scrub.TryRetarget(145),
+        "cached reverse scrub destroyed a still-usable forward decoder");
     Expect(!scrub.TryRetarget(170),
         "decoder reused a process beyond its bounded output window");
     scrub.Complete();
