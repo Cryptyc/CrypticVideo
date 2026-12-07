@@ -1098,6 +1098,7 @@ public sealed class EditorProject
         var right = clip.CopyTrimmed(time, clip.Duration - offset, offset);
         right.KeepKeyframesInRange(offset, clip.Duration);
         clip.KeepKeyframesInRange(0, offset);
+        clip.KeepCaptionWordsInRange(0, offset);
         ProfessionalTransitionLibrary.PreserveOuterEdgesAfterSplit(clip, right);
         right.ClampTransitionsToDuration(right.Duration);
         clip.Duration = offset;

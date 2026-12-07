@@ -48,6 +48,10 @@ internal sealed class SourceRecordWindow : Window
     private static string Format(double t) => TimeSpan.FromSeconds(Math.Max(0,t))
         .ToString(@"hh\:mm\:ss\.fff", CultureInfo.InvariantCulture);
 
+    // Editable source marks use round-trip seconds, independent of the display timecode.
+    private static string SourceMark(double seconds) =>
+        seconds.ToString("R", CultureInfo.InvariantCulture);
+
     private static double? Read(TextBox box)
     {
         if (string.IsNullOrWhiteSpace(box.Text)) return null;
@@ -94,8 +98,8 @@ internal sealed class SourceRecordWindow : Window
             _seek.Minimum = 0;
             _seek.Maximum = Math.Max(.001, media.DurationSeconds - .001);
             _seek.Value = 0;
-            _sourceIn.Text = Format(0);
-            _sourceOut.Text = Format(Math.Min(5, media.DurationSeconds));
+            _sourceIn.Text = SourceMark(0);
+            _sourceOut.Text = SourceMark(Math.Min(5, media.DurationSeconds));
             _recordIn.Text = Format(_project().PlayheadSeconds);
             _recordOut.Text = "";
             RequestFrame();
@@ -132,8 +136,8 @@ internal sealed class SourceRecordWindow : Window
             b.Click += (_, _) => action();
             markRow.Children.Add(b);
         }
-        Mark("Set source In", () => _sourceIn.Text = Format(_seek.Value));
-        Mark("Set source Out", () => _sourceOut.Text = Format(_seek.Value));
+        Mark("Set source In", () => _sourceIn.Text = SourceMark(_seek.Value));
+        Mark("Set source Out", () => _sourceOut.Text = SourceMark(_seek.Value));
         Mark("Set record In", () =>
             _recordIn.Text = Format(_project().PlayheadSeconds));
         Mark("Set record Out", () =>
@@ -196,11 +200,15 @@ internal sealed class SourceRecordWindow : Window
     private void RefreshTrackList(EditorProject project)
     {
         var current = _track.SelectedItem as TimelineTrack;
-        var tracks = project.Tracks.Where(t => t.Targeted).ToArray();
+        var initial = _sequenceId is null;
+        var tracks = project.Tracks.Where((t, i) => t.Targeted && !project.LockedTracks[i]).ToArray();
         _track.ItemsSource = tracks;
-        _track.SelectedItem = tracks.FirstOrDefault(t => t.Id == current?.Id) ??
-            tracks.FirstOrDefault(t => t.Kind == TimelineTrackKind.Video) ??
-            tracks.FirstOrDefault();
+        _track.SelectedItem = _sequenceId == project.ActiveSequenceId
+            ? tracks.FirstOrDefault(t => t.Id == current?.Id)
+            : initial ? tracks.FirstOrDefault(t => t.Kind == TimelineTrackKind.Video) ??
+                tracks.FirstOrDefault() : null;
+        if (_track.SelectedItem is null && !initial)
+            _feedback.Text = "Destination unavailable. Explicitly choose a targeted unlocked track.";
     }
 
     internal void RefreshTracks()
@@ -237,8 +245,8 @@ internal sealed class SourceRecordWindow : Window
             if (_source.SelectedItem is MediaAsset source)
             {
                 _seek.Maximum = Math.Max(.001, source.DurationSeconds - .001);
-                _sourceIn.Text = Format(0);
-                _sourceOut.Text = Format(Math.Min(5, source.DurationSeconds));
+                _sourceIn.Text = SourceMark(0);
+                _sourceOut.Text = SourceMark(Math.Min(5, source.DurationSeconds));
             }
         }
         finally { _updating = false; }
@@ -518,7 +526,8 @@ internal sealed class SourceRecordWindow : Window
             if (_sequenceId != current.ActiveSequenceId)
                 throw new InvalidOperationException("Sequence changed; refresh the source monitor before placing media.");
             var index = current.Tracks.FindIndex(t => t.Id == track.Id && t.Targeted);
-            if (index < 0) throw new InvalidOperationException("Choose a currently targeted destination track.");
+            if (index < 0 || current.LockedTracks[index])
+                throw new InvalidOperationException("Choose a currently targeted unlocked destination track.");
             var placement = TimelineWorkflowEditing.ResolveThreePoint(
                 Read(_sourceIn), Read(_sourceOut), Read(_recordIn), Read(_recordOut),
                 media.DurationSeconds, current.FrameRate);

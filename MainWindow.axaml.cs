@@ -938,7 +938,8 @@ public partial class MainWindow : Window
         _pendingEdit = null;
         var current = TimelineState.Capture(_project, Timeline.SelectedClipIds);
         if (_editHistory.Record(original, current)) MarkDirty();
-        if (!original.Tracks.SequenceEqual(current.Tracks)) _sourceWindow?.RefreshTracks();
+        if (!original.Tracks.SequenceEqual(current.Tracks) ||
+            !original.LockedTracks.SequenceEqual(current.LockedTracks)) _sourceWindow?.RefreshTracks();
         Timeline.Refresh();
         UpdateInspector();
         if (_reviewWindow is not null) UpdateReviewComparison();
@@ -987,19 +988,64 @@ public partial class MainWindow : Window
             : "Magnetic snapping disabled (edits remain frame-aligned).");
     }
 
+    // Shared transaction for timeline, keyboard, source placement, paste and
+    // professional trims. Drag gestures retain their own history lifecycle.
+    private bool TryTimelineEdit(Func<bool> apply, out string? error)
+    {
+        error = null;
+        if (_replayingEdit || _loadingProject || _closing)
+        { error = "Editor is busy."; return false; }
+        BeginEdit();
+        if (_pendingEdit is not { } before) { error = "Editor is busy."; return false; }
+        var playhead = _project.PlayheadSeconds;
+        var primary = Timeline.SelectedClipId;
+        bool changed;
+        _replayingEdit = true;
+        try { changed = apply(); }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            DiagnosticsLog.Write("Timeline edit rolled back", ex);
+            changed = false;
+        }
+        finally { _replayingEdit = false; }
+        if (!changed)
+        {
+            _pendingEdit = null;
+            var after = TimelineState.Capture(_project, Timeline.SelectedClipIds);
+            if (!before.SameClips(after) || !before.Selection.SequenceEqual(after.Selection) ||
+                Math.Abs(_project.PlayheadSeconds - playhead) > 1e-7)
+            {
+                RestoreTimelineState(before, restoreSelection: true);
+                Timeline.SelectClips(before.Selection, primary);
+                _project.PlayheadSeconds = playhead;
+                RefreshClipViews();
+                RefreshReviewWorkspace();
+                _sourceWindow?.RefreshTracks();
+                _stillCache.Clear();
+                QueueStillPreview();
+            }
+            return false;
+        }
+        CommitEdit();
+        RefreshClipViews();
+        RefreshReviewWorkspace();
+        _stillCache.Clear();
+        return true;
+    }
+
     private void ExecuteTimelineCommand(Func<bool> edit, string success, string failure,
         bool clearSelection = false)
     {
-        BeginEdit();
-        var changed = edit();
-        if (changed && clearSelection) Timeline.ClearSelection();
-        CommitEdit();
-        if (changed)
+        PausePlayback();
+        var changed = TryTimelineEdit(() =>
         {
-            PausePlayback();
-            QueueStillPreview();
-        }
-        SetStatus(changed ? success : failure);
+            if (!edit()) return false;
+            if (clearSelection) Timeline.ClearSelection();
+            return true;
+        }, out var error);
+        if (changed) QueueStillPreview();
+        SetStatus(changed ? success : error ?? failure);
     }
 
     private void CopyClips_Click(object? sender, RoutedEventArgs e)

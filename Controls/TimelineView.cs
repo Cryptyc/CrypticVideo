@@ -1161,6 +1161,7 @@ public partial class TimelineView : Control
         var point = e.GetPosition(this);
         if (_gesture == Gesture.None)
         {
+            UpdateTrackHeaderTooltip(point);
             UpdateHoverFeedback(point);
             return;
         }
@@ -1383,6 +1384,7 @@ public partial class TimelineView : Control
                 var from = _gesture == Gesture.TrimStart ?
                     clip.Start - initial.Start : 0;
                 clip.KeepKeyframesInRange(from, from + clip.Duration);
+                clip.KeepCaptionWordsInRange(from, from + clip.Duration);
                 clip.ClampTransitionsToDuration(clip.Duration);
             }
         }

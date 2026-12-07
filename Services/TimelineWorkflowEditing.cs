@@ -71,6 +71,70 @@ internal static class TimelineWorkflowEditing
         return new Placement(si.Value, so.Value, ri.Value, ro.Value);
     }
 
+    private readonly record struct OverwriteInterval(int Track, double From, double To);
+
+    private static OverwriteInterval[] NormalizeOverwrite(IEnumerable<OverwriteInterval> intervals)
+    {
+        var result = new List<OverwriteInterval>();
+        foreach (var lane in intervals.GroupBy(i => i.Track))
+            foreach (var next in lane.OrderBy(i => i.From))
+            {
+                if (result.Count > 0 && result[^1].Track == next.Track &&
+                    next.From <= result[^1].To + 1e-7)
+                    result[^1] = result[^1] with { To = Math.Max(result[^1].To, next.To) };
+                else result.Add(next);
+            }
+        return result.ToArray();
+    }
+
+    // Validate the entire overwrite before mutation. Aligned linked members
+    // must receive identical absolute cuts. Video-only overwrite may retain
+    // the original independent soundtrack, with explicit embedded suppression.
+    private static void ApplyOverwrite(EditorProject project, IEnumerable<OverwriteInterval> intervals)
+    {
+        var cuts = NormalizeOverwrite(intervals);
+        var detach = new List<TimelineClip>();
+        var byLane = cuts.GroupBy(i => i.Track).ToDictionary(g => g.Key, g => g.ToArray());
+        OverwriteInterval[] Footprint(TimelineClip c) =>
+            byLane.TryGetValue(c.TrackIndex, out var lane)
+                ? lane.Where(i => i.To > c.Start + 1e-7 &&
+                    i.From < c.Start + c.Duration - 1e-7).ToArray()
+                : Array.Empty<OverwriteInterval>();
+        foreach (var group in project.Clips.Where(c => !string.IsNullOrEmpty(c.LinkGroupId))
+            .GroupBy(c => c.LinkGroupId, StringComparer.Ordinal))
+        {
+            var members = group.ToArray();
+            var affected = members.Select(c => (Clip: c, Cuts: Footprint(c)))
+                .Where(e => e.Cuts.Length > 0).ToArray();
+            if (affected.Length == 0) continue;
+            var first = affected[0];
+            // Identical absolute cuts are required because ClearRange assigns
+            // split groups in each joint operation.
+            bool Same(OverwriteInterval[] a, OverwriteInterval[] b) =>
+                a.Length == b.Length && a.Zip(b).All(pair =>
+                    pair.First.From == pair.Second.From && pair.First.To == pair.Second.To);
+            if (affected.Length == members.Length && affected.All(e =>
+                Math.Abs(e.Clip.Start - first.Clip.Start) <= 1e-7 &&
+                Math.Abs(e.Clip.Duration - first.Clip.Duration) <= 1e-7 &&
+                Same(e.Cuts, first.Cuts))) continue;
+            if (affected.All(e => !e.Clip.IsAudio) && members.Any(c => c.IsAudio))
+            {
+                detach.AddRange(affected.Select(e => e.Clip));
+                continue;
+            }
+            throw new InvalidOperationException(
+                "Overwrite would cut linked clips inconsistently. Unlink them explicitly or overwrite aligned lanes.");
+        }
+        foreach (var clip in detach)
+        {
+            clip.SuppressEmbeddedAudio = true;
+            clip.LinkGroupId = "";
+        }
+        foreach (var interval in cuts.GroupBy(i => (i.From, i.To)).OrderBy(g => g.Key.From))
+            ClearRange(project, interval.Key.From, interval.Key.To,
+                interval.Select(i => i.Track).ToHashSet());
+    }
+
     /// <summary>Remove a time interval from affected tracks by clipping or
     /// slicing intersected clips, preserving source mappings and effects.</summary>
     private static void ClearRange(EditorProject project, double from, double to,
@@ -176,7 +240,7 @@ internal static class TimelineWorkflowEditing
                     project.Markers[i] = project.Markers[i] with
                     { Time = project.Markers[i].Time + length };
         }
-        else ClearRange(project, at, at + length, affected);
+        else ApplyOverwrite(project, affected.Select(lane => new OverwriteInterval(lane, at, at + length)));
 
         var linkedId = audio.HasValue ? Guid.NewGuid().ToString("N") : "";
         var clips = new List<TimelineClip>();
@@ -271,10 +335,8 @@ internal static class TimelineWorkflowEditing
         {
             // Only erase actual clip footprints, not empty space between
             // staggered clipboard clips on a given lane.
-            foreach (var clip in clipboard)
-                ClearRange(project, clip.Start + offset,
-                    clip.Start + offset + clip.Duration,
-                    new HashSet<int> { clip.TrackIndex });
+            ApplyOverwrite(project, clipboard.Select(clip => new OverwriteInterval(
+                clip.TrackIndex, clip.Start + offset, clip.Start + offset + clip.Duration)));
         }
         var groups = clipboard.Where(c => !string.IsNullOrEmpty(c.LinkGroupId))
             .Select(c => c.LinkGroupId).Distinct(StringComparer.Ordinal)
@@ -343,6 +405,7 @@ internal static class TimelineWorkflowEditing
             c.Start += startDelta;
             c.Duration = original + endDelta - startDelta;
             c.KeepKeyframesInRange(startDelta, original + endDelta);
+            c.KeepCaptionWordsInRange(startDelta, original + endDelta);
             c.ClampTransitionsToDuration(c.Duration);
         }
         return group;

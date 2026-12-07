@@ -33,40 +33,6 @@ public partial class MainWindow
         SetStatus($"{updated.Name}: target {(updated.Targeted ? "on" : "off")}, sync lock {(updated.SyncLocked ? "on" : "off")}.");
     }
 
-    // Suppress collection-change callbacks while a linked edit is applied.
-    // The existing history snapshot is restored on an application exception.
-    private bool TryProfessionalTimelineEdit(Func<bool> apply, out string? error)
-    {
-        error = null;
-        if (_replayingEdit || _loadingProject || _closing)
-        { error = "Editor is busy."; return false; }
-        BeginEdit();
-        if (_pendingEdit is not { } before) { error = "Editor is busy."; return false; }
-        var originalPlayhead = _project.PlayheadSeconds;
-        bool changed;
-        _replayingEdit = true;
-        try { changed = apply(); }
-        catch (Exception ex)
-        {
-            _pendingEdit = null;
-            RestoreTimelineState(before, restoreSelection: true);
-            _project.PlayheadSeconds = originalPlayhead;
-            DiagnosticsLog.Write("Professional timeline edit rolled back", ex);
-            error = ex.Message;
-            RefreshClipViews();
-            RefreshReviewWorkspace();
-            QueueStillPreview();
-            return false;
-        }
-        finally { _replayingEdit = false; }
-        if (!changed) { _pendingEdit = null; return false; }
-        CommitEdit();
-        RefreshClipViews();
-        RefreshReviewWorkspace();
-        _stillCache.Clear();
-        return true;
-    }
-
     private async void ProfessionalTrackSettings_Click(object? sender, RoutedEventArgs e)
     {
         var project = _project;
@@ -156,7 +122,7 @@ public partial class MainWindow
                 !double.TryParse(sourceIn.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var time))
             { feedback.Text = "Choose a valid source and source In."; return; }
             PausePlayback();
-            var ok = TryProfessionalTimelineEdit(() =>
+            var ok = TryTimelineEdit(() =>
                 ProfessionalTrimEditing.Replace(project, selected, sources[picker.SelectedIndex], time,
                     reset.IsChecked == true), out var error);
             if (!ok)
@@ -390,7 +356,7 @@ public partial class MainWindow
             if (!Valid()) return;
             PausePlayback();
             var applied = 0;
-            var ok = TryProfessionalTimelineEdit(() =>
+            var ok = TryTimelineEdit(() =>
                 TimelinePrecisionEditing.ApplyAdvancedFrames(project, clip, Tool(), Left(), delta, out applied), out var error);
             info.Text = ok ? $"Applied {applied:+#;-#;0} frames • cut {Cut():0.000}s" :
                 error ?? "Trim blocked by source handles, track locks, linked clips or missing adjacent edits.";

@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Input;
+using Avalonia.Controls;
 using Avalonia.Media;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
@@ -20,6 +21,35 @@ public partial class TimelineView
     // Five controls share a dedicated row within the 136px header.
     private static Rect TrackHeaderButtonRect(double y, int index) =>
         new(5 + index * 26, y + 34, 24, 22);
+
+    private string? _trackHeaderTooltip;
+    private void UpdateTrackHeaderTooltip(Point point)
+    {
+        string? tip = null;
+        if (Project is not null && point.X >= 0 && point.X < HeaderWidth &&
+            point.Y >= RulerHeight && point.Y < RulerHeight + TrackCount * TrackHeight)
+        {
+            var track = (int)((point.Y - RulerHeight) / TrackHeight);
+            var y = RulerHeight + track * TrackHeight;
+            var lane = Project.Tracks[track];
+            for (var i = 0; i < 5; i++)
+                if (TrackHeaderButtonRect(y, i).Contains(point))
+                {
+                    tip = lane.Name + ": " + (i switch
+                    {
+                        0 => "Mute track",
+                        1 => "Solo track",
+                        2 => Project.LockedTracks[track] ? "Unlock track" : "Lock track",
+                        3 => lane.Targeted ? "Remove edit target (T)" : "Target for source edits and navigation (T)",
+                        _ => lane.SyncLocked ? "Disable ripple sync lock (SY)" : "Enable ripple sync lock (SY)"
+                    });
+                    break;
+                }
+        }
+        if (tip == _trackHeaderTooltip) return;
+        _trackHeaderTooltip = tip;
+        ToolTip.SetTip(this, tip);
+    }
 
     private void DrawTrackHeaderButton(DrawingContext context, double y, int index,
         string label, bool active, IBrush activeBrush)

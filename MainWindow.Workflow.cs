@@ -34,33 +34,17 @@ public partial class MainWindow
         TimelineWorkflowEditing.Placement placement,
         TimelineWorkflowEditing.PlacementMode mode)
     {
-        CommitEdit();
         PausePlayback();
-        BeginEdit();
-        try
+        if (!TryTimelineEdit(() =>
         {
-            var inserted = TimelineWorkflowEditing.PlaceMedia(_project,
-                media, track, placement, mode);
+            var inserted = TimelineWorkflowEditing.PlaceMedia(_project, media, track, placement, mode);
             Timeline.SelectClips(inserted.Select(c => c.Id), inserted[0].Id);
-            CommitEdit();
-            _stillCache.Clear();
-            QueueStillPreview();
-            SetStatus($"{mode}: {media.Name} at {placement.RecordIn:0.###}s, " +
-                $"{placement.Duration:0.###}s source duration.");
-        }
-        catch
-        {
-            // The workflow engine validates before modifying the timeline.
-            // If an unforeseen failure occurs, restore the transaction
-            // rather than leaving a partial ripple edit.
-            if (_pendingEdit is { } before)
-            {
-                _pendingEdit = null;
-                RestoreTimelineState(before);
-                RefreshClipViews();
-            }
-            throw;
-        }
+            return true;
+        }, out var error))
+            throw new InvalidOperationException(error ?? "Source edit rejected.");
+        QueueStillPreview();
+        SetStatus($"{mode}: {media.Name} at {placement.RecordIn:0.###}s, " +
+            $"{placement.Duration:0.###}s source duration.");
     }
 
     private void PasteInsert_Click(object? sender, RoutedEventArgs e) =>
@@ -76,33 +60,20 @@ public partial class MainWindow
             SetStatus("Copy clips before using paste insert or paste overwrite.");
             return;
         }
-        CommitEdit();
-        // Run all semantic validation before taking a history transaction.
-        // Existing clipboard states retain all effects, masks and keyframes.
+        PausePlayback();
         var playhead = TimelineEditing.Quantize(_project, _project.PlayheadSeconds);
-        BeginEdit();
-        try
+        var count = 0;
+        var changed = TryTimelineEdit(() =>
         {
-            var clips = TimelineWorkflowEditing.Paste(
-                _project, _clipClipboard, playhead, mode);
-            Timeline.SelectClips(clips.Select(c => c.Id),
-                clips.FirstOrDefault()?.Id);
-            CommitEdit();
-            PausePlayback();
-            _stillCache.Clear();
-            QueueStillPreview();
-            SetStatus($"Pasted {clips.Count} clip(s) using {mode.ToString().ToLowerInvariant()}.");
-        }
-        catch (Exception ex)
-        {
-            if (_pendingEdit is { } before)
-            {
-                _pendingEdit = null;
-                RestoreTimelineState(before);
-            }
-            RefreshClipViews();
-            SetStatus("Paste failed: " + ex.Message);
-        }
+            var clips = TimelineWorkflowEditing.Paste(_project, _clipClipboard, playhead, mode);
+            count = clips.Count;
+            if (count == 0) return false;
+            Timeline.SelectClips(clips.Select(c => c.Id), clips[0].Id);
+            return true;
+        }, out var error);
+        if (changed) QueueStillPreview();
+        SetStatus(changed ? $"Pasted {count} clip(s) using {mode.ToString().ToLowerInvariant()}." :
+            "Paste failed: " + (error ?? "Edit rejected."));
     }
 
     private void NextGap_Click(object? sender, RoutedEventArgs e) =>

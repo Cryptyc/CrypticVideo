@@ -53,6 +53,7 @@ internal static class TimelineEditing
             var right = clip.CopyTrimmed(time, length - offset, offset);
             right.KeepKeyframesInRange(offset, length);
             clip.KeepKeyframesInRange(0, offset);
+            clip.KeepCaptionWordsInRange(0, offset);
             ProfessionalTransitionLibrary.PreserveOuterEdgesAfterSplit(clip, right);
             clip.ClampTransitionsToDuration(offset);
             right.ClampTransitionsToDuration(length - offset);
