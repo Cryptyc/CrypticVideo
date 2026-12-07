@@ -93,6 +93,8 @@ internal static partial class ProjectFileService
                 ReviewComments = seq.ReviewComments.ToList(),
                 ReviewVersions = seq.ReviewVersions.ToList(),
                 ReviewSignoffs = seq.ReviewSignoffs.ToList(),
+                PrerenderRegions = ManualPrerenderRange.Normalize(seq.PrerenderRegions,
+                    seq.DurationSeconds, seq.Settings.FrameRate).ToList(),
                 Clips = seq.Clips.Select(clip => CaptureClip(clip, directory)).ToList()
             }).ToList()
         };
@@ -330,6 +332,8 @@ internal static partial class ProjectFileService
                     seq.MulticamGroups.AddRange(entry.MulticamGroups);
                 foreach (var clip in entry.Clips)
                     seq.Clips.Add(RestoreClip(clip, directory));
+                seq.PrerenderRegions.AddRange(ManualPrerenderRange.Normalize(entry.PrerenderRegions,
+                    seq.DurationSeconds, seq.Settings.FrameRate));
                 result.Sequences.Add(seq);
             }
             result.SelectSequence(data.ActiveSequenceId);
@@ -448,6 +452,7 @@ internal sealed class SequenceEntry
     public List<ReviewComment> ReviewComments { get; set; } = new();
     public List<ReviewVersion> ReviewVersions { get; set; } = new();
     public List<ReviewSignoff> ReviewSignoffs { get; set; } = new();
+    public List<ManualPrerenderRange>? PrerenderRegions { get; set; } = new();
 }
 
 internal sealed class MediaEntry

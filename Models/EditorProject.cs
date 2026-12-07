@@ -695,6 +695,8 @@ public sealed class EditorSequence
     public List<ReviewComment> ReviewComments { get; } = new();
     public List<ReviewVersion> ReviewVersions { get; } = new();
     public List<ReviewSignoff> ReviewSignoffs { get; } = new();
+    // Requests, not rendered media or cache paths; rebuilt after validation.
+    public List<ManualPrerenderRange> PrerenderRegions { get; } = new();
     public AudioTrackSettings[] AudioTracks { get; set; } =
         Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToArray();
     public MasterAudioSettings MasterAudio { get; set; } = new();

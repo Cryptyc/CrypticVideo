@@ -29,7 +29,11 @@ public partial class MainWindow
         CancelRenderCachePlanning();
         _renderCache.Configure(updated.BackgroundRenderEnabled,
             updated.RenderCacheMegabytes);
-        if (cacheModeChanged) InvalidateRenderCacheStills();
+        if (cacheModeChanged)
+        {
+            if (_renderCache.Enabled) RestoreSavedPrerenderRegions();
+            InvalidateRenderCacheStills();
+        }
         UpdateRenderCacheButton();
         RequestRenderCacheSchedule();
         if (cacheModeChanged && _playingRequested)

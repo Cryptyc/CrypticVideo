@@ -174,7 +174,12 @@ public partial class MainWindow : Window
             SeekTo(time);
         };
         Timeline.PlayheadChanged += OnTimelineSeek;
-        Timeline.ContextCommand += TimelineContextCommand;
+        Timeline.ContextCommand += command =>
+        {
+            if (command == "RenderInPlace") RenderInPlace_Click(null, new RoutedEventArgs());
+            else if (command == "ManagePrerenders") PreRenderStatus_Click(null, new RoutedEventArgs());
+            else TimelineContextCommand(command);
+        };
         Timeline.MediaDropped += OnMediaDropped;
         Timeline.ExplorerFilesDropped += (paths, track, time) =>
             _ = AddExplorerFilesToTimelineAsync(paths, track, time);
@@ -650,6 +655,7 @@ public partial class MainWindow : Window
             _stabilizationCancellation?.Cancel();
             CancelRenderCachePlanning();
             _renderCache.ResetProject();
+            RestoreSavedPrerenderRegions();
             _lastCachePlaybackTile = -1;
             _videoScopes?.Reset();
             _lastScopeFrame = -1;

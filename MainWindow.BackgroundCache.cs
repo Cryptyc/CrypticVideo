@@ -329,6 +329,7 @@ public partial class MainWindow
         CancelRenderCachePlanning();
         _renderCache.Configure(_editorSettings.BackgroundRenderEnabled,
             _editorSettings.RenderCacheMegabytes);
+        if (_renderCache.Enabled) RestoreSavedPrerenderRegions();
         InvalidateRenderCacheStills();
         try { EditorPreferences.Save(_editorSettings); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -361,6 +362,7 @@ public partial class MainWindow
         try
         {
             await _renderCache.ClearAsync();
+            RestoreSavedPrerenderRegions();
             InvalidateRenderCacheStills();
             RequestRenderCacheSchedule();
             QueueStillPreview();

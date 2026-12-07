@@ -8,7 +8,7 @@ using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
-internal sealed record ManualPrerenderRange(int FirstFrame, int EndFrame,
+public sealed record ManualPrerenderRange(int FirstFrame, int EndFrame,
     SequenceFrameRate Rate, int Width, int Height)
 {
     internal int FirstTile => FirstFrame / BackgroundPreviewCache.SegmentFrames;
@@ -32,6 +32,37 @@ internal sealed record ManualPrerenderRange(int FirstFrame, int EndFrame,
         if (range.LastTile - range.FirstTile + 1 > 32)
             throw new ArgumentException("Render at most 32 cache tiles at a time. Choose a shorter range.");
         return range;
+    }
+
+    internal const int MaximumRegions = 8;
+    internal const int MaximumTotalTiles = 64;
+
+    internal static bool Overlaps(ManualPrerenderRange a, ManualPrerenderRange b) =>
+        a.FirstTile <= b.LastTile && b.FirstTile <= a.LastTile;
+
+    internal static ManualPrerenderRange[] Normalize(IEnumerable<ManualPrerenderRange>? ranges,
+        double duration, SequenceFrameRate rate)
+    {
+        var result = new List<ManualPrerenderRange>();
+        if (!double.IsFinite(duration) || duration <= 0 || duration * rate.Value >= int.MaxValue - 1000)
+            return result.ToArray();
+        var total = Math.Max(1, (int)Math.Ceiling(duration * rate.Value - .0001));
+        var tiles = 0;
+        foreach (var range in ranges ?? Array.Empty<ManualPrerenderRange>())
+        {
+            if (range is null || !Equals(range.Rate, rate) || range.FirstFrame < 0 ||
+                range.FirstFrame >= total || range.EndFrame <= range.FirstFrame ||
+                range.Width is not (960 or 1920 or 3840) || range.Height != range.Width * 9 / 16)
+                continue;
+            var bounded = range with { EndFrame = Math.Min(range.EndFrame, total) };
+            var count = bounded.LastTile - bounded.FirstTile + 1;
+            if (count > 32 || tiles + count > MaximumTotalTiles ||
+                result.Any(r => Overlaps(r, bounded))) continue;
+            result.Add(bounded);
+            tiles += count;
+            if (result.Count == MaximumRegions) break;
+        }
+        return result.OrderBy(r => r.FirstFrame).ToArray();
     }
 
     internal bool ContainsTile(int index, SequenceFrameRate rate) =>
@@ -115,13 +146,13 @@ internal sealed class BackgroundPreviewCache : IDisposable
         {
             lock (_gate)
             {
-                if (_manualRange is not { } manual || _captureFailure is not null || !_enabled || _disposed)
+                if (_manualRanges.Length == 0 || _captureFailure is not null || !_enabled || _disposed)
                     return false;
-                return manual.Tiles.Any(i => !_planningFailures.ContainsKey(i) &&
+                return _manualRanges.Any(manual => manual.Tiles.Any(i => !_planningFailures.ContainsKey(i) &&
                     (!_known.TryGetValue(i, out var tile) || !tile.Manual ||
                         NeedsVerification(tile) ||
                         manual.Width > 960 && (!_inspection.TryGetValue(i, out var inspection) ||
-                            NeedsVerification(inspection))));
+                            NeedsVerification(inspection)))));
             }
         }
     }
@@ -167,7 +198,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
     {
         lock (_gate)
         {
-            if (_manualRange is null || generation != _manualGeneration || _disposed) return;
+            if (_manualRanges.Length == 0 || generation != _manualGeneration || _disposed) return;
             _captureFailure = message;
             _pending.RemoveAll(s => s.Manual);
             if (_activeManual) _activeCancellation?.Cancel();
@@ -189,54 +220,108 @@ internal sealed class BackgroundPreviewCache : IDisposable
     private readonly SemaphoreSlim _wake = new(0, 1);
     private readonly Task _worker;
     private List<Segment> _pending = new();
-    private ManualPrerenderRange? _manualRange;
+    private ManualPrerenderRange[] _manualRanges = Array.Empty<ManualPrerenderRange>();
     private long _manualGeneration;
     private bool _activeManual;
-    internal ManualPrerenderRange? ManualRange { get { lock (_gate) return _manualRange; } }
+    // Compatibility for existing single-range callers and tests.
+    internal ManualPrerenderRange? ManualRange { get { lock (_gate) return _manualRanges.FirstOrDefault(); } }
+    internal IReadOnlyList<ManualPrerenderRange> ManualRanges
+    { get { lock (_gate) return _manualRanges.ToArray(); } }
 
-    internal (int Ready, int Failed, int Total) ManualStatus
+    internal sealed record RegionStatus(ManualPrerenderRange Range, int Ready,
+        int Failed, int Rendering, int Total, string? Failure);
+
+    private RegionStatus RegionStatusLocked(ManualPrerenderRange range)
+    {
+        int ready = 0, failed = 0, rendering = 0;
+        string? failure = _captureFailure;
+        foreach (var index in range.Tiles)
+        {
+            if (_captureFailure is not null || _planningFailures.TryGetValue(index, out var problem))
+            {
+                failed++;
+                failure ??= _planningFailures.GetValueOrDefault(index);
+                continue;
+            }
+            _known.TryGetValue(index, out var playback);
+            _inspection.TryGetValue(index, out var inspection);
+            if (playback is { Manual: true } && Ready(playback) &&
+                (range.Width == 960 || inspection is not null && Ready(inspection)))
+                ready++;
+            else if (playback is not null && _failed.Contains(playback.Key) ||
+                inspection is not null && _failed.Contains(inspection.Key))
+            {
+                failed++;
+                failure ??= playback is not null ? _failureDetails.GetValueOrDefault(playback.Key) : null;
+                failure ??= inspection is not null ? _failureDetails.GetValueOrDefault(inspection.Key) : null;
+            }
+            else if (_activeKey is not null &&
+                (_activeKey == playback?.Key || _activeKey == inspection?.Key))
+                rendering++;
+        }
+        return new(range, ready, failed, rendering, range.LastTile - range.FirstTile + 1, failure);
+    }
+
+    internal IReadOnlyList<RegionStatus> ManualRegionStatuses
     {
         get
         {
             lock (_gate)
             {
-                if (_manualRange is not { } range) return (0, 0, 0);
                 QueueMissingManualLocked();
-                var total = range.LastTile - range.FirstTile + 1;
-                var ready = 0;
-                var failed = 0;
-                foreach (var index in range.Tiles)
-                {
-                    if (_captureFailure is not null || _planningFailures.ContainsKey(index))
-                    { failed++; continue; }
-                    _known.TryGetValue(index, out var playback);
-                    _inspection.TryGetValue(index, out var inspection);
-                    bool requiresInspection = range.Width > TimelinePreviewGraph.PreviewWidth;
-                    if (playback is not null && playback.Manual && Ready(playback) &&
-                        (!requiresInspection || inspection is not null && Ready(inspection)))
-                        ready++;
-                    else if (playback is not null && _failed.Contains(playback.Key) ||
-                        inspection is not null && _failed.Contains(inspection.Key))
-                        failed++;
-                }
-                return (ready, failed, total);
+                return _manualRanges.Select(RegionStatusLocked).ToArray();
             }
         }
     }
 
-    internal void SetManualRange(ManualPrerenderRange? range)
+    internal (int Ready, int Failed, int Total) ManualStatus
+    {
+        get
+        {
+            var regions = ManualRegionStatuses;
+            return (regions.Sum(r => r.Ready), regions.Sum(r => r.Failed), regions.Sum(r => r.Total));
+        }
+    }
+
+    internal void SetManualRange(ManualPrerenderRange? range) =>
+        SetManualRanges(range is null ? Array.Empty<ManualPrerenderRange>() : new[] { range });
+
+    internal void SetManualRanges(IEnumerable<ManualPrerenderRange> ranges,
+        ManualPrerenderRange? retry = null)
     {
         lock (_gate)
         {
             if (_disposed) return;
-            _manualRange = range;
+            var next = ranges.OrderBy(r => r.FirstFrame).ToArray();
+            if (next.Length > ManualPrerenderRange.MaximumRegions ||
+                next.Sum(r => r.LastTile - r.FirstTile + 1) > ManualPrerenderRange.MaximumTotalTiles ||
+                next.Zip(next.Skip(1)).Any(p => ManualPrerenderRange.Overlaps(p.First, p.Second)))
+                throw new ArgumentException("Pre-render regions must own distinct tiles and fit the region limits.");
+            var retained = _manualRanges.Intersect(next).Where(r => r != retry)
+                .SelectMany(r => r.Tiles).ToHashSet();
+            _manualRanges = next;
             ++_manualGeneration;
-            ClearManualPlanningLocked();
-            if (_activeManual) _activeCancellation?.Cancel();
-            _pending.RemoveAll(s => s.Manual);
-            foreach (var index in _known.Where(p => p.Value.Manual)
-                .Select(p => p.Key).ToArray()) _known.Remove(index);
-            if (range is not null) { _failed.Clear(); _failureDetails.Clear(); }
+            // Preserve independent regions, including their completed tiles
+            // and in-flight jobs. Only removed/retried regions lose ownership.
+            if (_activeManual && !retained.Contains(_activeTileIndex))
+                _activeCancellation?.Cancel();
+            _pending.RemoveAll(s => s.Manual && !retained.Contains(s.StartFrame / SegmentFrames));
+            foreach (var index in _known.Where(p => p.Value.Manual && !retained.Contains(p.Key))
+                .Select(p => p.Key).ToArray())
+            {
+                _failed.Remove(_known[index].Key);
+                _failureDetails.Remove(_known[index].Key);
+                _known.Remove(index);
+            }
+            foreach (var index in _inspection.Keys.Where(i => !retained.Contains(i)).ToArray())
+            {
+                _failed.Remove(_inspection[index].Key);
+                _failureDetails.Remove(_inspection[index].Key);
+                _inspection.Remove(index);
+            }
+            foreach (var index in _planningFailures.Keys.Where(i => !retained.Contains(i)).ToArray())
+                _planningFailures.Remove(index);
+            _captureFailure = null;
         }
         NotifyChanged();
     }
@@ -247,7 +332,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
     {
         lock (_gate)
         {
-            if (_manualRange is null || _disposed) return;
+            if (_manualRanges.Length == 0 || _disposed) return;
             ++_manualGeneration;
             ClearManualPlanningLocked();
             if (_activeManual) _activeCancellation?.Cancel();
@@ -373,7 +458,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             _enabled = enabled && Directory.Exists(_folder);
             if (!_enabled)
             {
-                _manualRange = null;
+                _manualRanges = Array.Empty<ManualPrerenderRange>();
                 ++_manualGeneration;
                 ClearManualPlanningLocked();
                 _pending.Clear();
@@ -418,7 +503,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         Dictionary<int, Segment> previousManual;
         Dictionary<int, Segment> previousInspection;
         Dictionary<int, string> previousFailures;
-        ManualPrerenderRange? manual;
+        ManualPrerenderRange[] manuals;
         long manualGeneration;
         lock (_gate)
         {
@@ -428,7 +513,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 return;
             _manualMemoryPressure = hints.HighMemoryPressure;
             if (_manualMemoryPressure && _activeManual) _activeCancellation?.Cancel();
-            manual = _manualRange;
+            manuals = _manualRanges.ToArray();
             manualGeneration = _manualGeneration;
             older = _known.Keys.ToArray();
             previousManual = _known.Where(p => p.Value.Manual).ToDictionary(p => p.Key, p => p.Value);
@@ -436,16 +521,11 @@ internal sealed class BackgroundPreviewCache : IDisposable
             previousFailures = new(_planningFailures);
         }
         canonicalSequence ??= sequence;
-        // Normalize only in local planning state. A canceled old snapshot
-        // cannot shorten or clear a newer request.
-        if (manual is { } old)
-        {
-            if (!Equals(old.Rate, sequence.FrameRate) || old.FirstFrame >= total)
-                manual = null;
-            else if (old.EndFrame > total)
-                manual = old with { EndFrame = total };
-        }
-        var manualTiles = manual?.Tiles.Where(i => i < tiles).ToArray() ?? Array.Empty<int>();
+        // Normalize locally; only the current generation may publish.
+        manuals = ManualPrerenderRange.Normalize(manuals, sequence.DurationSeconds, sequence.FrameRate);
+        var owners = manuals.SelectMany(r => r.Tiles.Select(i => (Index: i, Range: r)))
+            .ToDictionary(x => x.Index, x => x.Range);
+        var manualTiles = owners.Keys.OrderBy(i => i).ToArray();
         var manualSet = manualTiles.ToHashSet();
         var planned = previousManual.Where(p => manualSet.Contains(p.Key))
             .ToDictionary(p => p.Key, p => p.Value);
@@ -460,7 +540,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             .OrderBy(i => planned.ContainsKey(i) ? 1 : 0)
             .ThenBy(i => planned.TryGetValue(i, out var p) ? p.VerifiedAt : 0)
             .Where(i => !planned.TryGetValue(i, out var p) || NeedsVerification(p) ||
-                manual!.Width > 960 && (!inspections.TryGetValue(i, out var h) || NeedsVerification(h)))
+                owners[i].Width > 960 && (!inspections.TryGetValue(i, out var h) || NeedsVerification(h)))
             .Take(ManualPlanningBudget(hints.HighMemoryPressure)).ToArray();
         var hashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var index in batch)
@@ -470,9 +550,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
             {
                 var playback = Describe(canonicalSequence, index, 960);
                 planned[index] = VerifyManualDescriptor(playback, hashes, token);
-                if (manual!.Width > 960)
+                if (owners[index].Width > 960)
                     inspections[index] = VerifyManualDescriptor(
-                        Describe(canonicalSequence, index, manual.Width), hashes, token);
+                        Describe(canonicalSequence, index, owners[index].Width), hashes, token);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
                 or ArgumentException or InvalidOperationException or InvalidDataException
@@ -488,7 +568,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         var budget = hints.HighMemoryPressure ? 12 : 32;
         var ordinary = priority.Concat(older).Where(i => i >= 0 && i < tiles &&
             !manualSet.Contains(i)).Distinct().Take(Math.Max(0,
-                Math.Min(MaxKnownSegments, budget) - batch.Length * (manual?.Width > 960 ? 2 : 1)));
+                Math.Min(MaxKnownSegments, budget) - batch.Sum(i => owners[i].Width > 960 ? 2 : 1)));
         foreach (var index in ordinary)
         {
             token.ThrowIfCancellationRequested();
@@ -503,9 +583,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
         {
             token.ThrowIfCancellationRequested();
             if (_disposed || !_enabled || _clearing || manualGeneration != _manualGeneration) return;
-            if (!Equals(_manualRange, manual))
+            if (!_manualRanges.SequenceEqual(manuals))
             {
-                _manualRange = manual;
+                _manualRanges = manuals;
                 ++_manualGeneration;
                 if (_activeManual) _activeCancellation?.Cancel();
             }
@@ -555,7 +635,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 if (!_enabled) return Array.Empty<PreviewCacheRange>();
                 var ranges = _known.Values.Select(segment =>
                     new PreviewCacheRange(segment.Start, segment.End, StateLocked(segment))).ToList();
-                if (_manualRange is { } manual)
+                foreach (var manual in _manualRanges)
                     foreach (var index in manual.Tiles.Where(i => !_known.ContainsKey(i)))
                     {
                         var start = index * SegmentFrames;
@@ -613,7 +693,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
             {
                 generation = _manualGeneration;
                 published = null;
-                if (!_manualViewerBypass && _manualRange is { } manual && manual.ContainsTile(index, sequence.FrameRate) &&
+                var manual = _manualRanges.FirstOrDefault(r => r.ContainsTile(index, sequence.FrameRate));
+                if (!_manualViewerBypass && manual is not null &&
                     (width == 960 || manual.Width == width) &&
                     (width == 960 ? _known : _inspection).TryGetValue(index, out var found) &&
                     found.Manual)
@@ -640,8 +721,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
             {
                 if (manualOnly) return false;
                 lock (_gate)
-                    if (!_manualViewerBypass && _manualRange is { } active &&
-                        active.ContainsTile(index, sequence.FrameRate)) return false;
+                    if (!_manualViewerBypass && _manualRanges.Any(r =>
+                        r.ContainsTile(index, sequence.FrameRate))) return false;
                 candidate = Describe(sequence, index);
                 if (!Ready(candidate)) return false;
             }
@@ -723,7 +804,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             if (_disposed) return;
             _pending.Clear();
             _known.Clear();
-            _manualRange = null;
+            _manualRanges = Array.Empty<ManualPrerenderRange>();
             ++_manualGeneration;
             ClearManualPlanningLocked();
             _activeCancellation?.Cancel();
@@ -739,7 +820,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             if (_disposed || _clearing) return;
             _clearing = true;
             _clearVersion++;
-            _manualRange = null;
+            _manualRanges = Array.Empty<ManualPrerenderRange>();
             ++_manualGeneration;
             ClearManualPlanningLocked();
             _pending.Clear();

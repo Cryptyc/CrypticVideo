@@ -1092,6 +1092,8 @@ public partial class TimelineView : Control
             Add("Select clips to the right on track",
                 $"SelectRight:{clip.Id}");
             Add("Zoom to selection", "ZoomSelection");
+            Add("Render in Place…", "RenderInPlace");
+            Add("Manage pre-render regions…", "ManagePrerenders");
             Add("Copy selected clips", "Copy");
             Add("Copy attributes from this clip", "CopyAttributes");
             if (clip.Title is not null)

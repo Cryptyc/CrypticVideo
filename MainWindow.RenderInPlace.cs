@@ -11,6 +11,52 @@ namespace CrypticVideo;
 public partial class MainWindow
 {
     private bool _renderInPlaceHandover;
+    private long _renderInPlaceHandoverSerial;
+
+    private void RestoreSavedPrerenderRegions()
+    {
+        var sequence = _project.ActiveSequence;
+        var regions = ManualPrerenderRange.Normalize(sequence.PrerenderRegions,
+            sequence.DurationSeconds, sequence.Settings.FrameRate);
+        sequence.PrerenderRegions.Clear();
+        sequence.PrerenderRegions.AddRange(regions);
+        if (_renderCache.Enabled) _renderCache.SetManualRanges(regions);
+        _renderCache.SetManualViewerBypass(_viewerBypassEffects);
+    }
+
+    private void SavePrerenderRegions(IEnumerable<ManualPrerenderRange> regions,
+        ManualPrerenderRange? retry = null)
+    {
+        var next = regions.OrderBy(r => r.FirstFrame).ToArray();
+        CancelRenderCachePlanning();
+        if (_renderCache.Enabled) _renderCache.SetManualRanges(next, retry);
+        var saved = _project.ActiveSequence.PrerenderRegions;
+        if (!saved.SequenceEqual(next))
+        {
+            saved.Clear();
+            saved.AddRange(next);
+            _dirty = true;
+            _lastAutosavedRevision = -1;
+            UpdateProjectTitle();
+        }
+        InvalidateRenderCacheStills();
+        RequestRenderCacheSchedule();
+        QueueStillPreview();
+    }
+
+    private ManualPrerenderRange[] AddPrerenderRegion(ManualPrerenderRange request)
+    {
+        var existing = _project.ActiveSequence.PrerenderRegions;
+        // Exact same frame bounds replace quality or retry that region.
+        var next = existing.Where(r => r.FirstFrame != request.FirstFrame ||
+            r.EndFrame != request.EndFrame).Append(request).OrderBy(r => r.FirstFrame).ToArray();
+        if (next.Length > ManualPrerenderRange.MaximumRegions ||
+            next.Sum(r => r.LastTile - r.FirstTile + 1) > ManualPrerenderRange.MaximumTotalTiles)
+            throw new ArgumentException("Up to 8 regions and 64 distinct tiles are supported.");
+        if (next.Zip(next.Skip(1)).Any(p => ManualPrerenderRange.Overlaps(p.First, p.Second)))
+            throw new ArgumentException("This range overlaps an existing 180-frame cache tile. Restore that region first or choose a separate tile range.");
+        return next;
+    }
     private bool RendererTransitionBusy => _renderInPlaceHandover || _gpuCompositeChanging ||
         _nativeGpuChanging || _d3dInteropChanging;
 
@@ -105,9 +151,10 @@ public partial class MainWindow
                 var width = quality.SelectedIndex switch { 0 => 960, 2 => 3840, _ => 1920 };
                 request = ManualPrerenderRange.Create(a, b, duration,
                     project.SequenceSettings.FrameRate, h, width);
+                _ = AddPrerenderRegion(request);
                 dialog.Close();
             }
-            catch (ArgumentException ex) { message.Text = ex.Message; }
+            catch (ArgumentException ex) { request = null; message.Text = ex.Message; }
         };
         try
         {
@@ -119,9 +166,11 @@ public partial class MainWindow
             _renderInPlaceHandover = true;
             UpdateRendererTransitionButtons();
             var ownership = _renderCache.ManualGeneration;
+            var handoverSerial = ++_renderInPlaceHandoverSerial;
             bool StillCurrent() => !_closing && ReferenceEquals(project, _project) &&
                 project.ActiveSequenceId == sequenceId && _revision == revision &&
-                _renderCache.Enabled && ownership == _renderCache.ManualGeneration;
+                _renderCache.Enabled && ownership == _renderCache.ManualGeneration &&
+                handoverSerial == _renderInPlaceHandoverSerial;
             try
             {
                 _ = CapturePreviewSequence(canonical: true);
@@ -136,12 +185,8 @@ public partial class MainWindow
                 if (_d3dInteropNotice is not null) _d3dInteropNotice.IsVisible = false;
                 if (!StillCurrent()) return;
                 PausePlayback(); // A play command during teardown must not own the viewer.
-                CancelRenderCachePlanning();
-                _renderCache.SetManualRange(request);
                 _renderCache.SetManualViewerBypass(_viewerBypassEffects);
-                InvalidateRenderCacheStills();
-                RequestRenderCacheSchedule();
-                QueueStillPreview();
+                SavePrerenderRegions(AddPrerenderRegion(request), request);
                 SetStatus($"Pre-render requested: {request.Width}×{request.Height}, " +
                     $"{request.LastTile - request.FirstTile + 1} cache tiles. " +
                     "Use Workflow → Pre-render Status or Restore Original.");
@@ -155,41 +200,88 @@ public partial class MainWindow
         catch (Exception ex) { SetStatus("Unable to pre-render: " + ex.Message); }
     }
 
-    private void PreRenderStatus_Click(object? sender, RoutedEventArgs e)
+    private async void PreRenderStatus_Click(object? sender, RoutedEventArgs e)
     {
-        var range = _renderCache.ManualRange;
-        if (range is null) { SetStatus("No explicit pre-render is active."); return; }
-        var status = _renderCache.ManualStatus;
-        SetStatus($"Pre-render {range.Width}×{range.Height}: {status.Ready}/{status.Total} tiles ready, " +
-            $"{status.Failed} failed. Remaining tiles wait for the foreground viewer; " +
-            "failed tiles can be retried with Render in Place." +
-            (_renderCache.ManualFailure is { } failure ? " " + failure : ""));
+        var project = _project;
+        var sequence = project.ActiveSequence;
+        var window = new Window { Title = "Manage Pre-render Regions", Width = 690, Height = 500,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var panel = new StackPanel { Margin = new Thickness(16), Spacing = 9 };
+        window.Content = new ScrollViewer { Content = panel };
+        bool Current() => !_closing && ReferenceEquals(project, _project) &&
+            ReferenceEquals(sequence, _project.ActiveSequence);
+        void Refresh()
+        {
+            if (!Current()) { window.Close(); return; }
+            panel.Children.Clear();
+            panel.Children.Add(new TextBlock { Text = "PRE-RENDER REGIONS — " + sequence.Name,
+                FontWeight = FontWeight.Bold, FontSize = 17 });
+            var statuses = _renderCache.ManualRegionStatuses.ToDictionary(s => s.Range);
+            foreach (var range in sequence.PrerenderRegions.ToArray())
+            {
+                statuses.TryGetValue(range, out var status);
+                var row = new StackPanel { Spacing = 5 };
+                row.Children.Add(new TextBlock
+                {
+                    Text = $"{range.FirstFrame / range.Rate.Value:0.000} – {range.EndFrame / range.Rate.Value:0.000}s  |  {range.Width}×{range.Height}",
+                    FontWeight = FontWeight.Bold
+                });
+                int total = range.LastTile - range.FirstTile + 1;
+                int ready = status?.Ready ?? 0;
+                row.Children.Add(new ProgressBar { Minimum = 0, Maximum = total, Value = ready, Height = 8 });
+                row.Children.Add(new TextBlock { Text = !_renderCache.Enabled ? "Cache disabled" :
+                    $"{ready}/{total} ready · {status?.Rendering ?? 0} rendering · {status?.Failed ?? 0} failed" +
+                    (status?.Failure is { } failure ? "\n" + failure : ""), TextWrapping = TextWrapping.Wrap });
+                var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+                var restore = new Button { Content = "Restore original" };
+                restore.Click += (_, _) =>
+                {
+                    if (!Current()) return;
+                    PausePlayback();
+                    SavePrerenderRegions(sequence.PrerenderRegions.Where(r => r != range));
+                    Refresh();
+                };
+                var retry = new Button { Content = "Retry / revalidate", IsEnabled = _renderCache.Enabled };
+                retry.Click += (_, _) =>
+                {
+                    if (!Current()) return;
+                    PausePlayback();
+                    SavePrerenderRegions(sequence.PrerenderRegions, range);
+                    Refresh();
+                };
+                actions.Children.Add(restore); actions.Children.Add(retry); row.Children.Add(actions);
+                panel.Children.Add(new Border { Padding = new Thickness(10), BorderThickness = new Thickness(1),
+                    BorderBrush = Brush.Parse("#556070"), Child = row });
+            }
+            if (sequence.PrerenderRegions.Count == 0)
+                panel.Children.Add(new TextBlock { Text = "No pre-render regions in this sequence." });
+            var close = new Button { Content = "Close" };
+            close.Click += (_, _) => window.Close();
+            panel.Children.Add(close);
+        }
+        var timer = new Avalonia.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(750) };
+        timer.Tick += (_, _) => Refresh();
+        Refresh();
+        timer.Start();
+        try { await window.ShowDialog(this); }
+        finally { timer.Stop(); }
     }
 
     private void RestorePreRender_Click(object? sender, RoutedEventArgs e)
     {
         if (_renderInPlaceHandover)
         {
-            // Withdraw ownership even if the new request has not been installed.
-            CancelRenderCachePlanning();
-            _renderCache.SetManualRange(null);
-            InvalidateRenderCacheStills();
-            RequestRenderCacheSchedule();
+            ++_renderInPlaceHandoverSerial;
             SetStatus("Pre-render handover cancelled.");
             return;
         }
-        if (_renderCache.ManualRange is null)
+        if (_project.ActiveSequence.PrerenderRegions.Count == 0)
         {
             SetStatus("No explicit pre-render to restore.");
             return;
         }
         PausePlayback();
-        CancelRenderCachePlanning();
-        _renderCache.SetManualRange(null);
-        InvalidateRenderCacheStills();
-        RequestRenderCacheSchedule();
-        QueueStillPreview();
-        SetStatus("Original live edits restored; explicit pre-render disabled. " +
-            "Ordinary background preview caching is unchanged.");
+        SavePrerenderRegions(Array.Empty<ManualPrerenderRange>());
+        SetStatus("All regions restored to original live edits; ordinary cache remains available.");
     }
 }

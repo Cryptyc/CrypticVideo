@@ -74,6 +74,7 @@ public partial class MainWindow
         CancelRenderCachePlanning();
         _renderCache.ResetProject();
         _project.SelectSequence(id);
+        RestoreSavedPrerenderRegions();
         RebuildTrackDependentPanels();
         _editHistory = _sequenceHistories.TryGetValue(id, out var history) ?
             history : new TimelineEditHistory();

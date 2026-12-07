@@ -650,6 +650,25 @@ Check("incremental manual planning retains completed descriptors without exceedi
     finally { try { Directory.Delete(folder, true); } catch (IOException) { } }
 });
 
+Check("independent pre-render regions preserve other requests and reject tile overlaps", () =>
+{
+    var rate = SequenceFrameRate.Fps30;
+    var a = ManualPrerenderRange.Create(0, 5, 30, rate, 0, 960);
+    var b = ManualPrerenderRange.Create(12, 17, 30, rate, 0, 1920);
+    var overlap = ManualPrerenderRange.Create(4, 8, 30, rate, 0, 3840);
+    var normalized = ManualPrerenderRange.Normalize(new[] { a, b, overlap }, 30, rate);
+    Expect(normalized.SequenceEqual(new[] { a, b }), "overlapping regions survived validation");
+    using var cache = new BackgroundPreviewCache(enabled: false);
+    cache.SetManualRanges(normalized);
+    Expect(cache.ManualRegionStatuses.Count == 2 && cache.ManualStatus.Total == 2,
+        "independent regions lost their individual progress");
+    cache.SetManualRanges(new[] { b });
+    Expect(cache.ManualRanges.SequenceEqual(new[] { b }) && cache.ManualStatus.Total == 1,
+        "restoring one region also removed another");
+    cache.ResetProject();
+    Expect(cache.ManualRanges.Count == 0, "region ownership leaked into another project");
+});
+
 Check("strong manual source identity detects metadata-identical replacement", () =>
 {
     var file = Path.Combine(Path.GetTempPath(), "cv-content-" + Guid.NewGuid().ToString("N"));
