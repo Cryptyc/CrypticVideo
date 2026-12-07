@@ -66,6 +66,86 @@ public partial class MainWindow
         content.Children.Add(new TextBlock { Text = asset.Camera.ToString().Length == 0
             ? "No recognised camera tags reported." : asset.Camera.ToString(), TextWrapping = TextWrapping.Wrap });
         var feedback = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = Brush.Parse("#FFBB99") };
+        content.Children.Add(new TextBlock { Text = "Source effect stack (static, ordered)", FontWeight = FontWeight.Bold });
+        var effects = settings.EffectList.ToList();
+        var kinds = Enum.GetValues<StackEffectKind>().Where(k => k != StackEffectKind.ColourLook &&
+            (StackEffectRules.IsAudio(k) ? asset.HasAudio : asset.HasVideo)).ToArray();
+        var kind = new ComboBox { ItemsSource = kinds, SelectedIndex = kinds.Length > 0 ? 0 : -1 };
+        var amount = new TextBox { Watermark = "Effect amount" };
+        var effectEnabled = new CheckBox { Content = "Enabled", IsChecked = true };
+        var list = new ListBox { Height = 110 };
+        void RefreshEffects(int index = -1)
+        {
+            list.ItemsSource = effects.Select(e => $"{StackEffectRules.Label(e.Kind)}  {e.Amount:0.###}" +
+                (e.Enabled ? "" : " (bypassed)")).ToArray();
+            list.SelectedIndex = index >= 0 && index < effects.Count ? index : -1;
+        }
+        kind.SelectionChanged += (_, _) =>
+        {
+            if (kind.SelectedItem is not StackEffectKind k) return;
+            var range = StackEffectRules.Range(k);
+            amount.Watermark = $"{range.Min:0.###} to {range.Max:0.###} {range.Unit}";
+            amount.Text = range.Default.ToString("R", CultureInfo.InvariantCulture);
+        };
+        list.SelectionChanged += (_, _) =>
+        {
+            if (list.SelectedIndex < 0 || list.SelectedIndex >= effects.Count) return;
+            var e = effects[list.SelectedIndex];
+            kind.SelectedItem = e.Kind;
+            amount.Text = e.Amount.ToString("R", CultureInfo.InvariantCulture);
+            effectEnabled.IsChecked = e.Enabled;
+        };
+        if (kind.SelectedItem is StackEffectKind initial)
+        {
+            var range = StackEffectRules.Range(initial);
+            amount.Text = range.Default.ToString("R", CultureInfo.InvariantCulture);
+            amount.Watermark = $"{range.Min:0.###} to {range.Max:0.###} {range.Unit}";
+        }
+        RefreshEffects();
+        content.Children.Add(list);
+        content.Children.Add(kind);
+        content.Children.Add(amount);
+        content.Children.Add(effectEnabled);
+        var fxActions = new WrapPanel { Orientation = Orientation.Horizontal };
+        void FxButton(string label, Action action)
+        {
+            var button = new Button { Content = label, Margin = new Thickness(0, 0, 6, 4) };
+            button.Click += (_, _) => action();
+            fxActions.Children.Add(button);
+        }
+        void WriteEffect(bool update)
+        {
+            var index = list.SelectedIndex;
+            if (kind.SelectedItem is not StackEffectKind k ||
+                (update && (index < 0 || index >= effects.Count))) return;
+            var e = new StackEffect(update ? effects[index].Id : Guid.NewGuid().ToString("N"),
+                k, Read(amount), effectEnabled.IsChecked == true);
+            if (!StackEffectRules.IsValid(e, StackEffectRules.IsAudio(k)) ||
+                (!update && effects.Count >= StackEffectRules.MaxPerClip))
+            { feedback.Text = "Invalid amount or effect limit reached."; return; }
+            if (update) effects[index] = e;
+            else { effects.Add(e); index = effects.Count - 1; }
+            RefreshEffects(index);
+            feedback.Text = "";
+        }
+        FxButton("Add", () => WriteEffect(false));
+        FxButton("Update selected", () => WriteEffect(true));
+        FxButton("Remove", () =>
+        {
+            var i = list.SelectedIndex;
+            if (i < 0 || i >= effects.Count) return;
+            effects.RemoveAt(i); RefreshEffects(Math.Min(i, effects.Count - 1));
+        });
+        void MoveEffect(int delta)
+        {
+            var i = list.SelectedIndex;
+            var j = i + delta;
+            if (i < 0 || i >= effects.Count || j < 0 || j >= effects.Count) return;
+            (effects[i], effects[j]) = (effects[j], effects[i]); RefreshEffects(j);
+        }
+        FxButton("Up", () => MoveEffect(-1));
+        FxButton("Down", () => MoveEffect(1));
+        content.Children.Add(fxActions);
         var actions = new WrapPanel { Orientation = Orientation.Horizontal };
         void ActionButton(string label, Action action)
         {
@@ -83,7 +163,8 @@ public partial class MainWindow
             {
                 Correction = asset.HasVideo ? new SourceCorrection(Read(exposure), Read(temperature),
                     Read(tint), enabled.IsChecked == true) : null,
-                AudioMapping = mapping.SelectedItem is SourceAudioMapping m ? m : SourceAudioMapping.Original
+                AudioMapping = mapping.SelectedItem is SourceAudioMapping m ? m : SourceAudioMapping.Original,
+                Effects = effects.ToArray()
             };
             if (!SourceMediaSettings.IsValid(next, asset.DurationSeconds, asset.HasVideo,
                     asset.HasAudio, asset.AudioChannelLayout))
@@ -105,9 +186,7 @@ public partial class MainWindow
         ActionButton("Markers / subclips", () =>
         {
             if (!Current()) { dialog.Close(); return; }
-            dialog.Close();
-            SourceRecord_Click(null, new Avalonia.Interactivity.RoutedEventArgs());
-            _sourceWindow?.Refresh(asset);
+            dialog.Close("monitor");
         });
         ActionButton("Find clip usage", () => { if (Current()) dialog.Close("usage"); });
         ActionButton("Replace source…", () => { if (Current()) dialog.Close("replace"); });
@@ -117,6 +196,11 @@ public partial class MainWindow
         dialog.Content = new ScrollViewer { Content = content };
         var result = await dialog.ShowDialog<string?>(this);
         if (!Current()) return;
+        if (result == "monitor")
+        {
+            SourceRecord_Click(null, new Avalonia.Interactivity.RoutedEventArgs());
+            _sourceWindow?.Refresh(asset);
+        }
         if (result == "usage") await ShowSourceUsageAsync(asset);
         if (result == "replace") await ReplaceSourceAssetAsync(asset);
     }
@@ -200,17 +284,18 @@ public partial class MainWindow
                     g.AudioMediaId == asset.Id || g.Angles.Any(a => a.MediaId == asset.Id))))
                     return "Multicam replacements require explicit angle re-conform.";
                 if (project.Sequences.Any(s => s.Clips.Any(c => c.MediaId == asset.Id &&
-                    (c.Stabilization.Enabled || c.Masks.Count > 0))))
-                    return "Remove source-dependent stabilization and masks before replacement.";
+                    (c.Stabilization.Enabled || c.Masks.Count > 0 ||
+                     c.DialogueCleanup.NoiseBands is not null || Math.Abs(c.DialogueCleanup.LoudnessMatchGainDb) > 1e-6))))
+                    return "Remove source-dependent stabilization, masks and sampled dialogue analysis before replacement.";
                 if (project.Sequences.Any(s => s.Clips.Any(c => c.MediaId == asset.Id &&
-                    (c.TrackIndex < 0 || c.TrackIndex >= s.Tracks.Count || s.Tracks[c.TrackIndex].Locked))))
+                    (c.TrackIndex < 0 || c.TrackIndex >= s.Tracks.Count || c.TrackIndex >= s.LockedTracks.Length || s.LockedTracks[c.TrackIndex]))))
                     return "Unlock all affected tracks before replacement.";
                 return null;
             }
             if (Problem() is { } problem) throw new InvalidOperationException(problem);
             var answer = await AskAsync("Replace source media",
                 "Every instance of this asset will use the new file, keeping edits and source annotations. " +
-                "The source file is not modified. This project-level operation is not timeline-undoable.",
+                "The source file is not modified. This project-level operation is not timeline-undoable and clears timeline undo/redo histories.",
                 "Replace", "Cancel");
             if (answer != "Replace" || !ReferenceEquals(project, _project) || !project.Media.Contains(asset)) return;
             if (Problem() is { } changed) throw new InvalidOperationException(changed);

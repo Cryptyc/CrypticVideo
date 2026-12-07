@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace CrypticVideo.Models;
 
 /// <summary>Source coordinates are independent of sequence frame rates.</summary>
@@ -11,15 +13,15 @@ public sealed record SourceCorrection(double Exposure = 0, double Temperature = 
 {
     public ColorGrade ToGrade() => new(Exposure: Exposure, Temperature: Temperature,
         Tint: Tint, Enabled: Enabled);
-    public bool IsNeutral => ToGrade().IsNeutral;
-    public bool IsValid => ColorGrade.IsValid(ToGrade());
+    [JsonIgnore] public bool IsNeutral => ToGrade().IsNeutral;
+    [JsonIgnore] public bool IsValid => ColorGrade.IsValid(ToGrade());
 }
 
 /// <summary>Production metadata reported by the camera/container, not inferred.</summary>
 public sealed record CameraMetadata(string Make = "", string Model = "",
     string Created = "", string Reel = "", string Scene = "", string Take = "")
 {
-    public bool IsValid => new[] { Make, Model, Created, Reel, Scene, Take }
+    [JsonIgnore] public bool IsValid => new[] { Make, Model, Created, Reel, Scene, Take }
         .All(s => s is not null && s.Length <= 256);
     public override string ToString() => string.Join(" • ", new[]
     {
@@ -31,12 +33,14 @@ public sealed record CameraMetadata(string Make = "", string Model = "",
 /// <summary>Replace collections rather than mutate them, so save snapshots are independent.</summary>
 public sealed record SourceMediaSettings(SourceCorrection? Correction = null,
     SourceAudioMapping AudioMapping = SourceAudioMapping.Original,
-    IReadOnlyList<SourceMarker>? Markers = null, IReadOnlyList<SourceSubclip>? Subclips = null)
+    IReadOnlyList<SourceMarker>? Markers = null, IReadOnlyList<SourceSubclip>? Subclips = null,
+    IReadOnlyList<StackEffect>? Effects = null)
 {
     public const int MaxAnnotations = 1024;
-    public IReadOnlyList<SourceMarker> MarkerList => Markers ?? Array.Empty<SourceMarker>();
-    public IReadOnlyList<SourceSubclip> SubclipList => Subclips ?? Array.Empty<SourceSubclip>();
-    public double RequiredEnd => Math.Max(MarkerList.Select(m => m.Time).DefaultIfEmpty(0).Max(),
+    [JsonIgnore] public IReadOnlyList<StackEffect> EffectList => Effects ?? Array.Empty<StackEffect>();
+    [JsonIgnore] public IReadOnlyList<SourceMarker> MarkerList => Markers ?? Array.Empty<SourceMarker>();
+    [JsonIgnore] public IReadOnlyList<SourceSubclip> SubclipList => Subclips ?? Array.Empty<SourceSubclip>();
+    [JsonIgnore] public double RequiredEnd => Math.Max(MarkerList.Select(m => m.Time).DefaultIfEmpty(0).Max(),
         SubclipList.Select(s => s.Out).DefaultIfEmpty(0).Max());
 
     public static bool SupportsMapping(bool audio, string? layout, SourceAudioMapping mapping) =>
@@ -50,7 +54,8 @@ public sealed record SourceMediaSettings(SourceCorrection? Correction = null,
             value.Correction is { IsValid: false } ||
             (!video && value.Correction is { IsNeutral: false }) ||
             !SupportsMapping(audio, layout, value.AudioMapping) ||
-            value.MarkerList.Count > MaxAnnotations || value.SubclipList.Count > MaxAnnotations)
+            value.MarkerList.Count > MaxAnnotations || value.SubclipList.Count > MaxAnnotations ||
+            !ValidEffects(value.EffectList, video, audio))
             return false;
         static bool Named(string? id, string? name) => !string.IsNullOrWhiteSpace(id) &&
             id.Length <= 64 && !string.IsNullOrWhiteSpace(name) && name.Length <= 128;
@@ -60,6 +65,18 @@ public sealed record SourceMediaSettings(SourceCorrection? Correction = null,
             value.SubclipList.All(s => s is not null && Named(s.Id, s.Name) &&
                 ids.Add(s.Id) && double.IsFinite(s.In) && double.IsFinite(s.Out) &&
                 s.In >= 0 && s.Out > s.In && s.Out <= duration);
+    }
+
+    internal static bool ValidEffects(IReadOnlyList<StackEffect> effects, bool video, bool audio)
+    {
+        if (effects.Count > StackEffectRules.MaxPerClip) return false;
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        return effects.All(e => e is not null &&
+            e.Kind != StackEffectKind.ColourLook &&
+            (StackEffectRules.IsAudio(e.Kind) ? audio : video) &&
+            StackEffectRules.IsValid(e, StackEffectRules.IsAudio(e.Kind)) &&
+            e.AmountKeys is not { Count: > 0 } &&
+            string.IsNullOrEmpty(e.GroupId) && ids.Add(e.Id));
     }
 
     public static string AudioFilter(SourceAudioMapping mapping) => mapping switch

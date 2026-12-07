@@ -97,6 +97,7 @@ internal sealed class GpuCompositePlan
 
             var fx = clip.Effects;
             if (clip.SourceCorrection is { IsNeutral: false } ||
+                clip.SourceEffects?.Any(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) == true ||
                 clip.IsAudio || clip.NestedSequence is not null ||
                 clip.PreviewVideoPath is not null || clip.TimeRemap.Enabled ||
                 clip.VideoFadeLead > .001 ||

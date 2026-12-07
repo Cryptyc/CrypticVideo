@@ -17,9 +17,11 @@
             <MenuItem Header="File">
               <MenuItem Header="New Project" Click="NewProject_Click"/>
               <MenuItem Header="Open Project…" Click="OpenProject_Click"/>
+              <MenuItem Header="New From Template…" Click="NewFromTemplate_Click"/>
               <Separator/>
               <MenuItem Header="Save Project" Click="SaveProject_Click"/>
               <MenuItem Header="Save Project As…" Click="SaveAsProject_Click"/>
+              <MenuItem Header="Save Project Template…" Click="SaveTemplate_Click"/>
               <MenuItem Header="Collect Project Files &amp; Archive…" Click="ProjectArchive_Click"/>
               <Separator/>
               <MenuItem Header="Recovery Center…" Click="RecoveryCenter_Click"/>

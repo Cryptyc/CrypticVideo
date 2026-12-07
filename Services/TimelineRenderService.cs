@@ -29,7 +29,8 @@ internal sealed record RenderClip(
     IReadOnlyList<StackEffect>? SoftwareEffectStack = null,
     double SoftwareEffectTimeOffset = 0,
     SourceCorrection? SourceCorrection = null,
-    SourceAudioMapping SourceAudioMapping = SourceAudioMapping.Original)
+    SourceAudioMapping SourceAudioMapping = SourceAudioMapping.Original,
+    IReadOnlyList<StackEffect>? SourceEffects = null)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
 }
@@ -134,6 +135,7 @@ internal static class TimelineRenderService
 
             var assets = project.Media.ToDictionary(m => m.Id, StringComparer.Ordinal);
             var clips = new List<RenderClip>();
+            var validatedSources = new HashSet<string>(StringComparer.Ordinal);
             foreach (var clip in sequence.Clips)
             {
                 if (!double.IsFinite(clip.Start) || clip.Start < 0 ||
@@ -202,7 +204,7 @@ internal static class TimelineRenderService
                         throw new FileNotFoundException(
                             $"Source media '{asset.Name}' is offline. Relink it before exporting.",
                             asset.FilePath);
-                    if (!SourceMediaSettings.IsValid(asset.SourceSettings, asset.DurationSeconds,
+                    if (validatedSources.Add(asset.Id) && !SourceMediaSettings.IsValid(asset.SourceSettings, asset.DurationSeconds,
                         asset.HasVideo, asset.HasAudio, asset.AudioChannelLayout))
                         throw new InvalidOperationException($"Invalid source settings for '{asset.Name}'.");
                     still = asset.IsStillImage;
@@ -262,8 +264,9 @@ internal static class TimelineRenderService
                     BlendMode: clip.IsAudio || clip.IsAdjustmentLayer
                         ? ClipBlendMode.Normal : clip.BlendMode,
                     Vst3Effects: clip.Vst3Effects.ToArray(),
-                    SourceCorrection: clip.IsAudio ? null : asset?.SourceSettings.Correction,
+                    SourceCorrection: !clip.IsAudio && asset?.SourceSettings.Correction is { IsNeutral: false } correction ? correction : null,
                     SourceAudioMapping: asset?.SourceSettings.AudioMapping ?? SourceAudioMapping.Original,
+                    SourceEffects: asset?.SourceSettings.Effects?.ToArray(),
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
                             Detected: project.ColourSettings.WorkingSpace switch
@@ -578,6 +581,7 @@ internal static class TimelineRenderService
                 VideoColourManagement.ClipFormat(working));
             // Source correction is inherited before any clip-local effect or effects mask.
             output.Append(ClipEffectFilterBuilder.ColourGrade(clip.SourceCorrection?.ToGrade()));
+            output.Append(StackEffectFilterBuilder.Video(clip.SourceEffects?.Where(e => !StackEffectRules.IsAudio(e.Kind))));
             var effectsMasks = clip.Effects.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
             if (effectsMasks.Length > 0)
@@ -704,7 +708,9 @@ internal static class TimelineRenderService
                     sequence.FramesPerSecond));
                 output.Append("aresample=48000,aformat=channel_layouts=stereo,");
                 var gain = ClipEffectFilterBuilder.VolumeExpression(clip.Effects, clip.Keyframes);
-                output.Append($"volume={gain}:eval=frame");
+                output.Append("anull");
+                output.Append(StackEffectFilterBuilder.Audio(clip.SourceEffects));
+                output.Append($",volume={gain}:eval=frame");
                 output.Append(StackEffectFilterBuilder.Audio(clip.Effects.EffectStack));
                 output.Append(DialogueCleanupFilterBuilder.Audio(clip.Effects.DialogueCleanup));
                 output.Append(",");

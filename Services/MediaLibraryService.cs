@@ -126,7 +126,10 @@ internal static class MediaLibraryService
             return Has(asset.Notes, token[5..]);
         return Has(asset.Name, token) || Has(asset.FilePath, token) ||
                Has(asset.Tags, token) || Has(asset.Notes, token) ||
-               Has(asset.Kind, token) || Has($"{asset.Width}x{asset.Height}", token);
+               Has(asset.Kind, token) || Has($"{asset.Width}x{asset.Height}", token) ||
+               Has(asset.Camera.ToString(), token) || Has(asset.SourceTimecode, token) ||
+               asset.SourceSettings.MarkerList.Any(m => Has(m.Name, token)) ||
+               asset.SourceSettings.SubclipList.Any(s => Has(s.Name, token));
     }
 
     public static bool FingerprintCurrent(MediaAsset asset)
