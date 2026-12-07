@@ -427,7 +427,10 @@ public partial class MainWindow
             _project.SequenceSettings.FrameRate);
         _gpuCompositeSurface!.ConfigureQuality(
             _gpuCompositePlan?.PreparedByFfmpeg == true
-                ? PreviewResolutionMode.Performance : _previewResolutionMode,
+                ? _gpuPreparedMonitorHighQuality
+                    ? PreviewResolutionMode.Balanced
+                    : PreviewResolutionMode.Performance
+                : _previewResolutionMode,
             _project.SequenceSettings, paused: true);
         if (!_gpuCompositeSurface.RequestStillTime(time))
             return false;
