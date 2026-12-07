@@ -99,7 +99,8 @@ public partial class MainWindow
             "Explicit HDR monitoring: FFmpeg prepares a tone-mapped " +
             "Rec.709 preview, then native D3D11VA/HLSL displays it. " +
             "This is SDR GPU monitoring, not a native HDR10 swapchain. " +
-            "The source HDR working space and final HDR export remain intact.");
+            "The source HDR working space and final HDR export remain intact. " +
+            "Requires an eligible 16:9 sequence no longer than five minutes.");
         tools.Children.Add(_professionalHdrButton);
         _professionalMonitorStatus = new TextBlock
         {
@@ -165,6 +166,16 @@ public partial class MainWindow
                 _ => "Signal: Clean"
             };
             _professionalSignalButton.IsEnabled = native;
+            if (_professionalSignal == ViewerSignalMode.FalseColour)
+                ToolTip.SetTip(_professionalSignalButton,
+                    "SDR luma false-colour legend: <8% purple; 8–20% blue; " +
+                    "20–40% cyan; 40–60% green; 60–80% yellow; " +
+                    "80–92% orange; above 92% red. Display-referred Rec.709 " +
+                    "only—not HDR nits or clipping.");
+            else
+                ToolTip.SetTip(_professionalSignalButton,
+                    "GPU HLSL monitor: Clean / SDR zebras / false colour. " +
+                    "No changes to the timeline, cache or final export.");
         }
         if (_professionalZebraButton is not null)
         {
@@ -198,6 +209,8 @@ public partial class MainWindow
                         colour.PreviewToneMap) +
                       " · peak " + colour.HdrPeakNits + " nits (source setting)"
                     : "");
+            ToolTip.SetTip(_professionalMonitorStatus,
+                _professionalMonitorStatus.Text);
         }
     }
 }
