@@ -368,22 +368,31 @@ internal static class RenderingFidelityService
         if (frames.Count == 0)
             throw new InvalidOperationException("No frames remain to validate.");
 
-        var firstTime = SequenceTimecode.SecondsAt(frames[0],
-            snapshot.FrameRate);
-        var firstSlice = TimelinePreviewGraph.ForVideo(
-            TimelinePreviewGraph.Slice(snapshot, firstTime,
-                1d / snapshot.FramesPerSecond));
-        var export = new ExportSettings("parity-reference.mp4",
-            "libx264", Width, Height, 1000,
-            OutputColour: VideoColourSpace.Rec709, SdrPreview: true);
-        var fingerprint = Fingerprint(TimelineRenderService.BuildFilterGraph(
-            firstSlice, export, includeAudio: false));
-        var mediaFingerprint = MediaFingerprint(snapshot);
+        // Identity describes the full, untrimmed production graph, not
+        // the first viewport slice. Source hashes are content-addressed.
+        var productionGraph = TimelineRenderService.BuildFilterGraph(
+            snapshot, ReferenceSettings, includeAudio: false);
+        var graphSha256 = Fingerprint(productionGraph);
+        var formatGraphSha256 = Fingerprint(
+            BuildFullReferenceGraph(snapshot, frames, deliveryFormat: true));
+        var mediaFingerprint = await RenderingFidelitySourceIdentity.FingerprintAsync(
+            snapshot, forceContentRead: false, cancellation);
         string ffmpegSha256;
         using (var ffmpegBinary = File.OpenRead(
             FfmpegMediaService.FindTool("ffmpeg")))
             ffmpegSha256 = Convert.ToHexString(
                 SHA256.HashData(ffmpegBinary)).ToLowerInvariant();
+
+        // Render BOTH full-timeline references using selected frame indices.
+        // BGRA (pre-export conversion) is the comparison reference; the
+        // YUV420p delivery conversion is a separate non-gating diagnostic.
+        progress?.Report("Sampling complete production export graph…");
+        var references = await RenderFullReferenceAsync(snapshot, frames,
+            deliveryFormat: false, cancellation);
+        progress?.Report("Measuring export YUV420p format conversion…");
+        var delivery = await RenderFullReferenceAsync(snapshot, frames,
+            deliveryFormat: true, cancellation);
+
         var results = new List<FrameResult>(frames.Count);
         string? gpuError = null;
         var gpuAttempted = false;
@@ -396,13 +405,14 @@ internal static class RenderingFidelityService
             try
             {
                 plan = GpuCompositePlan.Build(snapshot, media);
-                gpuAttempted = true;
                 native = NativeGpuCompositor.Open(plan, Width, Height);
             }
             catch (Exception ex) when (
                 ex is NotSupportedException or InvalidOperationException or
                 ArgumentException or DllNotFoundException)
             {
+                // Planning and device initialisation are availability tests,
+                // not evidence of a *rendered pixel* mismatch.
                 gpuError = ex.Message;
                 native?.Dispose();
                 native = null;
@@ -414,19 +424,20 @@ internal static class RenderingFidelityService
             foreach (var frame in frames)
             {
                 cancellation.ThrowIfCancellationRequested();
-                var time = SequenceTimecode.SecondsAt(frame,
-                    snapshot.FrameRate);
+                var time = SequenceTimecode.SecondsAt(frame, snapshot.FrameRate);
                 progress?.Report($"Comparing frame {frame} ({results.Count + 1}/{frames.Count})…");
-                var reference = await RenderSoftwareAsync(
-                    snapshot, time, reference: true, cancellation);
-                var preview = await RenderSoftwareAsync(
-                    snapshot, time, reference: false, cancellation);
+                var reference = references[frame];
+                var preview = await RenderPreviewAsync(
+                    snapshot, time, cancellation);
                 var softwareDiff = Compare(reference, preview, Limits.Software);
+                var formatDelta = Compare(reference, delivery[frame],
+                    Limits.Software); // informational only: YUV420p is lossy.
                 Difference? nativeExport = null, nativePreview = null;
                 if (native is not null && plan is not null)
                 {
                     try
                     {
+                        gpuAttempted = true;
                         var gpuPixels = CaptureNative(native, plan, time,
                             cancellation);
                         nativeExport = Compare(reference, gpuPixels, Limits.Native);
@@ -435,13 +446,16 @@ internal static class RenderingFidelityService
                     catch (OperationCanceledException) { throw; }
                     catch (Exception ex)
                     {
+                        // Preserve any earlier measured mismatches, but do
+                        // NOT blacklist a working renderer on device/ABI/
+                        // readback failure alone.
                         gpuError = ex.Message;
                         native.Dispose();
                         native = null;
                     }
                 }
-                results.Add(new FrameResult(frame, time,
-                    softwareDiff, nativeExport, nativePreview));
+                results.Add(new FrameResult(frame, time, softwareDiff,
+                    nativeExport, nativePreview, formatDelta));
             }
         }
         finally { native?.Dispose(); }
@@ -449,32 +463,53 @@ internal static class RenderingFidelityService
         var softPass = results.All(r => r.SoftwareVsExport.Passed);
         var nativeCompared = results.Count > 0 &&
             results.All(r => r.NativeVsExport is not null);
-        var nativePass = nativeCompared &&
-            results.All(r => r.NativeVsExport!.Passed &&
-                r.NativeVsSoftware!.Passed);
-        var status = !softPass ? "SoftwareMismatch" :
-            nativeCompared ? nativePass ? "Passed" : "NativeMismatch" :
-            gpuAttempted ? "NativeCaptureFailed" :
-            gpuError is not null ? "NativeUnavailable" : "Inconclusive";
-        return new Report(status, fingerprint, mediaFingerprint,
-            $"{Width}x{Height} SDR Rec.709 BGRA8 (RGB channels compared)",
-            nativeCompared ? "Compared" : "Unavailable",
+        var nativeMismatch = results.Any(r =>
+            r.NativeVsExport is { Passed: false });
+        var nativePass = nativeCompared && !nativeMismatch;
+        var status = DecideStatus(softPass, nativeCompared, nativePass,
+            nativeMismatch, gpuAttempted, gpuError);
+        return new Report(status, graphSha256, mediaFingerprint,
+            $"{Width}x{Height} SDR Rec.709 BGRA8 effect parity; " +
+            "YUV420p delivery-format differences reported separately",
+            nativeCompared ? "Compared" :
+                gpuAttempted ? "Incomplete capture" : "Unavailable",
             gpuError, softPass, gpuAttempted, nativeCompared, nativePass,
-            frames.Count,
-            results,
-            "Export reference is the exact production VIDEO FILTER GRAPH " +
-            "captured before encoding, not a decoded H.264 delivery file. " +
-            "Native comparison is opt-in, uses a separate diagnostic GPU " +
-            "compositor and does not establish HDR or encoded-delivery parity.")
-        { FfmpegSha256 = ffmpegSha256 };
+            frames.Count, results,
+            "Only sampled original-media SDR effects at 960x540 are tested. " +
+            "Full export graph is authoritative; preview slicing is tested " +
+            "independently. YUV420p delivery conversion is a diagnostic, " +
+            "never a GPU-failure trigger. This is not HDR, full-resolution, " +
+            "display-ICC, encoded-delivery or all-frame certification.")
+        {
+            FfmpegSha256 = ffmpegSha256,
+            DeliveryFormatGraphSha256 = formatGraphSha256
+        };
     }
 
-    /// <summary>Only a real native attempt can blacklist a revision. An
-    /// unsupported plan or missing module is inconclusive, not a failed
-    /// visual comparison. A partial native run is also unsafe to accept.</summary>
+    /// <summary>
+    /// Preserve separate failure domains; never hide a native mismatch
+    /// behind a software mismatch or turn device unavailability into a
+    /// failed visual comparison.
+    /// </summary>
+    internal static string DecideStatus(bool softwarePassed,
+        bool nativeCompared, bool nativePassed, bool nativeMismatch,
+        bool nativeAttempted, string? gpuError)
+    {
+        if (nativeMismatch)
+            return softwarePassed ? "NativeMismatch" : "MultipleMismatches";
+        if (!softwarePassed) return "SoftwareMismatch";
+        if (nativeCompared) return nativePassed ? "Passed" : "NativeMismatch";
+        if (nativeAttempted) return "NativeCaptureFailed";
+        return gpuError is null ? "Inconclusive" : "NativeUnavailable";
+    }
+
+    /// <summary>Only actual GPU pixels differing from the unquantised
+    /// full-export reference may blacklist GPU FX. Never infer defective
+    /// HLSL from software preview, unsupported plans, driver setup errors,
+    /// YUV420p quantisation or an incomplete diagnostic readback.</summary>
     internal static bool MustFallback(Report report) =>
-        report.NativeAttempted &&
-        (!report.SoftwarePassed || !report.NativeCompared || !report.NativePassed);
+        report.Frames.Any(frame =>
+            frame.NativeVsExport is { Passed: false });
 
     internal static string ToJson(Report report) =>
         JsonSerializer.Serialize(report, new JsonSerializerOptions
@@ -491,6 +526,7 @@ internal static class RenderingFidelityService
             "Native GPU: " + report.GpuStatus,
             "Format: " + report.OutputFormat,
             "Graph SHA-256: " + report.GraphSha256,
+            "Delivery-format sample graph SHA-256: " + report.DeliveryFormatGraphSha256,
             "Media fingerprint: " + report.MediaFingerprint,
             "FFmpeg binary SHA-256: " + report.FfmpegSha256,
             "Thresholds (MAE / P95 / >30 channel delta pixels):",
@@ -500,6 +536,10 @@ internal static class RenderingFidelityService
             $"  Native:  {Limits.Native.MaxMeanAbsoluteError:0.0} / " +
                 $"{Limits.Native.MaxP95ChannelError:0} / " +
                 $"{Limits.Native.MaxSeverePixelPercent:0.0}%",
+            "",
+            "Export-format quantisation is measured but NEVER gates GPU FX.",
+            "Native/preview differences are diagnostic; only native/complete-export",
+            "differences can trigger the visual-fidelity GPU fallback.",
             "",
             "Frame    Comparison         MAE     PSNR     P95   Max  Severe   Result",
             "-------------------------------------------------------------------"
@@ -519,6 +559,7 @@ internal static class RenderingFidelityService
             Line("Preview/export", f.SoftwareVsExport);
             Line("GPU/export", f.NativeVsExport);
             Line("GPU/preview", f.NativeVsSoftware);
+            Line("Export YUV420p", f.DeliveryFormatDelta);
             if (f.NativeVsExport is { } gpu &&
                 Math.Max(Math.Abs(gpu.RedBias), Math.Max(
                     Math.Abs(gpu.GreenBias), Math.Abs(gpu.BlueBias))) >= 1)
@@ -528,7 +569,7 @@ internal static class RenderingFidelityService
                     $"{gpu.BlueBias:+0.00;-0.00;0.00}");
         }
         if (!string.IsNullOrWhiteSpace(report.GpuError))
-            lines.Add("GPU unavailable: " + report.GpuError);
+            lines.Add("GPU availability/capture detail: " + report.GpuError);
         if (report.Warning is { } note)
             lines.Add("\nScope: " + note);
         return string.Join(Environment.NewLine, lines);
