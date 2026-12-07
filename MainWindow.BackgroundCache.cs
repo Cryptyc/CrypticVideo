@@ -12,6 +12,7 @@ public partial class MainWindow
     private int _cacheSeekDirection = 1;
     private int _cacheLastPresented = 0;
     private int _cacheLastDropped = 0;
+    private double _cacheLastMaximumLatenessMs;
 
     /// <summary>Foreground responsiveness outranks cache generation.
     /// Cursor direction is sampled on the UI thread before the preview
@@ -36,6 +37,7 @@ public partial class MainWindow
         _cachePlaybackPressure.Reset();
         _cacheLastPresented = 0;
         _cacheLastDropped = 0;
+        _cacheLastMaximumLatenessMs = 0;
         _renderCache.SetPlaybackPressure(false);
     }
 
@@ -45,11 +47,14 @@ public partial class MainWindow
         var dropped = Math.Max(0, sample.Dropped - _cacheLastDropped);
         _cacheLastPresented = sample.Presented;
         _cacheLastDropped = sample.Dropped;
-        // Playback telemetry's maximum lateness is cumulative for the
-        // generation. Once the current interval has no dropped frames,
-        // don't keep throttling on an old one-off lateness spike.
-        var currentIntervalLateness = dropped > 0
-            ? sample.MaximumLatenessMs : 0;
+        // Telemetry reports the *maximum since playback started*. Use
+        // only newly worse peaks as this interval's late-frame evidence,
+        // rather than preserving one old spike for the whole generation.
+        var currentIntervalLateness =
+            sample.MaximumLatenessMs > _cacheLastMaximumLatenessMs + 5
+                ? sample.MaximumLatenessMs : 0;
+        _cacheLastMaximumLatenessMs = Math.Max(
+            _cacheLastMaximumLatenessMs, sample.MaximumLatenessMs);
         var throttle = _cachePlaybackPressure.Observe(
             presented, dropped, currentIntervalLateness);
         _renderCache.SetPlaybackPressure(throttle);
