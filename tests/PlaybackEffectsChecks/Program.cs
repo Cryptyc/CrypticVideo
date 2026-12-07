@@ -104,6 +104,21 @@ Check("background cache preemption honours graph hash and short frame steps", ()
         "nearby one-frame seek destroyed relevant tile or sustained drag failed to cancel it");
 });
 
+Check("cache planning generation and GPU hang checks retain recovery ownership", () =>
+{
+    Expect(PreviewSchedulingPolicy.CurrentCachePlan(8, 8, cancelled: false) &&
+        !PreviewSchedulingPolicy.CurrentCachePlan(7, 8, cancelled: false) &&
+        !PreviewSchedulingPolicy.CurrentCachePlan(8, 8, cancelled: true),
+        "obsolete cache snapshot could resume worker during a new seek");
+    Expect(!PreviewSchedulingPolicy.StalledGpuRender(
+            rendering: false, TimeSpan.FromSeconds(12)) &&
+        !PreviewSchedulingPolicy.StalledGpuRender(
+            rendering: true, TimeSpan.FromSeconds(4.9)) &&
+        PreviewSchedulingPolicy.StalledGpuRender(
+            rendering: true, TimeSpan.FromSeconds(5.1)),
+        "duplicate GPU frame requests could bypass a hung native render");
+});
+
 Check("per-interval playback lateness catches persistent slow playback", () =>
 {
     var pressure = new PreviewRenderPressure();
