@@ -13,7 +13,7 @@ use separately composed 960×540 tiles matching the active viewer, including edi
 HD/4K requests also generate original-media inspection tiles at the selected resolution.
 Exact-size static paused previews can reuse an inspection tile; time-varying effects,
 masks, transitions and remaps retain direct single-frame rendering.
-The viewer's current effect-bypass graph is respected. Native GPU display is stopped when starting a
+Explicit renders always use canonical timeline effects; temporary viewer bypass prevents substitution without cancelling the render. Native GPU display is stopped when starting a
 request; re-enabling native GPU playback bypasses the software cache.
 
 The existing single worker prioritizes explicit tiles, yields to foreground pressure, and cancels
@@ -35,8 +35,7 @@ alpha-preserving intermediate or persistent project asset. Transparency is compo
 normal viewer canvas; transparent intermediate files, source-media handles beyond existing edits,
 mixed-audio baking, persistent per-clip render associations and native GPU consumption are not
 implemented. The original HDR media and export colour settings are not changed. SDR pre-render
-is not a mastering format. The metadata-based source fingerprint cannot detect an external
-replacement with identical size and modification time.
+is not a mastering format. Explicit tiles include full SHA-256 content identity of the decoded inputs, validated in bounded background planning batches and before/after each render. While paused, a two-second scheduler advances pending batches and periodically revalidates content (30-second minimum age). An already-displayed frame is not continuously rehashed; changes during active playback are detected on subsequent planning passes. Ordinary automatic cache identity remains metadata-based.
 
 ## Windows validation
 
@@ -59,3 +58,6 @@ stale graph rejection, restore, separate HD/playback resolution and immediate co
 
 ## P1 hardening
 Playback uses a separate 540p graph-equivalent tile (including active proxies), never a downscaled 4K composite. HD/4K original-media tiles are additional inspection artifacts; time-varying graphs conservatively use direct paused rendering pending pixel-parity validation. Software effect animation retains original endpoint values and exact clip-local time offset across slices. Cancelled planners cannot mutate a newer request; failed capture/planning and budget eviction are reported. Cache corruption is quarantined immediately and missing planned tiles are requeued. Foreground descriptor memoization is scoped to immutable snapshots and rechecks source metadata. Cache disable, clear and restore invalidate still decoders/bitmaps. Existing metadata-identical source replacement limitation remains.
+
+## P2 review hardening
+GPU handover excludes other renderer starts/resets, stops the D3D11 diagnostic surface and validates ownership after awaits. Explicit rendering uses canonical timeline effects even while viewer bypass is enabled. Strong source fingerprints reuse the rendering-fidelity service and are never computed in foreground lookup. Up to four manual tiles are planned per normal pass; high memory pressure defers new explicit graphs and manual rendering. Separate moving averages are maintained for ordinary, 540p, HD and 4K jobs. Added source-identity, bypass, memory-pressure and timing-isolation regressions. Storage estimation/codecs and multi-range management remain separate scope.

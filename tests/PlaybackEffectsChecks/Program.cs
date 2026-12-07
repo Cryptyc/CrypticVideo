@@ -619,6 +619,31 @@ Check("software preview retains exact animated effect endpoints and clock across
         "animated graph incorrectly qualified for high-resolution cached inspection");
 });
 
+Check("manual planning defers under pressure and bounds each normal batch", () =>
+{
+    Expect(BackgroundPreviewCache.ManualPlanningBudget(true) == 0 &&
+        BackgroundPreviewCache.ManualPlanningBudget(false) == 4,
+        "explicit range bypassed memory-pressure budget");
+});
+
+Check("strong manual source identity detects metadata-identical replacement", () =>
+{
+    var file = Path.Combine(Path.GetTempPath(), "cv-content-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        File.WriteAllBytes(file, new byte[] { 1, 2, 3, 4 });
+        var stamp = File.GetLastWriteTimeUtc(file);
+        var first = RenderingFidelitySourceIdentity.FingerprintPathsAsync(
+            new[] { file }, true, CancellationToken.None).GetAwaiter().GetResult();
+        File.WriteAllBytes(file, new byte[] { 4, 3, 2, 1 });
+        File.SetLastWriteTimeUtc(file, stamp);
+        var second = RenderingFidelitySourceIdentity.FingerprintPathsAsync(
+            new[] { file }, true, CancellationToken.None).GetAwaiter().GetResult();
+        Expect(first != second, "strong identity accepted different bytes with identical metadata");
+    }
+    finally { File.Delete(file); }
+});
+
 Check("FFV1 cache boundary math preserves absolute frame identity", () =>
 {
     foreach (var rate in new[] { SequenceFrameRate.Fps24,

@@ -147,6 +147,8 @@ public partial class MainWindow : Window
                     if (wasGpuFirst && _playingRequested) PlayCurrentSegment();
                 }
                 _stillCache.Clear();
+                CancelRenderCachePlanning();
+                _renderCache.InvalidateManualPlan();
                 RequestRenderCacheSchedule();
                 Timeline.InvalidateVisual(); // Filmstrips switch source path too.
                 if (!_playingRequested) QueueStillPreview();
@@ -320,6 +322,7 @@ public partial class MainWindow : Window
             _deliveryWindow = null;
             _compositePlayer.Dispose();
             _renderCacheDebounce.Stop();
+            _manualCachePoll.Stop();
             CancelRenderCachePlanning();
             _renderCache.Dispose();
             _proxies.Dispose();
@@ -1890,9 +1893,10 @@ public partial class MainWindow : Window
         QueueStillPreview();
     }
 
-    private RenderSequence CapturePreviewSequence()
+    private RenderSequence CapturePreviewSequence(bool canonical = false)
     {
-        var source = ApplyViewerEffectBypass(TimelineRenderService.Capture(_project));
+        var source = TimelineRenderService.Capture(_project);
+        if (!canonical) source = ApplyViewerEffectBypass(source);
         if (_proxyMode == ProxyMode.Off) return source;
         var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var media in _project.Media)

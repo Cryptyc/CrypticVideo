@@ -10,6 +10,9 @@ public partial class MainWindow
     private readonly object _cachePlanningGate = new();
     private CancellationTokenSource? _cachePlanningCancel;
     private long _cachePlanGeneration;
+    private long _observedManualContentRevision;
+    private readonly DispatcherTimer _manualCachePoll = new()
+        { Interval = TimeSpan.FromSeconds(2) };
     private long _lastCacheGestureTicks;
     private int _rapidCacheSeekCount;
     private readonly PreviewRenderPressure _cachePlaybackPressure = new();
@@ -139,9 +142,33 @@ public partial class MainWindow
         _renderCache.Configure(_editorSettings.BackgroundRenderEnabled,
             _editorSettings.RenderCacheMegabytes);
         _compositePlayer.RenderCache = _renderCache;
+        _manualCachePoll.Tick += (_, _) =>
+        {
+            if (_closing || !_renderCache.Enabled || _renderCache.ManualRange is null ||
+                _playingRequested || AdaptivePreviewPolicy.HighMemoryPressure()) return;
+            // Continue incremental batches without pointer motion; never
+            // cancel an already-running planner just to poll its progress.
+            lock (_cachePlanningGate)
+                if (_cachePlanningCancel is not null || _renderCacheDebounce.IsEnabled) return;
+            if (_renderCache.ManualNeedsPlanning) RequestRenderCacheSchedule();
+        };
+        _manualCachePoll.Start();
         _renderCache.Changed += () => Dispatcher.UIThread.Post(() =>
         {
             if (_closing) return;
+            var contentRevision = _renderCache.ManualContentRevision;
+            if (contentRevision != _observedManualContentRevision)
+            {
+                _observedManualContentRevision = contentRevision;
+                InvalidateRenderCacheStills();
+                if (!_playingRequested) QueueStillPreview();
+                else
+                {
+                    _activePlaybackGeneration = -1;
+                    _compositePlayer.Stop();
+                    PlayCurrentSegment();
+                }
+            }
             Timeline.PreviewCacheRanges = _renderCache.Ranges;
             Timeline.InvalidateVisual();
             UpdateRenderCacheButton();
@@ -164,6 +191,8 @@ public partial class MainWindow
                 // thread. Compute graph fingerprints off-thread so a complex
                 // project never blocks pointer drags or the playhead.
                 var snapshot = CapturePreviewSequence();
+                var canonical = _renderCache.ManualRange is not null && _viewerBypassEffects
+                    ? CapturePreviewSequence(canonical: true) : snapshot;
                 var playhead = _project.PlayheadSeconds;
                 EnsureCachePredictionSequence();
                 var tiles = Math.Max(1, (int)Math.Ceiling(
@@ -192,7 +221,7 @@ public partial class MainWindow
                     try
                     {
                         _renderCache.Schedule(snapshot, playhead,
-                            cancellation.Token, hints, manualGeneration);
+                            cancellation.Token, hints, manualGeneration, canonical);
                         lock (_cachePlanningGate)
                         {
                             if (PreviewSchedulingPolicy.CurrentCachePlan(

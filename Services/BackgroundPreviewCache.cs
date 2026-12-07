@@ -63,6 +63,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
         bool Manual = false, int Width = 960, int Height = 540)
     {
         internal IReadOnlyList<InputStamp> Inputs { get; init; } = Array.Empty<InputStamp>();
+        internal string? ContentIdentity { get; init; }
+        internal string? GraphIdentity { get; init; }
+        internal long VerifiedAt { get; init; }
         public double Fps => Rate.Value;
         public double Start => StartFrame / (double)Fps;
         public double End => (StartFrame + FrameCount) / (double)Fps;
@@ -90,6 +93,44 @@ internal sealed class BackgroundPreviewCache : IDisposable
     private readonly HashSet<string> _quarantined = new(StringComparer.Ordinal);
     private string? _captureFailure;
     private bool _clearing;
+    private bool _manualMemoryPressure;
+    private bool _manualViewerBypass;
+    private long _manualContentRevision;
+    private readonly Dictionary<int, double> _manualTileSeconds = new();
+    private const int ManualBatchSize = 4;
+    private static readonly TimeSpan ContentVerificationInterval = TimeSpan.FromSeconds(30);
+    internal long ManualContentRevision { get { lock (_gate) return _manualContentRevision; } }
+    internal static int ManualPlanningBudget(bool highMemoryPressure) => highMemoryPressure ? 0 : ManualBatchSize;
+    internal double EstimatedManualTileSeconds(int width)
+    {
+        lock (_gate) return _manualTileSeconds.GetValueOrDefault(width);
+    }
+
+    private bool NeedsVerification(Segment segment) =>
+        segment.VerifiedAt == 0 || Stopwatch.GetElapsedTime(segment.VerifiedAt) >= ContentVerificationInterval;
+
+    internal bool ManualNeedsPlanning
+    {
+        get
+        {
+            lock (_gate)
+            {
+                if (_manualRange is not { } manual || _captureFailure is not null || !_enabled || _disposed)
+                    return false;
+                return manual.Tiles.Any(i => !_planningFailures.ContainsKey(i) &&
+                    (!_known.TryGetValue(i, out var tile) || !tile.Manual ||
+                        NeedsVerification(tile) ||
+                        manual.Width > 960 && (!_inspection.TryGetValue(i, out var inspection) ||
+                            NeedsVerification(inspection))));
+            }
+        }
+    }
+
+    internal void SetManualViewerBypass(bool bypass)
+    {
+        lock (_gate) _manualViewerBypass = bypass;
+    }
+
     private IEnumerable<Segment> KnownSegmentsLocked() => _known.Values.Concat(_inspection.Values);
     private bool CurrentSegmentLocked(Segment segment) =>
         (segment.Width > TimelinePreviewGraph.PreviewWidth ? _inspection : _known)
@@ -343,7 +384,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
     /// </summary>
     public void Schedule(RenderSequence sequence, double playhead,
         CancellationToken token = default,
-        PreviewSchedulingPolicy.CacheHints hints = default, long? requestGeneration = null)
+        PreviewSchedulingPolicy.CacheHints hints = default, long? requestGeneration = null,
+        RenderSequence? canonicalSequence = null)
     {
         token.ThrowIfCancellationRequested();
         if (!Enabled || sequence.DurationSeconds <= 0) return;
@@ -357,6 +399,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
         var priority = PreviewSchedulingPolicy.CachePriority(
             center, tiles, hints);
         int[] older;
+        Dictionary<int, Segment> previousManual;
+        Dictionary<int, Segment> previousInspection;
+        Dictionary<int, string> previousFailures;
         ManualPrerenderRange? manual;
         long manualGeneration;
         lock (_gate)
@@ -368,7 +413,11 @@ internal sealed class BackgroundPreviewCache : IDisposable
             manual = _manualRange;
             manualGeneration = _manualGeneration;
             older = _known.Keys.ToArray();
+            previousManual = _known.Where(p => p.Value.Manual).ToDictionary(p => p.Key, p => p.Value);
+            previousInspection = new(_inspection);
+            previousFailures = new(_planningFailures);
         }
+        canonicalSequence ??= sequence;
         // Normalize only in local planning state. A canceled old snapshot
         // cannot shorten or clear a newer request.
         if (manual is { } old)
@@ -379,33 +428,56 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 manual = old with { EndFrame = total };
         }
         var manualTiles = manual?.Tiles.Where(i => i < tiles).ToArray() ?? Array.Empty<int>();
-        // Old tiles remain discoverable on demand by content hash, without
-        // rebuilding 80 expensive filter graphs on every minor seek.
-        var budget = hints.HighMemoryPressure ? 12 : 32;
-        var requested = manualTiles.Concat(priority.Concat(older).Where(i => i >= 0 &&
-                i < tiles).Distinct().Take(Math.Min(MaxKnownSegments, budget)))
-            .Distinct().ToArray();
-        var planned = new Dictionary<int, Segment>();
-        var inspections = new Dictionary<int, Segment>();
-        var planningFailures = new Dictionary<int, string>();
-        foreach (var index in requested)
+        var manualSet = manualTiles.ToHashSet();
+        var planned = previousManual.Where(p => manualSet.Contains(p.Key))
+            .ToDictionary(p => p.Key, p => p.Value);
+        var inspections = previousInspection.Where(p => manualSet.Contains(p.Key))
+            .ToDictionary(p => p.Key, p => p.Value);
+        var planningFailures = previousFailures.Where(p => manualSet.Contains(p.Key))
+            .ToDictionary(p => p.Key, p => p.Value);
+        // Bound newly compiled explicit graphs independently of the range
+        // size. Never hash or build a new explicit graph under high pressure.
+        // Previously verified descriptors remain available for playback.
+        var batch = manualTiles.Where(i => !planningFailures.ContainsKey(i))
+            .OrderBy(i => planned.ContainsKey(i) ? 1 : 0)
+            .ThenBy(i => planned.TryGetValue(i, out var p) ? p.VerifiedAt : 0)
+            .Where(i => !planned.TryGetValue(i, out var p) || NeedsVerification(p) ||
+                manual!.Width > 960 && (!inspections.TryGetValue(i, out var h) || NeedsVerification(h)))
+            .Take(ManualPlanningBudget(hints.HighMemoryPressure)).ToArray();
+        var hashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var index in batch)
         {
             token.ThrowIfCancellationRequested();
-            var explicitTile = manual is not null && manual.ContainsTile(index, sequence.FrameRate);
             try
             {
-                // Always compose a separate 540p playback tile from the
-                // exact live graph (including current proxy selection).
-                planned[index] = Describe(sequence, index, explicitTile ? 960 : 0);
-                if (explicitTile && manual!.Width > 960)
-                    inspections[index] = Describe(sequence, index, manual.Width);
+                var playback = Describe(canonicalSequence, index, 960);
+                planned[index] = VerifyManualDescriptor(playback, hashes, token);
+                if (manual!.Width > 960)
+                    inspections[index] = VerifyManualDescriptor(
+                        Describe(canonicalSequence, index, manual.Width), hashes, token);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
                 or ArgumentException or InvalidOperationException or InvalidDataException
                 or NotSupportedException)
             {
-                if (explicitTile) planningFailures[index] = ex.Message;
+                planned.Remove(index);
+                inspections.Remove(index);
+                planningFailures[index] = ex.Message;
             }
+        }
+        // Manual descriptors are retained but only a bounded number of new
+        // graphs are built per planning pass. Keep ordinary viewer priority.
+        var budget = hints.HighMemoryPressure ? 12 : 32;
+        var ordinary = priority.Concat(older).Where(i => i >= 0 && i < tiles &&
+            !manualSet.Contains(i)).Distinct().Take(Math.Max(0,
+                Math.Min(MaxKnownSegments, budget) - batch.Length * (manual?.Width > 960 ? 2 : 1)));
+        foreach (var index in ordinary)
+        {
+            token.ThrowIfCancellationRequested();
+            try { planned[index] = Describe(sequence, index); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                or ArgumentException or InvalidOperationException or InvalidDataException
+                or NotSupportedException) { }
         }
 
         token.ThrowIfCancellationRequested();
@@ -419,6 +491,15 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 ++_manualGeneration;
                 if (_activeManual) _activeCancellation?.Cancel();
             }
+            // A changed content digest (even with identical file metadata)
+            // withdraws the old identity and invalidates foreground stills.
+            if (previousManual.Any(p => planned.TryGetValue(p.Key, out var next) &&
+                    p.Value.Key != next.Key || planningFailures.ContainsKey(p.Key)) ||
+                previousInspection.Any(p => inspections.TryGetValue(p.Key, out var next) &&
+                    p.Value.Key != next.Key || planningFailures.ContainsKey(p.Key)))
+                ++_manualContentRevision;
+            _manualMemoryPressure = hints.HighMemoryPressure;
+            if (_manualMemoryPressure && _activeManual) _activeCancellation?.Cancel();
             _known = planned;
             _inspection.Clear();
             foreach (var pair in inspections) _inspection.Add(pair.Key, pair.Value);
@@ -516,7 +597,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             {
                 generation = _manualGeneration;
                 published = null;
-                if (_manualRange is { } manual && manual.ContainsTile(index, sequence.FrameRate) &&
+                if (!_manualViewerBypass && _manualRange is { } manual && manual.ContainsTile(index, sequence.FrameRate) &&
                     (width == 960 || manual.Width == width) &&
                     (width == 960 ? _known : _inspection).TryGetValue(index, out var found) &&
                     found.Manual)
@@ -531,21 +612,28 @@ internal sealed class BackgroundPreviewCache : IDisposable
             Segment? candidate = published is not null ? Describe(sequence, index, width) : null;
             lock (_gate)
             {
-                if (candidate is not null && (candidate.Key != published!.Key ||
+                if (candidate is not null && (candidate.Key != published!.GraphIdentity ||
                     generation != _manualGeneration || !_enabled || _disposed ||
-                    _clearing || !CurrentSegmentLocked(candidate) || !Ready(candidate)))
+                    _clearing || _manualViewerBypass ||
+                    !CurrentSegmentLocked(published) || !Ready(published)))
                     candidate = null;
+                else if (candidate is not null)
+                    candidate = published;
             }
             if (candidate is null)
             {
                 if (manualOnly) return false;
+                lock (_gate)
+                    if (!_manualViewerBypass && _manualRange is { } active &&
+                        active.ContainsTile(index, sequence.FrameRate)) return false;
                 candidate = Describe(sequence, index);
                 if (!Ready(candidate)) return false;
             }
             lock (_gate)
             {
                 if (!_enabled || _disposed || _clearing || !Ready(candidate) ||
-                    candidate.Manual && generation != _manualGeneration) return false;
+                    candidate.Manual && (generation != _manualGeneration || _manualViewerBypass ||
+                        !CurrentSegmentLocked(candidate))) return false;
                 segment = candidate;
                 frameOffset = frame - candidate.StartFrame;
             }
@@ -726,6 +814,23 @@ internal sealed class BackgroundPreviewCache : IDisposable
             quality != 0, width, height) { Inputs = inputs };
     }
 
+    private Segment VerifyManualDescriptor(Segment descriptor,
+        IDictionary<string, string> batch, CancellationToken token)
+    {
+        // Schedule runs on the background planner, never the foreground
+        // decoder. Force reads before trusting any persistent manual file.
+        var identity = RenderingFidelitySourceIdentity.FingerprintPathsAsync(
+            descriptor.Inputs.Select(s => s.Path), true, token, batch)
+            .GetAwaiter().GetResult();
+        if (!descriptor.Inputs.All(stamp => stamp == InputStamp.Read(stamp.Path)))
+            throw new IOException("A source changed while validating the pre-render.");
+        var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            descriptor.Key + "\ncontent-v1|" + identity))).ToLowerInvariant();
+        return descriptor with { Key = key, FilePath = Path.Combine(_folder, key + ".mkv"),
+            GraphIdentity = descriptor.Key, ContentIdentity = identity,
+            VerifiedAt = Stopwatch.GetTimestamp() };
+    }
+
     private static RenderSequence WithoutProxies(RenderSequence sequence) =>
         sequence with
         {
@@ -797,10 +902,11 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 long version = 0;
                 lock (_gate)
                 {
-                    job = SuspendedLocked() ? null : _pending.FirstOrDefault();
+                    job = SuspendedLocked() ? null : _pending.FirstOrDefault(s =>
+                        !s.Manual || !_manualMemoryPressure);
                     if (job is not null)
                     {
-                        _pending.RemoveAt(0);
+                        _pending.Remove(job);
                         if (Ready(job) || _failed.Contains(job.Key)) job = null;
                         else
                         {
@@ -818,7 +924,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 {
                     bool hasMore;
                     lock (_gate) hasMore =
-                        !SuspendedLocked() && _pending.Count > 0;
+                        !SuspendedLocked() && _pending.Any(s => !s.Manual || !_manualMemoryPressure);
                     if (!hasMore) await _wake.WaitAsync(_shutdown.Token);
                     continue;
                 }
@@ -830,19 +936,26 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 try
                 {
                     await task;
-                    if (!job.Manual && !cancellation.IsCancellationRequested && Ready(job))
+                    if (!cancellation.IsCancellationRequested && Ready(job))
                     {
                         var seconds = Stopwatch.GetElapsedTime(startedAt)
                             .TotalSeconds;
                         lock (_gate)
+                        {
                             if (seconds > 0 && double.IsFinite(seconds))
-                                _estimatedTileRenderSeconds =
-                                    _estimatedTileRenderSeconds <= 0
-                                        ? seconds
-                                        : .25 * Math.Min(seconds, 60) +
-                                          .75 * _estimatedTileRenderSeconds;
+                            {
+                                double previous = job.Manual
+                                    ? _manualTileSeconds.GetValueOrDefault(job.Width)
+                                    : _estimatedTileRenderSeconds;
+                                double estimate = previous <= 0 ? seconds :
+                                    .25 * Math.Min(seconds, 60) + .75 * previous;
+                                if (job.Manual) _manualTileSeconds[job.Width] = estimate;
+                                else _estimatedTileRenderSeconds = estimate;
+                            }
+                        }
                         RendererProfiler.Observe(
-                            "FFV1 cache completed tile wall ms",
+                            job.Manual ? $"Explicit FFV1 {job.Width} tile wall ms" :
+                                "FFV1 cache completed tile wall ms",
                             seconds * 1000);
                     }
                 }
@@ -896,6 +1009,11 @@ internal sealed class BackgroundPreviewCache : IDisposable
         CancellationToken token)
     {
         using var profiling = RendererProfiler.Measure("Background cache tile render");
+        if (segment.Manual && !string.Equals(
+            await RenderingFidelitySourceIdentity.FingerprintPathsAsync(
+                segment.Inputs.Select(s => s.Path), true, token),
+            segment.ContentIdentity, StringComparison.Ordinal))
+            throw new IOException("A source changed before pre-render; render again.");
         Directory.CreateDirectory(_folder);
         var temp = Path.Combine(_folder,
             segment.Key + "." + Guid.NewGuid().ToString("N") + ".partial.mkv");
@@ -999,7 +1117,10 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     !report.Contains("progress=end", StringComparison.Ordinal))
                     throw new IOException("Incomplete pre-render (disk limit or short input).");
                 if (Fingerprint(segment.Slice, segment.Rate, segment.Graph, true,
-                    segment.StartFrame, segment.FrameCount, segment.Width, segment.Height) != segment.Key)
+                    segment.StartFrame, segment.FrameCount, segment.Width, segment.Height) != segment.GraphIdentity ||
+                    !string.Equals(await RenderingFidelitySourceIdentity.FingerprintPathsAsync(
+                        segment.Inputs.Select(s => s.Path), true, token),
+                        segment.ContentIdentity, StringComparison.Ordinal))
                     throw new IOException("A source changed during pre-render; render again.");
             }
             // Serialize publication with disk pruning. Retry a transient

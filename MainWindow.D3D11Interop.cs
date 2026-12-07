@@ -88,15 +88,15 @@ public partial class MainWindow
         if (_d3dInteropButton is not { } button) return;
         button.Content = _d3dInteropPreview?.IsReady == true
             ? "D3D11 Test: On" : "D3D11 Test: Off";
-        button.IsEnabled = !_d3dInteropChanging;
+        button.IsEnabled = !RendererTransitionBusy;
     }
 
     private async void ToggleD3D11Interop_Click(object? sender, RoutedEventArgs e)
     {
         var pattern = _d3dInteropPreview;
-        if (pattern is null || _d3dInteropChanging) return;
+        if (pattern is null || RendererTransitionBusy) return;
         _d3dInteropChanging = true;
-        UpdateD3D11InteropButton();
+        UpdateRendererTransitionButtons();
         try
         {
             if (pattern.IsReady)
@@ -129,16 +129,16 @@ public partial class MainWindow
         finally
         {
             _d3dInteropChanging = false;
-            UpdateD3D11InteropButton();
+            UpdateRendererTransitionButtons();
         }
     }
 
     private async void ResetD3D11Interop_Click(object? sender, RoutedEventArgs e)
     {
         var pattern = _d3dInteropPreview;
-        if (pattern is null || _d3dInteropChanging) return;
+        if (pattern is null || RendererTransitionBusy) return;
         _d3dInteropChanging = true;
-        UpdateD3D11InteropButton();
+        UpdateRendererTransitionButtons();
         try
         {
             if (_nativeGpuSurface?.IsReady == true)
@@ -161,7 +161,7 @@ public partial class MainWindow
         finally
         {
             _d3dInteropChanging = false;
-            UpdateD3D11InteropButton();
+            UpdateRendererTransitionButtons();
         }
     }
 

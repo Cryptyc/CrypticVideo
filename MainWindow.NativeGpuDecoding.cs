@@ -103,7 +103,7 @@ public partial class MainWindow
         if (_nativeGpuButton is not { } button) return;
         button.Content = _nativeGpuSurface?.IsReady == true
             ? "Native GPU: On" : "Native GPU: Off";
-        button.IsEnabled = !_nativeGpuChanging;
+        button.IsEnabled = !RendererTransitionBusy;
     }
 
     /// <summary>
@@ -170,9 +170,9 @@ public partial class MainWindow
 
     private async void ToggleNativeGpuVideo_Click(object? sender, RoutedEventArgs e)
     {
-        if (_nativeGpuChanging || _nativeGpuSurface is null) return;
+        if (RendererTransitionBusy || _nativeGpuSurface is null) return;
         _nativeGpuChanging = true;
-        UpdateNativeGpuButton();
+        UpdateRendererTransitionButtons();
         try
         {
             if (_nativeGpuSurface.IsReady)
@@ -215,7 +215,7 @@ public partial class MainWindow
         finally
         {
             _nativeGpuChanging = false;
-            UpdateNativeGpuButton();
+            UpdateRendererTransitionButtons();
         }
     }
 
@@ -249,6 +249,7 @@ public partial class MainWindow
 
     private async void ResetNativeGpuDecoder_Click(object? sender, RoutedEventArgs e)
     {
+        if (RendererTransitionBusy) return;
         if (_nativeGpuSurface?.IsReady != true)
         {
             SetStatus("Enable Native GPU preview on an eligible clip first.");
@@ -256,7 +257,7 @@ public partial class MainWindow
         }
         var saved = _nativeGpuClip;
         _nativeGpuChanging = true;
-        UpdateNativeGpuButton();
+        UpdateRendererTransitionButtons();
         try
         {
             if (await _nativeGpuSurface.ResetAsync() && saved is not null)
@@ -276,7 +277,7 @@ public partial class MainWindow
         finally
         {
             _nativeGpuChanging = false;
-            UpdateNativeGpuButton();
+            UpdateRendererTransitionButtons();
         }
     }
 

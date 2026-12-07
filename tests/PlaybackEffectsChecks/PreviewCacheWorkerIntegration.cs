@@ -135,6 +135,12 @@ internal static class PreviewCacheWorkerIntegration
                 manual is null || !manual.Manual || manual.Key == readyA.Key ||
                 cache.TryGetManual(changedScene, 0, out _, out _))
                 throw new InvalidOperationException("Explicit tile identity or stale rejection failed.");
+            cache.SetManualViewerBypass(true);
+            if (cache.TryGetManual(baseScene, 0, out _, out _))
+                throw new InvalidOperationException("Explicit cache substituted a bypassed viewer.");
+            cache.SetManualViewerBypass(false);
+            if (!cache.TryGetManual(baseScene, 0, out _, out _))
+                throw new InvalidOperationException("Restoring effects lost the canonical pre-render.");
             cache.SetManualRange(null);
             if (cache.TryGetManual(baseScene, 0, out _, out _))
                 throw new InvalidOperationException("Restore Original retained the explicit substitution.");
@@ -145,6 +151,11 @@ internal static class PreviewCacheWorkerIntegration
                 Clips = new[] { basic with { Duration = .2 } } };
             cache.SetManualRange(ManualPrerenderRange.Create(0, .2, .2,
                 shortScene.FrameRate, 0, 1920));
+            var ordinaryEstimate = cache.EstimatedTileRenderSeconds;
+            cache.Schedule(shortScene, 0, token,
+                new PreviewSchedulingPolicy.CacheHints(HighMemoryPressure: true));
+            if (!cache.ManualNeedsPlanning || cache.ManualStatus.Ready != 0)
+                throw new InvalidOperationException("Manual request did not defer under memory pressure.");
             cache.Schedule(shortScene, 0, token);
             using (var hdDeadline = CancellationTokenSource.CreateLinkedTokenSource(token))
             {
@@ -161,6 +172,11 @@ internal static class PreviewCacheWorkerIntegration
                 !cache.TryGetInspection(shortScene, 0, 1920, out var hd, out _) ||
                 hd is null || hd.Width != 1920 || hd.Key == playback.Key)
                 throw new InvalidOperationException("HD render leaked into the playback path.");
+
+            if (cache.EstimatedManualTileSeconds(960) <= 0 ||
+                cache.EstimatedManualTileSeconds(1920) <= 0 ||
+                cache.EstimatedTileRenderSeconds != ordinaryEstimate)
+                throw new InvalidOperationException("Manual timings polluted automatic cache prediction.");
 
             // A corrupt file must stop being selectable immediately and
             // recover without requiring a new user render request.

@@ -10,6 +10,17 @@ namespace CrypticVideo;
 
 public partial class MainWindow
 {
+    private bool _renderInPlaceHandover;
+    private bool RendererTransitionBusy => _renderInPlaceHandover || _gpuCompositeChanging ||
+        _nativeGpuChanging || _d3dInteropChanging;
+
+    private void UpdateRendererTransitionButtons()
+    {
+        UpdateGpuCompositeButton();
+        UpdateNativeGpuButton();
+        UpdateD3D11InteropButton();
+    }
+
     private async void RenderInPlace_Click(object? sender, RoutedEventArgs e)
     {
         if (_closing || _project.Clips.Count == 0)
@@ -22,7 +33,7 @@ public partial class MainWindow
             SetStatus("Enable the viewer Cache button before using Render in Place.");
             return;
         }
-        if (_gpuCompositeChanging || _nativeGpuChanging)
+        if (RendererTransitionBusy)
         {
             SetStatus("Finish the current GPU operation before pre-rendering.");
             return;
@@ -67,7 +78,7 @@ public partial class MainWindow
         Field("Render quality", quality);
         panel.Children.Add(new TextBlock { Text =
             "Renders the visible SDR composite including layers, nested sequences and effects. " +
-            "Playback tiles match the active viewer; HD/4K inspection uses original media. " +
+            "Uses canonical effects (temporary FX bypass is never baked). Playback follows proxy selection; HD/4K uses originals. " +
             "Audio and export remain live. Cache tiles can extend " +
             "past your range; cache size limits apply. Original edits are never replaced. " +
             "Software preview is used; native GPU display is stopped.",
@@ -104,22 +115,42 @@ public partial class MainWindow
             if (request is null || _closing || !ReferenceEquals(project, _project) ||
                 project.ActiveSequenceId != sequenceId || _revision != revision ||
                 !_renderCache.Enabled) return;
-            _ = CapturePreviewSequence();
-            PausePlayback();
-            _gpuAdvancedPreparationCancel?.Cancel();
-            await StopGpuCompositingAsync();
-            await StopNativeGpuVideoAsync();
-            if (_closing || !ReferenceEquals(project, _project) ||
-                project.ActiveSequenceId != sequenceId || _revision != revision ||
-                !_renderCache.Enabled) return;
-            CancelRenderCachePlanning();
-            _renderCache.SetManualRange(request);
-            InvalidateRenderCacheStills();
-            RequestRenderCacheSchedule();
-            QueueStillPreview();
-            SetStatus($"Pre-render requested: {request.Width}×{request.Height}, " +
-                $"{request.LastTile - request.FirstTile + 1} cache tiles. " +
-                "Use Workflow → Pre-render Status or Restore Original.");
+            if (RendererTransitionBusy) { SetStatus("A GPU operation is already active."); return; }
+            _renderInPlaceHandover = true;
+            UpdateRendererTransitionButtons();
+            var ownership = _renderCache.ManualGeneration;
+            bool StillCurrent() => !_closing && ReferenceEquals(project, _project) &&
+                project.ActiveSequenceId == sequenceId && _revision == revision &&
+                _renderCache.Enabled && ownership == _renderCache.ManualGeneration;
+            try
+            {
+                _ = CapturePreviewSequence(canonical: true);
+                PausePlayback();
+                _gpuAdvancedPreparationCancel?.Cancel();
+                await StopGpuCompositingAsync();
+                if (!StillCurrent()) return;
+                await StopNativeGpuVideoAsync();
+                if (!StillCurrent()) return;
+                if (_d3dInteropPreview is { } diagnostic)
+                    await diagnostic.StopAsync();
+                if (_d3dInteropNotice is not null) _d3dInteropNotice.IsVisible = false;
+                if (!StillCurrent()) return;
+                PausePlayback(); // A play command during teardown must not own the viewer.
+                CancelRenderCachePlanning();
+                _renderCache.SetManualRange(request);
+                _renderCache.SetManualViewerBypass(_viewerBypassEffects);
+                InvalidateRenderCacheStills();
+                RequestRenderCacheSchedule();
+                QueueStillPreview();
+                SetStatus($"Pre-render requested: {request.Width}×{request.Height}, " +
+                    $"{request.LastTile - request.FirstTile + 1} cache tiles. " +
+                    "Use Workflow → Pre-render Status or Restore Original.");
+            }
+            finally
+            {
+                _renderInPlaceHandover = false;
+                UpdateRendererTransitionButtons();
+            }
         }
         catch (Exception ex) { SetStatus("Unable to pre-render: " + ex.Message); }
     }
@@ -137,6 +168,16 @@ public partial class MainWindow
 
     private void RestorePreRender_Click(object? sender, RoutedEventArgs e)
     {
+        if (_renderInPlaceHandover)
+        {
+            // Withdraw ownership even if the new request has not been installed.
+            CancelRenderCachePlanning();
+            _renderCache.SetManualRange(null);
+            InvalidateRenderCacheStills();
+            RequestRenderCacheSchedule();
+            SetStatus("Pre-render handover cancelled.");
+            return;
+        }
         if (_renderCache.ManualRange is null)
         {
             SetStatus("No explicit pre-render to restore.");
