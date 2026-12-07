@@ -116,6 +116,18 @@ public partial class MainWindow
             });
             if (sequence is null || frameTime >= sequence.DurationSeconds) return;
 
+            // A paused scrub stream may be intentionally backpressured
+            // after its small lookahead. Once the cursor has stayed fixed
+            // long enough to request original-media refinement, close that
+            // idle/low-resolution stream before taking the sole decoder
+            // slot. Active pointer motion cancels this refiner via its own
+            // token, so no playback or audio-clock work is interrupted.
+            if (_scrubDecoderSession is { } scrub &&
+                scrub.Snapshot().Target == frame)
+            {
+                scrub.Complete();
+                _seekCancellation?.Cancel();
+            }
             await _stillDecodeGate.WaitAsync(token);
             try
             {
