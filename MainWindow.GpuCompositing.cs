@@ -24,6 +24,7 @@ public partial class MainWindow
     private long _gpuCompositeRevision = -1;
     private int _gpuCompositeProxyRevision = -1;
     private bool _activeGpuFirstPlayback;
+    private bool _gpuPreparedMonitorHighQuality;
     private bool _gpuCompositeChanging;
     private Button? _gpuAdvancedPrepareButton;
     private CancellationTokenSource? _gpuAdvancedPreparationCancel;
@@ -247,6 +248,7 @@ public partial class MainWindow
             return;
         }
         if (_gpuCompositeChanging || _gpuCompositeSurface is null) return;
+        var highQualityMonitor = ReferenceEquals(sender, _professionalHdrButton);
         if (IsCurrentFidelityRejected())
         {
             SetStatus("Native GPU preview is blocked by a failed fidelity " +
@@ -273,7 +275,8 @@ public partial class MainWindow
                         p.Detail + " (" + (p.Fraction * 100).ToString("0") + "%)");
             });
             var prepared = await GpuAdvancedPreparationService.PrepareAsync(
-                snapshot, progress, cancel.Token);
+                snapshot, progress, cancel.Token,
+                highQualityMonitor: highQualityMonitor);
             cancel.Token.ThrowIfCancellationRequested();
             if (_closing || !ReferenceEquals(project, _project) ||
                 id != _project.ActiveSequenceId || revision != _revision ||
@@ -295,15 +298,18 @@ public partial class MainWindow
             if (_gpuCompositeSurface.IsReady)
                 await StopGpuCompositingAsync();
 
+            _gpuPreparedMonitorHighQuality = highQualityMonitor;
             _gpuCompositePlan = plan;
             _gpuCompositeProject = project;
             _gpuCompositeSequenceId = id;
             _gpuCompositeRevision = revision;
             _gpuCompositeProxyRevision = proxyRevision;
             _gpuLiveSnapshot = null; // Pre-rendered hybrid input cannot live-update.
-            // Explicit hybrid input is pre-rendered at 960x540. Do not
-            // upscale that cache and claim genuine full-resolution quality.
-            _gpuCompositeSurface.ConfigureQuality(PreviewResolutionMode.Performance,
+            // The dedicated HDR monitor cache is actually prepared at
+            // 1920x1080; ordinary advanced preview remains 960x540.
+            // Never upscale a 540p cache and claim professional resolution.
+            _gpuCompositeSurface.ConfigureQuality(highQualityMonitor
+                ? PreviewResolutionMode.Balanced : PreviewResolutionMode.Performance,
                 _project.SequenceSettings, paused: false);
             if (await _gpuCompositeSurface.StartAsync(plan))
             {
@@ -318,10 +324,12 @@ public partial class MainWindow
                 }
                 _gpuCompositeSurface.RequestStillTime(_project.PlayheadSeconds);
                 if (_playingRequested) PlayCurrentSegment();
-                SetStatus("Advanced GPU preview prepared (" +
+                SetStatus((highQualityMonitor
+                    ? "HDR GPU monitor · 1920×1080 SDR reference prepared ("
+                    : "Advanced GPU preview prepared (") +
                     (prepared.CacheHit ? "cache reused" : "FFmpeg new render") +
                     "). Native D3D11VA/HLSL playback is active; " +
-                    "complex effects and HDR were computed during FFmpeg preparation.");
+                    "HDR tone mapping occurred in FFmpeg, not raw HDR output.");
             }
         }
         catch (OperationCanceledException)
@@ -349,6 +357,7 @@ public partial class MainWindow
 
     private async Task StopGpuCompositingAsync()
     {
+        _gpuPreparedMonitorHighQuality = false;
         _gpuLiveSnapshot = null;
         _gpuCompositePlan = null;
         _gpuCompositeProject = null;
