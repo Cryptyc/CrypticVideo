@@ -115,9 +115,9 @@ internal static class ProfessionalTrimEditing
     {
         var media = Source(project, clip);
         if (media is null || media.IsStillImage) return 0;
-        var fps = media.FramesPerSecond > 0 ? media.FramesPerSecond : project.FrameRate;
+        // Actual video PTS are resolved by the decoder, not nominal FPS.
         return Math.Clamp(clip.SourceAt(Math.Clamp(local, 0, clip.Duration)),
-            0, Math.Max(0, media.DurationSeconds - 1 / fps));
+            0, Math.Max(0, media.DurationSeconds));
     }
 
     internal static Frame[] Boundaries(EditorProject project, TimelineClip clip, TimelineTool tool, bool left)

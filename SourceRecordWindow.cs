@@ -253,15 +253,29 @@ internal sealed class SourceRecordWindow : Window
         RequestFrame();
     }
 
-    internal void MatchSource(MediaAsset media, double sourceTime)
+    internal void MatchSource(MediaAsset media, double sourceTime, byte[]? verifiedPixels = null)
     {
         Refresh(media);
         _updating = true;
-        try { _seek.Value = Math.Clamp(sourceTime, 0, _seek.Maximum); }
+        try
+        {
+            _seek.Maximum = Math.Max(_seek.Maximum, sourceTime);
+            _seek.Value = Math.Clamp(sourceTime, 0, _seek.Maximum);
+        }
         finally { _updating = false; }
         _sourceIn.Text = sourceTime.ToString("R", CultureInfo.InvariantCulture);
         _sourceOut.Text = "";
-        RequestFrame(exact: true);
+        if (verifiedPixels is not null && verifiedPixels.Length == FfmpegMediaService.FrameByteCount)
+        {
+            _sourceScrub?.Complete();
+            _decode?.Cancel();
+            _decode = null;
+            _sourceScrub = null;
+            _time.Text = $"{media.Name}   {Format(sourceTime)} / {Format(media.DurationSeconds)}";
+            PresentSourcePixels(verifiedPixels, exact: true);
+            _frameStatus.Text = $"Verified source frame: {sourceTime:0.000000}s";
+        }
+        else RequestFrame(exact: true);
     }
 
     private void RequestFrame(bool exact = false)

@@ -20,6 +20,8 @@ public partial class MainWindow
     private Action<int, int>? _professionalTrimLoopStarted;
     private Action<string>? _professionalTrimLoopFailed;
     private double? _professionalTrimPlaybackEnd;
+    private int _matchFrameSerial;
+    private CancellationTokenSource? _matchFrameCancel;
 
     private void ChangeProfessionalTrackPolicy(int track, bool? target = null, bool? sync = null)
     {
@@ -97,9 +99,33 @@ public partial class MainWindow
         var media = ProfessionalTrimEditing.Source(project, clip);
         if (media is null) return;
         var time = ProfessionalTrimEditing.SourceTime(project, clip, project.PlayheadSeconds - clip.Start);
-        SourceRecord_Click(sender, e);
-        _sourceWindow?.MatchSource(media, time);
-        SetStatus($"Match Frame: {media.Name} at source {time:0.000000}s.");
+        var at = project.PlayheadSeconds;
+        var serial = ++_matchFrameSerial;
+        _matchFrameCancel?.Cancel();
+        using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        _matchFrameCancel = cancel;
+        SetStatus("Resolving source frame timestamp…");
+        try
+        {
+            var frame = await Task.Run(async () =>
+            {
+                using var decoder = new TrimSourceFrameCache();
+                return await decoder.ReadFrameAsync(media, time, cancel.Token);
+            });
+            if (_closing || serial != _matchFrameSerial || !ReferenceEquals(project, _project) ||
+                sequence != project.ActiveSequenceId || Math.Abs(at - project.PlayheadSeconds) > 1e-7 ||
+                !project.Clips.Contains(clip) || !ReferenceEquals(media, ProfessionalTrimEditing.Source(project, clip)) ||
+                Math.Abs(time - ProfessionalTrimEditing.SourceTime(project, clip, at - clip.Start)) > 1e-7) return;
+            if (frame is null) { SetStatus("Match Frame: video timestamp unavailable."); return; }
+            SourceRecord_Click(sender, e);
+            _sourceWindow?.MatchSource(media, frame.Time, frame.Pixels);
+            SetStatus($"Match Frame: {media.Name} at verified source {frame.Time:0.000000}s.");
+        }
+        catch (OperationCanceledException)
+        { if (!_closing && serial == _matchFrameSerial) SetStatus("Match Frame canceled or timed out."); }
+        catch (Exception ex)
+        { if (!_closing && serial == _matchFrameSerial) SetStatus("Match Frame failed: " + ex.Message); }
+        finally { if (ReferenceEquals(_matchFrameCancel, cancel)) _matchFrameCancel = null; }
     }
 
     private async void ProfessionalReplace_Click(object? sender, RoutedEventArgs e)
@@ -310,7 +336,8 @@ public partial class MainWindow
                         if (spec.Media is null) continue;
                         try
                         {
-                            var pixels = await Task.Run(() => decoder.ReadAsync(spec.Media, spec.Time, token));
+                            var decoded = await Task.Run(() => decoder.ReadFrameAsync(spec.Media, spec.Time, token));
+                            var pixels = decoded?.Pixels;
                             if (!Valid() || token.IsCancellationRequested || !ReferenceEquals(request, cancel)) return;
                             if (pixels is null || pixels.Length < FfmpegMediaService.FrameByteCount)
                             {
@@ -330,7 +357,7 @@ public partial class MainWindow
                             card.Image.Source = bitmap;
                             card.Image.IsVisible = true;
                             card.Image.InvalidateVisual();
-                            card.Label.Text = labels[i] + " • ready";
+                            card.Label.Text = $"{spec.Label} • {spec.Media.Name} • {decoded!.Time:0.000000}s • verified";
                         }
                         catch (OperationCanceledException) { throw; }
                         catch (Exception ex)
