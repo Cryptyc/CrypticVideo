@@ -70,8 +70,10 @@ Renderer Diagnostics (when enabled) can capture:
 
 - `Native GPU composition wall ms`: real measured wall duration,
   including GPU/CPU scheduling and decoder/rendering activity
-- `Native GPU workload pressure`: estimated normalized pressure level
-  (0–4), not hardware percent
+- `Native GPU frame-budget overrun`: wall time beyond the rational
+  playback-frame budget, in milliseconds (zero means within budget).
+  The workload estimator separately retains a 0–4 hysteretic signal,
+  but does not mislabel that dimensionless value as milliseconds.
 
 The existing playback dropped-frame and FFmpeg cache-hit metrics remain
 available for comparison. This is *predictive pressure*, not a claim
