@@ -512,7 +512,11 @@ internal sealed class NativeGpuCompositingSurface : Control
                 return (status, activeLayers);
             });
             if (generation != _generation || !_ready) return;
-            if (audioDeadline)
+            var currentPlan = planEpoch == _planEpoch;
+            // Compatible live effects can swap while the previous frame
+            // is in flight. An old-plan completion may still be displayed,
+            // but it must NOT train the new shader graph's cost estimator.
+            if (audioDeadline && currentPlan)
             {
                 var wallMs = Stopwatch.GetElapsedTime(nativeStartedAt)
                     .TotalMilliseconds;
@@ -534,7 +538,6 @@ internal sealed class NativeGpuCompositingSurface : Control
             // frame of the newer plan, and it comes from one complete,
             // compatible plan. Discarding it instead starves the viewer
             // whenever slider edits arrive faster than a native render.
-            var currentPlan = planEpoch == _planEpoch;
             if (result.status == NativeGpuCompositor.FrameStatus.Busy)
             {
                 // Busy is not a successfully submitted frame. A future
