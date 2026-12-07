@@ -115,8 +115,14 @@ Check("cache planning generation and GPU hang checks retain recovery ownership",
         !PreviewSchedulingPolicy.StalledGpuRender(
             rendering: true, TimeSpan.FromSeconds(4.9)) &&
         PreviewSchedulingPolicy.StalledGpuRender(
-            rendering: true, TimeSpan.FromSeconds(5.1)),
-        "duplicate GPU frame requests could bypass a hung native render");
+            rendering: true, TimeSpan.FromSeconds(5.1)) &&
+        !PreviewSchedulingPolicy.StalledGpuImport(
+            importPending: false, TimeSpan.FromSeconds(4)) &&
+        !PreviewSchedulingPolicy.StalledGpuImport(
+            importPending: true, TimeSpan.FromSeconds(2.9)) &&
+        PreviewSchedulingPolicy.StalledGpuImport(
+            importPending: true, TimeSpan.FromSeconds(3.1)),
+        "duplicate GPU frame requests could bypass a hung render or texture import");
 });
 
 Check("per-interval playback lateness catches persistent slow playback", () =>
