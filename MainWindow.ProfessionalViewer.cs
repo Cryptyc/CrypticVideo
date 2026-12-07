@@ -156,7 +156,8 @@ public partial class MainWindow
         {
             _professionalHdrButton.IsEnabled =
                 (VideoColourManagement.Hdr(colour.WorkingSpace) || hdrSource) &&
-                !_gpuCompositeChanging;
+                (!_gpuCompositeChanging ||
+                    _gpuAdvancedPreparationCancel is not null);
             _professionalHdrButton.Content = _gpuAdvancedPreparationCancel is null
                 ? "HDR → GPU SDR" : "Cancel HDR GPU";
         }
