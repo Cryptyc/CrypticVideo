@@ -4,25 +4,30 @@ This file contains the detailed feature descriptions, editing workflows, impleme
 
 ## High-Performance Scrubbing and Decoder Reuse — Preview PR 4
 
-Paused FFmpeg preview now uses a retargetable, demand-driven decoder session.
-Nearby forward/reverse seeks reuse one open filter-graph process and cached
-backward frames rather than constantly restarting decoders. The worker
-reads only to the newest requested frame plus ten frames, backpressures
-when idle, discards obsolete pixels through pooled buffers and releases
-unused decoders after a bounded wait. Distant jumps seek directly; output
-windows are limited to 120 frames, 36 in low-memory mode.
+Paused FFmpeg preview uses a retargetable, demand-driven decoder session.
+Nearby seeks reuse one open filter-graph process and the bounded still LRU,
+while distant jumps seek directly. Every reverse seek decodes its EXACT
+requested frame first; up to eight earlier frames may be warmed later by
+a cancellable low-priority job. Expensive speculative work cannot delay
+the first requested image.
 
-Existing disk FFV1 preview tiles are streamed rather than buffered in full.
-Once a low-resolution frame appears and the cursor settles, original-media
-full-resolution still refinement takes over. Native GPU scrubs now drop
-superseded completed frames by keyed-mutex discard, never presenting
-stale frames or reading them back to the CPU. Native compositor ABI 7,
-the audio-master clock, export and project files are unchanged.
+Lossless FFV1 composite preview tiles stream incrementally across 180-frame
+cache boundaries; an uncached suffix is composed afresh without discarding
+previous cached frames. Each FFmpeg scrub frame read has a 15-second stall
+watchdog and process exit a 10-second deadline. The original-media UHD
+paused refiner is notified the moment its exact low-resolution frame appears,
+so it can claim the decoder gate without an extra idle-period wait.
 
-See `docs/PREVIEW_PR4_SCRUB_DECODER_REUSE.md` for architecture, resource
-bounds, manual Windows tests and limitations, and run
-`scripts/Test-ScrubDecoderReuse.ps1 -GenerateMedia` for an opt-in real FFmpeg
-process reuse smoke test. No CI/build checks were added.
+The Source/Record monitor shares the bounded decoder reuse policy for
+ordinary video, retaining at most 12 BGRA stills and preserving exact Source
+In/Out edit times. Native GPU scrubbing now discards superseded frames even
+when they originated during playback before a pause/seek. No native ABI,
+project/export, audio clock or CI workflows were changed.
+
+See `docs/PREVIEW_PR4_SCRUB_DECODER_REUSE.md` and run
+`scripts/Test-ScrubDecoderReuse.ps1 -GenerateMedia -Benchmark` on Windows for
+actual FFmpeg pixel checks and baseline-versus-reuse timing and allocation
+measurements at 24, 29.97, 30, 59.94 and 60 fps.
 
 ## Rendering Fidelity and Parity Validation — Preview PR 3
 
