@@ -91,7 +91,7 @@ internal sealed class CompositeStillCache
             var time = SequenceTimecode.SecondsAt(pair.Key.Frame, rate);
             var frame = 1d / rate.Value;
             if (pair.Key.ProjectRevision != previous || pair.Key.ProxyRevision != proxyRevision ||
-                impact.FullSequence || impact.Ranges.Any(r => time + frame >= r.Start &&
+                !impact.CanReuseStills || impact.Ranges.Any(r => time + frame >= r.Start &&
                     time - frame <= r.End))
             {
                 Recycle(pair.Value.Pixels);

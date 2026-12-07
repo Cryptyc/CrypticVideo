@@ -18,8 +18,8 @@ public partial class MainWindow
         var sequence = _project.ActiveSequence;
         var regions = ManualPrerenderRange.Normalize(sequence.PrerenderRegions,
             sequence.DurationSeconds, sequence.Settings.FrameRate);
-        sequence.PrerenderRegions.Clear();
-        sequence.PrerenderRegions.AddRange(regions);
+        // Keep the requested ranges in the editable model. Temporary
+        // shortening/undo must not permanently erase a pre-render request.
         if (_renderCache.Enabled) _renderCache.SetManualRanges(regions);
         _renderCache.SetManualViewerBypass(_viewerBypassEffects);
     }
@@ -37,7 +37,7 @@ public partial class MainWindow
             saved.AddRange(next);
             // Save/autosave captures use the revision to detect edits made
             // while a previous asynchronous save is in progress.
-            ++_revision;
+            _projectEditState.InvalidateRender();
             MarkDocumentDirty();
         }
         InvalidateRenderCacheStills();

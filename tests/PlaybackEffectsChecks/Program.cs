@@ -798,6 +798,28 @@ Check("bounded history keeps contiguous ordered entries", () =>
         "mixed undo/redo ordering incorrect");
 });
 
+Check("history eviction exposes a global contiguous boundary", () =>
+{
+    var stack = new BoundedEditStack<object>(8);
+    stack.Push(new object(),1,4); stack.Push(new object(),3,4); stack.Push(new object(),5,4);
+    Expect(stack.TakeEviction()==1,"missing eviction boundary");
+    var other = new BoundedEditStack<object>(32);
+    other.Push(new object(),1,4); other.Push(new object(),2,4);
+    other.DiscardBeyond(false,1);
+    Expect(other.Count==1 && other.Order==2,"global prefix not trimmed");
+});
+
+Check("title snapshot detaches mutable shape lists", () =>
+{
+    var shapes = new List<MotionShape> { new(X:10) };
+    var clip = new TimelineClip { TrackIndex=2,Duration=4,Title=new TitleGraphic(Shapes:shapes) };
+    var before=TimelineClipState.Capture(clip);
+    shapes[0]=shapes[0] with { X=20 };
+    var after=TimelineClipState.Capture(clip);
+    Expect(before.Title!.Shapes![0].X==10 && after.Title!.Shapes![0].X==20 &&
+        before==TimelineClipState.Capture(before.Restore()),"title shape history aliased");
+});
+
 Check("save point equality includes project edits but excludes navigation", () =>
 {
     var project = new EditorProject();

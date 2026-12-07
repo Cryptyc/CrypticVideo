@@ -433,11 +433,13 @@ public partial class MainWindow : Window
         var previous = _revision;
         _projectEditState.Changed(render: true);
         UpdateProjectTitle();
-        if (impact is not null && !_liveTimelineDirty && !_playingRequested)
+        var selective = impact is { CanReuseStills: true } &&
+            !_liveTimelineDirty && !_playingRequested ? impact : null;
+        if (selective is not null)
             _stillCache.AdvanceRevision(previous, _revision, _proxies.Revision,
-                _project.SequenceSettings.FrameRate, impact);
+                _project.SequenceSettings.FrameRate, selective);
         else _stillCache.Clear();
-        RefreshRenderAfterEdit();
+        RefreshRenderAfterEdit(selective);
     }
 
     // Live edits are speculative until CommitEdit. Cancel stale work now
@@ -460,19 +462,17 @@ public partial class MainWindow : Window
         }, DispatcherPriority.Background);
     }
 
-    private void RefreshRenderAfterEdit()
+    private void RefreshRenderAfterEdit(TimelineEditImpact? selective = null)
     {
         CancelRenderCachePlanning();
         var activeSequence = _project.ActiveSequence;
         var normalizedRegions = ManualPrerenderRange.Normalize(activeSequence.PrerenderRegions,
             activeSequence.DurationSeconds, activeSequence.Settings.FrameRate);
-        if (!activeSequence.PrerenderRegions.SequenceEqual(normalizedRegions))
-        {
-            activeSequence.PrerenderRegions.Clear();
-            activeSequence.PrerenderRegions.AddRange(normalizedRegions);
-            if (_renderCache.Enabled) _renderCache.SetManualRanges(normalizedRegions);
-        }
-        _renderCache.InvalidateManualPlan();
+        // Normalization is a runtime projection, not a destructive model
+        // mutation. A cancelled trim or undo can restore the original range.
+        if (_renderCache.Enabled && !_renderCache.ManualRanges.SequenceEqual(normalizedRegions))
+            _renderCache.SetManualRanges(normalizedRegions);
+        _renderCache.InvalidateManualPlan(selective, activeSequence.Settings.FrameRate);
         // Captured first: a rejected GPU live edit stops GPU-first playback
         // itself, and that playback must still be restarted below.
         var wasPlaying = _playingRequested && _activePlaybackGeneration >= 0;
@@ -564,6 +564,7 @@ public partial class MainWindow : Window
             _projectEditState.Saved(savedRevision, savedFingerprint);
             _projectPath = path;
             _project.ProjectName = document.ProjectName;
+            if (_pendingEdit is null) ReconcileSavedState();
             // Save As is a copy: never delete recovery data for the original
             // saved project. Only clear the old untitled autosave or the
             // current project's recovered sidecar.
@@ -778,7 +779,11 @@ public partial class MainWindow : Window
             _sourceWindow?.Refresh();
             _projectEditState.Replace(isRecovery);
             if (!isRecovery && path is not null)
-                _projectEditState.SetSavedFingerprint(CaptureSaveFingerprint());
+            {
+                try { _projectEditState.SetSavedFingerprint(CaptureSaveFingerprint()); }
+                catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
+                { DiagnosticsLog.Write("Could not initialize saved-state fingerprint", ex); }
+            }
             UpdateProjectTitle();
             QueueStillPreview();
         }
@@ -1111,6 +1116,8 @@ public partial class MainWindow : Window
         _stillCache.Clear();
         InvalidateGpuPlanForEdit();
         CancelRenderCachePlanning();
+        RestoreSavedPrerenderRegions();
+        _renderCache.InvalidateManualPlan();
         RequestRenderCacheSchedule();
         RebuildTrackDependentPanels();
         RefreshClipViews();
@@ -1197,6 +1204,8 @@ public partial class MainWindow : Window
         {
             _pendingEdit = null;
             _effectHistoryTimer.Stop();
+            _liveTimelineRefreshQueued = false;
+            _liveTimelineDirty = false;
             if (failure is not null)
             {
                 error = failure.Message;

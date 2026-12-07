@@ -418,7 +418,7 @@ internal sealed record TimelineClipState(
         c.VideoTransitionSoftness, c.VideoTransitionEasing,
         c.AudioTransition, c.AudioFadeIn, c.AudioFadeOut,
         payload.Keys(c),
-        c.Title, payload.Effects(c),
+        payload.Title(c), payload.Effects(c),
         payload.Masks(c), c.Stabilization, c.VideoKey,
         c.MulticamGroupId, c.MulticamAngleId,
         payload.Remap(c),
@@ -432,7 +432,8 @@ internal sealed record TimelineClipState(
         (SourceSequenceId?.Length ?? 0) + LinkGroupId.Length + KeyframesJson.Length +
         EffectStackJson.Length + MasksJson.Length + TimeRemapJson.Length +
         DialogueCleanupJson.Length + CaptionWordsJson.Length + Vst3EffectsJson.Length +
-        CaptionSpeaker.Length + CaptionGroupId.Length + (Title?.Text?.Length ?? 0));
+        CaptionSpeaker.Length + CaptionGroupId.Length + (Title?.Text?.Length ?? 0) +
+        (Title?.Shapes?.Count ?? 0)*512L);
 
     public TimelineClip Restore()
     {
@@ -449,7 +450,7 @@ internal sealed record TimelineClipState(
             RotationDegrees = RotationDegrees, Zoom = Zoom,
             PositionX = PositionX, PositionY = PositionY, VolumeDb = VolumeDb,
             Fit = Fit,
-            Title = Title,
+            Title = Title is null ? null : Title with { Shapes = Title.Shapes?.ToArray() },
             CaptionSpeaker = CaptionSpeaker, CaptionGroupId = CaptionGroupId,
             CaptionPreset = CaptionPreset,
             Stabilization = Stabilization, VideoKey = VideoKey,
@@ -474,6 +475,7 @@ internal sealed record TimelineClipState(
             Array.Empty<StackEffect>());
         clip.Vst3Effects.AddRange(JsonSerializer.Deserialize<Vst3EffectInstance[]>(
             Vst3EffectsJson) ?? Array.Empty<Vst3EffectInstance>());
+        TimelinePayloadCache.Of(clip).SeedTitle(Title);
         return clip;
     }
 }
@@ -527,9 +529,24 @@ internal sealed class TimelineState
             project.ActiveSequence.ReviewSignoffs.ToArray(),
             project.ActiveSequence.Settings);
 
-    internal long EstimatedBytes => 1024L + Clips.Sum(c => c.EstimatedBytes) +
-        2L * JsonSerializer.Serialize(new { AudioTracks, Tracks, MasterAudio, LockedTracks,
-            Markers, MulticamGroups, ReviewComments, ReviewVersions, ReviewSignoffs, Settings, Selection }).Length;
+    internal long EstimatedBytes
+    {
+        get
+        {
+            try
+            {
+                return 1024L + Clips.Sum(c => c.EstimatedBytes) +
+                    2L * JsonSerializer.Serialize(new { AudioTracks, Tracks, MasterAudio, LockedTracks,
+                        Markers, MulticamGroups, ReviewComments, ReviewVersions, ReviewSignoffs, Settings, Selection }).Length;
+            }
+            catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
+            {
+                // A failed estimate cannot leave a mutation committed but
+                // unmarked. Charge over budget and drop the unusable history.
+                return BoundedEditStack<TimelineState>.DefaultBudget + 1;
+            }
+        }
+    }
 
     public bool SameClips(TimelineState other) =>
         SequenceId == other.SequenceId && Clips.SequenceEqual(other.Clips) &&
@@ -673,7 +690,6 @@ internal sealed class TimelineEditHistory
 {
     private readonly BoundedEditStack<TimelineState> _undo;
     private readonly BoundedEditStack<TimelineState> _redo;
-    private TimelineState? _lastState;
 
     public TimelineEditHistory(long budget = BoundedEditStack<TimelineState>.DefaultBudget)
     {
@@ -686,17 +702,17 @@ internal sealed class TimelineEditHistory
     public long Order(bool redo) => (redo ? _redo : _undo).Order;
     public void ClearRedo() => _redo.Clear();
     public long OldestOrder(bool redo) => (redo ? _redo : _undo).OldestOrder;
+    public long TakeEviction(bool redo) => (redo ? _redo : _undo).TakeEviction();
+    public void DiscardBeyond(bool redo,long order) => (redo ? _redo : _undo).DiscardBeyond(redo,order);
     public void EvictOldest(bool redo)
     {
         var stack = redo ? _redo : _undo;
         if (stack.Count > 0) stack.RemovePrefix(1);
-        _lastState = null;
     }
-    public void Clear() { _undo.Clear(); _redo.Clear(); _lastState = null; }
+    public void Clear() { _undo.Clear(); _redo.Clear(); }
 
     public int PruneForSource(MediaAsset replacement, bool recordingChanged = true)
     {
-        _lastState = null;
         return TruncateAtBoundary(_undo, replacement, recordingChanged) +
             TruncateAtBoundary(_redo, replacement, recordingChanged);
     }
@@ -705,7 +721,7 @@ internal sealed class TimelineEditHistory
         for (var i = stack.Count - 1; i >= 0; i--)
         {
             if (SourceReplacementPolicy.StateCompatible(stack.At(i), replacement, recordingChanged)) continue;
-            stack.RemovePrefix(i + 1);
+            stack.EvictPrefix(i + 1);
             return i + 1;
         }
         return 0;
@@ -713,10 +729,9 @@ internal sealed class TimelineEditHistory
     public bool Record(TimelineState before, TimelineState after)
     {
         if (before.SameClips(after)) return false;
-        if (_lastState is not null) before.ShareUnchangedClips(_lastState);
+        if (_undo.Peek is { } prior) before.ShareUnchangedClips(prior);
         after.ShareUnchangedClips(before);
         _undo.Push(before, EditHistoryOrder.Next(), before.EstimatedBytes);
-        _lastState = _undo.Count == 0 ? null : before;
         _redo.Clear();
         return true;
     }
@@ -730,14 +745,12 @@ internal sealed class TimelineEditHistory
         var to = redo ? _undo : _redo;
         if (!ReferenceEquals(from.Peek,expected) || current.SequenceId != expected.SequenceId)
             throw new InvalidOperationException("Timeline history changed or belongs to another sequence.");
-        if (_lastState is not null) current.ShareUnchangedClips(_lastState);
         current.ShareUnchangedClips(expected);
         var order = from.Order;
         // Compute the charge before changing either stack.
         var bytes = current.EstimatedBytes;
         from.Pop();
         to.Push(current,order,bytes);
-        _lastState = to.Count == 0 ? null : current;
         return expected;
     }
 }

@@ -19,6 +19,20 @@ public partial class MainWindow
     {
         const long budget = 128L * 1024 * 1024;
         var histories = TimelineHistories().ToArray();
+        // A local budget/prune can otherwise create a hole in the global
+        // command order. Withdraw older undo/farther redo from every domain.
+        foreach (var redo in new[] { false,true })
+        {
+            var boundary = _sourceHistory.TakeEviction(redo);
+            foreach (var h in histories)
+            {
+                var order=h.History.TakeEviction(redo);
+                if (EditHistoryOrder.Prefer(order,boundary,redo)) boundary=order;
+            }
+            if (boundary==0) continue;
+            foreach (var h in histories) h.History.DiscardBeyond(redo,boundary);
+            _sourceHistory.DiscardBeyond(redo,boundary);
+        }
         while (histories.Sum(h => h.History.EstimatedBytes) + _sourceHistory.EstimatedBytes > budget)
         {
             // Remove only the farthest entry of a stack; prefer the oldest

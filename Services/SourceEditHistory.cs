@@ -23,6 +23,8 @@ internal sealed class SourceEditHistory
     private readonly BoundedEditStack<SourceEdit> _redo = new(32L*1024*1024);
     public long Order(bool redo) => (redo ? _redo : _undo).Order;
     public long OldestOrder(bool redo) => (redo ? _redo : _undo).OldestOrder;
+    public long TakeEviction(bool redo) => (redo ? _redo : _undo).TakeEviction();
+    public void DiscardBeyond(bool redo,long order) => (redo ? _redo : _undo).DiscardBeyond(redo,order);
     public long EstimatedBytes => _undo.Bytes + _redo.Bytes;
     public void ClearRedo() => _redo.Clear();
     public void EvictOldest(bool redo)
@@ -31,8 +33,12 @@ internal sealed class SourceEditHistory
         if (stack.Count > 0) stack.RemovePrefix(1);
     }
 
-    private static long Bytes(SourceEdit edit) => 4096L + 2L *
-        System.Text.Json.JsonSerializer.Serialize(new { edit.BeforeSettings, edit.AfterSettings, edit.Cleanup }).Length;
+    private static long Bytes(SourceEdit edit)
+    {
+        try { return 4096L + 2L *
+            System.Text.Json.JsonSerializer.Serialize(new { edit.BeforeSettings, edit.AfterSettings, edit.Cleanup }).Length; }
+        catch (Exception ex) when (!UiErrorGuard.IsFatal(ex)) { return 64L*1024*1024+1; }
+    }
     public void Record(SourceEdit edit)
     {
         _undo.Push(edit, EditHistoryOrder.Next(), Bytes(edit));

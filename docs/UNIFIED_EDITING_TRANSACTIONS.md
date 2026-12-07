@@ -55,3 +55,9 @@ values before serializing; simple unchanged clips do not reserialize effects.
 Save-point comparison hashes persisted content, excluding transport/navigation.
 Affected-range cache promotion is limited to committed still frames; background
 segments remain content-addressed and are revalidated by their existing planner.
+
+Second static review: fixed a remaining direct write to the read-only render
+revision in Render In Place, protected pre-render requests from speculative
+normalization, added cross-domain eviction cutoffs and detached title shapes.
+Selective still/manual-tile reuse is limited to simple local graphs, and all
+ready manual tiles continue to be checked against fresh graph identities.

@@ -46,7 +46,7 @@ internal sealed class ProjectEditState
     public void Saved(long revision, string? fingerprint = null)
     {
         if (fingerprint is not null) _savedFingerprint = fingerprint;
-        if (revision == DocumentRevision) IsDirty = false;
+        IsDirty = revision != DocumentRevision;
         LastAutosavedRevision = revision;
     }
 
@@ -59,7 +59,7 @@ internal sealed record TimelineAffectedRange(int Track, double Start, double End
 /// track layout, mixer, multicam or sequence settings can affect any frame.
 /// Metadata-only edits are still saved and undoable.</summary>
 internal sealed record TimelineEditImpact(string SequenceId, bool FullSequence,
-    IReadOnlyList<TimelineAffectedRange> Ranges, bool RenderChanged)
+    IReadOnlyList<TimelineAffectedRange> Ranges, bool RenderChanged, bool CanReuseStills = false)
 {
     public static TimelineEditImpact Between(TimelineState before, TimelineState after)
     {
@@ -83,7 +83,17 @@ internal sealed record TimelineEditImpact(string SequenceId, bool FullSequence,
             before.Settings != after.Settings ||
             // A pure reordering can affect the overlap/compositing order.
             !commonBefore.SequenceEqual(commonAfter);
-        return new(after.SequenceId, full, Array.AsReadOnly(ranges), full || ranges.Length > 0);
+        // Only straightforward independent video/audio clips are eligible
+        // for promotion. Temporal/nested/adjustment/transition pipelines are
+        // deliberately conservative even if their nominal ranges are known.
+        static bool Local(TimelineClipState c) =>
+            !c.IsAdjustmentLayer && c.Title is null && string.IsNullOrEmpty(c.SourceSequenceId) &&
+            string.IsNullOrEmpty(c.MulticamGroupId) && !c.Stabilization.Enabled &&
+            c.VideoTransition == VideoTransitionKind.None && c.AudioTransition == AudioTransitionKind.None &&
+            c.EffectStackJson == "[]" && c.MasksJson == "[]" && c.Vst3EffectsJson == "[]" &&
+            c.KeyframesJson == "[]" && c.TimeRemapJson == TimelinePayloadCache.DefaultRemapJson;
+        var reusable = !full && ranges.Length > 0 && before.Clips.All(Local) && after.Clips.All(Local);
+        return new(after.SequenceId, full, Array.AsReadOnly(ranges), full || ranges.Length > 0, reusable);
     }
 }
 
