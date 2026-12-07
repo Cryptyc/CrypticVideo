@@ -18,11 +18,22 @@ namespace CrypticVideo.Services;
 /// </summary>
 internal static class GpuAdvancedPreparationService
 {
-    private const int Width = 960;
-    private const int Height = 540;
-    private const int BitrateKbps = 20000;
+    private const int DefaultWidth = 960;
+    private const int DefaultHeight = 540;
+    private const int DefaultBitrateKbps = 20000;
+    private const int MonitorWidth = 1920;
+    private const int MonitorHeight = 1080;
+    private const int MonitorBitrateKbps = 35000;
     public const double MaximumPreviewSeconds = 300; // 5 minutes, bounded output
     private const long MaxCacheBytes = 2L * 1024 * 1024 * 1024;
+    internal readonly record struct MonitoringProfile(
+        int Width, int Height, int BitrateKbps);
+
+    internal static MonitoringProfile ProfileFor(bool highQualityMonitor) =>
+        highQualityMonitor
+            ? new(MonitorWidth, MonitorHeight, MonitorBitrateKbps)
+            : new(DefaultWidth, DefaultHeight, DefaultBitrateKbps);
+
     private static readonly SemaphoreSlim Gate = new(1, 1);
     private static readonly string CacheDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
@@ -34,7 +45,8 @@ internal static class GpuAdvancedPreparationService
 
     public static async Task<Prepared> PrepareAsync(
         RenderSequence source, IProgress<RenderProgress>? progress,
-        CancellationToken cancellation)
+        CancellationToken cancellation, bool highQualityMonitor = false,
+        string? protectedPath = null)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException(
@@ -48,17 +60,31 @@ internal static class GpuAdvancedPreparationService
             throw new NotSupportedException(
                 "The native prepared preview currently supports 16:9 timelines.");
 
+        var profile = ProfileFor(highQualityMonitor);
+        var (width, height, bitrate) =
+            (profile.Width, profile.Height, profile.BitrateKbps);
         await Gate.WaitAsync(cancellation);
         try
         {
             cancellation.ThrowIfCancellationRequested();
             Directory.CreateDirectory(CacheDirectory);
-            var fingerprint = HashSnapshot(source);
+            var fingerprint = HashSnapshot(source, width, height, bitrate);
             var output = Path.Combine(CacheDirectory, fingerprint + ".mp4");
-            var cached = File.Exists(output) &&
-                new FileInfo(output).Length >= 1024;
+            var cached = await ValidateCacheAsync(output, source, profile, cancellation);
             if (!cached)
             {
+                if (File.Exists(output))
+                {
+                    if (string.Equals(output, protectedPath, StringComparison.OrdinalIgnoreCase))
+                        throw new IOException("Invalid prepared file is still in use; disable GPU FX and retry.");
+                    File.Delete(output);
+                }
+                var reserve = EstimatedPreparationBytes(source.DurationSeconds, profile);
+                PruneCache(output, protectedPath, reserve);
+                var root = Path.GetPathRoot(Path.GetFullPath(CacheDirectory));
+                if (root is not null && new DriveInfo(root).AvailableFreeSpace < reserve)
+                    throw new IOException("Not enough free disk space for the prepared GPU reference.");
+
                 using var timing = RendererProfiler.Measure(
                     "Phase 5 FFmpeg advanced subgraph preparation");
                 progress?.Report(new RenderProgress(0,
@@ -68,27 +94,63 @@ internal static class GpuAdvancedPreparationService
                 // It also respects nested groups and all effect/graphics
                 // operations. Export is transactional and cancellation aware.
                 var settings = new ExportSettings(output, "libx264",
-                    Width, Height, BitrateKbps,
+                    width, height, bitrate,
                     Codec: ExportVideoCodec.H264,
                     Mode: ExportEncoderMode.SoftwareOnly,
                     OutputColour: VideoColourSpace.Rec709,
                     SdrPreview: true);
                 await TimelineRenderService.RenderAsync(source, settings,
                     progress, cancellation, background: true);
-                if (!File.Exists(output) ||
-                    new FileInfo(output).Length < 1024)
+                if (!await ValidateCacheAsync(output, source, profile, cancellation))
+                {
+                    if (File.Exists(output)) File.Delete(output);
                     throw new IOException(
-                        "Prepared GPU video was not written by the FFmpeg render backend.");
+                        "Prepared GPU video did not match the expected SDR reference profile.");
+                }
             }
             cancellation.ThrowIfCancellationRequested();
-            PruneCache(output);
-            return FromFile(source, output, cached);
+            // Touch on successful reuse so pruning is based on actual use.
+            try { File.SetLastWriteTimeUtc(output, DateTime.UtcNow); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            PruneCache(output, protectedPath);
+            return FromFile(source, output, cached, width, height);
         }
         finally { Gate.Release(); }
     }
 
+    internal static long EstimatedPreparationBytes(double seconds, MonitoringProfile profile) =>
+        checked((long)Math.Ceiling(seconds * (profile.BitrateKbps + 320) * 1000 / 8 * 1.25)
+            + 128L * 1024 * 1024);
+
+    internal static bool MatchesProfile(MediaAsset media, double duration,
+        double fps, MonitoringProfile profile) =>
+        media.HasVideo && media.Width == profile.Width && media.Height == profile.Height &&
+        string.Equals(media.VideoCodec, "h264", StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(media.PixelFormat, "yuv420p", StringComparison.OrdinalIgnoreCase) &&
+        media.ColourInfo.Detected == SourceColourOverride.Rec709 &&
+        !media.ColourInfo.FullRange && !media.ColourInfo.Rgb &&
+        double.IsFinite(media.DurationSeconds) &&
+        Math.Abs(media.DurationSeconds - duration) <= Math.Max(.25, 2 / Math.Max(1, fps));
+
+    private static async Task<bool> ValidateCacheAsync(string path, RenderSequence source,
+        MonitoringProfile profile, CancellationToken cancellation)
+    {
+        if (!File.Exists(path) || new FileInfo(path).Length < 1024) return false;
+        try
+        {
+            var media = await FfmpegMediaService.ProbeAsync(path, cancellation);
+            return MatchesProfile(media, source.DurationSeconds, source.FramesPerSecond, profile);
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or JsonException)
+        {
+            return false;
+        }
+    }
+
     private static Prepared FromFile(RenderSequence original,
-        string path, bool hit)
+        string path, bool hit, int width, int height)
     {
         var clip = new RenderClip(
             "GPU advanced full-fidelity prepared sequence", path, 2,
@@ -108,8 +170,8 @@ internal static class GpuAdvancedPreparationService
             {
                 FilePath = path,
                 HasVideo = true,
-                Width = Width,
-                Height = Height,
+                Width = width,
+                Height = height,
                 VideoCodec = "h264",
                 PixelFormat = "yuv420p",
                 DurationSeconds = original.DurationSeconds,
@@ -120,7 +182,8 @@ internal static class GpuAdvancedPreparationService
         return new Prepared(sequence, media, path, hit);
     }
 
-    private static string HashSnapshot(RenderSequence sequence)
+    private static string HashSnapshot(RenderSequence sequence,
+        int width, int height, int bitrate)
     {
         var sources = TimelineNestedGraph.LeafInputs(sequence)
             .Where(c => c.SourcePath.Length > 0)
@@ -136,8 +199,15 @@ internal static class GpuAdvancedPreparationService
             }).ToArray();
         var json = JsonSerializer.Serialize(new
         {
-            CacheFormat = "gpu-advanced-phase5-v1",
-            Resolution = "960x540 SDR Rec709 H264 20Mbps",
+            // Preserve the exact old fingerprint for ordinary 960x540
+            // advanced previews. Only the new HDR-monitor quality gets a
+            // separate fingerprint, avoiding unnecessary re-encodes.
+            CacheFormat = width == DefaultWidth && height == DefaultHeight
+                ? "gpu-advanced-phase5-v1"
+                : "gpu-advanced-hdr-monitor-v2",
+            Resolution = width == DefaultWidth && height == DefaultHeight
+                ? "960x540 SDR Rec709 H264 20Mbps"
+                : $"{width}x{height} SDR Rec709 H264 {bitrate / 1000}Mbps",
             Source = sequence,
             Files = sources
         }, new JsonSerializerOptions { MaxDepth = 256 });
@@ -145,7 +215,7 @@ internal static class GpuAdvancedPreparationService
         return Convert.ToHexString(digest).ToLowerInvariant();
     }
 
-    private static void PruneCache(string inUse)
+    private static void PruneCache(string inUse, string? protectedPath, long reserve = 0)
     {
         try
         {
@@ -156,11 +226,12 @@ internal static class GpuAdvancedPreparationService
             long total = paths.Sum(f => f.Length);
             foreach (var file in paths)
             {
-                if (total <= MaxCacheBytes &&
+                if (total <= Math.Max(0, MaxCacheBytes - reserve) &&
                     file.LastWriteTimeUtc >= DateTime.UtcNow.AddDays(-7))
                     continue;
                 if (string.Equals(file.FullName, inUse,
-                    StringComparison.OrdinalIgnoreCase))
+                    StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(file.FullName, protectedPath, StringComparison.OrdinalIgnoreCase))
                     continue;
                 try
                 {

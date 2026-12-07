@@ -111,6 +111,7 @@ public partial class MainWindow
             ToggleViewerBypass);
         var clear = Tool("Clear A", "Discard the temporary A snapshot.",
             ClearViewerSnapshot);
+        AddProfessionalViewerTools(tools);
         _viewerPreviewFeedback = new TextBlock
         {
             Text = "Preview ready", FontSize = 11,
@@ -162,6 +163,7 @@ public partial class MainWindow
         if (_viewerCaptureButton is not null)
             _viewerCaptureButton.IsEnabled = _viewerDisplayedFrameValid &&
                 _viewerImage?.IsVisible == true;
+        RefreshProfessionalViewerTools();
     }
 
     private void SetViewerPreviewFeedback(string status)

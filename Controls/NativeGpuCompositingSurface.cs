@@ -32,6 +32,24 @@ internal sealed class NativeGpuCompositingSurface : Control
     private Task _worker = Task.CompletedTask;
     private Task _teardown = Task.CompletedTask;
     private PixelSize _size;
+    private ViewerSignalMode _signalMode = ViewerSignalMode.Clean;
+    private float _zebraThreshold = .90f;
+    private long _monitorEpoch;
+    private long _lastSubmittedMonitorEpoch = -1;
+    /// <summary>Viewer-only D3D11 shader monitoring, NEVER stored in the
+    /// project, rendered cache or export. Values describe the BGRA8
+    /// display-referred output, including tone-mapped HDR preparation.</summary>
+    internal void ConfigureMonitoring(ViewerSignalMode mode, double zebraThreshold)
+    {
+        var nextMode = Enum.IsDefined(mode) ? mode : ViewerSignalMode.Clean;
+        var nextThreshold = ProfessionalViewerPolicy.ClampZebraThreshold(zebraThreshold);
+        if (_signalMode == nextMode && _zebraThreshold == nextThreshold) return;
+        _signalMode = nextMode;
+        _zebraThreshold = nextThreshold;
+        ++_monitorEpoch;
+        _lastSubmittedAudioFrame = -1;
+    }
+
     private PreviewResolutionMode _qualityMode = PreviewResolutionMode.Adaptive;
     private SequenceSettings _monitorSettings = SequenceSettings.Default;
     private bool _pausedQuality;
@@ -389,7 +407,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         }
         if (audioDeadline && PreviewSchedulingPolicy.DuplicateGpuDeadline(
                 frame, _lastSubmittedAudioFrame,
-                _lastSubmittedPlanEpoch == _planEpoch))
+                _lastSubmittedPlanEpoch == _planEpoch &&
+                _lastSubmittedMonitorEpoch == _monitorEpoch))
         {
             // A matching completed submission is reusable, but a failed
             // keyed-mutex import must not be hidden behind a duplicate hit.
@@ -430,6 +449,8 @@ internal sealed class NativeGpuCompositingSurface : Control
                 continue;
 
             var (times, parameters) = plan.Evaluate(timelineTime);
+            ProfessionalViewerPolicy.ApplyGpuMonitor(parameters, times,
+                _signalMode, _zebraThreshold);
             _nextSlot = (slot + 1) % PoolSize;
             _rendering = true;
             _renderStarted = Stopwatch.GetTimestamp();
@@ -438,6 +459,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             {
                 _lastSubmittedAudioFrame = frame;
                 _lastSubmittedPlanEpoch = _planEpoch;
+                _lastSubmittedMonitorEpoch = _monitorEpoch;
             }
             _worker = RenderAndPresentAsync(compositor, _generation,
                 _planEpoch, timelineTime, slot, times, parameters,

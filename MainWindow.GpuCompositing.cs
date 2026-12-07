@@ -24,6 +24,8 @@ public partial class MainWindow
     private long _gpuCompositeRevision = -1;
     private int _gpuCompositeProxyRevision = -1;
     private bool _activeGpuFirstPlayback;
+    private bool _gpuPreparedMonitorHighQuality;
+    private string? _gpuPreparedCachePath;
     private bool _gpuCompositeChanging;
     private Button? _gpuAdvancedPrepareButton;
     private CancellationTokenSource? _gpuAdvancedPreparationCancel;
@@ -33,6 +35,8 @@ public partial class MainWindow
     {
         var control = new NativeGpuCompositingSurface();
         _gpuCompositeSurface = control;
+        control.ConfigureMonitoring(_professionalSignal,
+            _professionalZebraThreshold);
 
         control.Ready += device =>
         {
@@ -55,11 +59,13 @@ public partial class MainWindow
                 ? "FFmpeg prepared advanced hybrid GPU display"
                 : "Native D3D11 HLSL advanced compositor");
             UpdateGpuCompositeButton();
+            RefreshProfessionalViewerTools();
         };
         control.Failed += error =>
         {
             var wasGpuFirst = _activeGpuFirstPlayback;
             _activeGpuFirstPlayback = false;
+            _gpuPreparedMonitorHighQuality = false;
             _gpuCompositePlan = null;
             _gpuLiveSnapshot = null;
             _gpuCompositeRevision = -1;
@@ -69,6 +75,7 @@ public partial class MainWindow
             if (_gpuCompositeNotice is not null)
                 _gpuCompositeNotice.IsVisible = false;
             UpdateGpuCompositeButton();
+            RefreshProfessionalViewerTools();
             if (!_closing)
             {
                 SetStatus(error + " Falling back to the complete FFmpeg compositor.");
@@ -150,6 +157,7 @@ public partial class MainWindow
         button.Content = _gpuCompositeSurface?.IsReady == true
             ? "GPU FX: On" : "GPU FX: Off";
         button.IsEnabled = !_gpuCompositeChanging;
+        RefreshProfessionalViewerTools();
     }
 
     private async void ToggleGpuCompositing_Click(object? sender, RoutedEventArgs e)
@@ -242,6 +250,7 @@ public partial class MainWindow
             return;
         }
         if (_gpuCompositeChanging || _gpuCompositeSurface is null) return;
+        var highQualityMonitor = ReferenceEquals(sender, _professionalHdrButton);
         if (IsCurrentFidelityRejected())
         {
             SetStatus("Native GPU preview is blocked by a failed fidelity " +
@@ -249,6 +258,8 @@ public partial class MainWindow
             return;
         }
         _gpuCompositeChanging = true;
+        var installedByThisRequest = false;
+        var handoverStarted = false;
         var cancel = new CancellationTokenSource();
         _gpuAdvancedPreparationCancel = cancel;
         if (_gpuAdvancedPrepareButton is not null)
@@ -268,15 +279,26 @@ public partial class MainWindow
                         p.Detail + " (" + (p.Fraction * 100).ToString("0") + "%)");
             });
             var prepared = await GpuAdvancedPreparationService.PrepareAsync(
-                snapshot, progress, cancel.Token);
-            cancel.Token.ThrowIfCancellationRequested();
-            if (_closing || !ReferenceEquals(project, _project) ||
-                id != _project.ActiveSequenceId || revision != _revision ||
-                proxyRevision != _proxies.Revision)
-                throw new OperationCanceledException(
-                    "Project changed while advanced GPU preview was preparing.");
+                snapshot, progress, cancel.Token,
+                highQualityMonitor: highQualityMonitor,
+                protectedPath: _gpuPreparedCachePath);
+            void ValidateHandover()
+            {
+                cancel.Token.ThrowIfCancellationRequested();
+                if (_closing || !ReferenceEquals(project, _project) ||
+                    id != _project.ActiveSequenceId || revision != _revision ||
+                    proxyRevision != _proxies.Revision || IsCurrentFidelityRejected())
+                    throw new OperationCanceledException(
+                        "Project, proxies or fidelity changed during GPU preparation.");
+            }
+            ValidateHandover();
             var plan = GpuCompositePlan.Build(prepared.Sequence,
                 prepared.Media, preparedByFfmpeg: true);
+            // Native GPU output is being replaced. Stop the old
+            // audio-master generation BEFORE invalidating its textures;
+            // otherwise its frame callbacks race with the new device.
+            handoverStarted = true;
+            StopViewerTransportForGpuHandover();
             // Never overlap the previous Phase 1 pattern/Phase 3 decoder.
             if (_d3dInteropPreview?.IsReady == true)
             {
@@ -284,51 +306,77 @@ public partial class MainWindow
                 if (_d3dInteropNotice is not null)
                     _d3dInteropNotice.IsVisible = false;
                 UpdateD3D11InteropButton();
+                ValidateHandover();
             }
             if (_nativeGpuSurface?.IsReady == true)
+            {
                 await StopNativeGpuVideoAsync();
+                ValidateHandover();
+            }
             if (_gpuCompositeSurface.IsReady)
+            {
                 await StopGpuCompositingAsync();
+                ValidateHandover();
+            }
+            ValidateHandover();
+            StopViewerTransportForGpuHandover();
 
+            _gpuPreparedMonitorHighQuality = highQualityMonitor;
+            _gpuPreparedCachePath = prepared.CachedPath;
             _gpuCompositePlan = plan;
+            installedByThisRequest = true;
             _gpuCompositeProject = project;
             _gpuCompositeSequenceId = id;
             _gpuCompositeRevision = revision;
             _gpuCompositeProxyRevision = proxyRevision;
             _gpuLiveSnapshot = null; // Pre-rendered hybrid input cannot live-update.
-            // Explicit hybrid input is pre-rendered at 960x540. Do not
-            // upscale that cache and claim genuine full-resolution quality.
-            _gpuCompositeSurface.ConfigureQuality(PreviewResolutionMode.Performance,
+            // The dedicated HDR monitor cache is actually prepared at
+            // 1920x1080; ordinary advanced preview remains 960x540.
+            // Never upscale a 540p cache and claim professional resolution.
+            _gpuCompositeSurface.ConfigureQuality(highQualityMonitor
+                ? PreviewResolutionMode.Balanced : PreviewResolutionMode.Performance,
                 _project.SequenceSettings, paused: false);
             if (await _gpuCompositeSurface.StartAsync(plan))
             {
-                cancel.Token.ThrowIfCancellationRequested();
-                if (_closing || !ReferenceEquals(project, _project) ||
-                    id != _project.ActiveSequenceId || revision != _revision ||
-                    proxyRevision != _proxies.Revision)
-                {
-                    await StopGpuCompositingAsync();
-                    throw new OperationCanceledException(
-                        "Project or proxies changed while GPU preview was starting.");
-                }
-                _gpuCompositeSurface.RequestStillTime(_project.PlayheadSeconds);
+                ValidateHandover();
+                StopViewerTransportForGpuHandover();
                 if (_playingRequested) PlayCurrentSegment();
-                SetStatus("Advanced GPU preview prepared (" +
+                else if (!TryPresentGpuStill()) QueueStillPreview();
+                SetStatus((highQualityMonitor
+                    ? "HDR GPU monitor · 1920×1080 SDR reference prepared ("
+                    : "Advanced GPU preview prepared (") +
                     (prepared.CacheHit ? "cache reused" : "FFmpeg new render") +
-                    "). Native D3D11VA/HLSL playback is active; " +
-                    "complex effects and HDR were computed during FFmpeg preparation.");
+                    "). D3D11VA/HLSL SDR reference; GPU output " +
+                    _gpuCompositeSurface.OutputSize.Width + "×" +
+                    _gpuCompositeSurface.OutputSize.Height +
+                    (ProfessionalViewerPolicy.IsHdr(snapshot)
+                        ? ". HDR converted in FFmpeg." : ". SDR source."));
+            }
+            else
+            {
+                await StopGpuCompositingAsync();
+                installedByThisRequest = false;
+                RestoreViewerAfterGpuHandover();
+                SetStatus("GPU monitoring unavailable; continuing with " +
+                    "the colour-managed FFmpeg viewer.");
             }
         }
         catch (OperationCanceledException)
         {
+            if (installedByThisRequest)
+                await StopGpuCompositingAsync();
+            if (handoverStarted) RestoreViewerAfterGpuHandover();
             if (!_closing) SetStatus(
-                "Advanced GPU preparation cancelled; standard FFmpeg preview remains active.");
+                "Advanced GPU preparation cancelled; colour-managed FFmpeg preview is available.");
         }
         catch (Exception ex)
         {
+            if (installedByThisRequest)
+                await StopGpuCompositingAsync();
+            if (handoverStarted) RestoreViewerAfterGpuHandover();
             if (!_closing) SetStatus(
                 "Advanced GPU preparation unavailable: " + ex.Message +
-                ". Existing FFmpeg preview was not changed.");
+                ". Colour-managed FFmpeg preview remains available.");
         }
         finally
         {
@@ -342,8 +390,29 @@ public partial class MainWindow
         }
     }
 
+    private void StopViewerTransportForGpuHandover()
+    {
+        ++_gpuQualityStartSerial;
+        _seekCancellation?.Cancel();
+        _seekBurstActive = false;
+        _activePlaybackGeneration = -1;
+        _activePlaybackRevision = -1;
+        _activeGpuFirstPlayback = false;
+        _compositePlayer.Stop();
+        ClearHighFidelityStill(releaseMemory: true);
+    }
+
+    private void RestoreViewerAfterGpuHandover()
+    {
+        if (_closing) return;
+        if (_playingRequested) PlayCurrentSegment();
+        else QueueStillPreview();
+        RefreshProfessionalViewerTools();
+    }
+
     private async Task StopGpuCompositingAsync()
     {
+        _gpuPreparedMonitorHighQuality = false;
         _gpuLiveSnapshot = null;
         _gpuCompositePlan = null;
         _gpuCompositeProject = null;
@@ -354,6 +423,7 @@ public partial class MainWindow
             _gpuCompositeNotice.IsVisible = false;
         if (_gpuCompositeSurface is not null)
             await _gpuCompositeSurface.StopAsync();
+        _gpuPreparedCachePath = null;
         UpdateGpuCompositeButton();
     }
 
@@ -413,7 +483,10 @@ public partial class MainWindow
             _project.SequenceSettings.FrameRate);
         _gpuCompositeSurface!.ConfigureQuality(
             _gpuCompositePlan?.PreparedByFfmpeg == true
-                ? PreviewResolutionMode.Performance : _previewResolutionMode,
+                ? _gpuPreparedMonitorHighQuality
+                    ? PreviewResolutionMode.Balanced
+                    : PreviewResolutionMode.Performance
+                : _previewResolutionMode,
             _project.SequenceSettings, paused: true);
         if (!_gpuCompositeSurface.RequestStillTime(time))
             return false;

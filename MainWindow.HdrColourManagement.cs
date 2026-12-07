@@ -104,7 +104,8 @@ public partial class MainWindow
         {
             Text = "Overrides are project metadata, not changes to the " +
                 "source file. The on-screen monitor and scopes remain " +
-                "tone-mapped SDR; they cannot measure HDR peak luminance.",
+                "tone-mapped SDR; they cannot measure HDR peak luminance. " +
+                "For a 1080p SDR GPU reference use HDR → GPU SDR in the Viewer.",
             FontSize = 10, TextWrapping = TextWrapping.Wrap,
             Foreground = Brush.Parse("#AFC4DD")
         });
@@ -246,5 +247,6 @@ public partial class MainWindow
             }
         }
         finally { _syncingHdr = false; }
+        RefreshProfessionalViewerTools();
     }
 }

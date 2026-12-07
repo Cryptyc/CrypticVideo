@@ -1285,6 +1285,12 @@ public partial class MainWindow : Window
         // existing software image but below editor interaction overlays.
         _viewerComparison = new ViewerComparisonOverlay { IsHitTestVisible = false };
         previewSurface.Children.Add(_viewerComparison);
+        _professionalViewerOverlay = new ProfessionalViewerOverlay
+        {
+            IsHitTestVisible = false,
+            CanvasAspect = _project.SequenceSettings.AspectRatio
+        };
+        previewSurface.Children.Add(_professionalViewerOverlay);
         _viewerTransform = new ViewerTransformOverlay { IsHitTestVisible = false };
         ConfigureViewerTransform();
         previewSurface.Children.Add(_viewerTransform);
@@ -2007,7 +2013,10 @@ public partial class MainWindow : Window
             {
                 _gpuCompositeSurface.ConfigureQuality(
                     _gpuCompositePlan.PreparedByFfmpeg
-                        ? PreviewResolutionMode.Performance : _previewResolutionMode,
+                        ? _gpuPreparedMonitorHighQuality
+                            ? PreviewResolutionMode.Balanced
+                            : PreviewResolutionMode.Performance
+                        : _previewResolutionMode,
                     _project.SequenceSettings, paused: false);
                 // Some callers (mixer refresh, viewer bypass) restart while a
                 // generation is still running. Stop it BEFORE the surface is
@@ -2260,6 +2269,9 @@ public partial class MainWindow : Window
                 _activePlaybackRevision, _revision,
                 frame.VideoGraph, _activePlaybackVideoGraph)))
             return;
+        // An already-dispatched software still must not repopulate the
+        // image, comparison state or scopes after a native handover.
+        if (ProfessionalGpuDisplayActive()) return;
         if (_previewBitmap is null || _viewerImage is null) return;
         // Return to the fixed, bounded playback bitmap after an earlier
         // full-quality paused frame; never copy 960x540 bytes into a 4K frame.
