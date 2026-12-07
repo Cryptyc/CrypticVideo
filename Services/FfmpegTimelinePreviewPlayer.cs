@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
 using NAudio.Wave;
+using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 

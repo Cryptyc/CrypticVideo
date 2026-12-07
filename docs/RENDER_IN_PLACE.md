@@ -9,10 +9,11 @@ rewritten. Export and audio continue to use the live graph.
 Choose lossless 540p, 1080p or 2160p SDR BGRA FFV1 and optional context handles (timeline frames,
 not source-media extension). Requests expand to existing 180-frame cache tiles. A request is
 bounded to 32 tiles, one active request per sequence session. Software playback and scrubbing
-prefer completed explicit tiles and resize to the existing 960×540 pipe. Exact-size high-quality
-paused stills can reuse a manual tile; other resolutions retain original-media rendering.
-The explicit renderer strips proxy substitutions; the
-viewer's current effect-bypass graph is respected. Native GPU display is stopped when starting a
+use separately composed 960×540 tiles matching the active viewer, including editing proxies.
+HD/4K requests also generate original-media inspection tiles at the selected resolution.
+Exact-size static paused previews can reuse an inspection tile; time-varying effects,
+masks, transitions and remaps retain direct single-frame rendering.
+The viewer's current effect-bypass graph is respected. Native GPU display is stopped when starting a
 request; re-enabling native GPU playback bypasses the software cache.
 
 The existing single worker prioritizes explicit tiles, yields to foreground pressure, and cancels
@@ -44,16 +45,16 @@ replacement with identical size and modification time.
 - Seek across tile boundaries at 29.97/59.94 FPS; compare frames before and after restore.
 - Edit a keyframe, transition, mask, nested effect or colour grade while rendering. Check
   old frames are not reused and new tiles are regenerated.
-- Enable proxies; verify explicit tiles use original inputs. Toggle viewer effect bypass.
+- Enable proxies; verify playback tiles match the live viewer and inspection tiles use original inputs. Toggle viewer effect bypass.
 - Cancel while FFmpeg is running; switch projects/sequences, disable cache, clear cache,
   reduce disk budget and simulate an offline source. Verify no stale active range or crash.
-- Verify 960×540 playback pipe stride with high-resolution cached tiles; check export/audio
+- Verify HD/4K requests produce independent 960×540 playback tiles; check export/audio
   and high-quality paused frames remain unchanged.
 - Verify project save/load, undo/redo and linked audio are unaffected. No CI changes.
 
 The headless PlaybackEffectsChecks includes range, handle, limit and reset checks.
 The existing opt-in real FFmpeg worker integration also checks explicit tile identity,
-stale graph rejection and restore.
+stale graph rejection, restore, separate HD/playback resolution and immediate corruption quarantine.
 
 
 ## P1 hardening

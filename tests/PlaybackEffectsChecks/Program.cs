@@ -591,6 +591,34 @@ Check("canceled or superseded manual plans cannot resize a newer request", () =>
         throw new Exception("Capture failure was not surfaced.");
 });
 
+Check("software preview retains exact animated effect endpoints and clock across slices", () =>
+{
+    var effect = new StackEffect("animated-blur", StackEffectKind.Blur, 2,
+        AmountKeys: new[] { new StackAmountKeyframe(0, 0, KeyframeEasing.EaseInOut),
+            new StackAmountKeyframe(8, 8) });
+    var clip = new RenderClip("blur", "fixture.mp4", 0, 0, 8, 0,
+        new ClipEffects(EffectStack: new[] { effect }), false, false, "",
+        Array.Empty<ClipKeyframe>(), VideoTransitionKind.None, 0, 0,
+        AudioTransitionKind.None, 0, 0);
+    var sequence = new RenderSequence(new[] { clip }, 8, SequenceSettings.Default);
+    var tile = TimelinePreviewGraph.Slice(sequence, 2, 4);
+    var still = TimelinePreviewGraph.Slice(sequence, 3, 1d / sequence.FramesPerSecond);
+    var twice = TimelinePreviewGraph.Slice(tile, 1, 1d / sequence.FramesPerSecond);
+    Expect(tile.Clips[0].SoftwareEffectStack!.Single() == effect &&
+        still.Clips[0].SoftwareEffectStack!.Single() == effect &&
+        twice.Clips[0].SoftwareEffectStack!.Single() == effect,
+        "render-window crop changed the nonlinear effect endpoints");
+    Near(twice.Clips[0].SoftwareEffectTimeOffset, 3, "cumulative software effect clock");
+    var a = StackEffectFilterBuilder.Video(still.Clips[0].SoftwareEffectStack,
+        timeOffset: still.Clips[0].SoftwareEffectTimeOffset);
+    var b = StackEffectFilterBuilder.Video(twice.Clips[0].SoftwareEffectStack,
+        timeOffset: twice.Clips[0].SoftwareEffectTimeOffset);
+    Expect(a == b && a.Contains("gblur=sigma=8") && a.Contains("T+3"),
+        "one-frame and repeatedly sliced graph lost endpoint/clock parity");
+    Expect(!FfmpegTimelinePreviewPlayer.InspectionTileSafe(tile),
+        "animated graph incorrectly qualified for high-resolution cached inspection");
+});
+
 Check("FFV1 cache boundary math preserves absolute frame identity", () =>
 {
     foreach (var rate in new[] { SequenceFrameRate.Fps24,

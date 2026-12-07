@@ -139,6 +139,39 @@ internal static class PreviewCacheWorkerIntegration
             if (cache.TryGetManual(baseScene, 0, out _, out _))
                 throw new InvalidOperationException("Restore Original retained the explicit substitution.");
 
+            // HD request generates two separately composed resolutions.
+            // Keep the fixture short so even lossless HD fits the test budget.
+            var shortScene = baseScene with { DurationSeconds = .2,
+                Clips = new[] { basic with { Duration = .2 } } };
+            cache.SetManualRange(ManualPrerenderRange.Create(0, .2, .2,
+                shortScene.FrameRate, 0, 1920));
+            cache.Schedule(shortScene, 0, token);
+            using (var hdDeadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                hdDeadline.CancelAfter(TimeSpan.FromSeconds(90));
+                while (cache.ManualStatus.Ready != 1)
+                {
+                    if (cache.ManualStatus.Failed > 0)
+                        throw new InvalidOperationException("HD request failed: " + cache.ManualFailure);
+                    await Task.Delay(100, hdDeadline.Token);
+                }
+            }
+            if (!cache.TryGet(shortScene, 0, out var playback, out _) ||
+                playback is null || playback.Width != 960 || !playback.Manual ||
+                !cache.TryGetInspection(shortScene, 0, 1920, out var hd, out _) ||
+                hd is null || hd.Width != 1920 || hd.Key == playback.Key)
+                throw new InvalidOperationException("HD render leaked into the playback path.");
+
+            // A corrupt file must stop being selectable immediately and
+            // recover without requiring a new user render request.
+            cache.BeforeRenderAsync = (_, jobToken) =>
+                Task.Delay(Timeout.InfiniteTimeSpan, jobToken);
+            cache.InvalidateFile(playback);
+            if (cache.TryGetManual(shortScene, 0, out _, out _))
+                throw new InvalidOperationException("Quarantined tile remained readable.");
+            cache.SetManualRange(null);
+            cache.BeforeRenderAsync = null;
+
             Console.WriteLine("PASS real FFV1 cache worker: rendered A and C, "+
                 "preempted obsolete same-tile B by graph hash, preserved A, " +
                 "retained B across a single frame-step and canceled D on drag.");
