@@ -30,7 +30,8 @@ public partial class MainWindow
         var ids = _project.Clips.Where(clip => !clip.IsAudio)
             .Select(clip => clip.MediaId).ToHashSet();
         return _project.Media.Any(asset => ids.Contains(asset.Id) &&
-            VideoColourManagement.Hdr(asset.ColourInfo.Profile));
+            asset.ColourInfo is { } info &&
+            VideoColourManagement.Hdr(info.Profile));
     }
 
     private void AddProfessionalViewerTools(StackPanel tools)
