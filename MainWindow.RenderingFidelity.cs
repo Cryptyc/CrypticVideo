@@ -16,11 +16,13 @@ public partial class MainWindow
     private EditorProject? _fidelityRejectedProject;
     private string? _fidelityRejectedSequenceId;
     private long _fidelityRejectedRevision = -1;
+    private int _fidelityRejectedProxyRevision = -1;
 
     private bool IsCurrentFidelityRejected() =>
         ReferenceEquals(_fidelityRejectedProject, _project) &&
         _fidelityRejectedSequenceId == _project.ActiveSequenceId &&
-        _fidelityRejectedRevision == _revision;
+        _fidelityRejectedRevision == _revision &&
+        _fidelityRejectedProxyRevision == _proxies.Revision;
 
     private async Task ApplyFidelityFallbackAsync(
         RenderingFidelityService.Report report)
@@ -36,6 +38,7 @@ public partial class MainWindow
                 _fidelityRejectedProject = null;
                 _fidelityRejectedSequenceId = null;
                 _fidelityRejectedRevision = -1;
+                _fidelityRejectedProxyRevision = -1;
             }
             return;
         }
@@ -45,6 +48,7 @@ public partial class MainWindow
         _fidelityRejectedProject = _project;
         _fidelityRejectedSequenceId = _project.ActiveSequenceId;
         _fidelityRejectedRevision = _revision;
+        _fidelityRejectedProxyRevision = _proxies.Revision;
         var wasNative = _activeGpuFirstPlayback;
         _activeGpuFirstPlayback = false;
         if (_gpuCompositeSurface?.IsReady == true)
