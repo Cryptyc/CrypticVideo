@@ -117,13 +117,12 @@ public partial class MainWindow
             if (sequence is null || frameTime >= sequence.DurationSeconds) return;
 
             // A paused scrub stream may be intentionally backpressured
-            // after its small lookahead. Once the cursor has stayed fixed
-            // long enough to request original-media refinement, close that
-            // idle/low-resolution stream before taking the sole decoder
-            // slot. Active pointer motion cancels this refiner via its own
-            // token, so no playback or audio-clock work is interrupted.
+            // after lookahead. Preempt only after its EXACT current frame
+            // has reached the UI; otherwise a slow source could lose the
+            // first visible low-res frame when refinement begins. Active
+            // pointer motion cancels this refiner before it takes the slot.
             if (_scrubDecoderSession is { } scrub &&
-                scrub.Snapshot().Target == frame)
+                scrub.CanYieldToRefiner(frame))
             {
                 scrub.Complete();
                 _seekCancellation?.Cancel();
