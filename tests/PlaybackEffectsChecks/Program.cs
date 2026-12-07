@@ -1438,7 +1438,7 @@ if (args.Length > 0 && args[0] == "--scrub-smoke")
     {
         session.Complete();
         deadline.Cancel();
-        try { await read; } catch (OperationCanceledException) { }
+        try { await read; } catch (Exception) { /* Original failure is reported below. */ }
         Console.Error.WriteLine("FAIL real FFmpeg decoder reuse: " + ex);
         Environment.ExitCode = 1;
     }
