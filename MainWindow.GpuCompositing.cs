@@ -257,6 +257,7 @@ public partial class MainWindow
         }
         _gpuCompositeChanging = true;
         var installedByThisRequest = false;
+        var interruptedPlaybackForSwap = false;
         var cancel = new CancellationTokenSource();
         _gpuAdvancedPreparationCancel = cancel;
         if (_gpuAdvancedPrepareButton is not null)
@@ -286,6 +287,17 @@ public partial class MainWindow
                     "Project changed while advanced GPU preview was preparing.");
             var plan = GpuCompositePlan.Build(prepared.Sequence,
                 prepared.Media, preparedByFfmpeg: true);
+            // Native GPU output is being replaced. Stop the old
+            // audio-master generation BEFORE invalidating its textures;
+            // otherwise its frame callbacks race with the new device.
+            if (_playingRequested)
+            {
+                interruptedPlaybackForSwap = true;
+                _activePlaybackGeneration = -1;
+                _activePlaybackRevision = -1;
+                _activeGpuFirstPlayback = false;
+                _compositePlayer.Stop();
+            }
             // Never overlap the previous Phase 1 pattern/Phase 3 decoder.
             if (_d3dInteropPreview?.IsReady == true)
             {
@@ -337,6 +349,8 @@ public partial class MainWindow
             {
                 await StopGpuCompositingAsync();
                 installedByThisRequest = false;
+                if (interruptedPlaybackForSwap && _playingRequested && !_closing)
+                    PlayCurrentSegment();
                 SetStatus("GPU monitoring unavailable; continuing with " +
                     "the colour-managed FFmpeg viewer.");
             }
@@ -345,13 +359,17 @@ public partial class MainWindow
         {
             if (installedByThisRequest)
                 await StopGpuCompositingAsync();
+            if (interruptedPlaybackForSwap && _playingRequested && !_closing)
+                PlayCurrentSegment();
             if (!_closing) SetStatus(
-                "Advanced GPU preparation cancelled; standard FFmpeg preview remains active.");
+                "Advanced GPU preparation cancelled; colour-managed FFmpeg preview is available.");
         }
         catch (Exception ex)
         {
             if (installedByThisRequest)
                 await StopGpuCompositingAsync();
+            if (interruptedPlaybackForSwap && _playingRequested && !_closing)
+                PlayCurrentSegment();
             if (!_closing) SetStatus(
                 "Advanced GPU preparation unavailable: " + ex.Message +
                 ". Colour-managed FFmpeg preview remains available.");
