@@ -2,6 +2,27 @@
 
 This file contains the detailed feature descriptions, editing workflows, implementation notes, and manual regression checklists previously kept in README.md. For building and running the editor, see README.md.
 
+## Smarter Preview Caching and GPU Scheduling — Preview PR 5
+
+Cache generation now follows the active playhead and recent scrub direction,
+preferring nearby forward or reverse FFV1 tiles while limiting background
+graph planning under memory pressure. Large seeks preempt irrelevant cache
+jobs; nearby moves let expensive existing work complete. Active scrubbing
+and GPU-first playback suspend background cache generation without deleting
+ready content-addressed tiles. Sustained dropped playback frames throttle
+low-priority FFV1 rendering, which resumes after stable playback.
+
+The native GPU-first compositor coalesces duplicate rational audio-clock
+frame deadlines and discards completed frames more than two audio frames
+behind, without CPU pixel readback. An output-liveness guard permits an
+occasional late frame under heavy load so the viewer does not freeze. It
+retains the existing three-slot D3D11 ring, transport-wide stale-seek
+rejection and audio-master clock, with no mid-playback GPU rebuild.
+
+See `docs/PREVIEW_PR5_SMART_CACHE_GPU_SCHEDULING.md` for policy,
+telemetry, tests and Windows acceptance checks. Final export, project
+serialization, native DLL ABI and CI/build workflows are unchanged.
+
 ## High-Performance Scrubbing and Decoder Reuse — Preview PR 4
 
 Paused FFmpeg preview uses a retargetable, demand-driven decoder session.
