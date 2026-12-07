@@ -102,6 +102,12 @@ internal sealed class NativeGpuCompositingSurface : Control
             return false;
         _plan = next;
         ++_planEpoch;
+        // A live parameter swap changes the complexity of the shader graph.
+        // Recalibrate against the next native frames without restarting
+        // decoders, the GPU texture pool, or the master audio clock.
+        _gpuWorkload.Reset();
+        _transportSlowWindows = 0;
+        _slowWindows = 0;
         _lastSubmittedAudioFrame = -1;
         _lastPresentedAudioFrame = -1;
         // A paused old request must not retry after the current edit.
@@ -268,7 +274,10 @@ internal sealed class NativeGpuCompositingSurface : Control
         if (forcedSize is null)
         {
             _gpuWorkload.Reset();
-            _slowWindows = _transportSlowWindows;
+            // A completely new native plan must not inherit transport
+            // pressure from a different graph/playback generation.
+            _transportSlowWindows = 0;
+            _slowWindows = 0;
         }
         _size = forcedSize ?? TargetSize();
         _plan = plan;
