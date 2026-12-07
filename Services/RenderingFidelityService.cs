@@ -303,9 +303,11 @@ internal static class RenderingFidelityService
         var fingerprint = Fingerprint(TimelineRenderService.BuildFilterGraph(
             firstSlice, export, includeAudio: false));
         var mediaFingerprint = MediaFingerprint(snapshot);
-        using var ffmpegBinary = File.OpenRead(FfmpegMediaService.FindTool("ffmpeg"));
-        var ffmpegSha256 = Convert.ToHexString(
-            SHA256.HashData(ffmpegBinary)).ToLowerInvariant();
+        string ffmpegSha256;
+        using (var ffmpegBinary = File.OpenRead(
+            FfmpegMediaService.FindTool("ffmpeg")))
+            ffmpegSha256 = Convert.ToHexString(
+                SHA256.HashData(ffmpegBinary)).ToLowerInvariant();
         var results = new List<FrameResult>(frames.Count);
         string? gpuError = null;
         var gpuAttempted = false;
