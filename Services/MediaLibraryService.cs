@@ -9,7 +9,7 @@ internal sealed record MediaFingerprint(
     string Id, string FilePath, string Sha256, long Size, long LastWriteTicks);
 internal sealed record MediaLibraryProgress(int Completed, int Total, string Detail);
 internal sealed record MediaRelinkSuggestion(string AssetId, string Path,
-    MediaAsset Probe);
+    MediaAsset Probe, MediaSourceFileStamp Stamp);
 
 /// <summary>Queries over project-owned media metadata. Saved smart collections
 /// reuse the exact same matcher as the free-text Media Bin search.</summary>
@@ -126,7 +126,10 @@ internal static class MediaLibraryService
             return Has(asset.Notes, token[5..]);
         return Has(asset.Name, token) || Has(asset.FilePath, token) ||
                Has(asset.Tags, token) || Has(asset.Notes, token) ||
-               Has(asset.Kind, token) || Has($"{asset.Width}x{asset.Height}", token);
+               Has(asset.Kind, token) || Has($"{asset.Width}x{asset.Height}", token) ||
+               Has(asset.Camera.ToString(), token) || Has(asset.SourceTimecode, token) ||
+               asset.SourceSettings.MarkerList.Any(m => Has(m.Name, token)) ||
+               asset.SourceSettings.SubclipList.Any(s => Has(s.Name, token));
     }
 
     public static bool FingerprintCurrent(MediaAsset asset)
@@ -282,12 +285,15 @@ internal static class MediaLibraryService
                 token.ThrowIfCancellationRequested();
                 try
                 {
+                    var stamp = MediaSourceFileStamp.Capture(path);
                     var probe = await FfmpegMediaService.ProbeAsync(path, token);
-                    if (!IsSuitableReplacement(source, probe,
+                    if (!stamp.Matches(probe.FilePath) || !IsSuitableReplacement(source, probe,
                             maxSourceEnd.GetValueOrDefault(source.Id),
                             strictDuration: true))
                         continue;
-                    valid.Add(new MediaRelinkSuggestion(source.Id, path, probe));
+                    await VerifyEquivalentRecordingAsync(source, probe, stamp, token);
+                    if (stamp.Matches(probe.FilePath))
+                        valid.Add(new MediaRelinkSuggestion(source.Id, path, probe, stamp));
                 }
                 catch (Exception ex) when (ex is IOException or InvalidDataException
                     or InvalidOperationException or UnauthorizedAccessException) { }
@@ -300,12 +306,36 @@ internal static class MediaLibraryService
         return suggestions;
     }
 
+    /// <summary>Current bounds across every sequence. Preserve the full old
+    /// span for alternate multicam angles even when not currently cut in.</summary>
+    public static double RequiredSourceEnd(EditorProject project, MediaAsset asset)
+    {
+        var end = project.Sequences.SelectMany(s => s.Clips)
+            .Where(c => c.MediaId == asset.Id && !asset.IsStillImage)
+            .Select(c => c.SourceRange().Maximum).DefaultIfEmpty(0).Max();
+        end = Math.Max(end, asset.SourceSettings.RequiredEnd);
+        if (project.Sequences.Any(s => s.MulticamGroups.Any(g =>
+            g.AudioMediaId == asset.Id || g.Angles.Any(a => a.MediaId == asset.Id))))
+            end = Math.Max(end, asset.DurationSeconds);
+        return end;
+    }
+
+    public static bool HasConflictingPath(EditorProject project, MediaAsset asset, string path) =>
+        project.Media.Any(m => m.Id != asset.Id && !string.IsNullOrWhiteSpace(m.FilePath) &&
+            string.Equals(Path.GetFullPath(m.FilePath), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase));
+
+    internal static MediaAsset? ResolveSourceSelection(IReadOnlyList<MediaAsset> sources, string? requestedId) =>
+        requestedId is null ? sources.FirstOrDefault(m => !m.IsMissing) ?? sources.FirstOrDefault()
+            : sources.FirstOrDefault(m => m.Id == requestedId);
+
     public static bool IsSuitableReplacement(MediaAsset original, MediaAsset probe,
         double requiredEnd, bool strictDuration = false)
     {
         if (probe.HasVideo != original.HasVideo ||
             probe.HasAudio != original.HasAudio ||
-            probe.DurationSeconds + .05 < requiredEnd)
+            probe.DurationSeconds + .05 < requiredEnd ||
+            !SourceMediaSettings.IsValid(original.SourceSettings, probe.DurationSeconds,
+                probe.HasVideo, probe.HasAudio, probe.AudioChannelLayout))
             return false;
         if (original.Width > 0 && probe.Width != original.Width ||
             original.Height > 0 && probe.Height != original.Height)
@@ -320,6 +350,27 @@ internal static class MediaLibraryService
                 Math.Max(.5, original.DurationSeconds * .01))
             return false;
         return true;
+    }
+
+    internal static bool VerifiedEquivalentRecording(MediaAsset original, MediaAsset replacement) =>
+        original.ContentSha256.Length == 64 && original.FingerprintSize == replacement.FingerprintSize &&
+        string.Equals(original.ContentSha256, replacement.ContentSha256, StringComparison.OrdinalIgnoreCase) &&
+        (original.IsMissing || FingerprintCurrent(original)) && FingerprintCurrent(replacement);
+
+    internal static async Task VerifyEquivalentRecordingAsync(MediaAsset original, MediaAsset candidate,
+        MediaSourceFileStamp stamp, CancellationToken token = default)
+    {
+        // Only hash candidates when we have a previously recorded digest to
+        // compare. An unknown or transcoded recording is never assumed equal.
+        if (original.ContentSha256.Length != 64 || original.FingerprintSize != stamp.Size ||
+            (!original.IsMissing && !FingerprintCurrent(original))) return;
+        await using var stream = new FileStream(candidate.FilePath, FileMode.Open, FileAccess.Read,
+            FileShare.Read, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+        var hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, token)).ToLowerInvariant();
+        if (!stamp.Matches(candidate.FilePath)) return;
+        candidate.ContentSha256 = hash;
+        candidate.FingerprintSize = stamp.Size;
+        candidate.FingerprintWriteTicks = stamp.LastWriteTicks;
     }
 
     public static MediaAsset WithRelinkedFile(MediaAsset original, MediaAsset replacement) =>
@@ -339,10 +390,16 @@ internal static class MediaLibraryService
             SourceTimecode = replacement.SourceTimecode,
             BinId = original.BinId, Tags = original.Tags, Rating = original.Rating,
             Notes = original.Notes,
+            SourceSettings = original.SourceSettings, Camera = replacement.Camera,
+            SourceGeneration = VerifiedEquivalentRecording(original, replacement)
+                ? original.SourceGeneration : Guid.NewGuid().ToString("N"),
+            ContentSha256 = FingerprintCurrent(replacement) ? replacement.ContentSha256 : "",
+            FingerprintSize = FingerprintCurrent(replacement) ? replacement.FingerprintSize : 0,
+            FingerprintWriteTicks = FingerprintCurrent(replacement) ? replacement.FingerprintWriteTicks : 0,
             // Reprobe the source tags/bit depth; retain intentional user
             // overrides, which are project annotations rather than file tags.
             ColourInfo = replacement.ColourInfo with
             { Override = original.ColourInfo.Override }
-            // Do not carry fingerprints across a path change.
+            // Only the freshly verified candidate fingerprint is carried.
         };
 }

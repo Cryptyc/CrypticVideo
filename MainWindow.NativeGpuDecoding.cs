@@ -151,6 +151,8 @@ public partial class MainWindow
             fx.Masks?.Any(mask => mask.Enabled) != true &&
             (fx.Key?.Mode ?? VideoKeyMode.Off) == VideoKeyMode.Off &&
             (fx.Grade?.IsNeutral ?? true) &&
+            (clip.SourceCorrection?.IsNeutral ?? true) &&
+            clip.SourceEffects?.Any(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) != true &&
             Math.Abs(fx.RotationDegrees) < 0.0001 &&
             Math.Abs(fx.Zoom - 1) < 0.0001 &&
             Math.Abs(fx.PositionX) < 0.0001 &&

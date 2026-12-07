@@ -268,6 +268,9 @@ public partial class MainWindow
         actions.Children.Add(ingest);
         actions.Children.Add(relink);
         actions.Children.Add(add);
+        var sourceWorkflow = new Button { Content = "Source workflow…", FontSize = 10 };
+        sourceWorkflow.Click += async (_, _) => await OpenSourceWorkflowAsync();
+        actions.Children.Add(sourceWorkflow);
         footer.Children.Add(actions);
         Grid.SetRow(footer, 5);
         root.Children.Add(footer);
@@ -358,6 +361,8 @@ public partial class MainWindow
                 $" • {asset.AudioSampleRate} Hz • {asset.AudioChannelLayout}" : "") +
             (asset.RotationDegrees != 0 ? $"\nRotation: {asset.RotationDegrees}°" : "") +
             (asset.SourceTimecode.Length > 0 ? "\nTimecode: " + asset.SourceTimecode : "") +
+            (asset.Camera.ToString().Length > 0 ? "\nCamera: " + asset.Camera : "") +
+            $"\nSource: {asset.SourceSettings.MarkerList.Count} markers • {asset.SourceSettings.SubclipList.Count} subclips" +
             (asset.IsConformed ? "\nOriginal: " + asset.OriginalFilePath : "") +
             (asset.Tags.Length > 0 ? "\nTags: " + asset.Tags : "") +
             (asset.Notes.Length > 0 ? "\n" + asset.Notes : "");
@@ -788,12 +793,9 @@ public partial class MainWindow
             });
         var root = folders.FirstOrDefault()?.TryGetLocalPath();
         if (string.IsNullOrWhiteSpace(root)) return;
-        var required = project.Sequences.SelectMany(sequence => sequence.Clips)
-            .Where(clip => !string.IsNullOrEmpty(clip.MediaId))
-            .GroupBy(clip => clip.MediaId)
-            .ToDictionary(group => group.Key,
-                group => group.Max(clip => clip.SourceIn + clip.Duration),
-                StringComparer.Ordinal);
+        if (!ReferenceEquals(project, _project)) return;
+        var required = missing.ToDictionary(asset => asset.Id,
+            asset => MediaLibraryService.RequiredSourceEnd(project, asset), StringComparer.Ordinal);
         var cts = new CancellationTokenSource();
         _mediaOperationCancellation = cts;
         var (dialog, status, meter) = OpenMediaProgress("Search missing media", cts);
@@ -821,7 +823,9 @@ public partial class MainWindow
                     string.Equals(asset.FilePath, s.Path,
                         StringComparison.OrdinalIgnoreCase)))
                 .ToArray();
-            dialog.Close();
+            // Closing this progress window cancels its token. Hide it for
+            // confirmation so commit-time cancellation checks remain meaningful.
+            dialog.Hide();
             if (suggestions.Length == 0)
             {
                 SetStatus("No unambiguous, stream-compatible missing sources were found.");
@@ -830,27 +834,39 @@ public partial class MainWindow
             var answer = await AskAsync("Relink found media",
                 $"Found {suggestions.Length} of {missing.Length} missing files " +
                 "with matching filenames and compatible streams. " +
-                "Relink them now? No source files will be moved or modified.",
+                "Relink them now? No source files will be moved or modified. Unverified recordings invalidate sampled audio analysis and incompatible history.",
                 "Relink", "Cancel");
+            cts.Token.ThrowIfCancellationRequested();
             if (answer != "Relink" || !ReferenceEquals(project, _project)) return;
             var updated = 0;
+            var changed = 0;
+            var removedHistory = 0;
+            var invalidatedAudio = 0;
             foreach (var suggestion in suggestions)
             {
                 var existing = project.Media.FirstOrDefault(a => a.Id == suggestion.AssetId);
-                if (existing is null || !existing.IsMissing) continue;
-                var i = project.Media.IndexOf(existing);
-                project.Media[i] =
-                    MediaLibraryService.WithRelinkedFile(existing, suggestion.Probe);
-                updated++;
+                if (existing is null || !existing.IsMissing ||
+                    !suggestion.Stamp.Matches(suggestion.Probe.FilePath) ||
+                    MediaLibraryService.HasConflictingPath(project, existing, suggestion.Path) ||
+                    !MediaLibraryService.IsSuitableReplacement(existing, suggestion.Probe,
+                        MediaLibraryService.RequiredSourceEnd(project, existing), strictDuration: true))
+                { changed++; continue; }
+                try
+                {
+                    var result = PublishMediaSourceSwitch(existing,
+                        MediaLibraryService.WithRelinkedFile(existing, suggestion.Probe));
+                    removedHistory += result.RemovedHistory;
+                    invalidatedAudio += result.InvalidatedAudio;
+                    updated++;
+                }
+                catch (InvalidOperationException ex)
+                { changed++; DiagnosticsLog.Write("Relink candidate rejected: " + ex.Message); }
             }
-            if (updated > 0)
-            {
-                _timelineMediaCache.Clear();
-                _stillCache.Clear();
-                QueueStillPreview();
-            }
+            if (updated > 0) RefreshAfterMediaSourceSwitch();
             SetStatus($"Relinked {updated}/{missing.Length} missing sources. " +
-                "Unmatched or ambiguous files remain offline.");
+                "Unmatched or ambiguous files remain offline." +
+                (changed > 0 ? $" {changed} candidate(s) changed or were no longer compatible at commit." : "") +
+                SourceSwitchNotice(removedHistory, invalidatedAudio));
         }
         catch (OperationCanceledException)
         {

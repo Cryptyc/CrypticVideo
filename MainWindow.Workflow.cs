@@ -24,7 +24,7 @@ public partial class MainWindow
         }
         var selected = _mediaList?.SelectedItem as MediaAsset;
         _sourceWindow = new SourceRecordWindow(
-            () => _project, PlaceFromSource, selected);
+            () => _project, PlaceFromSource, selected, SourceAnnotationsChanged);
         _sourceWindow.Closed += (_, _) => _sourceWindow = null;
         _sourceWindow.Show(this);
         SetStatus("Source monitor: mark exactly three endpoints and insert or overwrite.");
@@ -34,6 +34,9 @@ public partial class MainWindow
         TimelineWorkflowEditing.Placement placement,
         TimelineWorkflowEditing.PlacementMode mode)
     {
+        var current = _project.Media.FirstOrDefault(m => m.Id == media.Id);
+        if (!ReferenceEquals(current, media) || media.IsMissing)
+            throw new InvalidOperationException("Source changed or is offline. Refresh before placing media.");
         PausePlayback();
         if (!TryTimelineEdit(() =>
         {

@@ -141,8 +141,12 @@ internal static class ProjectArchiveService
                         g.Angles.Any(a => a.MediaId == entry.Id));
                 var canTrim = options.TrimUnusedMedia && assetClips.Length > 0 &&
                     !multicam && !GraphicOverlayService.IsImageFile(original) &&
+                    (entry.SourceSettings?.RequiredEnd ?? 0) == 0 &&
+                    (entry.SourceSettings?.MarkerList.Count ?? 0) == 0 &&
+                    (entry.SourceSettings?.AudioMapping ?? SourceAudioMapping.Original) == SourceAudioMapping.Original &&
                     !assetClips.Any(c => c.TimeRemap?.Enabled == true ||
-                        c.Stabilization?.Enabled == true) &&
+                        c.Stabilization?.Enabled == true || c.Masks?.Any(m => m.Track is { Count: > 0 } || m.PolygonKeys is { Count: > 0 }) == true ||
+                        (c.DialogueCleanup is { } cleanup && SourceProcessingService.HasSampledAnalysis(cleanup))) &&
                     entry.ColourInfo is { BitDepth: <= 8, Rgb: false } &&
                     entry.ColourInfo?.Profile == VideoColourSpace.Rec709 &&
                     entry.DurationSeconds > 0;
@@ -168,7 +172,7 @@ internal static class ProjectArchiveService
                 }
                 if (options.TrimUnusedMedia && !canTrim && assetClips.Length > 0)
                     warnings.Add("Kept full original for " + Path.GetFileName(entry.Path) +
-                        " (multicam, remap, stabilization, still or too little unused footage).");
+                        " (source annotations/channel mapping, multicam, remap, stabilization, still or too little unused footage).");
                 var name = "source_" + ArchiveIdToken(entry.Id) +
                     (canTrim ? ".mkv" : extension.ToLowerInvariant());
                 var relative = "Media/" + name;
@@ -189,6 +193,7 @@ internal static class ProjectArchiveService
                     // Clip positions remain the same; only source offsets
                     // shift to account for the new beginning of the file.
                     foreach (var clip in assetClips) clip.SourceIn -= from;
+                    entry.SourceGeneration = Guid.NewGuid().ToString("N");
                     entry.DurationSeconds = info.DurationSeconds;
                     entry.FramesPerSecond = info.FramesPerSecond;
                     entry.Width = info.Width;

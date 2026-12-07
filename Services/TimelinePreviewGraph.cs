@@ -99,9 +99,9 @@ internal static class TimelinePreviewGraph
         }
 
         double Cost(RenderClip clip) =>
-            1 + Math.Min(3, (clip.Effects.EffectStack?.Count ?? 0) * .4) +
+            1 + Math.Min(12, AdaptivePreviewPolicy.EffectiveVideoEffects(clip) * .4) +
             (clip.NestedSequence is { } child
-                ? Math.Min(8, child.Clips.Count * .75) : 0);
+                ? Math.Min(12, child.Clips.Count * .75 + AdaptivePreviewPolicy.EffectiveVideoEffects(child) * .4) : 0);
 
         var complexity = visible.Sum(Cost);
         var ceiling = complexity switch

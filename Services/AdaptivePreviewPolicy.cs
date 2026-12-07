@@ -1,4 +1,5 @@
 using System.Text.Json;
+using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
@@ -66,6 +67,14 @@ internal static class AdaptivePreviewPolicy
     internal static int CompositionLayers(RenderSequence sequence) =>
         Math.Max(0, sequence.Clips.Count(c => !c.IsAudio));
 
+    internal static int EffectiveVideoEffects(RenderClip clip) =>
+        (clip.SourceCorrection is { IsNeutral: false } ? 1 : 0) +
+        (clip.SourceEffects?.Count(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) ?? 0) +
+        ((clip.SoftwareEffectStack ?? clip.Effects.EffectStack)?.Count(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) ?? 0);
+
+    internal static int EffectiveVideoEffects(RenderSequence sequence) => sequence.Clips.Where(c => !c.IsAudio)
+        .Sum(c => EffectiveVideoEffects(c) + (c.NestedSequence is { } child ? EffectiveVideoEffects(child) : 0));
+
     internal static (int Width, int Height) Resolution(
         RenderSequence sequence, PreviewResolutionMode mode, int slowIntervals)
     {
@@ -73,9 +82,7 @@ internal static class AdaptivePreviewPolicy
             return (FullWidth, FullHeight);
         if (mode == PreviewResolutionMode.Performance ||
             HighMemoryPressure() || slowIntervals >= 2 ||
-            CompositionLayers(sequence) >= 3 ||
-            sequence.Clips.Where(c => !c.IsAudio).Sum(c =>
-                c.Effects.EffectStack?.Count ?? 0) >= 5)
+            CompositionLayers(sequence) >= 3 || EffectiveVideoEffects(sequence) >= 5)
             return (FastWidth, FastHeight);
         return (FullWidth, FullHeight);
     }

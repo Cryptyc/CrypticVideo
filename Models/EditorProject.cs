@@ -34,6 +34,11 @@ public sealed class MediaAsset
     public string AudioChannelLayout { get; init; } = "";
     public int RotationDegrees { get; init; }
     public string SourceTimecode { get; init; } = "";
+    public SourceMediaSettings SourceSettings { get; set; } = new();
+    /// <summary>Changes when the active recording changes, independent of its stable media ID.
+    /// Empty identifies a legacy/original generation.</summary>
+    public string SourceGeneration { get; init; } = "";
+    public CameraMetadata Camera { get; init; } = new();
     public MediaColourInfo ColourInfo { get; set; } = new();
     // Organization is attached to a stable media ID, not a file path.
     // Relinking must preserve these per-asset annotations.

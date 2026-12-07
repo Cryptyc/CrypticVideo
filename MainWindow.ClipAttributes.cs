@@ -29,7 +29,7 @@ public partial class MainWindow
             SetStatus("Select the source clip before copying its attributes.");
             return;
         }
-        _attributeClipboard = ClipAttributeSnapshot.Capture(source);
+        _attributeClipboard = ClipAttributeSnapshot.Capture(source, _project.Media.FirstOrDefault(m => m.Id == source.MediaId));
         SetStatus($"Copied effects and attributes from {source.Name}. " +
             "Select destination clips and use Paste Attributes (Ctrl+Shift+V).");
     }
@@ -135,7 +135,8 @@ public partial class MainWindow
                     { incompatible++; continue; }
                     try
                     {
-                        if (ClipAttributeEditing.Paste(clipboard, target, perTargetGroups))
+                        var safeClipboard = clipboard.ForTarget(project.Media.FirstOrDefault(m => m.Id == target.MediaId));
+                        if (ClipAttributeEditing.Paste(safeClipboard, target, perTargetGroups))
                             changed++;
                     }
                     catch (InvalidOperationException)
@@ -153,7 +154,7 @@ public partial class MainWindow
             }
             var result = $"Pasted attributes onto {changed} clip(s). " +
                 $"Skipped: {locked} locked, {incompatible} incompatible, " +
-                $"{invalid} invalid settings.";
+                $"{invalid} invalid settings. Sampled analysis and tracking are retained only for the matching source generation.";
             if (changed > 0) RefreshAfterBatchAttributes();
             SetStatus(result);
             feedback.Text = result;

@@ -17,9 +17,11 @@
             <MenuItem Header="File">
               <MenuItem Header="New Project" Click="NewProject_Click"/>
               <MenuItem Header="Open Project…" Click="OpenProject_Click"/>
+              <MenuItem Header="New From Template…" Click="NewFromTemplate_Click"/>
               <Separator/>
               <MenuItem Header="Save Project" Click="SaveProject_Click"/>
               <MenuItem Header="Save Project As…" Click="SaveAsProject_Click"/>
+              <MenuItem Header="Save Project Template…" Click="SaveTemplate_Click"/>
               <MenuItem Header="Collect Project Files &amp; Archive…" Click="ProjectArchive_Click"/>
               <Separator/>
               <MenuItem Header="Recovery Center…" Click="RecoveryCenter_Click"/>
@@ -35,6 +37,10 @@
             <MenuItem Header="Edit">
               <MenuItem Header="Undo" Click="Undo_Click"/>
               <MenuItem Header="Redo" Click="Redo_Click"/>
+              <MenuItem Header="Undo source edit" Click="UndoSourceEdit_Click"/>
+              <MenuItem Header="Redo source edit" Click="RedoSourceEdit_Click"/>
+              <MenuItem Header="Discard source undo history…" Click="DiscardSourceUndo_Click"/>
+              <MenuItem Header="Discard source redo history…" Click="DiscardSourceRedo_Click"/>
               <Separator/>
               <MenuItem Header="Select all clips" Click="SelectAllClips_Click"/>
               <MenuItem Header="Copy clips" Click="CopyClips_Click"/>

@@ -104,6 +104,34 @@ internal static class FfmpegMediaService
         string audioLayout = "", timecode = "";
         int audioRate = 0, rotation = 0;
         var colour = new MediaColourInfo();
+        var camera = new CameraMetadata();
+        static string Tag(JsonElement owner, params string[] names)
+        {
+            if (owner.ValueKind != JsonValueKind.Object ||
+                !owner.TryGetProperty("tags", out var tags) || tags.ValueKind != JsonValueKind.Object)
+                return "";
+            foreach (var name in names)
+                foreach (var tag in tags.EnumerateObject())
+                    if (tag.Name.Equals(name, StringComparison.OrdinalIgnoreCase) &&
+                        tag.Value.ValueKind == JsonValueKind.String)
+                    {
+                        var value = (tag.Value.GetString() ?? "").Trim();
+                        if (value.Length > 0) return value[..Math.Min(value.Length, 256)];
+                    }
+            return "";
+        }
+        static CameraMetadata ReadCamera(JsonElement owner, CameraMetadata fallback)
+        {
+            static string Prefer(string value, string old) => value.Length > 0 ? value : old;
+            return new CameraMetadata(
+                Prefer(Tag(owner, "com.apple.quicktime.make", "make", "manufacturer"), fallback.Make),
+                Prefer(Tag(owner, "com.apple.quicktime.model", "model", "camera_model"), fallback.Model),
+                Prefer(Tag(owner, "com.apple.quicktime.creationdate", "creation_time", "date"), fallback.Created),
+                Prefer(Tag(owner, "reel_name", "reel", "tape_name"), fallback.Reel),
+                Prefer(Tag(owner, "scene"), fallback.Scene),
+                Prefer(Tag(owner, "take"), fallback.Take));
+        }
+        camera = ReadCamera(format, camera);
         if (root.TryGetProperty("streams", out var streams))
         {
             foreach (var stream in streams.EnumerateArray())
@@ -121,6 +149,7 @@ internal static class FfmpegMediaService
                 }
                 if (type != "video" || video) continue;
                 video = true;
+                camera = ReadCamera(stream, camera);
                 width = (int)GetNumber(stream, "width");
                 height = (int)GetNumber(stream, "height");
                 var fraction = GetString(stream, "avg_frame_rate");
@@ -226,7 +255,7 @@ internal static class FfmpegMediaService
             VideoCodec = videoCodec, AudioCodec = audioCodec,
             PixelFormat = pixelFormat, AudioSampleRate = audioRate,
             AudioChannelLayout = audioLayout, RotationDegrees = rotation,
-            SourceTimecode = timecode,
+            SourceTimecode = timecode, Camera = camera,
             ColourInfo = colour
         };
     }
@@ -267,7 +296,7 @@ internal static class FfmpegMediaService
         bool singleFrame, ClipEffects? effects = null,
         VideoDecodeBackend backend = VideoDecodeBackend.Software,
         PreviewAnimation? animation = null, bool exactSource = false,
-        int? verifiedSourceFrames = null)
+        int? verifiedSourceFrames = null, SourceMediaSettings? sourceSettings = null)
     {
         if (backend == VideoDecodeBackend.Direct3D11 && !OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("D3D11 video decoding requires Windows.");
@@ -313,7 +342,8 @@ internal static class FfmpegMediaService
         if (verifiedSourceFrames.HasValue) normalise += ",showinfo";
         var animatedVideo = animation is not null && animation.VideoKeyframes.Any(
             k => k.Property != ClipKeyframeProperty.VolumeDb);
-        if ((effects is not null && effects.HasVideoTransform) || animatedVideo ||
+        var sourceFilters = SourceProcessingService.Video(sourceSettings?.Correction, sourceSettings?.Effects);
+        if (sourceFilters.Length > 0 || (effects is not null && effects.HasVideoTransform) || animatedVideo ||
             animation?.VideoTransition is not (null or VideoTransitionKind.None))
         {
             // Streaming preview transforms use the source clip's local clock.
@@ -378,7 +408,7 @@ internal static class FfmpegMediaService
                     "overlay=x=0:y=0:shortest=1:format=auto[directmerged];[directmerged]null"
                 : "";
             var graph =
-                $"[0:v]{normalise},setsar=1,format=rgba{maskInput}{preset}{colourFilters}{stackFilters}{maskMerge}{maskFilter}{rotation}{scaling}{opacity}{fades}[fg];" +
+                $"[0:v]{normalise},setsar=1,format=rgba{sourceFilters}{maskInput}{preset}{colourFilters}{stackFilters}{maskMerge}{maskFilter}{rotation}{scaling}{opacity}{fades}[fg];" +
                 $"color=c=black:s={PreviewWidth}x{PreviewHeight}:r={PreviewFps}[bg];" +
                 $"[bg][fg]overlay=x=(W-w)/2+({x}):y=(H-h)/2+({y}):eval=frame:shortest=1,format=bgra[v]";
             info.ArgumentList.Add("-filter_complex");
@@ -453,14 +483,15 @@ internal static class FfmpegMediaService
 
     public static async Task<byte[]?> DecodeStillAsync(string path, double seconds,
         CancellationToken token, ClipEffects? effects = null,
-        PreviewDecodeMode mode = PreviewDecodeMode.Auto, bool exactSource = false)
+        PreviewDecodeMode mode = PreviewDecodeMode.Auto, bool exactSource = false,
+        SourceMediaSettings? sourceSettings = null)
     {
         if (mode == PreviewDecodeMode.Auto && CanUseD3D11(path))
         {
             try
             {
                 var pixels = await DecodeStillAttemptAsync(path, seconds, token,
-                    effects, VideoDecodeBackend.Direct3D11, exactSource);
+                    effects, VideoDecodeBackend.Direct3D11, exactSource, sourceSettings);
                 if (pixels is not null) return pixels;
             }
             catch (OperationCanceledException) { throw; }
@@ -471,15 +502,16 @@ internal static class FfmpegMediaService
             }
         }
         return await DecodeStillAttemptAsync(path, seconds, token,
-            effects, VideoDecodeBackend.Software, exactSource);
+            effects, VideoDecodeBackend.Software, exactSource, sourceSettings);
     }
 
     private static async Task<byte[]?> DecodeStillAttemptAsync(
         string path, double seconds, CancellationToken token,
-        ClipEffects? effects, VideoDecodeBackend backend, bool exactSource)
+        ClipEffects? effects, VideoDecodeBackend backend, bool exactSource,
+        SourceMediaSettings? sourceSettings)
     {
         using var process = StartVideo(path, seconds, 0, singleFrame: true,
-            effects: effects, backend: backend, exactSource: exactSource);
+            effects: effects, backend: backend, exactSource: exactSource, sourceSettings: sourceSettings);
         var stderr = ChildProcess.ReadTailAsync(process.StandardError, ChildProcess.ErrorTailChars);
         byte[]? pixels = new byte[FrameByteCount];
         try

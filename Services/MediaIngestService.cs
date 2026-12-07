@@ -360,7 +360,11 @@ internal static class MediaIngestService
             ColourInfo=probed.ColourInfo with
                 { Override=previous.ColourInfo.Override },
             BinId=previous.BinId,Tags=previous.Tags,Rating=previous.Rating,
-            Notes=previous.Notes
+            Notes=previous.Notes,
+            SourceSettings=previous.SourceSettings, Camera=previous.Camera,
+            // Transcoding/resampling can change the measured signal even when
+            // time ranges agree. Never reuse analysis by stable ID alone.
+            SourceGeneration=Guid.NewGuid().ToString("N")
         };
     }
 
@@ -374,10 +378,10 @@ internal static class MediaIngestService
             problem="Streams or dimensions aren't compatible with existing clips.";
             return false;
         }
-        var usedEnd=project.Sequences.SelectMany(s=>s.Clips)
-            .Where(c=>c.MediaId==old.Id)
-            .Select(c=>c.SourceRange().Maximum).DefaultIfEmpty(0).Max();
-        if(candidate.DurationSeconds+.025<usedEnd ||
+        var usedEnd=MediaLibraryService.RequiredSourceEnd(project,old);
+        if(!SourceMediaSettings.IsValid(old.SourceSettings,candidate.DurationSeconds,
+                candidate.HasVideo,candidate.HasAudio,candidate.AudioChannelLayout) ||
+           candidate.DurationSeconds+.025<usedEnd ||
            Math.Abs(candidate.DurationSeconds-old.DurationSeconds)>.3)
         {
             problem="Source duration/time ranges differ too much for a safe switch.";

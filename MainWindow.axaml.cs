@@ -34,6 +34,8 @@ public partial class MainWindow : Window
     private bool _allowClose;
     private bool _closeDialogActive;
     private long _revision;
+    // Document metadata has its own save generation; it must not evict rendered frames.
+    private long _documentRevision;
     private long _lastAutosavedRevision = -1;
     private readonly SemaphoreSlim _saveGate = new(1, 1);
     private readonly DispatcherTimer _autosaveTimer = new() { Interval = TimeSpan.FromSeconds(45) };
@@ -395,16 +397,36 @@ public partial class MainWindow : Window
 
     private void ProjectMediaChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        if (e.Action is NotifyCollectionChangedAction.Replace or NotifyCollectionChangedAction.Remove or NotifyCollectionChangedAction.Reset)
+        {
+            _dialogueAnalysisCancellation?.Cancel();
+            if (!_applyingSourceReplacement)
+            {
+                if (e.Action == NotifyCollectionChangedAction.Reset) _sourceHistory.Clear();
+                else if (e.OldItems is not null)
+                    foreach (var old in e.OldItems.OfType<MediaAsset>()) _sourceHistory.ForgetAsset(old.Id);
+            }
+        }
         RefreshMediaBin();
+        _sourceWindow?.RefreshMediaSources();
         Timeline.Refresh();
         _proxies.Queue(_project.Media);
         MarkDirty();
+    }
+
+    private void MarkDocumentDirty()
+    {
+        if (_loadingProject || _closing) return;
+        _documentRevision++;
+        _dirty = true;
+        UpdateProjectTitle();
     }
 
     private void MarkDirty()
     {
         if (_loadingProject || _closing) return;
         _revision++;
+        MarkDocumentDirty();
         CancelRenderCachePlanning();
         var activeSequence = _project.ActiveSequence;
         var normalizedRegions = ManualPrerenderRange.Normalize(activeSequence.PrerenderRegions,
@@ -426,8 +448,6 @@ public partial class MainWindow : Window
         var liveGpuUpdate = TryApplyGpuLiveEdit();
         if (!liveGpuUpdate)
             InvalidateGpuPlanForEdit();
-        _dirty = true;
-        UpdateProjectTitle();
         // Keep the background FFmpeg render cache from competing with the
         // native GPU while a compatible live edit is being played. Pausing
         // schedules the content-addressed refresh with the new fingerprint.
@@ -494,9 +514,9 @@ public partial class MainWindow : Window
                 WorkspaceGrid.ColumnDefinitions[0].Width.Value,
                 WorkspaceGrid.ColumnDefinitions[4].Width.Value);
             document.ProjectName = Path.GetFileNameWithoutExtension(path!);
-            var savedRevision = _revision;
+            var savedRevision = _documentRevision;
             await ProjectFileService.SaveAsync(document, path!);
-            if (_revision == savedRevision) _dirty = false;
+            if (_documentRevision == savedRevision) _dirty = false;
             _projectPath = path;
             _project.ProjectName = document.ProjectName;
             _lastAutosavedRevision = savedRevision;
@@ -647,8 +667,10 @@ public partial class MainWindow : Window
         _pendingEdit = null;
         _editHistory.Clear();
         _sequenceHistories.Clear();
+        _sourceHistory.Clear();
         _editHistory = new TimelineEditHistory();
         _clipClipboard = Array.Empty<TimelineClipState>();
+        _attributeClipboard = null;
         _loadingProject = true;
         try
         {
@@ -695,8 +717,9 @@ public partial class MainWindow : Window
         RefreshReviewWorkspace();
             _sourceWindow?.Refresh();
             _revision++;
+            _documentRevision++;
             _dirty = isRecovery;
-            _lastAutosavedRevision = isRecovery ? _revision : -1;
+            _lastAutosavedRevision = isRecovery ? _documentRevision : -1;
             UpdateProjectTitle();
             QueueStillPreview();
         }
@@ -738,7 +761,7 @@ public partial class MainWindow : Window
 
     private async Task AutosaveAsync()
     {
-        if (_closing || !_dirty || _revision == _lastAutosavedRevision) return;
+        if (_closing || !_dirty || _documentRevision == _lastAutosavedRevision) return;
         if (!_saveGate.Wait(0)) return;
         try
         {
@@ -746,7 +769,7 @@ public partial class MainWindow : Window
             var snapshot = ProjectFileService.Capture(_project, path, _swapped,
                 WorkspaceGrid.ColumnDefinitions[0].Width.Value,
                 WorkspaceGrid.ColumnDefinitions[4].Width.Value);
-            var version = _revision;
+            var version = _documentRevision;
             await ProjectFileService.SaveAsync(snapshot, path);
             _lastAutosavedRevision = version;
             RefreshRecoveryJournal();
@@ -795,13 +818,15 @@ public partial class MainWindow : Window
         if (string.IsNullOrWhiteSpace(path)) return;
         try
         {
+            var stamp = MediaSourceFileStamp.Capture(path);
             var probed = await FfmpegMediaService.ProbeAsync(path);
+            await MediaLibraryService.VerifyEquivalentRecordingAsync(original, probed, stamp);
+            if (!_project.Media.Contains(original) || !original.IsMissing || !stamp.Matches(probed.FilePath))
+                throw new InvalidOperationException("Source or destination changed during relink.");
             // Include every inactive sequence and multicam reference when
             // validating replacements; keep the original stable media ID,
             // bin, tags, rating and notes.
-            var longestUsed = _project.Sequences.SelectMany(s => s.Clips)
-                .Where(c => c.MediaId == original.Id)
-                .Select(c => c.SourceIn + c.Duration).DefaultIfEmpty(0).Max();
+            var longestUsed = MediaLibraryService.RequiredSourceEnd(_project, original);
             if (!MediaLibraryService.IsSuitableReplacement(original,
                     probed, longestUsed))
                 throw new InvalidDataException(
@@ -811,16 +836,28 @@ public partial class MainWindow : Window
                 string.Equals(asset.FilePath, path, StringComparison.OrdinalIgnoreCase)))
                 throw new InvalidDataException(
                     "This replacement file is already imported under another media ID.");
-            var index = _project.Media.IndexOf(original);
-            if (index < 0) return;
             var updated = MediaLibraryService.WithRelinkedFile(original, probed);
-            _project.Media[index] = updated;
-            _timelineMediaCache.Clear();
-            _stillCache.Clear();
-            Timeline.Refresh();
+            if (MediaSourceTransaction.Problem(_project, original, updated) is { } problem)
+                throw new InvalidOperationException(problem);
+            if (MediaSourceTransaction.RecordingChanged(original, updated) &&
+                _project.Sequences.SelectMany(s => s.Clips).Any(c => c.MediaId == original.Id &&
+                    SourceProcessingService.HasSampledAnalysis(c.DialogueCleanup)))
+            {
+                var answer = await AskAsync("Relink unverified recording",
+                    "This file has not been verified as the original recording. Relinking will clear sampled dialogue analysis and incompatible history.",
+                    "Relink", "Cancel");
+                if (answer != "Relink") return;
+                if (!_project.Media.Contains(original) || !original.IsMissing || !stamp.Matches(probed.FilePath) ||
+                    !MediaLibraryService.IsSuitableReplacement(original, probed,
+                        MediaLibraryService.RequiredSourceEnd(_project, original)))
+                    throw new InvalidOperationException("Source or destination changed before relink commit.");
+                updated = MediaLibraryService.WithRelinkedFile(original, probed);
+            }
+            var result = PublishMediaSourceSwitch(original, updated);
+            RefreshAfterMediaSourceSwitch();
             if (_mediaList is not null) _mediaList.SelectedItem = updated;
             QueueStillPreview();
-            SetStatus($"Relinked {original.Name} to {path}");
+            SetStatus($"Relinked {original.Name} to {path}." + SourceSwitchNotice(result.RemovedHistory, result.InvalidatedAudio));
         }
         catch (Exception ex)
         {

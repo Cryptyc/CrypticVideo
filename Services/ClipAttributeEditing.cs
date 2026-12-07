@@ -19,9 +19,9 @@ internal enum ClipAttributeKinds
     Transitions = 256
 }
 
-internal sealed record ClipAttributeSnapshot(string SourceName, TimelineClip Values)
+internal sealed record ClipAttributeSnapshot(string SourceName, TimelineClip Values, string? SourceGeneration = null)
 {
-    public static ClipAttributeSnapshot Capture(TimelineClip source)
+    public static ClipAttributeSnapshot Capture(TimelineClip source, MediaAsset? asset = null)
     {
         var copy = source.Copy(source.Start, source.Duration, source.SourceIn);
         // Record instances are immutable, but their automation collections
@@ -29,7 +29,25 @@ internal sealed record ClipAttributeSnapshot(string SourceName, TimelineClip Val
         copy.EffectStack.Clear();
         copy.EffectStack.AddRange(source.EffectStack.Select(effect =>
             effect with { AmountKeys = effect.AmountKeys?.ToArray() }));
-        return new ClipAttributeSnapshot(source.Name, copy);
+        return new ClipAttributeSnapshot(source.Name, copy, asset?.SourceGeneration);
+    }
+
+    public ClipAttributeSnapshot WithoutSourceAnalysis()
+    {
+        var copy = Values.Copy(Values.Start, Values.Duration, Values.SourceIn);
+        copy.DialogueCleanup = SourceProcessingService.ClearSampledAnalysis(copy.DialogueCleanup);
+        for (var i = 0; i < copy.Masks.Count; i++)
+            copy.Masks[i] = copy.Masks[i] with { Track = null, PolygonKeys = null };
+        return this with { Values = copy, SourceGeneration = null };
+    }
+
+    public ClipAttributeSnapshot ForTarget(MediaAsset? asset)
+    {
+        if (asset is null || asset.Id != Values.MediaId || SourceGeneration is null ||
+            SourceGeneration != asset.SourceGeneration) return WithoutSourceAnalysis();
+        var copy = Values.Copy(Values.Start, Values.Duration, Values.SourceIn);
+        copy.DialogueCleanup = SourceProcessingService.EffectiveCleanup(copy.DialogueCleanup, asset);
+        return this with { Values = copy };
     }
 }
 

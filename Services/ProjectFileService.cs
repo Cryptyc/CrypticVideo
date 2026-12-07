@@ -12,7 +12,8 @@ namespace CrypticVideo.Services;
 internal static partial class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 22;
+    public const int CurrentVersion = 23;
+    internal const long MaximumProjectBytes = 32L * 1024 * 1024;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -69,6 +70,7 @@ internal static partial class ProjectFileService
                 AudioChannelLayout = m.AudioChannelLayout,
                 RotationDegrees = m.RotationDegrees,
                 SourceTimecode = m.SourceTimecode,
+                SourceSettings = m.SourceSettings, Camera = m.Camera, SourceGeneration = m.SourceGeneration,
                 ColourInfo = m.ColourInfo,
                 BinId = m.BinId, Tags = m.Tags, Rating = m.Rating,
                 Notes = m.Notes, ContentSha256 = m.ContentSha256,
@@ -191,8 +193,16 @@ internal static partial class ProjectFileService
         var temporary = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            var json = JsonSerializer.Serialize(project, JsonOptions);
-            await AtomicFile.WriteFlushedAsync(temporary, json, token);
+            // Stream UTF-8 directly to the bounded staging file. Do not
+            // allocate a complete JSON string or byte array before the limit.
+            await using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write,
+                FileShare.None, 64 * 1024, FileOptions.Asynchronous))
+            {
+                using var bounded = new BoundedProjectWriteStream(file, MaximumProjectBytes);
+                await JsonSerializer.SerializeAsync(bounded, project, JsonOptions, token);
+                await bounded.FlushAsync(token);
+                file.Flush(flushToDisk: true);
+            }
             token.ThrowIfCancellationRequested();
             // Rotate only fully readable project snapshots. A failed save
             // never changes the previous target, nor its recovery versions.
@@ -222,7 +232,7 @@ internal static partial class ProjectFileService
     {
         var info = new FileInfo(path);
         if (!info.Exists) throw new FileNotFoundException("The project file was not found.", path);
-        if (info.Length > 32 * 1024 * 1024)
+        if (info.Length > MaximumProjectBytes)
             throw new InvalidDataException("Project file is unexpectedly large (maximum 32 MB).");
 
         var json = await File.ReadAllTextAsync(path, token);
@@ -287,6 +297,8 @@ internal static partial class ProjectFileService
                 AudioChannelLayout = item.AudioChannelLayout ?? "",
                 RotationDegrees = item.RotationDegrees,
                 SourceTimecode = item.SourceTimecode ?? "",
+                SourceSettings = item.SourceSettings ?? new(), Camera = item.Camera ?? new(),
+                SourceGeneration = item.SourceGeneration ?? "",
                 ColourInfo = item.ColourInfo ?? new MediaColourInfo(),
                 BinId = item.BinId ?? "", Tags = item.Tags ?? "",
                 Rating = item.Rating, Notes = item.Notes ?? "",
@@ -475,6 +487,9 @@ internal sealed class MediaEntry
     public string AudioChannelLayout { get; set; } = "";
     public int RotationDegrees { get; set; }
     public string SourceTimecode { get; set; } = "";
+    public SourceMediaSettings? SourceSettings { get; set; } = new();
+    public string? SourceGeneration { get; set; } = "";
+    public CameraMetadata? Camera { get; set; } = new();
     public MediaColourInfo? ColourInfo { get; set; } = new();
     public string BinId { get; set; } = "";
     public string Tags { get; set; } = "";
