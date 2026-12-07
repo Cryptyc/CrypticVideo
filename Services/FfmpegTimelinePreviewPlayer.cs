@@ -98,7 +98,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         {
             if (!double.IsFinite(end) || end <= start || end > sequence.DurationSeconds + 1e-7)
                 throw new ArgumentOutOfRangeException(nameof(endAt));
-            sequence = sequence with { DurationSeconds = Math.Min(end, sequence.DurationSeconds) };
+            endAt = Math.Min(end, sequence.DurationSeconds);
         }
         Interlocked.Exchange(ref _slowPreviewWindows, 0);
         var cancellation = new CancellationTokenSource();
@@ -117,7 +117,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             try
             {
                 await PlayContinuouslyAsync(sequence, start, mode,
-                    generation, gpuFirst, cancellation.Token);
+                    generation, gpuFirst, cancellation.Token, endAt);
             }
             finally
             {

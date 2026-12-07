@@ -2337,6 +2337,13 @@ public partial class MainWindow : Window
     private void OnPlaybackFailure(int generation, string error)
     {
         if (_closing || generation != _activePlaybackGeneration) return;
+        if (_professionalTrimPlaybackEnd.HasValue && _professionalTrimLoopFailed is { } loopFailed)
+        {
+            loopFailed(error);
+            SetViewerPreviewFeedback("Trim loop failed · see status bar");
+            SetStatus(error);
+            return;
+        }
         if (error.StartsWith("Audio preview:", StringComparison.Ordinal))
         {
             SetStatus(error);

@@ -18,6 +18,7 @@ public partial class MainWindow
 {
     private Action<int, double>? _professionalTrimLoopEnded;
     private Action<int, int>? _professionalTrimLoopStarted;
+    private Action<string>? _professionalTrimLoopFailed;
     private double? _professionalTrimPlaybackEnd;
 
     private void ChangeProfessionalTrackPolicy(int track, bool? target = null, bool? sync = null)
@@ -179,6 +180,7 @@ public partial class MainWindow
         {
             if (closed || !gate.Wait(0)) return;
             try { await Task.Run(decoder.ReleaseIdlePipes); }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Trim decoder idle cleanup", ex); }
             finally { gate.Release(); }
         };
         decoderIdle.Start();
@@ -197,6 +199,8 @@ public partial class MainWindow
             timer.Stop();
             _professionalTrimLoopEnded = null;
             _professionalTrimLoopStarted = null;
+            _professionalTrimLoopFailed = null;
+            naturalEnd = false;
             _professionalTrimPlaybackEnd = null;
             loop.Content = "Loop cut in program viewer";
             if (pause && Valid()) PausePlayback();
@@ -226,6 +230,7 @@ public partial class MainWindow
                 loopStartSerial = serial;
                 progressWatch.Restart();
             };
+            _professionalTrimLoopFailed = error => StopLoop("Loop stopped: " + error);
             _professionalTrimLoopEnded = (generation, end) =>
             {
                 if (looping && Valid() && _gpuQualityStartSerial == loopStartSerial &&
@@ -348,6 +353,7 @@ public partial class MainWindow
         {
             await gate.WaitAsync();
             try { await Task.Run(decoder.Dispose); }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Trim decoder disposal", ex); }
             finally { gate.Release(); }
         }
 
