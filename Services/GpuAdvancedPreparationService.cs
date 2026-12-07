@@ -18,9 +18,12 @@ namespace CrypticVideo.Services;
 /// </summary>
 internal static class GpuAdvancedPreparationService
 {
-    private const int Width = 960;
-    private const int Height = 540;
-    private const int BitrateKbps = 20000;
+    private const int DefaultWidth = 960;
+    private const int DefaultHeight = 540;
+    private const int DefaultBitrateKbps = 20000;
+    private const int MonitorWidth = 1920;
+    private const int MonitorHeight = 1080;
+    private const int MonitorBitrateKbps = 35000;
     public const double MaximumPreviewSeconds = 300; // 5 minutes, bounded output
     private const long MaxCacheBytes = 2L * 1024 * 1024 * 1024;
     private static readonly SemaphoreSlim Gate = new(1, 1);
@@ -34,7 +37,7 @@ internal static class GpuAdvancedPreparationService
 
     public static async Task<Prepared> PrepareAsync(
         RenderSequence source, IProgress<RenderProgress>? progress,
-        CancellationToken cancellation)
+        CancellationToken cancellation, bool highQualityMonitor = false)
     {
         if (!OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException(
@@ -48,12 +51,16 @@ internal static class GpuAdvancedPreparationService
             throw new NotSupportedException(
                 "The native prepared preview currently supports 16:9 timelines.");
 
+        var width = highQualityMonitor ? MonitorWidth : DefaultWidth;
+        var height = highQualityMonitor ? MonitorHeight : DefaultHeight;
+        var bitrate = highQualityMonitor ? MonitorBitrateKbps :
+            DefaultBitrateKbps;
         await Gate.WaitAsync(cancellation);
         try
         {
             cancellation.ThrowIfCancellationRequested();
             Directory.CreateDirectory(CacheDirectory);
-            var fingerprint = HashSnapshot(source);
+            var fingerprint = HashSnapshot(source, width, height, bitrate);
             var output = Path.Combine(CacheDirectory, fingerprint + ".mp4");
             var cached = File.Exists(output) &&
                 new FileInfo(output).Length >= 1024;
@@ -68,7 +75,7 @@ internal static class GpuAdvancedPreparationService
                 // It also respects nested groups and all effect/graphics
                 // operations. Export is transactional and cancellation aware.
                 var settings = new ExportSettings(output, "libx264",
-                    Width, Height, BitrateKbps,
+                    width, height, bitrate,
                     Codec: ExportVideoCodec.H264,
                     Mode: ExportEncoderMode.SoftwareOnly,
                     OutputColour: VideoColourSpace.Rec709,
@@ -82,13 +89,13 @@ internal static class GpuAdvancedPreparationService
             }
             cancellation.ThrowIfCancellationRequested();
             PruneCache(output);
-            return FromFile(source, output, cached);
+            return FromFile(source, output, cached, width, height);
         }
         finally { Gate.Release(); }
     }
 
     private static Prepared FromFile(RenderSequence original,
-        string path, bool hit)
+        string path, bool hit, int width, int height)
     {
         var clip = new RenderClip(
             "GPU advanced full-fidelity prepared sequence", path, 2,
@@ -108,8 +115,8 @@ internal static class GpuAdvancedPreparationService
             {
                 FilePath = path,
                 HasVideo = true,
-                Width = Width,
-                Height = Height,
+                Width = width,
+                Height = height,
                 VideoCodec = "h264",
                 PixelFormat = "yuv420p",
                 DurationSeconds = original.DurationSeconds,
@@ -120,7 +127,8 @@ internal static class GpuAdvancedPreparationService
         return new Prepared(sequence, media, path, hit);
     }
 
-    private static string HashSnapshot(RenderSequence sequence)
+    private static string HashSnapshot(RenderSequence sequence,
+        int width, int height, int bitrate)
     {
         var sources = TimelineNestedGraph.LeafInputs(sequence)
             .Where(c => c.SourcePath.Length > 0)
@@ -136,8 +144,8 @@ internal static class GpuAdvancedPreparationService
             }).ToArray();
         var json = JsonSerializer.Serialize(new
         {
-            CacheFormat = "gpu-advanced-phase5-v1",
-            Resolution = "960x540 SDR Rec709 H264 20Mbps",
+            CacheFormat = "gpu-advanced-hdr-monitor-v2",
+            Resolution = $"{width}x{height} SDR Rec709 H264 {bitrate}kbps",
             Source = sequence,
             Files = sources
         }, new JsonSerializerOptions { MaxDepth = 256 });
