@@ -495,7 +495,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                         System.Buffers.ArrayPool<byte>.Shared.Return(pixels);
                 }
             }
-            if (pausedEarly) return decoded > 0;
+            if (pausedEarly) return true; // Deliberate idle expiry, not cache corruption.
             await process.WaitForExitAsync(token);
             if (process.ExitCode != 0 || decoded != count)
                 throw new InvalidOperationException(
