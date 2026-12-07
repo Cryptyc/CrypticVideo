@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Avalonia.Threading;
+using CrypticVideo.Models;
 using CrypticVideo.Services;
 
 namespace CrypticVideo;
@@ -13,21 +14,44 @@ public partial class MainWindow
     private int _rapidCacheSeekCount;
     private readonly PreviewRenderPressure _cachePlaybackPressure = new();
     private double _cacheLastSeekSeconds = double.NaN;
-    private int _cacheSeekDirection = 1;
+    private readonly PreviewNavigationPredictor _cacheNavigation = new();
+    private EditorProject? _cacheNavigationProject;
+    private string? _cacheNavigationSequenceId;
+    private SequenceFrameRate? _cacheNavigationFrameRate;
     private int _cacheLastPresented = 0;
     private int _cacheLastDropped = 0;
+
+    private void EnsureCachePredictionSequence()
+    {
+        var rate = _project.SequenceSettings.FrameRate;
+        if (ReferenceEquals(_cacheNavigationProject, _project) &&
+            string.Equals(_cacheNavigationSequenceId,
+                _project.ActiveSequenceId, StringComparison.Ordinal) &&
+            Equals(_cacheNavigationFrameRate, rate)) return;
+        _cacheNavigationProject = _project;
+        _cacheNavigationSequenceId = _project.ActiveSequenceId;
+        _cacheNavigationFrameRate = rate;
+        _cacheNavigation.Reset();
+        _lastCachePlaybackTile = -1;
+        _cacheLastSeekSeconds = double.NaN;
+        _rapidCacheSeekCount = 0;
+        _lastCacheGestureTicks = 0;
+    }
 
     /// <summary>Foreground responsiveness outranks cache generation.
     /// Cursor direction is sampled on the UI thread before the preview
     /// debounce, not inferred from a possibly obsolete background plan.</summary>
     private void NoteCacheSeek(double seconds)
     {
+        EnsureCachePredictionSequence();
+        _cacheNavigation.ObserveFrame(PreviewFrameConsistency.FrameAt(
+            seconds, _project.SequenceSettings.FrameRate),
+            Stopwatch.GetTimestamp());
         var moved = double.IsFinite(_cacheLastSeekSeconds) &&
             Math.Abs(seconds - _cacheLastSeekSeconds) >
                 0.4 / Math.Max(1, _project.FrameRate);
         if (moved)
         {
-            _cacheSeekDirection = seconds > _cacheLastSeekSeconds ? 1 : -1;
             var now = Stopwatch.GetTimestamp();
             _rapidCacheSeekCount = _lastCacheGestureTicks != 0 &&
                 Stopwatch.GetElapsedTime(_lastCacheGestureTicks, now) <
@@ -57,6 +81,17 @@ public partial class MainWindow
         _renderCache.SetPlaybackPressure(false);
     }
 
+    /// <summary>Rebase interval-based load feedback when the live GPU
+    /// effect graph changes. Keep cumulative presented/dropped baselines:
+    /// the audio-clock generation continues, so zeroing them would
+    /// re-count its entire past as one new bad interval.</summary>
+    private void ResetCachePressureForLiveGraphEdit()
+    {
+        _cachePlaybackPressure.Reset();
+        _renderCache.SetPlaybackPressure(false);
+        _gpuCompositeSurface?.ObservePlaybackPressure(0);
+    }
+
     private void UpdateCachePlaybackPressure(PreviewPlaybackTelemetry sample)
     {
         var presented = Math.Max(0, sample.Presented - _cacheLastPresented);
@@ -69,9 +104,12 @@ public partial class MainWindow
         var throttle = _cachePlaybackPressure.Observe(
             presented, dropped, sample.MaximumLatenessMs);
         _renderCache.SetPlaybackPressure(throttle);
+        // This hysteretic signal is derived from the CURRENT playback
+        // intervals. The player's cumulative slow-window history may
+        // represent an earlier effect graph, so never reintroduce stale
+        // load immediately after a live GPU plan swap.
         _gpuCompositeSurface?.ObservePlaybackPressure(
-            Math.Max(_compositePlayer.SlowPreviewWindows,
-                _cachePlaybackPressure.SlowWindows));
+            _cachePlaybackPressure.SlowWindows);
         RendererProfiler.Observe("Cache throttle due to preview pressure",
             throttle ? 1 : 0);
     }
@@ -116,9 +154,15 @@ public partial class MainWindow
                 // project never blocks pointer drags or the playhead.
                 var snapshot = CapturePreviewSequence();
                 var playhead = _project.PlayheadSeconds;
-                var hints = new PreviewSchedulingPolicy.CacheHints(
-                    _cacheSeekDirection, _playingRequested,
-                    AdaptivePreviewPolicy.HighMemoryPressure());
+                EnsureCachePredictionSequence();
+                var tiles = Math.Max(1, (int)Math.Ceiling(
+                    snapshot.DurationSeconds * snapshot.FramesPerSecond /
+                        BackgroundPreviewCache.SegmentFrames));
+                var hints = _cacheNavigation.Hints(
+                    _playingRequested,
+                    AdaptivePreviewPolicy.HighMemoryPressure(), tiles,
+                    framesPerSecond: snapshot.FramesPerSecond,
+                    tileRenderSeconds: _renderCache.EstimatedTileRenderSeconds);
                 CancellationTokenSource cancellation;
                 long generation;
                 // The completion of an older snapshot must not resume the
@@ -203,7 +247,9 @@ public partial class MainWindow
         var frame = PreviewFrameConsistency.FrameAt(
             seconds, _project.SequenceSettings.FrameRate);
         var tile = frame / BackgroundPreviewCache.SegmentFrames;
-        _cacheSeekDirection = 1;
+        EnsureCachePredictionSequence();
+        _cacheNavigation.ObserveFrame(frame, Stopwatch.GetTimestamp(),
+            playback: true);
         if (tile == _lastCachePlaybackTile) return;
         _lastCachePlaybackTile = tile;
         RequestRenderCacheSchedule();

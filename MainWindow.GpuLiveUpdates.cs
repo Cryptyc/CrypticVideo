@@ -99,6 +99,10 @@ public partial class MainWindow
             _stillCache.Clear();
             if (_playingRequested)
             {
+                // A live parameter swap is a new cost model but NOT a
+                // new audio generation. Rebase pressure without resetting
+                // cumulative transport counters or restarting playback.
+                ResetCachePressureForLiveGraphEdit();
                 // Updating this revision alongside the atomic surface swap
                 // lets the CURRENT audio-master generation continue to
                 // deliver frame deadlines. A render already in flight still

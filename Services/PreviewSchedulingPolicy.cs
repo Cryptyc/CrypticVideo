@@ -12,7 +12,9 @@ internal static class PreviewSchedulingPolicy
 {
     internal readonly record struct CacheHints(
         int Direction = 1, bool Playing = false,
-        bool HighMemoryPressure = false);
+        bool HighMemoryPressure = false,
+        int PredictedTile = -1, double PredictionConfidence = 0,
+        int RevisitTile = -1);
 
     /// <summary>Priority-ordered lossless FFV1 segments. Playing prefers
     /// future tiles, stationary editing keeps both neighbours, reverse
@@ -28,16 +30,39 @@ internal static class PreviewSchedulingPolicy
         var behind = hints.HighMemoryPressure ? 1 :
             hints.Playing ? 1 : 3;
         var result = new List<int> { center };
+        // Prediction only REORDERS the existing budget: current always
+        // wins, low-confidence guesses never create extra FFmpeg jobs,
+        // and memory pressure disables speculative long-distance hints.
+        var budget = 1 + ahead + behind;
+        void TryAdd(int index)
+        {
+            if (index >= 0 && index < segmentCount &&
+                !result.Contains(index) && result.Count < budget)
+                result.Add(index);
+        }
+
+        if (!hints.HighMemoryPressure &&
+            hints.PredictionConfidence >= .65 &&
+            hints.PredictedTile >= 0 &&
+            Math.Abs((long)hints.PredictedTile - center) <= 6)
+            TryAdd(hints.PredictedTile);
+        // CacheHints is a record struct. Callers using default(CacheHints)
+        // have RevisitTile == 0 even though the constructor default is -1.
+        // Require observed navigation confidence before promoting a revisit.
+        if (!hints.Playing && !hints.HighMemoryPressure &&
+            hints.PredictionConfidence > 0 &&
+            hints.RevisitTile >= 0 &&
+            Math.Abs((long)hints.RevisitTile - center) <= 3)
+            TryAdd(hints.RevisitTile);
+
         for (var step = 1; step <= Math.Max(ahead, behind); step++)
         {
             var primary = center + (forward ? step : -step);
             var secondary = center - (forward ? step : -step);
             var mainBudget = ahead;
             var otherBudget = behind;
-            if (step <= mainBudget && primary >= 0 && primary < segmentCount)
-                result.Add(primary);
-            if (step <= otherBudget && secondary >= 0 && secondary < segmentCount)
-                result.Add(secondary);
+            if (step <= mainBudget) TryAdd(primary);
+            if (step <= otherBudget) TryAdd(secondary);
         }
         return result;
     }

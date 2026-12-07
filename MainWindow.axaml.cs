@@ -2225,10 +2225,14 @@ public partial class MainWindow : Window
         var quality = _previewResolutionMode == PreviewResolutionMode.Adaptive &&
             _compositePlayer.SlowPreviewWindows >= 2
             ? "Auto→Fast" : _previewResolutionMode.ToString();
+        var nativeWorkload = _gpuCompositeSurface?.EstimatedNativeRenderWallMs ?? 0;
+        var nativeWorkloadLabel = nativeWorkload > 0
+            ? $" • native wall {nativeWorkload:0.0} ms" : "";
         _viewerDetail.Text = _activeGpuFirstPlayback
             ? $"{_previewBackendLabel} • {_gpuCompositeSurface?.OutputSize.Width}×" +
               $"{_gpuCompositeSurface?.OutputSize.Height} • dropped {sample.Dropped}/{observed} " +
-              $"({percentage:0.0}%) • late {sample.MaximumLatenessMs:0} ms" 
+              $"({percentage:0.0}%) • late {sample.MaximumLatenessMs:0} ms" +
+              nativeWorkloadLabel 
             : $"{_previewBackendLabel} • {quality} • dropped " +
               $"{sample.Dropped}/{observed} ({percentage:0.0}%) • " +
               $"late {sample.MaximumLatenessMs:0} ms • stills {cacheMiB:0} MiB";

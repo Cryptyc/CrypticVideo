@@ -34,6 +34,151 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("predictive cache recognizes repeated jumps without expanding tile budgets", () =>
+{
+    var predictor = new PreviewNavigationPredictor();
+    var ticks = Stopwatch.GetTimestamp();
+    var interval = Stopwatch.Frequency / 10; // Deterministic 100 ms gestures
+    predictor.ObserveFrame(0, ticks);
+    predictor.ObserveFrame(180, ticks + interval);
+    predictor.ObserveFrame(360, ticks + interval * 2);
+    var hints = predictor.Hints(playing: false,
+        highMemoryPressure: false, segmentCount: 30);
+    Expect(hints.Direction == 1 && hints.PredictedTile == 3 &&
+        hints.PredictionConfidence >= .65,
+        "repeat forward jumps did not predict the next tile");
+    var predicted = PreviewSchedulingPolicy.CachePriority(2, 30, hints);
+    Expect(predicted[0] == 2 && predicted[1] == 3 &&
+        predicted.Count <= 7 && predicted.Distinct().Count() == predicted.Count,
+        "cache prediction displaced current tile, duplicated work or exceeded budget");
+
+    // A regular 3-tile jump should be prioritised over the usual
+    // immediately adjacent tile, without ever jumping beyond bounds.
+    predictor.Reset();
+    predictor.ObserveFrame(0, ticks);
+    predictor.ObserveFrame(540, ticks + interval);
+    predictor.ObserveFrame(1080, ticks + interval * 2);
+    var jump = predictor.Hints(playing: false,
+        highMemoryPressure: false, segmentCount: 20);
+    var priority = PreviewSchedulingPolicy.CachePriority(6, 20, jump);
+    Expect(jump.PredictedTile == 9 && priority[0] == 6 &&
+        priority[1] == 9, "repeat long-range jumps were not promoted");
+
+    var limited = PreviewSchedulingPolicy.CachePriority(6, 20,
+        jump with { HighMemoryPressure = true });
+    Expect(limited.Count <= 3 && limited[0] == 6 &&
+        !limited.Contains(9),
+        "prediction ignored memory pressure and scheduled speculative long seek");
+
+    predictor.ObserveFrame(540, ticks + interval * 3);
+    var back = predictor.Hints(playing: false,
+        highMemoryPressure: false, segmentCount: 20,
+        nowTicks: ticks + interval * 3);
+    Expect(back.Direction == -1 && back.RevisitTile == 6,
+        "confirmed A→B→A round-trip did not promote the other region");
+    var old = predictor.Hints(false, false, 20,
+        nowTicks: ticks + Stopwatch.Frequency * 12);
+    Expect(old.PredictedTile == -1 && old.RevisitTile == -1 &&
+        old.PredictionConfidence == 0,
+        "predictive confidence remained active after a long editing pause");
+
+    var oneWay = new PreviewNavigationPredictor();
+    oneWay.ObserveFrame(0, ticks);
+    oneWay.ObserveFrame(540, ticks + interval);
+    var crossing = oneWay.Hints(false, false, 20,
+        nowTicks: ticks + interval);
+    Expect(crossing.RevisitTile == -1,
+        "ordinary one-way tile crossing was misclassified as A/B navigation");
+    var oneWayOrder = PreviewSchedulingPolicy.CachePriority(3, 20, crossing);
+    Expect(oneWayOrder[0] == 3 && oneWayOrder[1] == 4,
+        "one-way editing promoted a tile behind the playhead");
+
+    var playing = new PreviewNavigationPredictor();
+    playing.ObserveFrame(0, ticks, playback: true);
+    playing.ObserveFrame(3, ticks + interval, playback: true);
+    playing.ObserveFrame(6, ticks + interval * 2, playback: true);
+    var predictivePlayback = playing.Hints(true, false, 30,
+        framesPerSecond: 30, tileRenderSeconds: 14,
+        nowTicks: ticks + interval * 2);
+    Expect(predictivePlayback.PredictedTile == 4 &&
+        predictivePlayback.PredictionConfidence >= .65,
+        "playback predictor stayed within current tile despite slow FFV1 renders");
+    var playbackOrder = PreviewSchedulingPolicy.CachePriority(0, 30,
+        predictivePlayback);
+    Expect(playbackOrder[0] == 0 && playbackOrder[1] == 4 &&
+        playbackOrder.Count <= 7,
+        "tile-level playback prediction exceeded render budget or lost current tile");
+    predictor.Reset();
+    var reset = predictor.Hints(false, false, 20);
+    Expect(reset.PredictedTile == -1 && reset.RevisitTile == -1,
+        "project change reused stale prediction from a previous timeline");
+    var defaults = PreviewSchedulingPolicy.CachePriority(2, 20, default);
+    Expect(defaults[0] == 2 && defaults[1] == 3,
+        "default CacheHints fabricated a revisit to tile zero");
+});
+
+Check("native GPU workload predicts render pressure without quality flapping", () =>
+{
+    var workload = new GpuPreviewWorkloadBudget();
+    Expect(workload.SampleCount == 0 && workload.SlowWindows == 0,
+        "new native workload estimator inherited stale render cost");
+    workload.ObserveRender(double.NaN, 30);
+    workload.ObserveRender(-1, 30);
+    Expect(workload.SampleCount == 0, "invalid GPU timings changed the budget");
+    workload.ObserveRender(52, 30);
+    Expect(workload.SlowWindows == 0,
+        "one slow native frame downgraded adaptive quality prematurely");
+    workload.ObserveRender(50, 30);
+    Expect(workload.SlowWindows > 0 &&
+        GpuPreviewWorkloadBudget.EffectiveSlowWindows(0, workload.SlowWindows) > 0,
+        "consecutive 50ms compositor frames did not detect 30fps pressure");
+    for (var i = 0; i < 30; i++) workload.ObserveRender(8, 30);
+    Expect(workload.SlowWindows == 0,
+        "sustained healthy render durations did not restore adaptive headroom");
+    workload.ObserveBusy();
+    workload.ObserveBusy();
+    Expect(workload.SlowWindows > 0,
+        "native busy responses did not register workload pressure");
+    Expect(GpuPreviewWorkloadBudget.EffectiveSlowWindows(3, 1) == 3,
+        "native cost predictor could override the worse audio transport pressure");
+    workload.Reset();
+    Expect(workload.EstimatedRenderMs == 0 && workload.SlowWindows == 0 &&
+        workload.SampleCount == 0, "a new source plan retained old workload");
+});
+
+Check("paired predictive cache trace benchmark stays bounded and reports regressions", () =>
+{
+    var report = CrypticVideo.Tests.PreviewPredictionBenchmark.Run();
+    Expect(report.CacheComparisons.Count == 6 &&
+        report.GpuWorkloadCases.Count == 4,
+        "paired cache trace benchmark dropped a scenario");
+    foreach (var group in report.CacheComparisons.GroupBy(x => x.Scenario))
+    {
+        var baseline = group.Single(x => x.Scheduler == "PR116 directional");
+        var predictive = group.Single(x => x.Scheduler == "PR117 predictive");
+        Expect(baseline.Requests == predictive.Requests &&
+            baseline.CacheHits + baseline.CacheMisses == baseline.Requests &&
+            predictive.CacheHits + predictive.CacheMisses == predictive.Requests &&
+            baseline.MaximumPlannedJobs <= 7 &&
+            predictive.MaximumPlannedJobs <= 7,
+            "predictor changed trace timing or exceeded one-worker cache capacity");
+    }
+    Expect(report.CacheComparisons.Any(x =>
+        x.Scheduler == "PR117 predictive" && x.CompletedTiles > 0),
+        "predictive planner completed no simulated FFV1 tiles");
+    var improved = report.CacheComparisons
+        .GroupBy(x => x.Scenario)
+        .Any(group =>
+            group.Single(x => x.Scheduler == "PR117 predictive").CacheHits >
+            group.Single(x => x.Scheduler == "PR116 directional").CacheHits);
+    Expect(improved,
+        "predictive cache never improved modeled hit rate on repeat-jump or A/B traces");
+    Expect(report.GpuWorkloadCases.All(x =>
+        x.ModeledPresentedFrames + x.ModeledDroppedDeadlines ==
+            x.AudioDeadlineRequests),
+        "GPU cost model lost deadlines without recording a drop");
+});
+
 Check("smart preview cache prioritizes current tile and scrub direction", () =>
 {
     var forward = PreviewSchedulingPolicy.CachePriority(
@@ -1713,6 +1858,32 @@ if (args.Length > 0 && args[0] == "--scrub-smoke")
         Console.Error.WriteLine("FAIL real FFmpeg decoder reuse: " + ex);
         Environment.ExitCode = 1;
     }
+}
+
+// Opt-in *modeled* PR116/PR117 paired navigation trace comparison.
+// This is explicitly a deterministic scheduler replay, NOT a measured
+// FFmpeg/D3D11 throughput result. The real -CacheWorker test and hardware
+// playback checks are separate.
+// Usage: --cache-prediction-bench <report.json>
+if (args.Length > 0 && args[0] == "--cache-prediction-bench")
+{
+    if (args.Length != 2)
+    {
+        Console.Error.WriteLine(
+            "Usage: --cache-prediction-bench <report.json>");
+        Environment.ExitCode = 2;
+        return;
+    }
+    var report = CrypticVideo.Tests.PreviewPredictionBenchmark.Run();
+    var output = Path.GetFullPath(args[1]);
+    Directory.CreateDirectory(Path.GetDirectoryName(output)!);
+    await File.WriteAllTextAsync(output, JsonSerializer.Serialize(report,
+        new JsonSerializerOptions { WriteIndented = true }));
+    foreach (var line in report.CacheComparisons)
+        Console.WriteLine(
+            $"{line.Scenario}: {line.Scheduler} hits={line.CacheHits}/{line.Requests}" +
+            $" cancelled={line.RenderCancels} modeled-cold-wait={line.EstimatedColdWaitSeconds:0.0}s");
+    Console.WriteLine("Deterministic trace comparison (modeled, not hardware): " + output);
 }
 
 // Optional real FFV1 cache-worker integration (never executed in CI).

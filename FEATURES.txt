@@ -2,6 +2,29 @@
 
 This file contains the detailed feature descriptions, editing workflows, implementation notes, and manual regression checklists previously kept in README.md. For building and running the editor, see README.md.
 
+## Predictive Preview Cache and GPU Workload Management — Follow-on
+
+Extends the previous direction-aware lossless FFV1 cache scheduler with
+bounded in-memory navigation history. Repeated jumps and *confirmed*
+A→B→A round trips can promote likely next cache tiles without increasing
+the FFmpeg worker or memory budget. Confidence expires after inactivity;
+project, sequence and timebase changes reset prediction. During playback
+the predictor advances by cache tiles using measured completed FFV1
+render duration rather than extrapolating a few frames.
+
+The GPU-first compositor observes native D3D11VA/HLSL wall-time cost
+and applies hysteretic frame-budget pressure only at safe quality
+transitions. New GPU plans reset old transport pressure; compatible
+live effect edits rebase the cost estimator without restarting audio
+or training from in-flight old-plan frames. No mid-playback texture
+resizing, additional GPU frame queues or CPU pixel readbacks.
+
+See `docs/PREDICTIVE_PREVIEW_CACHE_GPU_WORKLOAD.md` for the opt-in
+`-PredictiveBenchmark` paired PR116-vs-PR117 trace comparison, including
+modeled hits, cancellations, cold waits and GPU frame budget, and for
+separate Windows hardware validation steps. No changes to final export,
+project serialization, native ABI or CI/build workflows.
+
 ## Smarter Preview Caching and GPU Scheduling — Preview PR 5
 
 Cache generation follows the playhead and scrub direction, prioritising
