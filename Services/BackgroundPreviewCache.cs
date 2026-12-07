@@ -54,11 +54,18 @@ internal sealed class BackgroundPreviewCache : IDisposable
     private int _limitMb;
     private bool _disposed;
 
+    // Optional, internal test seam. The real FFmpeg job still runs when
+    // this delegate returns, and cancellation is the real worker token.
+    // Enables deterministic cancellation tests without racing process
+    // startup on an unusually fast Windows machine.
+    internal Func<Segment, CancellationToken, Task>? BeforeRenderAsync { get; set; }
+
     public event Action? Changed;
 
-    public BackgroundPreviewCache(bool enabled = true, int limitMb = 2048)
+    public BackgroundPreviewCache(bool enabled = true, int limitMb = 2048,
+        string? folder = null)
     {
-        _folder = Path.Combine(
+        _folder = folder ?? Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "CrypticVideo", "render-cache");
         _limitMb = Math.Clamp(limitMb, 256, 16384);
@@ -477,6 +484,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
         ChildProcess? child = null;
         try
         {
+            if (BeforeRenderAsync is { } before)
+                await before(segment, token);
+            token.ThrowIfCancellationRequested();
             script = Path.Combine(Path.GetTempPath(),
                 "crypticvideo-cache-" + Guid.NewGuid().ToString("N") + ".txt");
             await File.WriteAllTextAsync(script, segment.Graph, token);
