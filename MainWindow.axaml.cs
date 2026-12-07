@@ -93,6 +93,7 @@ public partial class MainWindow : Window
     private int _previousScrubFrame = -1;
     private long _previousScrubRevision = -1;
     private int _previousScrubProxyRevision = -1;
+    private string? _previousScrubSequenceId;
     private int _lastPlaybackUiFrame = -1;
     private int _activePlaybackGeneration = -1;
     // A playback generation renders an immutable clip/effect graph. Its
@@ -2363,11 +2364,13 @@ public partial class MainWindow : Window
                 _project.SequenceSettings.FrameRate);
             var proxyRevision = _proxies.Revision;
             var previousScrubFrame = _previousScrubRevision == revision &&
-                _previousScrubProxyRevision == proxyRevision
+                _previousScrubProxyRevision == proxyRevision &&
+                _previousScrubSequenceId == _project.ActiveSequenceId
                 ? _previousScrubFrame : -1;
             _previousScrubFrame = frame;
             _previousScrubRevision = revision;
             _previousScrubProxyRevision = proxyRevision;
+            _previousScrubSequenceId = _project.ActiveSequenceId;
             ScheduleHighFidelityStill(frame, frameTime, revision);
             var covered = _seekBurstActive &&
                 _seekCancellation is { IsCancellationRequested: false } &&
@@ -2381,14 +2384,14 @@ public partial class MainWindow : Window
                 // A cached backward frame can be displayed instantly even
                 // while the forward decoder stays hot. If the cursor moves
                 // ahead again, the session resumes from the same process.
-                if (covered)
-                    _scrubDecoderSession?.TryRetarget(frame);
-                else
+                if (!covered ||
+                    _scrubDecoderSession?.TryRetarget(frame) != true)
                 {
                     _scrubDecoderSession?.Complete();
                     _seekCancellation?.Cancel();
                 }
                 DisplayFrame(new PreviewFrame(-1, cached, frameTime));
+                _scrubDecoderSession?.MarkPresented(frame);
                 return;
             }
 
@@ -2486,8 +2489,12 @@ public partial class MainWindow : Window
                         var requested = PreviewFrameConsistency.FrameAt(
                             _project.PlayheadSeconds, _project.SequenceSettings.FrameRate);
                         if (!_playingRequested && requested == frameNumber)
+                        {
                             DisplayFrame(new PreviewFrame(-1, pixels,
-                                frameNumber / (double)_project.FrameRate));
+                                SequenceTimecode.SecondsAt(frameNumber,
+                                    _project.SequenceSettings.FrameRate)));
+                            session.MarkPresented(frameNumber);
+                        }
                     }).GetTask();
                 }, token, _renderCache, _previewResolutionMode,
                 session.BeforeReadAsync, session.ShouldRetain), token);
