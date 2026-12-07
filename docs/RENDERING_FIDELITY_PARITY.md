@@ -1,170 +1,177 @@
-# Preview PR 3 — Rendering Fidelity and Parity Validation
+# Preview PR 3 — Rendering fidelity and parity validation
 
-## Purpose and scope
+## What this tests (and what it cannot certify)
 
-CrypticVideo previously had reproducible *performance* benchmarks and typed
-graph contract checks but no direct image-quality comparison of its three
-actual rendering paths. This PR adds an **explicit opt-in** pixel audit against
-a frozen, original-media timeline snapshot:
+The opt-in audit measures **actual decoded RGB pixels** from three independent
+rendering paths at identical rational timeline frame indices:
 
-1. **Export graph reference**: execute the production
-   `TimelineRenderService.BuildFilterGraph` video graph through FFmpeg
-   software decode, retain its SDR Rec.709 / YUV420p output conversion,
-   and read the unencoded final frame as tightly packed BGRA8.
-2. **Software preview**: execute `TimelinePreviewGraph.VideoFilter` in
-   software, using the same exact input paths, time and 960×540 output.
-3. **Native GPU**: build the same supported `GpuCompositePlan`, render its
-   HLSL/D3D11VA result on an **independent, temporary compositor** and
-   read back its real completed output through a bounded staging texture.
+1. **Complete export effects reference.** Use the real, **unsliced**
+   `TimelineRenderService.BuildFilterGraph` production video graph. Append an
+   output-only FFmpeg `select` filter to extract requested absolute frame
+   indices. Replace *only the terminal YUV420p conversion* with BGRA8, so
+   shader/effect parity is measured **before export colour-format loss**.
+   The source inputs, clip positions, nested sequences, effects, transitions
+   and original timebase remain those of the full export graph.
+2. **Software preview.** Render the same original-media snapshot through the
+   existing `TimelinePreviewGraph.Slice` and FFmpeg preview graph. This
+   **intentionally includes** preview-specific rebasing and fade handling,
+   allowing discrepancies against the full-export graph to be detected.
+3. **Native GPU output.** For supported SDR sources, build the production
+   `GpuCompositePlan`, render through an independent D3D11/HLSL compositor,
+   and capture the *actual completed* BGRA8 pixels. A dedicated temporary
+   staging resource, keyed-mutex ownership transfer and GPU fence are used
+   only during the opt-in audit.
 
-All comparisons are at **960×540 SDR Rec.709**. That is a common format for
-the three backends; it is not a claim of 4K native scaling parity, HDR
-signal fidelity, or decoded H.264/HEVC delivery parity. The export reference
-is the **production video filter graph before lossy encoding**, avoiding
-false GPU failures caused solely by codec compression. Audio and subtitle
-deliverables are outside this pixel audit.
+A **second, independent full-export reference pass** retains the terminal
+`yuv420p` conversion before returning to BGRA8. The *pre-/post-conversion*
+difference is recorded as **INFO**, not used for shader-fidelity rejection.
+This separates chroma subsampling/colour-format changes from incorrect effects.
 
-FFmpeg preview and export are run independently, not simply compared as
-strings. The native comparison uses *actual pixel readback* rather than GPU
-stage eligibility, command-count telemetry or a simulated image.
+**The comparison scope is sampled 960×540 SDR Rec.709 BGRA8 effect parity.
+A PASSED result is not certification of 4K scaling, HDR output, monitor
+ICC calibration, Avalonia display presentation, final encoded MP4/MOV
+delivery, audio or the complete timeline.** The report repeats this scope.
 
-## Metrics and verdicts
+Why full export graphs matter: preview slicing rebases clip positions,
+source seek times, keyframes and fades. Building both sides from the same
+preview slice can conceal precisely the regressions this audit is meant to
+find. Sampling the full production graph costs more CPU, especially at a
+late playhead; two reference modes each have a cancelable, finite budget.
+This expensive work runs **only on demand**, never in normal playback.
 
-For every sample (including fade midpoints where relevant), the report
-contains RGB-only per-channel difference statistics:
+## Metrics and thresholds
 
-| Metric | Meaning |
-| --- | --- |
-| MAE | Average absolute error over R, G and B channels (0–255) |
-| RMSE | Root mean square RGB error |
-| PSNR | Peak signal-to-noise ratio in dB; 100 dB means exact equality |
-| P95 absolute channel error | 95th percentile absolute RGB difference |
-| Maximum channel error | Largest absolute per-channel difference |
-| Severe pixel percentage | Fraction of pixels whose worst RGB channel differs by more than 30 |
-| Signed RGB biases | Detect systematic colour casts/brightness offsets |
+Each sampled frame includes RGB-only mean absolute error (MAE), RMS error,
+PSNR (100 dB sentinel for exact matches), P95 and maximum channel error,
+severe-pixel percentage (largest channel difference greater than 30) and
+signed R/G/B channel bias. Alpha is not currently included in verdicts.
 
-Default **conservative** thresholds (provisional until Windows device
-baselines exist):
+| Comparison | MAE | P95 | Severe | Drives GPU rejection? |
+| --- | ---: | ---: | ---: | --- |
+| Software preview vs complete export effects | ≤3 | ≤10 | ≤2% | No |
+| Native GPU vs complete export effects | ≤6 | ≤20 | ≤5% | **Yes**, if actual pixels differ |
+| GPU vs software preview | ≤6 | ≤20 | ≤5% | No — diagnostic |
+| Export YUV420p vs unquantised effects | measured | measured | measured | No — informational |
 
-- Preview vs export: MAE ≤ **3**, P95 ≤ **10**, severe ≤ **2%**.
-- GPU vs export AND GPU vs preview: MAE ≤ **6**, P95 ≤ **20**,
-  severe ≤ **5%**.
+These are **provisional, hardware-unvalidated thresholds**, not exact
+visual-equivalence standards. They need calibration using representative
+Windows GPUs and real editing footage. PSNR and raw channel errors do not
+measure all perceived-image differences.
 
-Every relevant comparison must pass on **every sampled frame** for the report
-to say `Passed`. Native PTS, colour conversion and edge rasterisation can
-differ slightly from FFmpeg; these thresholds are intentionally not
-pixel-exact. They are **not a certification of the visual quality** or a
-replacement for direct monitor/export inspection.
+### Independent outcome and fallback policy
 
-The JSON output contains timestamps/frame numbers, pass/fail, SHA-256
-graph/media fingerprints, an actual FFmpeg executable SHA-256, hardware
-availability and measured RGB errors.
-**No source filesystem paths or source frames** are written into the report.
-The fingerprints let you identify changes without embedding private media.
+The results keep distinct outcomes rather than hiding one failure behind
+another:
 
-## Editor workflow
+- **Passed:** all sampled software and native frames matched the complete
+  unquantised export effects reference within their thresholds.
+- **SoftwareMismatch:** software-preview differences detected; native GPU
+  stays enabled if its pixels match the export reference.
+- **NativeMismatch:** at least one actual native frame differs from the
+  unquantised export reference. The editor blocks GPU FX for the current
+  project/sequence/edit revision/proxy generation, and restores FFmpeg.
+- **MultipleMismatches:** software and native outputs both differ from the
+  complete export reference; both failures are visible.
+- **NativeUnavailable:** unsupported graph, missing/outdated DLL, driver or
+  compositor initialization failure. This is **not** a failed pixel test,
+  and does not blacklist GPU FX.
+- **NativeCaptureFailed:** the diagnostic was started but did not capture all
+  native frames. This is **inconclusive**, does not establish that the GPU
+  effects are visually wrong and does not blacklist GPU FX.
 
-Open **GPU Rendering Diagnostics & Benchmarks**, then select
-**Validate preview fidelity**. The editor pauses playback, freezes the source
-snapshot, and compares up to five exact rational-timebase frames (including
-nearby frames and nearby transition midpoints). Work is cancellable. The
-benchmark and parity audit cannot run concurrently, and diagnostics window
-closure cancels outstanding work.
+Only **measured native versus full-export RGB failure** drives the visual
+fidelity fallback. A software-only mismatch, unsupported GPU initialization,
+partial readback or legitimate YUV420p conversion difference cannot disable
+a matching native renderer.
 
-Select **Export fidelity report (.json)…** for comparison across versions.
-A failed or incomplete **attempted native GPU audit** disables GPU FX for
-the exact project, sequence, edit revision and proxy generation, restoring the
-existing FFmpeg preview. GPU FX cannot be reenabled for that unchanged edit
-revision. Changing the edit or proxies makes that old rejection inapplicable;
-a new parity run can verify the new graph. A missing DLL or unsupported native
-graph produces an **inconclusive/unsupported** result, not a false pass or a
-fabricated pixel mismatch. A software-only mismatch is reported even without
-native support.
+A passed native rerun clears the previous revision's rejection even if a
+software preview problem remains. The blacklist remains scoped to the exact
+project/sequence/revision/proxy generation; a changed edit or proxy set
+requires its own comparison.
 
-This is a **reactive, opt-in safety gate**, not a claim that every untested
-frame is automatically checked. Running these expensive comparisons on every
-playback frame would regress responsiveness; normal GPU-first playback and
-its three-texture pool remain readback-free.
+## Reproducibility and source changes
 
-## Native diagnostic bridge (ABI 7)
+Each report contains SHA-256 hashes of the **complete production export video
+filter graph**, the sampled delivery-conversion graph, the FFmpeg executable
+and the **full contents of every unique leaf-media input**. File paths and
+source image pixels are not exported.
 
-The native `cv_composite_capture` function performs a single staging
-`CopyResource` and row-pitch-aware CPU readback after a GPU completion fence.
-It acquires the finished output with mutex key **1**, restores **0** even if
-allocation or mapping fails, and frees its staging texture at the end of
-the diagnostic call. The real-time Avalonia drawing surface never invokes
-this path. A *separate compositor instance* is used so measurements cannot
-steal live output slots.
+Content SHA-256 is streamed asynchronously with cancellation. A bounded
+128-entry cache uses path, file length and modification time to avoid
+unnecessary initial rescans. Crucially, after the audit completes, the editor
+**force-rehashes** each original source before applying any fallback or
+clearing a previous rejection, even when its size and timestamp are unchanged.
+If media changes or the project/revision/proxy selection changes during the
+audit, the results remain reviewable but no fallback is applied.
 
-The optional native `CrypticVideo.GpuDecode.dll` compositor ABI changes
-from **6 to 7**. Rebuild the native module when reviewing this PR:
+This verifies contents before and after the measurement, rather than
+capturing an atomic filesystem snapshot. Modifying files concurrently with
+FFmpeg is unsupported and can make the audit fail; cancellation is available.
+
+## How to run
+
+Open **Rendering Diagnostics, Benchmarks & Fidelity** and choose
+**Validate preview fidelity** at the desired playhead position. The
+validation samples up to five exact frames near the playhead (with
+transition/fade midpoints where relevant). Use
+**Export fidelity report (.json)…** to retain per-frame measurements,
+hashes, availability errors and the explicitly limited scope.
+
+To build the optional native module (ABI **7**) on Windows:
 
 ```powershell
 dotnet build CrypticVideo.csproj -c Debug -p:BuildNativeGpuDecoder=true
 dotnet run -c Debug --project tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj
 ```
 
-The existing opt-in `CrypticVideo.GpuCompositeSmoke` also validates
-render → BGRA readback → re-render and keyed mutex reuse.
-
-## Repeatable eight-scene matrix
-
-Use the existing Phase 0 media generator and run the new manual script:
+For the eight-scene on-demand integration matrix:
 
 ```powershell
 .\scripts\Test-RenderingFidelity.ps1 -GenerateMedia
 ```
 
-It runs eight actual render scenarios using the same audit service and
-produces one `parity-<scene>.json` per scenario:
+The manual matrix uses existing Phase 0 generated 1080p footage and tests:
+plain source, animated transforms, basic colour grade, stacked effects,
+two-layer opacity, wipe/fade, tracked ellipse mask and spatial blur.
+A missing/inconclusive native backend is **not counted as a parity pass** in
+this opt-in integration matrix; each scene writes a JSON report.
 
-1. Single-source neutral colour reference.
-2. Transform and interpolated rotation keyframes.
-3. Exposure, contrast and saturation colour grade.
-4. Stacked exposure and saturation shaders.
-5. Two-layer opacity/blend composition.
-6. Wipe-left with entrance/exit fades.
-7. Animated/tracked ellipse mask.
-8. Spatial blur.
+The native `CrypticVideo.GpuCompositeSmoke` test additionally generates
+a four-quadrant, known-pixel PNG through Windows Imaging Component, renders it
+with neutral shader parameters and validates corner-centre BGRA values,
+vertical orientation and channel order. It checks two consecutive readbacks,
+output-slot reuse and retry following an intentionally undersized buffer.
+The optional native smoke executable links WIC and COM.
 
-A nonpassing or unavailable native result fails this *requested, opt-in*
-integration matrix, rather than silently claiming hardware fidelity. The
-headless contract suite separately tests exact RGB metrics, sign/percentile
-calculations, rational frame selection, JSON output and failure policy
-without launching GPU/FFmpeg.
+## GPU resource safety
 
-## Manual Windows acceptance
+`cv_composite_capture` creates a bounded staging texture **per audited
+frame**, copies the completed output, waits for the D3D11 fence, and reads
+rows accounting for texture row pitch. It acquires the shared output
+mutex with key 1 and restores key 0 even on mapping or staging failures.
+Production GPU-first preview never invokes this function, changes no audio
+clock, and continues to use its existing bounded three-slot GPU pool.
 
-Verify an eligible SDR 16:9 timeline at a paused playhead. Run the audit with
-GPU FX Off and On and compare graphs before and after supported effect edits,
-undo/redo, transitions, masks, titles and stacked effects. Compare a no-op
-baseline against a real effect. Verify that a failing sample reports the
-affected frame, disables native output for the same revision, and correctly
-returns to FFmpeg. Confirm edits/proxy revisions invalidate that rejection,
-whereas simply clicking GPU FX On does not.
+The independent diagnostic renderer means validation cannot consume live
+Avalonia slots. Native ABI 6 must be rebuilt to ABI 7 before testing.
+Unknown native initialization and capture errors are shown as availability
+or inconclusive failures, never fabricated pixel differences.
 
-Test cancellation, close-while-validating, driver/device loss, unavailable
-GPU module, 29.97/59.94 rate sampling, transparent-title masks, proxy
-substitution and unsupported HDR/nested timelines. For HDR and complex
-operations, native may be unavailable; software reference comparisons
-remain available. Verify normal playback uses **zero** diagnostic GPU
-readbacks.
+## Further validation needed
 
-## Limitations and future work
+This PR does not claim a successful Windows build or a passing GPU-device
+fidelity matrix: those require a Windows machine with the optional FFmpeg
+shared decoder, C++ toolchain and compatible D3D11 GPU.
 
-- This checks output of the **production export graph before encoding**.
-  Full encoded MP4/MOV playback checks and HDR10 signal comparisons belong
-  in subsequent delivery/colour QC work.
-- It uses a bounded five-frame sample around the playhead; that does **not**
-  prove every frame or effect state matches. Run at multiple representative
-  timeline positions or use the eight-scene matrix.
-- GPU colour conversion precision, monitor ICC/HDR calibration, native
-  visual parity and live audio continuity must be assessed on actual Windows
-  GPUs. No measured parity outcomes are claimed by this PR.
-- The native bridge requires D3D11 feature-level 11 and shared output;
-  an absent or unsupported native backend is reported transparently.
-- The test reports are safe to export without raw frame data, but local
-  FFmpeg tool logs or manual screenshots may still reveal media names.
+Test 29.97/59.94 fps and long timelines; effects near cut and fade boundaries;
+transparent PNG titles; masks; stacked transforms; GPU loss; DLL absence;
+cancel/close during full-graph rendering; externally modified media; unusual
+aspect ratios; HDR/nested graphs (software-only where native unsupported);
+and same-revision fallback / later successful revalidation.
 
-No CI or build-check workflow is introduced. All tests are explicitly
-invoked locally by the developer.
+Full encoded-delivery QC, high-resolution monitor parity, alpha fidelity,
+HDR transfer validation and perceptual alignment should be separate
+future work. Do not interpret an INFO export-format difference as a native
+rendering failure.
+
+No CI workflows or automatic build-check actions are added.
