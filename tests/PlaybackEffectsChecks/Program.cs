@@ -376,8 +376,8 @@ Check("source edits have independent bounded history and shorter replacements re
     clip.Duration = 4;
     var after = TimelineState.Capture(project, Array.Empty<string>());
     Expect(history.Record(unsafeState, after), "incompatible history entry missing");
-    Expect(history.PruneForSource(replacement) == 1 && history.CanUndo &&
-        ReferenceEquals(history.Undo(after), safe), "safe history was discarded with unsafe range");
+    Expect(history.PruneForSource(replacement) == 2 && !history.CanUndo,
+        "undo crossed an incompatible history boundary");
     clip.Masks[0] = clip.Masks[0] with { Track = new[] { new MaskTrackPoint(0, .5, .5) } };
     Expect(SourceReplacementPolicy.Problem(project, source, replacement) is not null &&
         !SourceReplacementPolicy.SnapshotCompatible(TimelineClipState.Capture(clip), replacement),
@@ -400,6 +400,57 @@ Check("source edits have independent bounded history and shorter replacements re
     edits.ForgetAsset(source.Id);
     Expect(edits.Peek(false) is null && ReferenceEquals(edits.Peek(true), second),
         "external source switch removed unrelated source edits");
+});
+
+Check("source history discard releases blocked asset chain only", () =>
+{
+    var a = new MediaAsset { FilePath = "blocked.mov" };
+    var b = new MediaAsset { FilePath = "unrelated.mov" };
+    var neutral = new SourceMediaSettings();
+    var next = neutral with { Markers = new[] { new SourceMarker("m", "Note", 1) } };
+    var older = new SourceEdit(a, a, neutral, next, "older", Array.Empty<SourceCleanupChange>());
+    var unrelated = new SourceEdit(b, b, neutral, next, "unrelated", Array.Empty<SourceCleanupChange>());
+    var blocked = new SourceEdit(a, a, next, neutral, "blocked", Array.Empty<SourceCleanupChange>());
+    var later = new SourceEdit(a, a, neutral, next, "later", Array.Empty<SourceCleanupChange>());
+    var history = new SourceEditHistory();
+    history.Record(older); history.Record(unrelated); history.Record(blocked); history.Record(later);
+    history.Complete(false, later);
+    Expect(history.DiscardChain(false, older) == 0 && ReferenceEquals(history.Peek(false), blocked),
+        "stale discard confirmation changed the history");
+    Expect(history.DiscardChain(false, blocked) == 3 && history.Peek(true) is null &&
+        ReferenceEquals(history.Peek(false), unrelated), "blocked chain discarded unrelated history or left dependencies");
+});
+
+Check("timeline source compatibility boundary preserves contiguous undo and redo", () =>
+{
+    var project = new EditorProject();
+    var source = new MediaAsset { FilePath = "long.mov", HasVideo = true, DurationSeconds = 20 };
+    var target = new MediaAsset { Id = source.Id, FilePath = "short.mov", HasVideo = true, DurationSeconds = 8 };
+    project.Media.Add(source);
+    var clip = project.AddToTimeline(source, 2, 0);
+    TimelineState State(double duration, double zoom)
+    {
+        clip.Duration = duration; clip.Zoom = zoom;
+        return TimelineState.Capture(project, Array.Empty<string>());
+    }
+    var a = State(4, 1);
+    var bad = State(12, 1);
+    var c = State(4, 1.2);
+    var d = State(4, 1.4);
+    var e = State(4, 1.6);
+    var history = new TimelineEditHistory();
+    history.Record(a, bad); history.Record(bad, c); history.Record(c, d); history.Record(d, e);
+    Expect(history.PruneForSource(target) == 2, "undo boundary removed wrong prefix");
+    Expect(ReferenceEquals(history.Undo(e), d) && ReferenceEquals(history.Undo(d), c) &&
+        history.Undo(c) is null, "undo skipped a state or crossed boundary");
+    Expect(ReferenceEquals(history.Redo(c), d) && ReferenceEquals(history.Redo(d), e) &&
+        history.Redo(e) is null, "retained undo entries did not redo one step at a time");
+    var redo = new TimelineEditHistory();
+    redo.Record(a, c); redo.Record(c, d); redo.Record(d, bad); redo.Record(bad, e);
+    redo.Undo(e); redo.Undo(bad); redo.Undo(d); redo.Undo(c);
+    Expect(redo.PruneForSource(target) == 2 &&
+        ReferenceEquals(redo.Redo(a), c) && ReferenceEquals(redo.Redo(c), d) &&
+        redo.Redo(d) is null, "redo skipped incompatible future state");
 });
 
 Check("source draft preview and adaptive workload include inherited effects without mutation", () =>

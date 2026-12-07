@@ -11,6 +11,23 @@ public partial class MainWindow
 
     private void UndoSourceEdit_Click(object? sender, RoutedEventArgs e) => ReplaySourceEdit(false);
     private void RedoSourceEdit_Click(object? sender, RoutedEventArgs e) => ReplaySourceEdit(true);
+    private async void DiscardSourceUndo_Click(object? sender, RoutedEventArgs e) => await DiscardSourceHistoryAsync(false);
+    private async void DiscardSourceRedo_Click(object? sender, RoutedEventArgs e) => await DiscardSourceHistoryAsync(true);
+
+    private async Task DiscardSourceHistoryAsync(bool redo)
+    {
+        var project = _project;
+        var entry = _sourceHistory.Peek(redo);
+        if (entry is null) { SetStatus(redo ? "No source redo history." : "No source undo history."); return; }
+        var answer = await AskAsync("Discard source history?",
+            $"Discard undo/redo entries for '{entry.BeforeAsset.Name}' (next: {entry.Label})? " +
+            "This removes the dependent history for that source only. Current media, timeline edits and other sources' history are unchanged.",
+            "Discard", "Cancel");
+        if (answer != "Discard" || !ReferenceEquals(project, _project)) return;
+        var count = _sourceHistory.DiscardChain(redo, entry);
+        SetStatus(count == 0 ? "Source history changed; nothing discarded." :
+            $"Discarded {count} history entry/entries for {entry.BeforeAsset.Name}. Other source edits remain available.");
+    }
 
     private void CommitSourceSettings(MediaAsset asset, SourceMediaSettings next, string label)
     {
@@ -115,8 +132,7 @@ public partial class MainWindow
         if (_mediaList is not null) _mediaList.SelectedItem = target;
         RefreshClipViews();
         QueueStillPreview();
-        SetStatus("Source switched: " + target.Name + (removed > 0
-            ? $". Removed {removed} incompatible timeline history snapshot(s); other edits retained." : "."));
+        SetStatus("Source switched: " + target.Name + "." + SourceSwitchNotice(removed, result.InvalidatedAudio));
     }
 
     // All four workflows use this commit path after workflow-specific probe
@@ -151,7 +167,7 @@ public partial class MainWindow
     }
 
     private static string SourceSwitchNotice(int removed, int invalidated) =>
-        (removed > 0 ? $" Removed {removed} incompatible timeline history snapshot(s)." : "") +
+        (removed > 0 ? $" Discarded {removed} timeline history snapshot(s) at the source compatibility boundary; newer contiguous history retained." : "") +
         (invalidated > 0 ? $" Cleared sampled dialogue analysis on {invalidated} clip(s); analyse again." : "");
 
     private void ReplaySourceEdit(bool redo)
@@ -161,7 +177,7 @@ public partial class MainWindow
         var current = redo ? edit.BeforeAsset : edit.AfterAsset;
         var expected = redo ? edit.BeforeSettings : edit.AfterSettings;
         if (!_project.Media.Contains(current) || !SourceEditHistory.SameSettings(current.SourceSettings, expected))
-        { SetStatus("Source history no longer matches the current asset. No changes applied."); return; }
+        { SetStatus("Source history no longer matches the current asset. No changes applied. Use Edit > Discard source " + (redo ? "redo" : "undo") + " history to continue with other sources."); return; }
         try
         {
             if (edit.IsReplacement) ApplySourceReplacement(edit, redo);
@@ -172,7 +188,7 @@ public partial class MainWindow
         catch (Exception ex)
         {
             DiagnosticsLog.Write("Source history replay rejected", ex);
-            SetStatus("Source history: " + ex.Message);
+            SetStatus("Source history: " + ex.Message + " Retry after resolving the problem, or use Edit > Discard source " + (redo ? "redo" : "undo") + " history.");
         }
     }
 }

@@ -274,11 +274,23 @@ internal sealed class SourceRecordWindow : Window
         if (_closing) return;
         var selected = _source.SelectedItem as MediaAsset;
         var sources = _project().Media.Where(m => m.HasVideo || m.HasAudio).ToArray();
-        var latest = MediaLibraryService.ResolveSourceSelection(sources, selected?.Id);
+        // A missing/removed selection is deliberately empty. A collection
+        // refresh is not an explicit request to open some other recording.
+        var latest = selected is null ? null : sources.FirstOrDefault(m => m.Id == selected.Id);
         if (!ReferenceEquals(selected, latest)) { Refresh(latest ?? selected); return; }
         var updating = _updating;
         _updating = true;
-        try { _source.ItemsSource = sources; _source.SelectedItem = latest; }
+        try
+        {
+            // Avoid a redundant rebind when a source annotation changed but
+            // the collection itself did not. Selection events must not reset
+            // the active source's marks, record range or scrub position.
+            if (_source.ItemsSource is not IEnumerable<MediaAsset> previous || !previous.SequenceEqual(sources))
+            {
+                _source.ItemsSource = sources;
+                _source.SelectedItem = latest;
+            }
+        }
         finally { _updating = updating; }
         RefreshAnnotations();
     }

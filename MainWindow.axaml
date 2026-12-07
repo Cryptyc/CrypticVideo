@@ -39,6 +39,8 @@
               <MenuItem Header="Redo" Click="Redo_Click"/>
               <MenuItem Header="Undo source edit" Click="UndoSourceEdit_Click"/>
               <MenuItem Header="Redo source edit" Click="RedoSourceEdit_Click"/>
+              <MenuItem Header="Discard source undo history…" Click="DiscardSourceUndo_Click"/>
+              <MenuItem Header="Discard source redo history…" Click="DiscardSourceRedo_Click"/>
               <Separator/>
               <MenuItem Header="Select all clips" Click="SelectAllClips_Click"/>
               <MenuItem Header="Copy clips" Click="CopyClips_Click"/>

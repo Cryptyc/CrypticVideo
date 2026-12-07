@@ -43,11 +43,16 @@ internal sealed class SourceEditHistory
         if (to.Count > MaxSteps) to.RemoveAt(0);
     }
 
-    public void ForgetAsset(string id)
-    {
-        _undo.RemoveAll(e => e.AssetId == id);
-        _redo.RemoveAll(e => e.AssetId == id);
-    }
+    public void ForgetAsset(string id) => DiscardAsset(id);
+
+    private int DiscardAsset(string id) =>
+        _undo.RemoveAll(e => e.AssetId == id) + _redo.RemoveAll(e => e.AssetId == id);
+
+    // A blocked edit may be the dependency of other edits to this asset.
+    // Remove its complete chain, not unrelated source edits. The caller
+    // confirms the action and supplies the exact entry it showed the user.
+    public int DiscardChain(bool redo, SourceEdit expected) =>
+        ReferenceEquals(Peek(redo), expected) ? DiscardAsset(expected.AssetId) : 0;
 
     public void Clear() { _undo.Clear(); _redo.Clear(); }
 

@@ -602,8 +602,24 @@ internal sealed class TimelineEditHistory
     }
 
     public int PruneForSource(MediaAsset replacement, bool recordingChanged = true) =>
-        _undo.RemoveAll(s => !SourceReplacementPolicy.StateCompatible(s, replacement, recordingChanged)) +
-        _redo.RemoveAll(s => !SourceReplacementPolicy.StateCompatible(s, replacement, recordingChanged));
+        TruncateAtBoundary(_undo, replacement, recordingChanged) +
+        TruncateAtBoundary(_redo, replacement, recordingChanged);
+
+    private static int TruncateAtBoundary(List<TimelineState> stack, MediaAsset replacement, bool recordingChanged)
+    {
+        // These are complete snapshots, not independent commands. A gap in
+        // either stack would turn a single undo/redo into several edits.
+        // Retain only the contiguous compatible suffix nearest the cursor;
+        // discard the first incompatible snapshot and everything beyond it.
+        for (var index = stack.Count - 1; index >= 0; index--)
+        {
+            if (SourceReplacementPolicy.StateCompatible(stack[index], replacement, recordingChanged)) continue;
+            var count = index + 1;
+            stack.RemoveRange(0, count);
+            return count;
+        }
+        return 0;
+    }
 
     public bool Record(TimelineState before, TimelineState after)
     {

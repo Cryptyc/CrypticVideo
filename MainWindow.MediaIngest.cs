@@ -23,7 +23,8 @@ public partial class MainWindow
         CancelRenderCachePlanning();
         _renderCache.ResetProject();
         _lastCachePlaybackTile = -1;
-        _sourceWindow?.RefreshMediaSources();
+        // ProjectMediaChanged has already refreshed the source list by
+        // identity. Do not rebind it again after a batch or reset marks.
         RestoreSavedPrerenderRegions();
         RequestRenderCacheSchedule();
         Timeline.Refresh();

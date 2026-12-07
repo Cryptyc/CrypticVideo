@@ -62,9 +62,15 @@ affected track locks, multicam and source-dependent analysis. Shorter files
 and static masks are allowed if all retained ranges fit. Replacement requires
 confirmation and preserves the asset ID. Edit > Undo source edit / Redo source
 edit provide a separate project-scoped history for annotations, processing and
-replacement; ordinary timeline undo remains sequence-scoped. Only incompatible
-timeline snapshots and clipboard groups are removed when a physical source
-changes; source history replays revalidate ranges, source files and locks.
+replacement; ordinary timeline undo remains sequence-scoped. Timeline history
+retains the contiguous compatible snapshots nearest the current cursor in each
+direction, stopping at the first incompatible snapshot rather than skipping it.
+Unsafe clipboard groups are removed when a physical source changes. Source
+history replays revalidate ranges, source files and locks. If an unavailable
+recording blocks replay, Edit > Discard source undo/redo history… can discard
+that asset's dependent chain after confirmation without affecting current edits
+or other sources' history. Collection refreshes preserve the selected unchanged
+source's marks, record range and scrub position.
 Metadata-only edits update the document/save generation and search without
 invalidating preview caches.
 
