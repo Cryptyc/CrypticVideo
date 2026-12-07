@@ -435,13 +435,13 @@ internal sealed class NativeGpuCompositingSurface : Control
                 return;
             }
             _busyCount = 0;
-            if (ScrubDecoderSession.IsStaleNativeStill(pausedStill,
+            if (ScrubDecoderSession.IsSupersededNativeFrame(
                 stillEpoch, _stillRequestEpoch))
             {
-                // The CPU was decoding an older target while the playhead
-                // moved. Release keyed mutex 1→0 without importing stale
-                // image pixels. RequestStillTime's retry timer will render
-                // only the newest position once _rendering becomes false.
+                // A newer paused seek or playback-generation transition
+                // superseded this frame, including a frame *submitted by
+                // live playback before pause*. Release keyed mutex 1→0
+                // without presenting stale pixels over the new playhead.
                 await Task.Run(() => renderer.DiscardFrame(slot));
                 RendererProfiler.Observe("Native stale scrub frame discarded", 1);
                 return;
