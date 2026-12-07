@@ -9,8 +9,9 @@ rewritten. Export and audio continue to use the live graph.
 Choose lossless 540p, 1080p or 2160p SDR BGRA FFV1 and optional context handles (timeline frames,
 not source-media extension). Requests expand to existing 180-frame cache tiles. A request is
 bounded to 32 tiles, one active request per sequence session. Software playback and scrubbing
-prefer completed explicit tiles and resize to the existing 960×540 pipe. High-quality paused
-stills retain original-media rendering. The explicit renderer strips proxy substitutions; the
+prefer completed explicit tiles and resize to the existing 960×540 pipe. Exact-size high-quality
+paused stills can reuse a manual tile; other resolutions retain original-media rendering.
+The explicit renderer strips proxy substitutions; the
 viewer's current effect-bypass graph is respected. Native GPU display is stopped when starting a
 request; re-enabling native GPU playback bypasses the software cache.
 
@@ -20,8 +21,8 @@ input path/seek/size/timestamp. Source metadata is rechecked at publication. A c
 must report the expected output frame count. Unfinished or obsolete files never become playable.
 Edits replan the request and old fingerprints are never selected for changed content. Cache
 limits and free disk space still apply. High-resolution FFV1 can be large; failed tiles fall back
-to live rendering. Use **Pre-render Status** to inspect completion, or the existing timeline cache
-state strip. **Restore Original / Cancel Pre-render** disables explicit substitution, cancels
+to live rendering. Use **Pre-render Status**, the viewer cache button or the existing timeline cache
+state strip to inspect completion. **Restore Original / Cancel Pre-render** disables explicit substitution, cancels
 queued work, clears still caches and returns to the normal preview path. Files remain
 disposable cache data, not project media; Clear preview render cache removes them.
 Replacing the project, changing sequences or disabling the cache ends the request.
@@ -51,3 +52,5 @@ replacement with identical size and modification time.
 - Verify project save/load, undo/redo and linked audio are unaffected. No CI changes.
 
 The headless PlaybackEffectsChecks includes range, handle, limit and reset checks.
+The existing opt-in real FFmpeg worker integration also checks explicit tile identity,
+stale graph rejection and restore.

@@ -263,6 +263,13 @@ public partial class MainWindow
             _renderCacheButton.Content = "Cache: Off";
             return;
         }
+        var manual = _renderCache.ManualStatus;
+        if (manual.Total > 0)
+        {
+            _renderCacheButton.Content = $"Pre-render: {manual.Ready}/{manual.Total}" +
+                (manual.Failed > 0 ? $" ({manual.Failed} failed)" : "");
+            return;
+        }
         var ranges = _renderCache.Ranges;
         var ready = ranges.Count(r => r.State == PreviewCacheState.Ready);
         _renderCacheButton.Content = ranges.Count == 0

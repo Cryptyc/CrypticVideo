@@ -307,7 +307,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     /// This bypasses the original clips, transforms and filter graph entirely.
     /// </summary>
     private static Process StartCachedProcess(BackgroundPreviewCache.Segment segment,
-        int seekFrame, int maxFrames)
+        int seekFrame, int maxFrames, int width = FfmpegMediaService.PreviewWidth,
+        int height = FfmpegMediaService.PreviewHeight)
     {
         var info = new ProcessStartInfo
         {
@@ -322,11 +323,10 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             maxFrames.ToString(CultureInfo.InvariantCulture) })
             info.ArgumentList.Add(arg);
         // The foreground pipe always has a fixed 960×540 BGRA stride.
-        if (segment.Width != FfmpegMediaService.PreviewWidth ||
-            segment.Height != FfmpegMediaService.PreviewHeight)
+        if (segment.Width != width || segment.Height != height)
         {
             info.ArgumentList.Add("-vf");
-            info.ArgumentList.Add($"scale={FfmpegMediaService.PreviewWidth}:{FfmpegMediaService.PreviewHeight}:flags=bilinear");
+            info.ArgumentList.Add($"scale={width}:{height}:flags=bilinear");
         }
         foreach (var arg in new[] { "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1" })
             info.ArgumentList.Add(arg);
@@ -554,7 +554,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     /// may be larger (for example a pooled array).</param>
     public static async Task DecodeHighQualityStillAsync(
         RenderSequence sequence, double position, int width, int height,
-        byte[] destination, CancellationToken token)
+        byte[] destination, CancellationToken token, BackgroundPreviewCache? cache = null)
     {
         if (width is <= FfmpegMediaService.PreviewWidth or
                 > HighFidelityPreviewPolicy.MaximumWidth ||
@@ -567,6 +567,44 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         if (destination.Length < length)
             throw new ArgumentException("Destination buffer is too small.",
                 nameof(destination));
+
+        // Reuse only an exact-resolution original-media manual tile.
+        // A lower-resolution cache must never replace a full-quality still.
+        if (cache is not null &&
+            cache.TryGetManual(sequence, position, out var tile, out var offset) &&
+            tile is not null && tile.Width == width && tile.Height == height)
+        {
+            Process? cached = null;
+            Task<string>? cachedErrors = null;
+            try
+            {
+                cached = StartCachedProcess(tile, offset, 1, width, height);
+                using var registration = token.Register(() => FfmpegMediaService.Kill(cached));
+                cachedErrors = ReadLastErrorsAsync(cached.StandardError);
+                await cached.StandardOutput.BaseStream.ReadExactlyAsync(
+                    destination.AsMemory(0, length), token);
+                await cached.WaitForExitAsync(token);
+                if (cached.ExitCode == 0) return;
+                cache.InvalidateFile(tile);
+            }
+            catch (Exception ex) when (ex is IOException or InvalidOperationException or
+                System.ComponentModel.Win32Exception)
+            {
+                token.ThrowIfCancellationRequested();
+                cache.InvalidateFile(tile);
+            }
+            finally
+            {
+                FfmpegMediaService.Kill(cached);
+                if (cachedErrors is not null)
+                {
+                    try { await cachedErrors; }
+                    catch (IOException) { }
+                    catch (ObjectDisposedException) { }
+                }
+                cached?.Dispose();
+            }
+        }
 
         var slice = TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(
             sequence, position, 1d / sequence.FramesPerSecond));

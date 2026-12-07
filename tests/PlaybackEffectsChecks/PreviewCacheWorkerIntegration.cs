@@ -116,7 +116,30 @@ internal static class PreviewCacheWorkerIntegration
                 throw new InvalidOperationException(
                     "Sustained drag evicted completed cache tiles.");
 
-            Console.WriteLine("PASS real FFV1 cache worker: rendered A and C, " +
+            // Explicit render has a separate namespace even at ordinary
+            // preview dimensions. Restore must withdraw that namespace.
+            cache.SetManualRange(ManualPrerenderRange.Create(0, 6,
+                baseScene.DurationSeconds, baseScene.FrameRate, 0, 960));
+            cache.Schedule(baseScene, 0, token);
+            using (var manualDeadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                manualDeadline.CancelAfter(TimeSpan.FromSeconds(90));
+                while (!cache.TryGetManual(baseScene, 0, out _, out _))
+                {
+                    if (cache.ManualStatus.Failed > 0)
+                        throw new InvalidOperationException("Explicit FFV1 pre-render failed.");
+                    await Task.Delay(100, manualDeadline.Token);
+                }
+            }
+            if (!cache.TryGet(baseScene, 0, out var manual, out _) ||
+                manual is null || !manual.Manual || manual.Key == readyA.Key ||
+                cache.TryGetManual(changedScene, 0, out _, out _))
+                throw new InvalidOperationException("Explicit tile identity or stale rejection failed.");
+            cache.SetManualRange(null);
+            if (cache.TryGetManual(baseScene, 0, out _, out _))
+                throw new InvalidOperationException("Restore Original retained the explicit substitution.");
+
+            Console.WriteLine("PASS real FFV1 cache worker: rendered A and C, "+
                 "preempted obsolete same-tile B by graph hash, preserved A, " +
                 "retained B across a single frame-step and canceled D on drag.");
         }

@@ -278,11 +278,17 @@ internal sealed class BackgroundPreviewCache : IDisposable
         long manualGeneration;
         lock (_gate)
         {
-            if (_manualRange is { } old && !Equals(old.Rate, sequence.FrameRate))
+            if (_manualRange is { } old)
             {
-                _manualRange = null;
-                ++_manualGeneration;
-                if (_activeManual) _activeCancellation?.Cancel();
+                if (!Equals(old.Rate, sequence.FrameRate) || old.FirstFrame >= total)
+                    _manualRange = null;
+                else if (old.EndFrame > total)
+                    _manualRange = old with { EndFrame = total };
+                if (!Equals(old, _manualRange))
+                {
+                    ++_manualGeneration;
+                    if (_activeManual) _activeCancellation?.Cancel();
+                }
             }
             manual = _manualRange;
             manualGeneration = _manualGeneration;
@@ -361,6 +367,14 @@ internal sealed class BackgroundPreviewCache : IDisposable
 
     /// <summary>Find an exact, completed segment containing a timeline frame.</summary>
     public bool TryGet(RenderSequence sequence, double time,
+        out Segment? segment, out int frameOffset) =>
+        TryGetCore(sequence, time, false, out segment, out frameOffset);
+
+    internal bool TryGetManual(RenderSequence sequence, double time,
+        out Segment? segment, out int frameOffset) =>
+        TryGetCore(sequence, time, true, out segment, out frameOffset);
+
+    private bool TryGetCore(RenderSequence sequence, double time, bool manualOnly,
         out Segment? segment, out int frameOffset)
     {
         segment = null;
@@ -369,7 +383,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         var fps = sequence.FramesPerSecond;
         var frame = Math.Max(0, (int)Math.Round(time * fps));
         var index = frame / SegmentFrames;
-        if (index * SegmentFrames >= TotalFrames(sequence)) return false;
+        if (frame >= TotalFrames(sequence)) return false;
         try
         {
             ManualPrerenderRange? manual;
@@ -385,6 +399,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             }
             if (candidate is null || !Ready(candidate))
             {
+                if (manualOnly) return false;
                 candidate = Describe(sequence, index);
                 if (!Ready(candidate)) return false;
             }
@@ -619,12 +634,13 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     }
                 }
                 catch (OperationCanceledException) { }
-                catch (Exception)
+                catch (Exception ex)
                 {
-                    lock (_gate)
+                    if (!cancellation.IsCancellationRequested)
                     {
-                        if (!cancellation.IsCancellationRequested)
-                            _failed.Add(job.Key);
+                        lock (_gate) _failed.Add(job.Key);
+                        if (job.Manual)
+                            DiagnosticsLog.LogIgnored("Explicit pre-render failed", ex);
                     }
                 }
                 finally
@@ -713,13 +729,19 @@ internal sealed class BackgroundPreviewCache : IDisposable
             if (segment.Manual)
             {
                 long maximum;
-                lock (_gate) maximum = _limitMb * 1024L * 1024L;
+                lock (_gate)
+                {
+                    var used = _known.Values.Where(s => s.Manual &&
+                        s.Key != segment.Key && Ready(s))
+                        .Sum(s => new FileInfo(s.FilePath).Length);
+                    maximum = _limitMb * 1024L * 1024L - used;
+                }
                 var free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(_folder))!).AvailableFreeSpace;
                 maximum = Math.Min(maximum, free - 128L * 1024 * 1024);
                 if (maximum < 1024 * 1024)
                     throw new IOException("Insufficient disk space for render in place.");
                 foreach (var arg in new[] { "-progress", "pipe:1", "-nostats",
-                    "-fs", maximum.ToString(CultureInfo.InvariantCulture) })
+                    "-fs", maximum.ToString(CultureInfo.InvariantCulture), "-threads", "2" })
                     info.ArgumentList.Add(arg);
             }
             foreach (var arg in new[] {

@@ -113,6 +113,10 @@ public partial class MainWindow
                 !_renderCache.Enabled) return;
             CancelRenderCachePlanning();
             _renderCache.SetManualRange(request);
+            _scrubDecoderSession?.Complete();
+            _seekCancellation?.Cancel();
+            _stillCache.Clear();
+            ClearHighFidelityStill();
             RequestRenderCacheSchedule();
             QueueStillPreview();
             SetStatus($"Pre-render requested: {request.Width}×{request.Height}, " +
@@ -142,6 +146,8 @@ public partial class MainWindow
         PausePlayback();
         CancelRenderCachePlanning();
         _renderCache.SetManualRange(null);
+        _scrubDecoderSession?.Complete();
+        _seekCancellation?.Cancel();
         _stillCache.Clear();
         ClearHighFidelityStill();
         RequestRenderCacheSchedule();
