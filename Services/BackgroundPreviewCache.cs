@@ -24,7 +24,6 @@ internal sealed class BackgroundPreviewCache : IDisposable
 {
     public const int SegmentFrames = 180; // Six seconds at 30 FPS.
     private const int MaxKnownSegments = 80;
-    private const int MaxAheadSegments = 7;
     private const string FingerprintVersion = "cv-composite-bgra-ffv1-v1";
 
     internal sealed record Segment(int StartFrame, int FrameCount, SequenceFrameRate Rate,
@@ -93,8 +92,11 @@ internal sealed class BackgroundPreviewCache : IDisposable
             _gpuFirstPlayback = gpuFirstPlayback;
             if (SuspendedLocked() && !wasSuspended)
             {
-                _activeCancellation?.Cancel();
-                RendererProfiler.Observe("Cache foreground preemptions", 1);
+                if (_activeCancellation is { } active)
+                {
+                    active.Cancel();
+                    RendererProfiler.Observe("Cache foreground preemptions", 1);
+                }
             }
             else if (!SuspendedLocked() && wasSuspended) Wake();
         }
