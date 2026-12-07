@@ -306,8 +306,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     /// cadence. Decode only the requested frames, with frame-accurate seeking.
     /// This bypasses the original clips, transforms and filter graph entirely.
     /// </summary>
-    private static Process StartCachedProcess(string path,
-        int seekFrame, double fps, int maxFrames)
+    private static Process StartCachedProcess(BackgroundPreviewCache.Segment segment,
+        int seekFrame, int maxFrames)
     {
         var info = new ProcessStartInfo
         {
@@ -317,10 +317,18 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         };
         foreach (var arg in new[] { "-hide_banner", "-loglevel", "error",
             "-nostdin", "-threads", "2", "-ss",
-            (seekFrame / (double)fps).ToString("0.######", CultureInfo.InvariantCulture),
-            "-i", path, "-an", "-frames:v",
-            maxFrames.ToString(CultureInfo.InvariantCulture),
-            "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1" })
+            (seekFrame / segment.Fps).ToString("0.######", CultureInfo.InvariantCulture),
+            "-i", segment.FilePath, "-an", "-frames:v",
+            maxFrames.ToString(CultureInfo.InvariantCulture) })
+            info.ArgumentList.Add(arg);
+        // The foreground pipe always has a fixed 960×540 BGRA stride.
+        if (segment.Width != FfmpegMediaService.PreviewWidth ||
+            segment.Height != FfmpegMediaService.PreviewHeight)
+        {
+            info.ArgumentList.Add("-vf");
+            info.ArgumentList.Add($"scale={FfmpegMediaService.PreviewWidth}:{FfmpegMediaService.PreviewHeight}:flags=bilinear");
+        }
+        foreach (var arg in new[] { "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1" })
             info.ArgumentList.Add(arg);
         return ChildProcess.StartTracked(info, "the cached preview decoder");
     }
@@ -336,7 +344,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         var decoded = 0;
         try
         {
-            process = StartCachedProcess(segment.FilePath, offset, segment.Fps, count);
+            process = StartCachedProcess(segment, offset, count);
             if (!RememberVideo(process, generation)) return 0;
             using var canceled = token.Register(() => FfmpegMediaService.Kill(process));
             stderr = ReadLastErrorsAsync(process.StandardError);
@@ -400,7 +408,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         Task<string>? stderr = null;
         try
         {
-            process = StartCachedProcess(segment.FilePath, offset, segment.Fps, count);
+            process = StartCachedProcess(segment, offset, count);
             using var canceled = token.Register(() => FfmpegMediaService.Kill(process));
             stderr = ReadLastErrorsAsync(process.StandardError);
             var frames = new byte[count][];
@@ -458,8 +466,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         Task<string>? stderr = null;
         try
         {
-            process = StartCachedProcess(segment.FilePath, offset,
-                segment.Fps, count);
+            process = StartCachedProcess(segment, offset, count);
             using var canceled = token.Register(() => FfmpegMediaService.Kill(process));
             stderr = ReadLastErrorsAsync(process.StandardError);
             var decoded = 0;

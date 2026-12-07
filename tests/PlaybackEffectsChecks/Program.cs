@@ -547,6 +547,28 @@ Check("refiner receives immediate event when first low-res target appears", () =
         "background lookbehind incorrectly runs for forward/frame-zero seeks");
 });
 
+Check("manual pre-render range aligns tiles, clamps handles and rejects unbounded jobs", () =>
+{
+    var rate = new SequenceFrameRate(30000, 1001);
+    var range = ManualPrerenderRange.Create(1, 8, 20, rate, 60, 1920);
+    if (range.FirstFrame != 0 || range.EndFrame != 300 ||
+        range.FirstTile != 0 || range.LastTile != 1 ||
+        range.Width != 1920 || range.Height != 1080 ||
+        !range.ContainsTile(1, rate) || range.ContainsTile(2, rate))
+        throw new Exception("Manual pre-render range or handles are incorrect.");
+    var rejected = false;
+    try { ManualPrerenderRange.Create(0, 500, 500, rate, 0, 3840); }
+    catch (ArgumentException) { rejected = true; }
+    if (!rejected) throw new Exception("Unbounded pre-render range was accepted.");
+    using var cache = new BackgroundPreviewCache(enabled: false);
+    cache.SetManualRange(range);
+    if (cache.ManualStatus.Total != 2) throw new Exception("Manual range lost.");
+    cache.InvalidateManualPlan();
+    if (cache.ManualRange != range) throw new Exception("Edit lost manual request.");
+    cache.ResetProject();
+    if (cache.ManualRange is not null) throw new Exception("Request leaked across projects.");
+});
+
 Check("FFV1 cache boundary math preserves absolute frame identity", () =>
 {
     foreach (var rate in new[] { SequenceFrameRate.Fps24,

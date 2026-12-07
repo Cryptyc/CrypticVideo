@@ -1,0 +1,53 @@
+# PR 1 — Render in Place / non-destructive pre-render
+
+Use **Workflow → Render in Place / Timeline Range**. Selecting one or more clips seeds the
+time span, including a selected nested clip or adjustment layer. With no selection enter a
+timeline range. A range renders the entire visible stack, not isolated objects, so track order,
+adjustment layers and transitions remain intact. The original timeline and undo stack are never
+rewritten. Export and audio continue to use the live graph.
+
+Choose lossless 540p, 1080p or 2160p SDR BGRA FFV1 and optional context handles (timeline frames,
+not source-media extension). Requests expand to existing 180-frame cache tiles. A request is
+bounded to 32 tiles, one active request per sequence session. Software playback and scrubbing
+prefer completed explicit tiles and resize to the existing 960×540 pipe. High-quality paused
+stills retain original-media rendering. The explicit renderer strips proxy substitutions; the
+viewer's current effect-bypass graph is respected. Native GPU display is stopped when starting a
+request; re-enabling native GPU playback bypasses the software cache.
+
+The existing single worker prioritizes explicit tiles, yields to foreground pressure, and cancels
+obsolete work. Manual fingerprints include graph, frame span, output dimensions and original
+input path/seek/size/timestamp. Source metadata is rechecked at publication. A completed tile
+must report the expected output frame count. Unfinished or obsolete files never become playable.
+Edits replan the request and old fingerprints are never selected for changed content. Cache
+limits and free disk space still apply. High-resolution FFV1 can be large; failed tiles fall back
+to live rendering. Use **Pre-render Status** to inspect completion, or the existing timeline cache
+state strip. **Restore Original / Cancel Pre-render** disables explicit substitution, cancels
+queued work, clears still caches and returns to the normal preview path. Files remain
+disposable cache data, not project media; Clear preview render cache removes them.
+Replacing the project, changing sequences or disabling the cache ends the request.
+
+## Scope and limitations
+
+This is a cache-backed, video-only render-in-place workflow, not a flattened replacement clip,
+alpha-preserving intermediate or persistent project asset. Transparency is composited over the
+normal viewer canvas; transparent intermediate files, source-media handles beyond existing edits,
+mixed-audio baking, persistent per-clip render associations and native GPU consumption are not
+implemented. The original HDR media and export colour settings are not changed. SDR pre-render
+is not a mastering format. The metadata-based source fingerprint cannot detect an external
+replacement with identical size and modification time.
+
+## Windows validation
+
+- Select one clip, overlapping clips, a nested sequence and an adjustment layer; request each
+  at 540p/1080p/4K. Check pending/ready status, cache indicator and software playback.
+- Seek across tile boundaries at 29.97/59.94 FPS; compare frames before and after restore.
+- Edit a keyframe, transition, mask, nested effect or colour grade while rendering. Check
+  old frames are not reused and new tiles are regenerated.
+- Enable proxies; verify explicit tiles use original inputs. Toggle viewer effect bypass.
+- Cancel while FFmpeg is running; switch projects/sequences, disable cache, clear cache,
+  reduce disk budget and simulate an offline source. Verify no stale active range or crash.
+- Verify 960×540 playback pipe stride with high-resolution cached tiles; check export/audio
+  and high-quality paused frames remain unchanged.
+- Verify project save/load, undo/redo and linked audio are unaffected. No CI changes.
+
+The headless PlaybackEffectsChecks includes range, handle, limit and reset checks.

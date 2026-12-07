@@ -6,6 +6,36 @@ using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
+internal sealed record ManualPrerenderRange(int FirstFrame, int EndFrame,
+    SequenceFrameRate Rate, int Width, int Height)
+{
+    internal int FirstTile => FirstFrame / BackgroundPreviewCache.SegmentFrames;
+    internal int LastTile => (EndFrame - 1) / BackgroundPreviewCache.SegmentFrames;
+    internal IEnumerable<int> Tiles => Enumerable.Range(FirstTile, LastTile - FirstTile + 1);
+
+    internal static ManualPrerenderRange Create(double start, double end,
+        double duration, SequenceFrameRate rate, int handles, int width)
+    {
+        var fps = rate.Value;
+        if (!double.IsFinite(start) || !double.IsFinite(end) ||
+            !double.IsFinite(duration) || !double.IsFinite(fps) || fps <= 0 ||
+            start < 0 || end <= start || duration <= 0 || end > duration + 1e-6 ||
+            duration * fps >= int.MaxValue - 1000 || handles is < 0 or > 600 ||
+            width is not (960 or 1920 or 3840))
+            throw new ArgumentException("Enter a valid timeline range, quality and 0–600 handle frames.");
+        var total = Math.Max(1, (int)Math.Ceiling(duration * fps - .0001));
+        var first = Math.Clamp((int)Math.Floor(start * fps + .0001) - handles, 0, total - 1);
+        var last = Math.Clamp((int)Math.Ceiling(end * fps - .0001) + handles, first + 1, total);
+        var range = new ManualPrerenderRange(first, last, rate, width, width * 9 / 16);
+        if (range.LastTile - range.FirstTile + 1 > 32)
+            throw new ArgumentException("Render at most 32 cache tiles at a time. Choose a shorter range.");
+        return range;
+    }
+
+    internal bool ContainsTile(int index, SequenceFrameRate rate) =>
+        Equals(Rate, rate) && index >= FirstTile && index <= LastTile;
+}
+
 internal enum PreviewCacheState { Queued, Rendering, Ready, Failed }
 internal sealed record PreviewCacheRange(double Start, double End, PreviewCacheState State);
 
@@ -27,7 +57,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
     private const string FingerprintVersion = "cv-composite-bgra-ffv1-v1";
 
     internal sealed record Segment(int StartFrame, int FrameCount, SequenceFrameRate Rate,
-        string Key, string FilePath, RenderSequence Slice, string Graph)
+        string Key, string FilePath, RenderSequence Slice, string Graph,
+        bool Manual = false, int Width = 960, int Height = 540)
     {
         public double Fps => Rate.Value;
         public double Start => StartFrame / (double)Fps;
@@ -40,6 +71,56 @@ internal sealed class BackgroundPreviewCache : IDisposable
     private readonly SemaphoreSlim _wake = new(0, 1);
     private readonly Task _worker;
     private List<Segment> _pending = new();
+    private ManualPrerenderRange? _manualRange;
+    private long _manualGeneration;
+    private bool _activeManual;
+    internal ManualPrerenderRange? ManualRange { get { lock (_gate) return _manualRange; } }
+
+    internal (int Ready, int Failed, int Total) ManualStatus
+    {
+        get
+        {
+            lock (_gate)
+            {
+                if (_manualRange is not { } range) return (0, 0, 0);
+                var tiles = _known.Values.Where(s => s.Manual).ToArray();
+                return (tiles.Count(Ready), tiles.Count(s => _failed.Contains(s.Key)),
+                    range.LastTile - range.FirstTile + 1);
+            }
+        }
+    }
+
+    internal void SetManualRange(ManualPrerenderRange? range)
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _manualRange = range;
+            ++_manualGeneration;
+            if (_activeManual) _activeCancellation?.Cancel();
+            _pending.RemoveAll(s => s.Manual);
+            foreach (var index in _known.Where(p => p.Value.Manual)
+                .Select(p => p.Key).ToArray()) _known.Remove(index);
+            if (range is not null) _failed.Clear();
+        }
+        NotifyChanged();
+    }
+
+    // An edit withdraws outdated manual status immediately. The existing
+    // debounced planner will rebuild only the current content identities.
+    internal void InvalidateManualPlan()
+    {
+        lock (_gate)
+        {
+            if (_manualRange is null || _disposed) return;
+            ++_manualGeneration;
+            if (_activeManual) _activeCancellation?.Cancel();
+            _pending.RemoveAll(s => s.Manual);
+            foreach (var index in _known.Where(p => p.Value.Manual)
+                .Select(p => p.Key).ToArray()) _known.Remove(index);
+        }
+        NotifyChanged();
+    }
     private Dictionary<int, Segment> _known = new();
     private readonly HashSet<string> _failed = new(StringComparer.Ordinal);
     private CancellationTokenSource? _activeCancellation;
@@ -156,6 +237,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
             _enabled = enabled && Directory.Exists(_folder);
             if (!_enabled)
             {
+                _manualRange = null;
+                ++_manualGeneration;
                 _pending.Clear();
                 _known.Clear();
                 _activeCancellation?.Cancel();
@@ -191,17 +274,33 @@ internal sealed class BackgroundPreviewCache : IDisposable
         var priority = PreviewSchedulingPolicy.CachePriority(
             center, tiles, hints);
         int[] older;
-        lock (_gate) older = _known.Keys.ToArray();
+        ManualPrerenderRange? manual;
+        long manualGeneration;
+        lock (_gate)
+        {
+            if (_manualRange is { } old && !Equals(old.Rate, sequence.FrameRate))
+            {
+                _manualRange = null;
+                ++_manualGeneration;
+                if (_activeManual) _activeCancellation?.Cancel();
+            }
+            manual = _manualRange;
+            manualGeneration = _manualGeneration;
+            older = _known.Keys.ToArray();
+        }
+        var manualTiles = manual?.Tiles.Where(i => i < tiles).ToArray() ?? Array.Empty<int>();
         // Old tiles remain discoverable on demand by content hash, without
         // rebuilding 80 expensive filter graphs on every minor seek.
         var budget = hints.HighMemoryPressure ? 12 : 32;
-        var requested = priority.Concat(older).Where(i => i >= 0 &&
-                i < tiles).Distinct().Take(Math.Min(MaxKnownSegments, budget)).ToArray();
+        var requested = manualTiles.Concat(priority.Concat(older).Where(i => i >= 0 &&
+                i < tiles).Distinct().Take(Math.Min(MaxKnownSegments, budget)))
+            .Distinct().ToArray();
         var planned = new Dictionary<int, Segment>();
         foreach (var index in requested)
         {
             token.ThrowIfCancellationRequested();
-            try { planned[index] = Describe(sequence, index); }
+            try { planned[index] = Describe(sequence, index,
+                manual is not null && manual.ContainsTile(index, sequence.FrameRate) ? manual : null); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
                 or ArgumentException or InvalidOperationException or InvalidDataException
                 or NotSupportedException)
@@ -215,9 +314,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
-            if (_disposed || !_enabled) return;
+            if (_disposed || !_enabled || manualGeneration != _manualGeneration) return;
             _known = planned;
-            _pending = priority.Where(planned.ContainsKey)
+            _pending = manualTiles.Concat(priority).Distinct().Where(planned.ContainsKey)
                 .Select(i => planned[i])
                 // Keep even the currently active key in the pending
                 // plan: a foreground seek or pressure change can cancel
@@ -227,6 +326,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 .Where(segment => !Ready(segment) && !_failed.Contains(segment.Key))
                 .DistinctBy(segment => segment.Key).ToList();
             if (_activeKey is not null &&
+                !(_activeManual && planned.TryGetValue(_activeTileIndex, out var currentManual) &&
+                    currentManual.Manual && currentManual.Key == _activeKey) &&
                 PreviewSchedulingPolicy.PreemptChangedCacheJob(
                     _activeTileIndex, center, _activeKey,
                     planned.TryGetValue(_activeTileIndex, out var expected)
@@ -271,8 +372,22 @@ internal sealed class BackgroundPreviewCache : IDisposable
         if (index * SegmentFrames >= TotalFrames(sequence)) return false;
         try
         {
-            var candidate = Describe(sequence, index);
-            if (!Ready(candidate)) return false;
+            ManualPrerenderRange? manual;
+            long generation;
+            lock (_gate) { manual = _manualRange; generation = _manualGeneration; }
+            Segment? candidate = manual is not null && manual.ContainsTile(index, sequence.FrameRate)
+                ? Describe(sequence, index, manual) : null;
+            if (candidate is not null)
+            {
+                lock (_gate)
+                    if (_manualGeneration != generation || !_enabled || _disposed)
+                        candidate = null;
+            }
+            if (candidate is null || !Ready(candidate))
+            {
+                candidate = Describe(sequence, index);
+                if (!Ready(candidate)) return false;
+            }
             segment = candidate;
             frameOffset = frame - candidate.StartFrame;
             Touch(candidate.FilePath);
@@ -319,6 +434,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
             if (_disposed) return;
             _pending.Clear();
             _known.Clear();
+            _manualRange = null;
+            ++_manualGeneration;
             _activeCancellation?.Cancel();
         }
         NotifyChanged();
@@ -331,6 +448,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
         {
             if (_disposed) return;
             _clearVersion++;
+            _manualRange = null;
+            ++_manualGeneration;
             _pending.Clear();
             _known.Clear();
             _failed.Clear();
@@ -357,7 +476,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         Math.Max(1, (int)Math.Ceiling(
             sequence.DurationSeconds * sequence.FramesPerSecond - .0001));
 
-    private Segment Describe(RenderSequence sequence, int index)
+    private Segment Describe(RenderSequence sequence, int index, ManualPrerenderRange? manual = null)
     {
         var start = index * SegmentFrames;
         var total = TotalFrames(sequence);
@@ -367,11 +486,40 @@ internal sealed class BackgroundPreviewCache : IDisposable
         var fps = sequence.FramesPerSecond;
         var slice = TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(
             sequence, start / (double)fps, count / (double)fps));
-        var graph = TimelinePreviewGraph.VideoFilter(slice);
+        // Explicit pre-renders use original inputs, never editing proxies.
+        if (manual is not null) slice = WithoutProxies(slice);
+        var width = manual?.Width ?? TimelinePreviewGraph.PreviewWidth;
+        var height = manual?.Height ?? TimelinePreviewGraph.PreviewHeight;
+        var graph = TimelinePreviewGraph.VideoFilter(slice, renderWidth: width,
+            renderHeight: height, outputWidth: width, outputHeight: height);
+        var hash = Fingerprint(slice, sequence.FrameRate, graph, manual is not null,
+            start, count, width, height);
+        return new Segment(start, count, sequence.FrameRate, hash,
+            Path.Combine(_folder, hash + ".mkv"), slice, graph,
+            manual is not null, width, height);
+    }
 
+    private static RenderSequence WithoutProxies(RenderSequence sequence) =>
+        sequence with
+        {
+            Clips = sequence.Clips.Select(c => c with
+            {
+                PreviewVideoPath = null,
+                NestedSequence = c.NestedSequence is { } nested ? WithoutProxies(nested) : null
+            }).ToArray()
+        };
+
+    private static string Fingerprint(RenderSequence slice, SequenceFrameRate rate,
+        string graph, bool manual, int start, int count, int width, int height)
+    {
+        var fps = rate.Value;
         var fingerprint = new StringBuilder(graph.Length + 512);
-        fingerprint.Append(FingerprintVersion).Append('\n').Append(sequence.FrameRate.Ffmpeg)
+        fingerprint.Append(FingerprintVersion).Append('\n').Append(rate.Ffmpeg)
             .Append('\n').Append(graph);
+        // Preserve the automatic tile identity; explicit files have their
+        // own namespace, dimensions and exact frame span.
+        if (manual) fingerprint.Append("\nmanual-v1|").Append(start).Append('|')
+            .Append(count).Append('|').Append(width).Append('|').Append(height);
         foreach (var clip in TimelineNestedGraph.LeafInputs(slice))
         {
             var input = !clip.IsAudio && clip.PreviewVideoPath is { Length: > 0 }
@@ -386,10 +534,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
             fingerprint.Append('|').Append(file.Exists ? file.Length : -1)
                 .Append('|').Append(file.Exists ? file.LastWriteTimeUtc.Ticks : 0);
         }
-        var hash = Convert.ToHexString(SHA256.HashData(
+        return Convert.ToHexString(SHA256.HashData(
             Encoding.UTF8.GetBytes(fingerprint.ToString()))).ToLowerInvariant();
-        return new Segment(start, count, sequence.FrameRate, hash,
-            Path.Combine(_folder, hash + ".mkv"), slice, graph);
     }
 
     private static bool Ready(Segment segment)
@@ -434,6 +580,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                                 _shutdown.Token);
                             _activeCancellation = cancellation;
                             _activeKey = job.Key;
+                            _activeManual = job.Manual;
                             _activeTileIndex = job.StartFrame / SegmentFrames;
                             version = _clearVersion;
                         }
@@ -484,7 +631,16 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 {
                     lock (_gate)
                     {
+                        // Foreground preemption pauses, rather than loses,
+                        // an explicit request; superseded jobs are never retried.
+                        if (job.Manual && cancellation.IsCancellationRequested &&
+                            _enabled && !_disposed &&
+                            _known.TryGetValue(job.StartFrame / SegmentFrames, out var retry) &&
+                            retry.Key == job.Key && !_pending.Any(s => s.Key == job.Key) &&
+                            !Ready(job))
+                            _pending.Insert(0, job);
                         _activeKey = null;
+                        _activeManual = false;
                         _activeTileIndex = -1;
                         _activeCancellation = null;
                         _activeTask = null;
@@ -521,7 +677,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
             {
                 FileName = FfmpegMediaService.FindTool("ffmpeg"),
                 UseShellExecute = false, CreateNoWindow = true,
-                RedirectStandardError = true
+                RedirectStandardError = true,
+                RedirectStandardOutput = segment.Manual
             };
             foreach (var arg in new[] { "-hide_banner", "-loglevel", "error",
                 "-nostdin", "-filter_complex_threads", "2" })
@@ -553,6 +710,18 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 info.ArgumentList.Add("-i");
                 info.ArgumentList.Add(input);
             }
+            if (segment.Manual)
+            {
+                long maximum;
+                lock (_gate) maximum = _limitMb * 1024L * 1024L;
+                var free = new DriveInfo(Path.GetPathRoot(Path.GetFullPath(_folder))!).AvailableFreeSpace;
+                maximum = Math.Min(maximum, free - 128L * 1024 * 1024);
+                if (maximum < 1024 * 1024)
+                    throw new IOException("Insufficient disk space for render in place.");
+                foreach (var arg in new[] { "-progress", "pipe:1", "-nostats",
+                    "-fs", maximum.ToString(CultureInfo.InvariantCulture) })
+                    info.ArgumentList.Add(arg);
+            }
             foreach (var arg in new[] {
                 "-/filter_complex", script, "-map", "[vout]", "-an",
                 "-c:v", "ffv1", "-level", "3", "-pix_fmt", "bgra",
@@ -566,18 +735,44 @@ internal sealed class BackgroundPreviewCache : IDisposable
             try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
             catch (Exception ex) when (ex is InvalidOperationException or
                 System.ComponentModel.Win32Exception) { }
+            var progress = segment.Manual
+                ? ChildProcess.ReadTailAsync(process.StandardOutput, 8192) : Task.FromResult("");
             await process.WaitForExitAsync(token);
             var message = await child.Errors;
+            var report = await progress;
             token.ThrowIfCancellationRequested();
             if (process.ExitCode != 0 || !File.Exists(temp) ||
                 new FileInfo(temp).Length <= 1024)
                 throw new InvalidOperationException(
                     "Background preview render failed: " + message);
 
+            if (segment.Manual)
+            {
+                var finalFrame = report.Split('\n').Select(line => line.Trim())
+                    .LastOrDefault(line => line.StartsWith("frame=", StringComparison.Ordinal));
+                if (finalFrame is null ||
+                    !int.TryParse(finalFrame.AsSpan(6), NumberStyles.Integer,
+                        CultureInfo.InvariantCulture, out var written) ||
+                    written != segment.FrameCount ||
+                    !report.Contains("progress=end", StringComparison.Ordinal))
+                    throw new IOException("Incomplete pre-render (disk limit or short input).");
+                if (Fingerprint(segment.Slice, segment.Rate, segment.Graph, true,
+                    segment.StartFrame, segment.FrameCount, segment.Width, segment.Height) != segment.Key)
+                    throw new IOException("A source changed during pre-render; render again.");
+            }
             lock (_gate)
             {
-                if (_clearVersion != version || !_enabled || _disposed)
+                if (_clearVersion != version || !_enabled || _disposed || token.IsCancellationRequested)
                     return; // Clear/disable must not resurrect old cache files.
+                if (segment.Manual)
+                {
+                    if (!_known.TryGetValue(segment.StartFrame / SegmentFrames, out var expected) ||
+                        expected.Key != segment.Key) return;
+                    long used = _known.Values.Where(s => s.Manual && s.Key != segment.Key && Ready(s))
+                        .Sum(s => new FileInfo(s.FilePath).Length);
+                    if (used + new FileInfo(temp).Length > _limitMb * 1024L * 1024L)
+                        throw new IOException("Selected pre-render exceeds the configured cache budget.");
+                }
                 File.Move(temp, segment.FilePath, overwrite: true);
             }
             Touch(segment.FilePath);
@@ -607,9 +802,13 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 catch (IOException) { }
                 catch (UnauthorizedAccessException) { }
             }
+            HashSet<string> protectedPaths;
+            lock (_gate) protectedPaths = _known.Values.Where(s => s.Manual)
+                .Select(s => s.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var files = new DirectoryInfo(_folder).EnumerateFiles("*.mkv")
                 .Where(x => !x.Name.EndsWith(".partial.mkv", StringComparison.Ordinal))
-                .OrderBy(x => x.LastAccessTimeUtc).ToArray();
+                .OrderBy(x => protectedPaths.Contains(x.FullName))
+                .ThenBy(x => x.LastAccessTimeUtc).ToArray();
             var bytes = files.Sum(x => x.Length);
             long maximum;
             lock (_gate) maximum = _limitMb * 1024L * 1024L;
