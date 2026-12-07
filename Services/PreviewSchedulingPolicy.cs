@@ -48,6 +48,25 @@ internal static class PreviewSchedulingPolicy
     internal static bool PreemptCacheTile(int activeTile, int newCenter) =>
         activeTile >= 0 && Math.Abs((long)activeTile - newCenter) > 2;
 
+    /// <summary>Keeping a nearby FFV1 job is safe only while it still
+    /// represents the current tile's filter graph and inputs. Effect,
+    /// proxy and source changes can invalidate a tile without moving
+    /// the playhead even one frame.</summary>
+    internal static bool PreemptChangedCacheJob(int activeTile, int newCenter,
+        string activeKey, string? expectedKey) =>
+        PreemptCacheTile(activeTile, newCenter) ||
+        expectedKey is null ||
+        !StringComparer.Ordinal.Equals(activeKey, expectedKey);
+
+    /// <summary>Frame stepping should not throw away seconds of useful
+    /// nearby FFV1 work. A sustained drag, a large seek, or GPU-first
+    /// presentation can still preempt it immediately. Content changes
+    /// are handled separately at planning time by key comparison.</summary>
+    internal static bool PreemptForForeground(int activeTile, int? targetTile,
+        bool sustainedScrub) =>
+        sustainedScrub || targetTile is null || activeTile < 0 ||
+        Math.Abs((long)activeTile - targetTile.Value) > 1;
+
     /// <summary>A native GPU image is too old to present when the audio
     /// clock has already requested more than two subsequent frames.
     /// Keep the source's exact rational frame rate, not rounded 30 FPS.</summary>
@@ -56,15 +75,15 @@ internal static class PreviewSchedulingPolicy
         renderedFrame >= 0 && latestAudioFrame >= 0 &&
         (long)latestAudioFrame - renderedFrame > permittedLag;
 
-    /// <summary>Never starve GPU presentation under sustained overload.
-    /// An obsolete GPU image can be safely dropped if another frame
-    /// was displayed recently. After a long gap, displaying an older
-    /// image is preferable to indefinitely showing a black/stale screen;
-    /// the audio clock still owns the next requested timestamp.</summary>
+    /// <summary>With only one native render in flight there is no newer
+    /// completed image to substitute for a late one. Dropping by elapsed
+    /// audio deadlines alone would turn a 10 fps GPU into a 3 fps viewer.
+    /// Discard only if the viewer has already received a *newer* frame.
+    /// The transport/seek epoch is checked independently by the surface.</summary>
     internal static bool DiscardLateGpuFrame(int renderedFrame,
-        int latestAudioFrame, bool recentlyPresented) =>
-        recentlyPresented &&
-        ObsoleteGpuDeadline(renderedFrame, latestAudioFrame);
+        int latestAudioFrame, int latestSubmittedFrame) =>
+        ObsoleteGpuDeadline(renderedFrame, latestAudioFrame) &&
+        latestSubmittedFrame > renderedFrame;
 
     /// <summary>Repeated audio-clock callbacks for the exact same
     /// rational frame are coalesced; a plan swap or surface reinitialization
