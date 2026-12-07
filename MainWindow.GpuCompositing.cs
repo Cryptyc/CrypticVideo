@@ -242,6 +242,12 @@ public partial class MainWindow
             return;
         }
         if (_gpuCompositeChanging || _gpuCompositeSurface is null) return;
+        if (IsCurrentFidelityRejected())
+        {
+            SetStatus("Native GPU preview is blocked by a failed fidelity " +
+                "audit for this edit revision. The FFmpeg preview remains active.");
+            return;
+        }
         _gpuCompositeChanging = true;
         var cancel = new CancellationTokenSource();
         _gpuAdvancedPreparationCancel = cancel;
