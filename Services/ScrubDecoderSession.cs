@@ -1,5 +1,3 @@
-using System.Diagnostics;
-
 namespace CrypticVideo.Services;
 
 /// <summary>
@@ -17,6 +15,10 @@ internal sealed class ScrubDecoderSession
     internal const int LookAheadFrames = 10;
     internal const int KeepBehindFrames = 12;
     internal static readonly TimeSpan IdleLimit = TimeSpan.FromMilliseconds(650);
+
+    internal static bool IsStaleNativeStill(bool pausedStill,
+        long submittedEpoch, long latestEpoch) =>
+        pausedStill && submittedEpoch != latestEpoch;
 
     internal readonly record struct Window(int FirstFrame, int FrameCount)
     {
