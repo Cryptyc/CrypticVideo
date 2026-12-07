@@ -96,7 +96,8 @@ internal sealed class GpuCompositePlan
                 "The typed graph supplied an unexpected HLSL operation payload.");
 
             var fx = clip.Effects;
-            if (clip.IsAudio || clip.NestedSequence is not null ||
+            if (clip.SourceCorrection is { IsNeutral: false } ||
+                clip.IsAudio || clip.NestedSequence is not null ||
                 clip.PreviewVideoPath is not null || clip.TimeRemap.Enabled ||
                 clip.VideoFadeLead > .001 ||
                 clip.CaptionText is not null ||

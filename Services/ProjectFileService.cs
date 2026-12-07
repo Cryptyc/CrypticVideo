@@ -12,7 +12,7 @@ namespace CrypticVideo.Services;
 internal static partial class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 22;
+    public const int CurrentVersion = 23;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -69,6 +69,7 @@ internal static partial class ProjectFileService
                 AudioChannelLayout = m.AudioChannelLayout,
                 RotationDegrees = m.RotationDegrees,
                 SourceTimecode = m.SourceTimecode,
+                SourceSettings = m.SourceSettings, Camera = m.Camera,
                 ColourInfo = m.ColourInfo,
                 BinId = m.BinId, Tags = m.Tags, Rating = m.Rating,
                 Notes = m.Notes, ContentSha256 = m.ContentSha256,
@@ -287,6 +288,7 @@ internal static partial class ProjectFileService
                 AudioChannelLayout = item.AudioChannelLayout ?? "",
                 RotationDegrees = item.RotationDegrees,
                 SourceTimecode = item.SourceTimecode ?? "",
+                SourceSettings = item.SourceSettings ?? new(), Camera = item.Camera ?? new(),
                 ColourInfo = item.ColourInfo ?? new MediaColourInfo(),
                 BinId = item.BinId ?? "", Tags = item.Tags ?? "",
                 Rating = item.Rating, Notes = item.Notes ?? "",
@@ -475,6 +477,8 @@ internal sealed class MediaEntry
     public string AudioChannelLayout { get; set; } = "";
     public int RotationDegrees { get; set; }
     public string SourceTimecode { get; set; } = "";
+    public SourceMediaSettings? SourceSettings { get; set; } = new();
+    public CameraMetadata? Camera { get; set; } = new();
     public MediaColourInfo? ColourInfo { get; set; } = new();
     public string BinId { get; set; } = "";
     public string Tags { get; set; } = "";

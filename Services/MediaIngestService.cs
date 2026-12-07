@@ -360,7 +360,8 @@ internal static class MediaIngestService
             ColourInfo=probed.ColourInfo with
                 { Override=previous.ColourInfo.Override },
             BinId=previous.BinId,Tags=previous.Tags,Rating=previous.Rating,
-            Notes=previous.Notes
+            Notes=previous.Notes,
+            SourceSettings=previous.SourceSettings, Camera=previous.Camera
         };
     }
 
@@ -377,7 +378,9 @@ internal static class MediaIngestService
         var usedEnd=project.Sequences.SelectMany(s=>s.Clips)
             .Where(c=>c.MediaId==old.Id)
             .Select(c=>c.SourceRange().Maximum).DefaultIfEmpty(0).Max();
-        if(candidate.DurationSeconds+.025<usedEnd ||
+        if(!SourceMediaSettings.IsValid(old.SourceSettings,candidate.DurationSeconds,
+                candidate.HasVideo,candidate.HasAudio,candidate.AudioChannelLayout) ||
+           candidate.DurationSeconds+.025<usedEnd ||
            Math.Abs(candidate.DurationSeconds-old.DurationSeconds)>.3)
         {
             problem="Source duration/time ranges differ too much for a safe switch.";

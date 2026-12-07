@@ -24,7 +24,7 @@ public partial class MainWindow
         }
         var selected = _mediaList?.SelectedItem as MediaAsset;
         _sourceWindow = new SourceRecordWindow(
-            () => _project, PlaceFromSource, selected);
+            () => _project, PlaceFromSource, selected, SourceAnnotationsChanged);
         _sourceWindow.Closed += (_, _) => _sourceWindow = null;
         _sourceWindow.Show(this);
         SetStatus("Source monitor: mark exactly three endpoints and insert or overwrite.");

@@ -141,6 +141,9 @@ internal static class ProjectArchiveService
                         g.Angles.Any(a => a.MediaId == entry.Id));
                 var canTrim = options.TrimUnusedMedia && assetClips.Length > 0 &&
                     !multicam && !GraphicOverlayService.IsImageFile(original) &&
+                    (entry.SourceSettings?.RequiredEnd ?? 0) == 0 &&
+                    (entry.SourceSettings?.MarkerList.Count ?? 0) == 0 &&
+                    (entry.SourceSettings?.AudioMapping ?? SourceAudioMapping.Original) == SourceAudioMapping.Original &&
                     !assetClips.Any(c => c.TimeRemap?.Enabled == true ||
                         c.Stabilization?.Enabled == true) &&
                     entry.ColourInfo is { BitDepth: <= 8, Rgb: false } &&
@@ -168,7 +171,7 @@ internal static class ProjectArchiveService
                 }
                 if (options.TrimUnusedMedia && !canTrim && assetClips.Length > 0)
                     warnings.Add("Kept full original for " + Path.GetFileName(entry.Path) +
-                        " (multicam, remap, stabilization, still or too little unused footage).");
+                        " (source annotations/channel mapping, multicam, remap, stabilization, still or too little unused footage).");
                 var name = "source_" + ArchiveIdToken(entry.Id) +
                     (canTrim ? ".mkv" : extension.ToLowerInvariant());
                 var relative = "Media/" + name;

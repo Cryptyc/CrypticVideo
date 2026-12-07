@@ -20,6 +20,10 @@ namespace CrypticVideo;
 internal sealed class SourceRecordWindow : Window
 {
     private readonly Func<EditorProject> _project;
+    private readonly Action _annotationsChanged;
+    private readonly ComboBox _sourceMarkers = new();
+    private readonly ComboBox _subclips = new();
+    private readonly TextBox _annotationName = new() { Watermark = "Marker or subclip name", MaxLength = 128 };
     private readonly Action<MediaAsset, int, TimelineWorkflowEditing.Placement,
         TimelineWorkflowEditing.PlacementMode> _place;
     private readonly ComboBox _source = new();
@@ -67,9 +71,9 @@ internal sealed class SourceRecordWindow : Window
     internal SourceRecordWindow(Func<EditorProject> project,
         Action<MediaAsset, int, TimelineWorkflowEditing.Placement,
             TimelineWorkflowEditing.PlacementMode> place,
-        MediaAsset? initial)
+        MediaAsset? initial, Action annotationsChanged)
     {
-        _project = project; _place = place;
+        _project = project; _place = place; _annotationsChanged = annotationsChanged;
         Title = "Source / Record — CrypticVideo";
         Width = 800; Height = 760; MinWidth = 600; MinHeight = 520;
         Background = Brush.Parse("#171B24");
@@ -102,6 +106,7 @@ internal sealed class SourceRecordWindow : Window
             _sourceOut.Text = SourceMark(Math.Min(5, media.DurationSeconds));
             _recordIn.Text = Format(_project().PlayheadSeconds);
             _recordOut.Text = "";
+            RefreshAnnotations();
             RequestFrame();
         };
         _track.ItemTemplate = new FuncDataTemplate<TimelineTrack>((track, _) =>
@@ -164,6 +169,47 @@ internal sealed class SourceRecordWindow : Window
         Field("Record In", _recordIn, 2);
         Field("Record Out", _recordOut, 3);
         root.Children.Add(markGrid);
+        root.Children.Add(new TextBlock { Text = "Reusable source ranges & markers",
+            FontWeight = FontWeight.Bold });
+        root.Children.Add(new TextBlock
+        {
+            Text = "The source viewer displays original footage. Source corrections and channel mapping apply in the record timeline and export.",
+            TextWrapping = TextWrapping.Wrap, FontSize = 11
+        });
+        root.Children.Add(_annotationName);
+        _sourceMarkers.ItemTemplate = new FuncDataTemplate<SourceMarker>((m, _) =>
+            new TextBlock { Text = m is null ? "" : $"{m.Name} • {Format(m.Time)}" });
+        _subclips.ItemTemplate = new FuncDataTemplate<SourceSubclip>((s, _) =>
+            new TextBlock { Text = s is null ? "" : $"{s.Name} • {Format(s.In)} – {Format(s.Out)}" });
+        var annotationButtons = new WrapPanel { Orientation = Orientation.Horizontal };
+        void AnnotationButton(Panel parent, string label, Action action)
+        {
+            var button = new Button { Content = label, Margin = new Thickness(0, 0, 5, 3) };
+            button.Click += (_, _) => action();
+            parent.Children.Add(button);
+        }
+        AnnotationButton(annotationButtons, "Add marker at viewer", () => EditAnnotation(false, false));
+        AnnotationButton(annotationButtons, "Save marked range as subclip", () => EditAnnotation(true, false));
+        root.Children.Add(annotationButtons);
+        root.Children.Add(new TextBlock { Text = "Source markers" });
+        root.Children.Add(_sourceMarkers);
+        var markerButtons = new WrapPanel { Orientation = Orientation.Horizontal };
+        AnnotationButton(markerButtons, "Go to marker", () =>
+        {
+            if (_sourceMarkers.SelectedItem is SourceMarker marker)
+            {
+                _seek.Value = Math.Clamp(marker.Time, _seek.Minimum, _seek.Maximum);
+                RequestFrame(exact: true);
+            }
+        });
+        AnnotationButton(markerButtons, "Delete marker", () => EditAnnotation(false, true));
+        root.Children.Add(markerButtons);
+        root.Children.Add(new TextBlock { Text = "Saved subclips" });
+        root.Children.Add(_subclips);
+        var subclipButtons = new WrapPanel { Orientation = Orientation.Horizontal };
+        AnnotationButton(subclipButtons, "Load range", LoadSubclip);
+        AnnotationButton(subclipButtons, "Delete subclip", () => EditAnnotation(true, true));
+        root.Children.Add(subclipButtons);
         root.Children.Add(new TextBlock
         {
             Text = "Target video/audio track", FontSize = 11,
@@ -250,6 +296,7 @@ internal sealed class SourceRecordWindow : Window
             }
         }
         finally { _updating = false; }
+        RefreshAnnotations();
         RequestFrame();
     }
 
@@ -276,6 +323,83 @@ internal sealed class SourceRecordWindow : Window
             _frameStatus.Text = $"Verified source frame: {sourceTime:0.000000}s";
         }
         else RequestFrame(exact: true);
+    }
+
+    private void RefreshAnnotations()
+    {
+        var media = _source.SelectedItem as MediaAsset;
+        var markerId = (_sourceMarkers.SelectedItem as SourceMarker)?.Id;
+        var subclipId = (_subclips.SelectedItem as SourceSubclip)?.Id;
+        var markers = media?.SourceSettings.MarkerList.OrderBy(m => m.Time).ToArray()
+            ?? Array.Empty<SourceMarker>();
+        var subclips = media?.SourceSettings.SubclipList.OrderBy(s => s.In).ToArray()
+            ?? Array.Empty<SourceSubclip>();
+        _sourceMarkers.ItemsSource = markers;
+        _subclips.ItemsSource = subclips;
+        _sourceMarkers.SelectedItem = markers.FirstOrDefault(m => m.Id == markerId);
+        _subclips.SelectedItem = subclips.FirstOrDefault(s => s.Id == subclipId);
+    }
+
+    private void EditAnnotation(bool subclip, bool delete)
+    {
+        if (_source.SelectedItem is not MediaAsset media ||
+            !_project().Media.Contains(media))
+        {
+            _feedback.Text = "Select current source media first."; return;
+        }
+        var settings = media.SourceSettings;
+        if (delete)
+        {
+            if (subclip && _subclips.SelectedItem is SourceSubclip selected)
+                settings = settings with { Subclips = settings.SubclipList.Where(s => s.Id != selected.Id).ToArray() };
+            else if (!subclip && _sourceMarkers.SelectedItem is SourceMarker marker)
+                settings = settings with { Markers = settings.MarkerList.Where(m => m.Id != marker.Id).ToArray() };
+            else { _feedback.Text = "Select the annotation to delete."; return; }
+        }
+        else
+        {
+            var name = (_annotationName.Text ?? "").Trim();
+            if (name.Length == 0) { _feedback.Text = "Enter a marker or subclip name."; return; }
+            var id = Guid.NewGuid().ToString("N");
+            if (subclip)
+            {
+                var from = Read(_sourceIn);
+                var to = Read(_sourceOut);
+                if (!from.HasValue || !to.HasValue)
+                { _feedback.Text = "Set both source In and Out first."; return; }
+                settings = settings with
+                {
+                    Subclips = settings.SubclipList.Append(new SourceSubclip(id, name,
+                        from.Value, to.Value)).ToArray()
+                };
+            }
+            else settings = settings with
+            {
+                Markers = settings.MarkerList.Append(new SourceMarker(id, name, _seek.Value)).ToArray()
+            };
+        }
+        if (!SourceMediaSettings.IsValid(settings, media.DurationSeconds,
+            media.HasVideo, media.HasAudio, media.AudioChannelLayout))
+        {
+            _feedback.Text = "Invalid range, name or annotation limit. Ranges must be within the source.";
+            return;
+        }
+        media.SourceSettings = settings;
+        _annotationsChanged();
+        RefreshAnnotations();
+        _feedback.Text = delete ? "Source annotation deleted." : "Source annotation saved with the project.";
+    }
+
+    private void LoadSubclip()
+    {
+        if (_subclips.SelectedItem is not SourceSubclip subclip) return;
+        _sourceIn.Text = SourceMark(subclip.In);
+        _sourceOut.Text = SourceMark(subclip.Out);
+        _recordIn.Text = Format(_project().PlayheadSeconds);
+        _recordOut.Text = "";
+        _seek.Value = Math.Clamp(subclip.In, _seek.Minimum, _seek.Maximum);
+        RequestFrame(exact: true);
+        _feedback.Text = $"Loaded '{subclip.Name}'. Choose a destination and insert or overwrite.";
     }
 
     private void RequestFrame(bool exact = false)

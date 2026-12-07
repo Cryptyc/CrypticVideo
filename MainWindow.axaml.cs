@@ -801,7 +801,7 @@ public partial class MainWindow : Window
             // bin, tags, rating and notes.
             var longestUsed = _project.Sequences.SelectMany(s => s.Clips)
                 .Where(c => c.MediaId == original.Id)
-                .Select(c => c.SourceIn + c.Duration).DefaultIfEmpty(0).Max();
+                .Select(c => c.SourceRange().Maximum).DefaultIfEmpty(0).Max();
             if (!MediaLibraryService.IsSuitableReplacement(original,
                     probed, longestUsed))
                 throw new InvalidDataException(

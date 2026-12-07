@@ -268,6 +268,9 @@ public partial class MainWindow
         actions.Children.Add(ingest);
         actions.Children.Add(relink);
         actions.Children.Add(add);
+        var sourceWorkflow = new Button { Content = "Source workflow…", FontSize = 10 };
+        sourceWorkflow.Click += async (_, _) => await OpenSourceWorkflowAsync();
+        actions.Children.Add(sourceWorkflow);
         footer.Children.Add(actions);
         Grid.SetRow(footer, 5);
         root.Children.Add(footer);
@@ -358,6 +361,8 @@ public partial class MainWindow
                 $" • {asset.AudioSampleRate} Hz • {asset.AudioChannelLayout}" : "") +
             (asset.RotationDegrees != 0 ? $"\nRotation: {asset.RotationDegrees}°" : "") +
             (asset.SourceTimecode.Length > 0 ? "\nTimecode: " + asset.SourceTimecode : "") +
+            (asset.Camera.ToString().Length > 0 ? "\nCamera: " + asset.Camera : "") +
+            $"\nSource: {asset.SourceSettings.MarkerList.Count} markers • {asset.SourceSettings.SubclipList.Count} subclips" +
             (asset.IsConformed ? "\nOriginal: " + asset.OriginalFilePath : "") +
             (asset.Tags.Length > 0 ? "\nTags: " + asset.Tags : "") +
             (asset.Notes.Length > 0 ? "\n" + asset.Notes : "");
@@ -792,7 +797,7 @@ public partial class MainWindow
             .Where(clip => !string.IsNullOrEmpty(clip.MediaId))
             .GroupBy(clip => clip.MediaId)
             .ToDictionary(group => group.Key,
-                group => group.Max(clip => clip.SourceIn + clip.Duration),
+                group => group.Max(clip => clip.SourceRange().Maximum),
                 StringComparer.Ordinal);
         var cts = new CancellationTokenSource();
         _mediaOperationCancellation = cts;

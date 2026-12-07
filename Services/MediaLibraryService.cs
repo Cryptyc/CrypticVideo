@@ -305,7 +305,9 @@ internal static class MediaLibraryService
     {
         if (probe.HasVideo != original.HasVideo ||
             probe.HasAudio != original.HasAudio ||
-            probe.DurationSeconds + .05 < requiredEnd)
+            probe.DurationSeconds + .05 < requiredEnd ||
+            !SourceMediaSettings.IsValid(original.SourceSettings, probe.DurationSeconds,
+                probe.HasVideo, probe.HasAudio, probe.AudioChannelLayout))
             return false;
         if (original.Width > 0 && probe.Width != original.Width ||
             original.Height > 0 && probe.Height != original.Height)
@@ -339,6 +341,7 @@ internal static class MediaLibraryService
             SourceTimecode = replacement.SourceTimecode,
             BinId = original.BinId, Tags = original.Tags, Rating = original.Rating,
             Notes = original.Notes,
+            SourceSettings = original.SourceSettings, Camera = replacement.Camera,
             // Reprobe the source tags/bit depth; retain intentional user
             // overrides, which are project annotations rather than file tags.
             ColourInfo = replacement.ColourInfo with

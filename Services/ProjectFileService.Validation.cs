@@ -273,6 +273,9 @@ internal static partial class ProjectFileService
             (item.SourceTimecode?.Length ?? 0) > 128)
             return "a codec, format or timecode name is too long";
         if (!MediaColourInfo.IsValid(item.ColourInfo)) return "its colour information is invalid";
+        if (!SourceMediaSettings.IsValid(item.SourceSettings, item.DurationSeconds, item.HasVideo,
+                item.HasAudio, item.AudioChannelLayout)) return "its source settings are invalid";
+        if (item.Camera is not { IsValid: true }) return "its camera metadata is invalid";
         if (!MediaOrganization.IsValidAsset(item.BinId, item.Tags, item.Rating, item.Notes,
                 item.ContentSha256, item.FingerprintSize, item.FingerprintWriteTicks, folderIds))
             return "its bin, tags, rating, notes or fingerprint are invalid";

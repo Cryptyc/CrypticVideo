@@ -104,6 +104,34 @@ internal static class FfmpegMediaService
         string audioLayout = "", timecode = "";
         int audioRate = 0, rotation = 0;
         var colour = new MediaColourInfo();
+        var camera = new CameraMetadata();
+        static string Tag(JsonElement owner, params string[] names)
+        {
+            if (owner.ValueKind != JsonValueKind.Object ||
+                !owner.TryGetProperty("tags", out var tags) || tags.ValueKind != JsonValueKind.Object)
+                return "";
+            foreach (var name in names)
+                foreach (var tag in tags.EnumerateObject())
+                    if (tag.Name.Equals(name, StringComparison.OrdinalIgnoreCase) &&
+                        tag.Value.ValueKind == JsonValueKind.String)
+                    {
+                        var value = (tag.Value.GetString() ?? "").Trim();
+                        if (value.Length > 0) return value[..Math.Min(value.Length, 256)];
+                    }
+            return "";
+        }
+        static CameraMetadata ReadCamera(JsonElement owner, CameraMetadata fallback)
+        {
+            static string Prefer(string value, string old) => value.Length > 0 ? value : old;
+            return new CameraMetadata(
+                Prefer(Tag(owner, "com.apple.quicktime.make", "make", "manufacturer"), fallback.Make),
+                Prefer(Tag(owner, "com.apple.quicktime.model", "model", "camera_model"), fallback.Model),
+                Prefer(Tag(owner, "com.apple.quicktime.creationdate", "creation_time", "date"), fallback.Created),
+                Prefer(Tag(owner, "reel_name", "reel", "tape_name"), fallback.Reel),
+                Prefer(Tag(owner, "scene"), fallback.Scene),
+                Prefer(Tag(owner, "take"), fallback.Take));
+        }
+        camera = ReadCamera(format, camera);
         if (root.TryGetProperty("streams", out var streams))
         {
             foreach (var stream in streams.EnumerateArray())
@@ -121,6 +149,7 @@ internal static class FfmpegMediaService
                 }
                 if (type != "video" || video) continue;
                 video = true;
+                camera = ReadCamera(stream, camera);
                 width = (int)GetNumber(stream, "width");
                 height = (int)GetNumber(stream, "height");
                 var fraction = GetString(stream, "avg_frame_rate");
@@ -226,7 +255,7 @@ internal static class FfmpegMediaService
             VideoCodec = videoCodec, AudioCodec = audioCodec,
             PixelFormat = pixelFormat, AudioSampleRate = audioRate,
             AudioChannelLayout = audioLayout, RotationDegrees = rotation,
-            SourceTimecode = timecode,
+            SourceTimecode = timecode, Camera = camera,
             ColourInfo = colour
         };
     }

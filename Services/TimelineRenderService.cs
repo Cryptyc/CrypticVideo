@@ -27,7 +27,9 @@ internal sealed record RenderClip(
     ClipBlendMode BlendMode = ClipBlendMode.Normal,
     IReadOnlyList<Vst3EffectInstance>? Vst3Effects = null,
     IReadOnlyList<StackEffect>? SoftwareEffectStack = null,
-    double SoftwareEffectTimeOffset = 0)
+    double SoftwareEffectTimeOffset = 0,
+    SourceCorrection? SourceCorrection = null,
+    SourceAudioMapping SourceAudioMapping = SourceAudioMapping.Original)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
 }
@@ -200,6 +202,9 @@ internal static class TimelineRenderService
                         throw new FileNotFoundException(
                             $"Source media '{asset.Name}' is offline. Relink it before exporting.",
                             asset.FilePath);
+                    if (!SourceMediaSettings.IsValid(asset.SourceSettings, asset.DurationSeconds,
+                        asset.HasVideo, asset.HasAudio, asset.AudioChannelLayout))
+                        throw new InvalidOperationException($"Invalid source settings for '{asset.Name}'.");
                     still = asset.IsStillImage;
                     if (clip.TimeRemap.Enabled &&
                         (still || clip.MulticamGroupId.Length > 0))
@@ -257,6 +262,8 @@ internal static class TimelineRenderService
                     BlendMode: clip.IsAudio || clip.IsAdjustmentLayer
                         ? ClipBlendMode.Normal : clip.BlendMode,
                     Vst3Effects: clip.Vst3Effects.ToArray(),
+                    SourceCorrection: clip.IsAudio ? null : asset?.SourceSettings.Correction,
+                    SourceAudioMapping: asset?.SourceSettings.AudioMapping ?? SourceAudioMapping.Original,
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
                             Detected: project.ColourSettings.WorkingSpace switch
@@ -569,6 +576,8 @@ internal static class TimelineRenderService
             output.Append(VideoColourManagement.Input(clip, colour));
             output.Append(CanvasScale(clip.Fit, canvasWidth, canvasHeight) + ",setsar=1,format=" +
                 VideoColourManagement.ClipFormat(working));
+            // Source correction is inherited before any clip-local effect or effects mask.
+            output.Append(ClipEffectFilterBuilder.ColourGrade(clip.SourceCorrection?.ToGrade()));
             var effectsMasks = clip.Effects.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
             if (effectsMasks.Length > 0)
@@ -690,6 +699,7 @@ internal static class TimelineRenderService
                 var (clip, index) = audio[n];
                 var delayMs = Math.Max(0L, (long)Math.Round(clip.Start * 1000));
                 output.Append($"[{index}:a:0]");
+                output.Append(SourceMediaSettings.AudioFilter(clip.SourceAudioMapping));
                 output.Append(TimeRemapFilterBuilder.Audio(clip,
                     sequence.FramesPerSecond));
                 output.Append("aresample=48000,aformat=channel_layouts=stereo,");
