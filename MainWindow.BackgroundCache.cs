@@ -7,6 +7,49 @@ public partial class MainWindow
 {
     private readonly object _cachePlanningGate = new();
     private CancellationTokenSource? _cachePlanningCancel;
+    private readonly PreviewRenderPressure _cachePlaybackPressure = new();
+    private double _cacheLastSeekSeconds = double.NaN;
+    private int _cacheSeekDirection = 1;
+    private int _cacheLastPresented = 0;
+    private int _cacheLastDropped = 0;
+
+    /// <summary>Foreground responsiveness outranks cache generation.
+    /// Cursor direction is sampled on the UI thread before the preview
+    /// debounce, not inferred from a possibly obsolete background plan.</summary>
+    private void NoteCacheSeek(double seconds)
+    {
+        if (double.IsFinite(_cacheLastSeekSeconds) &&
+            Math.Abs(seconds - _cacheLastSeekSeconds) >
+                0.4 / Math.Max(1, _project.FrameRate))
+            _cacheSeekDirection = seconds > _cacheLastSeekSeconds ? 1 : -1;
+        _cacheLastSeekSeconds = seconds;
+        _renderCache.SetForegroundDemand(interactiveSeek: true,
+            gpuFirstPlayback: HasEligibleGpuFirstPlan());
+    }
+
+    private void ResetCachePlaybackPressure()
+    {
+        _cachePlaybackPressure.Reset();
+        _cacheLastPresented = 0;
+        _cacheLastDropped = 0;
+        _renderCache.SetPlaybackPressure(false);
+    }
+
+    private void UpdateCachePlaybackPressure(PreviewPlaybackTelemetry sample)
+    {
+        var presented = Math.Max(0, sample.Presented - _cacheLastPresented);
+        var dropped = Math.Max(0, sample.Dropped - _cacheLastDropped);
+        _cacheLastPresented = sample.Presented;
+        _cacheLastDropped = sample.Dropped;
+        var throttle = _cachePlaybackPressure.Observe(
+            presented, dropped, sample.MaximumLatenessMs);
+        _renderCache.SetPlaybackPressure(throttle);
+        _gpuCompositeSurface?.ObservePlaybackPressure(
+            Math.Max(_compositePlayer.SlowPreviewWindows,
+                _cachePlaybackPressure.SlowWindows));
+        RendererProfiler.Observe("Cache throttle due to preview pressure",
+            throttle ? 1 : 0);
+    }
 
     private void CancelRenderCachePlanning()
     {
@@ -37,6 +80,7 @@ public partial class MainWindow
             {
                 CancelRenderCachePlanning();
                 _renderCache.ResetProject();
+                _renderCache.SetForegroundDemand(false, false);
                 return;
             }
             try
@@ -46,6 +90,9 @@ public partial class MainWindow
                 // project never blocks pointer drags or the playhead.
                 var snapshot = CapturePreviewSequence();
                 var playhead = _project.PlayheadSeconds;
+                var hints = new PreviewSchedulingPolicy.CacheHints(
+                    _cacheSeekDirection, _playingRequested,
+                    AdaptivePreviewPolicy.HighMemoryPressure());
                 CancellationTokenSource cancellation;
                 lock (_cachePlanningGate)
                 {
@@ -55,9 +102,23 @@ public partial class MainWindow
                 }
                 _ = Task.Run(() =>
                 {
-                    try { _renderCache.Schedule(snapshot, playhead, cancellation.Token); }
+                    try
+                    {
+                        _renderCache.Schedule(snapshot, playhead,
+                            cancellation.Token, hints);
+                        if (!cancellation.IsCancellationRequested)
+                            _renderCache.SetForegroundDemand(false,
+                                _playingRequested && _activeGpuFirstPlayback);
+                    }
                     catch (OperationCanceledException) { }
-                    catch (Exception ex) { DiagnosticsLog.LogIgnored("Background cache scheduling", ex); }
+                    catch (Exception ex)
+                    {
+                        DiagnosticsLog.LogIgnored("Background cache scheduling", ex);
+                        // Recover from a planning exception; avoid leaving
+                        // cache rendering suspended until another gesture.
+                        if (!cancellation.IsCancellationRequested)
+                            _renderCache.SetForegroundDemand(false, false);
+                    }
                     finally
                     {
                         lock (_cachePlanningGate)
@@ -87,8 +148,10 @@ public partial class MainWindow
 
     private void OnRenderCachePlaybackFrame(double seconds)
     {
-        var frame = (int)Math.Round(seconds * _project.FrameRate);
+        var frame = PreviewFrameConsistency.FrameAt(
+            seconds, _project.SequenceSettings.FrameRate);
         var tile = frame / BackgroundPreviewCache.SegmentFrames;
+        _cacheSeekDirection = 1;
         if (tile == _lastCachePlaybackTile) return;
         _lastCachePlaybackTile = tile;
         RequestRenderCacheSchedule();
