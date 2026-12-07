@@ -432,7 +432,8 @@ internal sealed class NativeGpuCompositingSurface : Control
                 return;
             }
             _busyCount = 0;
-            if (pausedStill && stillEpoch != _stillRequestEpoch)
+            if (ScrubDecoderSession.IsStaleNativeStill(pausedStill,
+                stillEpoch, _stillRequestEpoch))
             {
                 // The CPU was decoding an older target while the playhead
                 // moved. Release keyed mutex 1→0 without importing stale
