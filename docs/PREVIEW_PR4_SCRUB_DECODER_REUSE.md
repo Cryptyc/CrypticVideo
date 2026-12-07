@@ -114,7 +114,14 @@ Run opt-in managed logic checks:
 
 ```powershell
 dotnet run -c Debug --project tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj
+.\\scripts\\Test-ScrubDecoderReuse.ps1 -GenerateMedia
 ```
+
+The optional PowerShell smoke runs **actual FFmpeg software compositing**:
+it requests one frame, lets the same open decoder pause at its lookahead,
+retargets to another frame, validates both complete BGRA outputs and
+verifies clean shutdown from the same invocation. The logic-only checks
+remain free of media and hardware dependencies.
 
 Tests cover rational/boundary window planning, reverse lookbehind,
 memory pressure, cached backtracking, latest-target wake-up, idle teardown,
