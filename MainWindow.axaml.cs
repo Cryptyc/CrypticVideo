@@ -837,6 +837,22 @@ public partial class MainWindow : Window
                 throw new InvalidDataException(
                     "This replacement file is already imported under another media ID.");
             var updated = MediaLibraryService.WithRelinkedFile(original, probed);
+            if (MediaSourceTransaction.Problem(_project, original, updated) is { } problem)
+                throw new InvalidOperationException(problem);
+            if (MediaSourceTransaction.RecordingChanged(original, updated) &&
+                _project.Sequences.SelectMany(s => s.Clips).Any(c => c.MediaId == original.Id &&
+                    SourceProcessingService.HasSampledAnalysis(c.DialogueCleanup)))
+            {
+                var answer = await AskAsync("Relink unverified recording",
+                    "This file has not been verified as the original recording. Relinking will clear sampled dialogue analysis and incompatible history.",
+                    "Relink", "Cancel");
+                if (answer != "Relink") return;
+                if (!_project.Media.Contains(original) || !original.IsMissing || !stamp.Matches(probed.FilePath) ||
+                    !MediaLibraryService.IsSuitableReplacement(original, probed,
+                        MediaLibraryService.RequiredSourceEnd(_project, original)))
+                    throw new InvalidOperationException("Source or destination changed before relink commit.");
+                updated = MediaLibraryService.WithRelinkedFile(original, probed);
+            }
             var result = PublishMediaSourceSwitch(original, updated);
             RefreshAfterMediaSourceSwitch();
             if (_mediaList is not null) _mediaList.SelectedItem = updated;

@@ -78,6 +78,23 @@ internal static class SourceWorkflowSmoke
 
         try
         {
+            var lowRate = Path.Combine(folder, "24fps.mkv");
+            await PipeAsync("-hide_banner", "-loglevel", "error", "-nostdin",
+                "-f", "lavfi", "-i", "color=c=0x808080:s=960x540:r=24:d=2",
+                "-c:v", "ffv1", "-pix_fmt", "yuv420p", "-colorspace", "bt709",
+                "-color_primaries", "bt709", "-color_trc", "bt709", "-y", lowRate);
+            var lowRateAsset = await FfmpegMediaService.ProbeAsync(lowRate, token);
+            var fastCanvas = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps60 };
+            foreach (var time in new[] { 0d, .02, .137, .96, 1.72, 1.95 })
+            {
+                var window = SourceProcessingService.PreviewSequence(lowRateAsset,
+                    new SourceMediaSettings(new SourceCorrection(.2)), fastCanvas, new(), time);
+                var pixels = await FfmpegTimelinePreviewPlayer.DecodeSourcePreviewAsync(window,
+                    SourceProcessingService.PreviewFrame(window, time), token);
+                var center = (270 * 960 + 480) * 4;
+                Expect(pixels.Length == FfmpegMediaService.FrameByteCount && pixels[center] > 40,
+                    "Mixed-frame-rate preview produced a missing/black frame at " + time);
+            }
             var source = Path.Combine(folder, "source.mkv");
             await PipeAsync("-hide_banner", "-loglevel", "error", "-nostdin",
                 "-f", "lavfi", "-i", "color=c=0x505050:s=960x540:r=30:d=4",

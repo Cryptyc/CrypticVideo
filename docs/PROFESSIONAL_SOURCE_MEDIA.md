@@ -13,6 +13,8 @@ HLSL/direct-decode source corrections and video effects are explicitly rejected
 from those paths to use the established fallback. The ordinary source monitor shows raw footage, not the record composite.
 The source workflow dialog provides debounced, cancellable draft stills using
 the production composite graph, the active canvas and working colour space.
+Draft stills decode a padded source-rate-aware window and select an output frame
+at fixed preview resolution rather than slicing to one sequence frame.
 Before shows the saved source processing; bypass shows unprocessed source.
 Apply commits once; Cancel does not modify the asset. Preview is visual only. Automatic colour matching now
 uses the same ordered source video filters before its existing isolated clip
@@ -35,7 +37,15 @@ scene and take are read from recognised stream/container tags on probe; older
 projects without tags retain defaults until reprobed.
 
 Sampled noise profiles and loudness gains carry independent source-audio
-identities. Source audio changes clear affected analyses across sequences;
+identities including a persisted recording generation. All active media switches
+use one commit path; unverified recordings receive a new generation, clear sampled
+analysis across sequences and prune incompatible timeline/attribute clipboard data.
+A relink may retain its generation only if an existing content fingerprint matches
+the newly hashed recording; full byte-preserving archives retain the generation.
+Unverified switches with tracked masks, roto keys or stabilization are rejected
+rather than silently losing analysis. Conform/original toggles conservatively
+invalidate measured audio even when time ranges match. In-place external file
+modification is not a verified switch and remains outside this generation contract. Source audio changes clear affected analyses across sequences;
 render capture rejects stale results even if restored by older timeline undo.
 Asynchronous analyses also check current clip/project revision, asset identity
 and the source file's size/write time before applying results. Relink/conform
@@ -91,11 +101,13 @@ filters, stale sampled analysis, partial repair, offline selection, destination
 identity and rejection of oversized saves without replacing the previous
 valid project, independent source history, shorter replacement compatibility,
 GPU fallback planning, inherited preview workload and layout template round-trip.
-Project save/read share the same 32 MB limit. For actual FFmpeg coverage run:
+Project save/read share the same 32 MB limit. Save serializes directly through a
+bounded UTF-8 staging stream, before backup rotation or publication. Manual
+pre-render region changes also advance the document save generation. For actual FFmpeg coverage run:
 
 `dotnet run --project tests/PlaybackEffectsChecks -- --source-workflow-smoke`
 
-This explicitly generates a four-second stereo/SDR fixture, checks channel
+This explicitly generates a 24fps fixture for 60fps draft preview and a four-second stereo/SDR fixture, checks channel
 routing and gain, loudness/colour analysis, software preview versus production
 export graph and encoded delivery, and nested source effects. No CI/build
 workflow is added; compile and run the checks on the Windows development

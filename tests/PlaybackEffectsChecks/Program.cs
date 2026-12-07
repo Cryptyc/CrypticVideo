@@ -232,6 +232,129 @@ Check("oversized source metadata cannot replace a readable project", () =>
     finally { Directory.Delete(folder, recursive: true); }
 });
 
+Check("recording generations protect relink history, persisted analysis and attribute clipboard", () =>
+{
+    var folder = Path.Combine(Path.GetTempPath(), "cv-recording-generation-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        var originalPath = Path.Combine(folder, "original.mov");
+        var copyPath = Path.Combine(folder, "same.mov");
+        var changedPath = Path.Combine(folder, "changed.mov");
+        File.WriteAllText(originalPath, "original recording");
+        File.Copy(originalPath, copyPath);
+        File.WriteAllText(changedPath, "different recording");
+        MediaAsset Asset(string path, double duration = 20) => new()
+        {
+            FilePath = path, HasAudio = true, HasVideo = true, DurationSeconds = duration,
+            FramesPerSecond = 30, Width = 1920, Height = 1080, AudioChannelLayout = "stereo"
+        };
+        var source = Asset(originalPath);
+        var stamp = MediaSourceFileStamp.Capture(originalPath);
+        source.ContentSha256 = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            File.ReadAllBytes(originalPath))).ToLowerInvariant();
+        source.FingerprintSize = stamp.Size;
+        source.FingerprintWriteTicks = stamp.LastWriteTicks;
+        File.Delete(originalPath);
+        var exact = Asset(copyPath);
+        MediaLibraryService.VerifyEquivalentRecordingAsync(source, exact,
+            MediaSourceFileStamp.Capture(copyPath)).GetAwaiter().GetResult();
+        var same = MediaLibraryService.WithRelinkedFile(source, exact);
+        Expect(!MediaSourceTransaction.RecordingChanged(source, same) &&
+            SourceProcessingService.AudioIdentity(same) == SourceProcessingService.AudioIdentity(source),
+            "verified identical relink invalidated source identity");
+
+        var project = new EditorProject();
+        project.Media.Add(source);
+        var clip = project.AddToTimeline(source, 2, 0);
+        clip.Duration = 4;
+        clip.DialogueCleanup = new DialogueCleanupSettings(EnhanceVoice: true, ReduceNoise: true,
+            NoiseBands: new double[15], LoudnessMatchGainDb: 3,
+            NoiseSourceIdentity: SourceProcessingService.AudioIdentity(source),
+            LoudnessSourceIdentity: SourceProcessingService.AudioIdentity(source));
+        clip.Masks.Add(new ClipMask("tracked", Track: new[] { new MaskTrackPoint(0, .5, .5) }));
+        clip.Zoom = 1.5;
+        var clipboard = ClipAttributeSnapshot.Capture(clip, source);
+        var different = MediaLibraryService.WithRelinkedFile(source, Asset(changedPath, 8));
+        Expect(different.Id == source.Id && MediaSourceTransaction.RecordingChanged(source, different) &&
+            SourceProcessingService.AudioIdentity(source) != SourceProcessingService.AudioIdentity(different),
+            "different recording retained analysis identity");
+        Expect(MediaSourceTransaction.Problem(project, source, different) is not null,
+            "unverified recording accepted with tracked masks");
+        var safeClipboard = clipboard.ForTarget(different);
+        Expect(safeClipboard.Values.Zoom == 1.5 && safeClipboard.Values.Masks.Count == 1 &&
+            safeClipboard.Values.Masks[0].Track is null && safeClipboard.Values.DialogueCleanup.NoiseBands is null &&
+            safeClipboard.Values.DialogueCleanup.LoudnessMatchGainDb == 0 &&
+            safeClipboard.Values.DialogueCleanup.EnhanceVoice, "unsafe attributes survived or reusable settings lost");
+        Expect(clipboard.ForTarget(same).Values.Masks[0].Track?.Count == 1 &&
+            clipboard.ForTarget(same).Values.DialogueCleanup.NoiseBands?.Length == 15,
+            "verified recording lost reusable analysis");
+        clip.Masks.Clear();
+        var old = clip.DialogueCleanup;
+        var legacy = old with { NoiseSourceIdentity = null, LoudnessSourceIdentity = null };
+        Expect(SourceProcessingService.EffectiveCleanup(legacy, different).NoiseBands is null,
+            "untagged legacy analysis revived after recording switch");
+        var history = new TimelineEditHistory();
+        var unsafeState = TimelineState.Capture(project, Array.Empty<string>());
+        clip.DialogueCleanup = new DialogueCleanupSettings();
+        clip.Duration = 12;
+        var longState = TimelineState.Capture(project, Array.Empty<string>());
+        clip.Duration = 4;
+        var safe = TimelineState.Capture(project, Array.Empty<string>());
+        history.Record(unsafeState, longState); history.Record(longState, safe);
+        Expect(MediaSourceTransaction.Problem(project, source, different) is null &&
+            history.PruneForSource(different, true) == 2 && !history.CanUndo,
+            "relink preserved incompatible range or old analysis history");
+        clip.DialogueCleanup = old;
+        var inactive = project.CreateSequence("Other sequence");
+        inactive.Clips.Add(clip.Copy(0, 4, 0));
+        Expect(MediaSourceTransaction.InvalidateAudioAnalysis(project, source, different) == 2 &&
+            project.Sequences.SelectMany(s => s.Clips).All(c => c.DialogueCleanup.NoiseBands is null),
+            "source switch did not invalidate all sequences");
+        project.Media[0] = different;
+        var path = Path.Combine(folder, "generation.crypticvideo");
+        ProjectFileService.SaveAsync(ProjectFileService.Capture(project, path, false, 300, 300), path)
+            .GetAwaiter().GetResult();
+        var reopened = ProjectFileService.ToModel(ProjectFileService.ReadAsync(path).GetAwaiter().GetResult(), path);
+        Expect(reopened.Media.Single().SourceGeneration == different.SourceGeneration &&
+            SourceProcessingService.AudioIdentity(reopened.Media.Single()) == SourceProcessingService.AudioIdentity(different),
+            "recording generation did not survive save/reopen");
+        var conformed = MediaIngestService.WithActivePath(different, Asset(copyPath, 8), changedPath, copyPath);
+        Expect(MediaSourceTransaction.RecordingChanged(different, conformed),
+            "conformed signal reused prior analysis generation");
+    }
+    finally { Directory.Delete(folder, recursive: true); }
+});
+
+Check("bounded project stream stops before the byte limit", () =>
+{
+    using var output = new MemoryStream();
+    using var bounded = new BoundedProjectWriteStream(output, 8);
+    bounded.Write(new byte[5], 0, 5);
+    bounded.WriteAsync(new byte[3].AsMemory()).AsTask().GetAwaiter().GetResult();
+    var refused = false;
+    try { bounded.WriteByte(1); }
+    catch (InvalidDataException) { refused = true; }
+    Expect(refused && output.Length == 8, "bounded writer crossed its byte limit");
+});
+
+Check("source preview pads mixed-frame-rate input before selecting output", () =>
+{
+    var source = new MediaAsset { FilePath = "24fps.mov", HasVideo = true,
+        DurationSeconds = 10, FramesPerSecond = 24 };
+    var canvas = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps60 };
+    foreach (var time in new[] { 0d, .02, 1.137, 9.99 })
+    {
+        var window = SourceProcessingService.PreviewSequence(source, new(), canvas, new(), time);
+        var frame = SourceProcessingService.PreviewFrame(window, time);
+        Expect(window.DurationSeconds >= 3d / 24 && window.Clips[0].SourceIn <= time &&
+            frame >= 0 && frame < Math.Ceiling(window.DurationSeconds * 60), "insufficient source decode window");
+        var represented = window.Clips[0].SourceIn + frame / 60d;
+        Expect(represented <= time + 1e-6 && time - represented <= 2d / 60,
+            "padded window selected wrong output frame");
+    }
+});
+
 Check("source edits have independent bounded history and shorter replacements retain static masks", () =>
 {
     var project = new EditorProject();

@@ -112,11 +112,6 @@ public partial class MainWindow
         var result = PublishMediaSourceSwitch(current, target, preserveSourceHistory: true);
         var removed = result.RemovedHistory;
         RefreshAfterMediaSourceSwitch();
-        _timelineMediaCache.Clear();
-        _stillCache.Clear();
-        CancelRenderCachePlanning();
-        _renderCache.ResetProject();
-        RestoreSavedPrerenderRegions();
         if (_mediaList is not null) _mediaList.SelectedItem = target;
         RefreshClipViews();
         QueueStillPreview();
