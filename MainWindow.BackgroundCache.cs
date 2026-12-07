@@ -81,6 +81,17 @@ public partial class MainWindow
         _renderCache.SetPlaybackPressure(false);
     }
 
+    /// <summary>Rebase interval-based load feedback when the live GPU
+    /// effect graph changes. Keep cumulative presented/dropped baselines:
+    /// the audio-clock generation continues, so zeroing them would
+    /// re-count its entire past as one new bad interval.</summary>
+    private void ResetCachePressureForLiveGraphEdit()
+    {
+        _cachePlaybackPressure.Reset();
+        _renderCache.SetPlaybackPressure(false);
+        _gpuCompositeSurface?.ObservePlaybackPressure(0);
+    }
+
     private void UpdateCachePlaybackPressure(PreviewPlaybackTelemetry sample)
     {
         var presented = Math.Max(0, sample.Presented - _cacheLastPresented);
