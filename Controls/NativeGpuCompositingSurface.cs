@@ -36,6 +36,10 @@ internal sealed class NativeGpuCompositingSurface : Control
     private SequenceSettings _monitorSettings = SequenceSettings.Default;
     private bool _pausedQuality;
     private int _slowWindows;
+    private int _transportSlowWindows;
+    private readonly GpuPreviewWorkloadBudget _gpuWorkload = new();
+    internal double EstimatedNativeRenderWallMs => _gpuWorkload.EstimatedRenderMs;
+    internal int WorkloadSlowWindows => _gpuWorkload.SlowWindows;
     // Largest output height this device has actually opened after a larger
     // size failed (0 = no known limit). Keeps a 4K attempt that runs out of
     // texture memory from turning GPU FX off on every pause.
@@ -108,8 +112,12 @@ internal sealed class NativeGpuCompositingSurface : Control
     // Reconfiguration happens only on an explicit quality/seek/viewport
     // change. Telemetry is remembered but never tears down a GPU compositor
     // in the middle of an audio-clock playback generation.
-    public void ObservePlaybackPressure(int slowIntervals) =>
-        _slowWindows = Math.Clamp(slowIntervals, 0, 4);
+    public void ObservePlaybackPressure(int slowIntervals)
+    {
+        _transportSlowWindows = Math.Clamp(slowIntervals, 0, 4);
+        _slowWindows = GpuPreviewWorkloadBudget.EffectiveSlowWindows(
+            _transportSlowWindows, _gpuWorkload.SlowWindows);
+    }
 
     public void ConfigureQuality(PreviewResolutionMode mode,
         SequenceSettings settings, bool paused)
@@ -254,6 +262,14 @@ internal sealed class NativeGpuCompositingSurface : Control
         }
 
         var generation = ++_generation;
+        // A wholly new source plan has no predictive cost history. A
+        // quality-only restart keeps its own measured workload so adaptive
+        // sizing has meaningful evidence at the next safe boundary.
+        if (forcedSize is null)
+        {
+            _gpuWorkload.Reset();
+            _slowWindows = _transportSlowWindows;
+        }
         _size = forcedSize ?? TargetSize();
         _plan = plan;
         ++_planEpoch;
@@ -479,6 +495,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         {
             using var timer = RendererProfiler.Measure(
                 "Native HLSL composition + D3D11VA conversion wall");
+            var nativeStartedAt = Stopwatch.GetTimestamp();
             var result = await Task.Run(() =>
             {
                 var status = renderer.Render(times, parameters, slot,
@@ -486,6 +503,22 @@ internal sealed class NativeGpuCompositingSurface : Control
                 return (status, activeLayers);
             });
             if (generation != _generation || !_ready) return;
+            if (audioDeadline)
+            {
+                var wallMs = Stopwatch.GetElapsedTime(nativeStartedAt)
+                    .TotalMilliseconds;
+                if (result.status == NativeGpuCompositor.FrameStatus.Busy)
+                    _gpuWorkload.ObserveBusy();
+                else
+                    _gpuWorkload.ObserveRender(wallMs,
+                        _monitorSettings.FrameRate.Value);
+                _slowWindows = GpuPreviewWorkloadBudget.EffectiveSlowWindows(
+                    _transportSlowWindows, _gpuWorkload.SlowWindows);
+                RendererProfiler.Observe("Native GPU composition wall ms",
+                    wallMs);
+                RendererProfiler.Observe("Native GPU workload pressure",
+                    _gpuWorkload.SlowWindows);
+            }
             // A frame from a superseded plan epoch is still presented. Only
             // one render is ever in flight, so it can never appear after a
             // frame of the newer plan, and it comes from one complete,
