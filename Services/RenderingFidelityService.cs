@@ -44,7 +44,7 @@ internal static class RenderingFidelityService
     internal sealed record Report(
         string Status, string GraphSha256, string MediaFingerprint,
         string OutputFormat, string GpuStatus, string? GpuError,
-        bool SoftwarePassed, bool NativeCompared, bool NativePassed,
+        bool SoftwarePassed, bool NativeAttempted, bool NativeCompared, bool NativePassed,
         int RequestedFrames, IReadOnlyList<FrameResult> Frames,
         string? Warning);
 
@@ -274,6 +274,7 @@ internal static class RenderingFidelityService
         var mediaFingerprint = MediaFingerprint(snapshot);
         var results = new List<FrameResult>(frames.Count);
         string? gpuError = null;
+        var gpuAttempted = false;
         NativeGpuCompositor? native = null;
         GpuCompositePlan? plan = null;
         if (!OperatingSystem.IsWindows() || !NativeGpuDecoder.IsInstalled)
@@ -283,6 +284,7 @@ internal static class RenderingFidelityService
             try
             {
                 plan = GpuCompositePlan.Build(snapshot, media);
+                gpuAttempted = true;
                 native = NativeGpuCompositor.Open(plan, Width, Height);
             }
             catch (Exception ex) when (
@@ -340,11 +342,13 @@ internal static class RenderingFidelityService
                 r.NativeVsSoftware!.Passed);
         var status = !softPass ? "SoftwareMismatch" :
             nativeCompared ? nativePass ? "Passed" : "NativeMismatch" :
+            gpuAttempted ? "NativeCaptureFailed" :
             gpuError is not null ? "NativeUnavailable" : "Inconclusive";
         return new Report(status, fingerprint, mediaFingerprint,
             $"{Width}x{Height} SDR Rec.709 BGRA8 (RGB channels compared)",
             nativeCompared ? "Compared" : "Unavailable",
-            gpuError, softPass, nativeCompared, nativePass, frames.Count,
+            gpuError, softPass, gpuAttempted, nativeCompared, nativePass,
+            frames.Count,
             results,
             "Export reference is the exact production VIDEO FILTER GRAPH " +
             "captured before encoding, not a decoded H.264 delivery file. " +
