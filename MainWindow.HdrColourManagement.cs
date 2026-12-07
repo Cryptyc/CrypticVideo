@@ -246,5 +246,6 @@ public partial class MainWindow
             }
         }
         finally { _syncingHdr = false; }
+        RefreshProfessionalViewerTools();
     }
 }
