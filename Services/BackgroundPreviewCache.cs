@@ -53,6 +53,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
     private bool _enabled;
     private int _limitMb;
     private bool _disposed;
+    private double _estimatedTileRenderSeconds;
 
     // Optional, internal test seam. The real FFmpeg job still runs when
     // this delegate returns, and cancellation is the real worker token.
@@ -84,6 +85,13 @@ internal sealed class BackgroundPreviewCache : IDisposable
 
     public bool Enabled { get { lock (_gate) return _enabled && !_disposed; } }
     public int LimitMb { get { lock (_gate) return _limitMb; } }
+    /// <summary>EWMA of successfully completed FFV1 tile jobs, including
+    /// process startup. Read while planning a future tile; never block the
+    /// viewer or use this value to create an additional render worker.</summary>
+    internal double EstimatedTileRenderSeconds
+    {
+        get { lock (_gate) return _estimatedTileRenderSeconds; }
+    }
 
     /// <summary>Foreground video and interactive scrubbing always outrank
     /// low-priority FFV1 generation. Keep completed files and the planned
@@ -441,9 +449,27 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 }
 
                 NotifyChanged();
+                var startedAt = Stopwatch.GetTimestamp();
                 Task task = RenderSegmentAsync(job, version, cancellation.Token);
                 lock (_gate) _activeTask = task;
-                try { await task; }
+                try
+                {
+                    await task;
+                    if (!cancellation.IsCancellationRequested && Ready(job))
+                    {
+                        var seconds = Stopwatch.GetElapsedTime(startedAt)
+                            .TotalSeconds;
+                        lock (_gate)
+                            if (seconds > 0 && double.IsFinite(seconds))
+                                _estimatedTileRenderSeconds =
+                                    _estimatedTileRenderSeconds <= 0
+                                        ? seconds
+                                        : .25 * Math.Min(seconds, 60) +
+                                          .75 * _estimatedTileRenderSeconds;
+                        RendererProfiler.Observe(
+                            "FFV1 cache completed tile seconds", seconds);
+                    }
+                }
                 catch (OperationCanceledException) { }
                 catch (Exception)
                 {
