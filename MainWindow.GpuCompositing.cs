@@ -256,6 +256,7 @@ public partial class MainWindow
             return;
         }
         _gpuCompositeChanging = true;
+        var installedByThisRequest = false;
         var cancel = new CancellationTokenSource();
         _gpuAdvancedPreparationCancel = cancel;
         if (_gpuAdvancedPrepareButton is not null)
@@ -300,6 +301,7 @@ public partial class MainWindow
 
             _gpuPreparedMonitorHighQuality = highQualityMonitor;
             _gpuCompositePlan = plan;
+            installedByThisRequest = true;
             _gpuCompositeProject = project;
             _gpuCompositeSequenceId = id;
             _gpuCompositeRevision = revision;
@@ -331,17 +333,28 @@ public partial class MainWindow
                     "). Native D3D11VA/HLSL playback is active; " +
                     "HDR tone mapping occurred in FFmpeg, not raw HDR output.");
             }
+            else
+            {
+                await StopGpuCompositingAsync();
+                installedByThisRequest = false;
+                SetStatus("GPU monitoring unavailable; continuing with " +
+                    "the colour-managed FFmpeg viewer.");
+            }
         }
         catch (OperationCanceledException)
         {
+            if (installedByThisRequest)
+                await StopGpuCompositingAsync();
             if (!_closing) SetStatus(
                 "Advanced GPU preparation cancelled; standard FFmpeg preview remains active.");
         }
         catch (Exception ex)
         {
+            if (installedByThisRequest)
+                await StopGpuCompositingAsync();
             if (!_closing) SetStatus(
                 "Advanced GPU preparation unavailable: " + ex.Message +
-                ". Existing FFmpeg preview was not changed.");
+                ". Colour-managed FFmpeg preview remains available.");
         }
         finally
         {
