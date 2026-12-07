@@ -41,8 +41,13 @@ public partial class MainWindow
         var dropped = Math.Max(0, sample.Dropped - _cacheLastDropped);
         _cacheLastPresented = sample.Presented;
         _cacheLastDropped = sample.Dropped;
+        // Playback telemetry's maximum lateness is cumulative for the
+        // generation. Once the current interval has no dropped frames,
+        // don't keep throttling on an old one-off lateness spike.
+        var currentIntervalLateness = dropped > 0
+            ? sample.MaximumLatenessMs : 0;
         var throttle = _cachePlaybackPressure.Observe(
-            presented, dropped, sample.MaximumLatenessMs);
+            presented, dropped, currentIntervalLateness);
         _renderCache.SetPlaybackPressure(throttle);
         _gpuCompositeSurface?.ObservePlaybackPressure(
             Math.Max(_compositePlayer.SlowPreviewWindows,
