@@ -43,6 +43,9 @@ entire render graph and every intermediate shader stage untouched.
 - **Clean**: passes pixel RGB unchanged, including alpha.
 - In software mode these GPU-only signal visualisations are disabled.
   The standard scopes still measure the existing SDR-composited bitmap.
+- During native GPU monitoring, old software scope samples are cleared and
+  the scopes panel explicitly reports that live GPU pixels are unavailable
+  without readback. Frozen SDR plots are never mislabelled as HDR scopes.
 
 These are **SDR signal aids** and cannot measure HDR clipping or
 HDR10 mastering peak nits. No GPU readback, extra output surface,
@@ -86,7 +89,8 @@ On Windows:
 ```powershell
 dotnet build CrypticVideo.csproj -c Debug -p:BuildNativeGpuDecoder=true
 dotnet run -c Debug --project tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj
-.\scripts\Build-GpuDecoder.ps1
+.\scripts\Generate-RenderBenchmarkMedia.ps1
+.\scripts\Build-GpuDecoder.ps1 -SmokeTest -SmokeVideo .\benchmark-media\phase0-a-1080p30.mp4
 ```
 
 Manual acceptance:
@@ -98,6 +102,8 @@ Manual acceptance:
   old prepared GPU output is never treated as a current plan.
 - Cycle GPU Zebra/False colour/Clean during playback and while paused;
   confirm intermediate effects and final export remain unchanged.
+  The optional native compositor smoke renders a known WIC test pattern,
+  confirms clean BGRA parity, and verifies false-colour and zebra pixels.
 - Cycle all five safe-guide modes with GPU FX enabled and disabled,
   and use the existing transform, keyer and A/B comparisons.
 - Simulate GPU device loss, pause, seek, resize and switch projects;
