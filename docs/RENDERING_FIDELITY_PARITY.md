@@ -56,8 +56,9 @@ differ slightly from FFmpeg; these thresholds are intentionally not
 pixel-exact. They are **not a certification of the visual quality** or a
 replacement for direct monitor/export inspection.
 
-The JSON output contains timestamps/frame numbers, pass/fail, both SHA-256
-graph/media fingerprints, hardware availability and measured RGB errors.
+The JSON output contains timestamps/frame numbers, pass/fail, SHA-256
+graph/media fingerprints, an actual FFmpeg executable SHA-256, hardware
+availability and measured RGB errors.
 **No source filesystem paths or source frames** are written into the report.
 The fingerprints let you identify changes without embedding private media.
 
