@@ -23,6 +23,10 @@ public partial class MainWindow
                 0.4 / Math.Max(1, _project.FrameRate))
             _cacheSeekDirection = seconds > _cacheLastSeekSeconds ? 1 : -1;
         _cacheLastSeekSeconds = seconds;
+        // Invalidate a planner already hashing the previous viewport.
+        // Otherwise it could finish later and unsuspend the FFV1 worker
+        // during the newest drag gesture.
+        CancelRenderCachePlanning();
         _renderCache.SetForegroundDemand(interactiveSeek: true,
             gpuFirstPlayback: HasEligibleGpuFirstPlan());
     }
@@ -140,6 +144,8 @@ public partial class MainWindow
                 // A temporarily invalid edit or missing source is diagnosed
                 // by the foreground preview, not by low-priority caching.
                 DiagnosticsLog.LogIgnored("Background cache planning", ex);
+                _renderCache.SetForegroundDemand(false,
+                    _playingRequested && _activeGpuFirstPlayback);
             }
         };
     }
