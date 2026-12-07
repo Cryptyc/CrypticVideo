@@ -708,9 +708,10 @@ internal static class TimelineRenderService
                     sequence.FramesPerSecond));
                 output.Append("aresample=48000,aformat=channel_layouts=stereo,");
                 var gain = ClipEffectFilterBuilder.VolumeExpression(clip.Effects, clip.Keyframes);
-                output.Append("anull");
-                output.Append(StackEffectFilterBuilder.Audio(clip.SourceEffects));
-                output.Append($",volume={gain}:eval=frame");
+                var sourceAudioEffects = StackEffectFilterBuilder.Audio(clip.SourceEffects);
+                if (sourceAudioEffects.Length > 0)
+                    output.Append("anull" + sourceAudioEffects + ",");
+                output.Append($"volume={gain}:eval=frame");
                 output.Append(StackEffectFilterBuilder.Audio(clip.Effects.EffectStack));
                 output.Append(DialogueCleanupFilterBuilder.Audio(clip.Effects.DialogueCleanup));
                 output.Append(",");

@@ -2,6 +2,31 @@
 
 This file contains the detailed feature descriptions, editing workflows, implementation notes, and manual regression checklists previously kept in README.md. For building and running the editor, see README.md.
 
+## Professional Source Media Workflow — PR 3
+
+Select one asset in the Media panel and open **Source workflow…**.
+Set source-wide exposure, temperature and tint, a static ordered
+video/audio effect stack, or stereo channel mapping. Every timeline
+instance inherits these settings before its clip-local effects and
+masks. The production FFmpeg graph covers preview and export, including
+nested sequences. Unsupported native video paths fall back to FFmpeg.
+
+The Source / Record monitor saves named source-time markers and reusable
+In/Out ranges (subclips). Load a range to perform an ordinary targeted
+insert or overwrite edit. The monitor displays original footage, not
+the corrected record composite. Camera/container tags are retained and
+searchable. Find clip usage jumps to instances across all sequences.
+Compatible source replacement preserves the stable media ID and
+annotations; source-dependent tracking/analysis and multicam definitions
+must be resolved first, and replacement clears undo/redo after confirmation.
+
+File > Save Project Template creates a separate template, with either
+layout/mixer/bin settings only or the timeline and media references too.
+File > New From Template opens an untitled independent project. Neither
+command modifies the original project. Source media is referenced, not copied.
+
+See docs/PROFESSIONAL_SOURCE_MEDIA.md for limitations and verification.
+
 ## GPU HDR Monitoring and Professional Viewer Tools — Preview PR 6
 
 An explicit HDR → GPU SDR monitor command prepares a bounded,

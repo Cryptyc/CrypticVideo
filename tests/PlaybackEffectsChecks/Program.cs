@@ -34,6 +34,90 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("source workflow validates exact annotations and stereo routing", () =>
+{
+    var valid = new SourceMediaSettings(new SourceCorrection(.25, .1, -.2),
+        SourceAudioMapping.SwapStereo,
+        new[] { new SourceMarker("m", "Action", 61d / 60) },
+        new[] { new SourceSubclip("s", "Take", 61d / 60, 4.125) },
+        new[] { new StackEffect("fx", StackEffectKind.Blur, 2) });
+    Expect(SourceMediaSettings.IsValid(valid, 10, true, true, "stereo"), "valid source rejected");
+    Expect(!SourceMediaSettings.IsValid(valid, 4, true, true, "stereo"), "out-of-range subclip accepted");
+    Expect(!SourceMediaSettings.IsValid(valid, 10, true, true, "mono"), "unverified channel map accepted");
+    Expect(!SourceMediaSettings.IsValid(valid with { Correction = new SourceCorrection(double.NaN) },
+        10, true, true, "stereo"), "non-finite correction accepted");
+    Expect(!SourceMediaSettings.IsValid(valid with { Effects = new[]
+        { new StackEffect("fx", StackEffectKind.Blur, 100) } }, 10, true, true, "stereo"),
+        "invalid source effect accepted");
+    Expect(SourceMediaSettings.AudioFilter(SourceAudioMapping.SwapStereo) ==
+        "pan=stereo|c0=c1|c1=c0,", "incorrect channel swap");
+});
+
+Check("source workflow capture, graph, save and template isolation", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "cv-source-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(root);
+    try
+    {
+        var mediaPath = Path.Combine(root, "source.mov");
+        // Graph serialization checks use file identity only: no FFmpeg process.
+        File.WriteAllText(mediaPath, "graph-only fixture");
+        var project = new EditorProject();
+        var asset = new MediaAsset
+        {
+            FilePath = mediaPath, DurationSeconds = 12, HasVideo = true, HasAudio = true,
+            Width = 1920, Height = 1080, FramesPerSecond = 30, AudioChannelLayout = "stereo",
+            Camera = new CameraMetadata("Camera make", "Model", Reel: "A001"),
+            SourceSettings = new SourceMediaSettings(new SourceCorrection(.25, .1, 0),
+                SourceAudioMapping.LeftToBoth,
+                new[] { new SourceMarker("m", "Action", 61d / 60) },
+                new[] { new SourceSubclip("s", "Take", 61d / 60, 4.125) },
+                new[] { new StackEffect("fx", StackEffectKind.Blur, 2) })
+        };
+        project.Media.Add(asset);
+        var clip = project.AddLinkedToTimeline(asset, 2, 0);
+        clip.Grade = new ColorGrade(Exposure: -.5);
+        project.AddLinkedToTimeline(asset, 2, 12);
+        var snapshot = TimelineRenderService.Capture(project);
+        Expect(snapshot.Clips.Where(c => !c.IsAudio).All(c =>
+            c.SourceCorrection?.Exposure == .25 && c.SourceEffects?.Count == 1),
+            "source grade/effects not inherited");
+        Expect(snapshot.Clips.Where(c => c.IsAudio).All(c =>
+            c.SourceAudioMapping == SourceAudioMapping.LeftToBoth), "audio routing not inherited");
+        var graph = TimelineRenderService.BuildFilterGraph(snapshot,
+            new ExportSettings("fixture.mp4", "libx264", 960, 540, 2000));
+        var sourceGrade = graph.IndexOf("exposure=exposure=0.25", StringComparison.Ordinal);
+        var localGrade = graph.IndexOf("exposure=exposure=-0.5", StringComparison.Ordinal);
+        Expect(sourceGrade >= 0 && localGrade > sourceGrade && graph.Contains("gblur=sigma=2"),
+            "source effects did not precede local grade");
+        Expect(graph.Contains("pan=stereo|c0=c0|c1=c0"), "channel map not compiled");
+        var identity = PlaybackAudioIdentity.Of(snapshot);
+        var path = Path.Combine(root, "project.crypticvideo");
+        var captured = ProjectFileService.Capture(project, path, false, 300, 300);
+        ProjectFileService.SaveAsync(captured, path).GetAwaiter().GetResult();
+        var restored = ProjectFileService.ToModel(ProjectFileService.ReadAsync(path).GetAwaiter().GetResult(), path);
+        var saved = restored.Media.Single();
+        Near(saved.SourceSettings.SubclipList.Single().In, 61d / 60, "subclip precision lost");
+        Expect(saved.Camera.Reel == "A001" && saved.SourceSettings.EffectList.Count == 1 &&
+            saved.SourceSettings.AudioMapping == SourceAudioMapping.LeftToBoth, "source metadata lost");
+        var replaced = MediaLibraryService.WithRelinkedFile(asset, asset);
+        Expect(replaced.SourceSettings == asset.SourceSettings && replaced.Id == asset.Id,
+            "relink discarded source annotations");
+        asset.SourceSettings = asset.SourceSettings with { AudioMapping = SourceAudioMapping.Original };
+        Expect(PlaybackAudioIdentity.Of(TimelineRenderService.Capture(project)) != identity,
+            "audio identity did not change");
+        Expect(snapshot.Clips.First().SourceAudioMapping == SourceAudioMapping.LeftToBoth,
+            "previous snapshot changed");
+        var template = ProjectFileService.Capture(project, path, false, 300, 300);
+        ProjectTemplateService.Prepare(template, layoutOnly: true);
+        Expect(template.Media.Count == 0 && template.Sequences.All(s => s.Clips.Count == 0) &&
+            project.Media.Count == 1 && project.Clips.Count == 4, "template altered the original project");
+        Expect(template.Sequences.Single().Tracks.Count == project.Tracks.Count,
+            "template lost track layout");
+    }
+    finally { Directory.Delete(root, recursive: true); }
+});
+
 Check("professional trim range follows rational sequence frames", () =>
 {
     var fps = 30000d / 1001;

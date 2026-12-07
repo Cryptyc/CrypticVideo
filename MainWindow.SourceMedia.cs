@@ -269,6 +269,9 @@ public partial class MainWindow
         {
             var replacement = await FfmpegMediaService.ProbeAsync(path);
             if (!ReferenceEquals(project, _project) || !project.Media.Contains(asset)) return;
+            if (string.Equals(Path.GetFullPath(asset.FilePath), Path.GetFullPath(replacement.FilePath),
+                    StringComparison.OrdinalIgnoreCase))
+                throw new InvalidOperationException("Choose a different source file.");
             string? Problem()
             {
                 // Conservative: require the entire original source span, not just
@@ -301,6 +304,8 @@ public partial class MainWindow
             if (Problem() is { } changed) throw new InvalidOperationException(changed);
             PausePlayback();
             CommitEdit();
+            _maskTrackingCancellation?.Cancel();
+            _stabilizationCancellation?.Cancel();
             var index = project.Media.IndexOf(asset);
             var updated = MediaLibraryService.WithRelinkedFile(asset, replacement);
             project.Media[index] = updated;
@@ -308,6 +313,7 @@ public partial class MainWindow
             // allow an undo into tracking data for a different physical file.
             _editHistory.Clear();
             _sequenceHistories.Clear();
+            _clipClipboard = Array.Empty<TimelineClipState>();
             _timelineMediaCache.Clear();
             _stillCache.Clear();
             _sourceWindow?.Refresh(updated);

@@ -27,7 +27,13 @@ public partial class MainWindow
         var path = file?.TryGetLocalPath();
         if (string.IsNullOrWhiteSpace(path) || !ReferenceEquals(origin, _project)) return;
         if (!path.EndsWith(ProjectTemplateService.Extension, StringComparison.OrdinalIgnoreCase))
+        {
             path += ProjectTemplateService.Extension;
+            if (File.Exists(path) && await AskAsync("Overwrite template?", path, "Overwrite", "Cancel") != "Overwrite") return;
+        }
+        if (_projectPath is not null && string.Equals(Path.GetFullPath(_projectPath),
+                Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase))
+        { SetStatus("Choose a template path distinct from the current project."); return; }
         await _saveGate.WaitAsync();
         try
         {
