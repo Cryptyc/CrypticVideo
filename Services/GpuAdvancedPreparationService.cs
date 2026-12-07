@@ -151,8 +151,15 @@ internal static class GpuAdvancedPreparationService
             }).ToArray();
         var json = JsonSerializer.Serialize(new
         {
-            CacheFormat = "gpu-advanced-hdr-monitor-v2",
-            Resolution = $"{width}x{height} SDR Rec709 H264 {bitrate}kbps",
+            // Preserve the exact old fingerprint for ordinary 960x540
+            // advanced previews. Only the new HDR-monitor quality gets a
+            // separate fingerprint, avoiding unnecessary re-encodes.
+            CacheFormat = width == DefaultWidth && height == DefaultHeight
+                ? "gpu-advanced-phase5-v1"
+                : "gpu-advanced-hdr-monitor-v2",
+            Resolution = width == DefaultWidth && height == DefaultHeight
+                ? "960x540 SDR Rec709 H264 20Mbps"
+                : $"{width}x{height} SDR Rec709 H264 {bitrate / 1000}Mbps",
             Source = sequence,
             Files = sources
         }, new JsonSerializerOptions { MaxDepth = 256 });
