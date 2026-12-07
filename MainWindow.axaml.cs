@@ -1828,6 +1828,17 @@ public partial class MainWindow : Window
         ResetAudioMeters();
         ResetAudioWorkspaceTelemetry();
         SetPlayButtons();
+        if (wasPlaying)
+        {
+            // No playback telemetry will arrive after pause. Recover any
+            // pressure-throttled background cache and release the
+            // GPU-first suspension only after the current settled
+            // playhead has been replanned.
+            ResetCachePlaybackPressure();
+            _renderCache.SetForegroundDemand(
+                interactiveSeek: true, gpuFirstPlayback: false);
+            RequestRenderCacheSchedule();
+        }
         if (_renderCacheDeferredForLiveGpu)
         {
             // Live GPU edits during playback skipped the cache refresh.
