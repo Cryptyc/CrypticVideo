@@ -534,9 +534,15 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         double position, int requestedFrames, PreviewDecodeMode mode,
         Func<int, byte[], Task> acceptFrame, CancellationToken token,
         BackgroundPreviewCache? cache = null,
-        PreviewResolutionMode resolution = PreviewResolutionMode.Adaptive)
+        PreviewResolutionMode resolution = PreviewResolutionMode.Adaptive,
+        Func<int, CancellationToken, Task<bool>>? beforeRead = null,
+        Func<int, bool>? shouldRetain = null)
     {
-        if (requestedFrames is < 1 or > 40)
+        // Longer windows are reserved for demand-driven scrub sessions:
+        // their backpressure ensures the entire window isn't eagerly
+        // decoded or materialised as dozens of 2 MiB buffers.
+        var cap = beforeRead is null ? 40 : ScrubDecoderSession.MaximumFrames;
+        if (requestedFrames < 1 || requestedFrames > cap)
             throw new ArgumentOutOfRangeException(nameof(requestedFrames));
 
         var frameWindow = TimelinePreviewGraph.ForVideo(
@@ -548,6 +554,10 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         if (cache is not null && cache.TryGet(sequence, position,
                 out var segment, out var offset) &&
             segment is not null && segment.FrameCount - offset >= count &&
+            // FFV1 cache reads buffer a full segment before publishing. A
+            // long scrub window would transiently allocate 120 x 2 MiB.
+            // Reuse cached chunks only within the existing 24-frame bound.
+            (beforeRead is null || count <= 24) &&
             await DecodeCachedStillBurstAsync(cache, segment, offset,
                 count, acceptFrame, token))
             return;
@@ -587,19 +597,55 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                     () => FfmpegMediaService.Kill(process));
                 stderr = ReadLastErrorsAsync(process.StandardError);
                 var received = 0;
+                var pausedEarly = false;
                 for (var index = 0; index < count; index++)
                 {
                     token.ThrowIfCancellationRequested();
-                    var pixels = new byte[FrameBytes];
+                    if (beforeRead is not null &&
+                        !await beforeRead(index, token))
+                    {
+                        pausedEarly = true;
+                        break;
+                    }
+                    // For a fast leap forward, the decoded source frame
+                    // still has to be consumed in order, but obsolete
+                    // pixels must not allocate retained cache buffers.
+                    var interested = shouldRetain is null || shouldRetain(index);
+                    var pixels = interested ? new byte[FrameBytes] :
+                        System.Buffers.ArrayPool<byte>.Shared.Rent(FrameBytes);
                     try
                     {
-                        await process.StandardOutput.BaseStream.ReadExactlyAsync(
-                            pixels, token);
-                    }
-                    catch (EndOfStreamException) { break; }
+                        try
+                        {
+                            await process.StandardOutput.BaseStream.ReadExactlyAsync(
+                                pixels.AsMemory(0, FrameBytes), token);
+                        }
+                        catch (EndOfStreamException) { break; }
 
-                    await acceptFrame(index, pixels);
-                    received++;
+                        if (shouldRetain is null || shouldRetain(index))
+                        {
+                            if (!interested)
+                            {
+                                var copy = new byte[FrameBytes];
+                                Buffer.BlockCopy(pixels, 0, copy, 0, FrameBytes);
+                                await acceptFrame(index, copy);
+                            }
+                            else await acceptFrame(index, pixels);
+                        }
+                        received++;
+                    }
+                    finally
+                    {
+                        if (!interested)
+                            System.Buffers.ArrayPool<byte>.Shared.Return(pixels);
+                    }
+                }
+                if (pausedEarly)
+                {
+                    // The callback deliberately stops an idle session.
+                    // The process will be terminated by finally; don't
+                    // wait for all scheduled frames or mark GPU failure.
+                    return;
                 }
                 await process.WaitForExitAsync(token);
                 if (process.ExitCode != 0 || received == 0)
