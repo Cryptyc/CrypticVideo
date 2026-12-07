@@ -2248,6 +2248,53 @@ if (args.Length > 0 && args[0] == "--fidelity-matrix")
 }
 
 
+// Optional actual source decoder integration. Supply a moving conformed CFR
+// fixture at least four seconds long; see the workflow documentation.
+if (args.Length > 0 && args[0] == "--trim-smoke")
+{
+    if (args.Length != 2 || !File.Exists(args[1]))
+    {
+        Console.Error.WriteLine("Usage: --trim-smoke <conformed-cfr.mkv>");
+        Environment.ExitCode = 2;
+        return;
+    }
+    try
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+        var path = Path.GetFullPath(args[1]);
+        var probed = await FfmpegMediaService.ProbeAsync(path, deadline.Token);
+        var media = new MediaAsset { FilePath = path, ConformedFilePath = path,
+            HasVideo = probed.HasVideo, FramesPerSecond = probed.FramesPerSecond,
+            DurationSeconds = probed.DurationSeconds };
+        Expect(media.HasVideo && media.FramesPerSecond >= 15 && media.DurationSeconds >= 4,
+            "use a moving CFR source at least four seconds long");
+        using var decoder = new TrimSourceFrameCache();
+        var fps = media.FramesPerSecond;
+        var distant = (long)Math.Round(2 * fps);
+        foreach (var index in new long[] { 5, distant, 6, distant + 1, 7, distant + 2 })
+        {
+            var frame = await decoder.ReadFrameAsync(media, index / fps, deadline.Token);
+            Expect(frame is not null && TrimSourceFrameCache.MatchesGrid(frame.Time, index, fps),
+                "stream returned incorrect PTS");
+            var reference = await FfmpegMediaService.DecodeStillAsync(path, Math.Max(0, frame!.Time - .000002),
+                deadline.Token, mode: PreviewDecodeMode.Software, exactSource: true);
+            Expect(reference is not null && reference.SequenceEqual(frame.Pixels),
+                "verified stream differs from independent still");
+        }
+        Expect(decoder.ReusedWindows >= 4 && decoder.VerifiedStreamFrames >= 6 &&
+            decoder.OpenWindowCount >= 2 && decoder.OpenWindowCount <= TrimSourceFrameCache.MaximumPipes,
+            "distant boundaries did not reuse independent decoder windows");
+        var last = await decoder.ReadFrameAsync(media, media.DurationSeconds, deadline.Token);
+        Expect(last is not null && last.Time <= media.DurationSeconds, "last video timestamp unavailable");
+        Console.WriteLine("PASS verified source PTS, independent reference pixels, distant windows and last video frame.");
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine("FAIL real trim decoder: " + ex);
+        Environment.ExitCode = 1;
+    }
+}
+
 // Optional real FFmpeg process smoke: verify that one still decoder can
 // deliver two distinct seek targets after a pause/wake, and that it exits
 // without waiting for every frame in the bounded output window.
