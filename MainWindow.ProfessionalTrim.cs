@@ -17,6 +17,7 @@ namespace CrypticVideo;
 public partial class MainWindow
 {
     private Action<int, double>? _professionalTrimLoopEnded;
+    private Action<int, int>? _professionalTrimLoopStarted;
     private double? _professionalTrimPlaybackEnd;
 
     private void ChangeProfessionalTrackPolicy(int track, bool? target = null, bool? sync = null)
@@ -194,6 +195,7 @@ public partial class MainWindow
         var gate = new SemaphoreSlim(1);
         CancellationTokenSource? request = null;
         var decoder = new TrimSourceFrameCache();
+        var decoderIdle = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         var cards = new List<(StackPanel Panel, Image Image, TextBlock Label)>();
         var displayed = new WriteableBitmap?[4];
         for (var i = 0; i < displayed.Length; i++)
@@ -207,6 +209,13 @@ public partial class MainWindow
             cards.Add((card, image, label));
         }
         bool closed = false, looping = false;
+        decoderIdle.Tick += async (_, _) =>
+        {
+            if (closed || !gate.Wait(0)) return;
+            try { await Task.Run(decoder.ReleaseIdlePipes); }
+            finally { gate.Release(); }
+        };
+        decoderIdle.Start();
         double loopStart = 0, loopEnd = 0;
         bool Valid() => !closed && !_closing && ReferenceEquals(_project, project) && sequence == project.ActiveSequenceId && project.Clips.Contains(clip);
         TimelineTool Tool() => mode.SelectedIndex switch { 0 or 1 => TimelineTool.Ripple, 2 or 3 => TimelineTool.Roll, 4 => TimelineTool.Slip, _ => TimelineTool.Slide };
@@ -221,6 +230,7 @@ public partial class MainWindow
             looping = false;
             timer.Stop();
             _professionalTrimLoopEnded = null;
+            _professionalTrimLoopStarted = null;
             _professionalTrimPlaybackEnd = null;
             loop.Content = "Loop cut in program viewer";
             if (pause && Valid()) PausePlayback();
@@ -243,8 +253,13 @@ public partial class MainWindow
             progressWatch.Restart();
             _playingRequested = true;
             SetPlayButtons();
-            PlayCurrentSegment();
-            loopStartSerial = _gpuQualityStartSerial;
+            _professionalTrimLoopStarted = (generation, serial) =>
+            {
+                if (!looping || !Valid()) return;
+                loopGeneration = generation;
+                loopStartSerial = serial;
+                progressWatch.Restart();
+            };
             _professionalTrimLoopEnded = (generation, end) =>
             {
                 if (looping && Valid() && _gpuQualityStartSerial == loopStartSerial &&
@@ -252,21 +267,26 @@ public partial class MainWindow
                     end >= loopEnd - TimelineEditing.Frame(project) * .5)
                     naturalEnd = true;
             };
+            PlayCurrentSegment();
+            // Asynchronous GPU quality or VST preparation may legitimately
+            // start the generation later; the start callback owns the lease.
+            if (loopGeneration < 0) loopStartSerial = _gpuQualityStartSerial;
         }
         timer.Tick += (_, _) =>
         {
             if (!looping || !Valid()) { StopLoop(pause: false); return; }
             if (naturalEnd) { RestartLoop(); return; }
-            if (!_playingRequested || _gpuQualityStartSerial != loopStartSerial)
+            if (!_playingRequested)
             { StopLoop("Loop stopped: playback ended unexpectedly or was interrupted.", pause: false); return; }
-            if (_activePlaybackGeneration < 0)
+            if (loopGeneration < 0)
             {
-                if (progressWatch.Elapsed > TimeSpan.FromSeconds(10))
+                var limit = _vstAudioPrepareCancel is { IsCancellationRequested: false }
+                    ? TimeSpan.FromMinutes(2) : TimeSpan.FromSeconds(10);
+                if (progressWatch.Elapsed > limit)
                     StopLoop("Loop stopped: playback did not start.");
                 return;
             }
-            if (loopGeneration < 0) loopGeneration = _activePlaybackGeneration;
-            if (loopGeneration != _activePlaybackGeneration)
+            if (_gpuQualityStartSerial != loopStartSerial || loopGeneration != _activePlaybackGeneration)
             { StopLoop("Loop stopped: playback generation changed.", pause: false); return; }
             if (project.PlayheadSeconds > lastProgress + 1e-7)
             {
@@ -410,7 +430,7 @@ public partial class MainWindow
         mode.SelectionChanged += (_, _) => { if (Valid()) { _ = RefreshFrames(); if (looping) RestartLoop(); } };
         dialog.Closed += (_, _) =>
         {
-            closed = true; StopLoop(pause: false); request?.Cancel();
+            closed = true; decoderIdle.Stop(); StopLoop(pause: false); request?.Cancel();
             foreach (var card in cards) card.Image.Source = null;
             foreach (var bitmap in displayed) bitmap?.Dispose();
             _ = DisposeDecoderAsync();

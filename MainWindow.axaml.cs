@@ -2125,6 +2125,8 @@ public partial class MainWindow : Window
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
                 _project.PlayheadSeconds, _decodeMode, gpuFirst: _activeGpuFirstPlayback,
                 endAt: _professionalTrimPlaybackEnd);
+            if (_professionalTrimPlaybackEnd.HasValue)
+                _professionalTrimLoopStarted?.Invoke(_activePlaybackGeneration, qualityStart);
             _activePlaybackRevision = graphRevision;
             _activePlaybackVideoGraph = 0;
             _activePlaybackSequence = captured;
@@ -2164,9 +2166,11 @@ public partial class MainWindow : Window
         // The player owns all internal FFmpeg windows. This callback occurs
         // after the actual audio output clock reaches the sequence end.
         // Do not restart the player at a window boundary.
+        var trimLoop = _professionalTrimLoopEnded;
         PausePlayback();
-        _professionalTrimLoopEnded?.Invoke(generation, end);
-        SetStatus("Playback reached the end of the complete timeline.");
+        trimLoop?.Invoke(generation, end);
+        SetStatus(trimLoop is null ? "Playback reached the end of the complete timeline." :
+            "Trim loop reached its frame-aligned Out.");
     }
 
     private void UpdateGpuButton()

@@ -22,6 +22,7 @@ internal sealed class TrimSourceFrameCache : IDisposable
         public required long Next;
         public required long Last;
         public long Used;
+        public long LastActivity;
     }
     private readonly Dictionary<FrameKey, (byte[] Pixels, long Used)> _frames = new();
     private readonly Dictionary<SourceKey, Pipe> _pipes = new();
@@ -101,7 +102,8 @@ internal sealed class TrimSourceFrameCache : IDisposable
                         WindowFrames / fps, singleFrame: false, exactSource: true);
                     pipe = new Pipe { Process = process,
                         Errors = ChildProcess.ReadTailAsync(process.StandardError, ChildProcess.ErrorTailChars),
-                        Fps = fps, Next = target, Last = target + WindowFrames - 1, Used = ++_access };
+                        Fps = fps, Next = target, Last = target + WindowFrames - 1,
+                        Used = ++_access, LastActivity = Stopwatch.GetTimestamp() };
                     _pipes.Add(source, pipe);
                 }
                 else RendererProfiler.Observe("Trim monitor decoder reused", 1);
@@ -116,6 +118,7 @@ internal sealed class TrimSourceFrameCache : IDisposable
                     pipe.Next++;
                 }
                 pipe.Used = ++_access;
+                pipe.LastActivity = Stopwatch.GetTimestamp();
                 if (pipe.Next > pipe.Last) ClosePipe(source);
                 if (pixels is not null)
                 {
@@ -147,6 +150,15 @@ internal sealed class TrimSourceFrameCache : IDisposable
         {
             throw new TimeoutException("Source frame decode timed out.");
         }
+    }
+
+    internal void ReleaseIdlePipes()
+    {
+        if (_disposed) return;
+        foreach (var key in _pipes.Where(e =>
+            Stopwatch.GetElapsedTime(e.Value.LastActivity) >= TimeSpan.FromSeconds(2))
+            .Select(e => e.Key).ToArray())
+            ClosePipe(key);
     }
 
     public void Dispose()

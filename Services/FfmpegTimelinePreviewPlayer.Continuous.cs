@@ -252,6 +252,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                   videoCancellation.Cancel();
             }
 
+            if (!clockStarted && !token.IsCancellationRequested && generation == Generation)
+                throw new InvalidOperationException("Playback decoder returned no video frames.");
+
             // The last video frame is before the final PCM sample. Keep
             // the device open until the actual playback clock reaches the
             // sequence end, so the last audio tail is not truncated.
@@ -261,8 +264,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 double Elapsed() => audioClock?.Seconds ??
                     fallbackClock.Elapsed.TotalSeconds;
                 while (!token.IsCancellationRequested &&
-                       generation == Generation && Elapsed() < end - .002)
-                    await Task.Delay(15, token);
+                       generation == Generation && Elapsed() < end)
+                    await Task.Delay(TimeSpan.FromMilliseconds(
+                        Math.Clamp((end - Elapsed()) * 1000, 1, 15)), token);
             }
 
             if (!token.IsCancellationRequested && generation == Generation)

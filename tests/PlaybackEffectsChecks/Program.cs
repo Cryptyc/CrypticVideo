@@ -104,6 +104,42 @@ Check("professional trim track targeting and sync lock survive history and proje
     finally { if (File.Exists(path)) File.Delete(path); }
 });
 
+Check("professional trim Match Frame skips unsupported and hidden sources", () =>
+{
+    var project = new EditorProject();
+    project.Clips.Clear();
+    var path = Path.Combine(Path.GetTempPath(), "cv-match-" + Guid.NewGuid().ToString("N") + ".mp4");
+    try
+    {
+        File.WriteAllBytes(path, new byte[] { 0 });
+        var asset = new MediaAsset { FilePath = path, HasVideo = true, DurationSeconds = 5 };
+        project.Media.Add(asset);
+        var adjustment = new TimelineClip { IsAdjustmentLayer = true, TrackIndex = 0, Start = 0, Duration = 4 };
+        var hidden = new TimelineClip { MediaId = asset.Id, TrackIndex = 1, Start = 0, Duration = 4 };
+        var direct = new TimelineClip { MediaId = asset.Id, TrackIndex = 2, Start = 0, Duration = 4 };
+        project.Clips.Add(adjustment); project.Clips.Add(hidden); project.Clips.Add(direct);
+        project.Tracks[1] = project.Tracks[1] with { Visible = false };
+        project.PlayheadSeconds = 1;
+        Expect(ProfessionalTrimEditing.MatchCandidates(project, adjustment.Id).SequenceEqual(new[] { direct }),
+            "unsupported or hidden media obscured direct source");
+        project.Tracks[1] = project.Tracks[1] with { Visible = true };
+        Expect(ProfessionalTrimEditing.MatchCandidates(project, direct.Id).First() == direct,
+            "selected eligible source did not win");
+        project.Tracks[2] = project.Tracks[2] with { Targeted = false };
+        Expect(ProfessionalTrimEditing.AtPlayhead(project, direct.Id) == hidden,
+            "untargeted source remained selectable");
+    }
+    finally { File.Delete(path); }
+});
+
+Check("legacy timeline tracks default to targeted and sync locked", () =>
+{
+    var legacy = JsonSerializer.Deserialize<TimelineTrack>(
+        "{\"Id\":\"old-track\",\"Name\":\"Video\",\"Kind\":0}");
+    Expect(legacy is { Targeted: true, SyncLocked: true },
+        "older project track defaults changed");
+});
+
 Check("professional trim decoder reuses only aligned conformed frames and bounds resources", () =>
 {
     var cfr = new MediaAsset { FilePath = "cfr.mp4", ConformedFilePath = "cfr.mp4",
