@@ -130,6 +130,12 @@ For the eight-scene on-demand integration matrix:
 .\scripts\Test-RenderingFidelity.ps1 -GenerateMedia
 ```
 
+The PowerShell runner builds the headless project locally, stages the full
+`gpu-native` shared-runtime folder into its output directory (project
+references do not copy the native sidecar by default), and supplies the
+selected FFmpeg executable. If the native module is missing, it fails before
+reporting any false parity success.
+
 The manual matrix uses existing Phase 0 generated 1080p footage and tests:
 plain source, animated transforms, basic colour grade, stacked effects,
 two-layer opacity, wipe/fade, tracked ellipse mask and spatial blur.
