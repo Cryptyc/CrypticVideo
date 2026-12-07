@@ -2044,6 +2044,13 @@ public partial class MainWindow : Window
             // decoder has emitted its last few buffered frames.
             var graphRevision = _revision;
             _activeGpuFirstPlayback = HasEligibleGpuFirstPlan();
+            // Cancel an older graph-fingerprinting task *before* releasing
+            // cache pressure or starting the new playback generation. The
+            // future debounce does not own this earlier task's completion.
+            CancelRenderCachePlanning();
+            _renderCacheDebounce.Stop();
+            _renderCache.SetForegroundDemand(interactiveSeek: true,
+                gpuFirstPlayback: _activeGpuFirstPlayback);
             ResetCachePlaybackPressure();
             // Software playback is itself starting a new decode graph.
             // Keep old speculative cache tiles suspended until the
