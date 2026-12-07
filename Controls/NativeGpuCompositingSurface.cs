@@ -378,6 +378,14 @@ internal sealed class NativeGpuCompositingSurface : Control
                 Fail("Avalonia lost a native GPU compositing texture.");
                 return false;
             }
+            if (pending is not null && _lastAdmittedAt != 0 &&
+                PreviewSchedulingPolicy.StalledGpuImport(
+                    !pending.IsCompleted,
+                    Stopwatch.GetElapsedTime(_lastAdmittedAt)))
+            {
+                Fail("Native GPU texture import stalled for 3 seconds.");
+                return false;
+            }
             RendererProfiler.Observe("Native GPU duplicate deadline coalesced", 1);
             return true; // Already queued for the viewer.
         }
