@@ -436,6 +436,91 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         }
     }
 
+    /// <summary>
+    /// Opt-in scrub-only lossless cache stream. The older burst API staged
+    /// every FFV1 output frame before publishing, which can allocate
+    /// hundreds of MiB for a long seek window. This path streams one
+    /// bounded 960x540 frame at a time, applies the same latest-target
+    /// backpressure as the live compositor, and falls back to recompositing
+    /// if the disk tile fails before its requested frames are ready.
+    /// Previously published valid frames are harmless: recomposition uses
+    /// the same frame keys and overwrites them with fresh output.
+    /// </summary>
+    private static async Task<bool> DecodeCachedScrubStreamAsync(
+        BackgroundPreviewCache cache, BackgroundPreviewCache.Segment segment,
+        int offset, int count, Func<int, byte[], Task> acceptFrame,
+        Func<int, CancellationToken, Task<bool>> beforeRead,
+        Func<int, bool>? shouldRetain, CancellationToken token)
+    {
+        Process? process = null;
+        Task<string>? stderr = null;
+        try
+        {
+            process = StartCachedProcess(segment.FilePath, offset,
+                segment.Fps, count);
+            using var canceled = token.Register(() => FfmpegMediaService.Kill(process));
+            stderr = ReadLastErrorsAsync(process.StandardError);
+            var decoded = 0;
+            var pausedEarly = false;
+            for (var i = 0; i < count; i++)
+            {
+                token.ThrowIfCancellationRequested();
+                if (!await beforeRead(i, token))
+                {
+                    pausedEarly = true;
+                    break;
+                }
+                var interested = shouldRetain is null || shouldRetain(i);
+                var pixels = interested ? new byte[FrameBytes] :
+                    System.Buffers.ArrayPool<byte>.Shared.Rent(FrameBytes);
+                try
+                {
+                    await process.StandardOutput.BaseStream.ReadExactlyAsync(
+                        pixels.AsMemory(0, FrameBytes), token);
+                    if (shouldRetain is null || shouldRetain(i))
+                    {
+                        if (!interested)
+                        {
+                            var copy = new byte[FrameBytes];
+                            Buffer.BlockCopy(pixels, 0, copy, 0, FrameBytes);
+                            await acceptFrame(i, copy);
+                        }
+                        else await acceptFrame(i, pixels);
+                    }
+                    decoded++;
+                }
+                finally
+                {
+                    if (!interested)
+                        System.Buffers.ArrayPool<byte>.Shared.Return(pixels);
+                }
+            }
+            if (pausedEarly) return decoded > 0;
+            await process.WaitForExitAsync(token);
+            if (process.ExitCode != 0 || decoded != count)
+                throw new InvalidOperationException(
+                    "Incomplete streamed FFV1 scrub cache tile.");
+            return true;
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception) when (!token.IsCancellationRequested)
+        {
+            cache.InvalidateFile(segment);
+            return false;
+        }
+        finally
+        {
+            FfmpegMediaService.Kill(process);
+            if (stderr is not null)
+            {
+                try { await stderr; }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            }
+            process?.Dispose();
+        }
+    }
+
     /// <summary>Decode an exact composite frame (single-frame compatibility API).</summary>
     public static async Task<byte[]?> DecodeStillAsync(RenderSequence sequence,
         double position, PreviewDecodeMode mode, CancellationToken token)
@@ -553,14 +638,16 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
 
         if (cache is not null && cache.TryGet(sequence, position,
                 out var segment, out var offset) &&
-            segment is not null && segment.FrameCount - offset >= count &&
-            // FFV1 cache reads buffer a full segment before publishing. A
-            // long scrub window would transiently allocate 120 x 2 MiB.
-            // Reuse cached chunks only within the existing 24-frame bound.
-            (beforeRead is null || count <= 24) &&
-            await DecodeCachedStillBurstAsync(cache, segment, offset,
-                count, acceptFrame, token))
-            return;
+            segment is not null && segment.FrameCount - offset >= count)
+        {
+            var cacheRead = beforeRead is null
+                ? await DecodeCachedStillBurstAsync(cache, segment, offset,
+                    count, acceptFrame, token)
+                : await DecodeCachedScrubStreamAsync(cache, segment,
+                    offset, count, acceptFrame, beforeRead,
+                    shouldRetain, token);
+            if (cacheRead) return;
+        }
 
         var cuda = mode == PreviewDecodeMode.Auto &&
             GpuCompositingSupport.CanTry(frameWindow);
