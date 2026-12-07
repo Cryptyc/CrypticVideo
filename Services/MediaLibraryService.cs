@@ -319,8 +319,12 @@ internal static class MediaLibraryService
     }
 
     public static bool HasConflictingPath(EditorProject project, MediaAsset asset, string path) =>
-        project.Media.Any(m => m.Id != asset.Id &&
+        project.Media.Any(m => m.Id != asset.Id && !string.IsNullOrWhiteSpace(m.FilePath) &&
             string.Equals(Path.GetFullPath(m.FilePath), Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase));
+
+    internal static MediaAsset? ResolveSourceSelection(IReadOnlyList<MediaAsset> sources, string? requestedId) =>
+        requestedId is null ? sources.FirstOrDefault(m => !m.IsMissing) ?? sources.FirstOrDefault()
+            : sources.FirstOrDefault(m => m.Id == requestedId);
 
     public static bool IsSuitableReplacement(MediaAsset original, MediaAsset probe,
         double requiredEnd, bool strictDuration = false)

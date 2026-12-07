@@ -11,7 +11,10 @@ precedes time remap, stereo resampling and source/clip/track audio filters.
 The existing FFmpeg preview/export graph is authoritative. Unsupported native
 HLSL/direct-decode source corrections and video effects are explicitly rejected
 from those paths to use the established fallback. The source monitor intentionally
-shows raw footage, not the record composite.
+shows raw footage, not the record composite. Automatic colour matching now
+uses the same ordered source video filters before its existing isolated clip
+appearance analysis. Loudness/noise analysis uses the same mapping, stereo
+normalization and source audio FX as rendering.
 
 The current source correction offers exposure, temperature and tint. The
 ordered source effect list supports existing static video and audio filter
@@ -27,6 +30,14 @@ are stored with the parent asset rather than as separate imported media or
 independent draggable bin objects. Camera make/model, creation date, reel,
 scene and take are read from recognised stream/container tags on probe; older
 projects without tags retain defaults until reprobed.
+
+Sampled noise profiles and loudness gains carry independent source-audio
+identities. Source audio changes clear affected analyses across sequences;
+render capture rejects stale results even if restored by older timeline undo.
+Asynchronous analyses also check current clip/project revision, asset identity
+and the source file's size/write time before applying results. Relink/conform
+are revalidated against current ranges, settings and destination identity at
+commit. Offline sources retain editable annotations but cannot be placed.
 
 Project schema v23 persists the annotations, corrections, effects, channel
 mapping and camera metadata. Older projects receive neutral defaults. Relink
@@ -67,6 +78,8 @@ never the target of ordinary Save. Templates are not media archives.
 - Verify relink, conform, autosave/recovery and full-media archive preserve
   source data; older projects open with neutral defaults.
 
-Two opt-in graph/model regression cases are added to the existing
-PlaybackEffectsChecks harness. No CI/build workflow is added; compile and
+Opt-in graph/model regression cases cover source settings, shared audio/video
+filters, stale sampled analysis, partial repair, offline selection, destination
+identity and rejection of oversized saves without replacing the previous
+valid project. Project save/read share the same 32 MB limit. No CI/build workflow is added; compile and
 run the checks on the Windows development machine before merging.

@@ -280,9 +280,7 @@ internal sealed class SourceRecordWindow : Window
             // selectable. Never substitute unrelated footage for a requested ID.
             var sources = project.Media.Where(m => m.HasVideo || m.HasAudio).ToArray();
             _source.ItemsSource = sources;
-            _source.SelectedItem = id is null
-                ? sources.FirstOrDefault(m => !m.IsMissing) ?? sources.FirstOrDefault()
-                : sources.FirstOrDefault(m => m.Id == id);
+            _source.SelectedItem = MediaLibraryService.ResolveSourceSelection(sources, id);
             RefreshTrackList(project);
             if (_sequenceId != project.ActiveSequenceId || preferred is not null)
             {
@@ -425,6 +423,8 @@ internal sealed class SourceRecordWindow : Window
                 : "No video source available.";
             _sourceScrub?.Complete();
             _decode?.Cancel();
+            _sourceFrames.Clear();
+            _sourceScrubPath = null;
             return;
         }
 

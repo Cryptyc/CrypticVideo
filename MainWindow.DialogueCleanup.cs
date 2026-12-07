@@ -368,7 +368,8 @@ public partial class MainWindow
             }
             finally
             {
-                _dialogueAnalysisCancellation = null;
+                if (ReferenceEquals(_dialogueAnalysisCancellation, tokenSource))
+                    _dialogueAnalysisCancellation = null;
                 busyFlag = false;
                 if (window.IsVisible)
                 {
@@ -390,12 +391,14 @@ public partial class MainWindow
             var currentSource = ownerProject.Media.FirstOrDefault(m => m.Id == focus.MediaId);
             if (currentSource is null || currentSource.IsMissing) throw new InvalidOperationException("Source is offline.");
             var identity = SourceProcessingService.AudioIdentity(currentSource);
+            var stamp = MediaSourceFileStamp.Capture(currentSource.FilePath);
             var revision = _revision;
             var bands = await DialogueAnalysisService.CaptureNoiseAsync(
                 currentSource.FilePath, focus.SourceIn + begin, length, token, currentSource.SourceSettings);
             token.ThrowIfCancellationRequested();
             if (Stale() || _revision != revision || !ownerProject.Media.Contains(currentSource) ||
-                focus.MediaId != currentSource.Id || SourceProcessingService.AudioIdentity(currentSource) != identity)
+                focus.MediaId != currentSource.Id || !stamp.Matches(currentSource.FilePath) ||
+                SourceProcessingService.AudioIdentity(currentSource) != identity)
             { status.Text = "Source or clip changed during analysis. No profile applied."; return; }
             BeginEdit();
             focus.DialogueCleanup = focus.DialogueCleanup with
@@ -417,7 +420,7 @@ public partial class MainWindow
             var ceiling = Read(peakBox, -9, -.1, "True peak");
             var revision = _revision;
             var matches = new List<(TimelineClip Clip, double Gain,
-                double Start, double Duration, DialogueCleanupSettings Before, MediaAsset Asset, string Identity)>();
+                double Start, double Duration, DialogueCleanupSettings Before, MediaAsset Asset, string Identity, MediaSourceFileStamp Stamp)>();
             var skipped = new List<string>();
             foreach (var clip in selected)
             {
@@ -433,10 +436,11 @@ public partial class MainWindow
                         (matches.Count + skipped.Count + 1) + "/" +
                         selected.Count + ")…";
                     var identity = SourceProcessingService.AudioIdentity(asset);
+                    var stamp = MediaSourceFileStamp.Capture(asset.FilePath);
                     var (lufs, tp) = await DialogueAnalysisService.MeasureAsync(
                         clip.Copy(clip.Start, clip.Duration, clip.SourceIn), asset, token);
                     matches.Add((clip, DialogueAnalysisService.MatchingGain(
-                        lufs, tp, target, ceiling), start, length, original, asset, identity));
+                        lufs, tp, target, ceiling), start, length, original, asset, identity, stamp));
                 }
                 catch (OperationCanceledException) { throw; }
                 catch (Exception ex)
@@ -454,6 +458,7 @@ public partial class MainWindow
                 m.Clip.SourceIn == m.Start && m.Clip.Duration == m.Duration &&
                 ReferenceEquals(m.Clip.DialogueCleanup, m.Before) &&
                 ownerProject.Media.Contains(m.Asset) && m.Clip.MediaId == m.Asset.Id &&
+                m.Stamp.Matches(m.Asset.FilePath) &&
                 SourceProcessingService.AudioIdentity(m.Asset) == m.Identity).ToArray();
             if (applicable.Length > 0)
             {

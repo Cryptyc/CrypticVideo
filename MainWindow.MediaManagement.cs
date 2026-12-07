@@ -823,7 +823,9 @@ public partial class MainWindow
                     string.Equals(asset.FilePath, s.Path,
                         StringComparison.OrdinalIgnoreCase)))
                 .ToArray();
-            dialog.Close();
+            // Closing this progress window cancels its token. Hide it for
+            // confirmation so commit-time cancellation checks remain meaningful.
+            dialog.Hide();
             if (suggestions.Length == 0)
             {
                 SetStatus("No unambiguous, stream-compatible missing sources were found.");
@@ -856,6 +858,7 @@ public partial class MainWindow
             {
                 _timelineMediaCache.Clear();
                 _stillCache.Clear();
+                _sourceWindow?.Refresh();
                 QueueStillPreview();
             }
             SetStatus($"Relinked {updated}/{missing.Length} missing sources. " +

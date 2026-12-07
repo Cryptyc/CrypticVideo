@@ -118,6 +118,120 @@ Check("source workflow capture, graph, save and template isolation", () =>
     finally { Directory.Delete(root, recursive: true); }
 });
 
+Check("source processing shares audio order and rejects stale sampled dialogue results", () =>
+{
+    var asset = new MediaAsset { HasAudio = true, HasVideo = true, DurationSeconds = 15,
+        AudioChannelLayout = "stereo", SourceSettings = new SourceMediaSettings(
+            new SourceCorrection(.4), SourceAudioMapping.LeftToBoth,
+            Effects: new[] { new StackEffect("gain", StackEffectKind.AudioGain, 12),
+                new StackEffect("blur", StackEffectKind.Blur, 2) }) };
+    var settings = asset.SourceSettings;
+    var prefix = SourceProcessingService.AudioAnalysisPrefix(settings);
+    Expect(prefix == SourceProcessingService.AudioMapping(settings.AudioMapping) +
+        SourceProcessingService.AudioAfterTiming(settings.EffectList), "analysis/render source prefix differs");
+    Expect(prefix.StartsWith("pan=stereo|c0=c0|c1=c0,aresample=48000,") &&
+        prefix.Contains(",volume=12dB,") && !prefix.Contains("gblur"), "wrong audio processing order");
+    var video = SourceProcessingService.Video(settings.Correction, settings.EffectList);
+    Expect(video.Contains("exposure=exposure=0.4") && video.Contains("gblur=sigma=2") &&
+        !video.Contains("volume"), "wrong source video chain");
+    var identity = SourceProcessingService.AudioIdentity(asset);
+    var learned = new DialogueCleanupSettings(ReduceNoise: true, NoiseBands: new double[15],
+        LoudnessMatchGainDb: -12, NoiseSourceIdentity: identity, LoudnessSourceIdentity: identity);
+    Expect(SourceProcessingService.EffectiveCleanup(learned, asset) == learned, "fresh analysis rejected");
+    asset.SourceSettings = settings with { Correction = new SourceCorrection(.8),
+        Markers = new[] { new SourceMarker("m", "Notes", 1) } };
+    Expect(SourceProcessingService.AudioIdentity(asset) == identity, "video/metadata changed audio identity");
+    asset.SourceSettings = settings with { AudioMapping = SourceAudioMapping.RightToBoth };
+    var stale = SourceProcessingService.EffectiveCleanup(learned, asset);
+    Expect(stale.NoiseBands is null && !stale.ReduceNoise && stale.LoudnessMatchGainDb == 0,
+        "stale analysis from history could affect rendering");
+    Expect(SourceProcessingService.EffectiveCleanup(learned with { NoiseSourceIdentity = null,
+        LoudnessSourceIdentity = null }, asset).NoiseBands is null, "legacy raw profile used for mapped audio");
+    asset.SourceSettings = new();
+    var legacy = learned with { NoiseSourceIdentity = null, LoudnessSourceIdentity = null };
+    Expect(SourceProcessingService.EffectiveCleanup(legacy, asset) == legacy, "legacy neutral analysis lost");
+});
+
+Check("source repair retains independent valid settings", () =>
+{
+    var damaged = new SourceMediaSettings(new SourceCorrection(.5), SourceAudioMapping.SwapStereo,
+        new[] { new SourceMarker("bad", "Out of range", 99), new SourceMarker("m", "Good", 2),
+            new SourceMarker("m", "Duplicate", 3) },
+        new[] { new SourceSubclip("s", "Good", 1, 4), new SourceSubclip("m", "Duplicate", 1, 3) },
+        new[] { new StackEffect("bad", StackEffectKind.Blur, 999),
+            new StackEffect("fx", StackEffectKind.Blur, 1) });
+    var notes = new List<string>();
+    var repaired = SourceMediaSettings.Repair(damaged, 10, true, true, "stereo", notes.Add);
+    Expect(SourceMediaSettings.IsValid(repaired, 10, true, true, "stereo"), "repaired settings invalid");
+    Expect(repaired.MarkerList.Single().Id == "m" && repaired.SubclipList.Single().Id == "s" &&
+        repaired.EffectList.Single().Id == "fx" && repaired.Correction == damaged.Correction &&
+        repaired.AudioMapping == damaged.AudioMapping && notes.Count == 3, "valid settings lost in repair");
+    notes.Clear();
+    var mono = SourceMediaSettings.Repair(repaired, 10, true, true, "mono", notes.Add);
+    Expect(mono.AudioMapping == SourceAudioMapping.Original && mono.SubclipList.Count == 1 &&
+        mono.Correction == repaired.Correction && notes.Count == 1, "mapping repair erased other settings");
+});
+
+Check("source selection and commit validation preserve offline annotations", () =>
+{
+    var folder = Path.Combine(Path.GetTempPath(), "cv-source-commit-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        var onlinePath = Path.Combine(folder, "online.mov");
+        File.WriteAllText(onlinePath, "first contents");
+        var project = new EditorProject();
+        var offline = new MediaAsset { FilePath = Path.Combine(folder, "missing.mov"),
+            HasVideo = true, HasAudio = true, DurationSeconds = 12, AudioChannelLayout = "stereo" };
+        var online = new MediaAsset { FilePath = onlinePath, HasVideo = true, HasAudio = true,
+            DurationSeconds = 11.9, AudioChannelLayout = "stereo" };
+        project.Media.Add(offline); project.Media.Add(online);
+        var sources = project.Media.ToArray();
+        Expect(ReferenceEquals(MediaLibraryService.ResolveSourceSelection(sources, offline.Id), offline),
+            "offline request silently substituted unrelated footage");
+        Expect(MediaLibraryService.ResolveSourceSelection(sources, "removed-id") is null,
+            "removed source silently substituted unrelated footage");
+        Expect(MediaLibraryService.IsSuitableReplacement(offline, online, 0), "initial candidate unexpectedly rejected");
+        offline.SourceSettings = new SourceMediaSettings(Subclips: new[] { new SourceSubclip("s", "Late", 11, 12) });
+        Expect(MediaLibraryService.RequiredSourceEnd(project, offline) == 12 &&
+            !MediaLibraryService.IsSuitableReplacement(offline, online,
+                MediaLibraryService.RequiredSourceEnd(project, offline)), "new annotation not revalidated");
+        var stamp = MediaSourceFileStamp.Capture(onlinePath);
+        Expect(stamp.Matches(onlinePath), "unchanged probe rejected");
+        File.AppendAllText(onlinePath, "changed");
+        Expect(!stamp.Matches(onlinePath), "changed destination accepted");
+    }
+    finally { Directory.Delete(folder, recursive: true); }
+});
+
+Check("oversized source metadata cannot replace a readable project", () =>
+{
+    var folder = Path.Combine(Path.GetTempPath(), "cv-project-size-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    var path = Path.Combine(folder, "project.crypticvideo");
+    try
+    {
+        var project = new EditorProject();
+        var baseline = ProjectFileService.Capture(project, path, false, 300, 300);
+        ProjectFileService.SaveAsync(baseline, path).GetAwaiter().GetResult();
+        var oldBytes = File.ReadAllBytes(path);
+        var markers = Enumerable.Range(0, SourceMediaSettings.MaxAnnotations)
+            .Select(i => new SourceMarker(i.ToString(), new string('m', 128), 1)).ToArray();
+        var settings = new SourceMediaSettings(Markers: markers);
+        for (var i = 0; i < 200; i++)
+            project.Media.Add(new MediaAsset { FilePath = Path.Combine(folder, i + ".mov"),
+                DurationSeconds = 10, HasVideo = true, SourceSettings = settings });
+        var oversized = ProjectFileService.Capture(project, path, false, 300, 300);
+        bool refused = false;
+        try { ProjectFileService.SaveAsync(oversized, path).GetAwaiter().GetResult(); }
+        catch (InvalidDataException) { refused = true; }
+        Expect(refused && File.ReadAllBytes(path).SequenceEqual(oldBytes), "oversized save replaced prior valid project");
+        var reopened = ProjectFileService.ReadAsync(path).GetAwaiter().GetResult();
+        Expect(reopened.Media.Count == 0, "previous project no longer readable");
+    }
+    finally { Directory.Delete(folder, recursive: true); }
+});
+
 Check("professional trim range follows rational sequence frames", () =>
 {
     var fps = 30000d / 1001;
