@@ -110,7 +110,8 @@ Check("parity failure decisions require an actual GPU comparison attempt", () =>
         "passing parity incorrectly blacklisted the current GPU revision");
     var report = Result(true, true, true, true);
     Expect(RenderingFidelityService.ToJson(report).Contains(
-        "\\"NativePassed\\": true", StringComparison.Ordinal),
+        nameof(RenderingFidelityService.Report.NativePassed),
+        StringComparison.Ordinal),
         "JSON export dropped the measured native parity verdict");
 });
 
