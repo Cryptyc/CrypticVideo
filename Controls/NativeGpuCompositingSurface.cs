@@ -61,6 +61,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     private bool _rendering;
     private long _renderStarted;
     private long _lastAdmittedAt;
+    private long _lastGpuPresentationAt;
     private long _frames;
     // Coalesce rapid paused scrubs to ONE pending native frame. Live
     // playback deadlines never enter this queue; they drop when busy.
@@ -282,6 +283,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _rendering = false;
             _renderStarted = 0;
             _lastAdmittedAt = Stopwatch.GetTimestamp();
+            _lastGpuPresentationAt = 0;
             _nextSlot = 0;
             _lastPresentedSlot = -1;
             _busyCount = 0;
@@ -476,8 +478,11 @@ internal sealed class NativeGpuCompositingSurface : Control
             if (ScrubDecoderSession.IsSupersededNativeFrame(
                 stillEpoch, _stillRequestEpoch) ||
                 audioDeadline &&
-                PreviewSchedulingPolicy.ObsoleteGpuDeadline(scheduledFrame,
-                    _latestAudioFrame))
+                PreviewSchedulingPolicy.DiscardLateGpuFrame(scheduledFrame,
+                    _latestAudioFrame,
+                    _lastGpuPresentationAt != 0 &&
+                    Stopwatch.GetElapsedTime(_lastGpuPresentationAt) <
+                        TimeSpan.FromMilliseconds(300)))
             {
                 // A newer paused seek or playback-generation transition
                 // superseded this frame, including a frame *submitted by
@@ -512,6 +517,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _pending[slot] = _surface.UpdateWithKeyedMutexAsync(
                 _imported[slot]!, 1, 0);
             _lastPresentedSlot = slot;
+            _lastGpuPresentationAt = Stopwatch.GetTimestamp();
             FrameSubmitted?.Invoke(timelineTime, result.activeLayers,
                 ++_frames, currentPlan);
         }
@@ -627,6 +633,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         _compositor?.Dispose();
         _compositor = null;
         _lastPresentedSlot = -1;
+        _lastGpuPresentationAt = 0;
         _latestAudioFrame = -1;
         _lastSubmittedAudioFrame = -1;
         _lastSubmittedPlanEpoch = -1;
