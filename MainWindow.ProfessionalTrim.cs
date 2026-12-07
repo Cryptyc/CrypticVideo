@@ -102,12 +102,33 @@ public partial class MainWindow
         await dialog.ShowDialog(this);
     }
 
-    private void ProfessionalMatchFrame_Click(object? sender, RoutedEventArgs e)
+    private async void ProfessionalMatchFrame_Click(object? sender, RoutedEventArgs e)
     {
-        var clip = ProfessionalTrimEditing.AtPlayhead(_project, Timeline.SelectedClipId);
-        var media = clip is null ? null : ProfessionalTrimEditing.Source(_project, clip);
-        if (clip is null || media is null) { SetStatus("No available direct video source on a targeted track at the playhead."); return; }
-        var time = ProfessionalTrimEditing.SourceTime(_project, clip, _project.PlayheadSeconds - clip.Start);
+        var project = _project;
+        var sequence = project.ActiveSequenceId;
+        var candidates = ProfessionalTrimEditing.MatchCandidates(project, Timeline.SelectedClipId);
+        if (candidates.Length == 0)
+        { SetStatus("No available direct video source on a visible targeted track at the playhead."); return; }
+        var clip = candidates[0];
+        if (candidates.Length > 1 && clip.Id != Timeline.SelectedClipId)
+        {
+            var dialog = new Window { Title = "Match source frame", Width = 520, Height = 220,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner };
+            var choices = new ComboBox { ItemsSource = candidates.Select(c =>
+                $"{project.Tracks[c.TrackIndex].Name} • {c.Name}").ToArray(), SelectedIndex = 0 };
+            var match = new Button { Content = "Match Frame" };
+            match.Click += (_, _) => dialog.Close(choices.SelectedIndex);
+            dialog.Content = new StackPanel { Margin = new Thickness(16), Spacing = 12,
+                Children = { new TextBlock { Text = "Choose an overlapping source at the playhead." }, choices, match } };
+            var index = await dialog.ShowDialog<int?>(this);
+            if (index is not int i || i < 0 || i >= candidates.Length) return;
+            clip = candidates[i];
+        }
+        if (_closing || !ReferenceEquals(project, _project) || sequence != project.ActiveSequenceId ||
+            !ProfessionalTrimEditing.MatchCandidates(project, clip.Id).Contains(clip)) return;
+        var media = ProfessionalTrimEditing.Source(project, clip);
+        if (media is null) return;
+        var time = ProfessionalTrimEditing.SourceTime(project, clip, project.PlayheadSeconds - clip.Start);
         SourceRecord_Click(sender, e);
         _sourceWindow?.MatchSource(media, time);
         SetStatus($"Match Frame: {media.Name} at source {time:0.000000}s.");
@@ -172,7 +193,19 @@ public partial class MainWindow
         var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
         var gate = new SemaphoreSlim(1);
         CancellationTokenSource? request = null;
-        var bitmaps = new List<WriteableBitmap>();
+        var decoder = new TrimSourceFrameCache();
+        var cards = new List<(StackPanel Panel, Image Image, TextBlock Label)>();
+        var displayed = new WriteableBitmap?[4];
+        for (var i = 0; i < displayed.Length; i++)
+        {
+            var image = new Image { Height = 176, Stretch = Stretch.Uniform };
+            var label = new TextBlock { TextWrapping = TextWrapping.Wrap };
+            var card = new StackPanel { Spacing = 4,
+                Children = { label, new Border { Background = Brushes.Black, Child = image } } };
+            Grid.SetRow(card, i / 2); Grid.SetColumn(card, i % 2);
+            frames.Children.Add(card);
+            cards.Add((card, image, label));
+        }
         bool closed = false, looping = false;
         double loopStart = 0, loopEnd = 0;
         bool Valid() => !closed && !_closing && ReferenceEquals(_project, project) && sequence == project.ActiveSequenceId && project.Clips.Contains(clip);
@@ -259,48 +292,64 @@ public partial class MainWindow
             var cancel = new CancellationTokenSource();
             request = cancel;
             var token = cancel.Token;
-            frames.Children.Clear();
-            foreach (var bitmap in bitmaps) bitmap.Dispose();
-            bitmaps.Clear();
             var specs = ProfessionalTrimEditing.Boundaries(project, clip, Tool(), Left());
-            var cards = new List<(ProfessionalTrimEditing.Frame Spec, Image Image, TextBlock Label)>();
-            for (var i = 0; i < specs.Length; i++)
+            var labels = new string[specs.Length];
+            for (var i = 0; i < cards.Count; i++)
             {
+                var card = cards[i];
+                card.Panel.IsVisible = i < specs.Length;
+                if (i >= specs.Length) continue;
                 var spec = specs[i];
-                var image = new Image { Height = 176, Stretch = Stretch.Uniform };
-                var label = new TextBlock { Text = spec.Media is null ? spec.Label + " • unavailable" :
-                    $"{spec.Label} • {spec.Media.Name} • {spec.Time:0.000}s", TextWrapping = TextWrapping.Wrap };
-                var card = new StackPanel { Spacing = 4, Children = { label, new Border { Background = Brushes.Black, Child = image } } };
-                Grid.SetRow(card, i / 2); Grid.SetColumn(card, i % 2); frames.Children.Add(card);
-                cards.Add((spec, image, label));
+                labels[i] = spec.Media is null ? spec.Label + " • unavailable" :
+                    $"{spec.Label} • {spec.Media.Name} • {spec.Time:0.000}s";
+                card.Image.IsVisible = spec.Media is not null && displayed[i] is not null;
+                card.Label.Text = spec.Media is null ? labels[i] :
+                    labels[i] + (card.Image.IsVisible ? " • loading (previous frame shown)" : " • loading");
             }
             try
             {
-                await Task.Delay(70, token);
+                await Task.Delay(45, token);
                 await gate.WaitAsync(token);
                 try
                 {
-                    foreach (var card in cards)
+                    for (var i = 0; i < specs.Length; i++)
                     {
-                        if (card.Spec.Media is null) continue;
+                        var spec = specs[i];
+                        var card = cards[i];
+                        if (spec.Media is null) continue;
                         try
                         {
-                            var pixels = await Task.Run(() => FfmpegMediaService.DecodeStillAsync(
-                                card.Spec.Media.FilePath, card.Spec.Time, token, exactSource: true), token);
+                            var pixels = await Task.Run(() => decoder.ReadAsync(spec.Media, spec.Time, token));
                             if (!Valid() || token.IsCancellationRequested || !ReferenceEquals(request, cancel)) return;
-                            if (pixels is null || pixels.Length < FfmpegMediaService.FrameByteCount) { card.Label.Text += " • decode unavailable"; continue; }
-                            var bitmap = new WriteableBitmap(new PixelSize(FfmpegMediaService.PreviewWidth,
-                                FfmpegMediaService.PreviewHeight), new Vector(96, 96), PixelFormats.Bgra8888, AlphaFormat.Opaque);
+                            if (pixels is null || pixels.Length < FfmpegMediaService.FrameByteCount)
+                            {
+                                card.Image.IsVisible = false;
+                                card.Label.Text = labels[i] + " • decode unavailable";
+                                continue;
+                            }
+                            var bitmap = displayed[i] ??= new WriteableBitmap(new PixelSize(
+                                FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight),
+                                new Vector(96, 96), PixelFormats.Bgra8888, AlphaFormat.Opaque);
                             using (var locked = bitmap.Lock())
                             {
                                 var stride = FfmpegMediaService.PreviewWidth * 4;
                                 for (var y = 0; y < FfmpegMediaService.PreviewHeight; y++)
                                     Marshal.Copy(pixels, y * stride, IntPtr.Add(locked.Address, y * locked.RowBytes), stride);
                             }
-                            bitmaps.Add(bitmap); card.Image.Source = bitmap;
+                            card.Image.Source = bitmap;
+                            card.Image.IsVisible = true;
+                            card.Image.InvalidateVisual();
+                            card.Label.Text = labels[i] + " • ready";
                         }
                         catch (OperationCanceledException) { throw; }
-                        catch (Exception ex) { if (!token.IsCancellationRequested && Valid()) card.Label.Text += " • " + ex.Message; }
+                        catch (Exception ex)
+                        {
+                            if (!token.IsCancellationRequested && Valid() && ReferenceEquals(request, cancel))
+                            {
+                                card.Image.IsVisible = false;
+                                card.Label.Text = labels[i] + " • " + ex.Message;
+                            }
+                        }
                     }
                 }
                 finally { gate.Release(); }
@@ -308,18 +357,26 @@ public partial class MainWindow
             catch (OperationCanceledException) { }
             finally { if (ReferenceEquals(request, cancel)) request = null; cancel.Dispose(); }
         }
+
+        async Task DisposeDecoderAsync()
+        {
+            await gate.WaitAsync();
+            try { await Task.Run(decoder.Dispose); }
+            finally { gate.Release(); }
+        }
+
         void ApplyTrim(int delta)
         {
-        if (!Valid()) return;
-        PausePlayback();
-        var applied = 0;
-        var ok = TryProfessionalTimelineEdit(() =>
-            TimelinePrecisionEditing.ApplyAdvancedFrames(project, clip, Tool(), Left(), delta, out applied), out var error);
-        info.Text = ok ? $"Applied {applied:+#;-#;0} frames • cut {Cut():0.000}s" :
-            error ?? "Trim blocked by source handles, track locks, linked clips or missing adjacent edits.";
-        if (!Valid()) { if (error is not null) SetStatus("Trim failed: " + error); StopLoop(pause: false); dialog.Close(); return; }
-        if (ok) _ = RefreshFrames();
-        if (looping) RestartLoop(); else SeekTo(Cut());
+            if (!Valid()) return;
+            PausePlayback();
+            var applied = 0;
+            var ok = TryProfessionalTimelineEdit(() =>
+                TimelinePrecisionEditing.ApplyAdvancedFrames(project, clip, Tool(), Left(), delta, out applied), out var error);
+            info.Text = ok ? $"Applied {applied:+#;-#;0} frames • cut {Cut():0.000}s" :
+                error ?? "Trim blocked by source handles, track locks, linked clips or missing adjacent edits.";
+            if (!Valid()) { if (error is not null) SetStatus("Trim failed: " + error); StopLoop(pause: false); dialog.Close(); return; }
+            if (ok) _ = RefreshFrames();
+            if (looping) RestartLoop(); else SeekTo(Cut());
         }
         var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         foreach (var delta in new[] { -5, -1, 1, 5 })
@@ -354,7 +411,9 @@ public partial class MainWindow
         dialog.Closed += (_, _) =>
         {
             closed = true; StopLoop(pause: false); request?.Cancel();
-            frames.Children.Clear(); foreach (var bitmap in bitmaps) bitmap.Dispose(); bitmaps.Clear();
+            foreach (var card in cards) card.Image.Source = null;
+            foreach (var bitmap in displayed) bitmap?.Dispose();
+            _ = DisposeDecoderAsync();
             if (!_closing && ReferenceEquals(_project, project) && sequence == project.ActiveSequenceId)
                 SeekTo(Math.Min(originalPlayhead, project.ActiveSequence.DurationSeconds));
         };

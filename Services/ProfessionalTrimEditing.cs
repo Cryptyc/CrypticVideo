@@ -82,7 +82,7 @@ internal static class ProfessionalTrimEditing
         return result;
     }
 
-    internal static TimelineClip? AtPlayhead(EditorProject project, string? preferred)
+    internal static TimelineClip[] MatchCandidates(EditorProject project, string? preferred)
     {
         var t = project.PlayheadSeconds;
         return project.Clips.Where(c => project.Tracks[c.TrackIndex].Targeted &&
@@ -90,8 +90,11 @@ internal static class ProfessionalTrimEditing
             c.Start <= t + 1e-7 && c.Start + c.Duration > t + 1e-7 &&
             Source(project, c) is not null)
             .OrderByDescending(c => c.Id == preferred).ThenBy(c => c.TrackIndex)
-            .ThenByDescending(c => project.Clips.IndexOf(c)).FirstOrDefault();
+            .ThenByDescending(c => project.Clips.IndexOf(c)).ToArray();
     }
+
+    internal static TimelineClip? AtPlayhead(EditorProject project, string? preferred) =>
+        MatchCandidates(project, preferred).FirstOrDefault();
 
     internal static (double Start, double End) LoopRange(double cut, double duration, double fps)
     {

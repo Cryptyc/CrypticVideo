@@ -295,7 +295,7 @@ internal static class FfmpegMediaService
         // P010 cover ordinary 8-bit and 10-bit Windows hardware-decoded video.
         var download = backend == VideoDecodeBackend.Direct3D11 ?
             "hwdownload,format=nv12|p010le," : "";
-        var normalise = $"{download}{(singleFrame && exactSource ? "" : $"fps={PreviewFps},")}scale={PreviewWidth}:{PreviewHeight}:force_original_aspect_ratio=decrease," +
+        var normalise = $"{download}{(exactSource ? "" : $"fps={PreviewFps},")}scale={PreviewWidth}:{PreviewHeight}:force_original_aspect_ratio=decrease," +
                         $"pad={PreviewWidth}:{PreviewHeight}:(ow-iw)/2:(oh-ih)/2";
         var animatedVideo = animation is not null && animation.VideoKeyframes.Any(
             k => k.Property != ClipKeyframeProperty.VolumeDb);
@@ -376,6 +376,11 @@ internal static class FfmpegMediaService
         {
             info.ArgumentList.Add("-vf");
             info.ArgumentList.Add(normalise);
+        }
+        if (exactSource && !singleFrame)
+        {
+            info.ArgumentList.Add("-fps_mode");
+            info.ArgumentList.Add("passthrough");
         }
         info.ArgumentList.Add("-pix_fmt");
         info.ArgumentList.Add("bgra");

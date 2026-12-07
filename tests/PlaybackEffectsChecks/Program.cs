@@ -34,6 +34,91 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("professional trim range follows rational sequence frames", () =>
+{
+    var fps = 30000d / 1001;
+    var range = ProfessionalTrimEditing.LoopRange(5, 10, fps);
+    Near(range.Start * fps, Math.Round(range.Start * fps), "unaligned loop In");
+    Near(range.End * fps, Math.Round(range.End * fps), "unaligned loop Out");
+    Expect(range.End > range.Start && range.End <= 10, "invalid bounded loop");
+    var tail = ProfessionalTrimEditing.LoopRange(10, 10, fps);
+    Expect(tail.End <= 10 && tail.Start < tail.End, "tail range escaped duration");
+});
+
+Check("professional trim preserves moved retime and blocks retimed source changes", () =>
+{
+    var project = new EditorProject();
+    project.Clips.Clear();
+    var media = new MediaAsset { HasVideo = true, DurationSeconds = 30 };
+    project.Media.Add(media);
+    var first = new TimelineClip { MediaId = media.Id, Start = 0, Duration = 3, TrackIndex = 2 };
+    var follower = new TimelineClip { MediaId = media.Id, Start = 3, Duration = 2,
+        TrackIndex = 2, TimeRemap = new ClipTimeRemap(Enabled: true, Points: new[] { new SpeedRampPoint(0, 2) }) };
+    project.Clips.Add(first); project.Clips.Add(follower);
+    var curve = follower.TimeRemap;
+    Expect(TimelinePrecisionEditing.ApplyAdvancedFrames(project, first, TimelineTool.Ripple,
+        false, -1, out var applied) && applied == -1, "retimed follower blocked ripple");
+    Near(follower.Start, 3 - 1 / project.FrameRate, "retimed follower start");
+    Expect(follower.TimeRemap == curve && follower.SourceIn == 0 && follower.Duration == 2,
+        "moving retimed clip changed source geometry");
+    Expect(!TimelinePrecisionEditing.ApplyAdvancedFrames(project, follower, TimelineTool.Ripple,
+        false, -1, out _), "retimed source geometry was altered");
+});
+
+Check("professional trim blocks incompatible linked split and preserves exact source marks", () =>
+{
+    var project = new EditorProject();
+    project.Clips.Clear();
+    var a = new TimelineClip { Start = 0, Duration = 4, TrackIndex = 2, LinkGroupId = "pair" };
+    var b = new TimelineClip { Start = 2, Duration = 2, TrackIndex = 4, IsAudio = true, LinkGroupId = "pair" };
+    project.Clips.Add(a); project.Clips.Add(b);
+    Expect(!ProfessionalTrimEditing.CanRipple(project, project.Clips,
+        c => c.Start < 1 ? ProfessionalTrimEditing.RippleAction.Split :
+            ProfessionalTrimEditing.RippleAction.Move), "incompatible split accepted");
+    var placement = TimelineWorkflowEditing.ResolveThreePoint(61d / 60, null, 2, 3, 10, 25);
+    Near(placement.SourceIn, 61d / 60, "matched source timestamp was quantised");
+    Near(placement.Duration, 1, "wrong duration");
+});
+
+Check("professional trim track targeting and sync lock survive history and project save", () =>
+{
+    var project = new EditorProject();
+    project.Clips.Clear();
+    var before = TimelineState.Capture(project, Array.Empty<string>());
+    var id = project.Tracks[0].Id;
+    project.Tracks[0] = project.Tracks[0] with { Targeted = false, SyncLocked = false };
+    var after = TimelineState.Capture(project, Array.Empty<string>());
+    before.Restore(project);
+    Expect(project.Tracks[0].Targeted && project.Tracks[0].SyncLocked, "undo did not restore track policies");
+    after.Restore(project);
+    Expect(!project.Tracks[0].Targeted && !project.Tracks[0].SyncLocked, "redo did not restore policies");
+    var path = Path.Combine(Path.GetTempPath(), "cv-trim-" + Guid.NewGuid().ToString("N") + ".crypticvideo");
+    try
+    {
+        ProjectFileService.SaveAsync(ProjectFileService.Capture(project, path, false, 300, 300), path)
+            .GetAwaiter().GetResult();
+        var restored = ProjectFileService.ToModel(ProjectFileService.ReadAsync(path).GetAwaiter().GetResult(), path);
+        var track = restored.Tracks.Single(t => t.Id == id);
+        Expect(!track.Targeted && !track.SyncLocked, "track policies lost during project round-trip");
+    }
+    finally { if (File.Exists(path)) File.Delete(path); }
+});
+
+Check("professional trim decoder reuses only aligned conformed frames and bounds resources", () =>
+{
+    var cfr = new MediaAsset { FilePath = "cfr.mp4", ConformedFilePath = "cfr.mp4",
+        HasVideo = true, FramesPerSecond = 60, DurationSeconds = 10 };
+    Expect(TrimSourceFrameCache.CanStream(cfr, 61d / 60, out var index) && index == 61,
+        "aligned conformed source was not reusable");
+    Expect(!TrimSourceFrameCache.CanStream(cfr, 1.01, out _), "off-grid seek used synthetic index");
+    var camera = new MediaAsset { FilePath = "camera.mp4", FramesPerSecond = 60,
+        HasVideo = true, DurationSeconds = 10 };
+    Expect(!TrimSourceFrameCache.CanStream(camera, 1, out _), "unknown cadence assumed CFR");
+    Expect(TrimSourceFrameCache.MaximumFrames <= 16 && TrimSourceFrameCache.MaximumPipes <= 4,
+        "unbounded trim cache");
+    Expect(EditingShortcuts.Validate(EditingShortcuts.Defaults(), out _), "trim shortcuts collide");
+});
+
 Check("PR6 HDR monitor mode and GPU viewer-only shader constants", () =>
 {
     var pq = new ColourManagementSettings(WorkingSpace:
