@@ -46,6 +46,10 @@ internal sealed class BackgroundPreviewCache : IDisposable
     private CancellationTokenSource? _activeCancellation;
     private Task? _activeTask;
     private string? _activeKey;
+    private int _activeTileIndex = -1;
+    private bool _foregroundBusy;
+    private bool _gpuFirstPlayback;
+    private bool _pressureThrottled;
     private long _clearVersion;
     private bool _enabled;
     private int _limitMb;
@@ -75,6 +79,51 @@ internal sealed class BackgroundPreviewCache : IDisposable
     public bool Enabled { get { lock (_gate) return _enabled && !_disposed; } }
     public int LimitMb { get { lock (_gate) return _limitMb; } }
 
+    /// <summary>Foreground video and interactive scrubbing always outrank
+    /// low-priority FFV1 generation. Keep completed files and the planned
+    /// tile list; cancel only an unfinished job. No new renderer/worker
+    /// process is created while suspended.</summary>
+    internal void SetForegroundDemand(bool interactiveSeek, bool gpuFirstPlayback)
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            var wasSuspended = SuspendedLocked();
+            _foregroundBusy = interactiveSeek;
+            _gpuFirstPlayback = gpuFirstPlayback;
+            if (SuspendedLocked() && !wasSuspended)
+            {
+                _activeCancellation?.Cancel();
+                RendererProfiler.Observe("Cache foreground preemptions", 1);
+            }
+            else if (!SuspendedLocked() && wasSuspended) Wake();
+        }
+    }
+
+    /// <summary>Reversible pressure response; does not evict completed
+    /// cache data or abandon planned tiles.</summary>
+    internal void SetPlaybackPressure(bool throttled)
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            var wasSuspended = SuspendedLocked();
+            _pressureThrottled = throttled;
+            if (SuspendedLocked() && !wasSuspended)
+                _activeCancellation?.Cancel();
+            else if (!SuspendedLocked() && wasSuspended)
+                Wake();
+        }
+    }
+
+    internal bool RenderingSuspended
+    {
+        get { lock (_gate) return SuspendedLocked(); }
+    }
+
+    private bool SuspendedLocked() =>
+        _foregroundBusy || _gpuFirstPlayback || _pressureThrottled;
+
     public void Configure(bool enabled, int limitMb)
     {
         lock (_gate)
@@ -100,11 +149,13 @@ internal sealed class BackgroundPreviewCache : IDisposable
 
     /// <summary>
     /// Replan based on the UI thread's immutable RenderSequence snapshot.
-    /// Jobs are playhead-prioritized: current, next seven, then two behind.
-    /// Existing content hashes are cheap disk hits and do not render again.
+    /// Jobs prioritize the current tile plus nearby tiles in the user's
+    /// movement direction. Under memory pressure, planning is reduced.
+    /// Existing content-addressed FFV1 tiles are reused unchanged.
     /// </summary>
     public void Schedule(RenderSequence sequence, double playhead,
-        CancellationToken token = default)
+        CancellationToken token = default,
+        PreviewSchedulingPolicy.CacheHints hints = default)
     {
         if (!Enabled || sequence.DurationSeconds <= 0) return;
         using var profiling = RendererProfiler.Measure("Cache planning and fingerprinting");
@@ -112,17 +163,17 @@ internal sealed class BackgroundPreviewCache : IDisposable
         var total = TotalFrames(sequence);
         var center = Math.Clamp((int)Math.Floor(playhead * fps / SegmentFrames),
             0, Math.Max(0, (total - 1) / SegmentFrames));
-        var priority = new List<int> { center };
-        for (var step = 1; step <= MaxAheadSegments; step++)
-        {
-            priority.Add(center + step);
-            if (step <= 2) priority.Add(center - step);
-        }
-
+        var tiles = Math.Max(1, (int)Math.Ceiling(
+            total / (double)SegmentFrames));
+        var priority = PreviewSchedulingPolicy.CachePriority(
+            center, tiles, hints);
         int[] older;
         lock (_gate) older = _known.Keys.ToArray();
+        // Old tiles remain discoverable on demand by content hash, without
+        // rebuilding 80 expensive filter graphs on every minor seek.
+        var budget = hints.HighMemoryPressure ? 12 : 32;
         var requested = priority.Concat(older).Where(i => i >= 0 &&
-                i * SegmentFrames < total).Distinct().Take(MaxKnownSegments).ToArray();
+                i < tiles).Distinct().Take(Math.Min(MaxKnownSegments, budget)).ToArray();
         var planned = new Dictionary<int, Segment>();
         foreach (var index in requested)
         {
@@ -149,10 +200,15 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     segment.Key != _activeKey)
                 .DistinctBy(segment => segment.Key).ToList();
             if (_activeKey is not null &&
-                !priority.Where(planned.ContainsKey)
+                PreviewSchedulingPolicy.PreemptCacheTile(
+                    _activeTileIndex, center) &&
+                !priority.Take(1).Where(planned.ContainsKey)
                     .Select(i => planned[i].Key).Contains(_activeKey))
+            {
                 _activeCancellation?.Cancel();
-            Wake();
+                RendererProfiler.Observe("Cache far-seek preemptions", 1);
+            }
+            if (!SuspendedLocked()) Wake();
         }
         NotifyChanged();
     }
@@ -340,7 +396,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 long version = 0;
                 lock (_gate)
                 {
-                    job = _pending.FirstOrDefault();
+                    job = SuspendedLocked() ? null : _pending.FirstOrDefault();
                     if (job is not null)
                     {
                         _pending.RemoveAt(0);
@@ -351,6 +407,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                                 _shutdown.Token);
                             _activeCancellation = cancellation;
                             _activeKey = job.Key;
+                            _activeTileIndex = job.StartFrame / SegmentFrames;
                             version = _clearVersion;
                         }
                     }
@@ -358,7 +415,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 if (job is null || cancellation is null)
                 {
                     bool hasMore;
-                    lock (_gate) hasMore = _pending.Count > 0;
+                    lock (_gate) hasMore =
+                        !SuspendedLocked() && _pending.Count > 0;
                     if (!hasMore) await _wake.WaitAsync(_shutdown.Token);
                     continue;
                 }
@@ -381,13 +439,15 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     lock (_gate)
                     {
                         _activeKey = null;
+                        _activeTileIndex = -1;
                         _activeCancellation = null;
                         _activeTask = null;
                     }
                     cancellation.Dispose();
                     NotifyChanged();
                     // Immediately pick the next priority job, if any.
-                    lock (_gate) if (_pending.Count > 0) Wake();
+                    lock (_gate)
+                        if (_pending.Count > 0 && !SuspendedLocked()) Wake();
                 }
             }
         }
