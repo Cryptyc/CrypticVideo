@@ -475,23 +475,24 @@ internal sealed class NativeGpuCompositingSurface : Control
                 return;
             }
             _busyCount = 0;
-            if (ScrubDecoderSession.IsSupersededNativeFrame(
-                stillEpoch, _stillRequestEpoch) ||
-                audioDeadline &&
+            var staleGeneration =
+                ScrubDecoderSession.IsSupersededNativeFrame(
+                    stillEpoch, _stillRequestEpoch);
+            var staleDeadline = audioDeadline &&
                 PreviewSchedulingPolicy.DiscardLateGpuFrame(scheduledFrame,
                     _latestAudioFrame,
                     _lastGpuPresentationAt != 0 &&
                     Stopwatch.GetElapsedTime(_lastGpuPresentationAt) <
-                        TimeSpan.FromMilliseconds(300)))
+                        TimeSpan.FromMilliseconds(300));
+            if (staleGeneration || staleDeadline)
             {
-                // A newer paused seek or playback-generation transition
-                // superseded this frame, including a frame *submitted by
-                // live playback before pause*. Release keyed mutex 1→0
-                // without presenting stale pixels over the new playhead.
+                // A later pause/seek invalidates all old transport output;
+                // an ordinary live frame also yields to an audio deadline
+                // when another image was recently presented.
                 await Task.Run(() => renderer.DiscardFrame(slot));
-                RendererProfiler.Observe(audioDeadline
-                    ? "Native GPU obsolete audio deadline discarded"
-                    : "Native stale scrub frame discarded", 1);
+                RendererProfiler.Observe(staleGeneration
+                    ? "Native stale scrub frame discarded"
+                    : "Native GPU obsolete audio deadline discarded", 1);
                 if (audioDeadline && _lastSubmittedAudioFrame == scheduledFrame)
                     _lastSubmittedAudioFrame = -1;
                 return;
