@@ -31,6 +31,74 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("scrub decoder windows are bounded, rational and direction-aware", () =>
+{
+    var forward = ScrubDecoderSession.Plan(100, 99, 999, 24, false);
+    Expect(forward.FirstFrame == 100 &&
+        forward.FrameCount <= ScrubDecoderSession.MaximumFrames,
+        "forward scrub did not start at requested frame or exceeded bound");
+    var backward = ScrubDecoderSession.Plan(100, 105, 999, 24, false);
+    Expect(backward.FirstFrame == 100 - ScrubDecoderSession.BacktrackFrames &&
+        backward.LastFrame >= 100,
+        "reverse scrub did not retain a bounded lookbehind");
+    var memory = ScrubDecoderSession.Plan(200, 199, 999, 40, true);
+    Expect(memory.FrameCount <= 36, "memory pressure did not shrink decoder window");
+    var ending = ScrubDecoderSession.Plan(998, 990, 999, 24, false);
+    Expect(ending.LastFrame == 999, "decoder window crossed source end");
+    var beginning = ScrubDecoderSession.Plan(0, 1, 999, 24, false);
+    Expect(beginning.FirstFrame == 0, "reverse window sought negative time");
+});
+
+Check("scrub decoder retains latest target and pauses stdout read until retarget", () =>
+{
+    var scrub = new ScrubDecoderSession(
+        new ScrubDecoderSession.Window(100, 65), 100);
+    Expect(scrub.TryRetarget(102),
+        "a pending forward frame did not reuse the active FFmpeg session");
+    Expect(scrub.BeforeReadAsync(0, CancellationToken.None)
+        .GetAwaiter().GetResult(), "initial request was blocked");
+    Expect(scrub.ShouldRetain(2), "requested frame was not retained");
+    Expect(!scrub.ShouldRetain(45),
+        "frames far beyond current target were retained");
+    var pending = scrub.BeforeReadAsync(25, CancellationToken.None);
+    Expect(!pending.IsCompleted,
+        "decoder read ran beyond lookahead instead of backpressuring");
+    Expect(scrub.TryRetarget(130),
+        "forward scrub within live session unexpectedly requested restart");
+    Expect(pending.WaitAsync(TimeSpan.FromSeconds(2))
+        .GetAwaiter().GetResult(), "decoder did not resume after latest target");
+    Expect(scrub.Snapshot().Target == 130 &&
+        scrub.ShouldRetain(30) && !scrub.ShouldRetain(5),
+        "retarget did not skip obsolete frames");
+    Expect(!scrub.TryRetarget(110),
+        "decoder incorrectly promised to reread an already consumed frame");
+    Expect(!scrub.TryRetarget(170),
+        "decoder reused a process beyond its bounded output window");
+    scrub.Complete();
+    Expect(!scrub.TryRetarget(131) &&
+        !scrub.BeforeReadAsync(31, CancellationToken.None)
+            .GetAwaiter().GetResult(),
+        "completed session kept a read waiter alive");
+});
+
+Check("idle scrub decoder exits, and native stale epochs never flash old stills", () =>
+{
+    var session = new ScrubDecoderSession(
+        new ScrubDecoderSession.Window(0, 30), 0);
+    var at = session.BeforeReadAsync(20, CancellationToken.None);
+    Expect(!at.IsCompleted, "idle decode did not stop at lookahead boundary");
+    Expect(!at.WaitAsync(TimeSpan.FromSeconds(3))
+        .GetAwaiter().GetResult(),
+        "unrequested FFmpeg decoder failed to release its output pipe");
+    Expect(session.Snapshot().Finished &&
+        !session.TryRetarget(21),
+        "expired decoder was reused after its lifetime ended");
+    Expect(ScrubDecoderSession.IsStaleNativeStill(true, 2, 3) &&
+        !ScrubDecoderSession.IsStaleNativeStill(true, 4, 4) &&
+        !ScrubDecoderSession.IsStaleNativeStill(false, 2, 3),
+        "native paused still discard affected matching frames or live playback");
+});
+
 Check("parity measurements detect pixel errors and produce finite JSON", () =>
 {
     const int pixels = 16;
