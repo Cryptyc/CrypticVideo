@@ -14,6 +14,9 @@ internal sealed class ScrubDecoderSession
     internal const int BacktrackFrames = 8;
     internal const int LookAheadFrames = 10;
     internal const int KeepBehindFrames = 12;
+    // Reading hundreds of intermediate frames after a distant mouse jump
+    // is slower than seeking a new process to the wanted source keyframe.
+    internal const int MaximumSequentialCatchUp = 24;
     internal static readonly TimeSpan IdleLimit = TimeSpan.FromMilliseconds(650);
 
     internal static bool IsStaleNativeStill(bool pausedStill,
@@ -42,7 +45,7 @@ internal sealed class ScrubDecoderSession
         var first = frame - lookbehind;
         var size = Math.Clamp(prefetchFrames * 3, 24,
             lowMemory ? 36 : MaximumFrames);
-        var count = Math.Min(lastFrame - first + 1,
+        var count = (int)Math.Min((long)lastFrame - first + 1,
             Math.Max(size, lookbehind + LookAheadFrames + 1));
         return new Window(first, count);
     }
@@ -107,7 +110,8 @@ internal sealed class ScrubDecoderSession
         lock (_gate)
         {
             if (_finished || frame < _first || frame > _last ||
-                (!alreadyCached && frame < _nextUnread))
+                (!alreadyCached && (frame < _nextUnread ||
+                    frame - (long)_nextUnread > MaximumSequentialCatchUp)))
                 return false;
             _latestTarget = frame;
             var changed = _updated;
