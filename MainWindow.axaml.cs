@@ -2034,7 +2034,12 @@ public partial class MainWindow : Window
             var graphRevision = _revision;
             _activeGpuFirstPlayback = HasEligibleGpuFirstPlan();
             ResetCachePlaybackPressure();
-            _renderCache.SetForegroundDemand(false, _activeGpuFirstPlayback);
+            // Software playback is itself starting a new decode graph.
+            // Keep old speculative cache tiles suspended until the
+            // 320 ms debounce publishes a snapshot for this generation.
+            _renderCache.SetForegroundDemand(
+                interactiveSeek: !_activeGpuFirstPlayback,
+                gpuFirstPlayback: _activeGpuFirstPlayback);
             if (_activeGpuFirstPlayback)
             {
                 _gpuCompositeSurface?.CancelPendingStillTime();
