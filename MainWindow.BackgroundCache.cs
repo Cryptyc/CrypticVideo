@@ -13,7 +13,6 @@ public partial class MainWindow
     private int _rapidCacheSeekCount;
     private readonly PreviewRenderPressure _cachePlaybackPressure = new();
     private double _cacheLastSeekSeconds = double.NaN;
-    private int _cacheSeekDirection = 1;
     private readonly PreviewNavigationPredictor _cacheNavigation = new();
     private string? _cacheNavigationSequenceId;
     private int _cacheLastPresented = 0;
@@ -44,7 +43,6 @@ public partial class MainWindow
                 0.4 / Math.Max(1, _project.FrameRate);
         if (moved)
         {
-            _cacheSeekDirection = seconds > _cacheLastSeekSeconds ? 1 : -1;
             var now = Stopwatch.GetTimestamp();
             _rapidCacheSeekCount = _lastCacheGestureTicks != 0 &&
                 Stopwatch.GetElapsedTime(_lastCacheGestureTicks, now) <
@@ -227,7 +225,6 @@ public partial class MainWindow
         EnsureCachePredictionSequence();
         _cacheNavigation.ObserveFrame(frame, Stopwatch.GetTimestamp(),
             playback: true);
-        _cacheSeekDirection = 1;
         if (tile == _lastCachePlaybackTile) return;
         _lastCachePlaybackTile = tile;
         RequestRenderCacheSchedule();
