@@ -442,7 +442,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                 // moved. Release keyed mutex 1→0 without importing stale
                 // image pixels. RequestStillTime's retry timer will render
                 // only the newest position once _rendering becomes false.
-                renderer.DiscardFrame(slot);
+                await Task.Run(() => renderer.DiscardFrame(slot));
                 RendererProfiler.Observe("Native stale scrub frame discarded", 1);
                 return;
             }
