@@ -446,7 +446,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     /// Previously published valid frames are harmless: recomposition uses
     /// the same frame keys and overwrites them with fresh output.
     /// </summary>
-    private static async Task<bool> DecodeCachedScrubStreamAsync(
+    // -1: corrupt/unreadable tile, -2: intentional idle-session exit,
+    // >=0: number of successfully streamed frames from this cache tile.
+    private static async Task<int> DecodeCachedScrubStreamAsync(
         BackgroundPreviewCache cache, BackgroundPreviewCache.Segment segment,
         int offset, int count, Func<int, byte[], Task> acceptFrame,
         Func<int, CancellationToken, Task<bool>> beforeRead,
@@ -475,8 +477,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                     System.Buffers.ArrayPool<byte>.Shared.Rent(FrameBytes);
                 try
                 {
-                    await process.StandardOutput.BaseStream.ReadExactlyAsync(
-                        pixels.AsMemory(0, FrameBytes), token);
+                    await ScrubProcessWatchdog.ReadFrameAsync(
+                        process, pixels.AsMemory(0, FrameBytes), token);
                     if (shouldRetain is null || shouldRetain(i))
                     {
                         if (!interested)
@@ -495,18 +497,18 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                         System.Buffers.ArrayPool<byte>.Shared.Return(pixels);
                 }
             }
-            if (pausedEarly) return true; // Deliberate idle expiry, not cache corruption.
-            await process.WaitForExitAsync(token);
+            if (pausedEarly) return -2; // Deliberate idle expiry.
+            await ScrubProcessWatchdog.WaitForExitAsync(process, token);
             if (process.ExitCode != 0 || decoded != count)
                 throw new InvalidOperationException(
                     "Incomplete streamed FFV1 scrub cache tile.");
-            return true;
+            return decoded;
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception) when (!token.IsCancellationRequested)
         {
             cache.InvalidateFile(segment);
-            return false;
+            return -1;
         }
         finally
         {
@@ -636,18 +638,76 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         var count = Math.Min(requestedFrames, Math.Max(1,
             (int)Math.Ceiling(frameWindow.DurationSeconds * sequence.FramesPerSecond - .0001)));
 
-        if (cache is not null && cache.TryGet(sequence, position,
-                out var segment, out var offset) &&
-            segment is not null && segment.FrameCount - offset >= count)
+        // Serve ready lossless tiles even when this scrub window crosses
+        // a 180-frame FFV1 segment boundary. Every chunk is indexed against
+        // the ORIGINAL timeline range; a missing/corrupt tile composes only
+        // its uncached suffix, preserving all already-delivered frames.
+        var cachedPrefix = 0;
+        if (cache is not null && beforeRead is not null)
         {
-            var cacheRead = beforeRead is null
-                ? await DecodeCachedStillBurstAsync(cache, segment, offset,
-                    count, acceptFrame, token)
-                : await DecodeCachedScrubStreamAsync(cache, segment,
-                    offset, count, acceptFrame, beforeRead,
-                    shouldRetain, token);
-            if (cacheRead) return;
+            var firstFrame = SequenceTimecode.FrameAt(position, sequence.FrameRate);
+            while (cachedPrefix < count)
+            {
+                token.ThrowIfCancellationRequested();
+                var at = SequenceTimecode.SecondsAt(firstFrame + cachedPrefix,
+                    sequence.FrameRate);
+                if (!cache.TryGet(sequence, at, out var tile, out var offset) ||
+                    tile is null || tile.FrameCount <= offset)
+                    break;
+
+                var thisPrefix = cachedPrefix;
+                var framesInTile = Math.Min(count - thisPrefix,
+                    tile.FrameCount - offset);
+                var decoded = await DecodeCachedScrubStreamAsync(cache, tile,
+                    offset, framesInTile,
+                    (index, pixels) => acceptFrame(thisPrefix + index, pixels),
+                    (index, cancel) => beforeRead(thisPrefix + index, cancel),
+                    shouldRetain is null ? null :
+                        index => shouldRetain(thisPrefix + index), token);
+                if (decoded == -2) return; // Session expired, no fallback.
+                if (decoded < 0) break; // Recompose from this tile onwards.
+                cachedPrefix += decoded;
+            }
+            if (cachedPrefix == count) return;
         }
+        else if (cache is not null && cache.TryGet(sequence, position,
+                out var segment, out var offset) &&
+            segment is not null && segment.FrameCount - offset >= count &&
+            await DecodeCachedStillBurstAsync(cache, segment, offset,
+                count, acceptFrame, token))
+            return;
+
+        if (cachedPrefix > 0)
+        {
+            // The compositor's local callback indices are now shifted.
+            // Convert from integer frames to preserve 30000/1001 alignment
+            // across FFV1 tile and FFmpeg-composition boundaries.
+            var remainingFrame = SequenceTimecode.FrameAt(position,
+                sequence.FrameRate) + cachedPrefix;
+            var remainingTime = SequenceTimecode.SecondsAt(remainingFrame,
+                sequence.FrameRate);
+            var remainingCount = count - cachedPrefix;
+            frameWindow = TimelinePreviewGraph.ForVideo(
+                TimelinePreviewGraph.Slice(sequence, remainingTime,
+                    remainingCount / (double)sequence.FramesPerSecond));
+            count = Math.Min(remainingCount, Math.Max(1,
+                (int)Math.Ceiling(frameWindow.DurationSeconds *
+                    sequence.FramesPerSecond - .0001)));
+        }
+
+        // Suppress stale cache/UI frames across both render paths with the
+        // same global 0-based index; partial cached prefixes never shift
+        // the meaning of an already active scrub session.
+        var resumeAt = cachedPrefix;
+        var acceptComposite = resumeAt == 0 ? acceptFrame :
+            (Func<int, byte[], Task>)((index, pixels) =>
+                acceptFrame(resumeAt + index, pixels));
+        Func<int, CancellationToken, Task<bool>>? readComposite =
+            beforeRead is null ? null : (index, cancel) =>
+                beforeRead(resumeAt + index, cancel);
+        Func<int, bool>? retainComposite =
+            shouldRetain is null ? null : index =>
+                shouldRetain(resumeAt + index);
 
         var cuda = mode == PreviewDecodeMode.Auto &&
             GpuCompositingSupport.CanTry(frameWindow);
@@ -688,8 +748,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 for (var index = 0; index < count; index++)
                 {
                     token.ThrowIfCancellationRequested();
-                    if (beforeRead is not null &&
-                        !await beforeRead(index, token))
+                    if (readComposite is not null &&
+                        !await readComposite(index, token))
                     {
                         pausedEarly = true;
                         break;
@@ -697,27 +757,27 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                     // For a fast leap forward, the decoded source frame
                     // still has to be consumed in order, but obsolete
                     // pixels must not allocate retained cache buffers.
-                    var interested = shouldRetain is null || shouldRetain(index);
+                    var interested = retainComposite is null || retainComposite(index);
                     var pixels = interested ? new byte[FrameBytes] :
                         System.Buffers.ArrayPool<byte>.Shared.Rent(FrameBytes);
                     try
                     {
                         try
                         {
-                            await process.StandardOutput.BaseStream.ReadExactlyAsync(
-                                pixels.AsMemory(0, FrameBytes), token);
+                            await ScrubProcessWatchdog.ReadFrameAsync(
+                                process, pixels.AsMemory(0, FrameBytes), token);
                         }
                         catch (EndOfStreamException) { break; }
 
-                        if (shouldRetain is null || shouldRetain(index))
+                        if (retainComposite is null || retainComposite(index))
                         {
                             if (!interested)
                             {
                                 var copy = new byte[FrameBytes];
                                 Buffer.BlockCopy(pixels, 0, copy, 0, FrameBytes);
-                                await acceptFrame(index, copy);
+                                await acceptComposite(index, copy);
                             }
-                            else await acceptFrame(index, pixels);
+                            else await acceptComposite(index, pixels);
                         }
                         received++;
                     }
@@ -734,7 +794,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                     // wait for all scheduled frames or mark GPU failure.
                     return;
                 }
-                await process.WaitForExitAsync(token);
+                await ScrubProcessWatchdog.WaitForExitAsync(process, token);
                 if (process.ExitCode != 0 || received == 0)
                     throw new InvalidOperationException(
                         "FFmpeg composite still decoder failed: " +
