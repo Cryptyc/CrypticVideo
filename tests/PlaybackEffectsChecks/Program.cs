@@ -34,6 +34,64 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("PR6 HDR monitor mode and GPU viewer-only shader constants", () =>
+{
+    var pq = new ColourManagementSettings(WorkingSpace:
+        VideoColourSpace.Rec2020Pq, PreviewToneMap: SdrToneMap.Mobius,
+        HdrPeakNits: 1000);
+    var hlg = pq with { WorkingSpace = VideoColourSpace.Rec2020Hlg };
+    var sdr = new ColourManagementSettings();
+    var hdrMedia = new MediaColourInfo(
+        Detected: SourceColourOverride.Rec2020Pq, BitDepth: 10,
+        MaxCll: 1200, MaxFall: 400);
+
+    Expect(ProfessionalViewerPolicy.IsHdr(pq) &&
+        ProfessionalViewerPolicy.IsHdr(hlg) &&
+        ProfessionalViewerPolicy.IsHdr(sdr, new[] { hdrMedia }) &&
+        !ProfessionalViewerPolicy.IsHdr(sdr),
+        "HDR monitor classification lost PQ, HLG or tagged source support");
+    var label = ProfessionalViewerPolicy.MonitoringLabel(
+        pq, gpuPrepared: true, gpuNative: true);
+    Expect(label.Contains("PQ") && label.Contains("D3D11") &&
+        label.Contains("NOT native HDR") &&
+        !ProfessionalViewerPolicy.MonitoringLabel(
+            sdr, false, false).Contains("D3D11"),
+        "GPU monitor mislabeled tone-mapped Rec709 as native HDR10 output");
+    Expect(ProfessionalViewerPolicy.ToneMapLabel(
+            SdrToneMap.Mobius) == "Mobius" &&
+        ProfessionalViewerPolicy.FalseColourBand(.01) == 0 &&
+        ProfessionalViewerPolicy.FalseColourBand(.99) == 6 &&
+        ProfessionalViewerPolicy.FalseColourBand(.5) == 3 &&
+        ProfessionalViewerPolicy.Zebra(1, 1, 1, .90) &&
+        !ProfessionalViewerPolicy.Zebra(.5, .5, .5, .90),
+        "display-referred false-colour or zebra levels were misclassified");
+    Near(ProfessionalViewerPolicy.ClampZebraThreshold(double.NaN),
+        .90, "invalid monitor threshold was not sanitized");
+
+    var layerConstants = new GpuLayerConstants[3];
+    var times = new[] { 0d, -1d, 12d };
+    ProfessionalViewerPolicy.ApplyGpuMonitor(layerConstants,
+        times, ViewerSignalMode.FalseColour, .95);
+    Expect(layerConstants[0].Additional == default &&
+        layerConstants[1].Additional == default &&
+        layerConstants[2].Additional.X == (int)ViewerSignalMode.FalseColour,
+        "GPU analysis was applied to an intermediate or inactive stage");
+    Near(layerConstants[2].Additional.Y, .95f,
+        "GPU zebra threshold lost float precision");
+    var unchanged = new GpuLayerConstants[1];
+    ProfessionalViewerPolicy.ApplyGpuMonitor(unchanged,
+        new[] { 0d }, ViewerSignalMode.Clean, .90);
+    Expect(unchanged[0].Additional == default,
+        "clean GPU preview modified the original shader output");
+
+    var baseline = GpuAdvancedPreparationService.ProfileFor(false);
+    var hdrMonitor = GpuAdvancedPreparationService.ProfileFor(true);
+    Expect(baseline.Width == 960 && baseline.Height == 540 &&
+        hdrMonitor.Width == 1920 && hdrMonitor.Height == 1080 &&
+        hdrMonitor.BitrateKbps > baseline.BitrateKbps,
+        "HDR monitor profile changed standard advanced preview or failed to prepare 1080p");
+});
+
 Check("predictive cache recognizes repeated jumps without expanding tile budgets", () =>
 {
     var predictor = new PreviewNavigationPredictor();
