@@ -1285,6 +1285,12 @@ public partial class MainWindow : Window
         // existing software image but below editor interaction overlays.
         _viewerComparison = new ViewerComparisonOverlay { IsHitTestVisible = false };
         previewSurface.Children.Add(_viewerComparison);
+        _professionalViewerOverlay = new ProfessionalViewerOverlay
+        {
+            IsHitTestVisible = false,
+            CanvasAspect = _project.SequenceSettings.AspectRatio
+        };
+        previewSurface.Children.Add(_professionalViewerOverlay);
         _viewerTransform = new ViewerTransformOverlay { IsHitTestVisible = false };
         ConfigureViewerTransform();
         previewSurface.Children.Add(_viewerTransform);
