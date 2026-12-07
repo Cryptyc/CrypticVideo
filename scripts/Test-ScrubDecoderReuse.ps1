@@ -21,9 +21,16 @@ if (-not $FfmpegDirectory) {
     $binary = Get-Command ffmpeg.exe -ErrorAction SilentlyContinue
     if ($binary) { $FfmpegDirectory = Split-Path -Parent $binary.Source }
     else {
-        $candidate = Join-Path $repo 'ffmpeg'
-        if (Test-Path (Join-Path $candidate 'ffmpeg.exe')) {
-            $FfmpegDirectory = $candidate
+        $candidates = @(
+            (Join-Path $repo 'bin\Debug\net10.0\ffmpeg'),
+            (Join-Path $repo 'bin\Debug\net10.0'),
+            (Join-Path $repo 'ffmpeg')
+        )
+        foreach ($candidate in $candidates) {
+            if (Test-Path (Join-Path $candidate 'ffmpeg.exe') -PathType Leaf) {
+                $FfmpegDirectory = $candidate
+                break
+            }
         }
     }
 }
