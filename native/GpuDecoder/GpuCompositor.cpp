@@ -1,6 +1,7 @@
 // Phase 4 native Direct3D11 GPU compositor. This builds into the Phase 3
 // CrypticVideo.GpuDecode.dll and consumes its persistent libavcodec
-// D3D11VA decoder instances. All pixels remain on the GPU.
+// D3D11VA decoder instances. Normal playback stays entirely GPU-resident;
+// an opt-in parity tool can read back an isolated diagnostic frame.
 //
 // The stream operations are planned by RenderExecutionGraph (C#).
 // This native module only receives a bounded, explicitly validated set of
@@ -13,7 +14,8 @@
 //   event fence confirms ALL HLSL passes completed, then releases key 0.
 // - The final 3-slot output pool is keyed 0->1 to Avalonia, and Avalonia
 //   releases key 0 only after the drawing-surface present completes.
-// There is no readback or unbounded intermediate texture allocation.
+// Realtime rendering never reads back. An opt-in diagnostic API captures a
+// single finished output through a temporary bounded staging texture.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -620,6 +622,50 @@ public:
             "Cannot recycle stale GPU output texture");
     }
 
+    // Diagnostic-only: copy the completed output into CPU BGRA without
+    // modifying the real-time Avalonia presentation path. Each call consumes
+    // key 1 and restores key 0 exactly once. No staging surface persists.
+    void Capture(int slot,uint8_t* pixels,int capacity) {
+        if(slot<0 ||slot>=kPoolSize ||!pixels ||
+            static_cast<int64_t>(capacity) <
+                static_cast<int64_t>(_width)*_height*4)
+            throw std::runtime_error("Invalid GPU parity capture buffer.");
+        auto& dest=_outputs[slot];
+        const HRESULT acquired=dest.mutex->AcquireSync(1,kGpuTimeoutMs);
+        if(acquired!=S_OK)
+            throw std::runtime_error("Parity capture keyed mutex unavailable.");
+        bool owned=true;
+        try {
+            D3D11_TEXTURE2D_DESC desc{};
+            dest.texture->GetDesc(&desc);
+            desc.Usage=D3D11_USAGE_STAGING;
+            desc.BindFlags=0;
+            desc.MiscFlags=0;
+            desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+            ComPtr<ID3D11Texture2D> staging;
+            Check(_device->CreateTexture2D(&desc,nullptr,&staging),
+                "Cannot allocate diagnostic GPU staging texture");
+            _context->CopyResource(staging.Get(),dest.texture.Get());
+            WaitFence();
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            Check(_context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped),
+                "Cannot map GPU parity staging frame");
+            const size_t rowBytes=static_cast<size_t>(_width)*4;
+            for(int y=0;y<_height;y++) {
+                std::memcpy(pixels+static_cast<size_t>(y)*rowBytes,
+                    static_cast<const uint8_t*>(mapped.pData)+
+                        static_cast<size_t>(y)*mapped.RowPitch,rowBytes);
+            }
+            _context->Unmap(staging.Get(),0);
+            Check(dest.mutex->ReleaseSync(0),
+                "Cannot recycle captured GPU parity texture");
+            owned=false;
+        } catch(...) {
+            if(owned)dest.mutex->ReleaseSync(0);
+            throw;
+        }
+    }
+
     int Count() const {return static_cast<int>(_sources.size());}
     void* SharedHandle(int slot) const {
         return slot>=0 &&slot<kPoolSize?_outputs[slot].handle:nullptr;
@@ -725,7 +771,7 @@ public:
 
 extern "C" {
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
-    return 6;
+    return 7;
 }
 __declspec(dllexport) int __cdecl cv_composite_open(
     const wchar_t* const* paths,int count,int width,int height,
@@ -769,6 +815,16 @@ __declspec(dllexport) int __cdecl cv_composite_discard(
     if(!handle) return -1;
     auto* compositor=reinterpret_cast<Compositor*>(handle);
     try {compositor->Discard(slot);return 0;}
+    catch(const std::exception& ex) {
+        compositor->SetError(ex);
+        return -1;
+    } catch(...) {return -1;}
+}
+__declspec(dllexport) int __cdecl cv_composite_capture(
+    void* handle,int slot,uint8_t* pixels,int capacity) noexcept {
+    if(!handle)return -1;
+    auto* compositor=reinterpret_cast<Compositor*>(handle);
+    try {compositor->Capture(slot,pixels,capacity);return 0;}
     catch(const std::exception& ex) {
         compositor->SetError(ex);
         return -1;

@@ -101,6 +101,26 @@ internal sealed class NativeGpuCompositor : IDisposable
         return FrameStatus.Presented;
     }
 
+    /// <summary>Diagnostic-only BGRA readback. This is deliberately called
+    /// only on an independent compositor created by parity validation, never
+    /// on the live GPU-first surface. The native code consumes mutex key 1
+    /// and restores 0 even if staging allocation or mapping fails.</summary>
+    public byte[] CaptureFrame(int slot, int width, int height)
+    {
+        if (_handle == IntPtr.Zero)
+            throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        if (slot is < 0 or >= MaximumSurfaces ||
+            width is < 2 or > HighFidelityPreviewPolicy.MaximumWidth ||
+            height is < 2 or > HighFidelityPreviewPolicy.MaximumHeight)
+            throw new ArgumentOutOfRangeException(nameof(slot));
+        var pixels = new byte[checked(width * height * 4)];
+        using var pin = new PinnedArray<byte>(pixels);
+        if (_api.Capture(_handle, slot, pin.Pointer, pixels.Length) != 0)
+            throw new InvalidOperationException(
+                "GPU parity capture failed: " + _api.Error(_handle));
+        return pixels;
+    }
+
     public IntPtr SharedHandle(int slot)
     {
         if (_handle == IntPtr.Zero)
@@ -134,12 +154,13 @@ internal sealed class NativeGpuCompositor : IDisposable
 
     private sealed class Api
     {
-        private const uint ExpectedAbi = 6;
+        private const uint ExpectedAbi = 7;
         private static readonly Lazy<Api> Loader =
             new(OpenExports, LazyThreadSafetyMode.ExecutionAndPublication);
         private readonly AbiDelegate _abi;
         private readonly OpenDelegate _open;
         private readonly FrameDelegate _frame;
+        private readonly CaptureDelegate _capture;
         private readonly SharedDelegate _shared;
         private readonly CountDelegate _count;
         private readonly ErrorDelegate _error;
@@ -153,6 +174,9 @@ internal sealed class NativeGpuCompositor : IDisposable
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate int FrameDelegate(IntPtr handle, IntPtr times,
             IntPtr parameters, int slot, out int activeLayers);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate int CaptureDelegate(IntPtr handle, int slot,
+            IntPtr destination, int capacity);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate IntPtr SharedDelegate(IntPtr handle, int slot);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -173,10 +197,11 @@ internal sealed class NativeGpuCompositor : IDisposable
             // the real cause.
             if (_abi() != ExpectedAbi)
                 throw new NotSupportedException(
-                    "GPU compositor ABI mismatch. Rebuild the native Phase 6 " +
+                    "GPU compositor ABI mismatch. Rebuild the native Phase 7 " +
                     "live-update DLL with -p:BuildNativeGpuDecoder=true.");
             _open = Get<OpenDelegate>("cv_composite_open");
             _frame = Get<FrameDelegate>("cv_composite_render");
+            _capture = Get<CaptureDelegate>("cv_composite_capture");
             _shared = Get<SharedDelegate>("cv_composite_shared_handle");
             _count = Get<CountDelegate>("cv_composite_surface_count");
             _error = Get<ErrorDelegate>("cv_composite_error");
@@ -201,6 +226,8 @@ internal sealed class NativeGpuCompositor : IDisposable
         public int Render(IntPtr handle, IntPtr times, IntPtr parameters,
             int slot, out int active) =>
             _frame(handle, times, parameters, slot, out active);
+        public int Capture(IntPtr handle, int slot, IntPtr destination,
+            int capacity) => _capture(handle, slot, destination, capacity);
         public IntPtr SharedHandle(IntPtr handle, int slot) => _shared(handle, slot);
         public int SurfaceCount(IntPtr handle) => _count(handle);
         public string Error(IntPtr handle) =>

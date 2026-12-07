@@ -13,8 +13,14 @@
 #include <d3d11.h>
 #include <dxgi.h>
 #include <wrl/client.h>
+#include <wincodec.h>
+#include <algorithm>
+#include <cstdlib>
+#include <cstdint>
+#include <string>
 #include <cstdio>
 #include <cwchar>
+#include <vector>
 using Microsoft::WRL::ComPtr;
 
 struct Float4 { float x, y, z, w; };
@@ -27,6 +33,8 @@ static_assert(sizeof(LayerConstants)==352, "HLSL parameter layout must be stable
 extern "C" {
 __declspec(dllimport) unsigned int __cdecl cv_composite_abi() noexcept;
 __declspec(dllimport) int __cdecl cv_composite_discard(void*,int) noexcept;
+__declspec(dllimport) int __cdecl cv_composite_capture(
+    void*,int,unsigned char*,int) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_open(
     const wchar_t* const*, int, int, int, void**) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_render(
@@ -38,13 +46,76 @@ __declspec(dllimport) const wchar_t* __cdecl cv_composite_error(
 __declspec(dllimport) int __cdecl cv_composite_surface_count(void*) noexcept;
 __declspec(dllimport) void __cdecl cv_composite_close(void*) noexcept;
 }
+// A known four-quadrant image makes the diagnostic test sensitive to
+// BGRA channel order, vertical flipping, row pitch and shader sampling.
+// Generate the pattern locally with WIC so the test has no external assets.
+static bool WriteParityPattern(const std::wstring& path) {
+    const HRESULT init=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
+    if(FAILED(init) &&init!=RPC_E_CHANGED_MODE)return false;
+    const auto run=[&]()->bool {
+        ComPtr<IWICImagingFactory> factory;
+        if(FAILED(CoCreateInstance(CLSID_WICImagingFactory,nullptr,
+            CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory))))return false;
+        ComPtr<IWICStream> stream;
+        if(FAILED(factory->CreateStream(&stream)) ||
+            FAILED(stream->InitializeFromFilename(path.c_str(),GENERIC_WRITE)))
+            return false;
+        ComPtr<IWICBitmapEncoder> encoder;
+        if(FAILED(factory->CreateEncoder(GUID_ContainerFormatPng,
+            nullptr,&encoder)) ||
+            FAILED(encoder->Initialize(stream.Get(),WICBitmapEncoderNoCache)))
+            return false;
+        ComPtr<IWICBitmapFrameEncode> frame;
+        ComPtr<IPropertyBag2> options;
+        if(FAILED(encoder->CreateNewFrame(&frame,&options)) ||
+            FAILED(frame->Initialize(options.Get())) ||
+            FAILED(frame->SetSize(960,540)))return false;
+        WICPixelFormatGUID format=GUID_WICPixelFormat32bppBGRA;
+        if(FAILED(frame->SetPixelFormat(&format)) ||
+            !IsEqualGUID(format,GUID_WICPixelFormat32bppBGRA))return false;
+        std::vector<uint8_t> pixels(960u*540u*4u);
+        for(int y=0;y<540;y++) {
+            for(int x=0;x<960;x++) {
+                const size_t pos=(static_cast<size_t>(y)*960+x)*4;
+                const bool right=x>=480,bottom=y>=270;
+                pixels[pos+0]=bottom&&!right?255:0; // BLUE in bottom left
+                pixels[pos+1]=right?255:0;           // GREEN on right
+                pixels[pos+2]=(!right&&!bottom)||(right&&bottom)?255:0; // RED top left/yellow bottom right
+                pixels[pos+3]=255;
+            }
+        }
+        return SUCCEEDED(frame->WritePixels(540,960*4,
+            static_cast<UINT>(pixels.size()),pixels.data())) &&
+            SUCCEEDED(frame->Commit()) &&
+            SUCCEEDED(encoder->Commit());
+    };
+    const bool success=run();
+    if(SUCCEEDED(init))CoUninitialize();
+    return success;
+}
+
+static bool PatternPixelsMatch(const std::vector<unsigned char>& pixels) {
+    if(pixels.size()!=960u*540u*4u)return false;
+    const auto check=[&](int x,int y,int b,int g,int r)->bool {
+        const size_t p=(static_cast<size_t>(y)*960+x)*4;
+        return std::abs(static_cast<int>(pixels[p+0])-b)<=4 &&
+            std::abs(static_cast<int>(pixels[p+1])-g)<=4 &&
+            std::abs(static_cast<int>(pixels[p+2])-r)<=4 &&
+            pixels[p+3]==255;
+    };
+    // Quarter centres are far from WIC scaler/filter edge interpolation.
+    return check(240,135,0,0,255) && check(720,135,0,255,0) &&
+        check(240,405,255,0,0) && check(720,405,0,255,255) &&
+        check(120,210,0,0,255) && check(840,465,0,255,255);
+}
+
 int wmain(int argc, wchar_t** argv) {
     if(argc<2 || argc>3) {
         std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4]\n",stderr);
         return 2;
     }
-    if(cv_composite_abi()!=6) {
-        std::fputs("Phase 6 native compositor ABI mismatch.\n",stderr);
+    if(cv_composite_abi()!=7) {
+        std::fputs("Phase 7 fidelity capture compositor ABI mismatch.\n",stderr);
         return 3;
     }
     const wchar_t* paths[]={argv[1],argc==3?argv[2]:argv[1]};
@@ -151,7 +222,99 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
     }
+    if(result==0) {
+        // Diagnostic-only readback returns the output keyed mutex to 0;
+        // verify a second render can reuse that same slot afterwards.
+        LayerConstants params[2]{};
+        for(auto& p:params) {
+            p.transform={0,0,1,0};
+            p.colour={1,0,1,1};
+            p.colour2={1,0,0,0};
+            p.mask={.5f,.5f,1,1};
+            p.transition={0,1,1,0};
+        }
+        double times[2]{.3,.3};
+        int active=0;
+        std::vector<unsigned char> pixels(960u*540u*4u);
+        if(cv_composite_render(compositor,times,params,0,&active)!=0 ||
+            cv_composite_capture(compositor,0,pixels.data(),
+                static_cast<int>(pixels.size()))!=0) {
+            std::fwprintf(stderr,L"GPU parity readback failed: %ls\n",
+                cv_composite_error(compositor));
+            result=21;
+        } else if(cv_composite_render(compositor,times,params,0,&active)!=0 ||
+            cv_composite_discard(compositor,0)!=0) {
+            std::fwprintf(stderr,L"GPU slot not reusable after parity capture: %ls\n",
+                cv_composite_error(compositor));
+            result=22;
+        }
+    }
     cv_composite_close(compositor);
+
+    if(result==0) {
+        // Independently construct a known image. Check exact corners in BGRA
+        // order after GPU readback, twice on the same output slot. Invalid
+        // buffer calls must not consume key 1 or deadlock a subsequent capture.
+        wchar_t folder[MAX_PATH]{};
+        wchar_t stub[MAX_PATH]{};
+        if(GetTempPathW(MAX_PATH,folder)==0 ||
+            GetTempFileNameW(folder,L"cvp",0,stub)==0) {
+            std::fputs("Cannot create temporary parity fixture path.\n",stderr);
+            result=23;
+        } else {
+            DeleteFileW(stub);
+            const std::wstring png=std::wstring(stub)+L".png";
+            if(!WriteParityPattern(png)) {
+                std::fputs("Cannot encode known WIC parity pattern.\n",stderr);
+                result=24;
+            } else {
+                const wchar_t* paths[]={png.c_str()};
+                void* known=nullptr;
+                if(cv_composite_open(paths,1,960,540,&known)!=0) {
+                    std::fwprintf(stderr,L"Cannot open known GPU PNG: %ls\n",
+                        cv_composite_error(nullptr));
+                    result=25;
+                } else {
+                    LayerConstants neutral{};
+                    neutral.transform={0,0,1,0};
+                    neutral.colour={1,0,1,1};
+                    neutral.colour2={1,0,0,0};
+                    neutral.mask={.5f,.5f,1,1};
+                    neutral.transition={0,1,1,0};
+                    double sourceTime[]{0};
+                    std::vector<unsigned char> bgra(960u*540u*4u);
+                    for(int repeat=0;repeat<2;repeat++) {
+                        int active=0;
+                        if(cv_composite_render(known,sourceTime,&neutral,0,&active)!=0 ||
+                            active!=1) {
+                            std::fwprintf(stderr,L"Known PNG GPU render failed: %ls\n",
+                                cv_composite_error(known));
+                            result=26;
+                            break;
+                        }
+                        if(repeat==0 &&
+                            cv_composite_capture(known,0,bgra.data(),
+                                static_cast<int>(bgra.size())-1)==0) {
+                            std::fputs("Undersized GPU readback was accepted.\n",stderr);
+                            result=27;
+                            break;
+                        }
+                        std::fill(bgra.begin(),bgra.end(),0);
+                        if(cv_composite_capture(known,0,bgra.data(),
+                                static_cast<int>(bgra.size()))!=0 ||
+                            !PatternPixelsMatch(bgra)) {
+                            std::fwprintf(stderr,L"Native BGRA pixels wrong at repeat %d: %ls\n",
+                                repeat,cv_composite_error(known));
+                            result=28;
+                            break;
+                        }
+                    }
+                    cv_composite_close(known);
+                }
+            }
+            DeleteFileW(png.c_str());
+        }
+    }
     if(result==0) {
         // GPU adjustment stage has NO FFmpeg decoder and MUST operate on
         // the accumulated HLSL composition. Polygon and effect uniform

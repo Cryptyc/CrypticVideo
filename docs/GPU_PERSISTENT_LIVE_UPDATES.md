@@ -66,6 +66,11 @@ shader effects qualify.
 
 ## Native bridge dependency
 
+**PR 3 update:** The later fidelity readback extension raises the optional
+native compositor ABI from 6 to **7**. The ABI 6 notes below describe
+PR 2 historically; rebuild the current native module for ABI 7.
+
+
 The optional `CrypticVideo.GpuDecode.dll` must be rebuilt. Native compositor
 ABI changed from 5 to **6** and exports `cv_composite_discard`, a keyed-mutex
 1 → 0 recycle for an unpresented output (exercised by the smoke test; the

@@ -31,6 +31,201 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("parity measurements detect pixel errors and produce finite JSON", () =>
+{
+    const int pixels = 16;
+    var reference = new byte[pixels * 4];
+    for (var i = 0; i < pixels; i++)
+    {
+        reference[i * 4] = 32;
+        reference[i * 4 + 1] = 96;
+        reference[i * 4 + 2] = 192;
+        reference[i * 4 + 3] = 255;
+    }
+    var exact = RenderingFidelityService.Compare(reference,
+        reference, RenderingFidelityService.Limits.Native);
+    Expect(exact.Passed && exact.MeanAbsoluteError == 0 &&
+        exact.PsnrDb == 100 && exact.SeverePixelPercent == 0,
+        "identical frames must have zero RGB error and JSON-safe PSNR");
+    var damaged = (byte[])reference.Clone();
+    damaged[0] = 100; // One severely mismatched blue pixel.
+    var measured = RenderingFidelityService.Compare(reference,
+        damaged, RenderingFidelityService.Limits.Native);
+    Expect(!measured.Passed && measured.MaximumChannelError == 68 &&
+        measured.SeverePixelPercent == 6.25,
+        "significant local mismatch was not detected");
+    Near(measured.BlueBias, 68 / 16d, "signed blue-channel bias");
+    Expect(measured.RedBias == 0 && measured.GreenBias == 0,
+        "unmodified channels were assigned a colour cast");
+
+    var threw = false;
+    try
+    {
+        RenderingFidelityService.Compare(new byte[4], new byte[8],
+            RenderingFidelityService.Limits.Software);
+    }
+    catch (ArgumentException) { threw = true; }
+    Expect(threw, "mismatched pixel buffer sizes were compared silently");
+});
+
+Check("parity sample selection uses exact rational frames and fade times", () =>
+{
+    var rate = SequenceFrameRate.Fps29_97;
+    var clip = new RenderClip("fade", "fixture.mp4", 0, 0, 4, 0,
+        new ClipEffects(), false, false, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.Dissolve, 1, 0.8,
+        AudioTransitionKind.None, 0, 0);
+    var sequence = new RenderSequence(new[] { clip }, 4,
+        SequenceSettings.Default with { FrameRate = rate });
+    var samples = RenderingFidelityService.SelectFrames(sequence, 0, 8);
+    Expect(samples.Count <= RenderingFidelityService.MaximumSamples &&
+        samples.Count == samples.Distinct().Count(),
+        "parity sample list was unbounded or duplicated frames");
+    Expect(samples.Contains(SequenceTimecode.FrameAt(.5, rate)),
+        "fade-in midpoint was not sampled");
+    Expect(samples.All(x => x >= 0 && x < 4 * rate.Value),
+        "parity sample escaped source duration");
+    var end = RenderingFidelityService.SelectFrames(sequence, 3.98, 8);
+    Expect(end.Count == 1, "tail-end parity sample should clamp to last frame");
+});
+
+Check("parity adjudication keeps native, software and device errors independent", () =>
+{
+    RenderingFidelityService.Difference Metric(bool passed) =>
+        new(0, 0, 100, 0, 0, 0, 0, 0, 0, passed);
+
+    RenderingFidelityService.Report Result(bool attempted, bool compared,
+        bool softwarePassed, bool nativePassed, bool nativePixelsPresent) =>
+        new("Test", "full-graph", "content-hash", "BGRA",
+            compared ? "Compared" : "Unavailable", null, softwarePassed,
+            attempted, compared, nativePassed, 1,
+            new[]
+            {
+                new RenderingFidelityService.FrameResult(0, 0,
+                    Metric(softwarePassed),
+                    nativePixelsPresent ? Metric(nativePassed) : null,
+                    nativePixelsPresent ? Metric(nativePassed) : null)
+            }, null);
+
+    Expect(!RenderingFidelityService.MustFallback(Result(false, false,
+        true, false, false)),
+        "unsupported device incorrectly triggered a visual mismatch");
+    Expect(!RenderingFidelityService.MustFallback(Result(true, false,
+        true, false, false)),
+        "incomplete native capture incorrectly blacklisted the GPU");
+    Expect(!RenderingFidelityService.MustFallback(Result(true, true,
+        false, true, true)),
+        "software regression incorrectly disabled a correct native backend");
+    Expect(RenderingFidelityService.MustFallback(Result(true, true,
+        true, false, true)),
+        "measured native-vs-export mismatch did not reject GPU FX");
+    Expect(RenderingFidelityService.MustFallback(Result(true, true,
+        false, false, true)),
+        "simultaneous software/native mismatch was not preserved");
+
+    Expect(RenderingFidelityService.DecideStatus(false, true, false,
+        true, true, null) == "MultipleMismatches",
+        "status hides concurrent render regressions");
+    Expect(RenderingFidelityService.DecideStatus(false, true, true,
+        false, true, null) == "SoftwareMismatch",
+        "software-only failure was incorrectly blamed on native GPU");
+    Expect(RenderingFidelityService.DecideStatus(true, false, false,
+        false, false, "old DLL") == "NativeUnavailable",
+        "device setup error was classified as a rendered pixel mismatch");
+    Expect(RenderingFidelityService.DecideStatus(true, false, false,
+        false, true, "readback failed") == "NativeCaptureFailed",
+        "GPU readback failure was incorrectly reported as a pixel mismatch");
+    var report = Result(true, true, true, true, true);
+    Expect(RenderingFidelityService.ToJson(report).Contains(
+        nameof(RenderingFidelityService.Report.NativePassed),
+        StringComparison.Ordinal),
+        "report JSON dropped native pixel verdict");
+    Expect(RenderingFidelityService.ToJson(report).Contains(
+        nameof(RenderingFidelityService.Report.FidelityScope),
+        StringComparison.Ordinal),
+        "report JSON omits tested fidelity scope");
+});
+
+Check("full export reference never slices and reports YUV420p separately", () =>
+{
+    var rate = SequenceFrameRate.Fps29_97;
+    var clip = new RenderClip("late-transition", "fixture.mp4",
+        0, 3, 4, 0, new ClipEffects(), false, false, "",
+        Array.Empty<ClipKeyframe>(), VideoTransitionKind.Dissolve,
+        1, .8, AudioTransitionKind.None, 0, 0);
+    var sequence = new RenderSequence(new[] { clip }, 8,
+        SequenceSettings.Default with { FrameRate = rate });
+    var frames = new[]
+    {
+        SequenceTimecode.FrameAt(4.0, rate),
+        SequenceTimecode.FrameAt(4.5, rate)
+    };
+    var baseGraph = TimelineRenderService.BuildFilterGraph(sequence,
+        new ExportSettings("parity-reference.mp4", "libx264", 960, 540,
+            1000, OutputColour: VideoColourSpace.Rec709,
+            SdrPreview: true), includeAudio: false);
+    var reference = RenderingFidelityService.BuildFullReferenceGraph(
+        sequence, frames, deliveryFormat: false);
+    var delivery = RenderingFidelityService.BuildFullReferenceGraph(
+        sequence, frames, deliveryFormat: true);
+    Expect(baseGraph.Contains("PTS+", StringComparison.Ordinal) &&
+        reference.Contains("PTS+", StringComparison.Ordinal),
+        "export reference no longer includes original timeline placement");
+    Expect(reference.Contains("eq(n\\," + frames[0] + ")",
+        StringComparison.Ordinal) &&
+        reference.Contains("eq(n\\," + frames[1] + ")",
+        StringComparison.Ordinal),
+        "full-graph selection did not use absolute timeline frames");
+    Expect(reference.Contains("format=bgra[cv_fidelity_full]",
+        StringComparison.Ordinal),
+        "effect parity has an unwanted final YUV420p conversion");
+    Expect(delivery.Contains("format=yuv420p[cv_fidelity_full]",
+        StringComparison.Ordinal),
+        "delivery colour conversion was silently dropped");
+    Expect(reference.EndsWith("format=bgra[vout]",
+        StringComparison.Ordinal) &&
+        delivery.EndsWith("format=bgra[vout]", StringComparison.Ordinal),
+        "raw FFmpeg reference outputs are not BGRA8");
+    var slice = TimelinePreviewGraph.Slice(sequence, 4, 1d / rate.Value);
+    var sliced = TimelineRenderService.BuildFilterGraph(slice,
+        new ExportSettings("parity-reference.mp4", "libx264", 960, 540,
+            1000, OutputColour: VideoColourSpace.Rec709,
+            SdrPreview: true), includeAudio: false);
+    Expect(baseGraph != sliced && reference != sliced,
+        "full production export was accidentally rebased as a preview slice");
+});
+
+Check("content fingerprints catch same-size same-timestamp media replacements", () =>
+{
+    var source = Path.Combine(Path.GetTempPath(),
+        "cv-parity-identity-" + Guid.NewGuid().ToString("N") + ".mp4");
+    File.WriteAllBytes(source, new byte[] { 1, 2, 3, 4, 5, 6 });
+    try
+    {
+        var clip = new RenderClip("fixture", source, 0, 0, 1, 0,
+            new ClipEffects(), false, false, "",
+            Array.Empty<ClipKeyframe>(), VideoTransitionKind.None,
+            0, 0, AudioTransitionKind.None, 0, 0);
+        var seq = new RenderSequence(new[] { clip }, 1,
+            SequenceSettings.Default);
+        var original = RenderingFidelitySourceIdentity.FingerprintAsync(
+            seq, forceContentRead: false, CancellationToken.None)
+            .GetAwaiter().GetResult();
+        var timestamp = File.GetLastWriteTimeUtc(source);
+        File.WriteAllBytes(source, new byte[] { 6, 5, 4, 3, 2, 1 });
+        File.SetLastWriteTimeUtc(source, timestamp);
+        var changed = RenderingFidelitySourceIdentity.FingerprintAsync(
+            seq, forceContentRead: true, CancellationToken.None)
+            .GetAwaiter().GetResult();
+        Expect(original != changed,
+            "content hash ignored replacement with identical size and modification time");
+        Expect(!RenderingFidelitySourceIdentity.InputsUnchangedAsync(
+            seq, original, CancellationToken.None).GetAwaiter().GetResult(),
+            "source audit accepted externally rewritten media");
+    }
+    finally { File.Delete(source); }
+});
+
 Check("GPU live plan changes transform/keyframe uniforms without replacing image source", () =>
 {
     // Build-only: this test does not decode the file, open a graphics
@@ -984,3 +1179,127 @@ Check("voiceover rejects locked tracks and truncated take ranges", () =>
 
 Console.WriteLine($"Playback/GPU-first/inspector/interchange/voiceover checks: {passed}/{total} passed.");
 if (passed != total) Environment.ExitCode = 1;
+
+// Optional Windows integration matrix: uses the SAME fidelity service as
+// Rendering Diagnostics and generated Phase 0 sources. Never runs during
+// ordinary tests, editor startup, or CI. Usage:
+//   dotnet run --project tests/PlaybackEffectsChecks --
+//       --fidelity-matrix path-to-a.mp4 path-to-b.mp4 report-directory
+if (args.Length > 0 && args[0] == "--fidelity-matrix")
+{
+    if (args.Length != 4 || !File.Exists(args[1]) ||
+        !File.Exists(args[2]))
+    {
+        Console.Error.WriteLine(
+            "Usage: --fidelity-matrix <1080p30-A.mp4> " +
+            "<1080p30-B.mp4> <report-directory>");
+        Environment.ExitCode = 2;
+        return;
+    }
+    var fileA = Path.GetFullPath(args[1]);
+    var fileB = Path.GetFullPath(args[2]);
+    Directory.CreateDirectory(args[3]);
+    var assets = new[]
+    {
+        new MediaAsset
+        {
+            FilePath = fileA, HasVideo = true, Width = 1920, Height = 1080,
+            DurationSeconds = 10, FramesPerSecond = 30
+        },
+        new MediaAsset
+        {
+            FilePath = fileB, HasVideo = true, Width = 1920, Height = 1080,
+            DurationSeconds = 10, FramesPerSecond = 30
+        }
+    };
+    var normal = new ClipEffects();
+    RenderClip Source(string name, string file, int track,
+        ClipEffects? effects = null) =>
+        new(name, file, track, 0, 4, 0, effects ?? normal,
+            false, false, "", Array.Empty<ClipKeyframe>(),
+            VideoTransitionKind.None, 0, 0,
+            AudioTransitionKind.None, 0, 0);
+    var bottom = Source("base", fileA, 2);
+    var top = Source("top", fileB, 1);
+    RenderSequence Sequence(params RenderClip[] clips) =>
+        new(clips, 4, SequenceSettings.Default,
+            Tracks: TimelineTrack.Defaults());
+
+    var suite = new (string Name, RenderSequence Sequence)[]
+    {
+        ("baseline", Sequence(bottom)),
+        ("transform-keyframes", Sequence(bottom with
+        {
+            Effects = new ClipEffects(RotationDegrees: 12,
+                Zoom: 1.1, PositionX: 22, PositionY: -12),
+            Keyframes = new[]
+            {
+                new ClipKeyframe(ClipKeyframeProperty.Rotation, 0, 0),
+                new ClipKeyframe(ClipKeyframeProperty.Rotation, 2, 45)
+            }
+        })),
+        ("basic-colour", Sequence(bottom with
+        {
+            Effects = new ClipEffects(Grade: new ColorGrade(
+                Exposure: .2, Contrast: 1.12, Saturation: .83))
+        })),
+        ("stacked-colour", Sequence(bottom with
+        {
+            Effects = new ClipEffects(EffectStack: new[]
+            {
+                new StackEffect("parity-exposure", StackEffectKind.Exposure, .25),
+                new StackEffect("parity-saturation", StackEffectKind.Saturation, 1.2)
+            })
+        })),
+        ("opacity-overlay", Sequence(bottom, top with
+        {
+            Effects = new ClipEffects(Opacity: .65)
+        })),
+        ("wipe-fade", Sequence(bottom, top with
+        {
+            VideoTransition = VideoTransitionKind.WipeLeft,
+            VideoFadeIn = 1.1, VideoFadeOut = .7
+        })),
+        ("tracked-mask", Sequence(bottom, top with
+        {
+            Effects = new ClipEffects(Masks: new[]
+            {
+                new ClipMask("parity-ellipse", ClipMaskShape.Ellipse,
+                    Width: .6, Height: .7, Feather: .02,
+                    Track: new[]
+                    {
+                        new MaskTrackPoint(0, .5, .5),
+                        new MaskTrackPoint(2, .65, .5)
+                    })
+            })
+        })),
+        ("spatial-blur", Sequence(bottom with
+        {
+            Effects = new ClipEffects(EffectPreset: ClipEffectPreset.Blur)
+        }))
+    };
+    var errors = 0;
+    foreach (var (name, sequence) in suite)
+    {
+        try
+        {
+            Console.WriteLine("CHECK parity " + name);
+            var report = await RenderingFidelityService.RunAsync(
+                sequence, assets, .5, 5, null, CancellationToken.None);
+            await File.WriteAllTextAsync(
+                Path.Combine(args[3], "parity-" + name + ".json"),
+                RenderingFidelityService.ToJson(report));
+            Console.WriteLine(name + ": " + report.Status);
+            if (report.Status != "Passed") errors++;
+        }
+        catch (Exception ex)
+        {
+            errors++;
+            Console.Error.WriteLine(name + " parity failed: " + ex.Message);
+        }
+    }
+    Console.WriteLine("GPU parity matrix: " +
+        (suite.Length - errors) + "/" + suite.Length + " scenarios passed.");
+    if (errors > 0) Environment.ExitCode = 1;
+}
+

@@ -34,7 +34,7 @@ public partial class MainWindow
         _compositePlayer.TrackExistingProcessesForProfiler();
         var window = new Window
         {
-            Title = "GPU Renderer — Phase 0 Instrumentation · CrypticVideo",
+            Title = "Rendering Diagnostics, Benchmarks & Fidelity · CrypticVideo",
             Width = 935, Height = 815, MinWidth = 700, MinHeight = 580,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Background = EditorTheme.Canvas
@@ -171,6 +171,62 @@ public partial class MainWindow
             MinHeight = 160, Height = 210
         };
         root.Children.Add(benchmarkText);
+
+        root.Children.Add(new TextBlock
+        {
+            Text = "RENDERING FIDELITY & PREVIEW/EXPORT PARITY",
+            FontSize = 13, FontWeight = FontWeight.SemiBold,
+            Foreground = EditorTheme.Text
+        });
+        root.Children.Add(new TextBlock
+        {
+            Text = "SAMPLED 960×540 SDR EFFECTS ONLY — not 4K, HDR, encoded " +
+                "delivery, all frames or monitor/display colour. The full, " +
+                "unsliced export effects graph is compared against software " +
+                "preview and actual native D3D11/HLSL pixels. YUV420p export " +
+                "conversion is measured separately and never rejects GPU FX. " +
+                "Only an actual GPU pixel mismatch can trigger revision-specific " +
+                "FFmpeg fallback. Late-playhead reference renders may be expensive.",
+            FontSize = 11, TextWrapping = TextWrapping.Wrap,
+            Foreground = EditorTheme.Secondary
+        });
+        var parityActions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 8
+        };
+        var parityRun = new Button
+        {
+            Content = "Validate preview fidelity", Classes = { "accent" }
+        };
+        var parityCancel = new Button
+        {
+            Content = "Cancel validation", IsEnabled = false
+        };
+        var parityExport = new Button
+        {
+            Content = "Export fidelity report (.json)…", IsEnabled = false
+        };
+        parityActions.Children.Add(parityRun);
+        parityActions.Children.Add(parityCancel);
+        parityActions.Children.Add(parityExport);
+        root.Children.Add(parityActions);
+        var parityStatus = new TextBlock
+        {
+            Text = "NOT CERTIFIED: Only sampled 960×540 SDR pre-encode effects " +
+                "are tested. Run at representative timeline positions.",
+            FontSize = 11, TextWrapping = TextWrapping.Wrap,
+            Foreground = EditorTheme.Secondary
+        };
+        root.Children.Add(parityStatus);
+        var parityText = new TextBox
+        {
+            Text = "Run validation to compare actual pixels from each renderer.",
+            IsReadOnly = true, AcceptsReturn = true,
+            TextWrapping = TextWrapping.NoWrap,
+            FontFamily = new FontFamily("Consolas"), FontSize = 11,
+            MinHeight = 180, Height = 250
+        };
+        root.Children.Add(parityText);
         window.Content = new ScrollViewer
         {
             Content = root,
@@ -389,13 +445,131 @@ public partial class MainWindow
             }
         };
 
+        parityExport.Click += async (_, _) =>
+        {
+            if (_lastFidelityReport is { } report)
+                await SaveJsonAsync("Export preview fidelity report",
+                    "crypticvideo-render-fidelity.json",
+                    RenderingFidelityService.ToJson(report));
+        };
+        parityCancel.Click += (_, _) => _rendererFidelityCancel?.Cancel();
+        parityRun.Click += async (_, _) =>
+        {
+            if (_rendererFidelityCancel is not null ||
+                _rendererBenchmarkCancel is not null) return;
+            if (_gpuCompositeChanging ||
+                _gpuAdvancedPreparationCancel is not null)
+            {
+                parityStatus.Text = "Finish GPU FX initialization or " +
+                    "advanced GPU preparation before validating fidelity.";
+                return;
+            }
+            var generation = new CancellationTokenSource();
+            _rendererFidelityCancel = generation;
+            parityRun.IsEnabled = false;
+            parityCancel.IsEnabled = true;
+            parityExport.IsEnabled = false;
+            run.IsEnabled = false;
+            _lastFidelityReport = null;
+            try
+            {
+                PausePlayback();
+                _seekCancellation?.Cancel();
+                // Reference comparison must always use the originals, even
+                // when editing proxies or viewer-only FX bypass are enabled.
+                var source = TimelineRenderService.Capture(_project);
+                var assets = _project.Media.ToArray();
+                var project = _project;
+                var sequenceId = project.ActiveSequenceId;
+                var revision = _revision;
+                var proxyRevision = _proxies.Revision;
+                var at = _project.PlayheadSeconds;
+                parityStatus.Text = "Capturing production and preview graphs…";
+                var progress = new Progress<string>(message =>
+                {
+                    if (_rendererDiagnosticsWindow == window)
+                        parityStatus.Text = message;
+                });
+                var report = await Task.Run(() =>
+                    RenderingFidelityService.RunAsync(source, assets,
+                        at, 5, progress, generation.Token), generation.Token);
+                if (_rendererDiagnosticsWindow != window || _closing)
+                    return;
+                _lastFidelityReport = report;
+                parityText.Text = RenderingFidelityService.Format(report);
+                parityExport.IsEnabled = true;
+                parityStatus.Text = "Confirming source media content has not changed…";
+                var originalMediaUnchanged = await
+                    RenderingFidelitySourceIdentity.InputsUnchangedAsync(
+                        source, report.MediaFingerprint, generation.Token);
+                if (_rendererDiagnosticsWindow != window || _closing) return;
+                if (ReferenceEquals(_project, project) &&
+                    _project.ActiveSequenceId == sequenceId &&
+                    _revision == revision &&
+                    _proxies.Revision == proxyRevision &&
+                    originalMediaUnchanged)
+                {
+                    await ApplyFidelityFallbackAsync(report);
+                    parityStatus.Text = report.Status switch
+                    {
+                        "Passed" => "PASS on sampled 960×540 SDR effect frames only. " +
+                            "4K/HDR, full timeline, display and encoded exports " +
+                            "remain unverified.",
+                        "NativeMismatch" => "Native GPU differs from the " +
+                            "complete export BGRA reference; GPU FX blocked " +
+                            "for this revision.",
+                        "NativeCaptureFailed" => "INCONCLUSIVE: GPU capture incomplete; " +
+                            "no pixel-mismatch evidence or GPU blacklist.",
+                        "SoftwareMismatch" => "Software preview differs " +
+                            "from the complete export graph; GPU is not blocked " +
+                            "without separate native mismatch evidence.",
+                        "MultipleMismatches" => "Both software and native outputs " +
+                            "differ from the full export effects graph; GPU FX " +
+                            "disabled for this revision.",
+                        _ => "FFmpeg comparison complete; native parity " +
+                            "could not be verified on this device/sequence."
+                    };
+                }
+                else
+                    parityStatus.Text = "Report completed for a changed project, " +
+                        "proxy generation or external media file. No fallback " +
+                        "decision was applied to the newer contents.";
+            }
+            catch (OperationCanceledException)
+            {
+                if (_rendererDiagnosticsWindow == window)
+                    parityStatus.Text = "Fidelity validation cancelled; " +
+                        "temporary FFmpeg processes have been stopped.";
+            }
+            catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
+            {
+                if (_rendererDiagnosticsWindow == window)
+                    parityStatus.Text = "Fidelity validation failed: " +
+                        ex.Message;
+            }
+            finally
+            {
+                if (ReferenceEquals(_rendererFidelityCancel, generation))
+                    _rendererFidelityCancel = null;
+                generation.Dispose();
+                if (_rendererDiagnosticsWindow == window)
+                {
+                    parityRun.IsEnabled = true;
+                    parityCancel.IsEnabled = false;
+                    run.IsEnabled = true;
+                }
+            }
+        };
+
         cancel.Click += (_, _) => _rendererBenchmarkCancel?.Cancel();
         run.Click += async (_, _) =>
         {
-            if (_rendererBenchmarkCancel is not null) return;
+            if (_rendererBenchmarkCancel is not null ||
+                _rendererFidelityCancel is not null) return;
             var generation = new CancellationTokenSource();
             _rendererBenchmarkCancel = generation;
             run.IsEnabled = false;
+            parityRun.IsEnabled = false;
             cancel.IsEnabled = true;
             export.IsEnabled = false;
             _lastRenderingBenchmark = null;
@@ -443,6 +617,7 @@ public partial class MainWindow
                 if (_rendererDiagnosticsWindow == window)
                 {
                     run.IsEnabled = true;
+                    parityRun.IsEnabled = true;
                     cancel.IsEnabled = false;
                 }
             }
@@ -452,6 +627,7 @@ public partial class MainWindow
         {
             updates.Stop();
             _rendererBenchmarkCancel?.Cancel();
+            _rendererFidelityCancel?.Cancel();
             _rendererDiagnosticsWindow = null;
             RendererProfiler.Stop();
         };
