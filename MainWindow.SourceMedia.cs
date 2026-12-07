@@ -1,4 +1,7 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
@@ -25,7 +28,7 @@ public partial class MainWindow
         var correction = settings.Correction ?? new SourceCorrection();
         var dialog = new Window
         {
-            Title = "Source media — " + asset.Name, Width = 610, Height = 640,
+            Title = "Source media — " + asset.Name, Width = 780, Height = 850,
             MinWidth = 420, MinHeight = 350, WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Background = Brush.Parse("#192335")
         };
@@ -37,6 +40,7 @@ public partial class MainWindow
                 "Clip-local effects remain editable and are applied afterwards. Corrections use the software colour pipeline.",
             TextWrapping = TextWrapping.Wrap
         });
+        Action previewChanged = () => { };
         var enabled = new CheckBox { Content = "Enable source correction", IsChecked = correction.Enabled, IsEnabled = asset.HasVideo };
         content.Children.Add(enabled);
         TextBox NumberField(string label, double value)
@@ -76,6 +80,7 @@ public partial class MainWindow
             list.ItemsSource = effects.Select(e => $"{StackEffectRules.Label(e.Kind)}  {e.Amount:0.###}" +
                 (e.Enabled ? "" : " (bypassed)")).ToArray();
             list.SelectedIndex = index >= 0 && index < effects.Count ? index : -1;
+            previewChanged();
         }
         kind.SelectionChanged += (_, _) =>
         {
@@ -152,17 +157,18 @@ public partial class MainWindow
         }
         static double Read(TextBox box) => double.TryParse(box.Text, NumberStyles.Float,
             CultureInfo.InvariantCulture, out var n) ? n : double.NaN;
-        ActionButton("Apply source settings", () =>
-        {
-            if (!Current()) { dialog.Close(); return; }
-            // Preserve any annotations added from the source monitor while this dialog was open.
-            var next = asset.SourceSettings with
+        SourceMediaSettings Draft() => asset.SourceSettings with
             {
                 Correction = asset.HasVideo ? new SourceCorrection(Read(exposure), Read(temperature),
                     Read(tint), enabled.IsChecked == true) : null,
                 AudioMapping = mapping.SelectedItem is SourceAudioMapping m ? m : SourceAudioMapping.Original,
                 Effects = effects.ToArray()
             };
+        ActionButton("Apply source settings", () =>
+        {
+            if (!Current()) { dialog.Close(); return; }
+            // Preserve annotations edited from the independent source monitor.
+            var next = Draft();
             if (!SourceMediaSettings.IsValid(next, asset.DurationSeconds, asset.HasVideo,
                     asset.HasAudio, asset.AudioChannelLayout))
             { feedback.Text = "Check correction ranges and audio mapping."; return; }
@@ -173,11 +179,13 @@ public partial class MainWindow
                 : "Source settings applied to all timeline instances.");
             dialog.Close();
         });
-        ActionButton("Reset correction fields", () =>
+        ActionButton("Reset all processing", () =>
         {
             exposure.Text = temperature.Text = tint.Text = "0";
             enabled.IsChecked = true;
             mapping.SelectedItem = SourceAudioMapping.Original;
+            effects.Clear();
+            RefreshEffects();
         });
         ActionButton("Markers / subclips", () =>
         {
@@ -189,7 +197,116 @@ public partial class MainWindow
         ActionButton("Cancel", () => dialog.Close());
         content.Children.Add(actions);
         content.Children.Add(feedback);
-        dialog.Content = new ScrollViewer { Content = content };
+        // Keep comparison visible above the scrolling controls. The draft is
+        // rendered in isolation; Apply is the only project mutation.
+        var root = new DockPanel { LastChildFill = true };
+        if (asset.HasVideo && !asset.IsMissing)
+        {
+            var preview = new StackPanel { Spacing = 4, Margin = new Thickness(16, 12, 16, 4) };
+            var bitmap = new WriteableBitmap(new PixelSize(FfmpegMediaService.PreviewWidth,
+                FfmpegMediaService.PreviewHeight), new Vector(96, 96), PixelFormats.Bgra8888, AlphaFormat.Opaque);
+            var image = new Image { Source = bitmap, Stretch = Stretch.Uniform, Height = 245, IsVisible = false };
+            preview.Children.Add(new Border { Height = 245, Background = Brush.Parse("#080A0E"), Child = image });
+            var position = new Slider { Minimum = 0,
+                Maximum = Math.Max(.001, asset.DurationSeconds - 1 / project.FrameRate),
+                Value = asset.IsStillImage ? 0 : Math.Min(asset.DurationSeconds * .5,
+                    Math.Max(0, asset.DurationSeconds - 1 / project.FrameRate)), IsEnabled = !asset.IsStillImage };
+            var compare = new CheckBox { Content = "Before (saved source processing)", IsChecked = false };
+            var bypass = new CheckBox { Content = "Bypass all source effects", IsChecked = false };
+            var previewStatus = new TextBlock { TextWrapping = TextWrapping.Wrap };
+            preview.Children.Add(position);
+            var switches = new WrapPanel { Children = { compare, bypass } };
+            preview.Children.Add(switches);
+            preview.Children.Add(previewStatus);
+            DockPanel.SetDock(preview, Dock.Top);
+            root.Children.Add(preview);
+            CancellationTokenSource? pending = null;
+            var gate = new SemaphoreSlim(1, 1);
+            var closed = false;
+            async Task RenderDraftAsync(RenderSequence snapshot, CancellationTokenSource request, string label)
+            {
+                var token = request.Token;
+                try
+                {
+                    await Task.Delay(170, token);
+                    await gate.WaitAsync(token);
+                    byte[]? pixels;
+                    try
+                    {
+                        pixels = await Task.Run(() => FfmpegTimelinePreviewPlayer.DecodeStillAsync(
+                            snapshot, 0, PreviewDecodeMode.Software, token), token);
+                    }
+                    finally { gate.Release(); }
+                    token.ThrowIfCancellationRequested();
+                    if (closed || !ReferenceEquals(pending, request) || !Current()) return;
+                    if (pixels is null || pixels.Length != FfmpegMediaService.FrameByteCount)
+                        throw new InvalidOperationException("Source frame unavailable.");
+                    using (var locked = bitmap.Lock())
+                    {
+                        var stride = FfmpegMediaService.PreviewWidth * 4;
+                        for (var y = 0; y < FfmpegMediaService.PreviewHeight; y++)
+                            Marshal.Copy(pixels, y * stride, IntPtr.Add(locked.Address, y * locked.RowBytes), stride);
+                    }
+                    image.IsVisible = true;
+                    previewStatus.Text = label + " — isolated source, current sequence colour space";
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    if (!closed && ReferenceEquals(pending, request))
+                        previewStatus.Text = "Preview unavailable: " + ex.Message;
+                }
+                finally
+                {
+                    if (ReferenceEquals(pending, request)) pending = null;
+                    request.Dispose();
+                }
+            }
+            previewChanged = () =>
+            {
+                pending?.Cancel();
+                pending = null;
+                image.IsVisible = false;
+                if (closed || !Current()) return;
+                var draft = bypass.IsChecked == true ? new SourceMediaSettings() :
+                    compare.IsChecked == true ? settings : Draft();
+                if (!SourceMediaSettings.IsValid(draft, asset.DurationSeconds, asset.HasVideo,
+                    asset.HasAudio, asset.AudioChannelLayout))
+                { previewStatus.Text = "Enter valid correction/effect values."; return; }
+                try
+                {
+                    var snapshot = SourceProcessingService.PreviewSequence(asset, draft,
+                        project.SequenceSettings, project.ColourSettings, position.Value);
+                    var label = (bypass.IsChecked == true ? "Bypassed" : compare.IsChecked == true ? "Before" : "Draft") +
+                        $" • {snapshot.Clips[0].SourceIn:0.###}s";
+                    var request = new CancellationTokenSource();
+                    request.CancelAfter(TimeSpan.FromSeconds(30));
+                    pending = request;
+                    previewStatus.Text = "Rendering " + label + "…";
+                    _ = RenderDraftAsync(snapshot, request, label);
+                }
+                catch (Exception ex) { previewStatus.Text = ex.Message; }
+            };
+            exposure.TextChanged += (_, _) => previewChanged();
+            temperature.TextChanged += (_, _) => previewChanged();
+            tint.TextChanged += (_, _) => previewChanged();
+            enabled.IsCheckedChanged += (_, _) => previewChanged();
+            mapping.SelectionChanged += (_, _) => previewChanged();
+            position.ValueChanged += (_, _) => previewChanged();
+            compare.IsCheckedChanged += (_, _) => previewChanged();
+            bypass.IsCheckedChanged += (_, _) => previewChanged();
+            dialog.Closed += (_, _) =>
+            {
+                closed = true;
+                pending?.Cancel();
+                pending = null;
+                image.Source = null;
+                bitmap.Dispose();
+            };
+            previewChanged();
+        }
+        root.Children.Add(new ScrollViewer { Content = content });
+        dialog.Content = root;
         var result = await dialog.ShowDialog<string?>(this);
         if (!Current()) return;
         if (result == "monitor")

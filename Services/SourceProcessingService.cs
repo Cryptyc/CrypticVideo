@@ -11,6 +11,27 @@ internal static class SourceProcessingService
 {
     public const string AudioNormalization = "aresample=48000,aformat=channel_layouts=stereo,";
 
+    /// <summary>Isolated draft image through the production composite graph,
+    /// with the current sequence canvas/working space and no timeline FX.
+    /// Never assign the draft to the project or its caches.</summary>
+    public static RenderSequence PreviewSequence(MediaAsset asset, SourceMediaSettings draft,
+        SequenceSettings canvas, ColourManagementSettings colour, double time)
+    {
+        if (!asset.HasVideo || !double.IsFinite(time) ||
+            !SourceMediaSettings.IsValid(draft, asset.DurationSeconds, asset.HasVideo,
+                asset.HasAudio, asset.AudioChannelLayout))
+            throw new ArgumentException("Invalid source preview settings.");
+        var frame = 1d / canvas.FrameRate.Value;
+        var at = asset.IsStillImage ? 0 : Math.Clamp(time, 0, Math.Max(0, asset.DurationSeconds - frame));
+        var clip = new RenderClip(asset.Name, asset.FilePath, 0, 0, frame, at,
+            new ClipEffects(), false, false, "", Array.Empty<ClipKeyframe>(),
+            VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0,
+            IsStillImage: asset.IsStillImage, ColourInfo: asset.ColourInfo,
+            Fit: CanvasFit.Fit, SourceCorrection: draft.Correction,
+            SourceEffects: draft.EffectList.ToArray());
+        return new RenderSequence(new[] { clip }, frame, canvas, ColourSettings: colour);
+    }
+
     public static string Video(SourceCorrection? correction, IEnumerable<StackEffect>? effects) =>
         ClipEffectFilterBuilder.ColourGrade(correction?.ToGrade()) +
         StackEffectFilterBuilder.Video(effects?.Where(e => !StackEffectRules.IsAudio(e.Kind)));
