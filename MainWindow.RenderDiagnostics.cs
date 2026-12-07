@@ -455,6 +455,13 @@ public partial class MainWindow
         {
             if (_rendererFidelityCancel is not null ||
                 _rendererBenchmarkCancel is not null) return;
+            if (_gpuCompositeChanging ||
+                _gpuAdvancedPreparationCancel is not null)
+            {
+                parityStatus.Text = "Finish GPU FX initialization or " +
+                    "advanced GPU preparation before validating fidelity.";
+                return;
+            }
             var generation = new CancellationTokenSource();
             _rendererFidelityCancel = generation;
             parityRun.IsEnabled = false;
@@ -473,6 +480,7 @@ public partial class MainWindow
                 var project = _project;
                 var sequenceId = project.ActiveSequenceId;
                 var revision = _revision;
+                var proxyRevision = _proxies.Revision;
                 var at = _project.PlayheadSeconds;
                 parityStatus.Text = "Capturing production and preview graphs…";
                 var progress = new Progress<string>(message =>
@@ -490,7 +498,8 @@ public partial class MainWindow
                 parityExport.IsEnabled = true;
                 if (ReferenceEquals(_project, project) &&
                     _project.ActiveSequenceId == sequenceId &&
-                    _revision == revision)
+                    _revision == revision &&
+                    _proxies.Revision == proxyRevision)
                 {
                     await ApplyFidelityFallbackAsync(report);
                     parityStatus.Text = report.Status switch
@@ -500,8 +509,11 @@ public partial class MainWindow
                             "GPU FX disabled for this revision; FFmpeg restored.",
                         "NativeCaptureFailed" => "Native GPU capture failed: " +
                             "GPU FX disabled for this revision; FFmpeg restored.",
-                        "SoftwareMismatch" => "Software preview differs from " +
-                            "the export graph; inspect frame error metrics.",
+                        "SoftwareMismatch" => report.NativeAttempted
+                            ? "Export/preview graph mismatch; native GPU " +
+                              "disabled for this revision pending correction."
+                            : "Software preview differs from the export " +
+                              "graph; inspect frame error metrics.",
                         _ => "FFmpeg comparison complete; native parity " +
                             "could not be verified on this device/sequence."
                     };
