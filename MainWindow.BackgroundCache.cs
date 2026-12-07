@@ -115,9 +115,14 @@ public partial class MainWindow
                     {
                         _renderCache.Schedule(snapshot, playhead,
                             cancellation.Token, hints);
-                        if (!cancellation.IsCancellationRequested)
-                            _renderCache.SetForegroundDemand(false,
-                                _playingRequested && _activeGpuFirstPlayback);
+                        lock (_cachePlanningGate)
+                        {
+                            if (ReferenceEquals(_cachePlanningCancel,
+                                    cancellation) &&
+                                !cancellation.IsCancellationRequested)
+                                _renderCache.SetForegroundDemand(false,
+                                    _playingRequested && _activeGpuFirstPlayback);
+                        }
                     }
                     catch (OperationCanceledException) { }
                     catch (Exception ex)
@@ -125,8 +130,13 @@ public partial class MainWindow
                         DiagnosticsLog.LogIgnored("Background cache scheduling", ex);
                         // Recover from a planning exception; avoid leaving
                         // cache rendering suspended until another gesture.
-                        if (!cancellation.IsCancellationRequested)
-                            _renderCache.SetForegroundDemand(false, false);
+                        lock (_cachePlanningGate)
+                        {
+                            if (ReferenceEquals(_cachePlanningCancel,
+                                    cancellation) &&
+                                !cancellation.IsCancellationRequested)
+                                _renderCache.SetForegroundDemand(false, false);
+                        }
                     }
                     finally
                     {
