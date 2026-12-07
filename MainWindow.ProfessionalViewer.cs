@@ -19,6 +19,8 @@ public partial class MainWindow
     private Button? _professionalGuidesButton, _professionalSignalButton,
         _professionalZebraButton, _professionalHdrButton;
     private TextBlock? _professionalMonitorStatus;
+    private TextBlock? _professionalScopesNote;
+    private bool _professionalGpuScopesSuspended;
     private ViewerGuideMode _professionalGuide = ViewerGuideMode.Off;
     private ViewerSignalMode _professionalSignal = ViewerSignalMode.Clean;
     private double _professionalZebraThreshold = .90;
@@ -111,6 +113,28 @@ public partial class MainWindow
         RefreshProfessionalViewerTools();
     }
 
+    private void RefreshProfessionalScopesStatus()
+    {
+        if (_professionalScopesNote is null) return;
+        var gpuDisplay = _gpuCompositeSurface?.IsReady == true &&
+            HasEligibleGpuFirstPlan();
+        if (gpuDisplay && !_professionalGpuScopesSuspended)
+        {
+            // No CPU BGRA frame exists for the native presentation path.
+            // Clear old plots rather than presenting stale SDR scopes as
+            // if they described the live GPU/HDR monitor.
+            _videoScopes?.Reset();
+            _lastScopeFrame = -1;
+        }
+        _professionalGpuScopesSuspended = gpuDisplay;
+        _professionalScopesNote.Text = gpuDisplay
+            ? "GPU monitor active: software scopes are unavailable for " +
+              "this output (no GPU readback). Zebra/false colour analyse " +
+              "the display-referred GPU signal; not calibrated HDR nits."
+            : "Analysing composited SDR BGRA8 preview (Rec.709 chroma " +
+              "approximation), up to 10×/s. Not HDR mastering scopes.";
+    }
+
     private void RefreshProfessionalViewerTools()
     {
         if (_professionalViewerOverlay is not null)
@@ -161,6 +185,7 @@ public partial class MainWindow
             _professionalHdrButton.Content = _gpuAdvancedPreparationCancel is null
                 ? "HDR → GPU SDR" : "Cancel HDR GPU";
         }
+        RefreshProfessionalScopesStatus();
         if (_professionalMonitorStatus is not null)
         {
             var prepared = _gpuCompositePlan?.PreparedByFfmpeg == true &&
