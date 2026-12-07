@@ -16,10 +16,15 @@ persisted about the user's editing activity.
 - Repeated sequential jumps (e.g., two consecutive three-tile jumps)
   predict the next landing tile, rather than just the adjacent tile.
 - Stable directional scrubbing extrapolates a small capped lead.
-- Moving between two timeline regions retains the previous region as an
-  optional revisit candidate (A/B comparison).
-- Confidence falls immediately after a reversal or unrelated jump.
-- A change to the active sequence resets all navigation history.
+- An A/B revisit is promoted **only after A → B → A**, not after
+  crossing a single tile boundary. Returning to either confirmed
+  endpoint retains the other as a potential next location.
+- Confidence decays even while no navigation events arrive: a guess
+  older than two seconds loses priority, and after five seconds the
+  prediction and A/B promotion expire. A new movement after a long
+  pause also clears the old pair endpoints.
+- A change to the project instance, active sequence or rational
+  sequence frame rate resets all navigation history.
 - Predictions outside the current sequence, more than six tiles from the
   playhead, or under high memory pressure are ignored.
 
@@ -32,10 +37,16 @@ memory pressure only the current tile and its immediate neighbours may
 be planned; speculative jumps are disabled.
 
 Playback observes actual presented frame positions on the UI thread;
-paused editing observes seek/frame-step positions. Only the small
-`CacheHints` snapshot is captured for the background planner. No extra
-FFmpeg process, public cache API, media format or project schema is
-introduced.
+paused editing observes seek/frame-step positions. Continuous playback
+uses **tile-level prediction** instead of extrapolating only a few
+frames inside the current 180-frame tile. The existing FFV1 worker
+records an EWMA of successfully completed tile-render durations
+(including process startup); playback promotes a bounded lead tile
+based on this render cost and the exact rational sequence frame rate.
+If no sample exists it uses a conservative half-tile estimate.
+Only the small `CacheHints` snapshot is captured for the background
+planner. No extra FFmpeg process, cache format, new renderer,
+media format or project schema is introduced.
 
 ## GPU workload prediction
 
@@ -54,7 +65,14 @@ per-frame images are held by the estimator.
   pressure (maximum of the two), never replaces it.
 - Workload evidence survives *quality-only* GPU restarts so that the
   next safe playback generation can pick a more realistic resolution.
-  A completely new source plan resets the model.
+  A completely new source plan resets **both** GPU cost history and
+  transport-pressure state; it never inherits a penalty from a prior
+  heavy sequence.
+- Compatible live effect swaps reset the workload estimate and
+  interval-based transport throttle **without resetting cumulative
+  audio-frame counters or restarting audio**. Old-plan frames that
+  complete after the swap can still be presented according to the
+  existing liveness policy but do not train the new graph estimator.
 - A live audio-clock generation still does **not** resize textures;
   only established safe paused/playback-start quality transitions can
   apply the prediction.
@@ -83,16 +101,31 @@ native D3D11 timestamp queries in a separate future task.
 ## Validation
 
 The opt-in `PlaybackEffectsChecks` harness verifies confidence-driven
-predictive ordering, repeated long jumps, A/B navigation, bound
-enforcement, memory-pressure behaviour, navigation reset, native
-workload hysteresis, Busy handling and invalid-sample rejection.
+predictive ordering, repeated long jumps, **confirmed A/B returns**,
+time-based confidence expiry, tile-level playback lookahead at
+different FFV1 rendering costs, bound enforcement, memory-pressure
+behaviour, navigation reset, native workload hysteresis, Busy handling
+and invalid-sample rejection.
+
+An additional `--cache-prediction-bench <report.json>` command replays
+**identical timestamped traces** through the pre-PR117 directional
+policy and the revised predictive policy. It reports modeled cache
+hits/misses, FFV1 worker cancellations, completed tiles, current-tile
+cold-wait latency and maximum pending jobs for repeated jumps, A/B
+editing and continuous playback. It also includes single-flight GPU
+delivery/deadline capacity at several modeled render costs. Results
+are explicitly labeled **deterministic scheduler-model estimates**,
+not measured FFmpeg or GPU hardware performance. Use
+`-CacheWorker` for actual FFmpeg cache-worker behavior and the
+existing `-Benchmark` for observed decoder timings; GPU behavior
+must still be exercised on Windows hardware.
 
 On Windows:
 
 ```powershell
 dotnet build CrypticVideo.csproj -c Debug -p:BuildNativeGpuDecoder=true
 dotnet run -c Debug --project tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj
-.\scripts\Test-ScrubDecoderReuse.ps1 -GenerateMedia -CacheWorker -Benchmark
+.\scripts\Test-ScrubDecoderReuse.ps1 -GenerateMedia -CacheWorker -PredictiveBenchmark -Benchmark
 ```
 
 Manual acceptance should compare FFV1 cache hit rates on repeated
