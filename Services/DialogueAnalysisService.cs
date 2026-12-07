@@ -49,7 +49,8 @@ internal static class DialogueAnalysisService
     }
 
     public static async Task<double[]> CaptureNoiseAsync(string source,
-        double sourceTime, double duration, CancellationToken token)
+        double sourceTime, double duration, CancellationToken token,
+        SourceMediaSettings? sourceSettings = null)
     {
         if (!File.Exists(source) || !double.IsFinite(sourceTime) || sourceTime < 0 ||
             !double.IsFinite(duration) || duration is < .25 or > 8)
@@ -57,7 +58,8 @@ internal static class DialogueAnalysisService
         // The named filter samples the specified source excerpt. FFmpeg logs
         // "bn=<15 values>" at the STOP command. We retain those exact band
         // ratios instead of approximating a spectral profile from overall RMS.
-        var command = "asendcmd=c='" + N(duration - .04) +
+        var command = SourceProcessingService.AudioAnalysisPrefix(sourceSettings ?? new()) +
+            "asendcmd=c='" + N(duration - .04) +
             " afftdn@learn sn stop',afftdn@learn=sn=start";
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(40));
@@ -98,11 +100,11 @@ internal static class DialogueAnalysisService
 
         // Measure the actual clip-level volume/FX/cleanup chain. Exclude only
         // the previous matching gain, allowing repeated matches to converge.
-        var filters = "aresample=48000,aformat=channel_layouts=stereo," +
+        var filters = SourceProcessingService.AudioAnalysisPrefix(source.SourceSettings) +
             "volume=" + ClipEffectFilterBuilder.VolumeExpression(
                 clip.GetEffects(), clip.Keyframes) + ":eval=frame" +
             StackEffectFilterBuilder.Audio(clip.EffectStack) +
-            DialogueCleanupFilterBuilder.Audio(clip.DialogueCleanup,
+            DialogueCleanupFilterBuilder.Audio(SourceProcessingService.EffectiveCleanup(clip.DialogueCleanup, source),
                 includeMatchGain: false) +
             ",loudnorm=I=-18:TP=-2:LRA=11:print_format=json";
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);

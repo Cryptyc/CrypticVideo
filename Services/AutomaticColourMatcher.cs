@@ -65,6 +65,7 @@ internal static class AutomaticColourMatcher
         var positions = asset.IsStillImage ? new[] { 0.0 } :
             new[] { 0.20, 0.50, 0.80 };
         var frames = new List<byte[]>(positions.Length);
+        var sourceSettings = asset.SourceSettings;
         foreach (var fraction in positions)
         {
             token.ThrowIfCancellationRequested();
@@ -80,7 +81,7 @@ internal static class AutomaticColourMatcher
             {
                 frame = await FfmpegMediaService.DecodeStillAsync(
                     asset.FilePath, seek, frameTimeout.Token, effects,
-                    PreviewDecodeMode.Software);
+                    PreviewDecodeMode.Software, sourceSettings: sourceSettings);
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested)
             {

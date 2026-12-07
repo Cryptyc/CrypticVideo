@@ -395,6 +395,8 @@ public partial class MainWindow : Window
 
     private void ProjectMediaChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
+        if (e.Action is NotifyCollectionChangedAction.Replace or NotifyCollectionChangedAction.Remove or NotifyCollectionChangedAction.Reset)
+            _dialogueAnalysisCancellation?.Cancel();
         RefreshMediaBin();
         Timeline.Refresh();
         _proxies.Queue(_project.Media);

@@ -247,7 +247,9 @@ internal static class TimelineRenderService
                 clips.Add(new RenderClip(clip.Name, source,
                     clip.TrackIndex, clip.Start, clip.Duration,
                     still ? 0 : clip.SourceIn,
-                    clip.GetEffects(), clip.IsAudio, hasAudio,
+                    asset is not null && hasAudio
+                        ? clip.GetEffects() with { DialogueCleanup = SourceProcessingService.EffectiveCleanup(clip.DialogueCleanup, asset) }
+                        : clip.GetEffects(), clip.IsAudio, hasAudio,
                     clip.LinkGroupId, clip.Keyframes.ToArray(),
                     clip.VideoTransition, clip.VideoFadeIn, clip.VideoFadeOut,
                     clip.AudioTransition, clip.AudioFadeIn, clip.AudioFadeOut,
@@ -580,8 +582,7 @@ internal static class TimelineRenderService
             output.Append(CanvasScale(clip.Fit, canvasWidth, canvasHeight) + ",setsar=1,format=" +
                 VideoColourManagement.ClipFormat(working));
             // Source correction is inherited before any clip-local effect or effects mask.
-            output.Append(ClipEffectFilterBuilder.ColourGrade(clip.SourceCorrection?.ToGrade()));
-            output.Append(StackEffectFilterBuilder.Video(clip.SourceEffects?.Where(e => !StackEffectRules.IsAudio(e.Kind))));
+            output.Append(SourceProcessingService.Video(clip.SourceCorrection, clip.SourceEffects));
             var effectsMasks = clip.Effects.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
             if (effectsMasks.Length > 0)
@@ -703,14 +704,11 @@ internal static class TimelineRenderService
                 var (clip, index) = audio[n];
                 var delayMs = Math.Max(0L, (long)Math.Round(clip.Start * 1000));
                 output.Append($"[{index}:a:0]");
-                output.Append(SourceMediaSettings.AudioFilter(clip.SourceAudioMapping));
+                output.Append(SourceProcessingService.AudioMapping(clip.SourceAudioMapping));
                 output.Append(TimeRemapFilterBuilder.Audio(clip,
                     sequence.FramesPerSecond));
-                output.Append("aresample=48000,aformat=channel_layouts=stereo,");
+                output.Append(SourceProcessingService.AudioAfterTiming(clip.SourceEffects));
                 var gain = ClipEffectFilterBuilder.VolumeExpression(clip.Effects, clip.Keyframes);
-                var sourceAudioEffects = StackEffectFilterBuilder.Audio(clip.SourceEffects);
-                if (sourceAudioEffects.Length > 0)
-                    output.Append("anull" + sourceAudioEffects + ",");
                 output.Append($"volume={gain}:eval=frame");
                 output.Append(StackEffectFilterBuilder.Audio(clip.Effects.EffectStack));
                 output.Append(DialogueCleanupFilterBuilder.Audio(clip.Effects.DialogueCleanup));

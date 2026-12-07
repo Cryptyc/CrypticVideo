@@ -8,7 +8,8 @@ public sealed record DialogueCleanupSettings(
     bool DeEss = false, double DeEssStrength = .5,
     bool ReduceNoise = false, double NoiseReductionDb = 12,
     double[]? NoiseBands = null,
-    double LoudnessMatchGainDb = 0)
+    double LoudnessMatchGainDb = 0,
+    string? NoiseSourceIdentity = null, string? LoudnessSourceIdentity = null)
 {
     public static bool IsValid(DialogueCleanupSettings? settings)
     {
@@ -22,11 +23,15 @@ public sealed record DialogueCleanupSettings(
             settings.NoiseReductionDb is >= 1 and <= 30 &&
             double.IsFinite(settings.LoudnessMatchGainDb) &&
             settings.LoudnessMatchGainDb is >= -24 and <= 24 &&
+            ValidIdentity(settings.NoiseSourceIdentity) && ValidIdentity(settings.LoudnessSourceIdentity) &&
             (settings.NoiseBands is null ||
              (settings.NoiseBands.Length == 15 &&
               settings.NoiseBands.All(b => double.IsFinite(b) &&
                   b is >= -100 and <= 100)));
     }
+
+    private static bool ValidIdentity(string? value) => string.IsNullOrEmpty(value) ||
+        (value.Length == 64 && value.All(Uri.IsHexDigit));
 
     public DialogueCleanupSettings DeepCopy() =>
         this with { NoiseBands = NoiseBands?.ToArray() };

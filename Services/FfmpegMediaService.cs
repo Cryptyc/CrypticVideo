@@ -296,7 +296,7 @@ internal static class FfmpegMediaService
         bool singleFrame, ClipEffects? effects = null,
         VideoDecodeBackend backend = VideoDecodeBackend.Software,
         PreviewAnimation? animation = null, bool exactSource = false,
-        int? verifiedSourceFrames = null)
+        int? verifiedSourceFrames = null, SourceMediaSettings? sourceSettings = null)
     {
         if (backend == VideoDecodeBackend.Direct3D11 && !OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("D3D11 video decoding requires Windows.");
@@ -342,7 +342,8 @@ internal static class FfmpegMediaService
         if (verifiedSourceFrames.HasValue) normalise += ",showinfo";
         var animatedVideo = animation is not null && animation.VideoKeyframes.Any(
             k => k.Property != ClipKeyframeProperty.VolumeDb);
-        if ((effects is not null && effects.HasVideoTransform) || animatedVideo ||
+        var sourceFilters = SourceProcessingService.Video(sourceSettings?.Correction, sourceSettings?.Effects);
+        if (sourceFilters.Length > 0 || (effects is not null && effects.HasVideoTransform) || animatedVideo ||
             animation?.VideoTransition is not (null or VideoTransitionKind.None))
         {
             // Streaming preview transforms use the source clip's local clock.
@@ -407,7 +408,7 @@ internal static class FfmpegMediaService
                     "overlay=x=0:y=0:shortest=1:format=auto[directmerged];[directmerged]null"
                 : "";
             var graph =
-                $"[0:v]{normalise},setsar=1,format=rgba{maskInput}{preset}{colourFilters}{stackFilters}{maskMerge}{maskFilter}{rotation}{scaling}{opacity}{fades}[fg];" +
+                $"[0:v]{normalise},setsar=1,format=rgba{sourceFilters}{maskInput}{preset}{colourFilters}{stackFilters}{maskMerge}{maskFilter}{rotation}{scaling}{opacity}{fades}[fg];" +
                 $"color=c=black:s={PreviewWidth}x{PreviewHeight}:r={PreviewFps}[bg];" +
                 $"[bg][fg]overlay=x=(W-w)/2+({x}):y=(H-h)/2+({y}):eval=frame:shortest=1,format=bgra[v]";
             info.ArgumentList.Add("-filter_complex");
@@ -482,14 +483,15 @@ internal static class FfmpegMediaService
 
     public static async Task<byte[]?> DecodeStillAsync(string path, double seconds,
         CancellationToken token, ClipEffects? effects = null,
-        PreviewDecodeMode mode = PreviewDecodeMode.Auto, bool exactSource = false)
+        PreviewDecodeMode mode = PreviewDecodeMode.Auto, bool exactSource = false,
+        SourceMediaSettings? sourceSettings = null)
     {
         if (mode == PreviewDecodeMode.Auto && CanUseD3D11(path))
         {
             try
             {
                 var pixels = await DecodeStillAttemptAsync(path, seconds, token,
-                    effects, VideoDecodeBackend.Direct3D11, exactSource);
+                    effects, VideoDecodeBackend.Direct3D11, exactSource, sourceSettings);
                 if (pixels is not null) return pixels;
             }
             catch (OperationCanceledException) { throw; }
@@ -500,15 +502,16 @@ internal static class FfmpegMediaService
             }
         }
         return await DecodeStillAttemptAsync(path, seconds, token,
-            effects, VideoDecodeBackend.Software, exactSource);
+            effects, VideoDecodeBackend.Software, exactSource, sourceSettings);
     }
 
     private static async Task<byte[]?> DecodeStillAttemptAsync(
         string path, double seconds, CancellationToken token,
-        ClipEffects? effects, VideoDecodeBackend backend, bool exactSource)
+        ClipEffects? effects, VideoDecodeBackend backend, bool exactSource,
+        SourceMediaSettings? sourceSettings)
     {
         using var process = StartVideo(path, seconds, 0, singleFrame: true,
-            effects: effects, backend: backend, exactSource: exactSource);
+            effects: effects, backend: backend, exactSource: exactSource, sourceSettings: sourceSettings);
         var stderr = ChildProcess.ReadTailAsync(process.StandardError, ChildProcess.ErrorTailChars);
         byte[]? pixels = new byte[FrameByteCount];
         try

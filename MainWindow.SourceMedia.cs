@@ -170,11 +170,22 @@ public partial class MainWindow
                     asset.HasAudio, asset.AudioChannelLayout))
             { feedback.Text = "Check correction ranges and audio mapping."; return; }
             PausePlayback();
+            var audioChanged = !SourceProcessingService.SameAudioProcessing(asset.SourceSettings, next);
+            if (audioChanged)
+            {
+                _dialogueAnalysisCancellation?.Cancel();
+                CommitEdit();
+                foreach (var clip in project.Sequences.SelectMany(s => s.Clips).Where(c => c.MediaId == asset.Id))
+                    if (SourceProcessingService.HasSampledAnalysis(clip.DialogueCleanup))
+                        clip.DialogueCleanup = SourceProcessingService.ClearSampledAnalysis(clip.DialogueCleanup);
+            }
             asset.SourceSettings = next;
             _stillCache.Clear();
             MarkDirty();
             QueueStillPreview();
-            SetStatus("Source settings applied to all timeline instances.");
+            SetStatus(audioChanged
+                ? "Source settings applied. Sampled dialogue noise profiles and loudness matches were cleared; analyse again."
+                : "Source settings applied to all timeline instances.");
             dialog.Close();
         });
         ActionButton("Reset correction fields", () =>
@@ -306,6 +317,7 @@ public partial class MainWindow
             CommitEdit();
             _maskTrackingCancellation?.Cancel();
             _stabilizationCancellation?.Cancel();
+            _dialogueAnalysisCancellation?.Cancel();
             var index = project.Media.IndexOf(asset);
             var updated = MediaLibraryService.WithRelinkedFile(asset, replacement);
             project.Media[index] = updated;
