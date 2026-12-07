@@ -2,6 +2,23 @@
 
 This file contains the detailed feature descriptions, editing workflows, implementation notes, and manual regression checklists previously kept in README.md. For building and running the editor, see README.md.
 
+## Rendering Fidelity and Parity Validation — Preview PR 3
+
+Rendering Diagnostics has an opt-in **Validate preview fidelity** action. It
+compares actual SDR BGRA pixels from the unencoded production export graph,
+FFmpeg software preview and independent native D3D11VA/HLSL composition at
+identical frame times. Per-frame MAE, PSNR, P95/channel bias and severe-pixel
+rates are shown and can be exported as JSON. A measured native mismatch or
+failed native diagnostic capture temporarily blocks GPU FX for the current
+project/edit revision and restores the FFmpeg preview.
+
+The optional native GPU compositor has **ABI 7** for a diagnostic-only
+keyed-mutex-safe staging readback. Rebuild the native GPU DLL. The standard
+audio clock, export and playback paths have no ongoing readback overhead.
+Manual test media, eight scene scenarios, thresholds, and explicit
+limitations are documented in `docs/RENDERING_FIDELITY_PARITY.md`.
+No CI/build-check workflows have been added.
+
 ## Persistent GPU Graph Updates — Preview PR 2
 
 Eligible GPU-first SDR timelines now update supported transform, opacity,
