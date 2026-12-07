@@ -56,6 +56,16 @@ internal static class PreviewSchedulingPolicy
         renderedFrame >= 0 && latestAudioFrame >= 0 &&
         (long)latestAudioFrame - renderedFrame > permittedLag;
 
+    /// <summary>Never starve GPU presentation under sustained overload.
+    /// An obsolete GPU image can be safely dropped if another frame
+    /// was displayed recently. After a long gap, displaying an older
+    /// image is preferable to indefinitely showing a black/stale screen;
+    /// the audio clock still owns the next requested timestamp.</summary>
+    internal static bool DiscardLateGpuFrame(int renderedFrame,
+        int latestAudioFrame, bool recentlyPresented) =>
+        recentlyPresented &&
+        ObsoleteGpuDeadline(renderedFrame, latestAudioFrame);
+
     /// <summary>Repeated audio-clock callbacks for the exact same
     /// rational frame are coalesced; a plan swap or surface reinitialization
     /// resets the accepted frame and allows a fresh render.</summary>
