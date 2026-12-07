@@ -82,7 +82,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
     /// low-priority FFV1 generation. Keep completed files and the planned
     /// tile list; cancel only an unfinished job. No new renderer/worker
     /// process is created while suspended.</summary>
-    internal void SetForegroundDemand(bool interactiveSeek, bool gpuFirstPlayback)
+    internal void SetForegroundDemand(bool interactiveSeek, bool gpuFirstPlayback,
+        int? foregroundTile = null, bool sustainedScrub = false)
     {
         lock (_gate)
         {
@@ -90,15 +91,20 @@ internal sealed class BackgroundPreviewCache : IDisposable
             var wasSuspended = SuspendedLocked();
             _foregroundBusy = interactiveSeek;
             _gpuFirstPlayback = gpuFirstPlayback;
-            if (SuspendedLocked() && !wasSuspended)
+            // A single nearby frame-step may borrow a busy CPU for a
+            // moment, but must not destroy an expensive, still-valid tile.
+            // Three quick seeks constitute a drag and preempt it. Test
+            // this on every seek, not just the initial suspension edge.
+            var preempt = gpuFirstPlayback || interactiveSeek &&
+                PreviewSchedulingPolicy.PreemptForForeground(
+                    _activeTileIndex, foregroundTile, sustainedScrub);
+            if (SuspendedLocked() && preempt &&
+                _activeCancellation is { IsCancellationRequested: false } active)
             {
-                if (_activeCancellation is { } active)
-                {
-                    active.Cancel();
-                    RendererProfiler.Observe("Cache foreground preemptions", 1);
-                }
+                active.Cancel();
+                RendererProfiler.Observe("Cache foreground preemptions", 1);
             }
-            else if (!SuspendedLocked() && wasSuspended) Wake();
+            if (!SuspendedLocked() && wasSuspended) Wake();
         }
     }
 
@@ -206,13 +212,13 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 .Where(segment => !Ready(segment) && !_failed.Contains(segment.Key))
                 .DistinctBy(segment => segment.Key).ToList();
             if (_activeKey is not null &&
-                PreviewSchedulingPolicy.PreemptCacheTile(
-                    _activeTileIndex, center) &&
-                !priority.Take(1).Where(planned.ContainsKey)
-                    .Select(i => planned[i].Key).Contains(_activeKey))
+                PreviewSchedulingPolicy.PreemptChangedCacheJob(
+                    _activeTileIndex, center, _activeKey,
+                    planned.TryGetValue(_activeTileIndex, out var expected)
+                        ? expected.Key : null))
             {
                 _activeCancellation?.Cancel();
-                RendererProfiler.Observe("Cache far-seek preemptions", 1);
+                RendererProfiler.Observe("Cache obsolete graph preemptions", 1);
             }
             if (!SuspendedLocked()) Wake();
         }
