@@ -225,9 +225,10 @@ internal static class RenderingFidelityService
             }
             catch (EndOfStreamException)
             {
-                throw new InvalidOperationException(reference
-                    ? "Export reference produced an incomplete BGRA frame."
-                    : "Software preview produced an incomplete BGRA frame.");
+                await process.WaitForExitAsync(timeout.Token);
+                throw new InvalidOperationException(
+                    (reference ? "Export reference" : "Software preview") +
+                    " produced an incomplete BGRA frame: " + await stderr);
             }
             catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
             {
@@ -430,6 +431,13 @@ internal static class RenderingFidelityService
             Line("Preview/export", f.SoftwareVsExport);
             Line("GPU/export", f.NativeVsExport);
             Line("GPU/preview", f.NativeVsSoftware);
+            if (f.NativeVsExport is { } gpu &&
+                Math.Max(Math.Abs(gpu.RedBias), Math.Max(
+                    Math.Abs(gpu.GreenBias), Math.Abs(gpu.BlueBias))) >= 1)
+                lines.Add($"         GPU mean colour bias (R/G/B): " +
+                    $"{gpu.RedBias:+0.00;-0.00;0.00}/" +
+                    $"{gpu.GreenBias:+0.00;-0.00;0.00}/" +
+                    $"{gpu.BlueBias:+0.00;-0.00;0.00}");
         }
         if (!string.IsNullOrWhiteSpace(report.GpuError))
             lines.Add("GPU unavailable: " + report.GpuError);
