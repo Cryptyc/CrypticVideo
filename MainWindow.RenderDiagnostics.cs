@@ -34,7 +34,7 @@ public partial class MainWindow
         _compositePlayer.TrackExistingProcessesForProfiler();
         var window = new Window
         {
-            Title = "GPU Renderer — Phase 0 Instrumentation · CrypticVideo",
+            Title = "Rendering Diagnostics, Benchmarks & Fidelity · CrypticVideo",
             Width = 935, Height = 815, MinWidth = 700, MinHeight = 580,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
             Background = EditorTheme.Canvas
