@@ -198,8 +198,12 @@ internal sealed class BackgroundPreviewCache : IDisposable
             _known = planned;
             _pending = priority.Where(planned.ContainsKey)
                 .Select(i => planned[i])
-                .Where(segment => !Ready(segment) && !_failed.Contains(segment.Key) &&
-                    segment.Key != _activeKey)
+                // Keep even the currently active key in the pending
+                // plan: a foreground seek or pressure change can cancel
+                // that FFmpeg render while its old active key is still
+                // registered. The single worker will retry after cleanup.
+                // If the active job succeeds, Ready() skips it instead.
+                .Where(segment => !Ready(segment) && !_failed.Contains(segment.Key))
                 .DistinctBy(segment => segment.Key).ToList();
             if (_activeKey is not null &&
                 PreviewSchedulingPolicy.PreemptCacheTile(
