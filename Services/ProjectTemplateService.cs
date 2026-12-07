@@ -24,6 +24,7 @@ internal static class ProjectTemplateService
             seq.Markers.Clear();
             seq.MulticamGroups.Clear();
             seq.AudioTracks = WithoutAutomation(seq.AudioTracks);
+            seq.MasterAudio = seq.MasterAudio with { Vst3Effects = WithoutPluginAutomation(seq.MasterAudio.Vst3Effects) };
             seq.LockedTracks = new bool[seq.Tracks.Count];
         }
         if (!layoutOnly) return;
@@ -31,9 +32,14 @@ internal static class ProjectTemplateService
         captured.Clips.Clear();
         captured.Markers.Clear();
         captured.AudioTracks = WithoutAutomation(captured.AudioTracks);
+        captured.MasterAudio = captured.MasterAudio with { Vst3Effects = WithoutPluginAutomation(captured.MasterAudio.Vst3Effects) };
         captured.LockedTracks = new bool[captured.Tracks.Count];
     }
 
     private static List<AudioTrackSettings> WithoutAutomation(IEnumerable<AudioTrackSettings> strips) =>
-        strips.Select(s => s with { GainAutomation = null, PanAutomation = null }).ToList();
+        strips.Select(s => s with { GainAutomation = null, PanAutomation = null,
+            Vst3Effects = WithoutPluginAutomation(s.Vst3Effects) }).ToList();
+
+    private static IReadOnlyList<Vst3EffectInstance>? WithoutPluginAutomation(IReadOnlyList<Vst3EffectInstance>? effects) =>
+        effects?.Select(e => e with { Parameters = e.Parameters?.Select(p => p with { Keys = null }).ToArray() }).ToArray();
 }

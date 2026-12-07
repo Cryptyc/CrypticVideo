@@ -13,8 +13,8 @@ public partial class MainWindow
 {
     private void SourceAnnotationsChanged()
     {
-        MarkDirty();
-        UpdateMediaDetails();
+        MarkDocumentDirty();
+        RefreshMediaBin();
     }
 
     private async Task OpenSourceWorkflowAsync()

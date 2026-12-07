@@ -34,6 +34,9 @@ public partial class MainWindow
         TimelineWorkflowEditing.Placement placement,
         TimelineWorkflowEditing.PlacementMode mode)
     {
+        var current = _project.Media.FirstOrDefault(m => m.Id == media.Id);
+        if (!ReferenceEquals(current, media) || media.IsMissing)
+            throw new InvalidOperationException("Source changed or is offline. Refresh before placing media.");
         PausePlayback();
         if (!TryTimelineEdit(() =>
         {

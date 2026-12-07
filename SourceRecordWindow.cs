@@ -268,6 +268,21 @@ internal sealed class SourceRecordWindow : Window
         finally { _updating = updating; }
     }
 
+    // Collection changes should not discard an unrelated source's marked range.
+    internal void RefreshMediaSources()
+    {
+        if (_closing) return;
+        var selected = _source.SelectedItem as MediaAsset;
+        var sources = _project().Media.Where(m => m.HasVideo || m.HasAudio).ToArray();
+        var latest = MediaLibraryService.ResolveSourceSelection(sources, selected?.Id);
+        if (!ReferenceEquals(selected, latest)) { Refresh(latest ?? selected); return; }
+        var updating = _updating;
+        _updating = true;
+        try { _source.ItemsSource = sources; _source.SelectedItem = latest; }
+        finally { _updating = updating; }
+        RefreshAnnotations();
+    }
+
     internal void Refresh(MediaAsset? preferred = null)
     {
         if (_closing) return;
@@ -671,8 +686,15 @@ internal sealed class SourceRecordWindow : Window
         try
         {
             var current = _project();
-            if (!current.Media.Contains(media) || media.IsMissing)
-                throw new InvalidOperationException("Source is offline or changed; refresh and relink before placing media.");
+            var latest = current.Media.FirstOrDefault(m => m.Id == media.Id);
+            if (latest is null || latest.IsMissing)
+                throw new InvalidOperationException("Source is offline or removed; relink before placing media.");
+            if (!ReferenceEquals(media, latest))
+            {
+                Refresh(latest);
+                throw new InvalidOperationException("Source changed. Review its new marks before placing media.");
+            }
+            media = latest;
             if (_sequenceId != current.ActiveSequenceId)
                 throw new InvalidOperationException("Sequence changed; refresh the source monitor before placing media.");
             var index = current.Tracks.FindIndex(t => t.Id == track.Id && t.Targeted);

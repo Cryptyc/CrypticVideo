@@ -34,6 +34,8 @@ public partial class MainWindow : Window
     private bool _allowClose;
     private bool _closeDialogActive;
     private long _revision;
+    // Document metadata has its own save generation; it must not evict rendered frames.
+    private long _documentRevision;
     private long _lastAutosavedRevision = -1;
     private readonly SemaphoreSlim _saveGate = new(1, 1);
     private readonly DispatcherTimer _autosaveTimer = new() { Interval = TimeSpan.FromSeconds(45) };
@@ -398,15 +400,25 @@ public partial class MainWindow : Window
         if (e.Action is NotifyCollectionChangedAction.Replace or NotifyCollectionChangedAction.Remove or NotifyCollectionChangedAction.Reset)
             _dialogueAnalysisCancellation?.Cancel();
         RefreshMediaBin();
+        _sourceWindow?.RefreshMediaSources();
         Timeline.Refresh();
         _proxies.Queue(_project.Media);
         MarkDirty();
+    }
+
+    private void MarkDocumentDirty()
+    {
+        if (_loadingProject || _closing) return;
+        _documentRevision++;
+        _dirty = true;
+        UpdateProjectTitle();
     }
 
     private void MarkDirty()
     {
         if (_loadingProject || _closing) return;
         _revision++;
+        MarkDocumentDirty();
         CancelRenderCachePlanning();
         var activeSequence = _project.ActiveSequence;
         var normalizedRegions = ManualPrerenderRange.Normalize(activeSequence.PrerenderRegions,
@@ -496,9 +508,9 @@ public partial class MainWindow : Window
                 WorkspaceGrid.ColumnDefinitions[0].Width.Value,
                 WorkspaceGrid.ColumnDefinitions[4].Width.Value);
             document.ProjectName = Path.GetFileNameWithoutExtension(path!);
-            var savedRevision = _revision;
+            var savedRevision = _documentRevision;
             await ProjectFileService.SaveAsync(document, path!);
-            if (_revision == savedRevision) _dirty = false;
+            if (_documentRevision == savedRevision) _dirty = false;
             _projectPath = path;
             _project.ProjectName = document.ProjectName;
             _lastAutosavedRevision = savedRevision;
@@ -697,8 +709,9 @@ public partial class MainWindow : Window
         RefreshReviewWorkspace();
             _sourceWindow?.Refresh();
             _revision++;
+            _documentRevision++;
             _dirty = isRecovery;
-            _lastAutosavedRevision = isRecovery ? _revision : -1;
+            _lastAutosavedRevision = isRecovery ? _documentRevision : -1;
             UpdateProjectTitle();
             QueueStillPreview();
         }
@@ -740,7 +753,7 @@ public partial class MainWindow : Window
 
     private async Task AutosaveAsync()
     {
-        if (_closing || !_dirty || _revision == _lastAutosavedRevision) return;
+        if (_closing || !_dirty || _documentRevision == _lastAutosavedRevision) return;
         if (!_saveGate.Wait(0)) return;
         try
         {
@@ -748,7 +761,7 @@ public partial class MainWindow : Window
             var snapshot = ProjectFileService.Capture(_project, path, _swapped,
                 WorkspaceGrid.ColumnDefinitions[0].Width.Value,
                 WorkspaceGrid.ColumnDefinitions[4].Width.Value);
-            var version = _revision;
+            var version = _documentRevision;
             await ProjectFileService.SaveAsync(snapshot, path);
             _lastAutosavedRevision = version;
             RefreshRecoveryJournal();
