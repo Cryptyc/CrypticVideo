@@ -107,6 +107,11 @@ internal sealed class ScrubDecoderSession
         }
     }
 
+    internal bool WasPresented(int frame)
+    {
+        lock (_gate) return _lastPresented == frame;
+    }
+
     internal static int ReversePrefetchStart(int frame, int previousFrame) =>
         previousFrame > frame ? Math.Max(0, frame - BacktrackFrames) : frame;
 
