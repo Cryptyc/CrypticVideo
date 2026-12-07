@@ -13,7 +13,8 @@
 //   event fence confirms ALL HLSL passes completed, then releases key 0.
 // - The final 3-slot output pool is keyed 0->1 to Avalonia, and Avalonia
 //   releases key 0 only after the drawing-surface present completes.
-// Realtime rendering never reads back. An opt-in diagnostic API captures a\n// single finished output through a temporary bounded staging texture.
+// Realtime rendering never reads back. An opt-in diagnostic API captures a
+// single finished output through a temporary bounded staging texture.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
