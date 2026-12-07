@@ -394,6 +394,7 @@ public partial class MainWindow : Window
     {
         if (_loadingProject || _closing) return;
         _revision++;
+        CancelRenderCachePlanning();
         _renderCache.InvalidateManualPlan();
         // Captured first: a rejected GPU live edit stops GPU-first playback
         // itself, and that playback must still be restarted below.

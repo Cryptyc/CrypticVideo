@@ -124,6 +124,16 @@ public partial class MainWindow
         }
     }
 
+    private void InvalidateRenderCacheStills()
+    {
+        _reverseScrubWarmCancellation?.Cancel();
+        _scrubDecoderSession?.Complete();
+        _seekCancellation?.Cancel();
+        _seekBurstActive = false;
+        _stillCache.Clear();
+        ClearHighFidelityStill();
+    }
+
     private void InitializeRenderCache()
     {
         _renderCache.Configure(_editorSettings.BackgroundRenderEnabled,
@@ -147,6 +157,7 @@ public partial class MainWindow
                 _renderCache.SetForegroundDemand(false, false);
                 return;
             }
+            var manualGeneration = _renderCache.ManualGeneration;
             try
             {
                 // Capture source paths, current effects and proxies on the UI
@@ -181,7 +192,7 @@ public partial class MainWindow
                     try
                     {
                         _renderCache.Schedule(snapshot, playhead,
-                            cancellation.Token, hints);
+                            cancellation.Token, hints, manualGeneration);
                         lock (_cachePlanningGate)
                         {
                             if (PreviewSchedulingPolicy.CurrentCachePlan(
@@ -206,8 +217,10 @@ public partial class MainWindow
                                     cancellation.IsCancellationRequested) &&
                                 ReferenceEquals(_cachePlanningCancel,
                                     cancellation))
-                                _renderCache.SetForegroundDemand(false,
-                                    gpuFirstPlayback);
+                            {
+                                _renderCache.ReportManualPlanningFailure(manualGeneration, ex.Message);
+                                _renderCache.SetForegroundDemand(false, gpuFirstPlayback);
+                            }
                         }
                     }
                     finally
@@ -226,6 +239,7 @@ public partial class MainWindow
                 // A temporarily invalid edit or missing source is diagnosed
                 // by the foreground preview, not by low-priority caching.
                 DiagnosticsLog.LogIgnored("Background cache planning", ex);
+                _renderCache.ReportManualPlanningFailure(manualGeneration, ex.Message);
                 _renderCache.SetForegroundDemand(false,
                     _playingRequested && _activeGpuFirstPlayback);
             }
@@ -284,6 +298,7 @@ public partial class MainWindow
         CancelRenderCachePlanning();
         _renderCache.Configure(_editorSettings.BackgroundRenderEnabled,
             _editorSettings.RenderCacheMegabytes);
+        InvalidateRenderCacheStills();
         try { EditorPreferences.Save(_editorSettings); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -309,13 +324,13 @@ public partial class MainWindow
         Avalonia.Interactivity.RoutedEventArgs e)
     {
         PausePlayback();
-        _seekCancellation?.Cancel();
+        InvalidateRenderCacheStills();
         _renderCacheDebounce.Stop();
         CancelRenderCachePlanning();
         try
         {
             await _renderCache.ClearAsync();
-            _stillCache.Clear();
+            InvalidateRenderCacheStills();
             RequestRenderCacheSchedule();
             QueueStillPreview();
             SetStatus("Rendered preview cache cleared; nearby sections can be regenerated.");

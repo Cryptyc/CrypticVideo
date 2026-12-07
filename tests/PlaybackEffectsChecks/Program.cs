@@ -569,6 +569,28 @@ Check("manual pre-render range aligns tiles, clamps handles and rejects unbounde
     if (cache.ManualRange is not null) throw new Exception("Request leaked across projects.");
 });
 
+Check("canceled or superseded manual plans cannot resize a newer request", () =>
+{
+    using var cache = new BackgroundPreviewCache(enabled: true,
+        folder: Path.Combine(Path.GetTempPath(), "cv-pr119-" + Guid.NewGuid()));
+    var range = ManualPrerenderRange.Create(0, 6, 10, SequenceFrameRate.Fps30, 0, 1920);
+    var generation = cache.ManualGeneration;
+    cache.SetManualRange(range);
+    var obsolete = new RenderSequence(Array.Empty<RenderClip>(), 1,
+        SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps24 });
+    cache.Schedule(obsolete, 0, requestGeneration: generation);
+    if (cache.ManualRange != range) throw new Exception("Obsolete plan modified the request.");
+    using var canceled = new CancellationTokenSource();
+    canceled.Cancel();
+    try { cache.Schedule(obsolete, 0, canceled.Token); }
+    catch (OperationCanceledException) { }
+    if (cache.ManualRange != range) throw new Exception("Canceled plan modified the request.");
+    cache.ReportManualPlanningFailure(cache.ManualGeneration, "offline media");
+    if (cache.ManualStatus.Failed != cache.ManualStatus.Total ||
+        cache.ManualFailure != "offline media")
+        throw new Exception("Capture failure was not surfaced.");
+});
+
 Check("FFV1 cache boundary math preserves absolute frame identity", () =>
 {
     foreach (var rate in new[] { SequenceFrameRate.Fps24,

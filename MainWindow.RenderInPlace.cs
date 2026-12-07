@@ -66,8 +66,9 @@ public partial class MainWindow
         Field("Context handles on each side (timeline frames, 0–600)", handles);
         Field("Render quality", quality);
         panel.Children.Add(new TextBlock { Text =
-            "Renders the complete visible SDR composite from original media, including layers, " +
-            "nested sequences and effects. Audio and export remain live. Cache tiles can extend " +
+            "Renders the visible SDR composite including layers, nested sequences and effects. " +
+            "Playback tiles match the active viewer; HD/4K inspection uses original media. " +
+            "Audio and export remain live. Cache tiles can extend " +
             "past your range; cache size limits apply. Original edits are never replaced. " +
             "Software preview is used; native GPU display is stopped.",
             TextWrapping = TextWrapping.Wrap, FontSize = 12 });
@@ -113,10 +114,7 @@ public partial class MainWindow
                 !_renderCache.Enabled) return;
             CancelRenderCachePlanning();
             _renderCache.SetManualRange(request);
-            _scrubDecoderSession?.Complete();
-            _seekCancellation?.Cancel();
-            _stillCache.Clear();
-            ClearHighFidelityStill();
+            InvalidateRenderCacheStills();
             RequestRenderCacheSchedule();
             QueueStillPreview();
             SetStatus($"Pre-render requested: {request.Width}×{request.Height}, " +
@@ -133,7 +131,8 @@ public partial class MainWindow
         var status = _renderCache.ManualStatus;
         SetStatus($"Pre-render {range.Width}×{range.Height}: {status.Ready}/{status.Total} tiles ready, " +
             $"{status.Failed} failed. Remaining tiles wait for the foreground viewer; " +
-            "failed tiles can be retried with Render in Place.");
+            "failed tiles can be retried with Render in Place." +
+            (_renderCache.ManualFailure is { } failure ? " " + failure : ""));
     }
 
     private void RestorePreRender_Click(object? sender, RoutedEventArgs e)
@@ -146,10 +145,7 @@ public partial class MainWindow
         PausePlayback();
         CancelRenderCachePlanning();
         _renderCache.SetManualRange(null);
-        _scrubDecoderSession?.Complete();
-        _seekCancellation?.Cancel();
-        _stillCache.Clear();
-        ClearHighFidelityStill();
+        InvalidateRenderCacheStills();
         RequestRenderCacheSchedule();
         QueueStillPreview();
         SetStatus("Original live edits restored; explicit pre-render disabled. " +

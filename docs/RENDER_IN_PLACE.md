@@ -54,3 +54,7 @@ replacement with identical size and modification time.
 The headless PlaybackEffectsChecks includes range, handle, limit and reset checks.
 The existing opt-in real FFmpeg worker integration also checks explicit tile identity,
 stale graph rejection and restore.
+
+
+## P1 hardening
+Playback uses a separate 540p graph-equivalent tile (including active proxies), never a downscaled 4K composite. HD/4K original-media tiles are additional inspection artifacts; time-varying graphs conservatively use direct paused rendering pending pixel-parity validation. Software effect animation retains original endpoint values and exact clip-local time offset across slices. Cancelled planners cannot mutate a newer request; failed capture/planning and budget eviction are reported. Cache corruption is quarantined immediately and missing planned tiles are requeued. Foreground descriptor memoization is scoped to immutable snapshots and rechecks source metadata. Cache disable, clear and restore invalidate still decoders/bitmaps. Existing metadata-identical source replacement limitation remains.

@@ -552,6 +552,14 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     /// </summary>
     /// <param name="destination">Receives width × height × 4 BGRA bytes;
     /// may be larger (for example a pooled array).</param>
+    internal static bool InspectionTileSafe(RenderSequence sequence) =>
+        sequence.Clips.All(c => c.Keyframes.Count == 0 && !c.TimeRemap.Enabled &&
+            c.VideoTransition == VideoTransitionKind.None &&
+            (c.Effects.Masks?.Count ?? 0) == 0 &&
+            !(c.SoftwareEffectStack ?? c.Effects.EffectStack ?? Array.Empty<StackEffect>())
+                .Any(e => e.Enabled && e.AmountKeys is { Count: > 0 }) &&
+            (c.NestedSequence is null || InspectionTileSafe(c.NestedSequence)));
+
     public static async Task DecodeHighQualityStillAsync(
         RenderSequence sequence, double position, int width, int height,
         byte[] destination, CancellationToken token, BackgroundPreviewCache? cache = null)
@@ -571,8 +579,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         // Reuse only an exact-resolution original-media manual tile.
         // A lower-resolution cache must never replace a full-quality still.
         if (cache is not null &&
-            cache.TryGetManual(sequence, position, out var tile, out var offset) &&
-            tile is not null && tile.Width == width && tile.Height == height)
+            cache.TryGetInspection(sequence, position, width, out var tile, out var offset) &&
+            tile is not null && tile.Width == width && tile.Height == height &&
+            InspectionTileSafe(tile.Slice))
         {
             Process? cached = null;
             Task<string>? cachedErrors = null;

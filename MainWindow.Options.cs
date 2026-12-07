@@ -29,6 +29,7 @@ public partial class MainWindow
         CancelRenderCachePlanning();
         _renderCache.Configure(updated.BackgroundRenderEnabled,
             updated.RenderCacheMegabytes);
+        if (cacheModeChanged) InvalidateRenderCacheStills();
         UpdateRenderCacheButton();
         RequestRenderCacheSchedule();
         if (cacheModeChanged && _playingRequested)
@@ -37,6 +38,7 @@ public partial class MainWindow
             _compositePlayer.Stop();
             PlayCurrentSegment();
         }
+        else if (cacheModeChanged) QueueStillPreview();
         if (thumbnailsChanged)
         {
             // Discard queued filmstrip decodes immediately. Otherwise they

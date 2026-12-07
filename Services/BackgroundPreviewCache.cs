@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -54,18 +56,77 @@ internal sealed class BackgroundPreviewCache : IDisposable
 {
     public const int SegmentFrames = 180; // Six seconds at 30 FPS.
     private const int MaxKnownSegments = 80;
-    private const string FingerprintVersion = "cv-composite-bgra-ffv1-v1";
+    private const string FingerprintVersion = "cv-composite-bgra-ffv1-v2";
 
     internal sealed record Segment(int StartFrame, int FrameCount, SequenceFrameRate Rate,
         string Key, string FilePath, RenderSequence Slice, string Graph,
         bool Manual = false, int Width = 960, int Height = 540)
     {
+        internal IReadOnlyList<InputStamp> Inputs { get; init; } = Array.Empty<InputStamp>();
         public double Fps => Rate.Value;
         public double Start => StartFrame / (double)Fps;
         public double End => (StartFrame + FrameCount) / (double)Fps;
     }
 
+    internal sealed record InputStamp(string Path, long Length, long WriteTicks)
+    {
+        internal static InputStamp Read(string path)
+        {
+            var file = new FileInfo(path);
+            return new(path, file.Exists ? file.Length : -1,
+                file.Exists ? file.LastWriteTimeUtc.Ticks : 0);
+        }
+    }
+
+    // Immutable snapshots can be shared by a playback/scrub generation.
+    // Cache descriptors weakly, rechecking only source metadata on hits.
+    private readonly ConditionalWeakTable<RenderSequence,
+        ConcurrentDictionary<(int Index, int Quality), Segment>> _descriptors = new();
     private readonly object _gate = new();
+    private readonly object _diskGate = new();
+    private readonly Dictionary<int, Segment> _inspection = new();
+    private readonly Dictionary<int, string> _planningFailures = new();
+    private readonly Dictionary<string, string> _failureDetails = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _quarantined = new(StringComparer.Ordinal);
+    private string? _captureFailure;
+    private bool _clearing;
+    private IEnumerable<Segment> KnownSegmentsLocked() => _known.Values.Concat(_inspection.Values);
+    private bool CurrentSegmentLocked(Segment segment) =>
+        (segment.Width > TimelinePreviewGraph.PreviewWidth ? _inspection : _known)
+            .TryGetValue(segment.StartFrame / SegmentFrames, out var current) && current.Key == segment.Key;
+
+    internal long ManualGeneration { get { lock (_gate) return _manualGeneration; } }
+    internal string? ManualFailure
+    {
+        get
+        {
+            lock (_gate) return _captureFailure ?? _planningFailures.Values.FirstOrDefault() ??
+                KnownSegmentsLocked().Where(s => s.Manual && _failed.Contains(s.Key))
+                    .Select(s => _failureDetails.GetValueOrDefault(s.Key)).FirstOrDefault();
+        }
+    }
+
+    internal void ReportManualPlanningFailure(long generation, string message)
+    {
+        lock (_gate)
+        {
+            if (_manualRange is null || generation != _manualGeneration || _disposed) return;
+            _captureFailure = message;
+            _pending.RemoveAll(s => s.Manual);
+            if (_activeManual) _activeCancellation?.Cancel();
+            foreach (var index in _known.Where(p => p.Value.Manual).Select(p => p.Key).ToArray())
+                _known.Remove(index);
+            _inspection.Clear();
+        }
+        NotifyChanged();
+    }
+
+    private void ClearManualPlanningLocked()
+    {
+        _inspection.Clear();
+        _planningFailures.Clear();
+        _captureFailure = null;
+    }
     private readonly string _folder;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly SemaphoreSlim _wake = new(0, 1);
@@ -83,9 +144,25 @@ internal sealed class BackgroundPreviewCache : IDisposable
             lock (_gate)
             {
                 if (_manualRange is not { } range) return (0, 0, 0);
-                var tiles = _known.Values.Where(s => s.Manual).ToArray();
-                return (tiles.Count(Ready), tiles.Count(s => _failed.Contains(s.Key)),
-                    range.LastTile - range.FirstTile + 1);
+                QueueMissingManualLocked();
+                var total = range.LastTile - range.FirstTile + 1;
+                var ready = 0;
+                var failed = 0;
+                foreach (var index in range.Tiles)
+                {
+                    if (_captureFailure is not null || _planningFailures.ContainsKey(index))
+                    { failed++; continue; }
+                    _known.TryGetValue(index, out var playback);
+                    _inspection.TryGetValue(index, out var inspection);
+                    bool requiresInspection = range.Width > TimelinePreviewGraph.PreviewWidth;
+                    if (playback is not null && playback.Manual && Ready(playback) &&
+                        (!requiresInspection || inspection is not null && Ready(inspection)))
+                        ready++;
+                    else if (playback is not null && _failed.Contains(playback.Key) ||
+                        inspection is not null && _failed.Contains(inspection.Key))
+                        failed++;
+                }
+                return (ready, failed, total);
             }
         }
     }
@@ -97,11 +174,12 @@ internal sealed class BackgroundPreviewCache : IDisposable
             if (_disposed) return;
             _manualRange = range;
             ++_manualGeneration;
+            ClearManualPlanningLocked();
             if (_activeManual) _activeCancellation?.Cancel();
             _pending.RemoveAll(s => s.Manual);
             foreach (var index in _known.Where(p => p.Value.Manual)
                 .Select(p => p.Key).ToArray()) _known.Remove(index);
-            if (range is not null) _failed.Clear();
+            if (range is not null) { _failed.Clear(); _failureDetails.Clear(); }
         }
         NotifyChanged();
     }
@@ -114,6 +192,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         {
             if (_manualRange is null || _disposed) return;
             ++_manualGeneration;
+            ClearManualPlanningLocked();
             if (_activeManual) _activeCancellation?.Cancel();
             _pending.RemoveAll(s => s.Manual);
             foreach (var index in _known.Where(p => p.Value.Manual)
@@ -226,7 +305,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
     }
 
     private bool SuspendedLocked() =>
-        _foregroundBusy || _gpuFirstPlayback || _pressureThrottled;
+        _clearing || _foregroundBusy || _gpuFirstPlayback || _pressureThrottled;
 
     public void Configure(bool enabled, int limitMb)
     {
@@ -239,6 +318,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             {
                 _manualRange = null;
                 ++_manualGeneration;
+                ClearManualPlanningLocked();
                 _pending.Clear();
                 _known.Clear();
                 _activeCancellation?.Cancel();
@@ -246,6 +326,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
             else
             {
                 _failed.Clear();
+                _failureDetails.Clear();
+                QueueMissingManualLocked();
                 Wake();
             }
         }
@@ -261,8 +343,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
     /// </summary>
     public void Schedule(RenderSequence sequence, double playhead,
         CancellationToken token = default,
-        PreviewSchedulingPolicy.CacheHints hints = default)
+        PreviewSchedulingPolicy.CacheHints hints = default, long? requestGeneration = null)
     {
+        token.ThrowIfCancellationRequested();
         if (!Enabled || sequence.DurationSeconds <= 0) return;
         using var profiling = RendererProfiler.Measure("Cache planning and fingerprinting");
         var fps = sequence.FramesPerSecond;
@@ -278,21 +361,22 @@ internal sealed class BackgroundPreviewCache : IDisposable
         long manualGeneration;
         lock (_gate)
         {
-            if (_manualRange is { } old)
-            {
-                if (!Equals(old.Rate, sequence.FrameRate) || old.FirstFrame >= total)
-                    _manualRange = null;
-                else if (old.EndFrame > total)
-                    _manualRange = old with { EndFrame = total };
-                if (!Equals(old, _manualRange))
-                {
-                    ++_manualGeneration;
-                    if (_activeManual) _activeCancellation?.Cancel();
-                }
-            }
+            token.ThrowIfCancellationRequested();
+            if (_disposed || !_enabled || _clearing ||
+                requestGeneration is { } requestedGeneration && requestedGeneration != _manualGeneration)
+                return;
             manual = _manualRange;
             manualGeneration = _manualGeneration;
             older = _known.Keys.ToArray();
+        }
+        // Normalize only in local planning state. A canceled old snapshot
+        // cannot shorten or clear a newer request.
+        if (manual is { } old)
+        {
+            if (!Equals(old.Rate, sequence.FrameRate) || old.FirstFrame >= total)
+                manual = null;
+            else if (old.EndFrame > total)
+                manual = old with { EndFrame = total };
         }
         var manualTiles = manual?.Tiles.Where(i => i < tiles).ToArray() ?? Array.Empty<int>();
         // Old tiles remain discoverable on demand by content hash, without
@@ -302,17 +386,25 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 i < tiles).Distinct().Take(Math.Min(MaxKnownSegments, budget)))
             .Distinct().ToArray();
         var planned = new Dictionary<int, Segment>();
+        var inspections = new Dictionary<int, Segment>();
+        var planningFailures = new Dictionary<int, string>();
         foreach (var index in requested)
         {
             token.ThrowIfCancellationRequested();
-            try { planned[index] = Describe(sequence, index,
-                manual is not null && manual.ContainsTile(index, sequence.FrameRate) ? manual : null); }
+            var explicitTile = manual is not null && manual.ContainsTile(index, sequence.FrameRate);
+            try
+            {
+                // Always compose a separate 540p playback tile from the
+                // exact live graph (including current proxy selection).
+                planned[index] = Describe(sequence, index, explicitTile ? 960 : 0);
+                if (explicitTile && manual!.Width > 960)
+                    inspections[index] = Describe(sequence, index, manual.Width);
+            }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
                 or ArgumentException or InvalidOperationException or InvalidDataException
                 or NotSupportedException)
             {
-                // A broken source/effect is still reported by the live player.
-                // Do not block normal editing or the rest of the cache.
+                if (explicitTile) planningFailures[index] = ex.Message;
             }
         }
 
@@ -320,10 +412,21 @@ internal sealed class BackgroundPreviewCache : IDisposable
         lock (_gate)
         {
             token.ThrowIfCancellationRequested();
-            if (_disposed || !_enabled || manualGeneration != _manualGeneration) return;
+            if (_disposed || !_enabled || _clearing || manualGeneration != _manualGeneration) return;
+            if (!Equals(_manualRange, manual))
+            {
+                _manualRange = manual;
+                ++_manualGeneration;
+                if (_activeManual) _activeCancellation?.Cancel();
+            }
             _known = planned;
+            _inspection.Clear();
+            foreach (var pair in inspections) _inspection.Add(pair.Key, pair.Value);
+            _planningFailures.Clear();
+            foreach (var pair in planningFailures) _planningFailures.Add(pair.Key, pair.Value);
+            _captureFailure = null;
             _pending = manualTiles.Concat(priority).Distinct().Where(planned.ContainsKey)
-                .Select(i => planned[i])
+                .Select(i => planned[i]).Concat(inspections.Values)
                 // Keep even the currently active key in the pending
                 // plan: a foreground seek or pressure change can cancel
                 // that FFmpeg render while its old active key is still
@@ -332,8 +435,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 .Where(segment => !Ready(segment) && !_failed.Contains(segment.Key))
                 .DistinctBy(segment => segment.Key).ToList();
             if (_activeKey is not null &&
-                !(_activeManual && planned.TryGetValue(_activeTileIndex, out var currentManual) &&
-                    currentManual.Manual && currentManual.Key == _activeKey) &&
+                !(_activeManual && KnownSegmentsLocked().Any(s => s.Manual && s.Key == _activeKey)) &&
                 PreviewSchedulingPolicy.PreemptChangedCacheJob(
                     _activeTileIndex, center, _activeKey,
                     planned.TryGetValue(_activeTileIndex, out var expected)
@@ -355,27 +457,40 @@ internal sealed class BackgroundPreviewCache : IDisposable
             {
                 if (!_enabled) return Array.Empty<PreviewCacheRange>();
                 return _known.Values.OrderBy(x => x.StartFrame)
-                    .Select(segment => new PreviewCacheRange(segment.Start,
-                        segment.End,
-                        Ready(segment) ? PreviewCacheState.Ready :
-                        _failed.Contains(segment.Key) ? PreviewCacheState.Failed :
-                        _activeKey == segment.Key ? PreviewCacheState.Rendering :
-                        PreviewCacheState.Queued)).ToArray();
+                    .Select(segment => new PreviewCacheRange(segment.Start, segment.End,
+                        StateLocked(segment))).ToArray();
             }
         }
+    }
+
+    private PreviewCacheState StateLocked(Segment segment)
+    {
+        var index = segment.StartFrame / SegmentFrames;
+        _inspection.TryGetValue(index, out var inspection);
+        if (segment.Manual && (_captureFailure is not null || _planningFailures.ContainsKey(index)) ||
+            _failed.Contains(segment.Key) || inspection is not null && _failed.Contains(inspection.Key))
+            return PreviewCacheState.Failed;
+        if (Ready(segment) && (inspection is null || Ready(inspection))) return PreviewCacheState.Ready;
+        if (_activeKey == segment.Key || inspection is not null && _activeKey == inspection.Key)
+            return PreviewCacheState.Rendering;
+        return PreviewCacheState.Queued;
     }
 
     /// <summary>Find an exact, completed segment containing a timeline frame.</summary>
     public bool TryGet(RenderSequence sequence, double time,
         out Segment? segment, out int frameOffset) =>
-        TryGetCore(sequence, time, false, out segment, out frameOffset);
+        TryGetCore(sequence, time, false, 960, out segment, out frameOffset);
 
     internal bool TryGetManual(RenderSequence sequence, double time,
         out Segment? segment, out int frameOffset) =>
-        TryGetCore(sequence, time, true, out segment, out frameOffset);
+        TryGetCore(sequence, time, true, 960, out segment, out frameOffset);
+
+    internal bool TryGetInspection(RenderSequence sequence, double time, int width,
+        out Segment? segment, out int frameOffset) =>
+        TryGetCore(sequence, time, true, width, out segment, out frameOffset);
 
     private bool TryGetCore(RenderSequence sequence, double time, bool manualOnly,
-        out Segment? segment, out int frameOffset)
+        int width, out Segment? segment, out int frameOffset)
     {
         segment = null;
         frameOffset = 0;
@@ -386,25 +501,42 @@ internal sealed class BackgroundPreviewCache : IDisposable
         if (frame >= TotalFrames(sequence)) return false;
         try
         {
-            ManualPrerenderRange? manual;
             long generation;
-            lock (_gate) { manual = _manualRange; generation = _manualGeneration; }
-            Segment? candidate = manual is not null && manual.ContainsTile(index, sequence.FrameRate)
-                ? Describe(sequence, index, manual) : null;
-            if (candidate is not null)
+            Segment? published;
+            lock (_gate)
             {
-                lock (_gate)
-                    if (_manualGeneration != generation || !_enabled || _disposed)
-                        candidate = null;
+                generation = _manualGeneration;
+                QueueMissingManualLocked();
+                published = _manualRange is { } manual &&
+                    manual.ContainsTile(index, sequence.FrameRate) &&
+                    (width == 960 || manual.Width == width) &&
+                    (width == 960 ? _known : _inspection).TryGetValue(index, out var found) &&
+                    found.Manual && Ready(found) ? found : null;
             }
-            if (candidate is null || !Ready(candidate))
+            // Do not compile an extra graph for absent or incomplete tiles.
+            // For ready tiles verify the current immutable snapshot against
+            // the prepared descriptor, reusing memoized slice/graph data.
+            Segment? candidate = published is not null ? Describe(sequence, index, width) : null;
+            lock (_gate)
+            {
+                if (candidate is not null && (candidate.Key != published!.Key ||
+                    generation != _manualGeneration || !_enabled || _disposed ||
+                    _clearing || !CurrentSegmentLocked(candidate) || !Ready(candidate)))
+                    candidate = null;
+            }
+            if (candidate is null)
             {
                 if (manualOnly) return false;
                 candidate = Describe(sequence, index);
                 if (!Ready(candidate)) return false;
             }
-            segment = candidate;
-            frameOffset = frame - candidate.StartFrame;
+            lock (_gate)
+            {
+                if (!_enabled || _disposed || _clearing || !Ready(candidate) ||
+                    candidate.Manual && generation != _manualGeneration) return false;
+                segment = candidate;
+                frameOffset = frame - candidate.StartFrame;
+            }
             Touch(candidate.FilePath);
             return true;
         }
@@ -436,10 +568,29 @@ internal sealed class BackgroundPreviewCache : IDisposable
 
     public void InvalidateFile(Segment segment)
     {
-        try { File.Delete(segment.FilePath); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        // A decoder may still hold the bad file open. Quarantine by key
+        // immediately, regardless of whether Windows allows deletion.
+        lock (_gate)
+        {
+            _quarantined.Add(segment.Key);
+            _failed.Remove(segment.Key);
+            _failureDetails.Remove(segment.Key);
+            if (_enabled && !_disposed && !_clearing && CurrentSegmentLocked(segment) &&
+                _activeKey != segment.Key && !_pending.Any(s => s.Key == segment.Key))
+                _pending.Insert(0, segment);
+            if (!SuspendedLocked()) Wake();
+        }
         NotifyChanged();
+    }
+
+    private void QueueMissingManualLocked()
+    {
+        if (!_enabled || _disposed || _clearing) return;
+        foreach (var segment in KnownSegmentsLocked().Where(s => s.Manual))
+            if (!Ready(segment) && !_failed.Contains(segment.Key) &&
+                _activeKey != segment.Key && !_pending.Any(s => s.Key == segment.Key))
+                _pending.Add(segment);
+        if (_pending.Count > 0 && !SuspendedLocked()) Wake();
     }
 
     public void ResetProject()
@@ -451,6 +602,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             _known.Clear();
             _manualRange = null;
             ++_manualGeneration;
+            ClearManualPlanningLocked();
             _activeCancellation?.Cancel();
         }
         NotifyChanged();
@@ -461,13 +613,16 @@ internal sealed class BackgroundPreviewCache : IDisposable
         Task? active;
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_disposed || _clearing) return;
+            _clearing = true;
             _clearVersion++;
             _manualRange = null;
             ++_manualGeneration;
+            ClearManualPlanningLocked();
             _pending.Clear();
             _known.Clear();
             _failed.Clear();
+            _failureDetails.Clear();
             _activeCancellation?.Cancel();
             active = _activeTask;
         }
@@ -479,11 +634,16 @@ internal sealed class BackgroundPreviewCache : IDisposable
         }
         try
         {
-            foreach (var file in Directory.EnumerateFiles(_folder))
-                TryDelete(file);
+            lock (_diskGate)
+                foreach (var file in Directory.EnumerateFiles(_folder))
+                    TryDelete(file);
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+        finally
+        {
+            lock (_gate) { _clearing = false; if (!SuspendedLocked()) Wake(); }
+        }
         NotifyChanged();
     }
 
@@ -491,7 +651,20 @@ internal sealed class BackgroundPreviewCache : IDisposable
         Math.Max(1, (int)Math.Ceiling(
             sequence.DurationSeconds * sequence.FramesPerSecond - .0001));
 
-    private Segment Describe(RenderSequence sequence, int index, ManualPrerenderRange? manual = null)
+    private Segment Describe(RenderSequence sequence, int index, int quality = 0)
+    {
+        var entries = _descriptors.GetValue(sequence, _ => new());
+        if (entries.TryGetValue((index, quality), out var existing) &&
+            existing.Inputs.All(stamp => stamp == InputStamp.Read(stamp.Path)))
+            return existing;
+        var described = BuildDescriptor(sequence, index, quality);
+        // Bound the lifetime and per-snapshot footprint even on a long timeline.
+        if (entries.Count >= 96) entries.Clear();
+        entries[(index, quality)] = described;
+        return described;
+    }
+
+    private Segment BuildDescriptor(RenderSequence sequence, int index, int quality)
     {
         var start = index * SegmentFrames;
         var total = TotalFrames(sequence);
@@ -501,17 +674,33 @@ internal sealed class BackgroundPreviewCache : IDisposable
         var fps = sequence.FramesPerSecond;
         var slice = TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(
             sequence, start / (double)fps, count / (double)fps));
-        // Explicit pre-renders use original inputs, never editing proxies.
-        if (manual is not null) slice = WithoutProxies(slice);
-        var width = manual?.Width ?? TimelinePreviewGraph.PreviewWidth;
-        var height = manual?.Height ?? TimelinePreviewGraph.PreviewHeight;
-        var graph = TimelinePreviewGraph.VideoFilter(slice, renderWidth: width,
-            renderHeight: height, outputWidth: width, outputHeight: height);
-        var hash = Fingerprint(slice, sequence.FrameRate, graph, manual is not null,
+        // 540p explicit playback matches the active viewer, including proxies.
+        // Higher-resolution inspection always uses original inputs.
+        var width = quality == 0 ? TimelinePreviewGraph.PreviewWidth : quality;
+        var height = width * 9 / 16;
+        string graph;
+        if (quality == 960)
+        {
+            // Ordinary and explicit playback share the very same filter
+            // graph; only their cache namespace differs.
+            var ordinary = Describe(sequence, index);
+            slice = ordinary.Slice;
+            graph = ordinary.Graph;
+        }
+        else
+        {
+            if (quality > 960) slice = WithoutProxies(slice);
+            graph = TimelinePreviewGraph.VideoFilter(slice, renderWidth: width,
+                renderHeight: height, outputWidth: width, outputHeight: height);
+        }
+        var inputs = TimelineNestedGraph.LeafInputs(slice).Select(clip =>
+            InputStamp.Read(Path.GetFullPath(clip.PreviewVideoPath ?? clip.SourcePath)))
+            .Distinct().ToArray();
+        var hash = Fingerprint(slice, sequence.FrameRate, graph, quality != 0,
             start, count, width, height);
         return new Segment(start, count, sequence.FrameRate, hash,
             Path.Combine(_folder, hash + ".mkv"), slice, graph,
-            manual is not null, width, height);
+            quality != 0, width, height) { Inputs = inputs };
     }
 
     private static RenderSequence WithoutProxies(RenderSequence sequence) =>
@@ -553,8 +742,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
             Encoding.UTF8.GetBytes(fingerprint.ToString()))).ToLowerInvariant();
     }
 
-    private static bool Ready(Segment segment)
+    private bool Ready(Segment segment)
     {
+        lock (_gate) if (_quarantined.Contains(segment.Key)) return false;
         try { return new FileInfo(segment.FilePath) is { Exists: true, Length: > 1024 }; }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
@@ -617,7 +807,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 try
                 {
                     await task;
-                    if (!cancellation.IsCancellationRequested && Ready(job))
+                    if (!job.Manual && !cancellation.IsCancellationRequested && Ready(job))
                     {
                         var seconds = Stopwatch.GetElapsedTime(startedAt)
                             .TotalSeconds;
@@ -638,7 +828,15 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 {
                     if (!cancellation.IsCancellationRequested)
                     {
-                        lock (_gate) _failed.Add(job.Key);
+                        lock (_gate)
+                        {
+                            if (!cancellation.IsCancellationRequested &&
+                                (!job.Manual || CurrentSegmentLocked(job)))
+                            {
+                                _failed.Add(job.Key);
+                                _failureDetails[job.Key] = ex.Message;
+                            }
+                        }
                         if (job.Manual)
                             DiagnosticsLog.LogIgnored("Explicit pre-render failed", ex);
                     }
@@ -651,8 +849,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                         // an explicit request; superseded jobs are never retried.
                         if (job.Manual && cancellation.IsCancellationRequested &&
                             _enabled && !_disposed &&
-                            _known.TryGetValue(job.StartFrame / SegmentFrames, out var retry) &&
-                            retry.Key == job.Key && !_pending.Any(s => s.Key == job.Key) &&
+                            CurrentSegmentLocked(job) && !_pending.Any(s => s.Key == job.Key) &&
                             !Ready(job))
                             _pending.Insert(0, job);
                         _activeKey = null;
@@ -731,7 +928,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 long maximum;
                 lock (_gate)
                 {
-                    var used = _known.Values.Where(s => s.Manual &&
+                    var used = KnownSegmentsLocked().Where(s => s.Manual &&
                         s.Key != segment.Key && Ready(s))
                         .Sum(s => new FileInfo(s.FilePath).Length);
                     maximum = _limitMb * 1024L * 1024L - used;
@@ -788,14 +985,16 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     return; // Clear/disable must not resurrect old cache files.
                 if (segment.Manual)
                 {
-                    if (!_known.TryGetValue(segment.StartFrame / SegmentFrames, out var expected) ||
-                        expected.Key != segment.Key) return;
-                    long used = _known.Values.Where(s => s.Manual && s.Key != segment.Key && Ready(s))
+                    if (!CurrentSegmentLocked(segment)) return;
+                    long used = KnownSegmentsLocked().Where(s => s.Manual && s.Key != segment.Key && Ready(s))
                         .Sum(s => new FileInfo(s.FilePath).Length);
                     if (used + new FileInfo(temp).Length > _limitMb * 1024L * 1024L)
                         throw new IOException("Selected pre-render exceeds the configured cache budget.");
                 }
+                // A failed decoder can still be releasing its file. Do not
+                // clear quarantine unless a new complete file replaces it.
                 File.Move(temp, segment.FilePath, overwrite: true);
+                _quarantined.Remove(segment.Key);
             }
             Touch(segment.FilePath);
             Prune();
@@ -810,6 +1009,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
 
     private void Prune()
     {
+        lock (_diskGate)
         try
         {
             // Partial outputs from an interrupted previous session are
@@ -825,7 +1025,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 catch (UnauthorizedAccessException) { }
             }
             HashSet<string> protectedPaths;
-            lock (_gate) protectedPaths = _known.Values.Where(s => s.Manual)
+            lock (_gate) protectedPaths = KnownSegmentsLocked().Where(s => s.Manual)
                 .Select(s => s.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var files = new DirectoryInfo(_folder).EnumerateFiles("*.mkv")
                 .Where(x => !x.Name.EndsWith(".partial.mkv", StringComparison.Ordinal))
@@ -839,9 +1039,24 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 if (bytes <= maximum) break;
                 try
                 {
-                    var length = file.Length;
-                    file.Delete();
-                    bytes -= length;
+                    lock (_gate)
+                    {
+                        var current = KnownSegmentsLocked().FirstOrDefault(s =>
+                            string.Equals(s.FilePath, file.FullName, StringComparison.OrdinalIgnoreCase));
+                        if (current is { Manual: true } && !protectedPaths.Contains(file.FullName))
+                            continue; // Became protected after the enumeration.
+                        var length = file.Length;
+                        file.Delete();
+                        bytes -= length;
+                        // A reduced budget cannot be fixed by endlessly
+                        // re-rendering and evicting the same manual files.
+                        if (current is { Manual: true })
+                        {
+                            _failed.Add(current.Key);
+                            _failureDetails[current.Key] = "Cache budget reduced; retry with a larger budget or shorter range.";
+                            _pending.RemoveAll(s => s.Key == current.Key);
+                        }
+                    }
                 }
                 catch (IOException) { } // Active playback might hold the file.
                 catch (UnauthorizedAccessException) { }
@@ -849,6 +1064,11 @@ internal sealed class BackgroundPreviewCache : IDisposable
         }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+        finally
+        {
+            lock (_gate) QueueMissingManualLocked();
+            NotifyChanged();
+        }
     }
 
     private static void TryDelete(string path)

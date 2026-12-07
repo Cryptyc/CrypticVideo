@@ -475,6 +475,8 @@ public partial class MainWindow
     private void InvalidateViewerPreview()
     {
         _effectRefreshCancellation?.Cancel();
+        CancelRenderCachePlanning();
+        _renderCache.InvalidateManualPlan();
         _seekCancellation?.Cancel();
         _seekBurstActive = false;
         _stillCache.Clear();
