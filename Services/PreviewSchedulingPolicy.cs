@@ -32,8 +32,8 @@ internal static class PreviewSchedulingPolicy
         {
             var primary = center + (forward ? step : -step);
             var secondary = center - (forward ? step : -step);
-            var mainBudget = forward ? ahead : behind;
-            var otherBudget = forward ? behind : ahead;
+            var mainBudget = ahead;
+            var otherBudget = behind;
             if (step <= mainBudget && primary >= 0 && primary < segmentCount)
                 result.Add(primary);
             if (step <= otherBudget && secondary >= 0 && secondary < segmentCount)
