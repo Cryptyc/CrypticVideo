@@ -79,6 +79,9 @@ Check("predictive cache recognizes repeated jumps without expanding tile budgets
     var reset = predictor.Hints(false, false, 20);
     Expect(reset.PredictedTile == -1 && reset.RevisitTile == -1,
         "project change reused stale prediction from a previous timeline");
+    var defaults = PreviewSchedulingPolicy.CachePriority(2, 20, default);
+    Expect(defaults[0] == 2 && defaults[1] == 3,
+        "default CacheHints fabricated a revisit to tile zero");
 });
 
 Check("native GPU workload predicts render pressure without quality flapping", () =>
