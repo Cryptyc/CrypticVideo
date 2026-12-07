@@ -1,0 +1,404 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>
+/// Explicit, opt-in pixel parity audit of the *same immutable timeline*
+/// through (1) the production export filter graph, (2) software preview
+/// and (3) the native GPU HLSL compositor. Nothing runs during normal play.
+/// Output is measured at 960x540 SDR BGRA8 in integer frame coordinates;
+/// compressed delivery encode artefacts and HDR output are out of scope.
+/// </summary>
+internal static class RenderingFidelityService
+{
+    internal const int Width = FfmpegMediaService.PreviewWidth;
+    internal const int Height = FfmpegMediaService.PreviewHeight;
+    internal const int FrameBytes = FfmpegMediaService.FrameByteCount;
+    internal const int MaximumSamples = 8;
+
+    internal sealed record Limits(double MaxMeanAbsoluteError,
+        double MaxP95ChannelError, double MaxSeverePixelPercent)
+    {
+        // Preview should be almost identical to its production graph.
+        internal static readonly Limits Software = new(3.0, 10, 2.0);
+        // D3D11VA/YUV->RGB, texture interpolation and HLSL floating point
+        // permit modest colour/raster rounding, not gross visual mismatch.
+        internal static readonly Limits Native = new(6.0, 20, 5.0);
+    }
+
+    internal sealed record Difference(
+        double MeanAbsoluteError, double RootMeanSquareError,
+        double PsnrDb, int P95ChannelError, int MaximumChannelError,
+        double SeverePixelPercent, double RedBias, double GreenBias,
+        double BlueBias, bool Passed);
+
+    internal sealed record FrameResult(
+        long Frame, double TimeSeconds,
+        Difference SoftwareVsExport,
+        Difference? NativeVsExport, Difference? NativeVsSoftware);
+
+    internal sealed record Report(
+        string Status, string GraphSha256, string MediaFingerprint,
+        string OutputFormat, string GpuStatus, string? GpuError,
+        bool SoftwarePassed, bool NativeCompared, bool NativePassed,
+        int RequestedFrames, IReadOnlyList<FrameResult> Frames,
+        string? Warning);
+
+    internal static Difference Compare(
+        ReadOnlySpan<byte> reference, ReadOnlySpan<byte> actual, Limits limits)
+    {
+        if (reference.Length != actual.Length ||
+            reference.Length == 0 || reference.Length % 4 != 0)
+            throw new ArgumentException("BGRA pixel buffers must have identical dimensions.");
+
+        var histogram = new long[256];
+        long totalAbs = 0, totalSquared = 0, severe = 0;
+        long red = 0, green = 0, blue = 0;
+        var max = 0;
+        for (var i = 0; i < reference.Length; i += 4)
+        {
+            var largest = 0;
+            for (var channel = 0; channel < 3; channel++)
+            {
+                var delta = (int)actual[i + channel] - reference[i + channel];
+                var abs = Math.Abs(delta);
+                histogram[abs]++;
+                totalAbs += abs;
+                totalSquared += (long)delta * delta;
+                largest = Math.Max(largest, abs);
+                max = Math.Max(max, abs);
+                if (channel == 0) blue += delta;
+                else if (channel == 1) green += delta;
+                else red += delta;
+            }
+            if (largest > 30) severe++;
+        }
+        var pixels = reference.Length / 4;
+        var samples = pixels * 3L;
+        var threshold = (long)Math.Ceiling(samples * .95);
+        long cumulative = 0;
+        var p95 = 255;
+        for (var i = 0; i < histogram.Length; i++)
+        {
+            cumulative += histogram[i];
+            if (cumulative >= threshold) { p95 = i; break; }
+        }
+        var mean = totalAbs / (double)samples;
+        var mse = totalSquared / (double)samples;
+        var severePercent = 100d * severe / pixels;
+        return new Difference(mean, Math.Sqrt(mse),
+            mse == 0 ? double.PositiveInfinity : 10 * Math.Log10(255d * 255d / mse),
+            p95, max, severePercent,
+            red / (double)pixels, green / (double)pixels, blue / (double)pixels,
+            mean <= limits.MaxMeanAbsoluteError &&
+            p95 <= limits.MaxP95ChannelError &&
+            severePercent <= limits.MaxSeverePixelPercent);
+    }
+
+    internal static IReadOnlyList<long> SelectFrames(
+        RenderSequence sequence, double start, int samples)
+    {
+        if (samples is < 1 or > MaximumSamples)
+            throw new ArgumentOutOfRangeException(nameof(samples));
+        var fps = sequence.FramesPerSecond;
+        if (!double.IsFinite(start) || start < 0 ||
+            !double.IsFinite(fps) || fps <= 0 ||
+            !double.IsFinite(sequence.DurationSeconds) ||
+            sequence.DurationSeconds <= 0)
+            throw new ArgumentOutOfRangeException(nameof(start));
+        var last = Math.Max(0L,
+            (long)Math.Ceiling(sequence.DurationSeconds * fps - 1e-7) - 1);
+        var first = Math.Clamp(SequenceTimecode.FrameAt(start,
+            sequence.FrameRate), 0, last);
+        var candidates = new SortedSet<long> { first };
+        // Consecutive/nearby frames detect decode alignment, animation and
+        // temporal errors that a single still-frame comparison would miss.
+        foreach (var delta in new[] { 1L, 2L, 6L, 15L, 30L, 45L })
+            if (first + delta <= last) candidates.Add(first + delta);
+        // Add at least one transition/fade midpoint when relevant and near
+        // the requested area, so this is not only a static-frame validator.
+        foreach (var clip in sequence.Clips.Where(c => !c.IsAudio))
+        {
+            foreach (var at in new[]
+            {
+                clip.Start + clip.VideoFadeIn * .5,
+                clip.Start + clip.Duration - clip.VideoFadeOut * .5
+            })
+            {
+                if (at >= start && at <= start + 2 &&
+                    at < sequence.DurationSeconds &&
+                    (clip.VideoFadeIn > 0 || clip.VideoFadeOut > 0))
+                    candidates.Add(Math.Clamp(SequenceTimecode.FrameAt(at,
+                        sequence.FrameRate), 0, last));
+            }
+        }
+        return candidates.Take(samples).ToArray();
+    }
+
+    private static string Fingerprint(string value) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)))
+            .ToLowerInvariant();
+
+    private static string MediaFingerprint(RenderSequence sequence)
+    {
+        var builder = new StringBuilder();
+        foreach (var path in TimelineNestedGraph.LeafInputs(sequence)
+            .Select(c => c.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
+        {
+            var file = new FileInfo(path);
+            builder.Append(path).Append('|')
+                .Append(file.Exists ? file.Length : -1).Append('|')
+                .Append(file.Exists ? file.LastWriteTimeUtc.Ticks : 0).Append('\n');
+        }
+        return Fingerprint(builder.ToString());
+    }
+
+    private static async Task<byte[]> RenderSoftwareAsync(
+        RenderSequence sequence, double time, bool reference,
+        CancellationToken cancellation)
+    {
+        var slice = TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(
+            sequence, time, 1d / sequence.FramesPerSecond));
+        var script = Path.Combine(Path.GetTempPath(),
+            "cv-parity-" + Guid.NewGuid().ToString("N") + ".txt");
+        Process? process = null;
+        Task<string>? stderr = null;
+        try
+        {
+            string graph;
+            if (reference)
+            {
+                // Production delivery graph: keep its SDR Rec709 output
+                // conversion intact, including the final yuv420p stage.
+                // FFmpeg converts that final video output to BGRA for a
+                // lossless raw read; no codec artefacts are introduced.
+                var settings = new ExportSettings("parity-reference.mp4",
+                    "libx264", Width, Height, 1000,
+                    OutputColour: VideoColourSpace.Rec709,
+                    SdrPreview: true);
+                graph = TimelineRenderService.BuildFilterGraph(slice, settings,
+                    includeAudio: false);
+            }
+            else
+                graph = TimelinePreviewGraph.VideoFilter(slice);
+            await File.WriteAllTextAsync(script, graph, cancellation);
+
+            process = FfmpegTimelinePreviewPlayer.StartProcess(slice,
+                script, video: true, hardware: false, maxFrames: 1);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellation);
+            timeout.CancelAfter(TimeSpan.FromSeconds(45));
+            using var kill = timeout.Token.Register(() =>
+                FfmpegMediaService.Kill(process));
+            stderr = process.StandardError.ReadToEndAsync();
+            var pixels = new byte[FrameBytes];
+            try
+            {
+                await process.StandardOutput.BaseStream.ReadExactlyAsync(
+                    pixels, timeout.Token);
+            }
+            catch (EndOfStreamException)
+            {
+                throw new InvalidOperationException(reference
+                    ? "Export reference produced an incomplete BGRA frame."
+                    : "Software preview produced an incomplete BGRA frame.");
+            }
+            await process.WaitForExitAsync(timeout.Token);
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException(
+                    (reference ? "Export graph" : "Software preview") +
+                    " failed: " + await stderr);
+            return pixels;
+        }
+        finally
+        {
+            FfmpegMediaService.Kill(process);
+            if (stderr is not null)
+            {
+                try { await stderr; }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            }
+            process?.Dispose();
+            try { File.Delete(script); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private static byte[] CaptureNative(
+        NativeGpuCompositor renderer, GpuCompositePlan plan,
+        double time, CancellationToken cancellation)
+    {
+        var (sourceTimes, uniforms) = plan.Evaluate(time);
+        var started = Stopwatch.StartNew();
+        while (true)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var frame = renderer.Render(sourceTimes, uniforms, 0, out _);
+            if (frame == NativeGpuCompositor.FrameStatus.Presented)
+                return renderer.CaptureFrame(0, Width, Height);
+            if (started.Elapsed > TimeSpan.FromSeconds(5))
+                throw new TimeoutException(
+                    "D3D11VA did not produce a parity sample in five seconds.");
+            Thread.Sleep(20);
+        }
+    }
+
+    internal static async Task<Report> RunAsync(
+        RenderSequence snapshot, IReadOnlyList<MediaAsset> media,
+        double at, int samples, IProgress<string>? progress,
+        CancellationToken cancellation)
+    {
+        if (samples is < 1 or > MaximumSamples)
+            throw new ArgumentOutOfRangeException(nameof(samples));
+        var frames = SelectFrames(snapshot, at, samples);
+        if (frames.Count == 0)
+            throw new InvalidOperationException("No frames remain to validate.");
+
+        var firstTime = SequenceTimecode.SecondsAt(frames[0],
+            snapshot.FrameRate);
+        var firstSlice = TimelinePreviewGraph.ForVideo(
+            TimelinePreviewGraph.Slice(snapshot, firstTime,
+                1d / snapshot.FramesPerSecond));
+        var export = new ExportSettings("parity-reference.mp4",
+            "libx264", Width, Height, 1000,
+            OutputColour: VideoColourSpace.Rec709, SdrPreview: true);
+        var fingerprint = Fingerprint(TimelineRenderService.BuildFilterGraph(
+            firstSlice, export, includeAudio: false));
+        var mediaFingerprint = MediaFingerprint(snapshot);
+        var results = new List<FrameResult>(frames.Count);
+        string? gpuError = null;
+        NativeGpuCompositor? native = null;
+        GpuCompositePlan? plan = null;
+        if (!OperatingSystem.IsWindows() || !NativeGpuDecoder.IsInstalled)
+            gpuError = "The optional native D3D11VA/HLSL module is unavailable.";
+        else
+        {
+            try
+            {
+                plan = GpuCompositePlan.Build(snapshot, media);
+                native = NativeGpuCompositor.Open(plan, Width, Height);
+            }
+            catch (Exception ex) when (
+                ex is NotSupportedException or InvalidOperationException or
+                ArgumentException or DllNotFoundException)
+            {
+                gpuError = ex.Message;
+                native?.Dispose();
+                native = null;
+            }
+        }
+
+        try
+        {
+            foreach (var frame in frames)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                var time = SequenceTimecode.SecondsAt(frame,
+                    snapshot.FrameRate);
+                progress?.Report($"Comparing frame {frame} ({results.Count + 1}/{frames.Count})…");
+                var reference = await RenderSoftwareAsync(
+                    snapshot, time, reference: true, cancellation);
+                var preview = await RenderSoftwareAsync(
+                    snapshot, time, reference: false, cancellation);
+                var softwareDiff = Compare(reference, preview, Limits.Software);
+                Difference? nativeExport = null, nativePreview = null;
+                if (native is not null && plan is not null)
+                {
+                    try
+                    {
+                        var gpuPixels = CaptureNative(native, plan, time,
+                            cancellation);
+                        nativeExport = Compare(reference, gpuPixels, Limits.Native);
+                        nativePreview = Compare(preview, gpuPixels, Limits.Native);
+                    }
+                    catch (OperationCanceledException) { throw; }
+                    catch (Exception ex)
+                    {
+                        gpuError = ex.Message;
+                        native.Dispose();
+                        native = null;
+                    }
+                }
+                results.Add(new FrameResult(frame, time,
+                    softwareDiff, nativeExport, nativePreview));
+            }
+        }
+        finally { native?.Dispose(); }
+
+        var softPass = results.All(r => r.SoftwareVsExport.Passed);
+        var nativeCompared = results.Count > 0 &&
+            results.All(r => r.NativeVsExport is not null);
+        var nativePass = nativeCompared &&
+            results.All(r => r.NativeVsExport!.Passed &&
+                r.NativeVsSoftware!.Passed);
+        var status = !softPass ? "SoftwareMismatch" :
+            nativeCompared ? nativePass ? "Passed" : "NativeMismatch" :
+            gpuError is not null ? "NativeUnavailable" : "Inconclusive";
+        return new Report(status, fingerprint, mediaFingerprint,
+            $"{Width}x{Height} SDR Rec.709 BGRA8 (RGB channels compared)",
+            nativeCompared ? "Compared" : "Unavailable",
+            gpuError, softPass, nativeCompared, nativePass, frames.Count,
+            results,
+            "Export reference is the exact production VIDEO FILTER GRAPH " +
+            "captured before encoding, not a decoded H.264 delivery file. " +
+            "Native comparison is opt-in, uses a separate diagnostic GPU " +
+            "compositor and does not establish HDR or encoded-delivery parity.");
+    }
+
+    internal static string ToJson(Report report) =>
+        JsonSerializer.Serialize(report, new JsonSerializerOptions
+        { WriteIndented = true });
+
+    internal static string Format(Report report)
+    {
+        var lines = new List<string>
+        {
+            "PREVIEW / EXPORT PIXEL FIDELITY",
+            "Status: " + report.Status,
+            "Reference: production FFmpeg export video graph (unencoded)",
+            "Software: FFmpeg preview video graph",
+            "Native GPU: " + report.GpuStatus,
+            "Format: " + report.OutputFormat,
+            "Graph SHA-256: " + report.GraphSha256,
+            "Media fingerprint: " + report.MediaFingerprint,
+            "Thresholds (MAE / P95 / >30 channel delta pixels):",
+            $"  Preview: {Limits.Software.MaxMeanAbsoluteError:0.0} / " +
+                $"{Limits.Software.MaxP95ChannelError:0} / " +
+                $"{Limits.Software.MaxSeverePixelPercent:0.0}%",
+            $"  Native:  {Limits.Native.MaxMeanAbsoluteError:0.0} / " +
+                $"{Limits.Native.MaxP95ChannelError:0} / " +
+                $"{Limits.Native.MaxSeverePixelPercent:0.0}%",
+            "",
+            "Frame    Comparison         MAE     PSNR     P95   Max  Severe   Result",
+            "-------------------------------------------------------------------"
+        };
+        foreach (var f in report.Frames)
+        {
+            void Line(string name, Difference? diff)
+            {
+                if (diff is null) return;
+                lines.Add($"{f.Frame,6}   {name,-17} " +
+                    $"{diff.MeanAbsoluteError,5:0.00} " +
+                    $"{(double.IsInfinity(diff.PsnrDb) ? "  inf" : diff.PsnrDb.ToString("0.0").PadLeft(5)),5} " +
+                    $"{diff.P95ChannelError,6} {diff.MaximumChannelError,5} " +
+                    $"{diff.SeverePixelPercent,6:0.0}% " +
+                    (diff.Passed ? "PASS" : "FAIL"));
+            }
+            Line("Preview/export", f.SoftwareVsExport);
+            Line("GPU/export", f.NativeVsExport);
+            Line("GPU/preview", f.NativeVsSoftware);
+        }
+        if (!string.IsNullOrWhiteSpace(report.GpuError))
+            lines.Add("GPU unavailable: " + report.GpuError);
+        if (report.Warning is { } note)
+            lines.Add("\nScope: " + note);
+        return string.Join(Environment.NewLine, lines);
+    }
+}
