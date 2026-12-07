@@ -467,7 +467,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
                                         : .25 * Math.Min(seconds, 60) +
                                           .75 * _estimatedTileRenderSeconds;
                         RendererProfiler.Observe(
-                            "FFV1 cache completed tile seconds", seconds);
+                            "FFV1 cache completed tile wall ms",
+                            seconds * 1000);
                     }
                 }
                 catch (OperationCanceledException) { }
