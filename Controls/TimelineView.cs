@@ -60,6 +60,12 @@ public partial class TimelineView : Control
     private readonly IPen _effectDropPen;
     private double _viewportLeft;
     private double _viewportWidth = 1200;
+    private double _viewportTop;
+    private double _viewportHeight = double.PositiveInfinity;
+    private readonly Dictionary<(string, double, IBrush), FormattedText> _labels = new();
+    private readonly Typeface _labelTypeface = new("Inter");
+    private const int MaxLabels = 2048;
+    private TimelineClipIndex ClipIndex => TimelineClipIndex.For(Project!);
     private const double TrimHandlePixels = 10;
     private enum Gesture
     {
@@ -149,8 +155,7 @@ public partial class TimelineView : Control
                 point.Y < RulerHeight ||
                 point.Y >= RulerHeight + TrackCount * TrackHeight) return;
             var track = (int)((point.Y - RulerHeight) / TrackHeight);
-            var clip = Project.Clips.LastOrDefault(c => c.TrackIndex == track &&
-                point.X >= XAt(c.Start) && point.X <= XAt(c.Start + c.Duration));
+            var clip = ClipIndex.Hit(track, TimeAt(point.X));
             if (clip is { SourceSequenceId: { Length: > 0 } sourceId })
             {
                 // Open the corresponding source frame, not merely the
@@ -168,14 +173,21 @@ public partial class TimelineView : Control
     private double XAt(double seconds) => HeaderWidth + seconds * Pps;
     public double XForTime(double seconds) => XAt(seconds);
 
-    public void SetViewport(double horizontalOffset, double viewportWidth)
+    public void SetViewport(double horizontalOffset, double viewportWidth,
+        double verticalOffset = 0, double viewportHeight = double.PositiveInfinity)
     {
         var left = Math.Max(0, horizontalOffset);
         var width = viewportWidth > 1 ? viewportWidth : 1200;
+        var top = Math.Max(0, verticalOffset);
+        var height = viewportHeight > 1 ? viewportHeight : double.PositiveInfinity;
         if (Math.Abs(left - _viewportLeft) < .5 &&
-            Math.Abs(width - _viewportWidth) < .5) return;
+            Math.Abs(width - _viewportWidth) < .5 &&
+            Math.Abs(top - _viewportTop) < .5 &&
+            (height == _viewportHeight || Math.Abs(height - _viewportHeight) < .5)) return;
         _viewportLeft = left;
         _viewportWidth = width;
+        _viewportTop = top;
+        _viewportHeight = height;
         InvalidateVisual();
     }
 
@@ -203,7 +215,11 @@ public partial class TimelineView : Control
         var viewRight = Math.Min(Bounds.Width, _viewportLeft + _viewportWidth + 100);
         DrawRuler(context, viewLeft, viewRight);
 
-        for (var i = 0; i < TrackCount; i++)
+        var firstTrack = Math.Clamp((int)Math.Floor((_viewportTop - RulerHeight) / TrackHeight), 0, TrackCount);
+        var lastTrack = double.IsFinite(_viewportHeight)
+            ? Math.Clamp((int)Math.Ceiling((_viewportTop + _viewportHeight - RulerHeight) / TrackHeight), firstTrack, TrackCount)
+            : TrackCount;
+        for (var i = firstTrack; i < lastTrack; i++)
         {
             var y = RulerHeight + i * TrackHeight;
             context.FillRectangle(i % 2 == 0 ? _evenTrack : _bg, new Rect(0, y, Bounds.Width, TrackHeight));
@@ -232,11 +248,13 @@ public partial class TimelineView : Control
 
         using (context.PushClip(new Rect(HeaderWidth, RulerHeight, Math.Max(0, Bounds.Width - HeaderWidth), TrackHeight * TrackCount)))
         {
-            // One lookup table per redraw, instead of searching the media list for every clip.
-            var mediaById = new Dictionary<string, MediaAsset>(StringComparer.Ordinal);
-            foreach (var media in Project.Media) mediaById.TryAdd(media.Id, media);
-            var syncOffsets = ProfessionalTrimEditing.SyncOffsets(Project);
-            foreach (var clip in Project.Clips)
+            // Query only the visible tracks and time interval; keep collection paint order.
+            var mediaById = TimelineMediaLookup.For(Project.Media);
+            var visible = new List<TimelineClip>();
+            for (var track = firstTrack; track < lastTrack; track++)
+                visible.AddRange(ClipIndex.Visible(TimeAt(viewLeft), TimeAt(viewRight), track));
+            // Different tracks do not overlap vertically, so only within-track order matters.
+            foreach (var clip in visible)
             {
                 var x = XAt(clip.Start);
                 var endX = XAt(clip.Start + clip.Duration);
@@ -356,7 +374,8 @@ public partial class TimelineView : Control
                                 clip.TimeRemap.SpeedAt(0).ToString("0.#") + "×")
                         : "";
                     var title = label.Length > 24 ? label[..21] + "…" : label;
-                    var syncTag = syncOffsets.TryGetValue(clip.Id, out var offset) ? $"  [{offset:+#;-#}f]" : "";
+                    var offset = ClipIndex.SyncOffset(clip, Project.FrameRate);
+                    var syncTag = offset != 0 ? $"  [{offset:+#;-#}f]" : "";
                     Label(context, title + speedTag + syncTag, x + 8, y + 6, 11,
                         syncTag.Length > 0 ? Brushes.Orange : Brushes.White);
                     if (asset is { IsMissing: true })
@@ -645,10 +664,16 @@ public partial class TimelineView : Control
         }
     }
 
-    private static void Label(DrawingContext dc, string s, double x, double y, double size, IBrush color)
+    private void Label(DrawingContext dc, string s, double x, double y, double size, IBrush color)
     {
-        var text = new FormattedText(s, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
-            new Typeface("Inter"), size, color);
+        var key = (s, size, color);
+        if (!_labels.TryGetValue(key, out var text))
+        {
+            if (_labels.Count >= MaxLabels) _labels.Clear();
+            text = new FormattedText(s, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+                _labelTypeface, size, color);
+            _labels.Add(key, text);
+        }
         dc.DrawText(text, new Point(x, y));
     }
 
@@ -721,9 +746,7 @@ public partial class TimelineView : Control
 
         var track = (int)((pointer.Y - RulerHeight) / TrackHeight);
         if (Project.LockedTracks[track]) return null;
-        var clip = Project.Clips.LastOrDefault(c =>
-            c.TrackIndex == track && pointer.X >= XAt(c.Start) &&
-            pointer.X <= XAt(c.Start + c.Duration));
+        var clip = ClipIndex.Hit(track, TimeAt(pointer.X));
         if (clip is null || !effect.CanApply(clip)) return null;
         return (effect, clip, TimeAt(pointer.X));
     }
@@ -965,8 +988,7 @@ public partial class TimelineView : Control
             point.Y < RulerHeight + TrackCount * TrackHeight)
         {
             var track = (int)((point.Y - RulerHeight) / TrackHeight);
-            _activeClip = Project.Clips.LastOrDefault(c => c.TrackIndex == track &&
-                point.X >= XAt(c.Start) && point.X <= XAt(c.Start + c.Duration));
+            _activeClip = ClipIndex.Hit(track, TimeAt(point.X));
         }
 
         if (_activeClip is { } clip)
@@ -1050,8 +1072,7 @@ public partial class TimelineView : Control
             ? (int)((position.Y - RulerHeight) / TrackHeight) : -1;
         TimelineClip? clip = null;
         if (row >= 0 && position.X >= HeaderWidth)
-            clip = Project.Clips.LastOrDefault(c => c.TrackIndex == row &&
-                position.X >= XAt(c.Start) && position.X <= XAt(c.Start + c.Duration));
+            clip = ClipIndex.Hit(row, TimeAt(position.X));
         var menu = new ContextMenu();
         var actions = new List<MenuItem>();
         void Add(string label, string command, bool enabled = true)
@@ -1148,11 +1169,13 @@ public partial class TimelineView : Control
     {
         if (Project is null) return;
         var candidate = TimeAt(x);
-        var snapped = TimelineEditing.Snap(Project, candidate,
-            Array.Empty<string>(), Pps, enabled:
-                SnappingEnabled && (modifiers & KeyModifiers.Shift) == 0,
+        var enabled = SnappingEnabled && (modifiers & KeyModifiers.Shift) == 0;
+        var snapped = TimelineEditing.SnapDetailed(Project, candidate,
+            Array.Empty<string>(), Pps, enabled: enabled,
             includePlayhead: false, snapClips: SnapToClipEdges,
-            snapMarkers: SnapToMarkers, thresholdPixels: SnapStrengthPixels);
+            snapMarkers: SnapToMarkers, thresholdPixels: SnapStrengthPixels,
+            snapBeats: SnapToBeats, clipCandidates: enabled && SnapToClipEdges
+                ? ClipIndex.NearEdges(candidate, null, SnapThreshold) : null).Time;
         Project.PlayheadSeconds = TimelineEditing.Quantize(Project, snapped);
         PlayheadChanged?.Invoke();
         ShowPlayhead();
@@ -1402,6 +1425,7 @@ public partial class TimelineView : Control
         _snapGuideTime = null;
         _snapGuideLabel = "";
         _editChanged = false;
+        if (changed && Project is not null) ClipIndex.CommitEdits();
         if (changed) ClipMoved?.Invoke();
         // Even an unmodified click closes the gesture transaction opened
         // on PointerPressed; history ignores identical before/after states.
