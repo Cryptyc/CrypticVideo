@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using Avalonia;
@@ -7,6 +9,7 @@ using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
+using Avalonia.Threading;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
@@ -31,6 +34,11 @@ internal sealed class SourceRecordWindow : Window
     private readonly TextBox _recordOut = new() { Watermark = "record out" };
     private readonly WriteableBitmap _frame;
     private CancellationTokenSource? _decode;
+    private ScrubDecoderSession? _sourceScrub;
+    private string? _sourceScrubPath;
+    private readonly Dictionary<int, (byte[] Pixels, long Access)> _sourceFrames = new();
+    private long _sourceAccess;
+    private const int MaximumSourceStills = 12; // About 24 MiB of BGRA.
     private readonly System.Threading.SemaphoreSlim _decodeGate = new(1, 1);
     private bool _updating;
     private bool _closing;
@@ -174,7 +182,10 @@ internal sealed class SourceRecordWindow : Window
         Content = new ScrollViewer { Content = root };
         Closing += (_, _) =>
         {
-            _closing = true; _decode?.Cancel();
+            _closing = true;
+            _sourceScrub?.Complete();
+            _decode?.Cancel();
+            _sourceFrames.Clear();
             _frame.Dispose();
         };
         Refresh(initial);
@@ -222,15 +233,105 @@ internal sealed class SourceRecordWindow : Window
         var media = _source.SelectedItem as MediaAsset;
         _time.Text = media is null ? "Select a source" :
             $"{media.Name}   {Format(_seek.Value)} / {Format(media.DurationSeconds)}";
+        if (media is null || !media.HasVideo)
+        {
+            _sourceScrub?.Complete();
+            _decode?.Cancel();
+            return;
+        }
+
+        // StartVideo's established Source/Record preview cadence is 30 FPS.
+        // This is a monitoring frame key; source In/Out retain the exact
+        // user-entered source time and are NOT quantized to the viewer.
+        var target = (int)Math.Clamp(
+            Math.Round(_seek.Value * FfmpegMediaService.PreviewFps),
+            0, int.MaxValue);
+        var path = media.FilePath;
+        if (!string.Equals(path, _sourceScrubPath,
+            StringComparison.OrdinalIgnoreCase))
+        {
+            _sourceScrub?.Complete();
+            _decode?.Cancel();
+            _sourceFrames.Clear();
+            _sourceAccess = 0;
+            _sourceScrubPath = path;
+        }
+
+        // A static-image source never benefits from a persistent video
+        // pipe. Retain the established exact single-frame decoder.
+        if (GraphicOverlayService.IsImageFile(path))
+        {
+            _sourceScrub?.Complete();
+            _decode?.Cancel();
+            var stillCancel = new CancellationTokenSource();
+            _decode = stillCancel;
+            _ = ShowStaticFrameAsync(path, _seek.Value, stillCancel);
+            return;
+        }
+
+        if (_sourceFrames.TryGetValue(target, out var cached))
+        {
+            _sourceFrames[target] = (cached.Pixels, ++_sourceAccess);
+            if (_sourceScrub?.RetargetCached(target) != true)
+            {
+                _sourceScrub?.Complete();
+                _decode?.Cancel();
+            }
+            PresentSourcePixels(cached.Pixels);
+            return;
+        }
+
+        if (_decode is { IsCancellationRequested: false } &&
+            _sourceScrub?.TryRetarget(target) == true)
+        {
+            RendererProfiler.Observe("Source monitor decoder reused", 1);
+            return;
+        }
+
+        _sourceScrub?.Complete();
         _decode?.Cancel();
-        if (media is null || !media.HasVideo) return;
+        var finalFrame = (int)Math.Clamp(
+            Math.Ceiling(media.DurationSeconds * FfmpegMediaService.PreviewFps) - 1,
+            target, int.MaxValue);
+        var window = ScrubDecoderSession.Plan(target, -1, finalFrame,
+            24, AdaptivePreviewPolicy.HighMemoryPressure());
+        var session = new ScrubDecoderSession(window, target);
         var cancel = new CancellationTokenSource();
+        _sourceScrub = session;
         _decode = cancel;
-        _ = ShowFrameAsync(media.FilePath, _seek.Value, cancel.Token);
+        // FFmpeg process startup, pipe reads and backpressure run away
+        // from Avalonia's input dispatcher during continuous slider drags.
+        // Always run the async body's finally even when cancellation wins
+        // before the thread-pool dispatcher begins execution.
+        _ = Task.Run(() => StreamSourceFramesAsync(path, session, cancel));
     }
 
-    private async Task ShowFrameAsync(string path, double seconds, CancellationToken token)
+    private void PresentSourcePixels(byte[] pixels)
     {
+        if (_closing || pixels.Length < FfmpegMediaService.FrameByteCount)
+            return;
+        using var locked = _frame.Lock();
+        var rowWidth = FfmpegMediaService.PreviewWidth * 4;
+        for (var y = 0; y < FfmpegMediaService.PreviewHeight; y++)
+            Marshal.Copy(pixels, y * rowWidth,
+                IntPtr.Add(locked.Address, y * locked.RowBytes), rowWidth);
+        _image.InvalidateVisual();
+    }
+
+    private void CacheSourceFrame(int frame, byte[] pixels)
+    {
+        _sourceFrames[frame] = (pixels, ++_sourceAccess);
+        while (_sourceFrames.Count > MaximumSourceStills)
+        {
+            var oldest = _sourceFrames.MinBy(entry => entry.Value.Access);
+            _sourceFrames.Remove(oldest.Key);
+        }
+    }
+
+    private async Task ShowStaticFrameAsync(string path, double seconds,
+        CancellationTokenSource cancel)
+    {
+        var token = cancel.Token;
         try
         {
             await Task.Delay(65, token);
@@ -239,21 +340,122 @@ internal sealed class SourceRecordWindow : Window
             {
                 var pixels = await FfmpegMediaService.DecodeStillAsync(path,
                     seconds, token);
-                token.ThrowIfCancellationRequested();
-                if (_closing || pixels is null) return;
-                using var locked = _frame.Lock();
-                var rowWidth = FfmpegMediaService.PreviewWidth * 4;
-                for (var y = 0; y < FfmpegMediaService.PreviewHeight; y++)
-                    Marshal.Copy(pixels, y * rowWidth,
-                        IntPtr.Add(locked.Address, y * locked.RowBytes), rowWidth);
-                _image.InvalidateVisual();
+                if (!_closing && !token.IsCancellationRequested &&
+                    ReferenceEquals(_decode, cancel) && pixels is not null)
+                    PresentSourcePixels(pixels);
             }
             finally { _decodeGate.Release(); }
         }
         catch (OperationCanceledException) { }
         catch (Exception ex)
         {
-            if (!_closing) _feedback.Text = "Source preview: " + ex.Message;
+            if (!_closing && !token.IsCancellationRequested)
+                _feedback.Text = "Source preview: " + ex.Message;
+        }
+        finally
+        {
+            if (ReferenceEquals(_decode, cancel)) _decode = null;
+            cancel.Dispose();
+        }
+    }
+
+    private async Task StreamSourceFramesAsync(string path,
+        ScrubDecoderSession session, CancellationTokenSource cancel)
+    {
+        var token = cancel.Token;
+        Process? process = null;
+        Task<string>? errors = null;
+        try
+        {
+            await Task.Delay(35, token);
+            await _decodeGate.WaitAsync(token);
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                var count = session.LastFrame - session.FirstFrame + 1;
+                var start = session.FirstFrame /
+                    (double)FfmpegMediaService.PreviewFps;
+                process = FfmpegMediaService.StartVideo(path, start,
+                    count / (double)FfmpegMediaService.PreviewFps,
+                    singleFrame: false);
+                using var interrupt = token.Register(() =>
+                    FfmpegMediaService.Kill(process));
+                errors = ChildProcess.ReadTailAsync(process.StandardError,
+                    ChildProcess.ErrorTailChars);
+                for (var index = 0; index < count; index++)
+                {
+                    if (!await session.BeforeReadAsync(index, token))
+                        break;
+                    var retain = session.ShouldRetain(index);
+                    var pixels = retain
+                        ? new byte[FfmpegMediaService.FrameByteCount]
+                        : ArrayPool<byte>.Shared.Rent(FfmpegMediaService.FrameByteCount);
+                    try
+                    {
+                        try
+                        {
+                            await ScrubProcessWatchdog.ReadFrameAsync(process,
+                                pixels.AsMemory(0, FfmpegMediaService.FrameByteCount),
+                                token);
+                        }
+                        catch (EndOfStreamException) { break; }
+                        if (!session.ShouldRetain(index)) continue;
+                        var sourceFrame = session.FirstFrame + index;
+                        // Always copy a pooled buffer before the asynchronous
+                        // UI callback can outlive the owning read operation.
+                        var stable = retain ? pixels :
+                            pixels.AsSpan(0, FfmpegMediaService.FrameByteCount).ToArray();
+                        await Dispatcher.UIThread.InvokeAsync(() =>
+                        {
+                            if (_closing || token.IsCancellationRequested ||
+                                !ReferenceEquals(_decode, cancel) ||
+                                !string.Equals(_sourceScrubPath, path,
+                                    StringComparison.OrdinalIgnoreCase))
+                                return;
+                            CacheSourceFrame(sourceFrame, stable);
+                            var wanted = (int)Math.Round(
+                                _seek.Value * FfmpegMediaService.PreviewFps);
+                            if (wanted == sourceFrame)
+                            {
+                                PresentSourcePixels(stable);
+                                session.MarkPresented(sourceFrame);
+                            }
+                        }).GetTask();
+                    }
+                    finally
+                    {
+                        if (!retain) ArrayPool<byte>.Shared.Return(pixels);
+                    }
+                }
+            }
+            finally { _decodeGate.Release(); }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            if (!_closing && !token.IsCancellationRequested)
+                Dispatcher.UIThread.Post(() =>
+                    _feedback.Text = "Source scrub preview: " + ex.Message);
+        }
+        finally
+        {
+            session.Complete();
+            FfmpegMediaService.Kill(process);
+            if (errors is not null)
+            {
+                try { await errors; } catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            }
+            process?.Dispose();
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (ReferenceEquals(_decode, cancel))
+                {
+                    _decode = null;
+                    _sourceScrub = null;
+                }
+                cancel.Dispose();
+            });
         }
     }
 

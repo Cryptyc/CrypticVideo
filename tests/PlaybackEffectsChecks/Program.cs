@@ -1,3 +1,6 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text.Json;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
@@ -30,6 +33,132 @@ void Expect(bool condition, string message)
 void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
+
+Check("scrub decoder windows are bounded, rational and direction-aware", () =>
+{
+    var forward = ScrubDecoderSession.Plan(100, 99, 999, 24, false);
+    Expect(forward.FirstFrame == 100 &&
+        forward.FrameCount <= ScrubDecoderSession.MaximumFrames,
+        "forward scrub did not start at requested frame or exceeded bound");
+    var backward = ScrubDecoderSession.Plan(100, 105, 999, 24, false);
+    Expect(backward.FirstFrame == 100 &&
+        backward.LastFrame >= 100 &&
+        ScrubDecoderSession.ReversePrefetchStart(100, 105) == 92,
+        "reverse scrub decoded lookbehind before the target or lost background policy");
+    var memory = ScrubDecoderSession.Plan(200, 199, 999, 40, true);
+    Expect(memory.FrameCount <= 36, "memory pressure did not shrink decoder window");
+    var ending = ScrubDecoderSession.Plan(998, 990, 999, 24, false);
+    Expect(ending.LastFrame == 999, "decoder window crossed source end");
+    var beginning = ScrubDecoderSession.Plan(0, 1, 999, 24, false);
+    Expect(beginning.FirstFrame == 0, "reverse window sought negative time");
+});
+
+Check("scrub decoder retains latest target and pauses stdout read until retarget", () =>
+{
+    var scrub = new ScrubDecoderSession(
+        new ScrubDecoderSession.Window(100, 65), 100);
+    Expect(scrub.TryRetarget(102),
+        "a pending forward frame did not reuse the active FFmpeg session");
+    Expect(scrub.BeforeReadAsync(0, CancellationToken.None)
+        .GetAwaiter().GetResult(), "initial request was blocked");
+    Expect(scrub.ShouldRetain(2), "requested frame was not retained");
+    Expect(!scrub.ShouldRetain(45),
+        "frames far beyond current target were retained");
+    var pending = scrub.BeforeReadAsync(25, CancellationToken.None);
+    Expect(!pending.IsCompleted,
+        "decoder read ran beyond lookahead instead of backpressuring");
+    Expect(scrub.TryRetarget(130),
+        "forward scrub within live session unexpectedly requested restart");
+    Expect(pending.WaitAsync(TimeSpan.FromSeconds(2))
+        .GetAwaiter().GetResult(), "decoder did not resume after latest target");
+    Expect(scrub.Snapshot().Target == 130 &&
+        scrub.ShouldRetain(30) && !scrub.ShouldRetain(5),
+        "retarget did not skip obsolete frames");
+    Expect(!scrub.TryRetarget(110),
+        "decoder incorrectly promised to reread an already consumed frame");
+    Expect(scrub.RetargetCached(110) &&
+        scrub.Snapshot().Target == 110 &&
+        scrub.TryRetarget(145),
+        "cached reverse scrub destroyed a still-usable forward decoder");
+    Expect(!scrub.TryRetarget(160),
+        "distant mouse jump was decoded sequentially instead of seeking");
+    Expect(!scrub.TryRetarget(170),
+        "decoder reused a process beyond its bounded output window");
+    scrub.Complete();
+    Expect(!scrub.TryRetarget(131) &&
+        !scrub.BeforeReadAsync(31, CancellationToken.None)
+            .GetAwaiter().GetResult(),
+        "completed session kept a read waiter alive");
+});
+
+Check("idle scrub decoder exits, and native stale epochs never flash old stills", () =>
+{
+    var session = new ScrubDecoderSession(
+        new ScrubDecoderSession.Window(0, 30), 0);
+    var at = session.BeforeReadAsync(20, CancellationToken.None);
+    Expect(!at.IsCompleted, "idle decode did not stop at lookahead boundary");
+    Expect(!at.WaitAsync(TimeSpan.FromSeconds(3))
+        .GetAwaiter().GetResult(),
+        "unrequested FFmpeg decoder failed to release its output pipe");
+    Expect(session.Snapshot().Finished &&
+        !session.TryRetarget(21),
+        "expired decoder was reused after its lifetime ended");
+    Expect(ScrubDecoderSession.IsSupersededNativeFrame(2, 3) &&
+        !ScrubDecoderSession.IsSupersededNativeFrame(4, 4),
+        "native frame discard ignored a later seek or rejected a current frame");
+});
+
+Check("refiner receives immediate event when first low-res target appears", () =>
+{
+    var session = new ScrubDecoderSession(
+        new ScrubDecoderSession.Window(200, 32), 200);
+    session.RequestRefinerYield(200);
+    Expect(!session.Snapshot().Finished,
+        "refiner prematurely stopped decoder before first low-res presentation");
+    session.MarkPresented(199);
+    Expect(!session.Snapshot().Finished,
+        "refiner released decoder on the wrong frame");
+    session.MarkPresented(200);
+    Expect(session.Snapshot().Finished,
+        "refiner did not release decoder immediately after exact first still");
+    var earlier = new ScrubDecoderSession(
+        new ScrubDecoderSession.Window(200, 32), 200);
+    earlier.MarkPresented(200);
+    earlier.RequestRefinerYield(200);
+    Expect(earlier.Snapshot().Finished,
+        "refiner missed presentation that happened just before registration");
+    Expect(ScrubDecoderSession.ReversePrefetchStart(200, 199) == 200 &&
+        ScrubDecoderSession.ReversePrefetchStart(0, 1) == 0,
+        "background lookbehind incorrectly runs for forward/frame-zero seeks");
+});
+
+Check("FFV1 cache boundary math preserves absolute frame identity", () =>
+{
+    foreach (var rate in new[] { SequenceFrameRate.Fps24,
+                 SequenceFrameRate.Fps29_97, SequenceFrameRate.Fps30,
+                 SequenceFrameRate.Fps59_94, SequenceFrameRate.Fps60 })
+    {
+        const long start = 171;
+        var roundTrip = SequenceTimecode.FrameAt(
+            SequenceTimecode.SecondsAt(start, rate), rate);
+        Expect(roundTrip == start, "fractional frame rate drift at FFV1 boundary");
+        var chunks = new List<(long Start, int Count)>();
+        var current = start;
+        var remaining = 42;
+        while (remaining > 0)
+        {
+            var tileEnd = ((current / BackgroundPreviewCache.SegmentFrames) + 1) *
+                BackgroundPreviewCache.SegmentFrames;
+            var count = (int)Math.Min(remaining, tileEnd - current);
+            chunks.Add((current, count));
+            current += count;
+            remaining -= count;
+        }
+        Expect(chunks.Count == 2 && chunks[0] == (171, 9) &&
+            chunks[1] == (180, 33) && current == 213,
+            "segment streaming skips/duplicates a cached scrub frame");
+    }
+});
 
 Check("parity measurements detect pixel errors and produce finite JSON", () =>
 {
@@ -1303,3 +1432,281 @@ if (args.Length > 0 && args[0] == "--fidelity-matrix")
     if (errors > 0) Environment.ExitCode = 1;
 }
 
+
+// Optional real FFmpeg process smoke: verify that one still decoder can
+// deliver two distinct seek targets after a pause/wake, and that it exits
+// without waiting for every frame in the bounded output window.
+// Usage: --scrub-smoke <ten-second-h264-or-compatible-source.mp4>
+if (args.Length > 0 && args[0] == "--scrub-smoke")
+{
+    if (args.Length != 2 || !File.Exists(args[1]))
+    {
+        Console.Error.WriteLine("Usage: --scrub-smoke <source-video.mp4>");
+        Environment.ExitCode = 2;
+        return;
+    }
+    var file = Path.GetFullPath(args[1]);
+    var clip = new RenderClip("scrub-test", file, 0, 0, 4, 0,
+        new ClipEffects(), false, false, "",
+        Array.Empty<ClipKeyframe>(), VideoTransitionKind.None,
+        0, 0, AudioTransitionKind.None, 0, 0);
+    var sequence = new RenderSequence(new[] { clip }, 4,
+        SequenceSettings.Default);
+    var window = ScrubDecoderSession.Plan(5, 4, 119, 28, false);
+    var session = new ScrubDecoderSession(window, 5);
+    var initial = new TaskCompletionSource<bool>(
+        TaskCreationOptions.RunContinuationsAsynchronously);
+    var advanced = new TaskCompletionSource<bool>(
+        TaskCreationOptions.RunContinuationsAsynchronously);
+    byte[]? frameFive = null;
+    byte[]? frameTwentyFive = null;
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+    var read = FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(sequence,
+        SequenceTimecode.SecondsAt(window.FirstFrame, sequence.FrameRate),
+        window.FrameCount, PreviewDecodeMode.Software,
+        (index, pixels) =>
+        {
+            var frame = window.FirstFrame + index;
+            if (pixels.Length != FfmpegMediaService.FrameByteCount)
+                throw new InvalidOperationException(
+                    "Scrub FFmpeg output is not one complete BGRA still.");
+            if (frame == 5)
+            {
+                frameFive = pixels;
+                initial.TrySetResult(true);
+            }
+            if (frame == 25)
+            {
+                frameTwentyFive = pixels;
+                advanced.TrySetResult(true);
+            }
+            return Task.CompletedTask;
+        }, deadline.Token, cache: null,
+        resolution: PreviewResolutionMode.Performance,
+        beforeRead: session.BeforeReadAsync,
+        shouldRetain: session.ShouldRetain);
+    try
+    {
+        await initial.Task.WaitAsync(TimeSpan.FromSeconds(20),
+            deadline.Token);
+        if (!session.TryRetarget(25))
+            throw new InvalidOperationException(
+                "Decoder could not retarget another seek within its open output window.");
+        await advanced.Task.WaitAsync(TimeSpan.FromSeconds(20),
+            deadline.Token);
+        session.Complete();
+        await read.WaitAsync(TimeSpan.FromSeconds(10), deadline.Token);
+        if (frameFive is null || frameTwentyFive is null ||
+            SHA256.HashData(frameFive).SequenceEqual(
+                SHA256.HashData(frameTwentyFive)))
+            throw new InvalidOperationException(
+                "The scrub stream returned identical pixels at distinct moving-source times.");
+
+        // Independently seek frame 25 using the established one-frame
+        // production preview. Verify actual image identity rather than
+        // only callback indices and raw byte counts.
+        var independent = await FfmpegTimelinePreviewPlayer.DecodeStillAsync(
+            sequence, SequenceTimecode.SecondsAt(25, sequence.FrameRate),
+            PreviewDecodeMode.Software, deadline.Token);
+        if (independent is null ||
+            independent.Length != frameTwentyFive.Length)
+            throw new InvalidOperationException(
+                "Independent direct-seek frame was incomplete.");
+        long rgbDifference = 0;
+        for (var i = 0; i < independent.Length; i += 4)
+            rgbDifference += Math.Abs(independent[i] - frameTwentyFive[i]) +
+                Math.Abs(independent[i + 1] - frameTwentyFive[i + 1]) +
+                Math.Abs(independent[i + 2] - frameTwentyFive[i + 2]);
+        var mae = rgbDifference / (double)(independent.Length / 4 * 3);
+        if (mae > 10)
+            throw new InvalidOperationException(
+                $"Retargeted frame differs from independent seek (RGB MAE={mae:0.##}).");
+        Console.WriteLine("PASS real FFmpeg scrub: distinct moving pixels, " +
+            "independent frame-25 comparison MAE=" + mae.ToString("0.##") +
+            "; one decoder invocation paused, resumed and exited cleanly.");
+    }
+    catch (Exception ex)
+    {
+        session.Complete();
+        deadline.Cancel();
+        try { await read; } catch (Exception) { /* Original failure is reported below. */ }
+        Console.Error.WriteLine("FAIL real FFmpeg decoder reuse: " + ex);
+        Environment.ExitCode = 1;
+    }
+}
+
+// Opt-in measurable before/after scrub benchmark, rather than a synthetic
+// timer or an invented FPS gain. Each baseline seek opens FFmpeg once;
+// the reuse path requests three frames from a single decoder session.
+// Include 24/29.97/30/59.94/60 fps, multi-layer compositing and a window
+// crossing the 180-frame lossless render-cache tile geometry.
+// Usage: --scrub-bench <source.mp4> <report.json>
+if (args.Length > 0 && args[0] == "--scrub-bench")
+{
+    if (args.Length != 3 || !File.Exists(args[1]))
+    {
+        Console.Error.WriteLine("Usage: --scrub-bench <source.mp4> <report.json>");
+        Environment.ExitCode = 2;
+        return;
+    }
+
+    var file = Path.GetFullPath(args[1]);
+    var rates = new[] { SequenceFrameRate.Fps24,
+        SequenceFrameRate.Fps29_97, SequenceFrameRate.Fps30,
+        SequenceFrameRate.Fps59_94, SequenceFrameRate.Fps60 };
+    var observations = new List<object>();
+    var failures = 0;
+    using var budget = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+    foreach (var rate in rates)
+    {
+        foreach (var multiLayer in new[] { false, true })
+        {
+            var name = rate.Ffmpeg + (multiLayer ? " 2-layer" : " 1-layer");
+            try
+            {
+                // 171,183,195 deliberately straddle the original 180-frame
+                // FFV1 segment boundary even at fractional frame rates.
+                const int start = 171;
+                var targets = new[] { start, start + 12, start + 24 };
+                var clipA = new RenderClip("benchmark-A", file, 2, 0, 9, 0,
+                    new ClipEffects(), false, false, "",
+                    Array.Empty<ClipKeyframe>(), VideoTransitionKind.None,
+                    0, 0, AudioTransitionKind.None, 0, 0);
+                var clips = multiLayer
+                    ? new[]
+                    {
+                        clipA,
+                        clipA with
+                        {
+                            Name = "benchmark-B", TrackIndex = 1,
+                            Effects = new ClipEffects(
+                                Opacity: .55, RotationDegrees: 8,
+                                Zoom: 1.08)
+                        }
+                    }
+                    : new[] { clipA };
+                var sequence = new RenderSequence(clips, 9,
+                    SequenceSettings.Default with { FrameRate = rate },
+                    Tracks: TimelineTrack.Defaults());
+
+                // Three independent baseline launches, no reused decoder.
+                var baseline = new Dictionary<int, byte[]>();
+                var baselineAllocated = GC.GetTotalAllocatedBytes();
+                var baselineTimer = Stopwatch.StartNew();
+                foreach (var target in targets)
+                {
+                    var image = await FfmpegTimelinePreviewPlayer.DecodeStillAsync(
+                        sequence, SequenceTimecode.SecondsAt(target, rate),
+                        PreviewDecodeMode.Software, budget.Token);
+                    if (image is null) throw new InvalidOperationException(
+                        "Baseline FFmpeg still returned no pixels.");
+                    baseline.Add(target, image);
+                }
+                baselineTimer.Stop();
+                baselineAllocated = GC.GetTotalAllocatedBytes() - baselineAllocated;
+
+                var session = new ScrubDecoderSession(
+                    new ScrubDecoderSession.Window(start, 40), start);
+                var reused = new Dictionary<int, byte[]>();
+                var allocated = GC.GetTotalAllocatedBytes();
+                var timer = Stopwatch.StartNew();
+                try
+                {
+                    await FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(
+                        sequence, SequenceTimecode.SecondsAt(start, rate),
+                        40, PreviewDecodeMode.Software,
+                        (index, pixels) =>
+                        {
+                            var frame = start + index;
+                            var ordinal = Array.IndexOf(targets, frame);
+                            if (ordinal >= 0)
+                            {
+                                reused[frame] = pixels;
+                                if (ordinal + 1 < targets.Length &&
+                                    !session.TryRetarget(targets[ordinal + 1]))
+                                    throw new InvalidOperationException(
+                                        "Session unexpectedly reopened inside a 24-frame jump.");
+                            }
+                            return Task.CompletedTask;
+                        }, budget.Token, cache: null,
+                        resolution: PreviewResolutionMode.Balanced,
+                        beforeRead: session.BeforeReadAsync,
+                        shouldRetain: session.ShouldRetain);
+                }
+                finally { session.Complete(); timer.Stop(); }
+                allocated = GC.GetTotalAllocatedBytes() - allocated;
+                double highestMae = 0;
+                foreach (var target in targets)
+                {
+                    if (!reused.TryGetValue(target, out var pixels))
+                        throw new InvalidOperationException(
+                            "Reused decoder missed frame " + target);
+                    var truth = baseline[target];
+                    long absolute = 0;
+                    for (var i = 0; i < truth.Length; i += 4)
+                        absolute += Math.Abs(truth[i] - pixels[i]) +
+                            Math.Abs(truth[i + 1] - pixels[i + 1]) +
+                            Math.Abs(truth[i + 2] - pixels[i + 2]);
+                    highestMae = Math.Max(highestMae,
+                        absolute / (double)(truth.Length / 4 * 3));
+                }
+
+                // A rate-specific result includes actual wall-time, managed
+                // allocations and observed pixel delta. These are *measurements*
+                // on the reviewer's hardware, not presumed improvement.
+                observations.Add(new
+                {
+                    Rate = rate.Ffmpeg,
+                    Scenario = multiLayer ? "stacked-two-layer" : "single-layer",
+                    StartFrame = start,
+                    CrossesFfv1TileFrame = 180,
+                    RequestedFrames = targets,
+                    BaselineProcessStarts = targets.Length,
+                    ReuseProcessStarts = 1,
+                    BaselineMilliseconds = baselineTimer.Elapsed.TotalMilliseconds,
+                    ReuseMilliseconds = timer.Elapsed.TotalMilliseconds,
+                    BaselineManagedAllocatedBytes = baselineAllocated,
+                    ReuseManagedAllocatedBytes = allocated,
+                    HighestRgbMae = highestMae,
+                    Passed = highestMae <= 10
+                });
+                if (highestMae > 10)
+                    throw new InvalidOperationException(
+                        "Reused decoder produced different pixels (MAE " +
+                        highestMae.ToString("0.##") + ").");
+                Console.WriteLine("BENCH " + name +
+                    ": separate=" + baselineTimer.Elapsed.TotalMilliseconds.ToString("0") +
+                    "ms, reused=" + timer.Elapsed.TotalMilliseconds.ToString("0") +
+                    "ms, RGB MAE=" + highestMae.ToString("0.##"));
+            }
+            catch (Exception ex)
+            {
+                failures++;
+                observations.Add(new { Rate = rate.Ffmpeg,
+                    Scenario = multiLayer ? "stacked-two-layer" : "single-layer",
+                    Error = ex.Message });
+                Console.Error.WriteLine("BENCH FAILED " + name + ": " + ex);
+            }
+        }
+    }
+
+    var report = new
+    {
+        Version = "preview-pr4-after-review",
+        RunAtUtc = DateTimeOffset.UtcNow,
+        Source = Path.GetFileName(file),
+        Notes = "Actual FFmpeg wall-time/managed-allocation comparison; " +
+            "software-only and no prebuilt FFV1 cache. Frame 180 is the " +
+            "disk-cache boundary coordinate, not proof of a ready disk tile.",
+        Measurements = observations
+    };
+    var reportPath = Path.GetFullPath(args[2]);
+    Directory.CreateDirectory(Path.GetDirectoryName(reportPath)!);
+    await File.WriteAllTextAsync(reportPath,
+        JsonSerializer.Serialize(report, new JsonSerializerOptions
+        {
+            WriteIndented = true
+        }));
+    Console.WriteLine("Scrub comparison JSON: " + reportPath);
+    if (failures > 0) Environment.ExitCode = 1;
+}

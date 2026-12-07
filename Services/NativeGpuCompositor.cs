@@ -101,6 +101,21 @@ internal sealed class NativeGpuCompositor : IDisposable
         return FrameStatus.Presented;
     }
 
+    /// <summary>Return a rendered but superseded GPU frame to its output
+    /// pool without importing it into Avalonia. The native ABI has supported
+    /// this keyed-mutex 1→0 discard since the live-update renderer; no
+    /// staging texture or CPU pixel copy is needed.</summary>
+    public void DiscardFrame(int slot)
+    {
+        if (_handle == IntPtr.Zero)
+            throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        if (slot is < 0 or >= MaximumSurfaces)
+            throw new ArgumentOutOfRangeException(nameof(slot));
+        if (_api.Discard(_handle, slot) != 0)
+            throw new InvalidOperationException(
+                "Native scrub frame discard failed: " + _api.Error(_handle));
+    }
+
     /// <summary>Diagnostic-only BGRA readback. This is deliberately called
     /// only on an independent compositor created by parity validation, never
     /// on the live GPU-first surface. The native code consumes mutex key 1
@@ -160,6 +175,7 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly AbiDelegate _abi;
         private readonly OpenDelegate _open;
         private readonly FrameDelegate _frame;
+        private readonly DiscardDelegate _discard;
         private readonly CaptureDelegate _capture;
         private readonly SharedDelegate _shared;
         private readonly CountDelegate _count;
@@ -174,6 +190,8 @@ internal sealed class NativeGpuCompositor : IDisposable
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate int FrameDelegate(IntPtr handle, IntPtr times,
             IntPtr parameters, int slot, out int activeLayers);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate int DiscardDelegate(IntPtr handle, int slot);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate int CaptureDelegate(IntPtr handle, int slot,
             IntPtr destination, int capacity);
@@ -201,6 +219,7 @@ internal sealed class NativeGpuCompositor : IDisposable
                     "live-update DLL with -p:BuildNativeGpuDecoder=true.");
             _open = Get<OpenDelegate>("cv_composite_open");
             _frame = Get<FrameDelegate>("cv_composite_render");
+            _discard = Get<DiscardDelegate>("cv_composite_discard");
             _capture = Get<CaptureDelegate>("cv_composite_capture");
             _shared = Get<SharedDelegate>("cv_composite_shared_handle");
             _count = Get<CountDelegate>("cv_composite_surface_count");
@@ -226,6 +245,7 @@ internal sealed class NativeGpuCompositor : IDisposable
         public int Render(IntPtr handle, IntPtr times, IntPtr parameters,
             int slot, out int active) =>
             _frame(handle, times, parameters, slot, out active);
+        public int Discard(IntPtr handle, int slot) => _discard(handle, slot);
         public int Capture(IntPtr handle, int slot, IntPtr destination,
             int capacity) => _capture(handle, slot, destination, capacity);
         public IntPtr SharedHandle(IntPtr handle, int slot) => _shared(handle, slot);

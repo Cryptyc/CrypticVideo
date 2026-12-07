@@ -116,6 +116,20 @@ public partial class MainWindow
             });
             if (sequence is null || frameTime >= sequence.DurationSeconds) return;
 
+            // A paused scrub stream may be intentionally backpressured
+            // after lookahead. Preempt only after its EXACT current frame
+            // has reached the UI; otherwise a slow source could lose the
+            // first visible low-res frame when refinement begins. Active
+            // pointer motion cancels this refiner before it takes the slot.
+            if (_scrubDecoderSession is { } scrub)
+            {
+                // Register even if the 960x540 frame is not ready at the
+                // end of the 220 ms debounce. MarkPresented() will close
+                // its stream immediately once that exact frame appears.
+                // Without this handoff the refiner waits for all lookahead
+                // or an additional 650 ms idle expiry.
+                scrub.RequestRefinerYield(frame);
+            }
             await _stillDecodeGate.WaitAsync(token);
             try
             {
