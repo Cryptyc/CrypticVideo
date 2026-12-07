@@ -166,6 +166,13 @@ Check("paired predictive cache trace benchmark stays bounded and reports regress
     Expect(report.CacheComparisons.Any(x =>
         x.Scheduler == "PR117 predictive" && x.CompletedTiles > 0),
         "predictive planner completed no simulated FFV1 tiles");
+    var improved = report.CacheComparisons
+        .GroupBy(x => x.Scenario)
+        .Any(group =>
+            group.Single(x => x.Scheduler == "PR117 predictive").CacheHits >
+            group.Single(x => x.Scheduler == "PR116 directional").CacheHits);
+    Expect(improved,
+        "predictive cache never improved modeled hit rate on repeat-jump or A/B traces");
     Expect(report.GpuWorkloadCases.All(x =>
         x.ModeledPresentedFrames + x.ModeledDroppedDeadlines ==
             x.AudioDeadlineRequests),
