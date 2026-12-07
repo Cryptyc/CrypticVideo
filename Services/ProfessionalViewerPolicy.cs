@@ -19,15 +19,16 @@ internal static class ProfessionalViewerPolicy
         sourceProfiles?.Any(s => VideoColourManagement.Hdr(s.Profile)) == true;
 
     internal static string MonitoringLabel(ColourManagementSettings colour,
-        bool gpuPrepared, bool gpuNative)
+        bool gpuPrepared, bool gpuNative, bool hasHdrSource = false)
     {
         var source = colour.WorkingSpace switch
         {
             VideoColourSpace.Rec2020Pq => "Rec.2020 PQ",
             VideoColourSpace.Rec2020Hlg => "Rec.2020 HLG",
-            _ => "Rec.709"
+            _ => hasHdrSource ? "Rec.709 from tagged HDR" : "Rec.709"
         };
-        if (!VideoColourManagement.Hdr(colour.WorkingSpace))
+        if (!VideoColourManagement.Hdr(colour.WorkingSpace) &&
+            !hasHdrSource)
             return "SDR Rec.709 monitor · display-referred";
         var path = gpuPrepared && gpuNative
             ? "FFmpeg HDR → SDR tone map · D3D11 GPU presentation"
