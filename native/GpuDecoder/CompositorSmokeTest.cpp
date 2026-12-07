@@ -15,6 +15,7 @@
 #include <wrl/client.h>
 #include <cstdio>
 #include <cwchar>
+#include <vector>
 using Microsoft::WRL::ComPtr;
 
 struct Float4 { float x, y, z, w; };
@@ -27,6 +28,8 @@ static_assert(sizeof(LayerConstants)==352, "HLSL parameter layout must be stable
 extern "C" {
 __declspec(dllimport) unsigned int __cdecl cv_composite_abi() noexcept;
 __declspec(dllimport) int __cdecl cv_composite_discard(void*,int) noexcept;
+__declspec(dllimport) int __cdecl cv_composite_capture(
+    void*,int,unsigned char*,int) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_open(
     const wchar_t* const*, int, int, int, void**) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_render(
@@ -43,8 +46,8 @@ int wmain(int argc, wchar_t** argv) {
         std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4]\n",stderr);
         return 2;
     }
-    if(cv_composite_abi()!=6) {
-        std::fputs("Phase 6 native compositor ABI mismatch.\n",stderr);
+    if(cv_composite_abi()!=7) {
+        std::fputs("Phase 7 fidelity capture compositor ABI mismatch.\n",stderr);
         return 3;
     }
     const wchar_t* paths[]={argv[1],argc==3?argv[2]:argv[1]};
@@ -149,6 +152,33 @@ int wmain(int argc, wchar_t** argv) {
                     }
                 }
             }
+        }
+    }
+    if(result==0) {
+        // Diagnostic-only readback returns the output keyed mutex to 0;
+        // verify a second render can reuse that same slot afterwards.
+        LayerConstants params[2]{};
+        for(auto& p:params) {
+            p.transform={0,0,1,0};
+            p.colour={1,0,1,1};
+            p.colour2={1,0,0,0};
+            p.mask={.5f,.5f,1,1};
+            p.transition={0,1,1,0};
+        }
+        double times[2]{.3,.3};
+        int active=0;
+        std::vector<unsigned char> pixels(960u*540u*4u);
+        if(cv_composite_render(compositor,times,params,0,&active)!=0 ||
+            cv_composite_capture(compositor,0,pixels.data(),
+                static_cast<int>(pixels.size()))!=0) {
+            std::fwprintf(stderr,L"GPU parity readback failed: %ls\n",
+                cv_composite_error(compositor));
+            result=21;
+        } else if(cv_composite_render(compositor,times,params,0,&active)!=0 ||
+            cv_composite_discard(compositor,0)!=0) {
+            std::fwprintf(stderr,L"GPU slot not reusable after parity capture: %ls\n",
+                cv_composite_error(compositor));
+            result=22;
         }
     }
     cv_composite_close(compositor);
