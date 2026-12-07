@@ -180,12 +180,13 @@ public partial class MainWindow
         });
         root.Children.Add(new TextBlock
         {
-            Text = "Opt-in audit at the current playhead. Compare the original-media " +
-                "production export video graph, software preview, and actual native " +
-                "D3D11/HLSL pixels on a frozen SDR 960×540 frame set. Reports include " +
-                "RGB error distributions, PSNR and per-frame pass/fail. A measured " +
-                "GPU mismatch disables GPU FX for this edit revision; FFmpeg remains " +
-                "available. The reference is unencoded, not a delivery-codec test.",
+            Text = "SAMPLED 960×540 SDR EFFECTS ONLY — not 4K, HDR, encoded " +
+                "delivery, all frames or monitor/display colour. The full, " +
+                "unsliced export effects graph is compared against software " +
+                "preview and actual native D3D11/HLSL pixels. YUV420p export " +
+                "conversion is measured separately and never rejects GPU FX. " +
+                "Only an actual GPU pixel mismatch can trigger revision-specific " +
+                "FFmpeg fallback. Late-playhead reference renders may be expensive.",
             FontSize = 11, TextWrapping = TextWrapping.Wrap,
             Foreground = EditorTheme.Secondary
         });
@@ -211,7 +212,8 @@ public partial class MainWindow
         root.Children.Add(parityActions);
         var parityStatus = new TextBlock
         {
-            Text = "Fidelity has not been measured for this timeline.",
+            Text = "NOT CERTIFIED: Only sampled 960×540 SDR pre-encode effects " +
+                "are tested. Run at representative timeline positions.",
             FontSize = 11, TextWrapping = TextWrapping.Wrap,
             Foreground = EditorTheme.Secondary
         };
@@ -510,18 +512,20 @@ public partial class MainWindow
                     await ApplyFidelityFallbackAsync(report);
                     parityStatus.Text = report.Status switch
                     {
-                        "Passed" => "Measured parity passed on all sampled frames.",
+                        "Passed" => "PASS on sampled 960×540 SDR effect frames only. " +
+                            "4K/HDR, full timeline, display and encoded exports " +
+                            "remain unverified.",
                         "NativeMismatch" => "Native GPU differs from the " +
                             "complete export BGRA reference; GPU FX blocked " +
                             "for this revision.",
-                        "NativeCaptureFailed" => "Native GPU capture was incomplete; " +
-                            "fidelity remains unverified. No GPU blacklist applied.",
+                        "NativeCaptureFailed" => "INCONCLUSIVE: GPU capture incomplete; " +
+                            "no pixel-mismatch evidence or GPU blacklist.",
                         "SoftwareMismatch" => "Software preview differs " +
                             "from the complete export graph; GPU is not blocked " +
                             "without separate native mismatch evidence.",
-                        "MultipleMismatches" => "Both software and native " +
-                            "outputs differ from the complete export graph; " +
-                            "GPU FX disabled for this revision.",
+                        "MultipleMismatches" => "Both software and native outputs " +
+                            "differ from the full export effects graph; GPU FX " +
+                            "disabled for this revision.",
                         _ => "FFmpeg comparison complete; native parity " +
                             "could not be verified on this device/sequence."
                     };
