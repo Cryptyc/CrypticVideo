@@ -46,7 +46,11 @@ internal static class PreviewSchedulingPolicy
             hints.PredictedTile >= 0 &&
             Math.Abs((long)hints.PredictedTile - center) <= 6)
             TryAdd(hints.PredictedTile);
+        // CacheHints is a record struct. Callers using default(CacheHints)
+        // have RevisitTile == 0 even though the constructor default is -1.
+        // Require observed navigation confidence before promoting a revisit.
         if (!hints.Playing && !hints.HighMemoryPressure &&
+            hints.PredictionConfidence > 0 &&
             hints.RevisitTile >= 0 &&
             Math.Abs((long)hints.RevisitTile - center) <= 3)
             TryAdd(hints.RevisitTile);
