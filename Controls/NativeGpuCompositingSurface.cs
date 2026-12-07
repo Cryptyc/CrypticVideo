@@ -59,6 +59,10 @@ internal sealed class NativeGpuCompositingSurface : Control
     // Coalesce rapid paused scrubs to ONE pending native frame. Live
     // playback deadlines never enter this queue; they drop when busy.
     private double? _latestStillTime;
+    // Each new paused target supersedes a pending native render. GPU output
+    // from an older target is discarded via the existing keyed-mutex ABI,
+    // never briefly flashed over the latest scrub position.
+    private long _stillRequestEpoch;
     private readonly DispatcherTimer _stillRetry = new()
         { Interval = TimeSpan.FromMilliseconds(25) };
 
@@ -346,7 +350,8 @@ internal sealed class NativeGpuCompositingSurface : Control
             _renderStarted = Stopwatch.GetTimestamp();
             _lastAdmittedAt = _renderStarted;
             _worker = RenderAndPresentAsync(compositor, _generation,
-                _planEpoch, timelineTime, slot, times, parameters);
+                _planEpoch, timelineTime, slot, times, parameters,
+                _pausedQuality, _stillRequestEpoch);
             return true;
         }
         // All output slots are busy. Drop this native frame, not the
@@ -365,6 +370,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     {
         if (!_ready || !double.IsFinite(timelineTime) || timelineTime < 0)
             return false;
+        ++_stillRequestEpoch;
         _latestStillTime = timelineTime;
         _lastStillTime = timelineTime;
         // Present at the CURRENT size immediately, so pausing or seeking
@@ -390,6 +396,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     /// a new real-time audio-clock playback generation starts.</summary>
     public void CancelPendingStillTime()
     {
+        ++_stillRequestEpoch;
         _latestStillTime = null;
         _lastStillTime = null;
         _stillRetry.Stop();
@@ -397,7 +404,8 @@ internal sealed class NativeGpuCompositingSurface : Control
 
     private async Task RenderAndPresentAsync(NativeGpuCompositor renderer,
         int generation, long planEpoch, double timelineTime, int slot,
-        double[] times, GpuLayerConstants[] parameters)
+        double[] times, GpuLayerConstants[] parameters,
+        bool pausedStill, long stillEpoch)
     {
         try
         {
@@ -424,6 +432,16 @@ internal sealed class NativeGpuCompositingSurface : Control
                 return;
             }
             _busyCount = 0;
+            if (pausedStill && stillEpoch != _stillRequestEpoch)
+            {
+                // The CPU was decoding an older target while the playhead
+                // moved. Release keyed mutex 1→0 without importing stale
+                // image pixels. RequestStillTime's retry timer will render
+                // only the newest position once _rendering becomes false.
+                renderer.DiscardFrame(slot);
+                RendererProfiler.Observe("Native stale scrub frame discarded", 1);
+                return;
+            }
             if (_surface is null || _interop is null)
                 throw new InvalidOperationException(
                     "D3D11 drawing surface detached during compositing.");
