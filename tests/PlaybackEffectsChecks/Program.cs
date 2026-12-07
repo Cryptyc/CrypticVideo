@@ -626,6 +626,30 @@ Check("manual planning defers under pressure and bounds each normal batch", () =
         "explicit range bypassed memory-pressure budget");
 });
 
+Check("incremental manual planning retains completed descriptors without exceeding a batch", () =>
+{
+    var folder = Path.Combine(Path.GetTempPath(), "cv-manual-plan-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        using var cache = new BackgroundPreviewCache(enabled: true, folder: folder);
+        cache.SetForegroundDemand(true, false);
+        var settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps30 };
+        var scene = new RenderSequence(Array.Empty<RenderClip>(), 60, settings);
+        cache.SetManualRange(ManualPrerenderRange.Create(0, 60, 60, scene.FrameRate, 0, 960));
+        cache.Schedule(scene, 0, hints: new PreviewSchedulingPolicy.CacheHints(HighMemoryPressure: true));
+        Expect(cache.ManualPlannedTileCount == 0 && cache.ManualNeedsPlanning,
+            "pressure did not defer manual planning");
+        cache.Schedule(scene, 0);
+        Expect(cache.ManualPlannedTileCount == 4, "first explicit batch was not bounded");
+        cache.Schedule(scene, 0);
+        Expect(cache.ManualPlannedTileCount == 8, "second batch lost prior descriptors");
+        cache.Schedule(scene, 0);
+        Expect(cache.ManualPlannedTileCount == 10 && !cache.ManualNeedsPlanning,
+            "incremental planner did not complete the requested range");
+    }
+    finally { try { Directory.Delete(folder, true); } catch (IOException) { } }
+});
+
 Check("strong manual source identity detects metadata-identical replacement", () =>
 {
     var file = Path.Combine(Path.GetTempPath(), "cv-content-" + Guid.NewGuid().ToString("N"));

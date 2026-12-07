@@ -264,7 +264,7 @@ public partial class MainWindow
         _gpuAdvancedPreparationCancel = cancel;
         if (_gpuAdvancedPrepareButton is not null)
             _gpuAdvancedPrepareButton.Content = "Cancel GPU Preparation";
-        UpdateGpuCompositeButton();
+        UpdateRendererTransitionButtons();
         try
         {
             var snapshot = CapturePreviewSequence();

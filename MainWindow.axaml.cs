@@ -1893,7 +1893,9 @@ public partial class MainWindow : Window
         QueueStillPreview();
     }
 
-    private RenderSequence CapturePreviewSequence(bool canonical = false)
+    private RenderSequence CapturePreviewSequence() => CapturePreviewSequence(canonical: false);
+
+    private RenderSequence CapturePreviewSequence(bool canonical)
     {
         var source = TimelineRenderService.Capture(_project);
         if (!canonical) source = ApplyViewerEffectBypass(source);
@@ -1955,7 +1957,9 @@ public partial class MainWindow : Window
         // invalidates that plan before the next playback generation.
         if (_gpuCompositePlan is not null)
             _ = StopGpuCompositingAsync();
-        _stillCache.Clear();
+        InvalidateRenderCacheStills();
+        CancelRenderCachePlanning();
+        _renderCache.InvalidateManualPlan();
         RequestRenderCacheSchedule();
         Timeline.InvalidateVisual();
         try { ProxyPreferences.Save(_proxyMode); }
@@ -2006,6 +2010,12 @@ public partial class MainWindow : Window
 
     private async void PlayCurrentSegment()
     {
+        if (_renderInPlaceHandover)
+        {
+            _playingRequested = false;
+            SetPlayButtons();
+            return;
+        }
         if (!_playingRequested || _closing) return;
         var qualityStart = ++_gpuQualityStartSerial;
         _seekCancellation?.Cancel();

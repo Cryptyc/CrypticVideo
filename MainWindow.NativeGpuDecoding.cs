@@ -283,6 +283,7 @@ public partial class MainWindow
 
     private void SimulateNativeGpuLoss_Click(object? sender, RoutedEventArgs e)
     {
+        if (RendererTransitionBusy) return;
         if (_nativeGpuSurface?.IsReady != true)
         {
             SetStatus("Enable Native GPU preview first to test fallback.");

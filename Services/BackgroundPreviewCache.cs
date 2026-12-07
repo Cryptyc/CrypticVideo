@@ -131,6 +131,22 @@ internal sealed class BackgroundPreviewCache : IDisposable
         lock (_gate) _manualViewerBypass = bypass;
     }
 
+    internal int ManualPlannedTileCount
+    {
+        get { lock (_gate) return _known.Values.Count(s => s.Manual); }
+    }
+
+    internal void SetManualMemoryPressure(bool pressured)
+    {
+        lock (_gate)
+        {
+            if (_disposed || _manualMemoryPressure == pressured) return;
+            _manualMemoryPressure = pressured;
+            if (pressured && _activeManual) _activeCancellation?.Cancel();
+            if (!pressured && !SuspendedLocked()) Wake();
+        }
+    }
+
     private IEnumerable<Segment> KnownSegmentsLocked() => _known.Values.Concat(_inspection.Values);
     private bool CurrentSegmentLocked(Segment segment) =>
         (segment.Width > TimelinePreviewGraph.PreviewWidth ? _inspection : _known)
@@ -410,6 +426,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
             if (_disposed || !_enabled || _clearing ||
                 requestGeneration is { } requestedGeneration && requestedGeneration != _manualGeneration)
                 return;
+            _manualMemoryPressure = hints.HighMemoryPressure;
+            if (_manualMemoryPressure && _activeManual) _activeCancellation?.Cancel();
             manual = _manualRange;
             manualGeneration = _manualGeneration;
             older = _known.Keys.ToArray();
@@ -498,8 +516,6 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 previousInspection.Any(p => inspections.TryGetValue(p.Key, out var next) &&
                     p.Value.Key != next.Key || planningFailures.ContainsKey(p.Key)))
                 ++_manualContentRevision;
-            _manualMemoryPressure = hints.HighMemoryPressure;
-            if (_manualMemoryPressure && _activeManual) _activeCancellation?.Cancel();
             _known = planned;
             _inspection.Clear();
             foreach (var pair in inspections) _inspection.Add(pair.Key, pair.Value);

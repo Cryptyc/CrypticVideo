@@ -144,8 +144,10 @@ public partial class MainWindow
         _compositePlayer.RenderCache = _renderCache;
         _manualCachePoll.Tick += (_, _) =>
         {
-            if (_closing || !_renderCache.Enabled || _renderCache.ManualRange is null ||
-                _playingRequested || AdaptivePreviewPolicy.HighMemoryPressure()) return;
+            if (_closing || !_renderCache.Enabled || _renderCache.ManualRange is null) return;
+            var pressured = AdaptivePreviewPolicy.HighMemoryPressure();
+            _renderCache.SetManualMemoryPressure(pressured);
+            if (_playingRequested || pressured) return;
             // Continue incremental batches without pointer motion; never
             // cancel an already-running planner just to poll its progress.
             lock (_cachePlanningGate)

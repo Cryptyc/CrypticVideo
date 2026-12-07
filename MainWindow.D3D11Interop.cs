@@ -167,6 +167,7 @@ public partial class MainWindow
 
     private void SimulateD3D11Loss_Click(object? sender, RoutedEventArgs e)
     {
+        if (RendererTransitionBusy) return;
         if (_d3dInteropPreview?.IsReady != true)
         {
             SetStatus("Enable D3D11 Test before simulating a device failure.");

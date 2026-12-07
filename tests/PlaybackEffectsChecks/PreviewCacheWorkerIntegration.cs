@@ -21,7 +21,7 @@ internal static class PreviewCacheWorkerIntegration
         Directory.CreateDirectory(folder);
         using var cache = new BackgroundPreviewCache(
             enabled: true, limitMb: 256, folder: folder);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(4));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(8));
         var token = timeout.Token;
         try
         {
@@ -178,12 +178,78 @@ internal static class PreviewCacheWorkerIntegration
                 cache.EstimatedTileRenderSeconds != ordinaryEstimate)
                 throw new InvalidOperationException("Manual timings polluted automatic cache prediction.");
 
+            async Task ComparePlaybackAsync(RenderSequence scene)
+            {
+                byte[]? reference = null;
+                byte[]? rendered = null;
+                await FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(scene, 0, 1,
+                    PreviewDecodeMode.Software, (_, pixels) =>
+                    {
+                        reference = pixels;
+                        return Task.CompletedTask;
+                    }, token, resolution: PreviewResolutionMode.Full);
+                await FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(scene, 0, 1,
+                    PreviewDecodeMode.Software, (_, pixels) =>
+                    {
+                        rendered = pixels;
+                        return Task.CompletedTask;
+                    }, token, cache, PreviewResolutionMode.Full);
+                if (reference is null || rendered is null ||
+                    !RenderingFidelityService.Compare(reference, rendered,
+                        RenderingFidelityService.Limits.Software).Passed)
+                    throw new InvalidOperationException("Cached playback differs from the live software graph.");
+            }
+
+            async Task CompareInspectionAsync(RenderSequence scene, int width)
+            {
+                var height = width * 9 / 16;
+                var reference = new byte[checked(width * height * 4)];
+                var rendered = new byte[reference.Length];
+                await FfmpegTimelinePreviewPlayer.DecodeHighQualityStillAsync(
+                    scene, 0, width, height, reference, token);
+                await FfmpegTimelinePreviewPlayer.DecodeHighQualityStillAsync(
+                    scene, 0, width, height, rendered, token, cache);
+                if (!RenderingFidelityService.Compare(reference, rendered,
+                        RenderingFidelityService.Limits.Software).Passed)
+                    throw new InvalidOperationException($"{width} inspection differs from the live still.");
+            }
+            await ComparePlaybackAsync(shortScene);
+            await CompareInspectionAsync(shortScene, 1920);
+
+            // One 4K frame is enough to exercise the real encoder, decoder,
+            // size boundary, and reference comparison within the disk budget.
+            var oneFrame = 1d / shortScene.FramesPerSecond;
+            var fourKScene = shortScene with { DurationSeconds = oneFrame,
+                Clips = new[] { basic with { Duration = oneFrame,
+                    Effects = new ClipEffects(EffectStack: new[]
+                    { new StackEffect("blur-parity", StackEffectKind.Blur, 3) }) } } };
+            cache.SetManualRange(ManualPrerenderRange.Create(0, oneFrame, oneFrame,
+                fourKScene.FrameRate, 0, 3840));
+            cache.Schedule(fourKScene, 0, token);
+            using (var fourKDeadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+            {
+                fourKDeadline.CancelAfter(TimeSpan.FromSeconds(90));
+                while (cache.ManualStatus.Ready != 1)
+                {
+                    if (cache.ManualStatus.Failed > 0)
+                        throw new InvalidOperationException("4K render failed: " + cache.ManualFailure);
+                    await Task.Delay(100, fourKDeadline.Token);
+                }
+            }
+            if (!cache.TryGet(fourKScene, 0, out var fourKPlayback, out _) ||
+                fourKPlayback is null || fourKPlayback.Width != 960 ||
+                !cache.TryGetInspection(fourKScene, 0, 3840, out var fourK, out _) ||
+                fourK is null || fourK.Width != 3840)
+                throw new InvalidOperationException("4K inspection and playback were not isolated.");
+            await ComparePlaybackAsync(fourKScene);
+            await CompareInspectionAsync(fourKScene, 3840);
+
             // A corrupt file must stop being selectable immediately and
             // recover without requiring a new user render request.
             cache.BeforeRenderAsync = (_, jobToken) =>
                 Task.Delay(Timeout.InfiniteTimeSpan, jobToken);
-            cache.InvalidateFile(playback);
-            if (cache.TryGetManual(shortScene, 0, out _, out _))
+            cache.InvalidateFile(fourKPlayback);
+            if (cache.TryGetManual(fourKScene, 0, out _, out _))
                 throw new InvalidOperationException("Quarantined tile remained readable.");
             cache.SetManualRange(null);
             cache.BeforeRenderAsync = null;
