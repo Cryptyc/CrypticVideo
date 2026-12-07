@@ -356,6 +356,13 @@ internal static class RenderingFidelityService
             "compositor and does not establish HDR or encoded-delivery parity.");
     }
 
+    /// <summary>Only a real native attempt can blacklist a revision. An
+    /// unsupported plan or missing module is inconclusive, not a failed
+    /// visual comparison. A partial native run is also unsafe to accept.</summary>
+    internal static bool MustFallback(Report report) =>
+        report.NativeAttempted &&
+        (!report.SoftwarePassed || !report.NativeCompared || !report.NativePassed);
+
     internal static string ToJson(Report report) =>
         JsonSerializer.Serialize(report, new JsonSerializerOptions
         { WriteIndented = true });
