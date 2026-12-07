@@ -123,7 +123,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _stillRetry.Stop();
                 return;
             }
-            if (RequestTimeCore(latest, pausedStill: true))
+            if (RequestTimeCore(latest))
             {
                 _latestStillTime = null;
                 _stillRetry.Stop();
@@ -314,9 +314,9 @@ internal sealed class NativeGpuCompositingSurface : Control
     /// background worker. No decode queue can grow beyond one pending frame.
     /// </summary>
     public bool RequestTime(double timelineTime) =>
-        RequestTimeCore(timelineTime, pausedStill: false);
+        RequestTimeCore(timelineTime);
 
-    private bool RequestTimeCore(double timelineTime, bool pausedStill)
+    private bool RequestTimeCore(double timelineTime)
     {
         var plan = _plan;
         var compositor = _compositor;
@@ -354,7 +354,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _lastAdmittedAt = _renderStarted;
             _worker = RenderAndPresentAsync(compositor, _generation,
                 _planEpoch, timelineTime, slot, times, parameters,
-                pausedStill, _stillRequestEpoch);
+                _stillRequestEpoch);
             return true;
         }
         // All output slots are busy. Drop this native frame, not the
@@ -385,7 +385,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _resize.Stop();
             _resize.Start();
         }
-        if (!_rendering && RequestTimeCore(timelineTime, pausedStill: true))
+        if (!_rendering && RequestTimeCore(timelineTime))
         {
             _latestStillTime = null;
             _stillRetry.Stop();
@@ -408,7 +408,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     private async Task RenderAndPresentAsync(NativeGpuCompositor renderer,
         int generation, long planEpoch, double timelineTime, int slot,
         double[] times, GpuLayerConstants[] parameters,
-        bool pausedStill, long stillEpoch)
+        long stillEpoch)
     {
         try
         {
