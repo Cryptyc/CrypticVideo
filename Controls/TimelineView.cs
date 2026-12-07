@@ -81,6 +81,7 @@ public partial class TimelineView : Control
     private Dictionary<string, ClipTimeRemap> _originalRemaps = new();
     private bool _editChanged;
     private bool _gestureWasEditing;
+    private TimelineClipIndex? _liveEditIndex;
     private double? _snapGuideTime;
     private int _dropTrack = -1;
     private double _dropTime;
@@ -1055,6 +1056,11 @@ public partial class TimelineView : Control
                     c => (c.Start, c.Duration, c.SourceIn, c.TrackIndex));
                 _originalRemaps = group.ToDictionary(c => c.Id,
                     c => c.TimeRemap.DeepCopy());
+                if (_gesture is Gesture.Move or Gesture.TrimStart or Gesture.TrimEnd)
+                {
+                    _liveEditIndex = ClipIndex;
+                    _liveEditIndex.BeginLiveEdits();
+                }
                 EditStarting?.Invoke();
             }
             _editChanged = false;
@@ -1444,7 +1450,11 @@ public partial class TimelineView : Control
         _snapGuideTime = null;
         _snapGuideLabel = "";
         _editChanged = false;
-        if (changed && Project is not null) ClipIndex.CommitEdits();
+        // Complete even when a drag returns to its original position or loses
+        // pointer capture; no large live overlay should survive a gesture.
+        var liveIndex = _liveEditIndex;
+        _liveEditIndex = null;
+        liveIndex?.CommitEdits();
         if (changed) ClipMoved?.Invoke();
         // Even an unmodified click closes the gesture transaction opened
         // on PointerPressed; history ignores identical before/after states.
