@@ -75,7 +75,7 @@ internal static class TimelineEditing
         if (selected.Count == 0) return false;
         var from = selected.Min(c => c.Start);
         var to = selected.Max(c => c.Start + c.Duration);
-        return RippleDeleteRange(project, from, to, clips.Select(c => c.TrackIndex).ToHashSet());
+        return RippleDeleteRange(project, from, to, selected.Select(c => c.TrackIndex).ToHashSet());
     }
 
     /// <summary>Ripple-remove a timeline interval across all tracks.
