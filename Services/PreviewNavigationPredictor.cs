@@ -172,7 +172,7 @@ internal sealed class PreviewNavigationPredictor
             HighMemoryPressure: highMemoryPressure,
             PredictedTile: predictedTile,
             PredictionConfidence: confidence,
-            RevisitTile: !playing && age <= TimeSpan.FromSeconds(5) &&
+            RevisitTile: !playing && age <= TimeSpan.FromSeconds(2) &&
                 _abTileA >= 0 && _abTileB >= 0 &&
                 _returnTile >= 0 && _returnTile < segmentCount
                     ? _returnTile : -1);
