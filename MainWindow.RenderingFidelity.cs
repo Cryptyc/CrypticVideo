@@ -39,7 +39,7 @@ public partial class MainWindow
             }
             return;
         }
-        if (!report.NativeAttempted)
+        if (!RenderingFidelityService.MustFallback(report))
             return;
 
         _fidelityRejectedProject = _project;
