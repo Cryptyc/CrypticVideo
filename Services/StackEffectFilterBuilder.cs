@@ -19,7 +19,8 @@ internal static class StackEffectFilterBuilder
     /// The interpolation is a perceptual crossfade between effect endpoints
     /// (not always mathematically equal to an intermediate kernel radius).
     /// </summary>
-    public static string Video(IEnumerable<StackEffect>? effects, int layer = 0)
+    public static string Video(IEnumerable<StackEffect>? effects, int layer = 0,
+        double timeOffset = 0)
     {
         var filters = "";
         var index = 0;
@@ -45,7 +46,8 @@ internal static class StackEffectFilterBuilder
             var name = layer + "_" + index;
             var low = StaticVideo(effect, minimum);
             var high = StaticVideo(effect, maximum);
-            var position = StackEffectAutomation.Curve(effect, "T");
+            var clock = timeOffset == 0 ? "T" : $"(T+{N(timeOffset)})";
+            var position = StackEffectAutomation.Curve(effect, clock);
             var fraction = $"(({position}-{N(minimum)})/{N(maximum - minimum)})";
             filters += $",split=2[fxLow{name}][fxHigh{name}];" +
                 $"[fxLow{name}]null{low}[fxLowReady{name}];" +

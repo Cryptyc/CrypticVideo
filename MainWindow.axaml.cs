@@ -147,6 +147,8 @@ public partial class MainWindow : Window
                     if (wasGpuFirst && _playingRequested) PlayCurrentSegment();
                 }
                 _stillCache.Clear();
+                CancelRenderCachePlanning();
+                _renderCache.InvalidateManualPlan();
                 RequestRenderCacheSchedule();
                 Timeline.InvalidateVisual(); // Filmstrips switch source path too.
                 if (!_playingRequested) QueueStillPreview();
@@ -172,7 +174,12 @@ public partial class MainWindow : Window
             SeekTo(time);
         };
         Timeline.PlayheadChanged += OnTimelineSeek;
-        Timeline.ContextCommand += TimelineContextCommand;
+        Timeline.ContextCommand += command =>
+        {
+            if (command == "RenderInPlace") RenderInPlace_Click(null, new RoutedEventArgs());
+            else if (command == "ManagePrerenders") PreRenderStatus_Click(null, new RoutedEventArgs());
+            else TimelineContextCommand(command);
+        };
         Timeline.MediaDropped += OnMediaDropped;
         Timeline.ExplorerFilesDropped += (paths, track, time) =>
             _ = AddExplorerFilesToTimelineAsync(paths, track, time);
@@ -320,6 +327,7 @@ public partial class MainWindow : Window
             _deliveryWindow = null;
             _compositePlayer.Dispose();
             _renderCacheDebounce.Stop();
+            _manualCachePoll.Stop();
             CancelRenderCachePlanning();
             _renderCache.Dispose();
             _proxies.Dispose();
@@ -394,6 +402,17 @@ public partial class MainWindow : Window
     {
         if (_loadingProject || _closing) return;
         _revision++;
+        CancelRenderCachePlanning();
+        var activeSequence = _project.ActiveSequence;
+        var normalizedRegions = ManualPrerenderRange.Normalize(activeSequence.PrerenderRegions,
+            activeSequence.DurationSeconds, activeSequence.Settings.FrameRate);
+        if (!activeSequence.PrerenderRegions.SequenceEqual(normalizedRegions))
+        {
+            activeSequence.PrerenderRegions.Clear();
+            activeSequence.PrerenderRegions.AddRange(normalizedRegions);
+            if (_renderCache.Enabled) _renderCache.SetManualRanges(normalizedRegions);
+        }
+        _renderCache.InvalidateManualPlan();
         // Captured first: a rejected GPU live edit stops GPU-first playback
         // itself, and that playback must still be restarted below.
         var wasPlaying = _playingRequested && _activePlaybackGeneration >= 0;
@@ -645,6 +664,7 @@ public partial class MainWindow : Window
             _stabilizationCancellation?.Cancel();
             CancelRenderCachePlanning();
             _renderCache.ResetProject();
+            RestoreSavedPrerenderRegions();
             _lastCachePlaybackTile = -1;
             _videoScopes?.Reset();
             _lastScopeFrame = -1;
@@ -1888,9 +1908,12 @@ public partial class MainWindow : Window
         QueueStillPreview();
     }
 
-    private RenderSequence CapturePreviewSequence()
+    private RenderSequence CapturePreviewSequence() => CapturePreviewSequence(canonical: false);
+
+    private RenderSequence CapturePreviewSequence(bool canonical)
     {
-        var source = ApplyViewerEffectBypass(TimelineRenderService.Capture(_project));
+        var source = TimelineRenderService.Capture(_project);
+        if (!canonical) source = ApplyViewerEffectBypass(source);
         if (_proxyMode == ProxyMode.Off) return source;
         var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var media in _project.Media)
@@ -1949,7 +1972,9 @@ public partial class MainWindow : Window
         // invalidates that plan before the next playback generation.
         if (_gpuCompositePlan is not null)
             _ = StopGpuCompositingAsync();
-        _stillCache.Clear();
+        InvalidateRenderCacheStills();
+        CancelRenderCachePlanning();
+        _renderCache.InvalidateManualPlan();
         RequestRenderCacheSchedule();
         Timeline.InvalidateVisual();
         try { ProxyPreferences.Save(_proxyMode); }
@@ -2000,6 +2025,12 @@ public partial class MainWindow : Window
 
     private async void PlayCurrentSegment()
     {
+        if (_renderInPlaceHandover)
+        {
+            _playingRequested = false;
+            SetPlayButtons();
+            return;
+        }
         if (!_playingRequested || _closing) return;
         var qualityStart = ++_gpuQualityStartSerial;
         _seekCancellation?.Cancel();

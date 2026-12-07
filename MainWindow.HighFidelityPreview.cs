@@ -139,7 +139,7 @@ public partial class MainWindow
                 pixels = ArrayPool<byte>.Shared.Rent(length);
                 var buffer = pixels;
                 await Task.Run(() => FfmpegTimelinePreviewPlayer.DecodeHighQualityStillAsync(
-                    sequence, frameTime, width, height, buffer, token), token);
+                    sequence, frameTime, width, height, buffer, token, _renderCache), token);
             }
             finally { _stillDecodeGate.Release(); }
 

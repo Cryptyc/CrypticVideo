@@ -19,14 +19,29 @@ internal static class RenderingFidelitySourceIdentity
     internal static async Task<string> FingerprintAsync(
         RenderSequence sequence, bool forceContentRead, CancellationToken cancellation)
     {
-        var paths = TimelineNestedGraph.LeafInputs(sequence)
-            .Select(clip => Path.GetFullPath(clip.SourcePath))
+        return await FingerprintPathsAsync(TimelineNestedGraph.LeafInputs(sequence)
+            .Select(clip => clip.SourcePath), forceContentRead, cancellation);
+    }
+
+    // Explicit cache callers supply the actual decoded inputs, including
+    // proxies when appropriate. A batch-local memo avoids hashing the same
+    // multi-gigabyte source once per neighboring tile.
+    internal static async Task<string> FingerprintPathsAsync(IEnumerable<string> inputs,
+        bool forceContentRead, CancellationToken cancellation,
+        IDictionary<string, string>? batch = null)
+    {
+        var paths = inputs.Select(Path.GetFullPath)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .OrderBy(path => path, StringComparer.OrdinalIgnoreCase);
         var builder = new StringBuilder();
         foreach (var path in paths)
         {
             cancellation.ThrowIfCancellationRequested();
+            if (batch is not null && batch.TryGetValue(path, out var batchHash))
+            {
+                builder.Append(path).Append('|').Append(batchHash).Append('\n');
+                continue;
+            }
             var first = new FileInfo(path);
             if (!first.Exists)
                 throw new FileNotFoundException(
@@ -34,6 +49,7 @@ internal static class RenderingFidelitySourceIdentity
             var key = new CacheKey(path, first.Length, first.LastWriteTimeUtc.Ticks);
             if (!forceContentRead && HashCache.TryGetValue(key, out var cached))
             {
+                if (batch is not null) batch[path] = cached;
                 builder.Append(path).Append('|').Append(cached).Append('\n');
                 continue;
             }
@@ -52,6 +68,7 @@ internal static class RenderingFidelitySourceIdentity
                     "Source media was modified while the fidelity audit was hashing it.");
             if (HashCache.Count >= 128) HashCache.Clear();
             HashCache[key] = sha;
+            if (batch is not null) batch[path] = sha;
             builder.Append(path).Append('|').Append(sha).Append('\n');
         }
         return Convert.ToHexString(SHA256.HashData(

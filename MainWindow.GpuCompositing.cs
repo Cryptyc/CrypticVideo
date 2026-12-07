@@ -156,15 +156,15 @@ public partial class MainWindow
         if (_gpuCompositeButton is not { } button) return;
         button.Content = _gpuCompositeSurface?.IsReady == true
             ? "GPU FX: On" : "GPU FX: Off";
-        button.IsEnabled = !_gpuCompositeChanging;
+        button.IsEnabled = !RendererTransitionBusy;
         RefreshProfessionalViewerTools();
     }
 
     private async void ToggleGpuCompositing_Click(object? sender, RoutedEventArgs e)
     {
-        if (_gpuCompositeChanging || _gpuCompositeSurface is null) return;
+        if (RendererTransitionBusy || _gpuCompositeSurface is null) return;
         _gpuCompositeChanging = true;
-        UpdateGpuCompositeButton();
+        UpdateRendererTransitionButtons();
         try
         {
             if (_gpuCompositeSurface.IsReady)
@@ -228,7 +228,7 @@ public partial class MainWindow
         finally
         {
             _gpuCompositeChanging = false;
-            UpdateGpuCompositeButton();
+            UpdateRendererTransitionButtons();
             // Enabling a supported plan replaces the old FFmpeg video
             // producer. Turning it off restores the complete software path.
             if (_playingRequested) PlayCurrentSegment();
@@ -249,7 +249,7 @@ public partial class MainWindow
             running.Cancel();
             return;
         }
-        if (_gpuCompositeChanging || _gpuCompositeSurface is null) return;
+        if (RendererTransitionBusy || _gpuCompositeSurface is null) return;
         var highQualityMonitor = ReferenceEquals(sender, _professionalHdrButton);
         if (IsCurrentFidelityRejected())
         {
@@ -264,7 +264,7 @@ public partial class MainWindow
         _gpuAdvancedPreparationCancel = cancel;
         if (_gpuAdvancedPrepareButton is not null)
             _gpuAdvancedPrepareButton.Content = "Cancel GPU Preparation";
-        UpdateGpuCompositeButton();
+        UpdateRendererTransitionButtons();
         try
         {
             var snapshot = CapturePreviewSequence();
@@ -386,7 +386,7 @@ public partial class MainWindow
             if (_gpuAdvancedPrepareButton is not null)
                 _gpuAdvancedPrepareButton.Content = "Advanced: Prepare GPU";
             _gpuCompositeChanging = false;
-            UpdateGpuCompositeButton();
+            UpdateRendererTransitionButtons();
         }
     }
 
@@ -518,13 +518,13 @@ public partial class MainWindow
     private async void ResetGpuCompositor_Click(object? sender, RoutedEventArgs e)
     {
         var surface = _gpuCompositeSurface;
-        if (surface?.IsReady != true || _gpuCompositeChanging)
+        if (surface?.IsReady != true || RendererTransitionBusy)
         {
             SetStatus("Enable GPU FX on a supported timeline before resetting.");
             return;
         }
         _gpuCompositeChanging = true;
-        UpdateGpuCompositeButton();
+        UpdateRendererTransitionButtons();
         try
         {
             if (await surface.ResetAsync())
@@ -542,7 +542,7 @@ public partial class MainWindow
         finally
         {
             _gpuCompositeChanging = false;
-            UpdateGpuCompositeButton();
+            UpdateRendererTransitionButtons();
         }
     }
 

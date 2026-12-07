@@ -187,6 +187,10 @@ internal static class TimelinePreviewGraph
                         StackEffectAutomation.Rebase(e, skipped, length,
                             sequence.FramesPerSecond)).ToArray()
                 },
+                // Keep the exact original software automation endpoints.
+                // Rebased keys remain available to native/audio consumers.
+                SoftwareEffectStack = original.SoftwareEffectStack ?? original.Effects.EffectStack,
+                SoftwareEffectTimeOffset = original.SoftwareEffectTimeOffset + skipped,
                 NestedSequence = nested,
                 Duration = length,
                 HasAudio = audioFromVideo,

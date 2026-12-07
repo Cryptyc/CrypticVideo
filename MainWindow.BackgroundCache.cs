@@ -10,6 +10,9 @@ public partial class MainWindow
     private readonly object _cachePlanningGate = new();
     private CancellationTokenSource? _cachePlanningCancel;
     private long _cachePlanGeneration;
+    private long _observedManualContentRevision;
+    private readonly DispatcherTimer _manualCachePoll = new()
+        { Interval = TimeSpan.FromSeconds(2) };
     private long _lastCacheGestureTicks;
     private int _rapidCacheSeekCount;
     private readonly PreviewRenderPressure _cachePlaybackPressure = new();
@@ -124,14 +127,50 @@ public partial class MainWindow
         }
     }
 
+    private void InvalidateRenderCacheStills()
+    {
+        _reverseScrubWarmCancellation?.Cancel();
+        _scrubDecoderSession?.Complete();
+        _seekCancellation?.Cancel();
+        _seekBurstActive = false;
+        _stillCache.Clear();
+        ClearHighFidelityStill();
+    }
+
     private void InitializeRenderCache()
     {
         _renderCache.Configure(_editorSettings.BackgroundRenderEnabled,
             _editorSettings.RenderCacheMegabytes);
         _compositePlayer.RenderCache = _renderCache;
+        _manualCachePoll.Tick += (_, _) =>
+        {
+            if (_closing || !_renderCache.Enabled || _renderCache.ManualRange is null) return;
+            var pressured = AdaptivePreviewPolicy.HighMemoryPressure();
+            _renderCache.SetManualMemoryPressure(pressured);
+            if (_playingRequested || pressured) return;
+            // Continue incremental batches without pointer motion; never
+            // cancel an already-running planner just to poll its progress.
+            lock (_cachePlanningGate)
+                if (_cachePlanningCancel is not null || _renderCacheDebounce.IsEnabled) return;
+            if (_renderCache.ManualNeedsPlanning) RequestRenderCacheSchedule();
+        };
+        _manualCachePoll.Start();
         _renderCache.Changed += () => Dispatcher.UIThread.Post(() =>
         {
             if (_closing) return;
+            var contentRevision = _renderCache.ManualContentRevision;
+            if (contentRevision != _observedManualContentRevision)
+            {
+                _observedManualContentRevision = contentRevision;
+                InvalidateRenderCacheStills();
+                if (!_playingRequested) QueueStillPreview();
+                else
+                {
+                    _activePlaybackGeneration = -1;
+                    _compositePlayer.Stop();
+                    PlayCurrentSegment();
+                }
+            }
             Timeline.PreviewCacheRanges = _renderCache.Ranges;
             Timeline.InvalidateVisual();
             UpdateRenderCacheButton();
@@ -147,12 +186,15 @@ public partial class MainWindow
                 _renderCache.SetForegroundDemand(false, false);
                 return;
             }
+            var manualGeneration = _renderCache.ManualGeneration;
             try
             {
                 // Capture source paths, current effects and proxies on the UI
                 // thread. Compute graph fingerprints off-thread so a complex
                 // project never blocks pointer drags or the playhead.
                 var snapshot = CapturePreviewSequence();
+                var canonical = _renderCache.ManualRange is not null && _viewerBypassEffects
+                    ? CapturePreviewSequence(canonical: true) : snapshot;
                 var playhead = _project.PlayheadSeconds;
                 EnsureCachePredictionSequence();
                 var tiles = Math.Max(1, (int)Math.Ceiling(
@@ -181,7 +223,7 @@ public partial class MainWindow
                     try
                     {
                         _renderCache.Schedule(snapshot, playhead,
-                            cancellation.Token, hints);
+                            cancellation.Token, hints, manualGeneration, canonical);
                         lock (_cachePlanningGate)
                         {
                             if (PreviewSchedulingPolicy.CurrentCachePlan(
@@ -206,8 +248,10 @@ public partial class MainWindow
                                     cancellation.IsCancellationRequested) &&
                                 ReferenceEquals(_cachePlanningCancel,
                                     cancellation))
-                                _renderCache.SetForegroundDemand(false,
-                                    gpuFirstPlayback);
+                            {
+                                _renderCache.ReportManualPlanningFailure(manualGeneration, ex.Message);
+                                _renderCache.SetForegroundDemand(false, gpuFirstPlayback);
+                            }
                         }
                     }
                     finally
@@ -226,6 +270,7 @@ public partial class MainWindow
                 // A temporarily invalid edit or missing source is diagnosed
                 // by the foreground preview, not by low-priority caching.
                 DiagnosticsLog.LogIgnored("Background cache planning", ex);
+                _renderCache.ReportManualPlanningFailure(manualGeneration, ex.Message);
                 _renderCache.SetForegroundDemand(false,
                     _playingRequested && _activeGpuFirstPlayback);
             }
@@ -263,6 +308,13 @@ public partial class MainWindow
             _renderCacheButton.Content = "Cache: Off";
             return;
         }
+        var manual = _renderCache.ManualStatus;
+        if (manual.Total > 0)
+        {
+            _renderCacheButton.Content = $"Pre-render: {manual.Ready}/{manual.Total}" +
+                (manual.Failed > 0 ? $" ({manual.Failed} failed)" : "");
+            return;
+        }
         var ranges = _renderCache.Ranges;
         var ready = ranges.Count(r => r.State == PreviewCacheState.Ready);
         _renderCacheButton.Content = ranges.Count == 0
@@ -277,6 +329,8 @@ public partial class MainWindow
         CancelRenderCachePlanning();
         _renderCache.Configure(_editorSettings.BackgroundRenderEnabled,
             _editorSettings.RenderCacheMegabytes);
+        if (_renderCache.Enabled) RestoreSavedPrerenderRegions();
+        InvalidateRenderCacheStills();
         try { EditorPreferences.Save(_editorSettings); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -302,13 +356,15 @@ public partial class MainWindow
         Avalonia.Interactivity.RoutedEventArgs e)
     {
         PausePlayback();
-        _seekCancellation?.Cancel();
+        InvalidateRenderCacheStills();
         _renderCacheDebounce.Stop();
         CancelRenderCachePlanning();
         try
         {
             await _renderCache.ClearAsync();
-            _stillCache.Clear();
+            if (_closing) return;
+            RestoreSavedPrerenderRegions();
+            InvalidateRenderCacheStills();
             RequestRenderCacheSchedule();
             QueueStillPreview();
             SetStatus("Rendered preview cache cleared; nearby sections can be regenerated.");

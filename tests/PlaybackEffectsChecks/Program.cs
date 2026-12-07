@@ -547,6 +547,171 @@ Check("refiner receives immediate event when first low-res target appears", () =
         "background lookbehind incorrectly runs for forward/frame-zero seeks");
 });
 
+Check("manual pre-render range aligns tiles, clamps handles and rejects unbounded jobs", () =>
+{
+    var rate = new SequenceFrameRate(30000, 1001);
+    var range = ManualPrerenderRange.Create(1, 8, 20, rate, 60, 1920);
+    if (range.FirstFrame != 0 || range.EndFrame != 300 ||
+        range.FirstTile != 0 || range.LastTile != 1 ||
+        range.Width != 1920 || range.Height != 1080 ||
+        !range.ContainsTile(1, rate) || range.ContainsTile(2, rate))
+        throw new Exception("Manual pre-render range or handles are incorrect.");
+    var rejected = false;
+    try { ManualPrerenderRange.Create(0, 500, 500, rate, 0, 3840); }
+    catch (ArgumentException) { rejected = true; }
+    if (!rejected) throw new Exception("Unbounded pre-render range was accepted.");
+    using var cache = new BackgroundPreviewCache(enabled: false);
+    cache.SetManualRange(range);
+    if (cache.ManualStatus.Total != 2) throw new Exception("Manual range lost.");
+    cache.InvalidateManualPlan();
+    if (cache.ManualRange != range) throw new Exception("Edit lost manual request.");
+    cache.ResetProject();
+    if (cache.ManualRange is not null) throw new Exception("Request leaked across projects.");
+});
+
+Check("canceled or superseded manual plans cannot resize a newer request", () =>
+{
+    using var cache = new BackgroundPreviewCache(enabled: true,
+        folder: Path.Combine(Path.GetTempPath(), "cv-pr119-" + Guid.NewGuid()));
+    var range = ManualPrerenderRange.Create(0, 6, 10, SequenceFrameRate.Fps30, 0, 1920);
+    var generation = cache.ManualGeneration;
+    cache.SetManualRange(range);
+    var obsolete = new RenderSequence(Array.Empty<RenderClip>(), 1,
+        SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps24 });
+    cache.Schedule(obsolete, 0, requestGeneration: generation);
+    if (cache.ManualRange != range) throw new Exception("Obsolete plan modified the request.");
+    using var canceled = new CancellationTokenSource();
+    canceled.Cancel();
+    try { cache.Schedule(obsolete, 0, canceled.Token); }
+    catch (OperationCanceledException) { }
+    if (cache.ManualRange != range) throw new Exception("Canceled plan modified the request.");
+    cache.ReportManualPlanningFailure(cache.ManualGeneration, "offline media");
+    if (cache.ManualStatus.Failed != cache.ManualStatus.Total ||
+        cache.ManualFailure != "offline media")
+        throw new Exception("Capture failure was not surfaced.");
+});
+
+Check("software preview retains exact animated effect endpoints and clock across slices", () =>
+{
+    var effect = new StackEffect("animated-blur", StackEffectKind.Blur, 2,
+        AmountKeys: new[] { new StackAmountKeyframe(0, 0, KeyframeEasing.EaseInOut),
+            new StackAmountKeyframe(8, 8) });
+    var clip = new RenderClip("blur", "fixture.mp4", 0, 0, 8, 0,
+        new ClipEffects(EffectStack: new[] { effect }), false, false, "",
+        Array.Empty<ClipKeyframe>(), VideoTransitionKind.None, 0, 0,
+        AudioTransitionKind.None, 0, 0);
+    var sequence = new RenderSequence(new[] { clip }, 8, SequenceSettings.Default);
+    var tile = TimelinePreviewGraph.Slice(sequence, 2, 4);
+    var still = TimelinePreviewGraph.Slice(sequence, 3, 1d / sequence.FramesPerSecond);
+    var twice = TimelinePreviewGraph.Slice(tile, 1, 1d / sequence.FramesPerSecond);
+    Expect(tile.Clips[0].SoftwareEffectStack!.Single() == effect &&
+        still.Clips[0].SoftwareEffectStack!.Single() == effect &&
+        twice.Clips[0].SoftwareEffectStack!.Single() == effect,
+        "render-window crop changed the nonlinear effect endpoints");
+    Near(twice.Clips[0].SoftwareEffectTimeOffset, 3, "cumulative software effect clock");
+    var a = StackEffectFilterBuilder.Video(still.Clips[0].SoftwareEffectStack,
+        timeOffset: still.Clips[0].SoftwareEffectTimeOffset);
+    var b = StackEffectFilterBuilder.Video(twice.Clips[0].SoftwareEffectStack,
+        timeOffset: twice.Clips[0].SoftwareEffectTimeOffset);
+    Expect(a == b && a.Contains("gblur=sigma=8") && a.Contains("T+3"),
+        "one-frame and repeatedly sliced graph lost endpoint/clock parity");
+    Expect(!FfmpegTimelinePreviewPlayer.InspectionTileSafe(tile),
+        "animated graph incorrectly qualified for high-resolution cached inspection");
+});
+
+Check("manual planning defers under pressure and bounds each normal batch", () =>
+{
+    Expect(BackgroundPreviewCache.ManualPlanningBudget(true) == 0 &&
+        BackgroundPreviewCache.ManualPlanningBudget(false) == 4,
+        "explicit range bypassed memory-pressure budget");
+});
+
+Check("incremental manual planning retains completed descriptors without exceeding a batch", () =>
+{
+    var folder = Path.Combine(Path.GetTempPath(), "cv-manual-plan-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        using var cache = new BackgroundPreviewCache(enabled: true, folder: folder);
+        cache.SetForegroundDemand(true, false);
+        var settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps30 };
+        var scene = new RenderSequence(Array.Empty<RenderClip>(), 60, settings);
+        cache.SetManualRange(ManualPrerenderRange.Create(0, 60, 60, scene.FrameRate, 0, 960));
+        cache.Schedule(scene, 0, hints: new PreviewSchedulingPolicy.CacheHints(HighMemoryPressure: true));
+        Expect(cache.ManualPlannedTileCount == 0 && cache.ManualNeedsPlanning,
+            "pressure did not defer manual planning");
+        cache.Schedule(scene, 0);
+        Expect(cache.ManualPlannedTileCount == 4, "first explicit batch was not bounded");
+        cache.Schedule(scene, 0);
+        Expect(cache.ManualPlannedTileCount == 8, "second batch lost prior descriptors");
+        cache.Schedule(scene, 0);
+        Expect(cache.ManualPlannedTileCount == 10 && !cache.ManualNeedsPlanning,
+            "incremental planner did not complete the requested range");
+    }
+    finally { try { Directory.Delete(folder, true); } catch (IOException) { } }
+});
+
+Check("independent pre-render regions preserve other requests and reject tile overlaps", () =>
+{
+    var rate = SequenceFrameRate.Fps30;
+    var a = ManualPrerenderRange.Create(0, 5, 30, rate, 0, 960);
+    var b = ManualPrerenderRange.Create(12, 17, 30, rate, 0, 1920);
+    var overlap = ManualPrerenderRange.Create(4, 8, 30, rate, 0, 3840);
+    var normalized = ManualPrerenderRange.Normalize(new[] { a, b, overlap }, 30, rate);
+    Expect(normalized.SequenceEqual(new[] { a, b }), "overlapping regions survived validation");
+    using var cache = new BackgroundPreviewCache(enabled: false);
+    cache.SetManualRanges(normalized);
+    Expect(cache.ManualRegionStatuses.Count == 2 && cache.ManualStatus.Total == 2,
+        "independent regions lost their individual progress");
+    cache.SetManualRanges(new[] { b });
+    Expect(cache.ManualRanges.SequenceEqual(new[] { b }) && cache.ManualStatus.Total == 1,
+        "restoring one region also removed another");
+    cache.ResetProject();
+    Expect(cache.ManualRanges.Count == 0, "region ownership leaked into another project");
+});
+
+Check("pre-render region definitions round trip through project persistence", () =>
+{
+    var project = new EditorProject();
+    var sequence = project.ActiveSequence;
+    var media = new MediaAsset { FilePath = Path.Combine(Path.GetTempPath(), "prerender-source.mp4"),
+        DurationSeconds = 30, HasVideo = true };
+    project.Media.Add(media);
+    sequence.Clips.Add(new TimelineClip { Name = "source", MediaId = media.Id,
+        Start = 0, Duration = 30, TrackIndex = 2 });
+    var rate = sequence.Settings.FrameRate;
+    sequence.PrerenderRegions.Add(ManualPrerenderRange.Create(0, 3, 30, rate, 0, 960));
+    sequence.PrerenderRegions.Add(ManualPrerenderRange.Create(12, 15, 30, rate, 0, 1920));
+    var path = Path.Combine(Path.GetTempPath(), "cv-prerender-" + Guid.NewGuid().ToString("N") + ".crypticvideo");
+    try
+    {
+        var doc = ProjectFileService.Capture(project, path, false, 300, 300);
+        ProjectFileService.SaveAsync(doc, path).GetAwaiter().GetResult();
+        var restored = ProjectFileService.ToModel(
+            ProjectFileService.ReadAsync(path).GetAwaiter().GetResult(), path);
+        Expect(restored.ActiveSequence.PrerenderRegions.SequenceEqual(sequence.PrerenderRegions),
+            "saved pre-render regions were lost or changed");
+    }
+    finally { if (File.Exists(path)) File.Delete(path); }
+});
+
+Check("strong manual source identity detects metadata-identical replacement", () =>
+{
+    var file = Path.Combine(Path.GetTempPath(), "cv-content-" + Guid.NewGuid().ToString("N"));
+    try
+    {
+        File.WriteAllBytes(file, new byte[] { 1, 2, 3, 4 });
+        var stamp = File.GetLastWriteTimeUtc(file);
+        var first = RenderingFidelitySourceIdentity.FingerprintPathsAsync(
+            new[] { file }, true, CancellationToken.None).GetAwaiter().GetResult();
+        File.WriteAllBytes(file, new byte[] { 4, 3, 2, 1 });
+        File.SetLastWriteTimeUtc(file, stamp);
+        var second = RenderingFidelitySourceIdentity.FingerprintPathsAsync(
+            new[] { file }, true, CancellationToken.None).GetAwaiter().GetResult();
+        Expect(first != second, "strong identity accepted different bytes with identical metadata");
+    }
+    finally { File.Delete(file); }
+});
+
 Check("FFV1 cache boundary math preserves absolute frame identity", () =>
 {
     foreach (var rate in new[] { SequenceFrameRate.Fps24,

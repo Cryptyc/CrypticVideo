@@ -25,7 +25,9 @@ internal sealed record RenderClip(
     double TransitionFullDuration = 0,
     CanvasFit Fit = CanvasFit.Fit,
     ClipBlendMode BlendMode = ClipBlendMode.Normal,
-    IReadOnlyList<Vst3EffectInstance>? Vst3Effects = null)
+    IReadOnlyList<Vst3EffectInstance>? Vst3Effects = null,
+    IReadOnlyList<StackEffect>? SoftwareEffectStack = null,
+    double SoftwareEffectTimeOffset = 0)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
 }
@@ -576,7 +578,8 @@ internal static class TimelineRenderService
             output.Append(ClipEffectFilterBuilder.ColourGrade(clip.Effects.Grade));
             // The new ordered stack runs after legacy style/base grade and
             // before transforms/compositing, preserving effect order.
-            output.Append(StackEffectFilterBuilder.Video(clip.Effects.EffectStack, layer));
+            output.Append(StackEffectFilterBuilder.Video(clip.SoftwareEffectStack ?? clip.Effects.EffectStack,
+                layer, clip.SoftwareEffectTimeOffset));
             if (effectsMasks.Length > 0)
             {
                 output.Append(ClipMaskFilterBuilder.Video(effectsMasks, clip.MaskLocalStart));

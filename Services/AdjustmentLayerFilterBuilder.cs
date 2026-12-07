@@ -25,7 +25,8 @@ internal static class AdjustmentLayerFilterBuilder
 
         var chain = ClipEffectFilterBuilder.Preset(clip.Effects.EffectPreset) +
             ClipEffectFilterBuilder.ColourGrade(clip.Effects.Grade) +
-            StackEffectFilterBuilder.Video(clip.Effects.EffectStack, layer);
+            StackEffectFilterBuilder.Video(clip.SoftwareEffectStack ?? clip.Effects.EffectStack,
+                layer, clip.SoftwareEffectTimeOffset);
         // Avoid conversion of neutral layers; no visual effect is produced.
         if (chain.Length == 0)
             return $"[base{layer}]null[base{layer + 1}];";

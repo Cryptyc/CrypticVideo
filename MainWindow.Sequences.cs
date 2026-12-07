@@ -71,7 +71,10 @@ public partial class MainWindow
         _project.Clips.CollectionChanged -= ProjectClipsChanged;
         _sequenceHistories[_project.ActiveSequenceId] = _editHistory;
 
+        CancelRenderCachePlanning();
+        _renderCache.ResetProject();
         _project.SelectSequence(id);
+        RestoreSavedPrerenderRegions();
         RebuildTrackDependentPanels();
         _editHistory = _sequenceHistories.TryGetValue(id, out var history) ?
             history : new TimelineEditHistory();

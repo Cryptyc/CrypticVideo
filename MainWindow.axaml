@@ -74,6 +74,10 @@
               <MenuItem Header="Source / Record monitor…" Click="SourceRecord_Click"/>
                <MenuItem Header="Voiceover Recording &amp; Punch-In…" Click="Voiceover_Click"/>
               <MenuItem Header="Adjustment Layers &amp; Presets…" Click="EffectPresets_Click"/>
+               <Separator/>
+               <MenuItem Header="Render in Place / Timeline Range…" Click="RenderInPlace_Click"/>
+               <MenuItem Header="Manage Pre-render Regions…" Click="PreRenderStatus_Click"/>
+               <MenuItem Header="Restore All Pre-render Regions" Click="RestorePreRender_Click"/>
               <MenuItem x:Name="TimelineWindowMenuItem" Header="Detach Timeline…" Click="ToggleTimelineWindow_Click"/>
               <MenuItem Header="Review &amp; Collaboration…" Click="Review_Click"/>
               <Separator/>
