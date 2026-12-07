@@ -27,11 +27,10 @@ public partial class MainWindow
     private async Task ApplyFidelityFallbackAsync(
         RenderingFidelityService.Report report)
     {
-        // A missing/unsupported diagnostic DLL is not evidence that the
-        // renderer produced incorrect pixels. Fail closed only after the
-        // audit tried a native renderer or compared actual native pixels.
-        if (report.NativeCompared && report.NativePassed &&
-            report.SoftwarePassed)
+        // Only measured HLSL-vs-full-export pixel differences can reject
+        // this revision. Software-only failures, device-init failures and
+        // incomplete captures remain warnings, not GPU blacklists.
+        if (report.NativeCompared && report.NativePassed)
         {
             if (IsCurrentFidelityRejected())
             {
@@ -57,8 +56,8 @@ public partial class MainWindow
             PlayCurrentSegment();
         else if (!_playingRequested)
             QueueStillPreview();
-        SetStatus("GPU FX disabled for the current edit revision: parity " +
-            "validation failed or GPU diagnostic capture was incomplete. " +
+        SetStatus("GPU FX disabled for the current edit revision: " +
+            "native output differed from the full-export BGRA reference. " +
             "FFmpeg preview restored. Revalidate after correcting the mismatch.");
     }
 }
