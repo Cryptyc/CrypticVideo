@@ -92,14 +92,22 @@ internal sealed class ScrubDecoderSession
                 _lastPresented == frame;
     }
 
+    /// <summary>When the caller already has the frame in the LRU it can
+    /// move *backwards* behind stdout's read cursor without restarting the
+    /// decoder. The process remains usable for a later forward request.</summary>
+    internal bool RetargetCached(int frame) => Retarget(frame, alreadyCached: true);
+
     /// <summary>False when the requested frame was already passed without
     /// being cached or is outside the retained decoder window. The caller
     /// should then reopen a new bounded process (or use the still cache).</summary>
-    internal bool TryRetarget(int frame)
+    internal bool TryRetarget(int frame) => Retarget(frame, alreadyCached: false);
+
+    private bool Retarget(int frame, bool alreadyCached)
     {
         lock (_gate)
         {
-            if (_finished || frame < _nextUnread || frame > _last)
+            if (_finished || frame < _first || frame > _last ||
+                (!alreadyCached && frame < _nextUnread))
                 return false;
             _latestTarget = frame;
             var changed = _updated;
