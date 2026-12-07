@@ -85,8 +85,8 @@ Check("smart preview cache prioritizes current tile and scrub direction", () =>
 Check("preview pressure throttles only after sustained misses and recovers", () =>
 {
     var pressure = new PreviewRenderPressure();
-    Expect(!pressure.Observe(90, 10, 45),
-        "one uneven interval incorrectly suspended background rendering");
+    Expect(!pressure.Observe(90, 10, 95),
+        "one high-lateness interval incorrectly suspended background rendering");
     Expect(pressure.Observe(80, 20, 120) &&
         pressure.SlowWindows == 2,
         "sustained playback drops failed to throttle FFV1 background work");
