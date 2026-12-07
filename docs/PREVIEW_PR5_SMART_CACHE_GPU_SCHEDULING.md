@@ -51,7 +51,10 @@ available to playback and PR 4's cross-tile scrub reader.
 
 During GPU-first playback, background FFV1 composition is suspended,
 preventing simultaneous FFmpeg cache rendering from competing for
-decode, memory and GPU resources.
+decode, memory and GPU resources. Pausing **either** GPU-first or
+software playback releases pressure throttling, captures the settled
+playhead and replans work after the existing debounce, avoiding a
+permanent cache suspension after the playback clock stops.
 
 The normal playback path reports presentation statistics in intervals.
 The new `PreviewRenderPressure` controller requires **two consecutive
@@ -93,7 +96,9 @@ native GPU worker is busy.
 - **Adaptive quality without mid-playback teardown:** sustained
   playback pressure is recorded by the existing quality machinery, but
   texture resizing continues to happen only at safe playback/paused
-  boundaries. No live audio-clock disruption or texture pool expansion.
+  boundaries. Changing the viewer bounds during GPU-first playback does
+  not start the deferred paused-resize timer. No live audio-clock
+  disruption or texture pool expansion.
 
 The panel's profiling data can show `Native GPU duplicate deadline
 coalesced`, `Native GPU obsolete audio deadline discarded`,
