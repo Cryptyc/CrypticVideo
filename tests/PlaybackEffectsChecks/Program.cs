@@ -82,6 +82,44 @@ Check("smart preview cache prioritizes current tile and scrub direction", () =>
         }
 });
 
+Check("background cache preemption honours graph hash and short frame steps", () =>
+{
+    Expect(!PreviewSchedulingPolicy.PreemptChangedCacheJob(
+            8, 8, "graph-a", "graph-a") &&
+        PreviewSchedulingPolicy.PreemptChangedCacheJob(
+            8, 8, "graph-a", "graph-b") &&
+        PreviewSchedulingPolicy.PreemptChangedCacheJob(
+            8, 8, "graph-a", null) &&
+        PreviewSchedulingPolicy.PreemptChangedCacheJob(
+            8, 12, "graph-a", "graph-a"),
+        "same-tile visual edit or distant seek failed to preempt obsolete FFV1 job");
+    Expect(!PreviewSchedulingPolicy.PreemptForForeground(
+            activeTile: 8, targetTile: 8, sustainedScrub: false) &&
+        !PreviewSchedulingPolicy.PreemptForForeground(
+            activeTile: 9, targetTile: 8, sustainedScrub: false) &&
+        PreviewSchedulingPolicy.PreemptForForeground(
+            activeTile: 8, targetTile: 8, sustainedScrub: true) &&
+        PreviewSchedulingPolicy.PreemptForForeground(
+            activeTile: 12, targetTile: 8, sustainedScrub: false),
+        "nearby one-frame seek destroyed relevant tile or sustained drag failed to cancel it");
+});
+
+Check("per-interval playback lateness catches persistent slow playback", () =>
+{
+    var pressure = new PreviewRenderPressure();
+    // The FFmpeg player resets maxLatenessMs after each telemetry event;
+    // no new-all-time-maximum filter should mask subsequent slow ticks.
+    Expect(!pressure.Observe(100, 0, 130) &&
+        pressure.Observe(100, 0, 115),
+        "two successive slow intervals failed to suspend FFV1 cache");
+    Expect(pressure.Observe(100, 0, 120),
+        "a third slow interval incorrectly resumed the cache");
+    Expect(pressure.Observe(100, 0, 0) &&
+        pressure.Observe(100, 0, 0) &&
+        !pressure.Observe(100, 0, 0),
+        "background cache did not resume after three healthy intervals");
+});
+
 Check("preview pressure throttles only after sustained misses and recovers", () =>
 {
     var pressure = new PreviewRenderPressure();
@@ -120,11 +158,13 @@ Check("native GPU scheduler coalesces duplicate audio deadlines and drops stale 
             PreviewSchedulingPolicy.ObsoleteGpuDeadline(frame, frame + 3) &&
             !PreviewSchedulingPolicy.ObsoleteGpuDeadline(frame + 1, frame),
             "GPU presentation accepted excessively late or future audio frames");
-        Expect(PreviewSchedulingPolicy.DiscardLateGpuFrame(
-                   frame, frame + 4, recentlyPresented: true) &&
+        Expect(!PreviewSchedulingPolicy.DiscardLateGpuFrame(
+                   frame, frame + 4, latestSubmittedFrame: frame - 1) &&
                !PreviewSchedulingPolicy.DiscardLateGpuFrame(
-                   frame, frame + 4, recentlyPresented: false),
-            "late-frame admission starved GPU output after a presentation gap");
+                   frame, frame + 4, latestSubmittedFrame: frame) &&
+               PreviewSchedulingPolicy.DiscardLateGpuFrame(
+                   frame, frame + 4, latestSubmittedFrame: frame + 1),
+            "native GPU discarded the only completed frame under overload");
     }
 });
 
