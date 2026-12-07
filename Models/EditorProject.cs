@@ -655,7 +655,8 @@ public enum TimelineTrackKind { Video, Audio }
 
 public sealed record TimelineTrack(
     string Id, string Name, TimelineTrackKind Kind,
-    bool Visible = true, double Opacity = 1, string GroupId = "")
+    bool Visible = true, double Opacity = 1, string GroupId = "",
+    bool Targeted = true, bool SyncLocked = true)
 {
     public static List<TimelineTrack> Defaults() => new()
     {

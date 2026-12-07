@@ -75,12 +75,13 @@ internal static class TimelineEditing
         if (selected.Count == 0) return false;
         var from = selected.Min(c => c.Start);
         var to = selected.Max(c => c.Start + c.Duration);
-        return RippleDeleteRange(project, from, to);
+        return RippleDeleteRange(project, from, to, clips.Select(c => c.TrackIndex).ToHashSet());
     }
 
     /// <summary>Ripple-remove a timeline interval across all tracks.
     /// Refuses to alter any locked downstream clip or track.</summary>
-    public static bool RippleDeleteRange(EditorProject project, double from, double to)
+    public static bool RippleDeleteRange(EditorProject project, double from, double to,
+        IReadOnlySet<int>? requiredTracks = null)
     {
         from = Quantize(project, from);
         to = Quantize(project, to);
@@ -88,8 +89,9 @@ internal static class TimelineEditing
             from < 0 || to > project.ActiveSequence.DurationSeconds + .0001)
             return false;
         if (to - from < Frame(project) * .5) return false;
-        if (project.Clips.Any(c => project.LockedTracks[c.TrackIndex] &&
-            c.Start + c.Duration > from + 1e-7)) return false;
+        var affected = project.Clips.Where(c => c.Start + c.Duration > from + 1e-7 &&
+            (project.Tracks[c.TrackIndex].SyncLocked || requiredTracks?.Contains(c.TrackIndex) == true)).ToArray();
+        if (!ProfessionalTrimEditing.CanRipple(project, affected)) return false;
         var amount = to - from;
         foreach (var marker in project.Markers.ToArray())
         {
@@ -103,7 +105,7 @@ internal static class TimelineEditing
         var removed = new List<TimelineClip>();
         var newGroups = new Dictionary<string, string>(StringComparer.Ordinal);
 
-        foreach (var clip in project.Clips.ToArray())
+        foreach (var clip in affected)
         {
             var start = clip.Start;
             var end = clip.Start + clip.Duration;
@@ -360,7 +362,7 @@ internal static class TimelineEditing
         double position)
     {
         var frame = Frame(project);
-        var boundaries = project.Clips.SelectMany(c =>
+        var boundaries = project.Clips.Where(c => project.Tracks[c.TrackIndex].Targeted).SelectMany(c =>
             new[] { c.Start, c.Start + c.Duration })
             .Concat(project.Markers.Select(m => m.Time)).Append(0)
             .Distinct().OrderBy(t => t).ToArray();

@@ -120,7 +120,8 @@ internal sealed class AdvancedTimelineEdit
         {
             var end = active.Start + active.Duration;
             foreach (var clip in project.Clips.Where(c => !all.ContainsKey(c.Id) &&
-                c.Start >= end - epsilon))
+                c.Start >= end - epsilon &&
+                (group.Any(g => g.TrackIndex == c.TrackIndex) || project.Tracks[c.TrackIndex].SyncLocked)))
                 followers.Add(Add(clip));
             foreach (var target in targets)
             {

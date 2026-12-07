@@ -227,6 +227,9 @@ public partial class TimelineView : Control
             Label(context, "M", 18, y + 36, 12, strip.Mute ? _header : _text);
             Label(context, "S", 55, y + 36, 12, strip.Solo ? _header : _text);
             DrawTrackLock(context, i, y);
+            Label(context, (definition.Targeted ? "T" : "–") + " / " +
+                (definition.SyncLocked ? "SYNC" : "–"), 11, y + TrackHeight - 15, 9,
+                definition.Targeted ? _text : _muted);
         }
 
         using (context.PushClip(new Rect(HeaderWidth, RulerHeight, Math.Max(0, Bounds.Width - HeaderWidth), TrackHeight * TrackCount)))
@@ -354,7 +357,10 @@ public partial class TimelineView : Control
                                 clip.TimeRemap.SpeedAt(0).ToString("0.#") + "×")
                         : "";
                     var title = label.Length > 24 ? label[..21] + "…" : label;
-                    Label(context, title + speedTag, x + 8, y + 6, 11, Brushes.White);
+                    var sync = ProfessionalTrimEditing.SyncOffset(Project, clip);
+                    var syncTag = sync is long offset && offset != 0 ? $"  [{offset:+#;-#}f]" : "";
+                    Label(context, title + speedTag + syncTag, x + 8, y + 6, 11,
+                        syncTag.Length > 0 ? Brushes.Orange : Brushes.White);
                     if (asset is { IsMissing: true })
                         Label(context, "SOURCE OFFLINE", x + 8, y + 31, 10, _waveBright);
                     else if (asset is null && !string.IsNullOrEmpty(clip.MediaId))

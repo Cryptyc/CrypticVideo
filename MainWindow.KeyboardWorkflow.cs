@@ -165,7 +165,7 @@ public partial class MainWindow
     private void SelectClipAtPlayheadKeyboard()
     {
         var time = _project.PlayheadSeconds;
-        var clip = _project.Clips.Where(c => c.Start <= time + 1e-7 &&
+        var clip = _project.Clips.Where(c => _project.Tracks[c.TrackIndex].Targeted && c.Start <= time + 1e-7 &&
                 c.Start + c.Duration > time + 1e-7)
             .OrderBy(c => c.TrackIndex).FirstOrDefault();
         if (clip is null)
@@ -215,7 +215,7 @@ public partial class MainWindow
                     start ? clipStart : _project.PlayheadSeconds,
                     0, _project.ActiveSequence.DurationSeconds);
             return changed;
-        }, "Ripple trimmed to playhead across all tracks.",
+        }, "Ripple trimmed to playhead on the edit and sync-locked tracks.",
             "Place playhead inside selected clip; all affected tracks must be unlocked.");
         if (changed)
         {

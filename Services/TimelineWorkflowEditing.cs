@@ -120,18 +120,21 @@ internal static class TimelineWorkflowEditing
         }
         // Ripple insert affects the entire sequence; all lanes must be editable.
         var impacted = mode == PlacementMode.Insert
-            ? Enumerable.Range(0, project.Tracks.Count).ToHashSet()
+            ? Enumerable.Range(0, project.Tracks.Count).Where(i => affected.Contains(i) || project.Tracks[i].SyncLocked).ToHashSet()
             : affected;
         if (impacted.Any(i => project.LockedTracks[i]))
             throw new InvalidOperationException("Unlock affected tracks before the edit.");
         var at = placement.RecordIn;
         var length = placement.Duration;
+        if (mode == PlacementMode.Insert && !ProfessionalTrimEditing.CanRipple(project,
+            project.Clips.Where(c => impacted.Contains(c.TrackIndex) && c.Start + c.Duration > at + 1e-7)))
+            throw new InvalidOperationException("Insert would partially move a linked group.");
         if (mode == PlacementMode.Insert)
         {
             // Split every crossing clip first, then move every segment at/after
             // the cut. Preserve per-clip source-time mappings and keyframes.
             var rightGroups = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var clip in project.Clips.ToArray())
+            foreach (var clip in project.Clips.Where(c => impacted.Contains(c.TrackIndex)).ToArray())
             {
                 if (clip.Start + .000001 >= at ||
                     clip.Start + clip.Duration <= at + .000001) continue;
@@ -151,7 +154,7 @@ internal static class TimelineWorkflowEditing
                 project.Clips.Add(right);
             }
             foreach (var clip in project.Clips)
-                if (clip.Start >= at - .000001)
+                if (impacted.Contains(clip.TrackIndex) && clip.Start >= at - .000001)
                     clip.Start += length;
             for (var i = 0; i < project.Markers.Count; i++)
                 if (project.Markers[i].Time >= at - .000001)
@@ -198,7 +201,7 @@ internal static class TimelineWorkflowEditing
         if (laneSet.Any(i => !project.TrackExists(i)))
             throw new InvalidOperationException("A copied track no longer exists.");
         var impacted = mode == PlacementMode.Insert
-            ? Enumerable.Range(0, project.Tracks.Count).ToHashSet() : laneSet;
+            ? Enumerable.Range(0, project.Tracks.Count).Where(i => laneSet.Contains(i) || project.Tracks[i].SyncLocked).ToHashSet() : laneSet;
         if (impacted.Any(i => project.LockedTracks[i]))
             throw new InvalidOperationException("Unlock all affected tracks.");
         foreach (var c in clipboard)
@@ -214,11 +217,14 @@ internal static class TimelineWorkflowEditing
                 throw new InvalidOperationException("Copied multicam angles belong to another sequence.");
         }
         var offset = at - first;
+        if (mode == PlacementMode.Insert && !ProfessionalTrimEditing.CanRipple(project,
+            project.Clips.Where(c => impacted.Contains(c.TrackIndex) && c.Start + c.Duration > at + 1e-7)))
+            throw new InvalidOperationException("Paste insert would partially move a linked group.");
         if (mode == PlacementMode.Insert)
         {
             // A placeholder-free ripple operation: no fake clip or marker.
             var rightGroups = new Dictionary<string, string>(StringComparer.Ordinal);
-            foreach (var clip in project.Clips.ToArray())
+            foreach (var clip in project.Clips.Where(c => impacted.Contains(c.TrackIndex)).ToArray())
             {
                 if (clip.Start + 1e-7 >= at ||
                     clip.Start + clip.Duration <= at + 1e-7) continue;
@@ -238,7 +244,7 @@ internal static class TimelineWorkflowEditing
                 project.Clips.Add(right);
             }
             foreach (var clip in project.Clips)
-                if (clip.Start >= at - 1e-7) clip.Start += duration;
+                if (impacted.Contains(clip.TrackIndex) && clip.Start >= at - 1e-7) clip.Start += duration;
             for (var i = 0; i < project.Markers.Count; i++)
                 if (project.Markers[i].Time >= at - 1e-7)
                     project.Markers[i] = project.Markers[i] with

@@ -266,7 +266,7 @@ internal static class FfmpegMediaService
     public static Process StartVideo(string path, double seekSeconds, double durationSeconds,
         bool singleFrame, ClipEffects? effects = null,
         VideoDecodeBackend backend = VideoDecodeBackend.Software,
-        PreviewAnimation? animation = null)
+        PreviewAnimation? animation = null, bool exactSource = false)
     {
         if (backend == VideoDecodeBackend.Direct3D11 && !OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException("D3D11 video decoding requires Windows.");
@@ -295,7 +295,7 @@ internal static class FfmpegMediaService
         // P010 cover ordinary 8-bit and 10-bit Windows hardware-decoded video.
         var download = backend == VideoDecodeBackend.Direct3D11 ?
             "hwdownload,format=nv12|p010le," : "";
-        var normalise = $"{download}fps={PreviewFps},scale={PreviewWidth}:{PreviewHeight}:force_original_aspect_ratio=decrease," +
+        var normalise = $"{download}{(singleFrame && exactSource ? "" : $"fps={PreviewFps},")}scale={PreviewWidth}:{PreviewHeight}:force_original_aspect_ratio=decrease," +
                         $"pad={PreviewWidth}:{PreviewHeight}:(ow-iw)/2:(oh-ih)/2";
         var animatedVideo = animation is not null && animation.VideoKeyframes.Any(
             k => k.Property != ClipKeyframeProperty.VolumeDb);
@@ -434,14 +434,14 @@ internal static class FfmpegMediaService
 
     public static async Task<byte[]?> DecodeStillAsync(string path, double seconds,
         CancellationToken token, ClipEffects? effects = null,
-        PreviewDecodeMode mode = PreviewDecodeMode.Auto)
+        PreviewDecodeMode mode = PreviewDecodeMode.Auto, bool exactSource = false)
     {
         if (mode == PreviewDecodeMode.Auto && CanUseD3D11(path))
         {
             try
             {
                 var pixels = await DecodeStillAttemptAsync(path, seconds, token,
-                    effects, VideoDecodeBackend.Direct3D11);
+                    effects, VideoDecodeBackend.Direct3D11, exactSource);
                 if (pixels is not null) return pixels;
             }
             catch (OperationCanceledException) { throw; }
@@ -452,15 +452,15 @@ internal static class FfmpegMediaService
             }
         }
         return await DecodeStillAttemptAsync(path, seconds, token,
-            effects, VideoDecodeBackend.Software);
+            effects, VideoDecodeBackend.Software, exactSource);
     }
 
     private static async Task<byte[]?> DecodeStillAttemptAsync(
         string path, double seconds, CancellationToken token,
-        ClipEffects? effects, VideoDecodeBackend backend)
+        ClipEffects? effects, VideoDecodeBackend backend, bool exactSource)
     {
         using var process = StartVideo(path, seconds, 0, singleFrame: true,
-            effects: effects, backend: backend);
+            effects: effects, backend: backend, exactSource: exactSource);
         var stderr = ChildProcess.ReadTailAsync(process.StandardError, ChildProcess.ErrorTailChars);
         byte[]? pixels = new byte[FrameByteCount];
         try

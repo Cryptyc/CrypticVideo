@@ -1,0 +1,240 @@
+using System.Globalization;
+using System.Runtime.InteropServices;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Interactivity;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Media.Imaging;
+using Avalonia.Platform;
+using Avalonia.Threading;
+using CrypticVideo.Models;
+using CrypticVideo.Services;
+
+namespace CrypticVideo;
+
+public partial class MainWindow
+{
+    private async void ProfessionalTrackSettings_Click(object? sender, RoutedEventArgs e)
+    {
+        var project = _project;
+        var sequence = project.ActiveSequenceId;
+        var dialog = new Window { Title = "Track targeting and sync lock", Width = 560,
+            Height = 460, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var panel = new StackPanel { Margin = new Thickness(16), Spacing = 10 };
+        panel.Children.Add(new TextBlock { Text = "Target tracks for edit navigation and source placement. Sync-lock tracks follow ripple edits; explicit edit lanes always follow. Linked groups cannot be partially moved.", TextWrapping = TextWrapping.Wrap });
+        var rows = new List<(string Id, CheckBox Target, CheckBox Sync)>();
+        foreach (var track in project.Tracks)
+        {
+            var target = new CheckBox { Content = "Target", IsChecked = track.Targeted };
+            var sync = new CheckBox { Content = "Sync lock", IsChecked = track.SyncLocked };
+            rows.Add((track.Id, target, sync));
+            panel.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12,
+                Children = { new TextBlock { Text = track.Name, Width = 220 }, target, sync } });
+        }
+        var apply = new Button { Content = "Apply", HorizontalAlignment = HorizontalAlignment.Right };
+        apply.Click += (_, _) =>
+        {
+            if (!ReferenceEquals(project, _project) || sequence != project.ActiveSequenceId) { dialog.Close(); return; }
+            BeginEdit();
+            foreach (var row in rows)
+            {
+                var i = project.Tracks.FindIndex(t => t.Id == row.Id);
+                if (i >= 0) project.Tracks[i] = project.Tracks[i] with { Targeted = row.Target.IsChecked == true,
+                    SyncLocked = row.Sync.IsChecked == true };
+            }
+            CommitEdit();
+            _sourceWindow?.Refresh();
+            dialog.Close();
+        };
+        panel.Children.Add(apply);
+        dialog.Content = new ScrollViewer { Content = panel };
+        await dialog.ShowDialog(this);
+    }
+
+    private void ProfessionalMatchFrame_Click(object? sender, RoutedEventArgs e)
+    {
+        var clip = ProfessionalTrimEditing.AtPlayhead(_project, Timeline.SelectedClipId);
+        var media = clip is null ? null : ProfessionalTrimEditing.Source(_project, clip);
+        if (clip is null || media is null) { SetStatus("No available direct video source on a targeted track at the playhead."); return; }
+        var time = ProfessionalTrimEditing.SourceTime(_project, clip, _project.PlayheadSeconds - clip.Start);
+        SourceRecord_Click(sender, e);
+        _sourceWindow?.MatchSource(media, time);
+        SetStatus($"Match Frame: {media.Name} at source {time:0.000000}s.");
+    }
+
+    private async void ProfessionalReplace_Click(object? sender, RoutedEventArgs e)
+    {
+        var project = _project;
+        var sequence = project.ActiveSequenceId;
+        var selected = SelectedClip();
+        if (selected is null) { SetStatus("Select a clip to replace."); return; }
+        var dialog = new Window { Title = "Replace edit", Width = 520, Height = 320,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var sources = project.Media.Where(m => !m.IsMissing && (selected.IsAudio ? m.HasAudio : m.HasVideo)).ToArray();
+        var picker = new ComboBox { ItemsSource = sources.Select(m => m.Name).ToArray(), SelectedIndex = sources.Length > 0 ? 0 : -1 };
+        var sourceIn = new TextBox { Text = "0", Watermark = "Source In (seconds)" };
+        var feedback = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        var apply = new Button { Content = "Replace" };
+        apply.Click += (_, _) =>
+        {
+            if (!ReferenceEquals(project, _project) || sequence != project.ActiveSequenceId ||
+                !project.Clips.Contains(selected) || picker.SelectedIndex < 0 ||
+                !double.TryParse(sourceIn.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out var time))
+            { feedback.Text = "Choose a valid source and source In."; return; }
+            PausePlayback();
+            BeginEdit();
+            var ok = ProfessionalTrimEditing.Replace(project, selected, sources[picker.SelectedIndex], time);
+            CommitEdit();
+            if (!ok) { feedback.Text = "Replacement blocked by source duration, stream compatibility, linked alignment or locks."; return; }
+            _stillCache.Clear(); RefreshClipViews(); Timeline.SelectClips(new[] { selected.Id }, selected.Id);
+            QueueStillPreview(); dialog.Close(); SetStatus("Replaced clip without changing timeline duration.");
+        };
+        dialog.Content = new StackPanel { Margin = new Thickness(16), Spacing = 10,
+            Children = { new TextBlock { Text = "Replace media without shifting the edit or changing its duration. Source-specific effects and analysis are reset.", TextWrapping = TextWrapping.Wrap },
+                picker, new TextBlock { Text = "Source In (seconds)" }, sourceIn, apply, feedback } };
+        await dialog.ShowDialog(this);
+    }
+
+    private async void ProfessionalTrim_Click(object? sender, RoutedEventArgs e)
+    {
+        var project = _project;
+        var sequence = project.ActiveSequenceId;
+        var chosen = SelectedClip();
+        if (chosen is null) { SetStatus("Select a clip to trim."); return; }
+        var clip = chosen.IsAudio ? TimelineEditing.WithLinkedClips(project, new[] { chosen.Id })
+            .FirstOrDefault(c => !c.IsAudio) ?? chosen : chosen;
+        PausePlayback();
+        StopReverseShuttle();
+        var originalPlayhead = project.PlayheadSeconds;
+        var dialog = new Window { Title = "Professional trim monitor", Width = 800, Height = 680,
+            MinWidth = 600, MinHeight = 480, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var mode = new ComboBox { ItemsSource = new[] { "Ripple In", "Ripple Out", "Roll In", "Roll Out", "Slip", "Slide" }, SelectedIndex = 3 };
+        var frames = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*"),
+            RowDefinitions = new RowDefinitions("Auto,Auto"), ColumnSpacing = 8, RowSpacing = 8 };
+        var info = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        var loop = new Button { Content = "Loop cut in program viewer" };
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
+        var gate = new SemaphoreSlim(1);
+        CancellationTokenSource? request = null;
+        var bitmaps = new List<WriteableBitmap>();
+        bool closed = false, looping = false;
+        double loopStart = 0, loopEnd = 0;
+        bool Valid() => !closed && ReferenceEquals(_project, project) && sequence == project.ActiveSequenceId && project.Clips.Contains(clip);
+        TimelineTool Tool() => mode.SelectedIndex switch { 0 or 1 => TimelineTool.Ripple, 2 or 3 => TimelineTool.Roll, 4 => TimelineTool.Slip, _ => TimelineTool.Slide };
+        bool Left() => mode.SelectedIndex is 0 or 2;
+        double Cut() => Left() || Tool() is TimelineTool.Slip or TimelineTool.Slide ? clip.Start : clip.Start + clip.Duration;
+        void RestartLoop()
+        {
+            if (!Valid()) return;
+            var cut = Cut();
+            loopStart = Math.Max(0, cut - 1.5);
+            loopEnd = Math.Min(project.ActiveSequence.DurationSeconds, cut + 1.5);
+            if (loopEnd - loopStart < TimelineEditing.Frame(project)) { looping = false; timer.Stop(); loop.Content = "Loop cut in program viewer"; return; }
+            SeekTo(loopStart);
+            _playingRequested = true;
+            SetPlayButtons(); PlayCurrentSegment();
+        }
+        timer.Tick += (_, _) =>
+        {
+            if (!Valid()) { timer.Stop(); PausePlayback(); return; }
+            if (looping && (!_playingRequested || project.PlayheadSeconds >= loopEnd)) RestartLoop();
+        };
+        loop.Click += (_, _) =>
+        {
+            looping = !looping;
+            loop.Content = looping ? "Stop loop" : "Loop cut in program viewer";
+            if (looping) { RestartLoop(); if (looping) timer.Start(); }
+            else { timer.Stop(); PausePlayback(); }
+        };
+        async Task RefreshFrames()
+        {
+            if (!Valid()) return;
+            request?.Cancel();
+            var cancel = new CancellationTokenSource();
+            request = cancel;
+            var token = cancel.Token;
+            frames.Children.Clear();
+            foreach (var bitmap in bitmaps) bitmap.Dispose();
+            bitmaps.Clear();
+            var specs = ProfessionalTrimEditing.Boundaries(project, clip, Tool(), Left());
+            var cards = new List<(ProfessionalTrimEditing.Frame Spec, Image Image, TextBlock Label)>();
+            for (var i = 0; i < specs.Length; i++)
+            {
+                var spec = specs[i];
+                var image = new Image { Height = 176, Stretch = Stretch.Uniform };
+                var label = new TextBlock { Text = spec.Media is null ? spec.Label + " • unavailable" :
+                    $"{spec.Label} • {spec.Media.Name} • {spec.Time:0.000}s", TextWrapping = TextWrapping.Wrap };
+                var card = new StackPanel { Spacing = 4, Children = { label, new Border { Background = Brushes.Black, Child = image } } };
+                Grid.SetRow(card, i / 2); Grid.SetColumn(card, i % 2); frames.Children.Add(card);
+                cards.Add((spec, image, label));
+            }
+            try
+            {
+                await Task.Delay(70, token);
+                await gate.WaitAsync(token);
+                try
+                {
+                    foreach (var card in cards)
+                    {
+                        if (card.Spec.Media is null) continue;
+                        try
+                        {
+                            var pixels = await Task.Run(() => FfmpegMediaService.DecodeStillAsync(
+                                card.Spec.Media.FilePath, card.Spec.Time, token, exactSource: true), token);
+                            if (!Valid() || token.IsCancellationRequested || !ReferenceEquals(request, cancel)) return;
+                            if (pixels is null || pixels.Length < FfmpegMediaService.FrameByteCount) { card.Label.Text += " • decode unavailable"; continue; }
+                            var bitmap = new WriteableBitmap(new PixelSize(FfmpegMediaService.PreviewWidth,
+                                FfmpegMediaService.PreviewHeight), new Vector(96, 96), PixelFormats.Bgra8888, AlphaFormat.Opaque);
+                            using (var locked = bitmap.Lock())
+                            {
+                                var stride = FfmpegMediaService.PreviewWidth * 4;
+                                for (var y = 0; y < FfmpegMediaService.PreviewHeight; y++)
+                                    Marshal.Copy(pixels, y * stride, IntPtr.Add(locked.Address, y * locked.RowBytes), stride);
+                            }
+                            bitmaps.Add(bitmap); card.Image.Source = bitmap;
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception ex) { if (!token.IsCancellationRequested && Valid()) card.Label.Text += " • " + ex.Message; }
+                    }
+                }
+                finally { gate.Release(); }
+            }
+            catch (OperationCanceledException) { }
+            finally { if (ReferenceEquals(request, cancel)) request = null; cancel.Dispose(); }
+        }
+        var controls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        foreach (var delta in new[] { -5, -1, 1, 5 })
+        {
+            var button = new Button { Content = $"{delta:+#;-#} frame(s)" };
+            button.Click += (_, _) =>
+            {
+                if (!Valid()) return;
+                PausePlayback();
+                BeginEdit();
+                var ok = TimelinePrecisionEditing.ApplyAdvancedFrames(project, clip, Tool(), Left(), delta, out var applied);
+                CommitEdit();
+                info.Text = ok ? $"Applied {applied:+#;-#;0} frames • cut {Cut():0.000}s" :
+                    "Trim blocked by source handles, track locks, linked clips or missing adjacent edits.";
+                if (ok) { _stillCache.Clear(); _ = RefreshFrames(); }
+                if (looping) RestartLoop(); else SeekTo(Cut());
+            };
+            controls.Children.Add(button);
+        }
+        controls.Children.Add(loop);
+        mode.SelectionChanged += (_, _) => { if (Valid()) { _ = RefreshFrames(); if (looping) RestartLoop(); } };
+        dialog.Closed += (_, _) =>
+        {
+            closed = true; timer.Stop(); looping = false; request?.Cancel();
+            frames.Children.Clear(); foreach (var bitmap in bitmaps) bitmap.Dispose(); bitmaps.Clear();
+            PausePlayback();
+            if (ReferenceEquals(_project, project) && sequence == project.ActiveSequenceId) SeekTo(Math.Min(originalPlayhead, project.ActiveSequence.DurationSeconds));
+        };
+        dialog.Content = new ScrollViewer { Content = new StackPanel { Margin = new Thickness(16), Spacing = 10,
+            Children = { new TextBlock { Text = clip.Name, FontSize = 18, FontWeight = FontWeight.Bold },
+                new TextBlock { Text = "Source boundary views • edits commit individually and can be undone. Loop previews the actual program around the cut in the main viewer.", TextWrapping = TextWrapping.Wrap },
+                mode, frames, controls, info } } };
+        _ = RefreshFrames();
+        await dialog.ShowDialog(this);
+    }
+}

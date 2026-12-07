@@ -205,7 +205,7 @@ internal sealed class SourceRecordWindow : Window
             _source.SelectedItem = sources.FirstOrDefault(m => m.Id == id) ??
                 sources.FirstOrDefault();
             var current = _track.SelectedItem as TimelineTrack;
-            var tracks = project.Tracks.ToArray();
+            var tracks = project.Tracks.Where(t => t.Targeted).ToArray();
             _track.ItemsSource = tracks;
             _track.SelectedItem = tracks.FirstOrDefault(t => t.Id == current?.Id) ??
                 tracks.FirstOrDefault(t => t.Kind == TimelineTrackKind.Video) ??
@@ -227,7 +227,18 @@ internal sealed class SourceRecordWindow : Window
         RequestFrame();
     }
 
-    private void RequestFrame()
+    internal void MatchSource(MediaAsset media, double sourceTime)
+    {
+        Refresh(media);
+        _updating = true;
+        try { _seek.Value = Math.Clamp(sourceTime, 0, _seek.Maximum); }
+        finally { _updating = false; }
+        _sourceIn.Text = sourceTime.ToString("R", CultureInfo.InvariantCulture);
+        _sourceOut.Text = "";
+        RequestFrame(exact: true);
+    }
+
+    private void RequestFrame(bool exact = false)
     {
         if (_closing) return;
         var media = _source.SelectedItem as MediaAsset;
@@ -259,7 +270,7 @@ internal sealed class SourceRecordWindow : Window
 
         // A static-image source never benefits from a persistent video
         // pipe. Retain the established exact single-frame decoder.
-        if (GraphicOverlayService.IsImageFile(path))
+        if (exact || GraphicOverlayService.IsImageFile(path))
         {
             _sourceScrub?.Complete();
             _decode?.Cancel();
@@ -339,7 +350,7 @@ internal sealed class SourceRecordWindow : Window
             try
             {
                 var pixels = await FfmpegMediaService.DecodeStillAsync(path,
-                    seconds, token);
+                    seconds, token, exactSource: true);
                 if (!_closing && !token.IsCancellationRequested &&
                     ReferenceEquals(_decode, cancel) && pixels is not null)
                     PresentSourcePixels(pixels);
@@ -469,7 +480,7 @@ internal sealed class SourceRecordWindow : Window
         try
         {
             var current = _project();
-            var index = current.Tracks.FindIndex(t => t.Id == track.Id);
+            var index = current.Tracks.FindIndex(t => t.Id == track.Id && t.Targeted);
             var placement = TimelineWorkflowEditing.ResolveThreePoint(
                 Read(_sourceIn), Read(_sourceOut), Read(_recordIn), Read(_recordOut),
                 media.DurationSeconds, current.FrameRate);
