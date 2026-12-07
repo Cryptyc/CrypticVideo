@@ -149,7 +149,9 @@ public partial class MainWindow
                         BackgroundPreviewCache.SegmentFrames));
                 var hints = _cacheNavigation.Hints(
                     _playingRequested,
-                    AdaptivePreviewPolicy.HighMemoryPressure(), tiles);
+                    AdaptivePreviewPolicy.HighMemoryPressure(), tiles,
+                    framesPerSecond: snapshot.FramesPerSecond,
+                    tileRenderSeconds: _renderCache.EstimatedTileRenderSeconds);
                 CancellationTokenSource cancellation;
                 long generation;
                 // The completion of an older snapshot must not resume the
