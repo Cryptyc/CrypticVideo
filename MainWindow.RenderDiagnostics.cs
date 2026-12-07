@@ -496,26 +496,32 @@ public partial class MainWindow
                 _lastFidelityReport = report;
                 parityText.Text = RenderingFidelityService.Format(report);
                 parityExport.IsEnabled = true;
+                parityStatus.Text = "Confirming source media content has not changed…";
+                var originalMediaUnchanged = await
+                    RenderingFidelitySourceIdentity.InputsUnchangedAsync(
+                        source, report.MediaFingerprint, generation.Token);
+                if (_rendererDiagnosticsWindow != window || _closing) return;
                 if (ReferenceEquals(_project, project) &&
                     _project.ActiveSequenceId == sequenceId &&
                     _revision == revision &&
                     _proxies.Revision == proxyRevision &&
-                    RenderingFidelityService.InputsUnchanged(
-                        source, report.MediaFingerprint))
+                    originalMediaUnchanged)
                 {
                     await ApplyFidelityFallbackAsync(report);
                     parityStatus.Text = report.Status switch
                     {
                         "Passed" => "Measured parity passed on all sampled frames.",
-                        "NativeMismatch" => "Native GPU fidelity mismatch: " +
-                            "GPU FX disabled for this revision; FFmpeg restored.",
-                        "NativeCaptureFailed" => "Native GPU capture failed: " +
-                            "GPU FX disabled for this revision; FFmpeg restored.",
-                        "SoftwareMismatch" => report.NativeAttempted
-                            ? "Export/preview graph mismatch; native GPU " +
-                              "disabled for this revision pending correction."
-                            : "Software preview differs from the export " +
-                              "graph; inspect frame error metrics.",
+                        "NativeMismatch" => "Native GPU differs from the " +
+                            "complete export BGRA reference; GPU FX blocked " +
+                            "for this revision.",
+                        "NativeCaptureFailed" => "Native GPU capture was incomplete; " +
+                            "fidelity remains unverified. No GPU blacklist applied.",
+                        "SoftwareMismatch" => "Software preview differs " +
+                            "from the complete export graph; GPU is not blocked " +
+                            "without separate native mismatch evidence.",
+                        "MultipleMismatches" => "Both software and native " +
+                            "outputs differ from the complete export graph; " +
+                            "GPU FX disabled for this revision.",
                         _ => "FFmpeg comparison complete; native parity " +
                             "could not be verified on this device/sequence."
                     };
