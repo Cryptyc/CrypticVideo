@@ -21,15 +21,32 @@ internal static class SourceProcessingService
             !SourceMediaSettings.IsValid(draft, asset.DurationSeconds, asset.HasVideo,
                 asset.HasAudio, asset.AudioChannelLayout))
             throw new ArgumentException("Invalid source preview settings.");
-        var frame = 1d / canvas.FrameRate.Value;
-        var at = asset.IsStillImage ? 0 : Math.Clamp(time, 0, Math.Max(0, asset.DurationSeconds - frame));
-        var clip = new RenderClip(asset.Name, asset.FilePath, 0, 0, frame, at,
+        // Seek with pre-roll and decode a bounded source-aware window; a
+        // single 60fps output interval may contain no 24fps input sample.
+        var rate = canvas.FrameRate.Value;
+        var sourceFps = asset.FramesPerSecond is > 0 and <= 240 ? asset.FramesPerSecond : 24;
+        var targetFrame = Math.Max(0L, (long)Math.Floor(Math.Clamp(time, 0,
+            Math.Max(0, asset.DurationSeconds - 1 / rate)) * rate + 1e-7));
+        var padding = Math.Clamp((long)Math.Ceiling(rate * Math.Max(.25, 3 / sourceFps)), 1, (long)(8 * rate));
+        var firstFrame = asset.IsStillImage ? 0 : Math.Max(0, targetFrame - padding);
+        var at = firstFrame / rate;
+        var duration = asset.IsStillImage ? 1 / rate : Math.Max(1 / rate,
+            Math.Min(asset.DurationSeconds - at, (targetFrame - firstFrame + padding + 1) / rate));
+        var clip = new RenderClip(asset.Name, asset.FilePath, 0, 0, duration, at,
             new ClipEffects(), false, false, "", Array.Empty<ClipKeyframe>(),
             VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0,
             IsStillImage: asset.IsStillImage, ColourInfo: asset.ColourInfo,
             Fit: CanvasFit.Fit, SourceCorrection: draft.Correction,
             SourceEffects: draft.EffectList.ToArray());
-        return new RenderSequence(new[] { clip }, frame, canvas, ColourSettings: colour);
+        return new RenderSequence(new[] { clip }, duration, canvas, ColourSettings: colour);
+    }
+
+    internal static int PreviewFrame(RenderSequence window, double time)
+    {
+        if (window.Clips[0].IsStillImage) return 0;
+        var rate = window.FramesPerSecond;
+        var frame = (int)Math.Floor((time - window.Clips[0].SourceIn) * rate + 1e-7);
+        return Math.Clamp(frame, 0, Math.Max(0, (int)Math.Floor(window.DurationSeconds * rate + 1e-7) - 1));
     }
 
     public static string Video(SourceCorrection? correction, IEnumerable<StackEffect>? effects) =>

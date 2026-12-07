@@ -38,9 +38,7 @@ public partial class MainWindow
             // Save/autosave captures use the revision to detect edits made
             // while a previous asynchronous save is in progress.
             ++_revision;
-            _dirty = true;
-            _lastAutosavedRevision = -1;
-            UpdateProjectTitle();
+            MarkDocumentDirty();
         }
         InvalidateRenderCacheStills();
         RequestRenderCacheSchedule();

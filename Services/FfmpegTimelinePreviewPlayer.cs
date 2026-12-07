@@ -543,6 +543,42 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     }
 
     /// <summary>Decode an exact composite frame (single-frame compatibility API).</summary>
+    // Render the padded isolated source window without the ordinary still
+    // API's one-frame slice. Select the desired sequence frame AFTER fps
+    // conversion, source processing and the production colour pipeline.
+    internal static async Task<byte[]> DecodeSourcePreviewAsync(RenderSequence window, int frame, CancellationToken token)
+    {
+        if (frame < 0 || frame >= Math.Ceiling(window.DurationSeconds * window.FramesPerSecond))
+            throw new ArgumentOutOfRangeException(nameof(frame));
+        var graph = TimelinePreviewGraph.VideoFilter(window);
+        const string pad = "[vout]";
+        if (!graph.EndsWith(pad, StringComparison.Ordinal))
+            throw new InvalidOperationException("Unexpected source preview graph output.");
+        graph = graph[..^pad.Length] + "[cv_source_window];[cv_source_window]select='eq(n\\," +
+            frame.ToString(CultureInfo.InvariantCulture) + ")',setpts=PTS-STARTPTS[vout]";
+        var script = await WriteScriptAsync(graph, token);
+        Process? process = null;
+        Task<string>? stderr = null;
+        try
+        {
+            process = StartProcess(window, script, video: true, hardware: false, maxFrames: 1);
+            using var cancel = token.Register(() => FfmpegMediaService.Kill(process));
+            stderr = ReadLastErrorsAsync(process.StandardError);
+            var pixels = new byte[FrameBytes];
+            await ScrubProcessWatchdog.ReadFrameAsync(process, pixels, token);
+            await ScrubProcessWatchdog.WaitForExitAsync(process, token);
+            if (process.ExitCode != 0) throw new InvalidOperationException("Source preview decoder failed: " + await stderr);
+            return pixels;
+        }
+        finally
+        {
+            FfmpegMediaService.Kill(process);
+            if (stderr is not null) { try { await stderr; } catch (IOException) { } catch (ObjectDisposedException) { } }
+            process?.Dispose();
+            File.Delete(script);
+        }
+    }
+
     public static async Task<byte[]?> DecodeStillAsync(RenderSequence sequence,
         double position, PreviewDecodeMode mode, CancellationToken token)
     {

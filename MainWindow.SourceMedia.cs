@@ -223,7 +223,7 @@ public partial class MainWindow
             CancellationTokenSource? pending = null;
             var gate = new SemaphoreSlim(1, 1);
             var closed = false;
-            async Task RenderDraftAsync(RenderSequence snapshot, CancellationTokenSource request, string label)
+            async Task RenderDraftAsync(RenderSequence snapshot, int frame, CancellationTokenSource request, string label)
             {
                 var token = request.Token;
                 try
@@ -233,8 +233,8 @@ public partial class MainWindow
                     byte[]? pixels;
                     try
                     {
-                        pixels = await Task.Run(() => FfmpegTimelinePreviewPlayer.DecodeStillAsync(
-                            snapshot, 0, PreviewDecodeMode.Software, token), token);
+                        pixels = await Task.Run(() => FfmpegTimelinePreviewPlayer.DecodeSourcePreviewAsync(
+                            snapshot, frame, token), token);
                     }
                     finally { gate.Release(); }
                     token.ThrowIfCancellationRequested();
@@ -281,13 +281,14 @@ public partial class MainWindow
                 {
                     var snapshot = SourceProcessingService.PreviewSequence(asset, draft,
                         project.SequenceSettings, project.ColourSettings, position.Value);
+                    var frame = SourceProcessingService.PreviewFrame(snapshot, position.Value);
                     var label = (bypass.IsChecked == true ? "Bypassed" : compare.IsChecked == true ? "Before" : "Draft") +
-                        $" • {snapshot.Clips[0].SourceIn:0.###}s";
+                        $" • {snapshot.Clips[0].SourceIn + frame / snapshot.FramesPerSecond:0.###}s";
                     var request = new CancellationTokenSource();
                     request.CancelAfter(TimeSpan.FromSeconds(30));
                     pending = request;
                     previewStatus.Text = "Rendering " + label + "…";
-                    _ = RenderDraftAsync(snapshot, request, label);
+                    _ = RenderDraftAsync(snapshot, frame, request, label);
                 }
                 catch (Exception ex) { previewStatus.Text = ex.Message; }
             };

@@ -193,15 +193,16 @@ internal static partial class ProjectFileService
         var temporary = target + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            var json = JsonSerializer.Serialize(project, JsonOptions);
-            // Refuse oversized snapshots before touching existing recovery copies
-            // or replacing the previously readable document. Count UTF-8 bytes,
-            // not characters; check the actual on-disk size as well.
-            if (System.Text.Encoding.UTF8.GetByteCount(json) > MaximumProjectBytes)
-                throw new InvalidDataException("Project exceeds the supported 32 MB limit; previous save retained. Reduce source annotations or split the project.");
-            await AtomicFile.WriteFlushedAsync(temporary, json, token);
-            if (new FileInfo(temporary).Length > MaximumProjectBytes)
-                throw new InvalidDataException("Project exceeds the supported 32 MB limit; previous save retained.");
+            // Stream UTF-8 directly to the bounded staging file. Do not
+            // allocate a complete JSON string or byte array before the limit.
+            await using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write,
+                FileShare.None, 64 * 1024, FileOptions.Asynchronous))
+            {
+                using var bounded = new BoundedProjectWriteStream(file, MaximumProjectBytes);
+                await JsonSerializer.SerializeAsync(bounded, project, JsonOptions, token);
+                await bounded.FlushAsync(token);
+                file.Flush(flushToDisk: true);
+            }
             token.ThrowIfCancellationRequested();
             // Rotate only fully readable project snapshots. A failed save
             // never changes the previous target, nor its recovery versions.
