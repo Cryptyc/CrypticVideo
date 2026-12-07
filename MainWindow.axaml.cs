@@ -90,6 +90,7 @@ public partial class MainWindow : Window
     // PR 4: one live demand-driven FFmpeg decoder per scrub window. Its
     // target may change repeatedly without relaunching the filter graph.
     private ScrubDecoderSession? _scrubDecoderSession;
+    private CancellationTokenSource? _reverseScrubWarmCancellation;
     private int _previousScrubFrame = -1;
     private long _previousScrubRevision = -1;
     private int _previousScrubProxyRevision = -1;
@@ -282,6 +283,7 @@ public partial class MainWindow : Window
             StopReverseShuttle();
             SetExplorerDropHighlight(false);
             _seekCancellation?.Cancel();
+            _reverseScrubWarmCancellation?.Cancel();
             _effectRefreshCancellation?.Cancel();
             _maskTrackingCancellation?.Cancel();
             _stabilizationCancellation?.Cancel();
@@ -1805,6 +1807,7 @@ public partial class MainWindow : Window
 
     private void PausePlayback()
     {
+        _reverseScrubWarmCancellation?.Cancel();
         StopVoiceoverForPause();
         StopReverseShuttle();
         CancelVstAudioPreparation();
@@ -2433,6 +2436,17 @@ public partial class MainWindow : Window
                 previousScrubFrame, lastPlayable, prefetch,
                 AdaptivePreviewPolicy.HighMemoryPressure());
             var session = new ScrubDecoderSession(window, frame);
+            // The first reverse frame MUST be presented before any
+            // speculative lookbehind work competes for the decoder gate.
+            var reverseStart = ScrubDecoderSession.ReversePrefetchStart(
+                frame, previousScrubFrame);
+            if (reverseStart < frame)
+            {
+                var reverseWarm = new CancellationTokenSource();
+                _reverseScrubWarmCancellation = reverseWarm;
+                _ = WarmReverseLookbehindAsync(sequence, session,
+                    reverseStart, frame, revision, proxyRevision, reverseWarm);
+            }
             var cancellation = new CancellationTokenSource();
             _seekCancellation = cancellation;
             _scrubDecoderSession = session;
@@ -2528,6 +2542,73 @@ public partial class MainWindow : Window
                 // A completed burst no longer owns a native process or
                 // cancellation registration. Dispose each CTS even when
                 // it was superseded by another seek.
+                cancellation.Dispose();
+            });
+        }
+    }
+
+    /// <summary>Reverse prefetch is opportunistic, not a prerequisite for
+    /// showing the requested image. Only a confirmed first-frame
+    /// presentation can trigger the extra bounded FFmpeg read.</summary>
+    private async Task WarmReverseLookbehindAsync(RenderSequence sequence,
+        ScrubDecoderSession session, int firstFrame, int targetFrame,
+        long revision, int proxyRevision, CancellationTokenSource cancellation)
+    {
+        var token = cancellation.Token;
+        var count = targetFrame - firstFrame;
+        try
+        {
+            if (count <= 0) return;
+            // The primary decoder starts immediately; allow the 220 ms
+            // high-quality refiner to queue ahead of this speculative work.
+            await Task.Delay(450, token);
+            await _stillDecodeGate.WaitAsync(token);
+            try
+            {
+                if (_closing || _playingRequested ||
+                    revision != _revision ||
+                    proxyRevision != _proxies.Revision ||
+                    !ReferenceEquals(_reverseScrubWarmCancellation, cancellation) ||
+                    !session.WasPresented(targetFrame))
+                    return;
+                await Task.Run(() =>
+                    FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(
+                        sequence, SequenceTimecode.SecondsAt(firstFrame,
+                            sequence.FrameRate), count, _decodeMode,
+                        async (offset, pixels) =>
+                        {
+                            await Dispatcher.UIThread.InvokeAsync(() =>
+                            {
+                                if (_closing || _playingRequested ||
+                                    !PreviewFrameConsistency.AcceptStill(
+                                        token.IsCancellationRequested,
+                                        revision, _revision, proxyRevision,
+                                        _proxies.Revision))
+                                    return;
+                                // Speculative frames are never presented to
+                                // the viewer over the requested still.
+                                _stillCache.Store(revision, firstFrame + offset,
+                                    proxyRevision, pixels);
+                            }).GetTask();
+                        }, token, _renderCache, _previewResolutionMode),
+                    token);
+                RendererProfiler.Observe("Paused reverse frames warmed", count);
+            }
+            finally { _stillDecodeGate.Release(); }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception ex)
+        {
+            if (!_closing && !token.IsCancellationRequested)
+                DiagnosticsLog.LogIgnored("Optional reverse scrub lookbehind", ex);
+        }
+        finally
+        {
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (ReferenceEquals(_reverseScrubWarmCancellation,
+                    cancellation))
+                    _reverseScrubWarmCancellation = null;
                 cancellation.Dispose();
             });
         }
