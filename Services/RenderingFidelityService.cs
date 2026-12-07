@@ -39,7 +39,8 @@ internal static class RenderingFidelityService
     internal sealed record FrameResult(
         long Frame, double TimeSeconds,
         Difference SoftwareVsExport,
-        Difference? NativeVsExport, Difference? NativeVsSoftware);
+        Difference? NativeVsExport, Difference? NativeVsSoftware,
+        Difference? DeliveryFormatDelta = null);
 
     internal sealed record Report(
         string Status, string GraphSha256, string MediaFingerprint,
@@ -51,6 +52,11 @@ internal static class RenderingFidelityService
         // Hash the actual FFmpeg executable to identify codec/filter
         // changes across machines without disclosing local file paths.
         public string FfmpegSha256 { get; init; } = "";
+        public string FidelityScope { get; init; } =
+            "Sampled 960x540 SDR BGRA8 effect parity, before final YUV420p export " +
+            "conversion. Not full-resolution, HDR, encoded delivery, monitor " +
+            "ICC/display output or complete-timeline certification.";
+        public string DeliveryFormatGraphSha256 { get; init; } = "";
     }
 
     internal static Difference Compare(
@@ -161,61 +167,130 @@ internal static class RenderingFidelityService
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)))
             .ToLowerInvariant();
 
-    private static string MediaFingerprint(RenderSequence sequence)
+    private static ExportSettings ReferenceSettings => new(
+        "parity-reference.mp4", "libx264", Width, Height, 1000,
+        OutputColour: VideoColourSpace.Rec709, SdrPreview: true);
+
+    /// <summary>
+    /// The output graph is built from the COMPLETE timeline; only the
+    /// terminal output stream is sampled by frame number. No preview slicing
+    /// or rebase ever enters the export reference path. The reference is
+    /// converted to BGRA before YUV420p; a separate diagnostic pass includes
+    /// the actual output-format conversion.
+    /// </summary>
+    internal static string BuildFullReferenceGraph(
+        RenderSequence sequence, IReadOnlyList<long> frames,
+        bool deliveryFormat)
     {
-        var builder = new StringBuilder();
-        foreach (var path in TimelineNestedGraph.LeafInputs(sequence)
-            .Select(c => c.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase)
-            .OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
-        {
-            var file = new FileInfo(path);
-            builder.Append(path).Append('|')
-                .Append(file.Exists ? file.Length : -1).Append('|')
-                .Append(file.Exists ? file.LastWriteTimeUtc.Ticks : 0).Append('\n');
-        }
-        return Fingerprint(builder.ToString());
+        if (frames.Count == 0 || frames.Count > MaximumSamples ||
+            frames.Any(frame => frame < 0) ||
+            !frames.SequenceEqual(frames.Distinct().OrderBy(frame => frame)))
+            throw new ArgumentException(
+                "Reference sample frame numbers must be unique, ordered and bounded.");
+        var graph = TimelineRenderService.BuildFilterGraph(
+            sequence, ReferenceSettings, includeAudio: false);
+        const string output = "format=yuv420p[vout];";
+        if (!graph.EndsWith(output, StringComparison.Ordinal))
+            throw new InvalidOperationException(
+                "Unexpected production SDR export format; parity cannot " +
+                "safely bypass the output colour conversion.");
+        var selection = string.Join("+", frames.Select(frame =>
+            $"eq(n\\,{frame})"));
+        var conversion = deliveryFormat ? "format=yuv420p" : "format=bgra";
+        return graph[..^output.Length] + conversion +
+            "[cv_fidelity_full];[cv_fidelity_full]select='" + selection +
+            "',setpts=N/(" + sequence.FrameRate.Ffmpeg +
+            "*TB),format=bgra[vout];";
     }
 
-    /// <summary>Detect files changed outside the editor while a parity
-    /// comparison was running. Project revision checks alone do not catch
-    /// an external transcode or overwrite of the same source path.</summary>
-    internal static bool InputsUnchanged(RenderSequence snapshot,
-        string expectedFingerprint) =>
-        string.Equals(MediaFingerprint(snapshot), expectedFingerprint,
-            StringComparison.Ordinal);
-
-    private static async Task<byte[]> RenderSoftwareAsync(
-        RenderSequence sequence, double time, bool reference,
+    private static async Task<IReadOnlyDictionary<long, byte[]>>
+        RenderFullReferenceAsync(RenderSequence sequence,
+        IReadOnlyList<long> frames, bool deliveryFormat,
         CancellationToken cancellation)
     {
-        var slice = TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(
-            sequence, time, 1d / sequence.FramesPerSecond));
         var script = Path.Combine(Path.GetTempPath(),
-            "cv-parity-" + Guid.NewGuid().ToString("N") + ".txt");
+            "cv-parity-full-" + Guid.NewGuid().ToString("N") + ".txt");
         Process? process = null;
         Task<string>? stderr = null;
         try
         {
-            string graph;
-            if (reference)
+            await File.WriteAllTextAsync(script,
+                BuildFullReferenceGraph(sequence, frames, deliveryFormat),
+                cancellation);
+            // Selected frames are re-timestamped into a consecutive stream,
+            // so StartProcess may request exactly the sample count. This
+            // traverses the full production graph once per comparison mode.
+            process = FfmpegTimelinePreviewPlayer.StartProcess(
+                sequence, script, video: true, hardware: false,
+                maxFrames: frames.Count);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(
+                cancellation);
+            timeout.CancelAfter(TimeSpan.FromMinutes(3));
+            using var kill = timeout.Token.Register(() =>
+                FfmpegMediaService.Kill(process));
+            stderr = process.StandardError.ReadToEndAsync();
+            var output = new Dictionary<long, byte[]>(frames.Count);
+            foreach (var frame in frames)
             {
-                // Production delivery graph: keep its SDR Rec709 output
-                // conversion intact, including the final yuv420p stage.
-                // FFmpeg converts that final video output to BGRA for a
-                // lossless raw read; no codec artefacts are introduced.
-                var settings = new ExportSettings("parity-reference.mp4",
-                    "libx264", Width, Height, 1000,
-                    OutputColour: VideoColourSpace.Rec709,
-                    SdrPreview: true);
-                graph = TimelineRenderService.BuildFilterGraph(slice, settings,
-                    includeAudio: false);
+                var pixels = new byte[FrameBytes];
+                try
+                {
+                    await process.StandardOutput.BaseStream.ReadExactlyAsync(
+                        pixels, timeout.Token);
+                }
+                catch (EndOfStreamException)
+                {
+                    await process.WaitForExitAsync(timeout.Token);
+                    throw new InvalidOperationException(
+                        "Full export graph stopped before sampled frame " +
+                        frame + ": " + await stderr);
+                }
+                catch (OperationCanceledException) when (
+                    !cancellation.IsCancellationRequested)
+                {
+                    throw new TimeoutException(
+                        "Full export graph exceeded its three-minute " +
+                        "fidelity reference budget.");
+                }
+                output.Add(frame, pixels);
             }
-            else
-                graph = TimelinePreviewGraph.VideoFilter(slice);
-            await File.WriteAllTextAsync(script, graph, cancellation);
+            await process.WaitForExitAsync(timeout.Token);
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException(
+                    "Full export graph failed: " + await stderr);
+            return output;
+        }
+        finally
+        {
+            FfmpegMediaService.Kill(process);
+            if (stderr is not null)
+            {
+                try { await stderr; }
+                catch (IOException) { }
+                catch (ObjectDisposedException) { }
+            }
+            process?.Dispose();
+            try { File.Delete(script); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+    }
 
-            process = FfmpegTimelinePreviewPlayer.StartProcess(slice,
-                script, video: true, hardware: false, maxFrames: 1);
+    private static async Task<byte[]> RenderPreviewAsync(
+        RenderSequence sequence, double time, CancellationToken cancellation)
+    {
+        var slice = TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(
+            sequence, time, 1d / sequence.FramesPerSecond));
+        var script = Path.Combine(Path.GetTempPath(),
+            "cv-parity-preview-" + Guid.NewGuid().ToString("N") + ".txt");
+        Process? process = null;
+        Task<string>? stderr = null;
+        try
+        {
+            await File.WriteAllTextAsync(script,
+                TimelinePreviewGraph.VideoFilter(slice), cancellation);
+            process = FfmpegTimelinePreviewPlayer.StartProcess(
+                slice, script, video: true, hardware: false, maxFrames: 1);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(
                 cancellation);
             timeout.CancelAfter(TimeSpan.FromSeconds(45));
@@ -232,18 +307,19 @@ internal static class RenderingFidelityService
             {
                 await process.WaitForExitAsync(timeout.Token);
                 throw new InvalidOperationException(
-                    (reference ? "Export reference" : "Software preview") +
-                    " produced an incomplete BGRA frame: " + await stderr);
+                    "Software preview produced an incomplete BGRA frame: " +
+                    await stderr);
             }
-            catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+            catch (OperationCanceledException) when (
+                !cancellation.IsCancellationRequested)
             {
-                throw new TimeoutException("Parity frame render exceeded 45 seconds.");
+                throw new TimeoutException(
+                    "Preview frame exceeded 45 seconds.");
             }
             await process.WaitForExitAsync(timeout.Token);
             if (process.ExitCode != 0)
                 throw new InvalidOperationException(
-                    (reference ? "Export graph" : "Software preview") +
-                    " failed: " + await stderr);
+                    "Software preview failed: " + await stderr);
             return pixels;
         }
         finally
