@@ -529,6 +529,7 @@ internal static class RenderingFidelityService
             "Delivery-format sample graph SHA-256: " + report.DeliveryFormatGraphSha256,
             "Media fingerprint: " + report.MediaFingerprint,
             "FFmpeg binary SHA-256: " + report.FfmpegSha256,
+            "VERIFICATION SCOPE: " + report.FidelityScope,
             "Thresholds (MAE / P95 / >30 channel delta pixels):",
             $"  Preview: {Limits.Software.MaxMeanAbsoluteError:0.0} / " +
                 $"{Limits.Software.MaxP95ChannelError:0} / " +
@@ -546,7 +547,7 @@ internal static class RenderingFidelityService
         };
         foreach (var f in report.Frames)
         {
-            void Line(string name, Difference? diff)
+            void Line(string name, Difference? diff, bool informational = false)
             {
                 if (diff is null) return;
                 lines.Add($"{f.Frame,6}   {name,-17} " +
@@ -554,12 +555,12 @@ internal static class RenderingFidelityService
                     $"{diff.PsnrDb.ToString("0.0").PadLeft(5),5} " +
                     $"{diff.P95ChannelError,6} {diff.MaximumChannelError,5} " +
                     $"{diff.SeverePixelPercent,6:0.0}% " +
-                    (diff.Passed ? "PASS" : "FAIL"));
+                    (informational ? "INFO" : diff.Passed ? "PASS" : "FAIL"));
             }
             Line("Preview/export", f.SoftwareVsExport);
             Line("GPU/export", f.NativeVsExport);
-            Line("GPU/preview", f.NativeVsSoftware);
-            Line("Export YUV420p", f.DeliveryFormatDelta);
+            Line("GPU/preview", f.NativeVsSoftware, informational: true);
+            Line("Export YUV420p", f.DeliveryFormatDelta, informational: true);
             if (f.NativeVsExport is { } gpu &&
                 Math.Max(Math.Abs(gpu.RedBias), Math.Max(
                     Math.Abs(gpu.GreenBias), Math.Abs(gpu.BlueBias))) >= 1)
