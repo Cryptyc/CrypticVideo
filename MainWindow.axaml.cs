@@ -2033,6 +2033,8 @@ public partial class MainWindow : Window
             // decoder has emitted its last few buffered frames.
             var graphRevision = _revision;
             _activeGpuFirstPlayback = HasEligibleGpuFirstPlan();
+            ResetCachePlaybackPressure();
+            _renderCache.SetForegroundDemand(false, _activeGpuFirstPlayback);
             if (_activeGpuFirstPlayback)
             {
                 _gpuCompositeSurface?.CancelPendingStillTime();
@@ -2189,7 +2191,7 @@ public partial class MainWindow : Window
         // GC / system memory pressure may change while the user plays a
         // sequence; a bounded queue alone does not bound the UI still LRU.
         _stillCache.SetCapacity(AdaptivePreviewPolicy.StillCacheFrames());
-        _gpuCompositeSurface?.ObservePlaybackPressure(_compositePlayer.SlowPreviewWindows);
+        UpdateCachePlaybackPressure(sample);
         var observed = sample.Presented + sample.Dropped;
         var percentage = observed == 0 ? 0 : sample.Dropped * 100.0 / observed;
         var cacheMiB = _stillCache.EstimatedBytes / (1024.0 * 1024);
@@ -2336,6 +2338,7 @@ public partial class MainWindow : Window
     {
         if (_playingRequested || _closing) return;
         _reverseScrubWarmCancellation?.Cancel();
+        NoteCacheSeek(_project.PlayheadSeconds);
         // A paused GPU-first-compatible timeline seeks directly on native
         // decoder textures. Avoid an unnecessary FFmpeg BGRA still render.
         if (TryPresentGpuStill()) return;
