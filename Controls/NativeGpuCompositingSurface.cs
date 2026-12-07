@@ -516,8 +516,9 @@ internal sealed class NativeGpuCompositingSurface : Control
                     _transportSlowWindows, _gpuWorkload.SlowWindows);
                 RendererProfiler.Observe("Native GPU composition wall ms",
                     wallMs);
-                RendererProfiler.Observe("Native GPU workload pressure",
-                    _gpuWorkload.SlowWindows);
+                RendererProfiler.Observe("Native GPU frame-budget overrun",
+                    Math.Max(0, wallMs -
+                        1000d / _monitorSettings.FrameRate.Value));
             }
             // A frame from a superseded plan epoch is still presented. Only
             // one render is ever in flight, so it can never appear after a
