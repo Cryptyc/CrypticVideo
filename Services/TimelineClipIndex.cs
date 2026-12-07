@@ -139,8 +139,10 @@ internal sealed class TimelineClipIndex
         var hits = new HashSet<TimelineClip>();
         void Find(double position)
         {
-            var first = position - threshold;
-            var last = position + threshold;
+            // Widen only the candidate query for floating-point boundary rounding;
+            // SnapDetailed remains the authority for the exact threshold.
+            var first = Math.BitDecrement(position - threshold);
+            var last = Math.BitIncrement(position + threshold);
             var lo = 0; var hi = _edges.Length;
             while (lo < hi)
             {
