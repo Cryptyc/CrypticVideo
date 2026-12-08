@@ -30,7 +30,13 @@ struct alignas(16) LayerConstants {
     Float4 polygon[8], effects[4];
 };
 static_assert(sizeof(LayerConstants)==352, "HLSL parameter layout must be stable");
+struct FrameMetrics {
+    double gpuMs, decodeMs;
+    uint64_t usageBytes, budgetBytes;
+};
+static_assert(sizeof(FrameMetrics)==32, "Telemetry ABI must be stable");
 extern "C" {
+__declspec(dllimport) int __cdecl cv_composite_metrics(void*,FrameMetrics*) noexcept;
 __declspec(dllimport) unsigned int __cdecl cv_composite_abi() noexcept;
 __declspec(dllimport) int __cdecl cv_composite_discard(void*,int) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_capture(
@@ -162,6 +168,19 @@ int wmain(int argc, wchar_t** argv) {
                     result=7;
                     break;
                 }
+                FrameMetrics metrics{};
+                if(cv_composite_metrics(compositor,&metrics)!=0 ||
+                    !(metrics.gpuMs==-1 || (metrics.gpuMs>=0 && metrics.gpuMs<5000)) ||
+                    !(metrics.decodeMs>=0) ||
+                    (!metrics.budgetBytes && metrics.usageBytes)) {
+                    std::fputs("Invalid native frame telemetry.\n",stderr);
+                    result=7;
+                    break;
+                }
+                std::printf("GPU timestamp %.3f ms (-1 unavailable), preparation %.3f ms, local budget %llu/%llu bytes\n",
+                    metrics.gpuMs,metrics.decodeMs,
+                    static_cast<unsigned long long>(metrics.usageBytes),
+                    static_cast<unsigned long long>(metrics.budgetBytes));
                 auto handle=cv_composite_shared_handle(compositor,slot);
                 if(!handle || (slot>0 &&handle==previous[slot-1])) {
                     std::fputs("Shared GPU output missing or aliased.\n",stderr);
