@@ -270,7 +270,9 @@ internal static class ExportQualityControlService
         };
         foreach(var a in args) info.ArgumentList.Add(a);
         // Standard error carries the detector output; it is read line by line below.
-        using var child=ChildProcess.Start(info,"FFmpeg verification",token,drainErrors:false);
+        await using var child=await ChildProcess.StartScheduledAsync(info,"FFmpeg verification",token,
+            GlobalResourceManager.Priority.Normal, cpu: 2, drainErrors:false);
+        token = child.ExecutionToken;
         var process=child.Process;
         var lines=new List<string>();
         var tail=new Queue<string>();
@@ -305,12 +307,14 @@ internal static class ExportQualityControlService
             "format=duration,size,format_name:stream=index,codec_type,codec_name,width,height,start_time,duration",
             "-show_format","-show_streams","-of","json",path})
             psi.ArgumentList.Add(a);
-        using var child=ChildProcess.Start(psi,"ffprobe verification",token);
+        await using var child=await ChildProcess.StartScheduledAsync(psi,"ffprobe verification",token,
+            GlobalResourceManager.Priority.Normal);
+        token = child.ExecutionToken;
         var process=child.Process;
         var stdout=process.StandardOutput.ReadToEndAsync(token);
         await process.WaitForExitAsync(token);
         var result=await stdout;
-        var problems=await child.Errors;
+        var problems=await child.Errors.WaitAsync(token);
         token.ThrowIfCancellationRequested();
         if(process.ExitCode!=0 || result.Length>2_000_000)
             throw new InvalidDataException("ffprobe could not read delivery container: "+

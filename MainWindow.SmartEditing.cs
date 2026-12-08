@@ -223,7 +223,8 @@ public partial class MainWindow
             }
             finally
             {
-                busyFlag=false;_smartEditCancellation=null;
+                busyFlag=false;
+                if(ReferenceEquals(_smartEditCancellation,cancel))_smartEditCancellation=null;
                 import.IsEnabled=true;transcribe.IsEnabled=true;
                 scenes.IsEnabled=true;silence.IsEnabled=true;
                 autoCut.IsEnabled=true;

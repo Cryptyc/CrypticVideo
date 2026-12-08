@@ -39,22 +39,27 @@ internal static class ReviewPackageService
             throw new InvalidOperationException(
                 "Review feedback is larger than the 2 MiB interchange limit. " +
                 "Archive or resolve older threads before exporting a new package.");
+        // Freeze all review metadata before waiting for admission. The
+        // active sequence may change while the package is queued.
+        var html = Html(project.ActiveSequence.Name, version, json, renderedMp4 is not null);
+        var commentsCsv = Csv(project.ActiveSequence.ReviewComments);
         var packageDirectory = Path.GetDirectoryName(Path.GetFullPath(targetZip))!;
         Directory.CreateDirectory(packageDirectory);
         var temporary = Path.Combine(packageDirectory,
             "." + Guid.NewGuid().ToString("N") + ".review-tmp");
         try
         {
+            using var admission = await GlobalResourceManager.Shared.AcquireAsync(
+                GlobalResourceManager.Priority.Normal, 1, 2, token, "Review package archive");
+            token = admission.Token;
             await using (var output = new FileStream(temporary, FileMode.CreateNew,
                 FileAccess.Write, FileShare.None, 81920, useAsync: true))
             using (var zip = new ZipArchive(output, ZipArchiveMode.Create,
                 leaveOpen: true))
             {
-                await AddText(zip, "review.html", Html(project.ActiveSequence.Name,
-                    version, json, renderedMp4 is not null), token);
+                await AddText(zip, "review.html", html, token);
                 await AddText(zip, "review-feedback.json", json, token);
-                await AddText(zip, "comments.csv",
-                    Csv(project.ActiveSequence.ReviewComments), token);
+                await AddText(zip, "comments.csv", commentsCsv, token);
                 if (renderedMp4 is not null)
                 {
                     var entry = zip.CreateEntry("review.mp4",

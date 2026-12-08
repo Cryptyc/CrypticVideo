@@ -211,6 +211,7 @@ internal static class RenderingFidelityService
         var script = Path.Combine(Path.GetTempPath(),
             "cv-parity-full-" + Guid.NewGuid().ToString("N") + ".txt");
         Process? process = null;
+        ChildProcess? child = null;
         Task<string>? stderr = null;
         try
         {
@@ -220,15 +221,18 @@ internal static class RenderingFidelityService
             // Selected frames are re-timestamped into a consecutive stream,
             // so StartProcess may request exactly the sample count. This
             // traverses the full production graph once per comparison mode.
-            process = FfmpegTimelinePreviewPlayer.StartProcess(
-                sequence, script, video: true, hardware: false,
-                maxFrames: frames.Count);
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellation);
+            child = await ChildProcess.StartScheduledTrackedAsync(
+                () => FfmpegTimelinePreviewPlayer.StartProcess(sequence, script,
+                    video: true, hardware: false, maxFrames: frames.Count),
+                "Fidelity export reference", cancellation, GlobalResourceManager.Priority.Normal,
+                cpu: 2, disk: 2, drainErrors: false);
+            process = child.Process;
+            cancellation = child.ExecutionToken;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             timeout.CancelAfter(TimeSpan.FromMinutes(3));
             using var kill = timeout.Token.Register(() =>
                 FfmpegMediaService.Kill(process));
-            stderr = process.StandardError.ReadToEndAsync();
+            stderr = process.StandardError.ReadToEndAsync(timeout.Token);
             var output = new Dictionary<long, byte[]>(frames.Count);
             foreach (var frame in frames)
             {
@@ -262,17 +266,22 @@ internal static class RenderingFidelityService
         }
         finally
         {
-            FfmpegMediaService.Kill(process);
-            if (stderr is not null)
+            try
             {
-                try { await stderr; }
-                catch (IOException) { }
-                catch (ObjectDisposedException) { }
+                if (child is not null) await child.DisposeAsync();
+                if (stderr is not null)
+                {
+                    try { await stderr.WaitAsync(TimeSpan.FromSeconds(5)); }
+                    catch (Exception ex) when (ex is IOException or ObjectDisposedException
+                        or OperationCanceledException or TimeoutException) { }
+                }
             }
-            process?.Dispose();
-            try { File.Delete(script); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            finally
+            {
+                try { File.Delete(script); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
     }
 
@@ -284,19 +293,24 @@ internal static class RenderingFidelityService
         var script = Path.Combine(Path.GetTempPath(),
             "cv-parity-preview-" + Guid.NewGuid().ToString("N") + ".txt");
         Process? process = null;
+        ChildProcess? child = null;
         Task<string>? stderr = null;
         try
         {
             await File.WriteAllTextAsync(script,
                 TimelinePreviewGraph.VideoFilter(slice), cancellation);
-            process = FfmpegTimelinePreviewPlayer.StartProcess(
-                slice, script, video: true, hardware: false, maxFrames: 1);
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(
-                cancellation);
+            child = await ChildProcess.StartScheduledTrackedAsync(
+                () => FfmpegTimelinePreviewPlayer.StartProcess(slice, script,
+                    video: true, hardware: false, maxFrames: 1),
+                "Fidelity preview comparison", cancellation, GlobalResourceManager.Priority.Normal,
+                cpu: 2, disk: 2, drainErrors: false);
+            process = child.Process;
+            cancellation = child.ExecutionToken;
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             timeout.CancelAfter(TimeSpan.FromSeconds(45));
             using var kill = timeout.Token.Register(() =>
                 FfmpegMediaService.Kill(process));
-            stderr = process.StandardError.ReadToEndAsync();
+            stderr = process.StandardError.ReadToEndAsync(timeout.Token);
             var pixels = new byte[FrameBytes];
             try
             {
@@ -324,17 +338,22 @@ internal static class RenderingFidelityService
         }
         finally
         {
-            FfmpegMediaService.Kill(process);
-            if (stderr is not null)
+            try
             {
-                try { await stderr; }
-                catch (IOException) { }
-                catch (ObjectDisposedException) { }
+                if (child is not null) await child.DisposeAsync();
+                if (stderr is not null)
+                {
+                    try { await stderr.WaitAsync(TimeSpan.FromSeconds(5)); }
+                    catch (Exception ex) when (ex is IOException or ObjectDisposedException
+                        or OperationCanceledException or TimeoutException) { }
+                }
             }
-            process?.Dispose();
-            try { File.Delete(script); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            finally
+            {
+                try { File.Delete(script); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
     }
 

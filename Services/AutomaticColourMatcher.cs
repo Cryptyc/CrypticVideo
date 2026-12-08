@@ -60,6 +60,9 @@ internal static class AutomaticColourMatcher
     {
         if (!CanAnalyze(clip, asset))
             throw new InvalidOperationException("Colour matching needs online Rec.709 video or still-image footage.");
+        using var admission = await GlobalResourceManager.Shared.AcquireAsync(
+            GlobalResourceManager.Priority.Normal, 1, 1, token, "Colour match analysis");
+        token = admission.Token;
         // Three spread-out samples reduce the effect of a single unusually
         // dark or bright frame. Still sources are decoded only once.
         var positions = asset.IsStillImage ? new[] { 0.0 } :

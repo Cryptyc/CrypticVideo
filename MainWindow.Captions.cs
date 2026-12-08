@@ -453,7 +453,19 @@ public partial class MainWindow
             CaptionMessage("Select a source audio/video clip containing speech on the timeline.");
             return;
         }
-        var sequenceId = _project.ActiveSequenceId;
+        var project = _project;
+        var sequenceId = project.ActiveSequenceId;
+        var revision = _revision;
+        using var cancellation = new CancellationTokenSource();
+        _captionTranscription = cancellation;
+        void CheckCurrent()
+        {
+            cancellation.Token.ThrowIfCancellationRequested();
+            if (_closing || !ReferenceEquals(project, _project) ||
+                project.ActiveSequenceId != sequenceId || revision != _revision ||
+                !project.Clips.Contains(clip) || !project.Media.Contains(media))
+                throw new InvalidOperationException("Project or source changed during transcription. Retry.");
+        }
         try
         {
             var exe = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
@@ -467,6 +479,7 @@ public partial class MainWindow
             });
             var executable = exe.FirstOrDefault()?.TryGetLocalPath();
             if (executable is null) return;
+            CheckCurrent();
             var model = await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
             {
                 Title = "Choose a whisper.cpp GGML speech model",
@@ -478,15 +491,16 @@ public partial class MainWindow
             });
             var modelPath = model.FirstOrDefault()?.TryGetLocalPath();
             if (modelPath is null) return;
-            using var cancellation = new CancellationTokenSource();
-            _captionTranscription = cancellation;
-            var progress = new Progress<string>(CaptionMessage);
+            CheckCurrent();
+            var progress = new Progress<string>(message =>
+            {
+                if (!_closing && ReferenceEquals(_captionTranscription, cancellation) &&
+                    ReferenceEquals(project, _project) && !cancellation.IsCancellationRequested)
+                    CaptionMessage(message);
+            });
             var captions = await LocalTranscriptionService.TranscribeAsync(
                 clip, media, executable, modelPath, progress, cancellation.Token);
-            cancellation.Token.ThrowIfCancellationRequested();
-            if (_project.ActiveSequenceId != sequenceId)
-                throw new InvalidOperationException(
-                    "Sequence changed during transcription. Switch back and retry.");
+            CheckCurrent();
             MutateCaptions(() =>
             {
                 var imported = CaptionService.Import(_project, captions, offset: clip.Start);
@@ -511,6 +525,9 @@ public partial class MainWindow
         {
             CaptionMessage("Transcription failed: " + ex.Message);
         }
-        finally { _captionTranscription = null; }
+        finally
+        {
+            if (ReferenceEquals(_captionTranscription, cancellation)) _captionTranscription = null;
+        }
     }
 }

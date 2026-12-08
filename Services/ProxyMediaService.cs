@@ -33,7 +33,8 @@ internal sealed class ProxyMediaService : IDisposable
         new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
     private readonly SemaphoreSlim _encoder = new(1, 1);
     private readonly CancellationTokenSource _closing = new();
-    private readonly List<CancellationTokenSource> _retired = new();
+    private CancellationTokenSource? _activeBatch;
+    private Task? _activeBatchCancellation;
     private CancellationTokenSource _batch = new();
     private readonly Task _worker;
     private bool _enabled = true;
@@ -48,6 +49,10 @@ internal sealed class ProxyMediaService : IDisposable
     public event Action<ProxyUpdate>? Changed;
     public bool Enabled { get { lock (_gate) return _enabled; } }
     public int Revision => Volatile.Read(ref _readyRevision);
+    internal int RetiringGenerationCount
+    {
+        get { lock (_gate) return _activeBatchCancellation is null ? 0 : 1; }
+    }
 
     public ProxyMediaService()
     {
@@ -99,6 +104,14 @@ internal sealed class ProxyMediaService : IDisposable
         {
             _portableProjectDirectory = projectPath is null ? null :
                 Path.GetDirectoryName(Path.GetFullPath(projectPath));
+        }
+    }
+
+    internal void ResetProject()
+    {
+        lock (_gate)
+        {
+            if (!_disposed) CancelPendingLocked();
         }
     }
 
@@ -183,10 +196,10 @@ internal sealed class ProxyMediaService : IDisposable
         _scheduled.Clear();
         var old = _batch;
         _batch = new CancellationTokenSource();
-        old.Cancel();
-        // Keep the canceled source alive until all linked FFmpeg jobs have
-        // exited; disposing while another worker registers can race.
-        _retired.Add(old);
+        if (ReferenceEquals(old, _activeBatch))
+            _activeBatchCancellation = old.CancelAsync();
+        else
+            old.Dispose(); // No worker can register against this generation.
     }
 
     private async Task RunQueueAsync()
@@ -195,20 +208,21 @@ internal sealed class ProxyMediaService : IDisposable
         {
             await foreach (var job in _channel.Reader.ReadAllAsync(_closing.Token))
             {
-                CancellationToken batchToken;
+                CancellationTokenSource batch, linked;
                 lock (_gate)
                 {
                     if (_disposed || !_enabled || job.Epoch != _epoch)
                         continue;
-                    batchToken = _batch.Token;
+                    batch = _batch;
+                    linked = CancellationTokenSource.CreateLinkedTokenSource(_closing.Token, batch.Token);
+                    _activeBatch = batch;
                 }
+                var batchToken = linked.Token;
                 try
                 {
-                    await _encoder.WaitAsync(_closing.Token);
+                    await _encoder.WaitAsync(batchToken);
                     try
                     {
-                        using var linked = CancellationTokenSource.CreateLinkedTokenSource(
-                            _closing.Token, batchToken);
                         while (!linked.IsCancellationRequested)
                         {
                             // Retain the same job and scheduled key on
@@ -237,7 +251,11 @@ internal sealed class ProxyMediaService : IDisposable
                     }
                     finally { _encoder.Release(); }
                 }
-                catch (OperationCanceledException) { }
+                catch (OperationCanceledException) when (batchToken.IsCancellationRequested) { }
+                catch (OperationCanceledException)
+                {
+                    Notify(new ProxyUpdate(job.Name, ProxyState.Failed, Error: "Proxy job cancelled."));
+                }
                 catch (Exception ex)
                 {
                     if (!batchToken.IsCancellationRequested && !_closing.IsCancellationRequested)
@@ -245,11 +263,22 @@ internal sealed class ProxyMediaService : IDisposable
                 }
                 finally
                 {
+                    linked.Dispose();
+                    Task? retired;
                     lock (_gate)
                     {
                         // A Clear/Rebuild may have queued a new generation
                         // of the same source while this old job was ending.
                         if (job.Epoch == _epoch) _scheduled.Remove(job.Key);
+                        retired = _activeBatchCancellation;
+                        _activeBatchCancellation = null;
+                        _activeBatch = null;
+                    }
+                    if (retired is not null)
+                    {
+                        try { await retired.ConfigureAwait(false); }
+                        catch (Exception ex) { DiagnosticsLog.LogIgnored("Proxy batch cancellation", ex); }
+                        finally { batch.Dispose(); }
                     }
                 }
             }
@@ -271,11 +300,15 @@ internal sealed class ProxyMediaService : IDisposable
         {
             if (job.PortableSource is { } portable && IsReady(portable))
             {
-                await using (var input = File.OpenRead(portable))
-                await using (var output = new FileStream(staging, FileMode.CreateNew,
-                    FileAccess.Write, FileShare.None, 1024 * 1024,
-                    FileOptions.Asynchronous))
-                    await input.CopyToAsync(output, token);
+                using (var copy = await GlobalResourceManager.Shared.AcquireAsync(
+                    GlobalResourceManager.Priority.Low, 1, 2, token, "Import portable proxy"))
+                {
+                    await using var input = File.OpenRead(portable);
+                    await using var output = new FileStream(staging, FileMode.CreateNew,
+                        FileAccess.Write, FileShare.None, 1024 * 1024, FileOptions.Asynchronous);
+                    await input.CopyToAsync(output, copy.Token);
+                    copy.Token.ThrowIfCancellationRequested();
+                }
                 token.ThrowIfCancellationRequested();
                 if (!string.Equals(Fingerprint(job.Source), job.Key,
                         StringComparison.OrdinalIgnoreCase))
@@ -328,8 +361,10 @@ internal sealed class ProxyMediaService : IDisposable
             })
                 start.ArgumentList.Add(arg);
 
-            child = ChildProcess.Start(start, "the FFmpeg proxy encoder", token);
+            child = await ChildProcess.StartScheduledAsync(start, "the FFmpeg proxy encoder", token,
+                GlobalResourceManager.Priority.Low, cpu: 2, disk: 2);
             var process = child.Process;
+            var execution = child.ExecutionToken;
             try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
             catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
             {
@@ -337,10 +372,11 @@ internal sealed class ProxyMediaService : IDisposable
             }
             Notify(new ProxyUpdate(job.Name, ProxyState.Building));
             var errors = child.Errors;
-            var progress = progressDrain = ReadProgressAsync(process.StandardOutput, job, token);
+            var progress = progressDrain = ReadProgressAsync(process.StandardOutput, job, execution);
 
-            await process.WaitForExitAsync(token);
-            await Task.WhenAll(errors, progress);
+            await process.WaitForExitAsync(execution);
+            await Task.WhenAll(errors, progress).WaitAsync(execution);
+            execution.ThrowIfCancellationRequested();
             token.ThrowIfCancellationRequested();
             if (process.ExitCode != 0)
                 throw new InvalidOperationException(
@@ -365,13 +401,12 @@ internal sealed class ProxyMediaService : IDisposable
                     // Keep the admission lease until the old process has
                     // exited and both pipes are drained. No overlapping
                     // attempts and no deletion of an open temporary file.
-                    ChildProcess.Kill(child.Process);
-                    await child.Process.WaitForExitAsync(CancellationToken.None);
-                    try { await child.Errors; }
+                    await ChildProcess.StopAndWaitAsync(child.Process);
+                    try { await child.Errors.WaitAsync(TimeSpan.FromSeconds(5)); }
                     catch (Exception ex) { DiagnosticsLog.LogIgnored("Proxy stderr drain", ex); }
                     if (progressDrain is not null)
                     {
-                        try { await progressDrain; }
+                        try { await progressDrain.WaitAsync(TimeSpan.FromSeconds(5)); }
                         catch (OperationCanceledException) { }
                         catch (Exception ex) { DiagnosticsLog.LogIgnored("Proxy progress drain", ex); }
                     }
@@ -379,7 +414,7 @@ internal sealed class ProxyMediaService : IDisposable
             }
             finally
             {
-                child?.Dispose();
+                if (child is not null) await child.DisposeAsync();
                 TryDelete(staging);
             }
         }
@@ -498,7 +533,6 @@ internal sealed class ProxyMediaService : IDisposable
         // observes cancellation; Dispose does not block Avalonia shutdown.
         _ = _worker.ContinueWith(_ =>
         {
-            foreach (var old in _retired) old.Dispose();
             _batch.Dispose();
             _closing.Dispose();
             _encoder.Dispose();

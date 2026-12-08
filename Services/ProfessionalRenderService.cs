@@ -78,7 +78,9 @@ internal static class ProfessionalRenderService
         };
         info.ArgumentList.Add("-hide_banner");
         info.ArgumentList.Add("-encoders");
-        using var child = ChildProcess.Start(info, "FFmpeg encoder discovery", token);
+        await using var child = await ChildProcess.StartScheduledAsync(info, "FFmpeg encoder discovery", token,
+            GlobalResourceManager.Priority.Visible, executionLimit: TimeSpan.FromSeconds(30));
+        token = child.ExecutionToken;
         var process = child.Process;
         var standard = process.StandardOutput.ReadToEndAsync(token);
         await process.WaitForExitAsync(token);
@@ -164,7 +166,9 @@ internal static class ProfessionalRenderService
                     firstPass ? "Analysing video (pass 1 of 2)…" :
                     $"Encoding {Label(settings.Format)}" +
                     (settings.TwoPass ? " (pass 2 of 2)…" : "…")));
-                using var child = ChildProcess.Start(info, "the FFmpeg renderer", token);
+                await using var child = await ChildProcess.StartScheduledAsync(info, "Professional export pass " + pass, token,
+                    GlobalResourceManager.Priority.Normal, cpu: 2, disk: 2);
+                var execution = child.ExecutionToken;
                 var process = child.Process;
                 if (background)
                 {
@@ -174,12 +178,12 @@ internal static class ProfessionalRenderService
                 }
                 var errors = child.Errors;
                 var updates = ReadProgressAsync(process.StandardOutput,
-                    sequence.DurationSeconds, progress, pass, totalPasses);
+                    sequence.DurationSeconds, progress, pass, totalPasses, execution);
                 try
                 {
-                    await process.WaitForExitAsync(token);
-                    await Task.WhenAll(errors, updates);
-                    token.ThrowIfCancellationRequested();
+                    await process.WaitForExitAsync(execution);
+                    await Task.WhenAll(errors, updates).WaitAsync(execution);
+                    execution.ThrowIfCancellationRequested();
                     if (process.ExitCode != 0)
                         throw new InvalidOperationException(
                             $"FFmpeg {encoder} failed with exit code {process.ExitCode}: " +
@@ -187,13 +191,13 @@ internal static class ProfessionalRenderService
                 }
                 finally
                 {
-                    FfmpegMediaService.Kill(process);
-                    await process.WaitForExitAsync(CancellationToken.None);
-                    try { await Task.WhenAll(errors, updates); }
+                    await ChildProcess.StopAndWaitAsync(process);
+                    try { await Task.WhenAll(errors, updates).WaitAsync(TimeSpan.FromSeconds(5)); }
                     catch (Exception ex) when (ex is IOException or
-                        ObjectDisposedException or OperationCanceledException) { }
+                        ObjectDisposedException or OperationCanceledException or TimeoutException) { }
                 }
             }
+            token.ThrowIfCancellationRequested();
             if (isSequence)
             {
                 if (!Directory.EnumerateFiles(temporary, "frame_*.png").Any())
@@ -346,10 +350,10 @@ internal static class ProfessionalRenderService
     }
 
     private static async Task ReadProgressAsync(StreamReader reader,
-        double duration, IProgress<RenderProgress>? progress, int pass, int passes)
+        double duration, IProgress<RenderProgress>? progress, int pass, int passes, CancellationToken token)
     {
         string? line;
-        while ((line = await reader.ReadLineAsync()) is not null)
+        while ((line = await reader.ReadLineAsync(token)) is not null)
         {
             if (!line.StartsWith("out_time=", StringComparison.Ordinal)) continue;
             if (!TimeSpan.TryParse(line[9..], CultureInfo.InvariantCulture, out var clock))

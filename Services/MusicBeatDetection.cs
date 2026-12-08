@@ -60,7 +60,9 @@ internal static class MusicBeatDetection
             "-acodec", "pcm_s16le", "-f", "s16le", "pipe:1"
         }) info.ArgumentList.Add(arg);
 
-        using var process = ChildProcess.Start(info, "music beat analysis", token);
+        await using var process = await ChildProcess.StartScheduledAsync(info, "music beat analysis", token,
+            GlobalResourceManager.Priority.Normal);
+        token = process.ExecutionToken;
         var novelty = new List<double>(Math.Min(50000,
             (int)(durationSeconds * Rate / Hop) + 5));
         var windowCount = 0;

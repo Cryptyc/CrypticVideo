@@ -24,6 +24,7 @@ internal sealed class GpuWorkloadAdmission
 
     internal void ObserveInteractive(bool memoryPressure, bool preempt = true)
     {
+        GlobalResourceManager.Shared.ObserveInteractive();
         lock (_gate)
         {
             _lastPreview = Stopwatch.GetTimestamp();
