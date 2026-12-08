@@ -146,7 +146,8 @@ internal static class GpuAdvancedContractTests
                 Masks = new[]
                 {
                     ClipMask.CreatePolygon("curve").EditVertexAt(0,0,v=>v with { OutY=-.2, EdgeFeather=.04 }),
-                    new ClipMask("cut", CombineMode:MaskCombineMode.Subtract),
+                    new ClipMask("cut", CombineMode:MaskCombineMode.Subtract, MotionBlurSeconds:.08,
+                        Track:new[]{new MaskTrackPoint(0,.2,.5),new MaskTrackPoint(4,.8,.5)}),
                     new ClipMask("effect", Application:MaskApplication.Effects),
                     new ClipMask("intersect", CombineMode:MaskCombineMode.Intersect, Inverted:true)
                 }
@@ -158,7 +159,11 @@ internal static class GpuAdvancedContractTests
             bank.MaskBank[1].Y==1 && bank.MaskBank[2].Z==1 &&
             bank.MaskBank[3].Y==2 && bank.MaskBank[3].W==-1 &&
             Math.Abs(bank.MaskBank[8].Z-.04f)<1e-6 &&
-            bank.MaskBank[4].X<.22f && bank.MaskBank[4].Z>.78f,
+            bank.MaskBank[4].X<.22f && bank.MaskBank[4].Z>.78f &&
+            bank.MaskBank[521].X==1 && bank.MaskBank[1041].X==1 &&
+            bank.MaskBank[525].X<bank.MaskBank[5].X &&
+            bank.MaskBank[1045].X>bank.MaskBank[5].X &&
+            bank.MaskBank[520].X==0,
             "Native ordered mask bank, curved contour and variable feather.");
         var rejected = false;
         try {

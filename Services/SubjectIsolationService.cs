@@ -63,10 +63,17 @@ internal static class SubjectIsolationService
         token.ThrowIfCancellationRequested();
         using var options=new RunOptions();
         using var registration=token.Register(()=>{try {options.Terminate=true;}catch(ObjectDisposedException){}});
-        using var results=session.Run(new[]{NamedOnnxValue.CreateFromTensor(input.Key,tensor)},
-            new[]{output.Key},options);
-        token.ThrowIfCancellationRequested();
-        return Contour(results.First().AsTensor<float>().ToArray(),token);
+        try
+        {
+            using var results=session.Run(new[]{NamedOnnxValue.CreateFromTensor(input.Key,tensor)},
+                new[]{output.Key},options);
+            token.ThrowIfCancellationRequested();
+            return Contour(results.First().AsTensor<float>().ToArray(),token);
+        }
+        catch(OnnxRuntimeException) when(token.IsCancellationRequested)
+        {
+            throw new OperationCanceledException(token);
+        }
     }
 
     internal static MaskVertex[] Contour(float[] values,CancellationToken token)
@@ -151,6 +158,10 @@ internal static class SubjectIsolationService
             =>Math.Abs((double)(b.X-a.X)*(c.Y-a.Y)-(double)(b.Y-a.Y)*(c.X-a.X));
         var points=outer.Where((b,i)=>Area(outer[(i+outer.Count-1)%outer.Count],b,
             outer[(i+1)%outer.Count])>0).ToList();
+        // Bound the quadratic simplification stage for pathological noisy
+        // predictions. Ask for a better model instead of freezing the editor.
+        if(points.Count>4096)
+            throw new InvalidOperationException("Foreground is too fragmented to form a reliable contour.");
         while(points.Count>ClipMask.MaxPolygonVertices)
         {
             token.ThrowIfCancellationRequested();

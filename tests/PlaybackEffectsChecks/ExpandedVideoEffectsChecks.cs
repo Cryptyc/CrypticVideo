@@ -236,6 +236,26 @@ internal static class ExpandedVideoEffectsChecks
                 throw new InvalidOperationException("Animated grain seek parity failed: " + format);
             Console.WriteLine("PASS temporal and grain seek parity " + format);
         }
+        // Production-generated shutter and projective expressions, not
+        // handwritten stand-ins. Repeated graphs must produce identical frames.
+        var moving=new ClipMask("shutter", Width:.2,Height:.4,Feather:0,
+            Track:new[]{new MaskTrackPoint(0,.25,.5),new MaskTrackPoint(1,.75,.5)},
+            MotionBlurSeconds:.08);
+        var blur=ClipMaskFilterBuilder.Video(new[]{moving},.2);
+        var sharp=ClipMaskFilterBuilder.Video(new[]{moving with {MotionBlurSeconds=0}},.2);
+        var blurred=await HashFrames(ffmpeg,"rgba",blur,alpha:true);
+        if(blurred.SequenceEqual(await HashFrames(ffmpeg,"rgba",sharp,alpha:true)) ||
+            !blurred.SequenceEqual(await HashFrames(ffmpeg,"rgba",blur,alpha:true)))
+            throw new InvalidOperationException("Mask shutter graph has no effect or is nondeterministic.");
+        var corners=new[]{new MaskVertex(.2,.2),new MaskVertex(.8,.25),
+            new MaskVertex(.75,.8),new MaskVertex(.25,.7)};
+        var pin=new ClipMask("pin",ClipMaskShape.Polygon,Application:MaskApplication.CornerPin,
+            PolygonVertices:corners);
+        var warp=CornerPinFilter.Video(new[]{pin});
+        var warped=await HashFrames(ffmpeg,"rgba",warp,alpha:true);
+        if(warped.SequenceEqual(await HashFrames(ffmpeg,"rgba","",alpha:true)) ||
+            !warped.SequenceEqual(await HashFrames(ffmpeg,"rgba",warp,alpha:true)))
+            throw new InvalidOperationException("Corner-pin graph has no effect or is nondeterministic.");
         await RenderGraphParityAsync(ffmpeg);
     }
 

@@ -33,6 +33,8 @@ internal static class CornerPinFilter
             mask.VerticesAt(t-sourceStart).Select(v=>new MaskVertex(v.X,v.Y)).ToArray())).ToArray();
         if(keys.Any(k=>!ClipMask.IsPinQuad(k.Vertices)))
             throw new InvalidOperationException("The tracked corners must form a clockwise, convex quadrilateral inside the frame.");
+        // Fail before the undo transaction if any key cannot be inverted.
+        foreach(var key in keys) _=Inverse(key.Vertices);
         var pin=new ClipMask(Guid.NewGuid().ToString("N"),ClipMaskShape.Polygon,"Perspective corner pin",
             Feather:0,Application:MaskApplication.CornerPin,PolygonVertices:keys[0].Vertices,PolygonKeys:keys);
         if(!ClipMask.IsValid(pin,targetDuration))

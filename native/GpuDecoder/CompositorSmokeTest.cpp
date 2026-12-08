@@ -535,6 +535,13 @@ int wmain(int argc, wchar_t** argv) {
             params[1].maskBank[6]={.5f,.5f,.8f,.8f};
             params[1].maskBank[136]={0,0,.01f,0};
             params[1].maskBank[264]={0,0,.02f,0};
+            // Opening/closing shutter samples for the subtracting rectangle.
+            params[1].maskBank[521]={1,1,0,1};
+            params[1].maskBank[1041]={1,1,0,1};
+            params[1].maskBank[525]={.47f,.5f,.15f,.15f};
+            params[1].maskBank[1045]={.53f,.5f,.15f,.15f};
+            params[1].maskBank[656]={0,0,.01f,0};
+            params[1].maskBank[1176]={0,0,.01f,0};
             params[1].effects[0]={1,.75f,0,0}; // greyscale
             params[1].effects[1]={2,.25f,0,0}; // sepia
             double timeline[2]{.2,0};

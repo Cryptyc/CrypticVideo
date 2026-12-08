@@ -407,6 +407,9 @@ internal static partial class ProjectFileService
         if (clip.IsAudio && clip.Masks.Count > 0) return "it is an audio clip with masks";
         foreach (var mask in clip.Masks)
             if (!ClipMask.IsValid(mask, clip.Duration)) return $"the mask “{mask?.Name}” is invalid";
+        if (clip.Masks.Count(mask=>mask.Application==MaskApplication.CornerPin)>1 ||
+            (clip.IsAdjustmentLayer && clip.Masks.Any(mask=>mask.Application==MaskApplication.CornerPin)))
+            return "it has an incompatible or duplicate corner pin";
         if (clip.Masks.Select(mask => mask.Id).Distinct(StringComparer.Ordinal).Count() != clip.Masks.Count)
             return "two masks have the same ID";
         if (clip.EffectStack is null) return "its effect list is missing";

@@ -157,7 +157,9 @@ internal static class ClipAttributeEditing
                     Vertices = key.Vertices.ToArray()
                 }).ToArray()
             }).ToArray();
-            if (masks.Any(mask => !ClipMask.IsValid(mask, target.Duration)))
+            if (masks.Any(mask => !ClipMask.IsValid(mask, target.Duration)) ||
+                masks.Count(mask=>mask.Application==MaskApplication.CornerPin)>1 ||
+                (target.IsAdjustmentLayer && masks.Any(mask=>mask.Application==MaskApplication.CornerPin)))
                 throw new InvalidOperationException(
                     "Mask tracking or rotoscope keys are incompatible with the destination duration.");
         }
