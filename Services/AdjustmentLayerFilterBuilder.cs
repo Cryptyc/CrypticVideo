@@ -80,7 +80,7 @@ internal static class AdjustmentLayerFilterBuilder
             // existing clip alpha-mask implementation. This branch uses
             // RGBA, matching normal masked clip compositing.
             b.Append(ClipMaskFilterBuilder.Video(
-                clip.Effects.Masks, clip.MaskLocalStart, bitDepth));
+                clip.Effects.Masks, clip.MaskLocalStart, bitDepth, separateApplications: true));
             var hdr = bitDepth == 10;
             b.Append(hdr
                 ? ",format=yuva444p10le,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*"

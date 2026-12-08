@@ -459,7 +459,12 @@ float4 PSMain(VSOut i) : SV_TARGET {
     if(adjust)
         return float4(MonitorSignal(lerp(base.rgb,rgb,weight),i.position.xy),base.a);
 
-    weight*=image.a; // preserve transparent Skia motion graphic alpha
+    bool hasEffectsMask=false;
+    [loop] for(int maskIndex=0;maskIndex<4;maskIndex++) {
+        if(maskIndex>=(int)Operation.z) break;
+        if((int)MaskBank[maskIndex].z==1) hasEffectsMask=true;
+    }
+    weight*=hasEffectsMask?unfiltered.a:image.a; // preserve source alpha under effects masks
     float3 mixed=Blend(base.rgb,rgb,(int)Grade2.y);
     float resultAlpha=weight+base.a*(1-weight);
     float3 combined=(mixed*weight+base.rgb*base.a*(1-weight))/

@@ -13,12 +13,40 @@ internal static class ClipMaskFilterBuilder
 {
     private static string N(double value) => value.ToString("0.########", CultureInfo.InvariantCulture);
 
-    public static string Video(IEnumerable<ClipMask>? masks, double localStart = 0, int bitDepth = 8)
+    public static string Video(IEnumerable<ClipMask>? masks, double localStart = 0, int bitDepth = 8, bool separateApplications = false)
     {
         var active = (masks ?? Array.Empty<ClipMask>()).Where(m => m.Enabled && m.Application != MaskApplication.CornerPin).ToArray();
         if (active.Length == 0) return "";
         if (active.Length > ClipMask.MaxPerClip || active.Any(m => !ClipMask.IsValid(m, double.MaxValue)))
             throw new ArgumentException("Invalid clip mask.");
+        var opacity = Coverage(active, localStart, separateApplications);
+        var hdr = bitDepth == 10;
+        return (hdr
+            ? ",format=yuva444p10le,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)'"
+            : ",format=gbrap,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)'") +
+            ":a='alpha(X,Y)*(" + opacity + ")'" +
+            (hdr ? ":interpolation=nearest" : ",format=rgba");
+    }
+
+    // The mask stream is independent of incoming alpha. All three colour
+    // planes carry full-range coverage, including in 10-bit working space.
+    internal static string CoverageVideo(IEnumerable<ClipMask> masks, double localStart, int bitDepth = 8)
+    {
+        var active = masks.Where(m => m.Enabled && m.Application == MaskApplication.Effects).ToArray();
+        if (active.Length > ClipMask.MaxPerClip || active.Any(m => !ClipMask.IsValid(m, double.MaxValue)))
+            throw new ArgumentException("Invalid effects mask.");
+        var value = (bitDepth == 10 ? "1023" : "255") + "*(" + Coverage(active, localStart, false) + ")";
+        return bitDepth == 10
+            ? ",format=yuva444p10le,geq=lum='" + value + "':cb='" + value + "':cr='" + value + "':a='1023':interpolation=nearest"
+            : ",format=gbrap,geq=r='" + value + "':g='" + value + "':b='" + value + "':a='255':interpolation=nearest";
+    }
+
+    private static string Coverage(ClipMask[] active, double localStart, bool separateApplications)
+    {
+        if (active.Length == 0) return "1";
+        if (separateApplications)
+            return "(" + Coverage(active.Where(m => m.Application == MaskApplication.Clip).ToArray(), localStart, false)
+                + ")*(" + Coverage(active.Where(m => m.Application == MaskApplication.Effects).ToArray(), localStart, false) + ")";
         var clock = Math.Abs(localStart) < 1e-8 ? "T" : "(T+" + N(localStart) + ")";
         var opacity = ShapeAlpha(active[0], clock);
         if (active[0].CombineMode == MaskCombineMode.Subtract) opacity = "(1-(" + opacity + "))";
@@ -32,17 +60,7 @@ internal static class ClipMaskFilterBuilder
                 _ => "max(" + opacity + "," + coverage + ")"
             };
         }
-        // 'alpha(X,Y)' samples existing transparency; 'a(X,Y)' is not a geq function.
-        // gbrap is required so geq can preserve RGB channels and change alpha.
-        var hdr = bitDepth == 10;
-        // In HDR keep the native BT.2020 YUV code values exactly; alpha
-        // is full resolution in yuva444p10le. No 8-bit RGB detour.
-        var result = (hdr
-            ? ",format=yuva444p10le,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)'"
-            : ",format=gbrap,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)'") +
-            ":a='alpha(X,Y)*(" + opacity + ")'" +
-            (hdr ? ":interpolation=nearest" : ",format=rgba");
-        return result;
+        return opacity;
     }
 
     private static string ShapeAlpha(ClipMask mask, string clock)

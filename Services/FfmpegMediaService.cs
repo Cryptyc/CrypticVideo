@@ -315,6 +315,7 @@ internal static class FfmpegMediaService
             throw new PlatformNotSupportedException("D3D11 video decoding requires Windows.");
 
         var info = NewProcess(FindTool("ffmpeg"));
+        string? filterGraph = null;
         foreach (var arg in new[] { "-hide_banner", "-loglevel",
             verifiedSourceFrames.HasValue ? "info" : "error", "-nostdin" })
             info.ArgumentList.Add(arg);
@@ -379,7 +380,7 @@ internal static class FfmpegMediaService
             var cornerPin = CornerPinFilter.Video(current.Masks,animation?.LocalStart ?? 0);
             var effectsMasks = current.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
-            var effectMaskFilter = ClipMaskFilterBuilder.Video(effectsMasks,
+            var effectMaskFilter = ClipMaskFilterBuilder.CoverageVideo(effectsMasks,
                 animation?.LocalStart ?? 0);
             var stackFilters = StackEffectFilterBuilder.Video(current.EffectStack,
                 timeOffset: animation?.LocalStart ?? 0);
@@ -417,17 +418,20 @@ internal static class FfmpegMediaService
                     fades += $",fade=t=out:st={Signed(animation.Duration - outgoing)}:d={Signed(outgoing)}{alpha}";
             }
             var maskInput = effectsMasks.Length > 0
-                ? ",split=2[directoriginal][directfiltered];[directfiltered]null" : "";
+                ? ",split=3[directoriginal][directcoverage][directfiltered];[directfiltered]null" : "";
             var maskMerge = effectsMasks.Length > 0
-                ? effectMaskFilter + "[directmasked];[directoriginal][directmasked]" +
-                    "overlay=x=0:y=0:shortest=1:format=auto[directmerged];[directmerged]null"
+                ? ",format=gbrap[directmasked];[directcoverage]null" + effectMaskFilter +
+                    "[directweight];[directoriginal]format=gbrap[directbase];" +
+                    "[directbase][directmasked][directweight]maskedmerge=planes=7[directmerged];[directmerged]null"
                 : "";
             var graph =
                 $"[0:v]{normalise},setsar=1,format=rgba{sourceFilters}{maskInput}{preset}{colourFilters}{stackFilters}{maskMerge}{maskFilter}{cornerPin}{rotation}{scaling}{opacity}{fades}[fg];" +
                 $"color=c=black:s={PreviewWidth}x{PreviewHeight}:r={PreviewFps}[bg];" +
                 $"[bg][fg]overlay=x=(W-w)/2+({x}):y=(H-h)/2+({y}):eval=frame:shortest=1,format=bgra[v]";
-            info.ArgumentList.Add("-filter_complex");
-            info.ArgumentList.Add(graph);
+            filterGraph = graph;
+            // A filter file is added before the output arguments below.
+            info.ArgumentList.Add("-/filter_complex");
+            info.ArgumentList.Add(""); // placeholder replaced immediately before launch
             info.ArgumentList.Add("-map");
             info.ArgumentList.Add("[v]");
         }
@@ -456,7 +460,34 @@ internal static class FfmpegMediaService
             info.ArgumentList.Add(Format(durationSeconds));
         }
         info.ArgumentList.Add("pipe:1");
-        return ChildProcess.StartTracked(info, "FFmpeg video decoder");
+        if (filterGraph is null)
+            return ChildProcess.StartTracked(info, "FFmpeg video decoder");
+        var filterPath = Path.Combine(Path.GetTempPath(), "CrypticVideo-mask-" + Guid.NewGuid().ToString("N") + ".ffgraph");
+        void DeleteFilter()
+        {
+            try { File.Delete(filterPath); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
+        Process? decoder = null;
+        try
+        {
+            File.WriteAllText(filterPath, filterGraph, new System.Text.UTF8Encoding(false));
+            var argumentIndex = info.ArgumentList.IndexOf("-/filter_complex");
+            info.ArgumentList[argumentIndex + 1] = filterPath;
+            decoder = ChildProcess.StartTracked(info, "FFmpeg video decoder");
+            decoder.Exited += (_, _) => DeleteFilter();
+            decoder.EnableRaisingEvents = true;
+            if (decoder.HasExited) DeleteFilter();
+            return decoder;
+        }
+        catch
+        {
+            ChildProcess.Kill(decoder);
+            decoder?.Dispose();
+            DeleteFilter();
+            throw;
+        }
     }
 
     public static Process StartAudio(string path, double seekSeconds, double durationSeconds,

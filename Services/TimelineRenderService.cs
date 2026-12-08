@@ -620,7 +620,7 @@ internal static class TimelineRenderService
             var effectsMasks = clip.Effects.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
             if (effectsMasks.Length > 0)
-                output.Append($",split=2[maskoriginal{layer}][maskinput{layer}];[maskinput{layer}]null");
+                output.Append($",split=3[maskoriginal{layer}][maskcoverage{layer}][maskinput{layer}];[maskinput{layer}]null");
             output.Append(ClipEffectFilterBuilder.Preset(clip.Effects.EffectPreset));
             // Per-clip correction before compositing; preview and export share this path.
             output.Append(ClipEffectFilterBuilder.ColourGrade(clip.Effects.Grade));
@@ -632,10 +632,12 @@ internal static class TimelineRenderService
                 pixelScale: pixelScale));
             if (effectsMasks.Length > 0)
             {
-                output.Append(ClipMaskFilterBuilder.Video(effectsMasks, clip.MaskLocalStart,
-                    VideoColourManagement.Hdr(working) ? 10 : 8));
-                output.Append($"[maskfiltered{layer}];[maskoriginal{layer}][maskfiltered{layer}]" +
-                    $"overlay=x=0:y=0:shortest=1:format={(VideoColourManagement.Hdr(working) ? "yuv444p10" : "auto")}[maskresult{layer}];[maskresult{layer}]null");
+                var hdrMask = VideoColourManagement.Hdr(working);
+                var maskFormat = hdrMask ? "yuva444p10le" : "gbrap";
+                output.Append($",format={maskFormat}[maskfiltered{layer}];[maskcoverage{layer}]null");
+                output.Append(ClipMaskFilterBuilder.CoverageVideo(effectsMasks, clip.MaskLocalStart, hdrMask ? 10 : 8));
+                output.Append($"[maskweight{layer}];[maskoriginal{layer}]format={maskFormat}[maskbase{layer}];" +
+                    $"[maskbase{layer}][maskfiltered{layer}][maskweight{layer}]maskedmerge=planes=7[maskresult{layer}];[maskresult{layer}]null");
             }
             // Keying is independent of any mask limiting colour/effect
             // processing, but precedes the visibility/rotoscope masks.
