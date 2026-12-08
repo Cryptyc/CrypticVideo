@@ -176,6 +176,19 @@ internal static class ReliabilityCoverage
         var clip = new TimelineClip { TrackIndex = 2, Start = 1, Duration = 2 };
         project.Clips.Add(clip);
         var rate = project.SequenceSettings.FrameRate;
+        // Verify reuse directly with the actual buffer identities, not only
+        // the cache's count. Touch frame zero so frame one is the LRU victim.
+        var reuse = new CompositeStillCache();
+        reuse.SetCapacity(6);
+        var buffers = Enumerable.Range(0, 6).Select(_ => reuse.RentBuffer()).ToArray();
+        for (int i = 0; i < buffers.Length; i++) reuse.Store(0, i, 0, buffers[i]);
+        Require(reuse.TryGet(0, 0, 0, out _), "Cache touch failed.");
+        reuse.Store(0, 6, 0, reuse.RentBuffer());
+        Require(!reuse.TryGet(0, 1, 0, out _) && reuse.TryGet(0, 0, 0, out _),
+            "LRU touch did not preserve the accessed frame.");
+        Require(ReferenceEquals(reuse.RentBuffer(), buffers[1]), "Evicted buffer was not recycled.");
+        reuse.Clear();
+
         var cache = new CompositeStillCache();
         var expected = new Dictionary<int, byte>();
         var lru = new List<int>();
@@ -226,6 +239,7 @@ internal static class ReliabilityCoverage
             var impact = TimelineEditImpact.Between(before, TimelineState.Capture(project, Array.Empty<string>()));
             Require(impact.CanReuseStills, "Local edit unexpectedly invalidated entire graph.");
             var prior = revision++;
+            var priorProxy = proxy;
             if (round % 7 == 0) proxy++;
             cache.AdvanceRevision(prior, revision, proxy, rate, impact);
             foreach (var key in lru.ToArray())
@@ -234,7 +248,9 @@ internal static class ReliabilityCoverage
                 bool drop = round % 7 == 0 || new[] { 1d, 5d }.Any(start =>
                     seconds + 1 / rate.Value >= start && seconds - 1 / rate.Value <= start + 2);
                 if (drop) { lru.Remove(key); expected.Remove(key); }
-                Require(!cache.TryGet(prior, key, proxy, out _), "Old revision survived.");
+                Require(!cache.TryGet(prior, key, priorProxy, out _), "Old revision survived.");
+                if (priorProxy != proxy)
+                    Require(!cache.TryGet(revision, key, priorProxy, out _), "Old proxy was promoted.");
                 if (drop) Require(!cache.TryGet(revision, key, proxy, out _), "Affected/proxy frame survived.");
             }
             Check();
