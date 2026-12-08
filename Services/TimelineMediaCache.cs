@@ -48,6 +48,7 @@ internal sealed class TimelineMediaCache : IDisposable
         public bool Finished;
         public WriteableBitmap[]? Frames;
         public float[]? Peaks;
+        public WaveformPeakPyramid? Pyramid;
 
         public void Dispose()
         {
@@ -107,6 +108,13 @@ internal sealed class TimelineMediaCache : IDisposable
         return entry?.Peaks;
     }
 
+    public WaveformPeakPyramid? GetAudioPyramid(MediaAsset media, int chunk)
+    {
+        if (_disposed || chunk < 0 || !media.HasAudio || string.IsNullOrWhiteSpace(media.FilePath))
+            return null;
+        return Request(new ChunkKey(media.Id, media.FilePath, chunk, false))?.Pyramid;
+    }
+
     private CacheEntry? Request(ChunkKey key)
     {
         // Called by TimelineView.Render on the UI thread.
@@ -158,7 +166,8 @@ internal sealed class TimelineMediaCache : IDisposable
             {
                 var peaks = await TimelineMediaDecoder.ReadAudioChunkAsync(
                     key.Path, key.Chunk, token);
-                Dispatcher.UIThread.Post(() => CompleteAudio(key, generation, peaks));
+                var pyramid = new WaveformPeakPyramid(peaks);
+                Dispatcher.UIThread.Post(() => CompleteAudio(key, generation, peaks, pyramid));
             }
         }
         catch (OperationCanceledException) { }
@@ -221,10 +230,11 @@ internal sealed class TimelineMediaCache : IDisposable
         Updated?.Invoke();
     }
 
-    private void CompleteAudio(ChunkKey key, int generation, float[] peaks)
+    private void CompleteAudio(ChunkKey key, int generation, float[] peaks, WaveformPeakPyramid pyramid)
     {
         if (!Current(key, generation, out var entry)) return;
         entry.Peaks = peaks;
+        entry.Pyramid = pyramid;
         entry.Finished = true;
         TrimCompleted();
         Updated?.Invoke();

@@ -17,6 +17,7 @@ public partial class TimelineView
     public bool SnapToPlayhead { get; set; } = true;
     public int SnapStrengthPixels { get; set; } = 9;
     private string _snapGuideLabel = "";
+    private double SnapThreshold => Math.Clamp(SnapStrengthPixels, 2, 24) / Math.Max(1, Pps);
 
     private double SnapWithGuide(double proposed, IEnumerable<string> excluded,
         double? otherEdge = null, bool includePlayhead = true,
@@ -27,7 +28,9 @@ public partial class TimelineView
             excluded, Pps, otherEdge,
             enabled && SnappingEnabled,
             includePlayhead && SnapToPlayhead,
-            SnapToClipEdges, SnapToMarkers, SnapStrengthPixels, SnapToBeats);
+            SnapToClipEdges, SnapToMarkers, SnapStrengthPixels, SnapToBeats,
+            enabled && SnappingEnabled && SnapToClipEdges
+                ? ClipIndex.NearEdges(proposed, otherEdge, SnapThreshold) : null);
         _snapGuideTime=result.Target;
         _snapGuideLabel=result.Kind;
         return result.Time;
@@ -64,14 +67,14 @@ public partial class TimelineView
         _gestureWasEditing = false;
         e.Pointer.Capture(this);
         e.Handled = true;
-        InvalidateVisual();
+        ShowPlayhead();
     }
 
     private bool MoveMarquee(Point position)
     {
         if (_gesture != Gesture.Marquee) return false;
         _marqueeEnd = position;
-        InvalidateVisual();
+        ShowPlayhead();
         return true;
     }
 
@@ -87,19 +90,19 @@ public partial class TimelineView
         {
             if (!_marqueeAdditive) ClearSelection();
             _gesture = Gesture.None;
-            InvalidateVisual();
+            ShowPlayhead();
             return;
         }
         var earliest = TimeAt(firstX);
         var latest = TimeAt(lastX);
-        var ids = Project.Clips.Where(c =>
+        var ids = ClipIndex.Visible(earliest, latest).Where(c =>
             c.Start < latest && c.Start + c.Duration > earliest &&
             RulerHeight + (c.TrackIndex + 1) * TrackHeight > firstY &&
             RulerHeight + c.TrackIndex * TrackHeight < lastY)
             .Select(c => c.Id).Concat(_marqueePriorSelection).Distinct().ToArray();
         _gesture = Gesture.None;
         SelectClips(ids);
-        InvalidateVisual();
+        ShowPlayhead();
     }
 
     private void UpdateHoverFeedback(Point point)
@@ -109,15 +112,13 @@ public partial class TimelineView
             if (_hoverClipId is not null)
             {
                 _hoverClipId = null;
-                InvalidateVisual();
+                ShowPlayhead();
             }
             return;
         }
         var hovered = point.X >= HeaderWidth && point.Y >= RulerHeight &&
             point.Y < RulerHeight + TrackCount * TrackHeight
-            ? Project.Clips.LastOrDefault(c =>
-                c.TrackIndex == (int)((point.Y - RulerHeight) / TrackHeight) &&
-                point.X >= XAt(c.Start) && point.X <= XAt(c.Start + c.Duration))
+            ? ClipIndex.Hit((int)((point.Y - RulerHeight) / TrackHeight), TimeAt(point.X))
             : null;
         string region = "";
         if (hovered is not null)
@@ -145,7 +146,7 @@ public partial class TimelineView
         {
             _hoverClipId = hovered?.Id;
             _hoverRegion = region;
-            InvalidateVisual();
+            ShowPlayhead();
         }
     }
 
@@ -156,7 +157,7 @@ public partial class TimelineView
         if (_hoverClipId is null) return;
         _hoverClipId = null;
         _hoverRegion = "";
-        InvalidateVisual();
+        ShowPlayhead();
     }
 
     private void DrawPrecisionFeedback(DrawingContext context)
@@ -177,7 +178,7 @@ public partial class TimelineView
         }
         if (_gesture == Gesture.None && _hoverClipId is not null)
         {
-            var hovered = Project.Clips.FirstOrDefault(c => c.Id == _hoverClipId);
+            var hovered = ClipIndex.ById(_hoverClipId);
             if (hovered is null) return;
             var left = XAt(hovered.Start);
             var right = XAt(hovered.Start + hovered.Duration);

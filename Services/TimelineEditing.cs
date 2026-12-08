@@ -300,7 +300,7 @@ internal static class TimelineEditing
         double pixelsPerSecond, double? otherEdge = null, bool enabled = true,
         bool includePlayhead = true, bool snapClips = true,
         bool snapMarkers = true, int thresholdPixels = 9,
-        bool snapBeats = true)
+        bool snapBeats = true, IEnumerable<TimelineClip>? clipCandidates = null)
     {
         if (!enabled) return (proposed, null, "");
         var excluded = excludedIds.ToHashSet(StringComparer.Ordinal);
@@ -323,7 +323,7 @@ internal static class TimelineEditing
             }).Select(m =>
                 (m.Time, MusicBeatDetection.IsBeat(m) ? "Beat" : "Marker")));
         if (snapClips)
-            foreach (var clip in project.Clips)
+            foreach (var clip in clipCandidates ?? project.Clips)
             {
                 if (excluded.Contains(clip.Id)) continue;
                 anchors.Add((clip.Start, "Clip in"));

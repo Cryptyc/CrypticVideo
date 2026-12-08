@@ -34,6 +34,142 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("timeline interval index agrees with linear queries on 10,000 clips and live edits", () =>
+{
+    var project = new EditorProject();
+    var random = new Random(617);
+    for (var i = 0; i < 10000; i++)
+        project.Clips.Add(new TimelineClip { TrackIndex = i % 5,
+            Start = random.NextDouble() * 3600, Duration = .1 + random.NextDouble() * 18 });
+    var longClip = new TimelineClip { TrackIndex = 2, Start = 0, Duration = 3600 };
+    project.Clips.Insert(0, longClip);
+    var index = TimelineClipIndex.For(project);
+    void Compare(double first, double last, int track)
+    {
+        var expected = project.Clips.Where(c => c.TrackIndex == track &&
+            c.Start <= last && c.Start + c.Duration >= first).ToArray();
+        Expect(index.Visible(first, last, track).SequenceEqual(expected), "visible paint order differs");
+        Expect(index.Hit(track, first) == project.Clips.LastOrDefault(c =>
+            c.TrackIndex == track && c.Start <= first && c.Start + c.Duration >= first),
+            "topmost hit differs");
+    }
+    for (var i = 0; i < 100; i++)
+    {
+        var first = random.NextDouble() * 3600;
+        Compare(first, first + 8, i % 5);
+    }
+    var moving = project.Clips[1];
+    moving.TrackIndex = 2; moving.Start = 22; moving.Duration = 100;
+    Compare(23, 24, 2);
+    moving.Start = 2000;
+    Compare(23, 24, 2);
+    Compare(2001, 2002, 2);
+    project.Clips.Remove(longClip);
+    Compare(23, 24, 2);
+    project.Clips.Move(1, project.Clips.Count - 1);
+    Compare(23, 24, 2);
+    index.CommitEdits();
+    var sequence = project.CreateSequence("Other");
+    project.SelectSequence(sequence.Id);
+    Expect(TimelineClipIndex.For(project).Visible(0, 3600).Count == 0, "sequence index leaked");
+});
+
+Check("large multi-clip drags keep a live index overlay without rebuilding on every pointer event", () =>
+{
+    var project = new EditorProject();
+    for (var i = 0; i < 256; i++)
+        project.Clips.Add(new TimelineClip { TrackIndex = 0, Start = i, Duration = .6 });
+    var index = TimelineClipIndex.For(project);
+    Expect(index.Visible(0, 256, 0).Count == 256, "initial spatial index incomplete");
+    var builds = index.BuildCount;
+    index.BeginLiveEdits();
+    try
+    {
+        for (var tick = 0; tick < 30; tick++)
+        {
+            for (var i = 0; i < 128; i++)
+                project.Clips[i].Start = 1000 + i + tick / 10d;
+            var nearOld = index.Visible(0, 10, 0);
+            var nearNew = index.Visible(1000, 1010, 0);
+            Expect(nearOld.Count == 0 && nearNew.Count > 0, "live changes leaked old clip bounds");
+            Expect(index.NearEdges(1000 + tick / 10d, null, .1).Any(),
+                "live snap candidates did not follow moved clips");
+            Expect(index.BuildCount == builds,
+                "index rebuilt repeatedly during a multi-clip pointer gesture");
+        }
+    }
+    finally { index.CommitEdits(); }
+    var actual = index.Visible(1000, 1150, 0);
+    Expect(actual.Count == 128 && index.BuildCount == builds + 1,
+        "gesture completion did not rebuild spatial snapshot exactly once");
+});
+
+Check("indexed snap candidates preserve exclusions, secondary edges and tie order", () =>
+{
+    var project = new EditorProject();
+    for (var i = 0; i < 1000; i++)
+        project.Clips.Add(new TimelineClip { Start = i * 2, Duration = 1, TrackIndex = i % 5 });
+    var index = TimelineClipIndex.For(project);
+    var excluded = new[] { project.Clips[3].Id };
+    void Compare(double proposed, double? other)
+    {
+        var expected = TimelineEditing.SnapDetailed(project, proposed, excluded, 24, other);
+        var actual = TimelineEditing.SnapDetailed(project, proposed, excluded, 24, other,
+            clipCandidates: index.NearEdges(proposed, other, 9d / 24));
+        Expect(actual == expected, "indexed snap changed target, delta or priority");
+    }
+    for (var i = 0; i < 100; i++) Compare(i * 1.13, i * 1.13 + 4.25);
+    project.Clips[7].Start = 11.25;
+    Compare(11.2, 12.2);
+    Compare(6, 7);
+    Compare(10.375, null);
+});
+
+Check("timeline sync badges and media lookup remain live after edits", () =>
+{
+    var project = new EditorProject();
+    var asset = new MediaAsset { HasAudio = true, HasVideo = true };
+    project.Media.Add(asset);
+    var a = new TimelineClip { MediaId = asset.Id, LinkGroupId = "pair", Start = 3, Duration = 4 };
+    var b = new TimelineClip { MediaId = asset.Id, LinkGroupId = "pair", Start = 4, Duration = 4, IsAudio = true };
+    project.Clips.Add(a); project.Clips.Add(b);
+    var index = TimelineClipIndex.For(project);
+    void Compare()
+    {
+        var offsets = ProfessionalTrimEditing.SyncOffsets(project);
+        foreach (var c in project.Clips)
+            Expect(index.SyncOffset(c, project.FrameRate) == offsets.GetValueOrDefault(c.Id), "sync offset differs");
+    }
+    Compare();
+    b.SourceIn = 1; Compare();
+    b.LinkGroupId = "other"; Compare();
+    b.LinkGroupId = "pair"; Compare();
+    b.TimeRemap = new ClipTimeRemap(Enabled: true); Compare();
+    var replacement = new MediaAsset { Id = asset.Id, FilePath = "replacement.mov" };
+    Expect(TimelineMediaLookup.For(project.Media)[asset.Id] == asset, "asset lookup failed");
+    project.Media[0] = replacement;
+    Expect(TimelineMediaLookup.For(project.Media)[asset.Id] == replacement, "replacement was stale");
+});
+
+Check("waveform max pyramid preserves every measured range including odd tails", () =>
+{
+    var random = new Random(6);
+    foreach (var count in new[] { 0, 1, 3, 400, 401 })
+    {
+        var peaks = Enumerable.Range(0, count).Select(_ => (float)random.NextDouble()).ToArray();
+        var pyramid = new WaveformPeakPyramid(peaks);
+        Expect(pyramid.Count == count, "wrong sample count");
+        if (count == 0) { Expect(pyramid.Max(0, 1) == 0, "empty waveform"); continue; }
+        for (var i = 0; i < 1000; i++)
+        {
+            var first = random.Next(count);
+            var last = random.Next(first, count);
+            Expect(pyramid.Max(first, last) == peaks.Skip(first).Take(last - first + 1).Max(),
+                "transient lost or invented");
+        }
+    }
+});
+
 Check("source workflow validates exact annotations and stereo routing", () =>
 {
     var valid = new SourceMediaSettings(new SourceCorrection(.25, .1, -.2),
