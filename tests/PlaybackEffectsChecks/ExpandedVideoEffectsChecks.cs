@@ -171,6 +171,14 @@ internal static class ExpandedVideoEffectsChecks
             parent.NestedSequence!.Clips[0].StableVideoClock &&
             TimeRemapFilterBuilder.Video(parent, nestedTemporal.FrameRate).Contains("fps=30:start_time="),
             "mixed-rate nested window lost parent sampling phase");
+        var audibleNested = nestedTemporal with { Clips = new[] {
+            nestedTemporal.Clips[0] with { HasAudio = true,
+                NestedSequence = temporalChild } } };
+        var audioWindow = TimelinePreviewGraph.ForAudio(TimelinePreviewGraph.Slice(
+            audibleNested, 31d / 30, 1d / 30));
+        Require(audioWindow.Clips[0].SourceIn == 0 && !audioWindow.Clips[0].StableVideoClock &&
+            audioWindow.Clips[0].NestedSequence!.VideoHistoryOrigin is null,
+            "nested video padding escaped into audio");
         Require(!StackEffectRules.CanApplyToSource(StackEffectKind.MotionTrails) &&
             !StackEffectRules.CanApplyToSource(StackEffectKind.TemporalShutterBlur) &&
             !StackEffectRules.CanApplyToSource(StackEffectKind.AnimatedFilmGrain),
