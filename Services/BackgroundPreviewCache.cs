@@ -1090,7 +1090,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                             seconds * 1000);
                     }
                 }
-                catch (OperationCanceledException) { }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested || admissionPreempted) { }
                 catch (Exception ex)
                 {
                     if (!cancellation.IsCancellationRequested && !admissionPreempted)

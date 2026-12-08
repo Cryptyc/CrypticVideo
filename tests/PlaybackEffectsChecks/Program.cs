@@ -117,7 +117,11 @@ Check("resource manager dispatches and cancels named jobs without polling waiter
     var jobs = manager.GetJobs();
     Expect(jobs.Count == 2 && jobs.Any(j => j.Name == "normal" && j.Active),
         "job registry missing active job");
-    Expect(manager.GetSnapshot().CpuLimit == 3 && !low.IsCompleted, "pressure not applied");
+    Expect(manager.GetSnapshot().CpuLimit == 3 && manager.GetSnapshot().DiskLimit == 2 &&
+        !low.IsCompleted, "pressure not applied");
+    using (manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 1, 1,
+        CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(manager.GetSnapshot().Active == 2, "pressure removed visible reserve");
     Expect(manager.Cancel(jobs.Single(j => j.Name == "low").Id), "queued cancel failed");
     try { low.GetAwaiter().GetResult(); throw new Exception("cancel ignored"); }
     catch (OperationCanceledException) { }
@@ -206,7 +210,8 @@ Check("idle proxy project resets do not retain cancellation generations", () =>
 
 Check("global resource admission reserves interactive headroom", () =>
 {
-    var manager = new GlobalResourceManager(4, 3);
+    long clock = 0;
+    var manager = new GlobalResourceManager(4, 3, () => Interlocked.Read(ref clock));
     manager.ObserveInteractive();
     using var cancellation = new CancellationTokenSource();
     var low = manager.AcquireAsync(GlobalResourceManager.Priority.Low, 2, 2,

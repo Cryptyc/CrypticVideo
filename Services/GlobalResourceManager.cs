@@ -229,8 +229,10 @@ internal sealed class GlobalResourceManager
     {
         if (_queue.Count == 0 && (!_sampleHost || _running.Count == 0))
         { _wake.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); return; }
-        double ms = _sampleHost ? (_lastHostSample is long sampled ?
-            Math.Max(1, 2000 - Stopwatch.GetElapsedTime(sampled, _timestamp()).TotalMilliseconds) : 250)
+        // Do not slide the host deadline forward with each scrub event.
+        if (_sampleHost) _lastHostSample ??= _timestamp();
+        double ms = _sampleHost && _lastHostSample is long sampled
+            ? Math.Max(1, 2000 - Stopwatch.GetElapsedTime(sampled, _timestamp()).TotalMilliseconds)
             : double.PositiveInfinity;
         if (_lastInteractive is long stamp && _queue.Any(r => r.Priority >= Priority.Low))
         {

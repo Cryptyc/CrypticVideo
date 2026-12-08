@@ -159,7 +159,7 @@ internal static class ExportProfiles
                 : (false, string.IsNullOrWhiteSpace(detail)
                     ? $"Encoder process exited {process.ExitCode}." : detail);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && child?.JobCancelled != true)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && child is not null && !child.JobCancelled)
         {
             return (false, "Hardware encoder probe timed out.");
         }

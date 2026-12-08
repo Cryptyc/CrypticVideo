@@ -170,7 +170,7 @@ internal sealed class TimelineMediaCache : IDisposable
                 Dispatcher.UIThread.Post(() => CompleteAudio(key, generation, peaks, pyramid));
             }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception)
         {
             // An invalid, moved or unreadable media file must not crash Render.

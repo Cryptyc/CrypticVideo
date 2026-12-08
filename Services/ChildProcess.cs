@@ -326,8 +326,11 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
                         new TimeoutException("No CPU or I/O progress for ten minutes."));
                     _execution.Cancel();
                 }
-                catch (Exception ex) when (ex is InvalidOperationException or Win32Exception
-                    or NotSupportedException) { }
+                catch (Exception ex)
+                {
+                    // Timer callbacks must never terminate the editor.
+                    DiagnosticsLog.LogIgnored("Helper watchdog sampling", ex);
+                }
             }
         }
 

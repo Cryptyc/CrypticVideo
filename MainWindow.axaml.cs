@@ -324,6 +324,7 @@ public partial class MainWindow : Window
             _colourMatchCancellation?.Cancel();
             _colourMatchWindow?.Close();
             _rendererDiagnosticsWindow?.Close();
+            _resourceMonitorWindow?.Close();
             if (_d3dInteropPreview is not null)
                 _ = _d3dInteropPreview.StopAsync();
             if (_nativeGpuSurface is not null)
