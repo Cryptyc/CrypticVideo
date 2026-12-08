@@ -277,7 +277,8 @@ internal sealed class MaskPanel : UserControl
     {
         var mode = new ComboBox
         {
-            ItemsSource = new[] { "Translation tracking", "Rotation + scale tracking (roto keys)" },
+            ItemsSource = new[] { "Translation tracking", "Rotation + scale tracking (roto keys)",
+                "Planar perspective tracking (roto keys)" },
             SelectedIndex = (int)chosen.TrackingMode, IsEnabled=editable,
             HorizontalAlignment=HorizontalAlignment.Stretch
         };

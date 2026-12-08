@@ -11,7 +11,7 @@ public enum MaskApplication { Clip, Effects }
 /// <summary>Ordered coverage operations within each mask application.</summary>
 public enum MaskCombineMode { Add, Subtract, Intersect }
 
-public enum MaskTrackingMode { Translation, Similarity }
+public enum MaskTrackingMode { Translation, Similarity, PlanarPerspective }
 
 public sealed record MaskTrackPoint(double Time, double X, double Y);
 /// <summary>Normalized contour vertex, independent of output resolution.</summary>

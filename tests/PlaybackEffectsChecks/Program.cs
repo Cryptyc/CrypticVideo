@@ -116,6 +116,32 @@ Check("similarity mask tracking fits rotation, scale and translation", () =>
     Near(crop.VerticesAt(0)[2].X,mask.VerticesAt(1)[2].X,"trim preserves offscreen contour");
 });
 
+Check("planar perspective fits homography and rejects outlier or degenerate tracks", () =>
+{
+    var truth=new PlanarHomography(.95,.12,.05,-.08,1.05,.02,.19,-.11);
+    var source=new[] { (.2,.2),(.8,.2),(.8,.8),(.2,.8),(.5,.3),(.7,.6),(.3,.55) };
+    var matches=source.Select(q=>
+    {
+        var p=truth.Map(q.Item1,q.Item2);
+        return (X:q.Item1,Y:q.Item2,U:p.X,V:p.Y);
+    }).ToArray();
+    matches[^1]=(matches[^1].X,matches[^1].Y,.98,.05);
+    Expect(PlanarHomography.TryFit(matches,CancellationToken.None,out var fit),
+        "perspective consensus rejected");
+    var expected=truth.Map(.43,.62);var actual=fit.Map(.43,.62);
+    Near(actual.X,expected.X,"projective x"); Near(actual.Y,expected.Y,"projective y");
+    var tangent=fit.MapVector(.43,.62,.1,-.03);
+    var shifted=fit.Map(.43+1e-5*.1,.62-1e-5*.03);
+    Expect(Math.Abs(tangent.X-(shifted.X-actual.X)/1e-5)<1e-6 &&
+        Math.Abs(tangent.Y-(shifted.Y-actual.Y)/1e-5)<1e-6,"projective tangent derivative");
+    var line=Enumerable.Range(0,5).Select(i=>(X:i*.1,Y:.3,U:i*.2,V:.4)).ToArray();
+    Expect(!PlanarHomography.TryFit(line,CancellationToken.None,out _),"collinear homography accepted");
+    Expect(ClipMask.IsValid(ClipMask.CreatePolygon("planar") with {
+        TrackingMode=MaskTrackingMode.PlanarPerspective },2),"planar polygon rejected");
+    Expect(!ClipMask.IsValid(new ClipMask("ellipse",ClipMaskShape.Ellipse,
+        TrackingMode:MaskTrackingMode.PlanarPerspective),2),"nonpolygon planar mode accepted");
+});
+
 Check("professional routing taps, buses, mapping and presets", () =>
 {
     var project = new EditorProject();

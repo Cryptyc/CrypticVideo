@@ -142,7 +142,7 @@ public partial class MainWindow
             $"{start:0.00}s (up to 20 seconds)…");
         try
         {
-            if (mask.Shape == ClipMaskShape.Polygon && mask.TrackingMode == MaskTrackingMode.Similarity)
+            if (mask.Shape == ClipMaskShape.Polygon && mask.TrackingMode != MaskTrackingMode.Translation)
             {
                 var keys = await MaskMotionTracker.TrackContourAsync(asset.FilePath,
                     sourceIn,duration,start,mask,backwards,cancellation.Token);
@@ -162,7 +162,7 @@ public partial class MainWindow
                 clip.Masks[contourIndex] = contour;
                 CommitEdit();
                 QueueEffectRefresh(clip);
-                SetStatus($"Tracked rotation and scale across {keys.Length} samples; inspect the shape keys.");
+                SetStatus($"Tracked {mask.TrackingMode} across {keys.Length} samples; inspect the shape keys.");
                 return;
             }
             // Track a textured feature near the currently drawn polygon,

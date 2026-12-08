@@ -4,7 +4,7 @@ using CrypticVideo.Models;
 namespace CrypticVideo.Services;
 
 /// <summary>
-/// Local, deterministic, translation-only template tracking. FFmpeg decodes
+/// Local, deterministic translation, similarity and planar perspective tracking. FFmpeg decodes
 /// grayscale frames; a bounded SAD search follows textured detail inside the
 /// selected mask. No external cloud services or native CV libraries required.
 /// This is intentionally a short, cancellable pass; long shots can be tracked
@@ -40,7 +40,8 @@ internal static class MaskMotionTracker
             !double.IsFinite(sourceIn) || sourceIn < 0)
             throw new ArgumentException("Invalid clip timing.");
         playhead = Math.Clamp(playhead, 0, duration);
-        var from = backwards ? Math.Max(0, playhead - MaxPassSeconds) : playhead;
+        var backSamples = Math.Floor(Math.Min(playhead,MaxPassSeconds)*SamplesPerSecond);
+        var from = backwards ? playhead-backSamples/SamplesPerSecond : playhead;
         var to = backwards ? Math.Min(duration, playhead + 1.0 / SamplesPerSecond) :
             Math.Min(duration, playhead + MaxPassSeconds);
         if (to - from < 1.0 / SamplesPerSecond)
@@ -112,18 +113,31 @@ internal static class MaskMotionTracker
             }
             return inside;
         }
+        var planar = mask.TrackingMode == MaskTrackingMode.PlanarPerspective;
+        var grid = planar ? new[] {.15,.38,.62,.85} : new[] {.2,.5,.8};
         var trajectories = new List<MaskTrackPoint[]>();
-        foreach (var fy in new[] {.2,.5,.8})
-        foreach (var fx in new[] {.2,.5,.8})
+        var anchors = new List<(double X,double Y)>();
+        foreach (var fy in grid)
+        foreach (var fx in grid)
         {
             token.ThrowIfCancellationRequested();
             var x=left+(right-left)*fx; var y=top+(bottom-top)*fy;
             if (x<.07 || x>.93 || y<.09 || y>.91 || !Inside(x,y)) continue;
-            try { trajectories.Add(Analyze(frames,from,playhead,(x,y),backwards,token)); }
+            if (anchors.Any(a=>Math.Pow((x-a.X)*FrameWidth,2)+
+                Math.Pow((y-a.Y)*FrameHeight,2)<144)) continue;
+            try
+            {
+                trajectories.Add(Analyze(frames,from,playhead,(x,y),backwards,token,
+                    simplify:false));
+                anchors.Add((x,y));
+            }
             catch (InvalidOperationException) { /* Insufficient texture at this anchor. */ }
         }
-        if (trajectories.Count < 2)
-            throw new InvalidOperationException("Rotation/scale tracking needs at least two textured regions.");
+        var minimum = planar ? 4 : 2;
+        if (trajectories.Count < minimum)
+            throw new InvalidOperationException(planar
+                ? "Planar tracking needs at least four well-separated textured regions on the same surface."
+                : "Rotation/scale tracking needs at least two textured regions.");
         var original = mask.VerticesAt(playhead);
         var result = new List<MaskPolygonKey> {
             new(playhead,mask.UntrackedVerticesAt(playhead).ToArray()) };
@@ -140,26 +154,48 @@ internal static class MaskMotionTracker
                     var end=At(p,time);
                     return (X:start.X*ratio,Y:start.Y,U:end.X*ratio,V:end.Y);
                 }).ToArray();
-            if(!TryFitSimilarity(matches,out var fit)) break;
-            (double X,double Y) Map(double x,double y) =>
-                ((fit.A*x*ratio-fit.B*y+fit.Tx)/ratio,fit.B*x*ratio+fit.A*y+fit.Ty);
+            PlanarHomography homography;
+            if (planar)
+            {
+                if(!PlanarHomography.TryFit(matches,token,out homography)) break;
+            }
+            else
+            {
+                if(!TryFitSimilarity(matches,out var fit)) break;
+                homography = new PlanarHomography(fit.A,-fit.B,fit.Tx,
+                    fit.B,fit.A,fit.Ty,0,0);
+            }
+            // A projective pole must not cross the selected plane. Reject a
+            // horizon crossing or a collapsed contour rather than distorting it.
+            if (outline.Any(v=>homography.Denominator(v.X*ratio,v.Y)<.08)) break;
+            (double X,double Y) Map(double x,double y)
+            {
+                var mapped=homography.Map(x*ratio,y);
+                return (mapped.X/ratio,mapped.Y);
+            }
+            (double X,double Y) Tangent(MaskVertex v,double hx,double hy)
+            {
+                var vector=homography.MapVector(v.X*ratio,v.Y,hx*ratio,hy);
+                return (vector.X/ratio,vector.Y);
+            }
             var centre=mask.CenterAt(time);
             var dx=centre.X-mask.CenterX; var dy=centre.Y-mask.CenterY;
             var vertices=original.Select(v=>
             {
-                var p=Map(v.X,v.Y); var a=Map(v.X+v.InX,v.Y+v.InY);
-                var b=Map(v.X+v.OutX,v.Y+v.OutY);
-                return v with { X=p.X-dx,Y=p.Y-dy,InX=a.X-p.X,InY=a.Y-p.Y,
-                    OutX=b.X-p.X,OutY=b.Y-p.Y };
+                var p=Map(v.X,v.Y); var a=Tangent(v,v.InX,v.InY);
+                var b=Tangent(v,v.OutX,v.OutY);
+                return v with { X=p.X-dx,Y=p.Y-dy,InX=a.X,InY=a.Y,
+                    OutX=b.X,OutY=b.Y };
             }).ToArray();
             // Reject an unsupported/out-of-image contour instead of clipping
             // a transformed anchor and silently deforming the shape.
-            if(vertices.Any(v=>v.X<0 || v.X>1 || v.Y<0 || v.Y>1 ||
+            if(vertices.Any(v=>!double.IsFinite(v.X+v.Y+v.InX+v.InY+v.OutX+v.OutY) ||
+                v.X<0 || v.X>1 || v.Y<0 || v.Y>1 ||
                 Math.Abs(v.InX)>1 || Math.Abs(v.InY)>1 ||
                 Math.Abs(v.OutX)>1 || Math.Abs(v.OutY)>1)) break;
             result.Add(new MaskPolygonKey(time,vertices));
         }
-        if(result.Count<2) throw new InvalidOperationException("Rotation/scale tracking lost the contour.");
+        if(result.Count<2) throw new InvalidOperationException("Contour tracking lost the selected surface.");
         return result.OrderBy(k=>k.Time).ToArray();
     }
 
@@ -198,7 +234,7 @@ internal static class MaskMotionTracker
 
     private static MaskTrackPoint[] Analyze(IReadOnlyList<byte[]> frames,
         double from, double playhead, (double X, double Y) anchor,
-        bool backwards, CancellationToken token)
+        bool backwards, CancellationToken token, bool simplify = true)
     {
         // Anchor the exact playhead; seeked/fps-converted frames may be
         // displaced by up to one sample, but coordinates must not jump.
@@ -291,8 +327,11 @@ internal static class MaskMotionTracker
             currentX = Math.Clamp((int)Math.Round(positionX), 15, FrameWidth - 16);
             currentY = Math.Clamp((int)Math.Round(positionY), 12, FrameHeight - 13);
             index = nextIndex;
-            var t = Math.Min(from + index / (double)SamplesPerSecond, playhead);
-            if (!backwards) t = Math.Max(from + index / (double)SamplesPerSecond, playhead);
+            var t = backwards
+                ? playhead-(frames.Count-1-index)/(double)SamplesPerSecond
+                : playhead+index/(double)SamplesPerSecond;
+            if(t<from-1e-7) break;
+            t=Math.Max(from,t);
             points.Add(new MaskTrackPoint(t,
                 Math.Clamp(anchor.X + (positionX - startX) / FrameWidth, 0, 1),
                 Math.Clamp(anchor.Y + (positionY - startY) / FrameHeight, 0, 1)));
@@ -301,7 +340,7 @@ internal static class MaskMotionTracker
         if (points.Count < 2)
             throw new InvalidOperationException(
                 "Tracking lost the selected detail immediately. Move the mask over a textured subject.");
-        return Simplify(points, 120);
+        return simplify ? Simplify(points,120) : points.OrderBy(p=>p.Time).ToArray();
     }
 
     /// <summary>
