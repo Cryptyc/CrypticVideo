@@ -30,7 +30,8 @@ internal sealed record RenderClip(
     double SoftwareEffectTimeOffset = 0,
     SourceCorrection? SourceCorrection = null,
     SourceAudioMapping SourceAudioMapping = SourceAudioMapping.Original,
-    IReadOnlyList<StackEffect>? SourceEffects = null)
+    IReadOnlyList<StackEffect>? SourceEffects = null,
+    string ClipId = "", string SourceGeneration = "")
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
 }
@@ -269,6 +270,7 @@ internal static class TimelineRenderService
                     SourceCorrection: !clip.IsAudio && asset?.SourceSettings.Correction is { IsNeutral: false } correction ? correction : null,
                     SourceAudioMapping: asset?.SourceSettings.AudioMapping ?? SourceAudioMapping.Original,
                     SourceEffects: asset?.SourceSettings.Effects?.ToArray(),
+                    ClipId: clip.Id, SourceGeneration: asset?.SourceGeneration ?? "",
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
                             Detected: project.ColourSettings.WorkingSpace switch

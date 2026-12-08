@@ -956,6 +956,30 @@ Check("title snapshot detaches mutable shape lists", () =>
         before==TimelineClipState.Capture(before.Restore()),"title shape history aliased");
 });
 
+Check("disjoint edited regions preserve the intervening still cache", () =>
+{
+    var project = new EditorProject();
+    var clip = new TimelineClip { TrackIndex=2, Start=1, Duration=2 };
+    project.Clips.Add(clip);
+    var before = TimelineState.Capture(project, Array.Empty<string>());
+    clip.Start=10;
+    var after = TimelineState.Capture(project, Array.Empty<string>());
+    var impact = TimelineEditImpact.Between(before, after);
+    Expect(impact.CanReuseStills && impact.Ranges.Count == 2 &&
+        impact.Ranges[0].Start == 1 && impact.Ranges[0].End == 3 &&
+        impact.Ranges[1].Start == 10 && impact.Ranges[1].End == 12,
+        "disjoint ranges were collapsed");
+    var cache = new CompositeStillCache();
+    var rate = project.SequenceSettings.FrameRate;
+    var gap = PreviewFrameConsistency.FrameAt(6, rate);
+    var old = PreviewFrameConsistency.FrameAt(2, rate);
+    cache.Store(1, gap, 0, new byte[FfmpegMediaService.FrameByteCount]);
+    cache.Store(1, old, 0, new byte[FfmpegMediaService.FrameByteCount]);
+    cache.AdvanceRevision(1, 2, 0, rate, impact);
+    Expect(cache.TryGet(2, gap, 0, out _) && !cache.TryGet(2, old, 0, out _),
+        "gap was evicted or affected frame retained");
+});
+
 Check("selective still cache promotes only unaffected current-proxy frames", () =>
 {
     var project = new EditorProject();
@@ -2212,6 +2236,17 @@ Check("GPU live update preserves topology and changes shader parameters", () =>
     Expect(!GpuLivePlanCompatibility.CanSwap(initial,
         Make(baseClip with { TrackIndex = 1 })),
         "moving a clip to another track was accepted");
+    var identified = baseClip with { ClipId = "stable-adjustment" };
+    var stable = Make(identified);
+    var moved = Make(identified with { Start = 1, Duration = 4 });
+    Expect(GpuLivePlanCompatibility.CanSwap(stable, moved),
+        "same-slot timing edit unnecessarily recreated the GPU plan");
+    Expect(moved.Evaluate(.5).Times[0] < 0 && moved.Evaluate(2).Times[0] == 0,
+        "updated timing not applied");
+    Expect(!GpuLivePlanCompatibility.CanSwap(stable, Make(identified with { ClipId = "other" })),
+        "different clip identity accepted");
+    Expect(!GpuLivePlanCompatibility.CanSwap(stable, Make(identified with { SourceGeneration = "replaced" })),
+        "changed recording generation accepted");
     var hybrid = GpuCompositePlan.Build(
         new RenderSequence(new[] { baseClip }, 5,
             SequenceSettings.Default, Tracks: TimelineTrack.Defaults()),

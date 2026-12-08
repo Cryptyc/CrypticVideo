@@ -72,10 +72,12 @@ internal sealed class RenderExecutionGraph
     public IReadOnlyList<RenderClip> SourceInputs { get; }
     public string? VideoOutput { get; }
     public string? AudioOutput { get; }
+    public RenderGraphDelta Delta { get; }
 
     internal RenderExecutionGraph(RenderSequence snapshot, RenderGraphRequest request,
         IReadOnlyList<RenderGraphNode> nodes, IReadOnlyList<RenderClip> inputs,
-        string? videoOutput, string? audioOutput)
+        string? videoOutput, string? audioOutput,
+        RenderExecutionGraph? previous = null)
     {
         Snapshot = snapshot;
         Request = request;
@@ -84,6 +86,7 @@ internal sealed class RenderExecutionGraph
         VideoOutput = videoOutput;
         AudioOutput = audioOutput;
         Validate();
+        Delta = RenderGraphDelta.Between(previous, this);
     }
 
     public RenderGraphNode Find(string id) =>
@@ -208,8 +211,8 @@ internal sealed record RenderGraphRequest(
 
 /// <summary>
 /// Deterministically lowers the existing RenderSequence snapshot into a
-/// backend-neutral DAG. Sequence paths and clip indices are stable across
-/// compilation; there are no random or mutable editor-specific identifiers.
+/// backend-neutral DAG. Captured clip IDs survive insertions and moves;
+/// synthetic snapshots without unique IDs retain positional keys.
 /// Operations remain explicit even if currently no-ops (future D3D11 passes).
 /// </summary>
 internal static class RenderExecutionGraphBuilder
@@ -218,7 +221,7 @@ internal static class RenderExecutionGraphBuilder
     private const int MaximumNodes = 8192;
 
     public static RenderExecutionGraph Build(RenderSequence sequence,
-        RenderGraphRequest request)
+        RenderGraphRequest request, RenderExecutionGraph? previous = null)
     {
         if (request.Width <= 0 || request.Height <= 0 ||
             !Enum.IsDefined(request.OutputColour) ||
@@ -227,7 +230,10 @@ internal static class RenderExecutionGraphBuilder
             throw new ArgumentException("Render graph has invalid output dimensions or timing.");
 
         using var timing = RendererProfiler.Measure("Typed execution graph build");
-        return new Builder(sequence, request).Build();
+        if (previous?.Request != request) previous = null;
+        if (previous is not null)
+            sequence = RenderSnapshotReuse.Share(previous.Snapshot, sequence);
+        return new Builder(sequence, request, previous).Build();
     }
 
     private sealed class Builder
@@ -241,9 +247,22 @@ internal static class RenderExecutionGraphBuilder
         private readonly HashSet<RenderSequence> _visiting =
             new(ReferenceEqualityComparer.Instance);
         private int _nextSlot;
+        private readonly RenderExecutionGraph? _previous;
+        private readonly Dictionary<string, RenderGraphNode> _priorNodes;
+        private readonly Dictionary<RenderSequence, string[]> _keys = new(ReferenceEqualityComparer.Instance);
 
-        public Builder(RenderSequence root, RenderGraphRequest request)
+        private string[] Keys(RenderSequence sequence)
         {
+            if (!_keys.TryGetValue(sequence, out var keys))
+                _keys.Add(sequence, keys = RenderSnapshotReuse.Keys(sequence));
+            return keys;
+        }
+
+        public Builder(RenderSequence root, RenderGraphRequest request, RenderExecutionGraph? previous)
+        {
+            _previous = previous;
+            _priorNodes = previous?.Nodes.ToDictionary(n => n.Id, StringComparer.Ordinal)
+                ?? new(StringComparer.Ordinal);
             _root = root;
             _request = request;
             IndexInputs(root, "root/", 0);
@@ -262,7 +281,7 @@ internal static class RenderExecutionGraphBuilder
                 throw new InvalidOperationException(
                     "Typed source ordering differs from the FFmpeg input planner.");
             return new RenderExecutionGraph(_root, _request,
-                _nodes, _sourceClips, video, audio);
+                _nodes, _sourceClips, video, audio, _previous);
         }
 
         private void IndexInputs(RenderSequence sequence, string prefix, int depth)
@@ -276,11 +295,11 @@ internal static class RenderExecutionGraphBuilder
                 {
                     var clip = sequence.Clips[i];
                     if (clip.NestedSequence is not null)
-                        IndexInputs(clip.NestedSequence, prefix + "c" + i + "/",
+                        IndexInputs(clip.NestedSequence, prefix + Keys(sequence)[i] + "/",
                             depth + 1);
                     else if (!clip.IsAdjustmentLayer)
                     {
-                        _sourceSlots.Add(prefix + "c" + i, _nextSlot++);
+                        _sourceSlots.Add(prefix + Keys(sequence)[i], _nextSlot++);
                         _sourceClips.Add(clip);
                     }
                 }
@@ -295,8 +314,11 @@ internal static class RenderExecutionGraphBuilder
             if (_nodes.Count >= MaximumNodes)
                 throw new InvalidOperationException(
                     "Render graph exceeded its bounded node limit.");
-            var node = new RenderGraphNode(id, stage, format,
-                Array.AsReadOnly(inputs), operation);
+            var node = _priorNodes.TryGetValue(id, out var old) &&
+                old.Stage == stage && old.Format == format &&
+                old.Inputs.SequenceEqual(inputs) && RenderGraphDelta.SamePayload(old.Operation, operation)
+                ? old : new RenderGraphNode(id, stage, format,
+                    Array.AsReadOnly(inputs), operation);
             _nodes.Add(node);
             return node;
         }
@@ -331,7 +353,7 @@ internal static class RenderExecutionGraphBuilder
                     var neededAudio = audioEnabled && audioIndices.Contains(i);
                     if (neededVideo || neededAudio)
                         child[i] = Visit(clip.NestedSequence,
-                            prefix + "c" + i + "/", neededVideo, neededAudio, depth + 1);
+                            prefix + Keys(sequence)[i] + "/", neededVideo, neededAudio, depth + 1);
                 }
 
                 string? videoOut = null;
@@ -351,7 +373,7 @@ internal static class RenderExecutionGraphBuilder
                         .ThenBy(item => item.i);
                     foreach (var (clip, index) in ordered)
                     {
-                        var key = prefix + "c" + index + "/";
+                        var key = prefix + Keys(sequence)[index] + "/";
                         if (clip.IsAdjustmentLayer)
                         {
                             var adjustmentTrack = sequence.Tracks is { } defs &&
@@ -372,7 +394,7 @@ internal static class RenderExecutionGraphBuilder
                         var input = Add(key + "video", RenderStage.VideoInput,
                             sourceFormat,
                             new RenderSourceOperation(clip,
-                                nested ? null : _sourceSlots[prefix + "c" + index],
+                                nested ? null : _sourceSlots[prefix + Keys(sequence)[index]],
                                 nested),
                             nested ? Required(child[index].Video, "nested video") :
                                 Array.Empty<string>());
@@ -434,11 +456,11 @@ internal static class RenderExecutionGraphBuilder
                     {
                         if (!audioIndices.Contains(index)) continue;
                         var clip = sequence.Clips[index];
-                        var key = prefix + "c" + index + "/";
+                        var key = prefix + Keys(sequence)[index] + "/";
                         var nested = clip.NestedSequence is not null;
                         var current = Add(key + "audio", RenderStage.AudioInput,
                             audioFormat, new RenderSourceOperation(clip,
-                                nested ? null : _sourceSlots[prefix + "c" + index],
+                                nested ? null : _sourceSlots[prefix + Keys(sequence)[index]],
                                 nested),
                             nested ? Required(child[index].Audio, "nested audio") :
                                 Array.Empty<string>()).Id;

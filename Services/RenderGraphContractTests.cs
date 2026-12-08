@@ -68,9 +68,44 @@ internal static class RenderGraphContractTests
         _cases++;
     }
 
+    private static void IncrementalContracts()
+    {
+        var a = Clip("one", 0, false, false) with { ClipId = "a" };
+        var b = Clip("two", 1, false, false) with { ClipId = "b" };
+        var request = RenderGraphRequest.From(Settings(), true, false, false);
+        var first = RenderExecutionGraphBuilder.Build(Sequence(a, b), request);
+        var edited = a with { Effects = new ClipEffects(Zoom: 2) };
+        var second = RenderExecutionGraphBuilder.Build(Sequence(edited, b with { }), request, first);
+        var source = first.Nodes.Single(n => n.Operation is RenderSourceOperation s && s.Clip.ClipId == "b");
+        Require(ReferenceEquals(source, second.Find(source.Id)), "unchanged source node was not shared");
+        Require(!second.Delta.DirtyNodes.Contains(source.Id), "unrelated source marked dirty");
+        Require(second.Delta.DirtyNodes.Contains(second.VideoOutput!), "downstream output not invalidated");
+        var inserted = Clip("inserted", 2, false, false) with { ClipId = "c" };
+        var third = RenderExecutionGraphBuilder.Build(Sequence(inserted, edited, b), request, second);
+        var shifted = third.Find(source.Id);
+        Require(shifted.Operation is RenderSourceOperation { PhysicalInput: 2 }, "stable ID lost updated physical slot");
+        Require(!ReferenceEquals(source, shifted), "stale physical source slot reused");
+        var fourth = RenderExecutionGraphBuilder.Build(Sequence(b), request, third);
+        Require(fourth.Delta.RemovedNodes.Count > 0, "removed nodes not reported");
+        var nested = a with { NestedSequence = Sequence(b), SourcePath = "" };
+        var nestedFirst = RenderExecutionGraphBuilder.Build(Sequence(nested), request);
+        var nestedSecond = RenderExecutionGraphBuilder.Build(Sequence(nested with
+            { NestedSequence = Sequence(b with { Effects = new ClipEffects(Zoom: 3) }) }), request, nestedFirst);
+        Require(nestedSecond.Delta.DirtyNodes.Contains(nestedSecond.VideoOutput!),
+            "nested change did not invalidate parent output");
+        var adjustment = b with { IsAdjustmentLayer = true, SourcePath = "" };
+        var adjusted = RenderExecutionGraphBuilder.Build(Sequence(a, adjustment), request);
+        var adjustedNext = RenderExecutionGraphBuilder.Build(Sequence(a, adjustment with
+            { Effects = new ClipEffects(AdjustmentStrength: .5) }), request, adjusted);
+        Require(adjustedNext.Delta.DirtyNodes.Any(id => adjustedNext.Find(id).Stage == RenderStage.VideoAdjustment),
+            "changed adjustment was not invalidated");
+        _cases++;
+    }
+
     public static string Run()
     {
         _cases = 0;
+        IncrementalContracts();
         var plain = Clip("plain", 0, false, false);
         Parity("single source", Sequence(plain), Settings());
         Parity("video only", Sequence(plain), Settings(),

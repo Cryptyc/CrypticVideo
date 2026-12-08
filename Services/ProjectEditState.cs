@@ -70,9 +70,19 @@ internal sealed record TimelineEditImpact(string SequenceId, bool FullSequence,
             if (!next.TryGetValue(c.Id, out var n) || n != c) changed.Add(c);
         foreach (var c in after.Clips)
             if (!old.TryGetValue(c.Id, out var p) || p != c) changed.Add(c);
-        var ranges = changed.GroupBy(c => c.TrackIndex)
-            .Select(g => new TimelineAffectedRange(g.Key, g.Min(c => c.Start),
-                g.Max(c => c.Start + c.Duration))).OrderBy(r => r.Track).ToArray();
+        // Preserve disjoint old/new regions rather than invalidating the
+        // entire gap between two distant edits on the same track.
+        var merged = new List<TimelineAffectedRange>();
+        foreach (var span in changed.Select(c => new TimelineAffectedRange(
+            c.TrackIndex, c.Start, c.Start + c.Duration))
+            .OrderBy(r => r.Track).ThenBy(r => r.Start))
+        {
+            if (merged.Count > 0 && merged[^1].Track == span.Track &&
+                span.Start <= merged[^1].End)
+                merged[^1] = merged[^1] with { End = Math.Max(merged[^1].End, span.End) };
+            else merged.Add(span);
+        }
+        var ranges = merged.ToArray();
         var commonBefore = before.Clips.Where(c => next.ContainsKey(c.Id)).Select(c => c.Id);
         var commonAfter = after.Clips.Where(c => old.ContainsKey(c.Id)).Select(c => c.Id);
         var full = before.SequenceId != after.SequenceId ||

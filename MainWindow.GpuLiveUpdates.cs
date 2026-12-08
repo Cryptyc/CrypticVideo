@@ -8,7 +8,7 @@ namespace CrypticVideo;
 /// <summary>
 /// Retain the existing native decoder, D3D output pool, WaveOut device and
 /// audio-master presentation clock for edits that only change HLSL shader
-/// parameters. The backend plan is rebuilt from a fresh immutable snapshot;
+/// parameters or compatible timing. The backend reconciles immutable snapshots;
 /// the renderer sees one complete plan per frame, never mutable clip objects.
 /// </summary>
 public partial class MainWindow
@@ -86,7 +86,7 @@ public partial class MainWindow
                     return false;
             }
 
-            var next = GpuCompositePlan.Build(fresh, _project.Media.ToArray());
+            var next = GpuCompositePlan.Build(fresh, _project.Media.ToArray(), previous: previous);
             if (!GpuLivePlanCompatibility.CanSwap(previous, next) ||
                 !surface.TrySwapPlan(next))
                 return false;
@@ -95,7 +95,7 @@ public partial class MainWindow
             _effectRefreshCancellation?.Cancel();
             _gpuCompositePlan = next;
             _gpuCompositeRevision = _revision;
-            _gpuLiveSnapshot = fresh;
+            _gpuLiveSnapshot = next.Graph.Snapshot;
             _stillCache.Clear();
             if (_playingRequested)
             {
