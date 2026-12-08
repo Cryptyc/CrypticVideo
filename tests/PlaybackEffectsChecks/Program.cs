@@ -95,10 +95,47 @@ Check("native GPU export admission preserves software, HDR, professional and fra
         Clips = new[] { clip with { ColourInfo = new MediaColourInfo(BitDepth: 10) } }
     }, settings, false), "10-bit source quantized");
     Expect(NativeGpuExportService.FrameCount(sequence) == 120, "rational frame count wrong");
-    Expect(NativeGpuExportService.ParityFrames(120, rate).SequenceEqual(new long[] { 0, 1, 119 }),
-        "native parity samples incorrect");
-    Expect(NativeGpuExportService.ParityFrames(1, rate).SequenceEqual(new long[] { 0 }),
-        "one-frame sample duplicated");
+    Expect(NativeGpuExportService.ParityFrames(sequence).SequenceEqual(
+        new long[] { 0, 1, 30, 60, 89, 118, 119 }),
+        "native parity samples do not cover the complete timeline");
+    Expect(NativeGpuExportService.ParityFrames(sequence with {
+        DurationSeconds = SequenceTimecode.SecondsAt(1, rate),
+        Clips = new[] { clip with { Duration = SequenceTimecode.SecondsAt(1, rate) } }
+    }).SequenceEqual(new long[] { 0 }), "one-frame sample duplicated");
+    foreach (var bad in new[] {
+        clip with { Start = .003 },
+        clip with { SourceIn = .003 },
+        clip with { Duration = clip.Duration - .003 },
+        clip with { VideoFadeIn = .25 },
+        clip with { SoftwareEffectStack = Array.Empty<StackEffect>() },
+        clip with { SoftwareEffectTimeOffset = .25 } })
+        Expect(!NativeGpuExportService.SupportsSettings(
+            sequence with { Clips = new[] { bad } }, settings, false),
+            "unsupported timing or software override was accepted");
+    var late = clip with {
+        Start = SequenceTimecode.SecondsAt(300, rate),
+        Duration = SequenceTimecode.SecondsAt(60, rate),
+        Keyframes = new[] { new ClipKeyframe(ClipKeyframeProperty.Zoom,
+            SequenceTimecode.SecondsAt(20, rate), 1.2) }
+    };
+    var lateScene = sequence with {
+        DurationSeconds = SequenceTimecode.SecondsAt(400, rate),
+        Clips = new[] { clip, late }
+    };
+    var lateSamples = NativeGpuExportService.ParityFrames(lateScene);
+    Expect(new long[] { 299, 300, 301, 319, 320, 321, 359, 360, 361, 399 }
+        .All(lateSamples.Contains), "late cuts/keyframes/final frame were not validated");
+    try
+    {
+        NativeGpuExportService.ParityFrames(lateScene with {
+            Clips = Enumerable.Range(0, 12).Select(i => clip with {
+                Start = SequenceTimecode.SecondsAt(i * 30, rate),
+                Duration = SequenceTimecode.SecondsAt(10, rate)
+            }).ToArray()
+        });
+        throw new InvalidOperationException("Over-budget parity plan was accepted.");
+    }
+    catch (NotSupportedException) { }
     var inputs = new ProcessStartInfo();
     Expect(TimelineRenderService.AppendExportInputs(inputs, sequence) == 1 &&
         inputs.ArgumentList.Contains("fixture.mp4"), "production input numbering changed");
@@ -113,7 +150,7 @@ Check("native delivery validator fails closed on wrong timing, colour, streams o
         {"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080,
         "pix_fmt":"yuv420p","avg_frame_rate":"30000/1001","nb_frames":"300","start_time":"0.000000",
         "duration":"10.010000","color_range":"tv","color_space":"bt709","color_transfer":"bt709",
-        "color_primaries":"bt709"},{"codec_type":"audio","codec_name":"aac","sample_rate":"48000","channels":2}]}
+        "color_primaries":"bt709"},{"codec_type":"audio","codec_name":"aac","sample_rate":"48000","channels":2,"start_time":"0.000000","duration":"10.010000"}]}
         """;
     NativeGpuExportService.ValidateMetadata(valid, settings, rate, 300, true);
     void Reject(string bad, bool audio = true)
@@ -129,7 +166,41 @@ Check("native delivery validator fails closed on wrong timing, colour, streams o
     Reject(valid.Replace("bt709", "bt2020"));
     Reject(valid.Replace("\"tv\"", "\"pc\""));
     Reject(valid.Replace("\"48000\"", "\"44100\""));
+    Reject(valid.Replace("\"channels\":2,\"start_time\":\"0.000000\"", "\"channels\":2,\"start_time\":\"0.200000\""));
+    Reject(valid.Replace("\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"10.010000\"", "\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"11.010000\""));
     Reject(valid, audio: false);
+});
+
+Check("isolated native worker protocol is bounded, preserves uniforms and rejects bad handshakes", () =>
+{
+    var times = new[] { -1d, 1.25d };
+    var uniforms = new[] {
+        new GpuLayerConstants { Transform = new System.Numerics.Vector4(1, 2, 3, 4) },
+        new GpuLayerConstants { Operation = new System.Numerics.Vector4(5, 6, 7, 8) }
+    };
+    var packet = NativeExportWorker.Frame(times, uniforms);
+    Expect(packet.Length == 2 * (sizeof(double) + 352), "worker frame protocol size changed");
+    var decodedTimes = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, double>(
+        packet.AsSpan(0, 2 * sizeof(double)));
+    var decodedLayers = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, GpuLayerConstants>(
+        packet.AsSpan(2 * sizeof(double)));
+    Expect(decodedTimes[0] == -1 && decodedTimes[1] == 1.25 &&
+        decodedLayers[0].Transform.W == 4 && decodedLayers[1].Operation.X == 5,
+        "worker frame serialization changed");
+    var info = NativeExportWorker.CreateStartInfo();
+    Expect(info.RedirectStandardInput && info.RedirectStandardOutput &&
+        info.RedirectStandardError && info.ArgumentList.Last() == NativeExportWorker.Argument,
+        "worker not launched with isolated redirected handles");
+    using var child = Process.Start(info) ?? throw new InvalidOperationException("Worker could not start.");
+    try
+    {
+        child.StandardInput.BaseStream.Write(new byte[] { 0, 0, 0, 0 });
+        child.StandardInput.Close();
+        if (!child.WaitForExit(10000))
+            throw new TimeoutException("Malformed native worker handshake hung.");
+        Expect(child.ExitCode != 0, "worker accepted an invalid handshake");
+    }
+    finally { if (!child.HasExited) child.Kill(entireProcessTree: true); }
 });
 
 Check("global resource admission prioritises visible work, cancels waiters and returns leases", () =>
