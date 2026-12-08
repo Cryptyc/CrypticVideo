@@ -18,7 +18,9 @@ The default limiter now uses a zero-lookahead managed peak limiter during
 eligible preview; its dynamics and the managed EQ/compressor/ducking are not
 claimed to be bit-identical to the FFmpeg export reference. EBU normalization
 uses the reference FFmpeg path. VST3 snapshots use the separate stage graph.
-Decoder identity protects live parameter updates. Changes requiring a new
+Large track automation envelopes use balanced FFmpeg expression trees and
+file-backed filter graphs to avoid parser recursion and Windows command-line
+limits. Decoder identity protects live parameter updates. Changes requiring a new
 FFmpeg or VST3 graph (including spectral NR, loudness target and clip DSP)
 prime one independent replacement at a future frame-aligned sample boundary.
 The output callback crossfades 240 frames and retains the WASAPI device and

@@ -64,6 +64,21 @@ Check("audio graph handoff is sample exact and retires the old source", () =>
     b.RetireAsync().GetAwaiter().GetResult();
 });
 
+Check("large track automation envelopes use a bounded expression depth", () =>
+{
+    var points = Enumerable.Range(0, 1024)
+        .Select(i => new AudioAutomationPoint(i * .1, -i % 12)).ToArray();
+    var filters = AudioMixerFilterBuilder.TrackFilters(new AudioTrackSettings(GainAutomation: points));
+    var depth = 0;
+    var maxDepth = 0;
+    foreach (var ch in filters)
+    {
+        if (ch == '(') maxDepth = Math.Max(maxDepth, ++depth);
+        else if (ch == ')') depth--;
+    }
+    Expect(depth == 0 && maxDepth < 20, "automation parser nesting is unbounded");
+});
+
 Check("spectral denoise preserves programme sample range and automation clock", () =>
 {
     var filter = AudioMixerFilterBuilder.TrackFilters(new AudioTrackSettings(NoiseReductionEnabled: true));
