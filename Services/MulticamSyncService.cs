@@ -109,7 +109,9 @@ internal static class MulticamSyncService
             "format_tags=timecode:stream_tags=timecode",
             "-of", "json", source.FilePath
         }) info.ArgumentList.Add(arg);
-        using var child = ChildProcess.Start(info, "ffprobe to read media timecodes", token);
+        await using var child = await ChildProcess.StartScheduledAsync(info, "ffprobe to read media timecodes", token,
+            GlobalResourceManager.Priority.Normal);
+        token = child.ExecutionToken;
         var process = child.Process;
         try
         {
@@ -191,8 +193,9 @@ internal static class MulticamSyncService
             "-ac", "1", "-ar", AudioRate.ToString(CultureInfo.InvariantCulture),
             "-c:a", "pcm_f32le", "-f", "f32le", "pipe:1"
         }) info.ArgumentList.Add(arg);
-        using var child = ChildProcess.Start(info, "FFmpeg to decode synchronisation audio",
-            token);
+        await using var child = await ChildProcess.StartScheduledAsync(info, "FFmpeg to decode synchronisation audio",
+            token, GlobalResourceManager.Priority.Normal);
+        token = child.ExecutionToken;
         var process = child.Process;
         try
         {

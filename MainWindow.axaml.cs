@@ -291,6 +291,7 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _closing = true;
+            CancelProjectResourceJobs();
             _matchFrameCancel?.Cancel();
             _ = CleanupVstAudioPreviewAsync();
             _autosaveTimer.Stop();
@@ -323,6 +324,7 @@ public partial class MainWindow : Window
             _colourMatchCancellation?.Cancel();
             _colourMatchWindow?.Close();
             _rendererDiagnosticsWindow?.Close();
+            _resourceMonitorWindow?.Close();
             if (_d3dInteropPreview is not null)
                 _ = _d3dInteropPreview.StopAsync();
             if (_nativeGpuSurface is not null)
@@ -620,6 +622,23 @@ public partial class MainWindow : Window
         finally { _importGate.Release(); }
     }
 
+    // Existing operation tokens are captured when each project job begins,
+    // rather than acquiring a fresh project token at process launch.
+    private void CancelProjectResourceJobs()
+    {
+        _matchFrameCancel?.Cancel();
+        _captionTranscription?.Cancel();
+        _dialogueAnalysisCancellation?.Cancel();
+        _maskTrackingCancellation?.Cancel();
+        _stabilizationCancellation?.Cancel();
+        _mediaOperationCancellation?.Cancel();
+        _mediaIngestCancellation?.Cancel();
+        _smartEditCancellation?.Cancel();
+        _beatCancellation?.Cancel();
+        _colourMatchCancellation?.Cancel();
+        _reviewPackageCancellation?.Cancel();
+    }
+
     private async Task<bool> ConfirmReplaceProjectAsync()
     {
         // Dirty publication is deferred until the gesture commits. Never
@@ -743,6 +762,8 @@ public partial class MainWindow : Window
             PausePlayback();
             _seekCancellation?.Cancel();
             _effectRefreshCancellation?.Cancel();
+            CancelProjectResourceJobs();
+            _proxies.ResetProject();
             DetachProjectEvents(_project);
             _project = loaded;
             _stillCache.Clear();
@@ -2066,6 +2087,7 @@ public partial class MainWindow : Window
 
     private void SetPlayButtons()
     {
+        if (_playingRequested) GlobalResourceManager.Shared.ObserveInteractive();
         var symbol = _playingRequested ? "Ⅱ" : "▶";
         TimelinePlayButton.Content = symbol;
         if (_viewerPlayButton is not null) _viewerPlayButton.Content = symbol;
@@ -2128,6 +2150,7 @@ public partial class MainWindow : Window
 
     private void SeekTo(double time)
     {
+        GlobalResourceManager.Shared.ObserveInteractive();
         PausePlayback();
         _project.PlayheadSeconds = PreviewFrameConsistency.Snap(time,
             _project.ActiveSequence.DurationSeconds, _project.SequenceSettings.FrameRate);
@@ -2139,6 +2162,7 @@ public partial class MainWindow : Window
 
     private void OnTimelineSeek()
     {
+        GlobalResourceManager.Shared.ObserveInteractive();
         PausePlayback();
         _project.PlayheadSeconds = PreviewFrameConsistency.Snap(
             _project.PlayheadSeconds, _project.ActiveSequence.DurationSeconds,
@@ -2499,6 +2523,7 @@ public partial class MainWindow : Window
     {
         if (_closing || !_playingRequested || generation != _activePlaybackGeneration ||
             _viewerDetail is null) return;
+        GlobalResourceManager.Shared.ObserveInteractive();
         RendererProfiler.ObservePlayback(generation, sample);
         // Reassess the retained still-cache budget once per telemetry tick.
         // GC / system memory pressure may change while the user plays a

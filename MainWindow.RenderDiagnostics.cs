@@ -19,6 +19,85 @@ namespace CrypticVideo;
 public partial class MainWindow
 {
     private Window? _rendererDiagnosticsWindow;
+    private Window? _resourceMonitorWindow;
+
+    private static (StackPanel Panel, Action Refresh) CreateResourceJobPanel()
+    {
+        var panel = new StackPanel { Spacing = 6 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = "GLOBAL RESOURCE JOBS", FontSize = 13,
+            FontWeight = FontWeight.SemiBold, Foreground = EditorTheme.Text
+        });
+        var resourceSummary = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        panel.Children.Add(resourceSummary);
+        var jobList = new ListBox { MinHeight = 125, Height = 180 };
+        panel.Children.Add(jobList);
+        var stopJob = new Button { Content = "Cancel selected job", IsEnabled = false };
+        panel.Children.Add(stopJob);
+        var listedJobs = Array.Empty<GlobalResourceManager.Job>();
+        void RefreshResourceJobs()
+        {
+            var selected = jobList.SelectedIndex >= 0 && jobList.SelectedIndex < listedJobs.Length
+                ? listedJobs[jobList.SelectedIndex].Id : -1;
+            var snapshot = GlobalResourceManager.Shared.GetSnapshot();
+            resourceSummary.Text = $"CPU units {snapshot.CpuInUse}/{snapshot.CpuLimit} · " +
+                $"disk units {snapshot.DiskInUse}/{snapshot.DiskLimit} · " +
+                $"{snapshot.Active} active · {snapshot.Waiting} queued (adaptive targets, not OS utilisation)";
+            listedJobs = GlobalResourceManager.Shared.GetJobs().ToArray();
+            jobList.ItemsSource = listedJobs.Select(j =>
+                $"{(j.Cancelling ? "Cancelling" : j.Active ? "Running" : "Queued")} · " +
+                $"{j.Priority} · {j.Name} · {j.Seconds:0}s").ToArray();
+            jobList.SelectedIndex = Array.FindIndex(listedJobs, j => j.Id == selected);
+            stopJob.IsEnabled = jobList.SelectedIndex >= 0 &&
+                !listedJobs[jobList.SelectedIndex].Cancelling;
+        }
+        jobList.SelectionChanged += (_, _) =>
+        {
+            var index = jobList.SelectedIndex;
+            stopJob.IsEnabled = index >= 0 && index < listedJobs.Length &&
+                !listedJobs[index].Cancelling;
+        };
+        stopJob.Click += (_, _) =>
+        {
+            var index = jobList.SelectedIndex;
+            if (index >= 0 && index < listedJobs.Length)
+                GlobalResourceManager.Shared.Cancel(listedJobs[index].Id);
+            RefreshResourceJobs();
+        };
+        RefreshResourceJobs();
+
+        return (panel, RefreshResourceJobs);
+    }
+
+    private void ResourceMonitor_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_resourceMonitorWindow is not null)
+        {
+            _resourceMonitorWindow.Activate();
+            return;
+        }
+        var (panel, refresh) = CreateResourceJobPanel();
+        panel.Margin = new Thickness(16);
+        var window = new Window
+        {
+            Title = "Global Resource Jobs · CrypticVideo",
+            Width = 620, Height = 390, MinWidth = 420, MinHeight = 330,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = EditorTheme.Canvas,
+            Content = new ScrollViewer { Content = panel }
+        };
+        _resourceMonitorWindow = window;
+        var timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        timer.Tick += (_, _) => refresh();
+        window.Closed += (_, _) =>
+        {
+            timer.Stop();
+            if (ReferenceEquals(_resourceMonitorWindow, window)) _resourceMonitorWindow = null;
+        };
+        timer.Start();
+        window.Show(this);
+    }
     private CancellationTokenSource? _rendererBenchmarkCancel;
     private RenderingBenchmarkService.Report? _lastRenderingBenchmark;
 
@@ -82,6 +161,9 @@ public partial class MainWindow
         var exportLive = new Button { Content = "Export live metrics (.json)…" };
         liveActions.Children.Add(exportLive);
         root.Children.Add(liveActions);
+
+        var (resourcePanel, RefreshResourceJobs) = CreateResourceJobPanel();
+        root.Children.Add(resourcePanel);
 
         root.Children.Add(new TextBlock
         {
@@ -293,6 +375,7 @@ public partial class MainWindow
         updates.Tick += async (_, _) =>
         {
             if (_rendererDiagnosticsWindow != window) return;
+            RefreshResourceJobs();
             PreviewHostCounters.Request();
             lastSnapshot = RendererProfiler.Capture(lastGpu?.EngineActivity,
                 lastGpu?.DedicatedBytes,

@@ -126,9 +126,7 @@ internal static class ExportProfiles
         string encoder, int width, int height, int bitrateKbps,
         CancellationToken cancellationToken, bool tenBit = false)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(15));
-        var token = timeout.Token;
+        var token = cancellationToken;
         ChildProcess? child = null;
         try
         {
@@ -149,16 +147,19 @@ internal static class ExportProfiles
                 "-f", "null", "-"
             })
                 info.ArgumentList.Add(arg);
-            child = ChildProcess.Start(info, "FFmpeg encoder probe", token);
+            child = await ChildProcess.StartScheduledAsync(info, "FFmpeg encoder probe", token,
+                GlobalResourceManager.Priority.Visible, executionLimit: TimeSpan.FromSeconds(15));
+            token = child.ExecutionToken;
             var process = child.Process;
             await process.WaitForExitAsync(token);
-            var detail = (await child.Errors).Trim();
+            var detail = (await child.Errors.WaitAsync(token)).Trim();
+            token.ThrowIfCancellationRequested();
             return process.ExitCode == 0
                 ? (true, "")
                 : (false, string.IsNullOrWhiteSpace(detail)
                     ? $"Encoder process exited {process.ExitCode}." : detail);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && child is not null && !child.JobCancelled)
         {
             return (false, "Hardware encoder probe timed out.");
         }
@@ -171,13 +172,7 @@ internal static class ExportProfiles
         {
             if (child is not null)
             {
-                try
-                {
-                    ChildProcess.Kill(child.Process);
-                    await child.Process.WaitForExitAsync(CancellationToken.None);
-                    await child.Errors;
-                }
-                finally { child.Dispose(); }
+                await child.DisposeAsync();
             }
         }
     }

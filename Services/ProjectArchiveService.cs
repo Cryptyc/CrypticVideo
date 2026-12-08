@@ -308,8 +308,10 @@ internal static class ProjectArchiveService
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 var relative = Path.GetRelativePath(stage, path).Replace('\\', '/');
+                using var admission = await GlobalResourceManager.Shared.AcquireAsync(
+                    GlobalResourceManager.Priority.Normal, 1, 1, cancellationToken, "Archive checksum");
                 await using var stream = File.OpenRead(path);
-                var digest = await SHA256.HashDataAsync(stream, cancellationToken);
+                var digest = await SHA256.HashDataAsync(stream, admission.Token);
                 files.Add(new ArchiveFileEntry(relative, stream.Length,
                     Convert.ToHexString(digest)));
             }
@@ -334,6 +336,8 @@ internal static class ProjectArchiveService
                     "Compressing verified archive"));
                 // Unlike ZipFile.CreateFromDirectory, streaming each entry
                 // supports cancellation while compressing multi-GB footage.
+                using var admission = await GlobalResourceManager.Shared.AcquireAsync(
+                    GlobalResourceManager.Priority.Normal, 2, 2, cancellationToken, "Archive compression");
                 await using (var output = new FileStream(partialZip,
                     FileMode.CreateNew, FileAccess.Write, FileShare.None,
                     1024 * 1024, FileOptions.Asynchronous))
@@ -343,7 +347,7 @@ internal static class ProjectArchiveService
                     foreach (var file in Directory.EnumerateFiles(stage, "*",
                         SearchOption.AllDirectories))
                     {
-                        cancellationToken.ThrowIfCancellationRequested();
+                        admission.Token.ThrowIfCancellationRequested();
                         var relative = Path.GetRelativePath(stage, file).Replace('\\', '/');
                         var entry = archive.CreateEntry(relative, CompressionLevel.Optimal);
                         await using var src = new FileStream(file, FileMode.Open,
@@ -351,10 +355,10 @@ internal static class ProjectArchiveService
                             1024 * 1024, FileOptions.Asynchronous);
                         using var compressed = entry.Open();
                         await src.CopyToAsync(compressed, 1024 * 1024,
-                            cancellationToken);
+                            admission.Token);
                     }
                 }
-                cancellationToken.ThrowIfCancellationRequested();
+                admission.Token.ThrowIfCancellationRequested();
                 File.Move(partialZip, published);
             }
             else Directory.Move(stage, published);
@@ -392,6 +396,9 @@ internal static class ProjectArchiveService
     private static async Task CopyFileAsync(string source, string destination,
         CancellationToken cancellationToken)
     {
+        using var admission = await GlobalResourceManager.Shared.AcquireAsync(
+            GlobalResourceManager.Priority.Normal, 1, 2, cancellationToken, "Archive media copy");
+        cancellationToken = admission.Token;
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
         await using (var input = new FileStream(source, FileMode.Open,
             FileAccess.Read, FileShare.Read, 1024 * 1024, FileOptions.Asynchronous))
@@ -452,7 +459,9 @@ internal static class ProjectArchiveService
             RedirectStandardError = true
         };
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
-        using var child = ChildProcess.Start(info, "FFmpeg for project consolidation", token);
+        await using var child = await ChildProcess.StartScheduledAsync(info, "FFmpeg for project consolidation", token,
+            GlobalResourceManager.Priority.Normal, cpu: 2, disk: 2);
+        token = child.ExecutionToken;
         var process = child.Process;
         await process.WaitForExitAsync(token);
         var errors = await child.Errors;

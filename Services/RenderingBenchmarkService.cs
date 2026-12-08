@@ -195,11 +195,16 @@ internal static class RenderingBenchmarkService
         bool useD3d, bool useCuda, int run, CancellationToken token)
     {
         var times = new List<double>(frames);
-        var start = Stopwatch.GetTimestamp();
-        var process = FfmpegTimelinePreviewPlayer.StartProcess(slice, script,
-            video: true, hardware: useD3d, maxFrames: frames,
-            cudaCompositing: useCuda);
-        using var cancellation = token.Register(() => ChildProcess.Kill(process));
+        long start = 0;
+        await using var child = await ChildProcess.StartScheduledTrackedAsync(() =>
+        {
+            start = Stopwatch.GetTimestamp();
+            return FfmpegTimelinePreviewPlayer.StartProcess(slice, script,
+                video: true, hardware: useD3d, maxFrames: frames, cudaCompositing: useCuda);
+        }, "Rendering benchmark", token, GlobalResourceManager.Priority.Normal,
+            cpu: 2, disk: 2, drainErrors: false, executionLimit: TimeSpan.FromMinutes(10));
+        token = child.ExecutionToken;
+        var process = child.Process;
         var stderr = process.StandardError.ReadToEndAsync(token);
         var firstFrame = 0.0;
         ulong digest = 14695981039346656037;
@@ -258,9 +263,7 @@ internal static class RenderingBenchmarkService
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
-            ChildProcess.Kill(process);
-            RendererProfiler.Finished(process);
-            process.Dispose();
+            // Awaited child disposal owns termination and resource release.
         }
     }
 

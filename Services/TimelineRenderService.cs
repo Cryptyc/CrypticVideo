@@ -320,7 +320,9 @@ internal static class TimelineRenderService
         info.ArgumentList.Add("-hide_banner");
         info.ArgumentList.Add("-encoders");
 
-        using var child = ChildProcess.Start(info, "FFmpeg encoder discovery", cancellationToken);
+        await using var child = await ChildProcess.StartScheduledAsync(info, "FFmpeg encoder discovery", cancellationToken,
+            GlobalResourceManager.Priority.Visible, executionLimit: TimeSpan.FromSeconds(30));
+        cancellationToken = child.ExecutionToken;
         var process = child.Process;
         var stdout = process.StandardOutput.ReadToEndAsync(cancellationToken);
         var stderr = child.Errors;
@@ -1067,7 +1069,9 @@ internal static class TimelineRenderService
                 info.ArgumentList.Add(arg);
 
             progress?.Report(new RenderProgress(0, "Starting FFmpeg renderer…"));
-            using var child = ChildProcess.Start(info, "the FFmpeg renderer", token);
+            await using var child = await ChildProcess.StartScheduledAsync(info, "the FFmpeg renderer", token,
+                GlobalResourceManager.Priority.Normal, cpu: 2, disk: 2);
+            token = child.ExecutionToken;
             var process = child.Process;
             // Reduce resource contention with the interactive editor. This
             // affects only jobs explicitly queued as background deliveries.
@@ -1080,12 +1084,12 @@ internal static class TimelineRenderService
             }
             var errors = child.Errors;
             var reporting = ReadProgressAsync(process.StandardOutput,
-                sequence.DurationSeconds, progress);
+                sequence.DurationSeconds, progress, token);
 
             try
             {
                 await process.WaitForExitAsync(token);
-                await Task.WhenAll(errors, reporting);
+                await Task.WhenAll(errors, reporting).WaitAsync(token);
                 token.ThrowIfCancellationRequested();
                 if (process.ExitCode != 0)
                     throw new InvalidOperationException(
@@ -1099,9 +1103,10 @@ internal static class TimelineRenderService
             }
             finally
             {
-                FfmpegMediaService.Kill(process);
-                await process.WaitForExitAsync(CancellationToken.None);
-                try { await Task.WhenAll(errors, reporting); } catch (IOException) { }
+                await ChildProcess.StopAndWaitAsync(process);
+                try { await Task.WhenAll(errors, reporting).WaitAsync(TimeSpan.FromSeconds(5)); }
+                catch (Exception ex) when (ex is IOException or OperationCanceledException or TimeoutException)
+                { DiagnosticsLog.LogIgnored("Export pipe cleanup", ex); }
             }
         }
         finally
@@ -1115,10 +1120,10 @@ internal static class TimelineRenderService
 
 
     private static async Task ReadProgressAsync(StreamReader stdout,
-        double duration, IProgress<RenderProgress>? progress)
+        double duration, IProgress<RenderProgress>? progress, CancellationToken token)
     {
         string? line;
-        while ((line = await stdout.ReadLineAsync()) is not null)
+        while ((line = await stdout.ReadLineAsync(token)) is not null)
         {
             if (!line.StartsWith("out_time=", StringComparison.Ordinal)) continue;
             if (!TimeSpan.TryParse(line[9..], CultureInfo.InvariantCulture, out var outTime))

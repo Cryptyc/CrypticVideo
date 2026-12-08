@@ -245,18 +245,17 @@ internal static class Vst3AudioPreparation
     {
         var script = Path.Combine(Path.GetTempPath(),
             "crypticvideo-vst3-graph-" + Guid.NewGuid().ToString("N") + ".txt");
-        Process? process = null;
         try
         {
             await File.WriteAllTextAsync(script,
                 TimelinePreviewGraph.AudioFilter(slice), token);
-            process = FfmpegTimelinePreviewPlayer.StartProcess(slice, script,
-                video: false, hardware: false, maxFrames: 0, floatAudio: true);
-            using var cancellation = token.Register(() =>
-            {
-                try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-                catch (InvalidOperationException) { }
-            });
+            await using var child = await ChildProcess.StartScheduledTrackedAsync(
+                () => FfmpegTimelinePreviewPlayer.StartProcess(slice, script,
+                    video: false, hardware: false, maxFrames: 0, floatAudio: true),
+                "VST3 audio stem preparation", token, GlobalResourceManager.Priority.Visible,
+                drainErrors: false, executionLimit: TimeSpan.FromHours(24));
+            token = child.ExecutionToken;
+            var process = child.Process;
             var stderr = process.StandardError.ReadToEndAsync(token);
             await using (var target = new FileStream(output, FileMode.CreateNew,
                 FileAccess.Write, FileShare.None, 65536, useAsync: true))
@@ -264,6 +263,7 @@ internal static class Vst3AudioPreparation
                 WaveFormat.CreateIeeeFloatWaveFormat(48000, 2)))
                 await process.StandardOutput.BaseStream.CopyToAsync(wave, token);
             await process.WaitForExitAsync(token);
+            token.ThrowIfCancellationRequested();
             if (process.ExitCode != 0)
             {
                 var detail = await stderr;
@@ -274,12 +274,6 @@ internal static class Vst3AudioPreparation
         }
         finally
         {
-            if (process is not null)
-            {
-                FfmpegMediaService.Kill(process);
-                try { await process.WaitForExitAsync(CancellationToken.None); }
-                finally { process.Dispose(); }
-            }
             Vst3HostClient.SafeDelete(script);
         }
     }

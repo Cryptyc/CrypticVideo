@@ -181,7 +181,9 @@ internal static class SmartEditingService
             info.ArgumentList.Add(arg);
         foreach(var arg in filters)info.ArgumentList.Add(arg);
         // Standard error carries the analysis output; it is read line by line below.
-        using var child=ChildProcess.Start(info,"FFmpeg analysis",token,drainErrors:false);
+        await using var child=await ChildProcess.StartScheduledAsync(info,"FFmpeg analysis",token,
+            GlobalResourceManager.Priority.Normal, cpu: 2, drainErrors:false);
+        token = child.ExecutionToken;
         var process=child.Process;
         // Stream diagnostics; never buffer unbounded logs when a long
         // recording has thousands of scene cuts.

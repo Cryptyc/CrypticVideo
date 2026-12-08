@@ -34,6 +34,198 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("global resource admission prioritises visible work, cancels waiters and returns leases", () =>
+{
+    var manager = new GlobalResourceManager(3, 3);
+    using var first = manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 3, 3,
+        CancellationToken.None).GetAwaiter().GetResult();
+    using var cancellation = new CancellationTokenSource();
+    var cancelled = manager.AcquireAsync(GlobalResourceManager.Priority.Idle, 1, 1,
+        cancellation.Token);
+    var low = manager.AcquireAsync(GlobalResourceManager.Priority.Low, 1, 1,
+        CancellationToken.None);
+    var visible = manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 3, 3,
+        CancellationToken.None);
+    Expect(!low.IsCompleted && !visible.IsCompleted, "budget exceeded");
+    cancellation.Cancel();
+    try { cancelled.GetAwaiter().GetResult(); throw new Exception("cancel ignored"); }
+    catch (OperationCanceledException) { }
+    first.Dispose();
+    using (visible.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(!low.IsCompleted, "lower priority bypassed visible request");
+    using (low.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(manager.GetSnapshot().Active == 1, "incorrect lease count");
+    Expect(manager.GetSnapshot().CpuInUse == 0 && manager.GetSnapshot().DiskInUse == 0 &&
+        manager.GetSnapshot().Waiting == 0, "resource leak");
+});
+
+Check("long normal work leaves a visible slot even on the minimum budget", () =>
+{
+    var manager = new GlobalResourceManager(3, 3);
+    using var first = manager.AcquireAsync(GlobalResourceManager.Priority.Normal, 2, 2,
+        CancellationToken.None).GetAwaiter().GetResult();
+    using var stop = new CancellationTokenSource();
+    var second = manager.AcquireAsync(GlobalResourceManager.Priority.Normal, 1, 1, stop.Token);
+    Expect(!second.IsCompleted, "normal work consumed visible reserve");
+    using (manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 1, 1,
+        CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(manager.GetSnapshot().Active == 2, "visible work blocked by long normal job");
+    stop.Cancel();
+    try { second.GetAwaiter().GetResult(); throw new Exception("cancel ignored"); }
+    catch (OperationCanceledException) { }
+    first.Dispose();
+    Expect(manager.GetSnapshot().Active == 0 && manager.GetSnapshot().Waiting == 0,
+        "minimum-budget leases leaked");
+});
+
+Check("visible work does not consume the non-visible budget and normal jobs cannot starve", () =>
+{
+    long clock = 0;
+    var manager = new GlobalResourceManager(3, 3, () => Interlocked.Read(ref clock));
+    using var first = manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 1, 1,
+        CancellationToken.None).GetAwaiter().GetResult();
+    using (manager.AcquireAsync(GlobalResourceManager.Priority.Normal, 2, 2,
+        CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(manager.GetSnapshot().CpuInUse == 3, "visible reserve charged twice");
+    using var second = manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 1, 1,
+        CancellationToken.None).GetAwaiter().GetResult();
+    var normal = manager.AcquireAsync(GlobalResourceManager.Priority.Normal, 2, 2,
+        CancellationToken.None);
+    Expect(!normal.IsCompleted, "normal admitted beyond total capacity");
+    Interlocked.Exchange(ref clock, 3 * Stopwatch.Frequency);
+    var visible = manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 1, 1,
+        CancellationToken.None);
+    Expect(!visible.IsCompleted, "aged normal job was bypassed");
+    second.Dispose();
+    using (normal.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(!visible.IsCompleted, "new visible work exceeded capacity");
+    using (visible.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(manager.GetSnapshot().Active == 2, "visible work did not resume");
+    first.Dispose();
+    Expect(manager.GetSnapshot().Active == 0 && manager.GetSnapshot().Waiting == 0,
+        "aged queue leaked");
+});
+
+Check("resource manager dispatches and cancels named jobs without polling waiters", () =>
+{
+    var manager = new GlobalResourceManager(6, 3);
+    manager.ApplyPressure(true, true, true);
+    using var normal = manager.AcquireAsync(GlobalResourceManager.Priority.Normal, 2, 2,
+        CancellationToken.None, "normal").GetAwaiter().GetResult();
+    var low = manager.AcquireAsync(GlobalResourceManager.Priority.Low, 1, 1,
+        CancellationToken.None, "low");
+    var jobs = manager.GetJobs();
+    Expect(jobs.Count == 2 && jobs.Any(j => j.Name == "normal" && j.Active),
+        "job registry missing active job");
+    Expect(manager.GetSnapshot().CpuLimit == 3 && manager.GetSnapshot().DiskLimit == 2 &&
+        !low.IsCompleted, "pressure not applied");
+    using (manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 1, 1,
+        CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(manager.GetSnapshot().Active == 2, "pressure removed visible reserve");
+    Expect(manager.Cancel(jobs.Single(j => j.Name == "low").Id), "queued cancel failed");
+    try { low.GetAwaiter().GetResult(); throw new Exception("cancel ignored"); }
+    catch (OperationCanceledException) { }
+    Expect(manager.Cancel(jobs.Single(j => j.Name == "normal").Id) &&
+        normal.Token.IsCancellationRequested, "active cancellation not propagated");
+    Expect(manager.GetSnapshot().Active == 1, "cancel released live work too soon");
+    normal.Dispose();
+    manager.ApplyPressure(false, false, false);
+    using var resumed = manager.AcquireAsync(GlobalResourceManager.Priority.Low, 2, 2,
+        CancellationToken.None).GetAwaiter().GetResult();
+    Expect(manager.GetSnapshot().CpuLimit == 6, "capacity did not recover");
+});
+
+Check("scheduled helper launch failure and awaited disposal release admission", () =>
+{
+    var manager = new GlobalResourceManager(3, 3);
+    var missing = new ProcessStartInfo { FileName = Path.Combine(Path.GetTempPath(),
+        "crypticvideo-missing-" + Guid.NewGuid().ToString("N")) };
+    try
+    {
+        ChildProcess.StartScheduledAsync(missing, "missing test helper", CancellationToken.None,
+            GlobalResourceManager.Priority.Normal, cpu: 2, disk: 2, manager: manager)
+            .GetAwaiter().GetResult();
+        throw new Exception("missing process unexpectedly started");
+    }
+    catch (System.ComponentModel.Win32Exception) { }
+    Expect(manager.GetSnapshot().Active == 0, "failed start leaked admission");
+    var info = new ProcessStartInfo { FileName = OperatingSystem.IsWindows() ?
+        Path.Combine(Environment.SystemDirectory, "cmd.exe") : "/bin/sh" };
+    foreach (var argument in OperatingSystem.IsWindows() ?
+        new[] { "/d", "/c", "exit", "0" } : new[] { "-c", "exit 0" })
+        info.ArgumentList.Add(argument);
+    var child = ChildProcess.StartScheduledAsync(info, "test helper", CancellationToken.None,
+        GlobalResourceManager.Priority.Normal, cpu: 2, disk: 2, manager: manager)
+        .GetAwaiter().GetResult();
+    Expect(manager.GetSnapshot().Active == 1, "child not charged");
+    child.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+    child.DisposeAsync().AsTask().GetAwaiter().GetResult();
+    Expect(manager.GetSnapshot().Active == 0 && manager.GetSnapshot().CpuInUse == 0,
+        "awaited disposal did not release exactly once");
+});
+
+Check("scheduled helper watchdog and monitor cancellation stop a real helper", () =>
+{
+    var manager = new GlobalResourceManager(3, 3);
+    ProcessStartInfo Slow()
+    {
+        var info = new ProcessStartInfo { FileName = OperatingSystem.IsWindows()
+            ? Path.Combine(Environment.SystemDirectory, "cmd.exe") : "/bin/sh" };
+        foreach (var arg in OperatingSystem.IsWindows()
+            ? new[] { "/d", "/c", "ping", "-n", "30", "127.0.0.1" }
+            : new[] { "-c", "sleep 30" }) info.ArgumentList.Add(arg);
+        info.RedirectStandardOutput = info.RedirectStandardError = true;
+        return info;
+    }
+    void Run(bool monitor)
+    {
+        var child = ChildProcess.StartScheduledAsync(Slow(), "slow helper",
+            CancellationToken.None, GlobalResourceManager.Priority.Normal,
+            manager: manager, executionLimit: monitor ? TimeSpan.FromSeconds(30) :
+                TimeSpan.FromMilliseconds(200)).GetAwaiter().GetResult();
+        try
+        {
+            if (monitor)
+                Expect(manager.Cancel(manager.GetJobs().Single().Id), "monitor cancel failed");
+            try
+            {
+                child.WaitAsync().WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                throw new Exception("cancelled helper reported success");
+            }
+            catch (OperationCanceledException) { }
+        }
+        finally { child.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult(); }
+        Expect(manager.GetSnapshot().Active == 0, "stopped helper leaked admission");
+    }
+    Run(false);
+    Run(true);
+});
+
+Check("idle proxy project resets do not retain cancellation generations", () =>
+{
+    using var proxies = new ProxyMediaService();
+    for (var i = 0; i < 100; i++) proxies.ResetProject();
+    Expect(proxies.RetiringGenerationCount == 0, "idle proxy generations accumulated");
+});
+
+Check("global resource admission reserves interactive headroom", () =>
+{
+    long clock = 0;
+    var manager = new GlobalResourceManager(4, 3, () => Interlocked.Read(ref clock));
+    manager.ObserveInteractive();
+    using var cancellation = new CancellationTokenSource();
+    var low = manager.AcquireAsync(GlobalResourceManager.Priority.Low, 2, 2,
+        cancellation.Token);
+    Expect(!low.IsCompleted, "speculative work started during interaction");
+    using (manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 1, 1,
+        CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(!low.IsCompleted, "background bypassed interactive window");
+    cancellation.Cancel();
+    try { low.GetAwaiter().GetResult(); throw new Exception("cancel ignored"); }
+    catch (OperationCanceledException) { }
+    Expect(manager.GetSnapshot().Waiting == 0, "cancelled request leaked");
+});
+
 Check("timeline interval index agrees with linear queries on 10,000 clips and live edits", () =>
 {
     var project = new EditorProject();
