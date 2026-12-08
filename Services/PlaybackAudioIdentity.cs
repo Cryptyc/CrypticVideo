@@ -34,7 +34,9 @@ internal static class PlaybackAudioIdentity
         {
             var (seek, span) = TimeRemapFilterBuilder.InputSpan(
                 clip, sequence.FramesPerSecond);
-            text.Append("input=").Append(clip.SourcePath)
+            text.Append("input=").Append(clip.SourcePath.Length).Append(':').Append(clip.SourcePath)
+                .Append(";generation=").Append(clip.SourceGeneration.Length).Append(':')
+                .Append(clip.SourceGeneration)
                 .Append(";still=").Append(clip.IsStillImage ? '1' : '0')
                 .Append(";ss=").Append(seek.ToString("R", CultureInfo.InvariantCulture))
                 .Append(";t=").Append(span.ToString("R", CultureInfo.InvariantCulture))

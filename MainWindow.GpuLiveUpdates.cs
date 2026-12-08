@@ -8,7 +8,7 @@ namespace CrypticVideo;
 /// <summary>
 /// Retain the existing native decoder, D3D output pool, WaveOut device and
 /// audio-master presentation clock for edits that only change HLSL shader
-/// parameters. The backend plan is rebuilt from a fresh immutable snapshot;
+/// parameters or compatible timing. The backend reconciles immutable snapshots;
 /// the renderer sees one complete plan per frame, never mutable clip objects.
 /// </summary>
 public partial class MainWindow
@@ -19,7 +19,7 @@ public partial class MainWindow
 
     /// <summary>Cheap preconditions for a live plan swap; no snapshot.</summary>
     private bool GpuLiveEditPossible() =>
-        !_closing && !_gpuCompositeChanging &&
+        !_closing && !_gpuCompositeChanging && !IsCurrentFidelityRejected() &&
         _gpuCompositeSurface?.IsReady == true &&
         _gpuCompositePlan is { PreparedByFfmpeg: false } &&
         _gpuLiveSnapshot is not null &&
@@ -86,7 +86,7 @@ public partial class MainWindow
                     return false;
             }
 
-            var next = GpuCompositePlan.Build(fresh, _project.Media.ToArray());
+            var next = GpuCompositePlan.Build(fresh, _project.Media.ToArray(), previous: previous);
             if (!GpuLivePlanCompatibility.CanSwap(previous, next) ||
                 !surface.TrySwapPlan(next))
                 return false;
@@ -95,7 +95,7 @@ public partial class MainWindow
             _effectRefreshCancellation?.Cancel();
             _gpuCompositePlan = next;
             _gpuCompositeRevision = _revision;
-            _gpuLiveSnapshot = fresh;
+            _gpuLiveSnapshot = next.Graph.Snapshot;
             _stillCache.Clear();
             if (_playingRequested)
             {
@@ -105,8 +105,8 @@ public partial class MainWindow
                 ResetCachePressureForLiveGraphEdit();
                 // Updating this revision alongside the atomic surface swap
                 // lets the CURRENT audio-master generation continue to
-                // deliver frame deadlines. A render already in flight still
-                // presents (one edit old); every later frame uses this plan.
+                // deliver frame deadlines. The surface invalidates outstanding
+                // still/transport requests when swapping the immutable plan.
                 _activePlaybackRevision = _revision;
                 _activePlaybackSequence = fresh;
                 _activePlaybackAudioIdentity = soundIdentity;
@@ -116,10 +116,14 @@ public partial class MainWindow
                 RendererProfiler.SetBackend(
                     "GPU-first native D3D11VA/HLSL (persistent live graph)");
             }
-            else
-                // Same frame snapping, paused quality and software-still
-                // cleanup as an ordinary paused GPU seek.
-                TryPresentGpuStill();
+            else if (!TryPresentGpuStill())
+            {
+                // A successful plan swap is not a successful paused preview
+                // request. Let the caller invalidate the native path and
+                // schedule software output instead of keeping an old still.
+                ScheduleCompositeRefresh();
+                return false;
+            }
 
             RendererProfiler.Observe("GPU live parameter plan swap",
                 Stopwatch.GetElapsedTime(planStart).TotalMilliseconds);

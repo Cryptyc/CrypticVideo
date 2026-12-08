@@ -35,22 +35,25 @@ internal sealed class GpuCompositePlan
     public IReadOnlyList<GpuCompositeLayer> Layers { get; }
     public IReadOnlyList<string> SourcePaths { get; }
     public string VideoOutputNode { get; }
+    internal RenderExecutionGraph Graph { get; }
     /// <summary>True only when the entire complex timeline was explicitly
     /// pre-rendered by FFmpeg to SDR before GPU playback. Not native parity.</summary>
     public bool PreparedByFfmpeg { get; }
 
     private GpuCompositePlan(IReadOnlyList<GpuCompositeLayer> layers,
-        string videoOutputNode, bool preparedByFfmpeg)
+        RenderExecutionGraph graph, bool preparedByFfmpeg)
     {
         Layers = Array.AsReadOnly(layers.ToArray());
         SourcePaths = Array.AsReadOnly(layers.Select(l =>
             l.IsAdjustment ? "" : l.Clip.SourcePath).ToArray());
-        VideoOutputNode = videoOutputNode;
+        Graph = graph;
+        VideoOutputNode = graph.VideoOutput ?? throw new InvalidOperationException("Typed graph video output is absent.");
         PreparedByFfmpeg = preparedByFfmpeg;
     }
 
     public static GpuCompositePlan Build(RenderSequence sequence,
-        IReadOnlyList<MediaAsset> media, bool preparedByFfmpeg = false)
+        IReadOnlyList<MediaAsset> media, bool preparedByFfmpeg = false,
+        GpuCompositePlan? previous = null)
     {
         using var timing = RendererProfiler.Measure("GPU native advanced graph planning");
         if ((sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) !=
@@ -64,7 +67,8 @@ internal sealed class GpuCompositePlan
 
         var graph = RenderExecutionGraphBuilder.Build(sequence,
             new RenderGraphRequest(960, 540, VideoColourSpace.Rec709,
-                IncludeVideo: true, IncludeAudio: false));
+                IncludeVideo: true, IncludeAudio: false),
+            previous?.PreparedByFfmpeg == false && !preparedByFfmpeg ? previous.Graph : null);
         var nodes = graph.Nodes.Where(node => node.Stage is
             RenderStage.VideoComposite or RenderStage.VideoAdjustment).ToArray();
         if (nodes.Length is < 1 or > MaximumStages)
@@ -205,9 +209,10 @@ internal sealed class GpuCompositePlan
                 fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment));
         }
 
-        return new GpuCompositePlan(list, graph.VideoOutput ??
-            throw new InvalidOperationException("Typed graph video output is absent."),
-            preparedByFfmpeg);
+        RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
+        RendererProfiler.Observe("Incremental graph reused subtrees", graph.ReusedSubtrees);
+        RendererProfiler.Observe("Incremental graph dirty nodes", graph.Delta.DirtyNodes.Count);
+        return new GpuCompositePlan(list, graph, preparedByFfmpeg);
     }
 
     private static bool SimpleGrade(ColorGrade grade) =>

@@ -68,9 +68,150 @@ internal static class RenderGraphContractTests
         _cases++;
     }
 
+    private static void IncrementalContracts()
+    {
+        var a = Clip("one", 0, false, false) with { ClipId = "a" };
+        var b = Clip("two", 1, false, false) with { ClipId = "b" };
+        var request = RenderGraphRequest.From(Settings(), true, false, false);
+        var first = RenderExecutionGraphBuilder.Build(Sequence(a, b), request);
+        var edited = a with { Effects = new ClipEffects(Zoom: 2) };
+        var second = RenderExecutionGraphBuilder.Build(Sequence(edited, b with { }), request, first);
+        var source = first.Nodes.Single(n => n.Operation is RenderSourceOperation s && s.Clip.ClipId == "b");
+        Require(ReferenceEquals(source, second.Find(source.Id)), "unchanged source node was not shared");
+        Require(!second.Delta.DirtyNodes.Contains(source.Id), "unrelated source marked dirty");
+        Require(second.Delta.DirtyNodes.Contains(second.VideoOutput!), "downstream output not invalidated");
+        var inserted = Clip("inserted", 2, false, false) with { ClipId = "c" };
+        var third = RenderExecutionGraphBuilder.Build(Sequence(inserted, edited, b), request, second);
+        var shifted = third.Find(source.Id);
+        Require(shifted.Operation is RenderSourceOperation { PhysicalInput: 2 }, "stable ID lost updated physical slot");
+        Require(!ReferenceEquals(source, shifted), "stale physical source slot reused");
+        var fourth = RenderExecutionGraphBuilder.Build(Sequence(b), request, third);
+        Require(fourth.Delta.RemovedNodes.Count > 0, "removed nodes not reported");
+        var nested = a with { NestedSequence = Sequence(b), SourcePath = "" };
+        var nestedFirst = RenderExecutionGraphBuilder.Build(Sequence(nested), request);
+        var nestedSecond = RenderExecutionGraphBuilder.Build(Sequence(nested with
+            { NestedSequence = Sequence(b with { Effects = new ClipEffects(Zoom: 3) }) }), request, nestedFirst);
+        Require(nestedSecond.Delta.DirtyNodes.Contains(nestedSecond.VideoOutput!),
+            "nested change did not invalidate parent output");
+        var adjustment = b with { IsAdjustmentLayer = true, SourcePath = "" };
+        var adjusted = RenderExecutionGraphBuilder.Build(Sequence(a, adjustment), request);
+        var adjustedNext = RenderExecutionGraphBuilder.Build(Sequence(a, adjustment with
+            { Effects = new ClipEffects(AdjustmentStrength: .5) }), request, adjusted);
+        Require(adjustedNext.Delta.DirtyNodes.Any(id => adjustedNext.Find(id).Stage == RenderStage.VideoAdjustment),
+            "changed adjustment was not invalidated");
+        // The clip may be byte-for-byte unchanged while its owning timebase
+        // changes. Its time-remap, placement and effects still require new
+        // execution context rather than reusing old instruction identities.
+        var rateChanged = RenderExecutionGraphBuilder.Build(Sequence(a, b) with
+            { Settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps25 } },
+            request, first);
+        Require(rateChanged.Delta.DirtyNodes.Count == rateChanged.Nodes.Count &&
+            rateChanged.Delta.ReusedNodes == 0, "timebase change reused outdated node context");
+        var childRateChanged = RenderExecutionGraphBuilder.Build(Sequence(nested with
+        {
+            NestedSequence = Sequence(b) with
+                { Settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps25 } }
+        }), request, nestedFirst);
+        var childSource = nestedFirst.Nodes.Single(n => n.Operation is RenderSourceOperation s &&
+            s.Clip.ClipId == "b");
+        Require(childRateChanged.Delta.DirtyNodes.Contains(childSource.Id) &&
+            childRateChanged.Delta.DirtyNodes.Contains(childRateChanged.VideoOutput!),
+            "child timebase change did not invalidate its source and parent output");
+        var sound = Clip("sound", 3, true, true) with { ClipId = "sound", SourceGeneration = "old" };
+        var audio = Sequence(sound);
+        var audioRequest = RenderGraphRequest.From(Settings(), false, true, true);
+        var audioFirst = RenderExecutionGraphBuilder.Build(audio, audioRequest);
+        var shiftedAutomation = RenderExecutionGraphBuilder.Build(audio with
+            { AudioAutomationStart = 2 }, audioRequest, audioFirst);
+        Require(shiftedAutomation.Delta.DirtyNodes.Count == shiftedAutomation.Nodes.Count,
+            "absolute audio automation origin reused outdated track context");
+        Require(PlaybackAudioIdentity.Of(audio) != PlaybackAudioIdentity.Of(Sequence(sound with
+            { SourceGeneration = "new" })), "same-path recording replacement reused audio identity");
+        var duplicate = adjustment with { TrackIndex = 0 };
+        var duplicateSequence = Sequence(adjustment, duplicate);
+        var duplicatePlan = GpuCompositePlan.Build(duplicateSequence, Array.Empty<MediaAsset>());
+        var duplicateMoved = GpuCompositePlan.Build(Sequence(adjustment,
+            duplicate with { Start = 1, Duration = 5 }), Array.Empty<MediaAsset>());
+        Require(!GpuLivePlanCompatibility.CanSwap(duplicatePlan, duplicateMoved),
+            "ambiguous clip identity allowed a timing swap");
+        var contextChanged = GpuCompositePlan.Build(duplicateSequence with
+            { Settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps25 } },
+            Array.Empty<MediaAsset>());
+        Require(!GpuLivePlanCompatibility.CanSwap(duplicatePlan, contextChanged),
+            "GPU timing context changed without reinitialization");
+        _cases++;
+    }
+
+    private static void IncrementalGranularityContracts()
+    {
+        var a = Clip("stage",0,false,true) with { ClipId = "a" };
+        var request = RenderGraphRequest.From(Settings(), true, true, true);
+        var first = RenderExecutionGraphBuilder.Build(Sequence(a), request);
+        var rotation = RenderExecutionGraphBuilder.Build(Sequence(a with
+            { Effects = new ClipEffects(RotationDegrees: 90) }), request, first);
+        bool Dirty(RenderStage stage) => rotation.Nodes.Any(n =>
+            n.Stage == stage && rotation.Delta.DirtyNodes.Contains(n.Id));
+        Require(!Dirty(RenderStage.VideoInput) && !Dirty(RenderStage.VideoFit) &&
+            !Dirty(RenderStage.VideoEffects) && !Dirty(RenderStage.VideoMask) &&
+            Dirty(RenderStage.VideoTransform) && Dirty(RenderStage.VideoOutput) &&
+            !Dirty(RenderStage.AudioInput) && !Dirty(RenderStage.AudioEffects),
+            "rotation invalidated upstream stages or the audio clip");
+        var current = rotation.Nodes.Single(n => n.Stage == RenderStage.VideoInput);
+        Require(((RenderSourceOperation)current.Operation).Clip.Effects.RotationDegrees == 90,
+            "stage equality reused stale whole-clip payload");
+
+        RenderClip Animated() => a with
+        {
+            Effects = new ClipEffects(EffectStack: new[]
+                { new StackEffect("fx", StackEffectKind.Blur, 2,
+                    AmountKeys: new[] { new StackAmountKeyframe(0,1), new StackAmountKeyframe(2,3) }) },
+                Masks: new[] { new ClipMask("mask", ClipMaskShape.Polygon,
+                    Track: new[] { new MaskTrackPoint(0,.5,.5) },
+                    PolygonVertices: new[] { new MaskVertex(.1,.1), new MaskVertex(.8,.1), new MaskVertex(.5,.8) },
+                    PolygonKeys: new[] { new MaskPolygonKey(0,
+                        new[] { new MaskVertex(.1,.1), new MaskVertex(.8,.1), new MaskVertex(.5,.8) }) }) }),
+            Vst3Effects = new[] { new Vst3EffectInstance("vst","fx.vst3",new string('A',32),"FX",
+                Parameters: new[] { new Vst3ParameterSetting(1,.5,
+                    new[] { new Vst3AutomationPoint(0,.5) }) }) }
+        };
+        var animated = RenderExecutionGraphBuilder.Build(Sequence(Animated()), request);
+        var same = RenderExecutionGraphBuilder.Build(Sequence(Animated()), request, animated);
+        Require(same.ReusedSubtrees == 1 && same.Delta.DirtyNodes.Count == 0 &&
+            same.Delta.ReusedNodes == same.Nodes.Count, "equivalent nested payloads not shared");
+        var altered = Animated();
+        var stack = altered.Effects.EffectStack![0];
+        altered = altered with { Effects = altered.Effects with { EffectStack = new[]
+            { stack with { AmountKeys = new[] { new StackAmountKeyframe(0,1), new StackAmountKeyframe(2,4) } } } } };
+        var changed = RenderExecutionGraphBuilder.Build(Sequence(altered), request, same);
+        Require(changed.Delta.DirtyNodes.Any(id => changed.Find(id).Stage == RenderStage.VideoEffects),
+            "animated amount edit not invalidated");
+
+        var child = Clip("nested-leaf",1,false,false) with { ClipId = "child" };
+        var nested = Clip("nested-ref",1,false,false) with
+            { ClipId = "nested", SourcePath = "", NestedSequence = Sequence(child) };
+        var videoOnly = RenderGraphRequest.From(Settings(),true,false,false);
+        var root = RenderExecutionGraphBuilder.Build(Sequence(a,nested),videoOnly);
+        var next = RenderExecutionGraphBuilder.Build(Sequence(a with
+            { Effects = new ClipEffects(Zoom: 2) },nested with { NestedSequence = Sequence(child with { }) }),
+            videoOnly,root);
+        Require(next.ReusedSubtrees == 1, "unchanged nested sequence was recompiled");
+        var shifted = RenderExecutionGraphBuilder.Build(Sequence(nested,a),videoOnly,next);
+        var shiftedSource = shifted.Nodes.Single(n => n.Operation is RenderSourceOperation s &&
+            s.Clip.ClipId == "child");
+        Require(shifted.ReusedSubtrees == 0 &&
+            shiftedSource.Operation is RenderSourceOperation { PhysicalInput: 0 },
+            "shifted nested source slot reused a stale subtree");
+        var cold = RenderExecutionGraphBuilder.Build(Sequence(a),videoOnly);
+        Require(cold.Delta.DirtyNodes.Count == cold.Nodes.Count && cold.Delta.ReusedNodes == 0,
+            "cold diagnostic delta omitted initial nodes");
+        _cases++;
+    }
+
     public static string Run()
     {
         _cases = 0;
+        IncrementalContracts();
+        IncrementalGranularityContracts();
         var plain = Clip("plain", 0, false, false);
         Parity("single source", Sequence(plain), Settings());
         Parity("video only", Sequence(plain), Settings(),

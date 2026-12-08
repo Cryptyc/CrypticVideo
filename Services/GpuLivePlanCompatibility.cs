@@ -2,7 +2,7 @@ namespace CrypticVideo.Services;
 
 /// <summary>
 /// The native compositor owns persistent decoders, source textures and a fixed
-/// ordering of HLSL stages. Only parameter changes can be substituted safely
+/// ordering of HLSL stages. Only changes with identical ordered source bindings can be substituted safely
 /// without reopening those resources or restarting the audio-master clock.
 /// This deliberately errs on the side of a full FFmpeg fallback.
 /// </summary>
@@ -14,8 +14,20 @@ internal static class GpuLivePlanCompatibility
             current.PreparedByFfmpeg || next.PreparedByFfmpeg ||
             current.Layers.Count != next.Layers.Count ||
             current.SourcePaths.Count != next.SourcePaths.Count ||
-            current.VideoOutputNode != next.VideoOutputNode)
+            current.VideoOutputNode != next.VideoOutputNode ||
+            current.Graph.Request != next.Graph.Request ||
+            RenderNodeContext.From(current.Graph.Snapshot) != RenderNodeContext.From(next.Graph.Snapshot))
             return false;
+
+        // Timing reuse requires an unambiguous captured identity in both
+        // snapshots, not merely a nonempty string on a layer.
+        static HashSet<string> UniqueIds(RenderSequence sequence) => sequence.Clips
+            .Where(c => !string.IsNullOrEmpty(c.ClipId))
+            .GroupBy(c => c.ClipId, StringComparer.Ordinal)
+            .Where(g => g.Count() == 1).Select(g => g.Key)
+            .ToHashSet(StringComparer.Ordinal);
+        var currentIds = UniqueIds(current.Graph.Snapshot);
+        var nextIds = UniqueIds(next.Graph.Snapshot);
 
         for (var index = 0; index < current.Layers.Count; index++)
         {
@@ -28,14 +40,16 @@ internal static class GpuLivePlanCompatibility
 
             var left = before.Clip;
             var right = after.Clip;
-            // Source lifetime, position, duration, presentation format and
-            // stage ordering are NOT mutable GPU shader parameters.
+            // The native ABI receives source time and active state each frame.
+            // Timing edits can retain the same decoder slots; source identity,
+            // stage ordering and format still cannot change.
             if (!string.Equals(left.SourcePath, right.SourcePath,
                     StringComparison.OrdinalIgnoreCase) ||
-                left.TrackIndex != right.TrackIndex ||
-                left.Start != right.Start ||
-                left.Duration != right.Duration ||
-                left.SourceIn != right.SourceIn ||
+                left.ClipId != right.ClipId ||
+                left.SourceGeneration != right.SourceGeneration ||
+                ((!currentIds.Contains(left.ClipId) || !nextIds.Contains(right.ClipId)) && (left.TrackIndex != right.TrackIndex ||
+                    left.Start != right.Start || left.Duration != right.Duration ||
+                    left.SourceIn != right.SourceIn)) ||
                 left.IsStillImage != right.IsStillImage ||
                 left.IsAdjustmentLayer != right.IsAdjustmentLayer ||
                 left.IsAudio != right.IsAudio ||
@@ -56,7 +70,8 @@ internal static class GpuLivePlanCompatibility
                 left.AudioFadeOutAt != right.AudioFadeOutAt ||
                 left.MaskLocalStart != right.MaskLocalStart ||
                 left.CaptionText != right.CaptionText ||
-                left.TransitionFullDuration != right.TransitionFullDuration ||
+                (left.VideoTransition != CrypticVideo.Models.VideoTransitionKind.None &&
+                    left.TransitionFullDuration != right.TransitionFullDuration) ||
                 left.LinkGroupId != right.LinkGroupId ||
                 !Equals(left.ColourInfo, right.ColourInfo))
                 return false;
