@@ -36,7 +36,10 @@ internal static class CornerPinFilter
         if(keys.Any(k=>!ClipMask.IsPinQuad(k.Vertices)))
             throw new InvalidOperationException("The tracked corners must form a clockwise, convex quadrilateral inside the frame.");
         // Fail before the undo transaction if any key cannot be inverted.
-        foreach(var key in keys) _=Inverse(key.Vertices);
+        keys=keys.Select(key=>{
+            var h=Inverse(key.Vertices);
+            return key with { PinTransform=new MaskPinTransform(h.A,h.B,h.C,h.D,h.E,h.F,h.G,h.H) };
+        }).ToArray();
         keys=ClipMask.SimplifyGeneratedKeys(keys,0);
         // Reject a pole/collapsed quad between keys as well as at endpoints.
         for(var i=1;i<keys.Length;i++)
@@ -81,7 +84,8 @@ internal static class CornerPinFilter
             var determinant=a*d-b*c;
             if(Math.Abs(determinant)<1e-12)return false;
             var x=(e*d-b*f)/determinant;var y=(a*f-e*c)/determinant;
-            if(!double.IsFinite(x+y)||x< -1e-8||x>1+1e-8||y< -1e-8||y>1+1e-8)return false;
+            if(!double.IsFinite(x+y)||x< -1e-8||x>1+1e-8||y< -1e-8||y>1+1e-8||
+                h.Denominator(x,y)<=1e-6)return false;
             quad[i]=new MaskVertex(Math.Clamp(x,0,1),Math.Clamp(y,0,1));
         }
         return ClipMask.IsPinQuad(quad);

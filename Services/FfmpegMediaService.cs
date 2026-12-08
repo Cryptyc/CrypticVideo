@@ -305,6 +305,24 @@ internal static class FfmpegMediaService
         RedirectStandardInput = false
     };
 
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Process,string> PreviewFilterFiles = new();
+
+    private static void DeletePreviewFilter(string path)
+    {
+        try { File.Delete(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private static void CleanupPreviewFilter(Process process)
+    {
+        if (PreviewFilterFiles.TryGetValue(process,out var path))
+        {
+            DeletePreviewFilter(path);
+            PreviewFilterFiles.Remove(process);
+        }
+    }
+
     public static Process StartVideo(string path, double seekSeconds, double durationSeconds,
         bool singleFrame, ClipEffects? effects = null,
         VideoDecodeBackend backend = VideoDecodeBackend.Software,
@@ -471,12 +489,6 @@ internal static class FfmpegMediaService
         if (filterGraph is null)
             return ChildProcess.StartTracked(info, "FFmpeg video decoder");
         var filterPath = Path.Combine(Path.GetTempPath(), "CrypticVideo-mask-" + Guid.NewGuid().ToString("N") + ".ffgraph");
-        void DeleteFilter()
-        {
-            try { File.Delete(filterPath); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
-        }
         Process? decoder = null;
         try
         {
@@ -484,16 +496,20 @@ internal static class FfmpegMediaService
             var argumentIndex = info.ArgumentList.IndexOf("-/filter_complex");
             info.ArgumentList[argumentIndex + 1] = filterPath;
             decoder = ChildProcess.StartTracked(info, "FFmpeg video decoder");
-            decoder.Exited += (_, _) => DeleteFilter();
+            PreviewFilterFiles.Add(decoder,filterPath);
+            decoder.Exited += (sender, _) =>
+            {
+                if(sender is Process exited) CleanupPreviewFilter(exited);
+            };
             decoder.EnableRaisingEvents = true;
-            if (decoder.HasExited) DeleteFilter();
+            if (decoder.HasExited) CleanupPreviewFilter(decoder);
             return decoder;
         }
         catch
         {
             ChildProcess.Kill(decoder);
             decoder?.Dispose();
-            DeleteFilter();
+            DeletePreviewFilter(filterPath);
             throw;
         }
     }
@@ -650,7 +666,11 @@ internal static class FfmpegMediaService
         }
     }
 
-    public static void Kill(Process? process) => ChildProcess.Kill(process);
+    public static void Kill(Process? process)
+    {
+        ChildProcess.Kill(process);
+        if(process is not null) CleanupPreviewFilter(process);
+    }
 
     private static string Signed(double value) => value.ToString("0.######", CultureInfo.InvariantCulture);
     private static string Format(double value) => Math.Max(0, value).ToString("0.######", CultureInfo.InvariantCulture);

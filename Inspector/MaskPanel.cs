@@ -636,10 +636,19 @@ internal sealed class MaskPanel : UserControl
         var source = _host.SelectedClip;
         var mask = Selection.MaskOf(source);
         var target = project.Clips.FirstOrDefault(c => c.Id == Selection.MotionTargetId);
-        if (source is null || mask?.Track is not { Count: > 0 } ||
+        if (_host.IsTrackingMask || source is null || mask is null ||
+            mask.Application==MaskApplication.CornerPin ||
+            (mask.Track is not { Count: > 0 } && mask.PolygonKeys is not { Count: > 1 }) ||
             target is null || source.IsAudio || target.IsAudio ||
             target.TrackIndex >= source.TrackIndex ||
-            project.LockedTracks[target.TrackIndex]) return;
+            project.LockedTracks[target.TrackIndex] || project.LockedTracks[source.TrackIndex]) return;
+        if (source.Stabilization.Enabled || source.TimeRemap.Enabled ||
+            source.Masks.Any(m=>m.Enabled && m.Application==MaskApplication.CornerPin) ||
+            ProfessionalTransitionLibrary.IsProfessional(source.VideoTransition))
+        {
+            _host.SetStatus("Motion attachment requires unremapped, unstabilized source footage without a projective warp or professional transition.");
+            return;
+        }
 
         var first = Math.Max(source.Start, target.Start);
         var last = Math.Min(source.Start + source.Duration,
@@ -657,12 +666,36 @@ internal sealed class MaskPanel : UserControl
             Math.Round(time * project.FrameRate) / project.FrameRate,
             first, last - frame * .1);
         var times = new[] { Time(first), Time(last - frame) }
-            .Concat(mask.Track.Select(point => Time(source.Start + point.Time))
+            .Concat((mask.Track??Array.Empty<MaskTrackPoint>()).Select(point => Time(source.Start + point.Time))
                 .Where(t => t >= first && t < last))
+            .Concat((mask.PolygonKeys??Array.Empty<MaskPolygonKey>()).Select(key=>Time(source.Start+key.Time))
+                .Where(t=>t>=first&&t<last))
+            .Concat(source.Keyframes.Where(k=>k.Property is ClipKeyframeProperty.Zoom or
+                ClipKeyframeProperty.Rotation or ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY)
+                .Select(k=>Time(source.Start+k.Time)).Where(t=>t>=first&&t<last))
             .DistinctBy(t => (long)Math.Round(t * project.FrameRate))
             .OrderBy(t => t).ToArray();
 
-        var initial = mask.CenterAt(first - source.Start);
+        var (spaceWidth, spaceHeight) = project.SequenceSettings.FitWithin(
+            FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight);
+        var asset=project.Media.FirstOrDefault(a=>a.Id==source.MediaId);
+        var raster=MaskGeometry.RasterSize(source.Fit,
+            MaskGeometry.SourceAspect(asset,(double)spaceWidth/spaceHeight),spaceWidth,spaceHeight);
+        (double X,double Y) SubjectAt(double time)
+        {
+            var centre=mask.CenterAt(time);
+            if(mask.Shape==ClipMaskShape.Polygon)
+            {
+                var points=mask.VerticesAt(time);
+                centre=(points.Average(v=>v.X),points.Average(v=>v.Y));
+            }
+            return MaskGeometry.CanvasPoint(centre.X,centre.Y,raster.Width,raster.Height,
+                spaceWidth,spaceHeight,source.EffectValue(ClipKeyframeProperty.Zoom,time),
+                source.EffectValue(ClipKeyframeProperty.Rotation,time),
+                source.EffectValue(ClipKeyframeProperty.PositionX,time),
+                source.EffectValue(ClipKeyframeProperty.PositionY,time));
+        }
+        var initial = SubjectAt(first - source.Start);
         var baseX = pinToSubject ? 0 :
             target.EffectValue(ClipKeyframeProperty.PositionX, first - target.Start);
         var baseY = pinToSubject ? 0 :
@@ -674,11 +707,9 @@ internal sealed class MaskPanel : UserControl
         target.PositionX = baseX;
         target.PositionY = baseY;
         // Position keys are in preview-canvas pixels of the sequence aspect.
-        var (spaceWidth, spaceHeight) = project.SequenceSettings.FitWithin(
-            FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight);
         foreach (var time in times)
         {
-            var motion = mask.CenterAt(time - source.Start);
+            var motion = SubjectAt(time - source.Start);
             var x = pinToSubject ? (motion.X - .5) * spaceWidth :
                 baseX + (motion.X - initial.X) * spaceWidth;
             var y = pinToSubject ? (motion.Y - .5) * spaceHeight :

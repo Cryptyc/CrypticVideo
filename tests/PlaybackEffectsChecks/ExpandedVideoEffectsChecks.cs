@@ -256,7 +256,70 @@ internal static class ExpandedVideoEffectsChecks
         if(warped.SequenceEqual(await HashFrames(ffmpeg,"rgba","",alpha:true)) ||
             !warped.SequenceEqual(await HashFrames(ffmpeg,"rgba",warp,alpha:true)))
             throw new InvalidOperationException("Corner-pin graph has no effect or is nondeterministic.");
+        await MaskPixelsAsync(ffmpeg);
         await RenderGraphParityAsync(ffmpeg);
+    }
+
+    private static async Task MaskPixelsAsync(string ffmpeg)
+    {
+        const int width=32,height=16,pixels=width*height;
+        foreach(var depth in new[]{8,10})
+        {
+            var format=depth==10?"yuva444p10le":"gbrap";
+            var bytes=depth==10?2:1;
+            async Task<byte[]> Render(string chain)
+            {
+                var script=Path.Combine(Path.GetTempPath(),"cv-mask-test-"+Guid.NewGuid().ToString("N")+".ffgraph");
+                try
+                {
+                    await File.WriteAllTextAsync(script,"[0:v]format="+format+chain+",format="+format+"[v]");
+                    var info=new System.Diagnostics.ProcessStartInfo(ffmpeg) {
+                        UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true };
+                    foreach(var arg in new[]{"-v","error","-nostdin","-filter_complex_threads","1","-f","lavfi","-i",
+                        "color=red@0.5:s=32x16:r=10:d=0.2,format=rgba","-/filter_complex",script,
+                        "-map","[v]","-frames:v","1","-f","rawvideo","-"})info.ArgumentList.Add(arg);
+                    using var process=System.Diagnostics.Process.Start(info)??throw new InvalidOperationException("FFmpeg start failed");
+                    using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                    var errors=process.StandardError.ReadToEndAsync();
+                    using var result=new MemoryStream();
+                    try
+                    {
+                        await process.StandardOutput.BaseStream.CopyToAsync(result,timeout.Token);
+                        await process.WaitForExitAsync(timeout.Token);
+                    }
+                    catch(OperationCanceledException)
+                    {
+                        try { process.Kill(entireProcessTree:true); }catch(InvalidOperationException){}
+                        throw;
+                    }
+                    if(process.ExitCode!=0)throw new InvalidOperationException(await errors);
+                    if(result.Length!=4*pixels*bytes)throw new InvalidOperationException("Unexpected planar frame size");
+                    return result.ToArray();
+                }
+                finally { try{File.Delete(script);}catch(IOException){}catch(UnauthorizedAccessException){} }
+            }
+            int At(byte[] frame,int plane,int pixel)
+            {
+                var i=(plane*pixels+pixel)*bytes;
+                return bytes==1?frame[i]:frame[i]+256*frame[i+1];
+            }
+            var effect=new ClipMask("coverage",Width:.5,Height:.5,Feather:0,Application:MaskApplication.Effects);
+            var original=await Render("");
+            var mixed=await Render(",split=3[o][f][m];[f]negate[fx];[m]null"+
+                ClipMaskFilterBuilder.CoverageVideo(new[]{effect},0,depth)+
+                "[cov];[o][fx][cov]maskedmerge=planes=7");
+            if(!Enumerable.Range(0,pixels).All(i=>At(original,3,i)==At(mixed,3,i)))
+                throw new InvalidOperationException("Effects mask changed source alpha at "+depth+" bits");
+            if(!Enumerable.Range(0,3).All(i=>At(original,i,0)==At(mixed,i,0)) ||
+                !Enumerable.Range(0,3).Any(i=>At(original,i,8*width+16)!=At(mixed,i,8*width+16)))
+                throw new InvalidOperationException("Effects mask colour coverage failed at "+depth+" bits");
+            var left=new ClipMask("left",CenterX:.25,Width:.25,Height:.5,Feather:0);
+            var right=effect with { CenterX=.75,Width=.25 };
+            var intersection=await Render(ClipMaskFilterBuilder.Video(new[]{left,right},0,depth,separateApplications:true));
+            if(Enumerable.Range(0,pixels).Any(i=>At(intersection,3,i)!=0))
+                throw new InvalidOperationException("Disjoint adjustment mask groups did not intersect at "+depth+" bits");
+            Console.WriteLine("PASS mask alpha preservation and adjustment groups "+depth);
+        }
     }
 
     private static async Task<string[]> HashFrames(string ffmpeg, string format, string chain,

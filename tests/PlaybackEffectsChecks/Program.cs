@@ -170,6 +170,82 @@ Check("perspective corner pin is baked, validated and rendered with transparent 
     Expect(!ClipMask.IsPinQuad(quad.Reverse().ToArray()),"reversed corner pin accepted");
 });
 
+Check("mask raster coordinates and stale analysis requests", () =>
+{
+    var portrait=new MediaAsset { Width=1080,Height=1920 };
+    var fit=MaskGeometry.RasterSize(CanvasFit.Fit,MaskGeometry.SourceAspect(portrait,16d/9),960,540);
+    Near(fit.Width,303.75,"portrait raster width"); Near(fit.Height,540,"portrait raster height");
+    var fill=MaskGeometry.RasterSize(CanvasFit.Fill,9d/16,960,540);
+    Near(fill.Width,960,"portrait fill width"); Near(fill.Height,960*16d/9,"portrait fill height");
+    var rotated=MaskGeometry.CanvasPoint(.75,.5,400,200,960,540,2,90,96,-54);
+    Near(rotated.X,.6,"rotated attachment X"); Near(rotated.Y,.4+200d/540,"rotated attachment Y");
+    var path=Path.GetTempFileName();
+    try
+    {
+        File.WriteAllText(path,"source");
+        var project=new EditorProject();
+        var asset=new MediaAsset { FilePath=path,HasVideo=true,Width=1080,Height=1920 };
+        project.Media.Add(asset);
+        var clip=new TimelineClip { MediaId=asset.Id,Duration=2,TrackIndex=0 };
+        project.Clips.Add(clip);
+        var request=new MaskGeometry.AnalysisRequest(project,clip,asset);
+        Expect(request.Current(project),"unchanged source rejected");
+        clip.Fit=CanvasFit.Stretch;
+        Expect(!request.Current(project),"changed fit accepted");
+        clip.Fit=CanvasFit.Fit;
+        clip.TimeRemap=new ClipTimeRemap(Enabled:true);
+        Expect(!request.Current(project),"remapped source accepted");
+        clip.TimeRemap=new();
+        File.AppendAllText(path,"changed");
+        Expect(!request.Current(project),"replaced file accepted");
+    }
+    finally { File.Delete(path); }
+});
+
+Check("generated contour keys reserve manual corrections and retain them on retracking", () =>
+{
+    var mask=ClipMask.CreatePolygon("roto").EditVertexAt(0,0,v=>v with { X=.31 })
+        .EditVertexAt(1,0,v=>v with { X=.33 });
+    var samples=Enumerable.Range(0,701).Select(i=>new MaskPolygonKey(i/100d,
+        mask.PolygonVertices!.Select(v=>v with { X=v.X+.02*Math.Sin(i*.1) }).ToArray())).ToArray();
+    var tracked=mask.WithContourTracking(samples);
+    Expect(ClipMask.IsValid(tracked,7),"long tracking bank rejected");
+    Expect(tracked.PolygonKeys!.Count(k=>!k.Generated)==2 &&
+        tracked.PolygonKeys.Count(k=>k.Generated)==ClipMask.MaxGeneratedPolygonKeys,
+        "tracking used the manual key budget");
+    Near(tracked.UntrackedVerticesAt(1)[0].X,.33,"manual correction overwritten");
+    tracked=tracked.EditVertexAt(3.123,0,v=>v with { X=.36 });
+    Expect(ClipMask.IsValid(tracked,7) && tracked.PolygonKeys!.Count(k=>!k.Generated)==3,
+        "manual correction cannot be added after full tracking bank");
+    var retracked=tracked.WithContourTracking(samples);
+    Near(retracked.UntrackedVerticesAt(3.123)[0].X,.36,"retracking erased manual correction");
+    Expect(ClipMask.IsValid(retracked.Crop(.123,6.7),6.577),"trim invalidated key bank");
+});
+
+Check("perspective trimming preserves exact animated inverse coefficients", () =>
+{
+    var a=new[]{new MaskVertex(.2,.2),new MaskVertex(.8,.25),
+        new MaskVertex(.7,.8),new MaskVertex(.25,.75)};
+    var b=new[]{new MaskVertex(.25,.15),new MaskVertex(.75,.30),
+        new MaskVertex(.8,.75),new MaskVertex(.2,.82)};
+    var src=ClipMask.CreatePolygon("plane") with { PolygonVertices=a,
+        PolygonKeys=new[]{new MaskPolygonKey(0,a),new MaskPolygonKey(2,b)} };
+    var pin=CornerPinFilter.Bake(src,0,2,0,2);
+    var cropped=pin.Crop(.37,1.63);
+    Expect(ClipMask.IsValid(cropped,1.26),"trimmed corner pin invalid");
+    var expected=CornerPinFilter.BoundaryKey(pin,1.1,0).PinTransform!;
+    var actual=CornerPinFilter.BoundaryKey(cropped,1.1-.37,0).PinTransform!;
+    Near(actual.A,expected.A,"inverse A");Near(actual.B,expected.B,"inverse B");
+    Near(actual.C,expected.C,"inverse C");Near(actual.D,expected.D,"inverse D");
+    Near(actual.E,expected.E,"inverse E");Near(actual.F,expected.F,"inverse F");
+    Near(actual.G,expected.G,"inverse G");Near(actual.H,expected.H,"inverse H");
+    var saved=System.Text.Json.JsonSerializer.Deserialize<ClipMask>(
+        System.Text.Json.JsonSerializer.Serialize(cropped));
+    Expect(saved is not null && ClipMask.IsValid(saved,1.26) &&
+        saved.PolygonKeys![0].PinTransform==cropped.PolygonKeys![0].PinTransform,
+        "exact crop boundary not serialized");
+});
+
 Check("AI subject contour retains concavity and rejects empty predictions", () =>
 {
     var side=SubjectIsolationService.Side;

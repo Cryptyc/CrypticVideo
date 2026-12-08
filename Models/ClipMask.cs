@@ -345,12 +345,17 @@ public sealed record ClipMask(
                     ? CrypticVideo.Services.CornerPinFilter.BoundaryKey(this,time,localTime)
                     : new MaskPolygonKey(localTime,Shift(UntrackedVerticesAt(time)),Generated:true);
             }
-            var frames = new[] { Boundary(from,0) }
-                .Concat((PolygonKeys ?? Array.Empty<MaskPolygonKey>())
-                    .Where(k => k.Time > from+1e-9 && k.Time < to-1e-9)
-                    .Select(k => k with { Time=k.Time-from, Vertices=Shift(k.Vertices) }))
-                .Append(Boundary(to,to-from)).ToArray();
-            frames = SimplifyGeneratedKeys(frames,Feather);
+            var keys=PolygonKeys??Array.Empty<MaskPolygonKey>();
+            var inside=keys.Where(k=>k.Time>from+1e-9 && k.Time<to-1e-9)
+                .Select(k=>k with { Time=k.Time-from,Vertices=Shift(k.Vertices) }).ToList();
+            // Do not insert redundant keys into the held portions outside
+            // the animation. Otherwise a trim of a full tracking bank can
+            // unnecessarily evict an interior sample.
+            if(inside.Count==0 || keys.Count==0 || from>=keys[0].Time-1e-9)
+                inside.Insert(0,Boundary(from,0));
+            if(to-from>1e-9 && (inside.Count==1 || keys.Count==0 || to<=keys[^1].Time+1e-9))
+                inside.Add(Boundary(to,to-from));
+            var frames = SimplifyGeneratedKeys(inside.ToArray(),Feather);
             result = result with
             {
                 PolygonVertices = frames[0].Vertices.ToArray(),

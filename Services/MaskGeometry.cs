@@ -45,8 +45,14 @@ internal static class MaskGeometry
     // Immutable file identity, including external replacement at the same path.
     internal static (long Length, long WriteTicks) FileRevision(string path)
     {
-        var file = new FileInfo(path);
-        return file.Exists ? (file.Length, file.LastWriteTimeUtc.Ticks) : (-1, -1);
+        try
+        {
+            var file = new FileInfo(path);
+            return file.Exists ? (file.Length, file.LastWriteTimeUtc.Ticks) : (-1, -1);
+        }
+        catch (IOException) { return (-1,-1); }
+        catch (UnauthorizedAccessException) { return (-1,-1); }
+        catch (ArgumentException) { return (-1,-1); }
     }
 
     internal sealed class AnalysisRequest
