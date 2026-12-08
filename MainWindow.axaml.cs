@@ -113,6 +113,7 @@ public partial class MainWindow : Window
     // PlaybackAudioIdentity. Video-only edits keep this audio running.
     private RenderSequence? _activePlaybackSequence;
     private string? _activePlaybackAudioIdentity;
+    private RenderSequence? _activePlaybackVideoSequence;
     // Render Diagnostics timings: edit → first fresh playback frame, and
     // paused seek → displayed still frame.
     private bool _playbackVideoStale;
@@ -1731,27 +1732,20 @@ public partial class MainWindow : Window
         try
         {
             var current = CapturePreviewSequence();
-            if (Vst3AudioPreparation.HasEffects(playing) || Vst3AudioPreparation.HasEffects(current))
-            {
-                if (!CanStreamVst3Preview(playing) || !CanStreamVst3Preview(current)) return false;
-                _activePlaybackAudioIdentity ??= Vst3RealtimePreview.Identity(playing);
-                var identity = Vst3RealtimePreview.Identity(current);
-                if (string.Equals(_activePlaybackAudioIdentity, identity, StringComparison.Ordinal))
-                    return true;
-                if (!_compositePlayer.TryUpdateVst3Audio(current, _activePlaybackGeneration)) return false;
-                _activePlaybackSequence = current;
-                _activePlaybackAudioIdentity = identity;
+            var hasPlugins = Vst3AudioPreparation.HasEffects(current);
+            if (hasPlugins && !CanStreamVst3Preview(current)) return false;
+            _activePlaybackAudioIdentity ??= PlaybackSoundIdentity(playing);
+            var identity = PlaybackSoundIdentity(current);
+            if (string.Equals(_activePlaybackAudioIdentity, identity, StringComparison.Ordinal))
                 return true;
-            }
-            if (_compositePlayer.TryUpdateRealtimeAudio(current, _activePlaybackGeneration))
-            {
-                _activePlaybackSequence = current;
-                _activePlaybackAudioIdentity = PlaybackAudioIdentity.Of(current);
-                return true;
-            }
-            _activePlaybackAudioIdentity ??= PlaybackAudioIdentity.Of(playing);
-            return string.Equals(PlaybackAudioIdentity.Of(current),
-                _activePlaybackAudioIdentity, StringComparison.Ordinal);
+            var updated = hasPlugins
+                ? _compositePlayer.TryUpdateVst3Audio(current, _activePlaybackGeneration)
+                : _compositePlayer.TryUpdateRealtimeAudio(current, _activePlaybackGeneration);
+            if (!updated && !_compositePlayer.TryQueueAudioGraphUpdate(current, _activePlaybackGeneration))
+                return false;
+            _activePlaybackSequence = current;
+            _activePlaybackAudioIdentity = identity;
+            return true;
         }
         catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
         {
@@ -1761,6 +1755,10 @@ public partial class MainWindow : Window
             return false;
         }
     }
+
+    private static string PlaybackSoundIdentity(RenderSequence sequence) =>
+        Vst3AudioPreparation.HasEffects(sequence) ? Vst3RealtimePreview.Identity(sequence) :
+            PlaybackAudioIdentity.Of(sequence);
 
     /// <summary>Replace only the video compositor of the active generation
     /// with the current project. False when playback must restart.</summary>
@@ -1772,11 +1770,17 @@ public partial class MainWindow : Window
         if (!_playbackVideoStale && _activePlaybackRevision == _revision) return true;
         if (!CanKeepPlaybackAudio()) return false;
         var fresh = CapturePreviewSequence();
-        if (!_compositePlayer.ReplaceVideoGraph(fresh, _project.PlayheadSeconds,
-                out var videoGraph))
-            return false;
+        // Audio-only edits do not reopen a software video decoder. Use the
+        // exact video graph and source identity, not the mutable project model.
+        if (_activePlaybackVideoSequence is not { } previous ||
+            PlaybackVideoIdentity.Of(previous) != PlaybackVideoIdentity.Of(fresh))
+        {
+            if (!_compositePlayer.ReplaceVideoGraph(fresh, _project.PlayheadSeconds,
+                    out var videoGraph)) return false;
+            _activePlaybackVideoGraph = videoGraph;
+        }
+        _activePlaybackVideoSequence = fresh;
         _activePlaybackRevision = _revision;
-        _activePlaybackVideoGraph = videoGraph;
         _playbackVideoStale = false;
         return true;
     }
@@ -2104,6 +2108,7 @@ public partial class MainWindow : Window
         _activePlaybackRevision = -1;
         _activePlaybackSequence = null;
         _activePlaybackAudioIdentity = null;
+        _activePlaybackVideoSequence = null;
         _playbackVideoStale = false;
         _playbackEditStamp = 0;
         _compositePlayer.Stop();
@@ -2384,6 +2389,7 @@ public partial class MainWindow : Window
             _activePlaybackRevision = graphRevision;
             _activePlaybackVideoGraph = 0;
             _activePlaybackSequence = captured;
+            _activePlaybackVideoSequence = captured;
             _activePlaybackAudioIdentity = null;
             _playbackVideoStale = false;
             _previewBackendLabel = _activeGpuFirstPlayback

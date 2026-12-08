@@ -127,6 +127,8 @@ load vendor code. Windows runtime validation should include:
 Automation remains block-rate and stereo-only; native vendor UI, explicit
 transport/tempo events, live preset/state migration, full-history seek
 preroll, dynamic latency renegotiation and measured dropout budgets are not
-implemented. Streaming workers have a startup/block watchdog; a crash, hang
-or changed latency stops preview explicitly. Unsupported graphs retain
+implemented. Streaming workers have a startup/block watchdog; a crash or hang stops
+preview explicitly. Reported latency changes request one bounded re-prime.
+Compatible parameter updates keep native instances; topology/preset edits
+can hand off to a separately primed audio graph without closing the device. Unsupported graphs retain
 offline preparation. Windows/vendor testing is required.

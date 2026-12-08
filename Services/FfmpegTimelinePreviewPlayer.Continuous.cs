@@ -102,6 +102,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         IWavePlayer? output = null;
         DeviceAudioClock? audioClock = null;
         AudioDeliveryCounter? delivery = null;
+        AudioGraphHandoff? handoff = null;
         var fallbackClock = new Stopwatch();
         var clockStarted = false;
         var shownFrames = 0;
@@ -167,6 +168,18 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                         throw new EndOfStreamException("Trim loop PCM incomplete.");
                                     source = new LoopPcmProvider(samples);
                                 }
+                                else if (!strictAudio)
+                                {
+                                    var initial = new AudioGraphLease(renderAudio, buffers, realtimeMix,
+                                        vstControls, audioCancel, audioWorker, ownsCancel: false);
+                                    handoff = new AudioGraphHandoff(initial, origin, playbackEnd,
+                                        sequence.FramesPerSecond, workersCancel.Token, error =>
+                                        {
+                                            if (generation == Generation)
+                                                PlaybackFailed?.Invoke(generation, error);
+                                        });
+                                    source = handoff.Provider;
+                                }
                                 var metered = new StereoPeakMeter(source,
                                     (left, right) =>
                                     {
@@ -181,7 +194,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                 delivery = new AudioDeliveryCounter(metered);
                                 output = OpenAudioDevice(delivery);
                                 audioClock = new DeviceAudioClock((IWavePosition)output);
-                                if (!StartOutput(output, generation)) return;
+                                if (!StartOutput(output, generation, handoff)) return;
                                 RendererProfiler.Observe("Audio device startup (ms)",
                                     audioStartup.Elapsed.TotalMilliseconds);
                             }
@@ -212,7 +225,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         var seconds = audioClock?.Seconds ?? fallbackClock.Elapsed.TotalSeconds;
                         if (audioClock?.DeviceUnavailable == true)
                             throw new InvalidOperationException("Audio preview: output device clock stopped.");
-                        if (audioClock is not null && renderAudio.UnderrunFrames > 0)
+                        if (handoff?.Failure is { } handoffError)
+                            throw new InvalidOperationException("Audio graph handoff: " + handoffError);
+                        if (audioClock is not null && (handoff?.UnderrunFrames ?? renderAudio.UnderrunFrames) > 0)
                             throw new InvalidOperationException("Audio preview: PCM underrun; playback stopped to preserve sync.");
                         return seconds;
                     }
@@ -233,6 +248,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         return;
                     if (HasVideoSwitchAt(frame.TimelineTime)) continue;
                     var late = Elapsed() - due;
+                    if (generation == Generation) Interlocked.Increment(ref _presentationTicks);
                     // When the video decoder stalls, drop stale frames and
                     // catch up to the audible clock instead of letting the
                     // audio run increasingly ahead of the image.
@@ -275,17 +291,17 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         if (audioClock is not null)
                         {
                             queueMs = loop ? loopSeconds * 1000 :
-                                buffers.Min(b => b.BufferedBytes * 1000d / b.WaveFormat.AverageBytesPerSecond);
+                                handoff?.QueueMs ?? buffers.Min(b => b.BufferedBytes * 1000d / b.WaveFormat.AverageBytesPerSecond);
                             endpointMs = Math.Max(0, ((delivery?.SubmittedSeconds ?? 0) - audioClock.Seconds) * 1000);
                             RendererProfiler.Observe("Audio PCM lookahead (ms)", queueMs);
                             RendererProfiler.Observe("Audio estimated endpoint lead (ms)", endpointMs);
-                            RendererProfiler.Observe("Audio underrun frames", renderAudio.UnderrunFrames);
+                            RendererProfiler.Observe("Audio underrun frames", handoff?.UnderrunFrames ?? renderAudio.UnderrunFrames);
                             RendererProfiler.Observe("Audio device clock vs wall (ms)",
                                 (fallbackClock.Elapsed.TotalSeconds - audioClock.Seconds) * 1000);
                         }
                         PlaybackTelemetry?.Invoke(generation, new PreviewPlaybackTelemetry(
                             shownFrames, droppedFrames, maxLatenessMs, Math.Max(0, Elapsed()),
-                            queueMs, endpointMs, renderAudio.UnderrunFrames,
+                            queueMs, endpointMs, handoff?.UnderrunFrames ?? renderAudio.UnderrunFrames,
                             output is WasapiOut ? "WASAPI" : output is WaveOutEvent ? "WaveOut" : null));
                         telemetryWatch.Restart();
                         maxLatenessMs = 0;
@@ -334,7 +350,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     var seconds = audioClock?.Seconds ?? fallbackClock.Elapsed.TotalSeconds;
                     if (audioClock?.DeviceUnavailable == true)
                         throw new InvalidOperationException("Audio preview: output device clock stopped.");
-                    if (audioClock is not null && renderAudio.UnderrunFrames > 0)
+                    if (handoff?.Failure is { } handoffError)
+                        throw new InvalidOperationException("Audio graph handoff: " + handoffError);
+                    if (audioClock is not null && (handoff?.UnderrunFrames ?? renderAudio.UnderrunFrames) > 0)
                         throw new InvalidOperationException("Audio preview: PCM underrun; playback stopped to preserve sync.");
                     return seconds;
                 }
@@ -363,6 +381,14 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         {
             workersCancel.Cancel();
             audioCancel.Cancel();
+            // End callback reads before retiring graph leases.
+            try { output?.Stop(); }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline audio device stop", ex); }
+            if (handoff is not null)
+            {
+                try { await handoff.DisposeAsync(); }
+                catch (Exception ex) { DiagnosticsLog.LogIgnored("Audio graph handoff cleanup", ex); }
+            }
             // Stop may have already killed the active FFmpeg children.
             // Wait for both producers so no old-generation task can keep
             // writing PCM or touching a process after the output is disposed.
@@ -389,6 +415,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     _audioProcesses.Clear();
                     _realtimeAudioMix = null;
                     _vst3LiveControls = null;
+                    _audioHandoff = null;
                     _output = null;
                     _videoCancellation = null;
                     _videoSwitch = null;

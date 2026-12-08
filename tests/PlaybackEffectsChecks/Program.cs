@@ -34,6 +34,36 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("audio graph handoff is sample exact and retires the old source", () =>
+{
+    AudioGraphLease Lease(short sample, int frames)
+    {
+        var pcm = new NAudio.Wave.BufferedWaveProvider(new NAudio.Wave.WaveFormat(48000, 16, 2))
+            { ReadFully = false };
+        var bytes = new byte[frames * 4];
+        for (var i = 0; i < bytes.Length; i += 2)
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(bytes.AsSpan(i, 2), sample);
+        pcm.AddSamples(bytes, 0, bytes.Length);
+        var output = new RealtimeAudioOutputProvider(new[] { pcm }, null, 0, frames / 48000d);
+        return new AudioGraphLease(output, new[] { pcm }, null, null,
+            new CancellationTokenSource(), Task.CompletedTask, true);
+    }
+    var a = Lease(1000, 1000);
+    var b = Lease(3000, 1000);
+    var source = new AudioSwitchProvider(a);
+    Expect(source.TrySchedule(b, 100, 0), "valid sample boundary rejected");
+    var result = new byte[500 * 4];
+    source.Read(result, 0, result.Length);
+    short Sample(int i) => BitConverter.ToInt16(result, i * 4);
+    Expect(Sample(99) == 1000 && Sample(100) > 1000 && Sample(339) == 3000 &&
+        Sample(340) == 3000 && source.SubmittedFrames == 500,
+        "handoff shifted samples or failed crossfade");
+    Expect(ReferenceEquals(source.Active, b) && ReferenceEquals(source.TakeRetired(), a) &&
+        source.UnderrunFrames == 0, "handoff lease not retired");
+    a.RetireAsync().GetAwaiter().GetResult();
+    b.RetireAsync().GetAwaiter().GetResult();
+});
+
 Check("bounded trim loop repeats PCM without gaps or resetting sample phase", () =>
 {
     var pcm = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };

@@ -28,6 +28,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     private IWavePlayer? _output;
     private RealtimeAudioMix? _realtimeAudioMix;
     private Vst3LiveControls? _vst3LiveControls;
+    private AudioGraphHandoff? _audioHandoff;
+    private long _presentationTicks;
+    internal long PresentationTicks => Interlocked.Read(ref _presentationTicks);
     private CancellationTokenSource? _videoCancellation;
     private VideoSwitchRequest? _videoSwitch;
     private sealed record VideoSwitchRequest(RenderSequence Sequence, double Time, int Graph);
@@ -111,6 +114,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         var realtimeMix = endAt.HasValue || streamVst3 ? null : RealtimeAudioMix.TryCreate(sequence);
         var vstControls = streamVst3 && !endAt.HasValue ? Vst3LiveControls.TryCreate(sequence) : null;
         Interlocked.Exchange(ref _slowPreviewWindows, 0);
+        Interlocked.Exchange(ref _presentationTicks, 0);
         var cancellation = new CancellationTokenSource();
         int generation;
         lock (_gate)
@@ -169,11 +173,14 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     internal bool TryUpdateRealtimeAudio(RenderSequence sequence, int generation)
     {
         RealtimeAudioMix? current;
+        AudioGraphHandoff? handoff;
         lock (_gate)
         {
             if (!_playing || generation != _generation || _boundedPlayback) return false;
             current = _realtimeAudioMix;
+            handoff = _audioHandoff;
         }
+        if (handoff is not null) return handoff.TryUpdateManaged(sequence);
         if (current is null) return false;
         var next = RealtimeAudioMix.TryCreate(sequence);
         if (next is null || !current.CompatibleWith(next)) return false;
@@ -189,11 +196,14 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     internal bool TryUpdateVst3Audio(RenderSequence sequence, int generation)
     {
         Vst3LiveControls? current;
+        AudioGraphHandoff? handoff;
         lock (_gate)
         {
             if (!_playing || generation != _generation || _boundedPlayback) return false;
             current = _vst3LiveControls;
+            handoff = _audioHandoff;
         }
+        if (handoff is not null) return handoff.TryUpdatePlugins(sequence);
         if (current is null) return false;
         var next = Vst3LiveControls.TryCreate(sequence);
         if (next is null || !current.CompatibleWith(next)) return false;
@@ -204,6 +214,17 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             current.Publish(next);
             return true;
         }
+    }
+
+    internal bool TryQueueAudioGraphUpdate(RenderSequence sequence, int generation)
+    {
+        AudioGraphHandoff? handoff;
+        lock (_gate)
+        {
+            if (!_playing || generation != _generation || _boundedPlayback) return false;
+            handoff = _audioHandoff;
+        }
+        return handoff?.TryQueue(sequence) == true;
     }
 
     private VideoSwitchRequest? ConsumeVideoSwitch(int generation)
@@ -242,6 +263,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             _output = null;
             _realtimeAudioMix = null;
             _vst3LiveControls = null;
+            _audioHandoff = null;
         }
         try { cancellation?.Cancel(); }
         catch (ObjectDisposedException) { }
@@ -270,12 +292,13 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         }
     }
 
-    private bool StartOutput(IWavePlayer output, int generation)
+    private bool StartOutput(IWavePlayer output, int generation, AudioGraphHandoff? handoff)
     {
         lock (_gate)
         {
             if (generation != _generation || !_playing) return false;
             _output = output;
+            _audioHandoff = handoff;
             // Serialize publication and start against Stop: an obsolete
             // generation must never reopen its device after cancellation.
             output.Play();

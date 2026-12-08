@@ -219,7 +219,7 @@ public partial class MainWindow
         int loopGeneration = -1, loopStartSerial = -1;
         bool naturalEnd = false;
         var progressWatch = new System.Diagnostics.Stopwatch();
-        double lastProgress = 0;
+        long lastProgress = 0;
         void StopLoop(string? reason = null, bool pause = true)
         {
             looping = false;
@@ -246,7 +246,7 @@ public partial class MainWindow
             loopGeneration = -1;
             SeekTo(loopStart);
             _professionalTrimPlaybackEnd = loopEnd;
-            lastProgress = project.PlayheadSeconds;
+            lastProgress = _compositePlayer.PresentationTicks;
             progressWatch.Restart();
             _playingRequested = true;
             SetPlayButtons();
@@ -255,6 +255,7 @@ public partial class MainWindow
                 if (!looping || !Valid()) return;
                 loopGeneration = generation;
                 loopStartSerial = serial;
+                lastProgress = _compositePlayer.PresentationTicks;
                 progressWatch.Restart();
             };
             _professionalTrimLoopFailed = error => StopLoop("Loop stopped: " + error);
@@ -286,9 +287,9 @@ public partial class MainWindow
             }
             if (_gpuQualityStartSerial != loopStartSerial || loopGeneration != _activePlaybackGeneration)
             { StopLoop("Loop stopped: playback generation changed.", pause: false); return; }
-            if (Math.Abs(project.PlayheadSeconds - lastProgress) > 1e-7)
+            if (_compositePlayer.PresentationTicks != lastProgress)
             {
-                lastProgress = project.PlayheadSeconds;
+                lastProgress = _compositePlayer.PresentationTicks;
                 progressWatch.Restart();
             }
             else if (progressWatch.Elapsed > TimeSpan.FromSeconds(40))

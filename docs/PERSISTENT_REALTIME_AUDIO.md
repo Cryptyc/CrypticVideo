@@ -17,7 +17,14 @@ The default limiter now uses a zero-lookahead managed peak limiter during
 eligible preview; its dynamics and the managed EQ/compressor/ducking are not
 claimed to be bit-identical to the FFmpeg export reference. EBU normalization
 uses the reference FFmpeg path. VST3 snapshots use the separate stage graph.
-Decoder identity protects live parameter updates; unsupported edits restart.
+Decoder identity protects live parameter updates. Changes requiring a new
+FFmpeg or VST3 graph (including spectral NR, loudness target and clip DSP)
+prime one independent replacement at a future frame-aligned sample boundary.
+The output callback crossfades 240 frames and retains the WASAPI device and
+clock; the retired producer is canceled off the callback. Rapid requests
+coalesce and a missed prime retries once. Ineligible or repeatedly failing
+graphs use the bounded ordinary restart path. Audio-only edits retain the
+software video graph when its exact video signature is unchanged.
 Diagnostics and the viewer record startup, PCM queue lead, estimated endpoint
 lead (submitted programme minus hardware-played time), underruns and
 clock-versus-wall offset. Endpoint lead is a queue estimate, not calibrated
@@ -46,11 +53,13 @@ compatibility, device unplug, seeks, trim loops, and GPU-first playback. Compare
 preview and exported audio, and monitor resource usage and WASAPI fallback.
 
 ## Outstanding PR 10 scope
-Spectral NR/EBU normalization parameter updates, arbitrary clip DSP,
-seamless dynamic latency renegotiation and measured endpoint latency remain
-outstanding. Remapped/mixed-rate nested VST3 and very large graphs retain
-prepared-stem fallback. Live VST3 parameter/automation
-updates use protocol CV32; preset/topology edits still rebuild.
+Most planned functions are integrated. Remaining limitations:
+seamless native plug-in latency renegotiation (one bounded automatic re-prime
+is implemented), full-history seek state, calibrated hardware round-trip
+latency and Windows/vendor validation. Remapped/mixed-rate nested VST3 and
+very large graphs retain prepared-stem fallback. Live VST3 parameter/automation
+updates use protocol CV32; preset/topology changes can prime a replacement
+audio graph rather than rebuilding the device when eligible.
 
 ## Persistent VST3 preview and delay compensation
 
