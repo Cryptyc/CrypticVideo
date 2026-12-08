@@ -36,25 +36,28 @@ internal static class ClipMaskFilterBuilder
     // Production software path: evaluate coverage once into a single
     // full-range plane. Reuse the raster for RGB/alpha, and keep static
     // masks as one frame in FFmpeg's framesync cache for the graph lifetime.
-    // Legacy visibility feather intentionally blurs incoming alpha and
-    // must keep its existing post-combination operation.
+    // Legacy visibility feather intentionally blurs incoming alpha;
+    // apply that operation after multiplying by the cached raster.
     internal static string VideoRaster(IEnumerable<ClipMask>? masks,double localStart,int bitDepth,
         string label,bool separateApplications=false,int referencePixels=3840)
     {
         var active=(masks??Array.Empty<ClipMask>()).Where(m=>m.Enabled &&
             m.Application!=MaskApplication.CornerPin).ToArray();
         if(active.Length==0)return "";
-        if(active.Any(m=>m.LegacyFeather))
-            return Video(active,localStart,bitDepth,separateApplications,referencePixels);
         ValidateRasterMasks(active);
         var format=bitDepth==10?"yuva444p10le":"gbrap";
         var b=new System.Text.StringBuilder();
         b.Append($",format={format},split=3[{label}zero][{label}original][{label}input];");
         b.Append($"[{label}input]null");
-        b.Append(Raster(active,localStart,bitDepth,label+"cov",separateApplications,referencePixels));
+        b.Append(Raster(active,localStart,bitDepth,label+"cov",separateApplications,referencePixels,
+            blurLegacyCoverage:false));
         b.Append($"[{label}weight];[{label}zero]lut=a=0[{label}transparent];");
         // Only alpha is blended; RGB/YUV planes are bit-for-bit preserved.
         b.Append($"[{label}transparent][{label}original][{label}weight]maskedmerge=planes=8[{label}out];[{label}out]null");
+        var legacy=LegacyRadius(active);
+        if(legacy is not null)
+            b.Append(bitDepth==10?",format=yuva444p10le":",format=yuva444p")
+                .Append(",boxblur=lr=0:lp=0:cr=0:cp=0:ar=").Append(legacy).Append(":ap=1");
         if(bitDepth!=10)b.Append(",format=rgba");
         return b.ToString();
     }
@@ -74,11 +77,17 @@ internal static class ClipMaskFilterBuilder
             throw new ArgumentException("Invalid clip mask.");
     }
 
-    internal static bool StaticRaster(ClipMask mask) =>
-        mask.Track is not { Count: > 1 } && mask.PolygonKeys is not { Count: > 1 };
+    internal static bool StaticRaster(ClipMask mask)
+    {
+        var track=mask.Track;
+        if(track is {Count:>1} && track.Any(p=>p.X!=track[0].X || p.Y!=track[0].Y))return false;
+        var keys=mask.PolygonKeys;
+        return keys is not {Count:>1} ||
+            keys.All(k=>k.Vertices.SequenceEqual(keys[0].Vertices));
+    }
 
     private static string Raster(ClipMask[] active,double localStart,int bitDepth,
-        string label,bool separateApplications,int referencePixels)
+        string label,bool separateApplications,int referencePixels,bool blurLegacyCoverage=true)
     {
         var format=bitDepth==10?"yuva444p10le":"gbrap";
         var maximum=bitDepth==10?"1023":"255";
@@ -138,7 +147,8 @@ internal static class ClipMaskFilterBuilder
             Combine(first.Value,second.Value,"multiply");
         b.Append($"[{combined.Pad}]");
         var legacy=LegacyRadius(active);
-        if(legacy is not null)b.Append("boxblur=lr=").Append(legacy).Append(":lp=1:cr=0:cp=0:ar=0:ap=0,");
+        if(blurLegacyCoverage && legacy is not null)
+            b.Append("boxblur=lr=").Append(legacy).Append(":lp=1:cr=0:cp=0:ar=0:ap=0,");
         // No range conversion or re-evaluation: map the same grayscale
         // plane directly to every output plane, including alpha.
         b.Append("mergeplanes=map0s=0:map0p=0:map1s=0:map1p=0:map2s=0:map2p=0:map3s=0:map3p=0:format=")
@@ -267,7 +277,15 @@ internal static class ClipMaskFilterBuilder
             var steps = plan[edge];
             return Enumerable.Range(0,steps).Select(i => (Edge:edge, T:(double)i/steps));
         }).ToArray();
-        var expression = new System.Text.StringBuilder("st(4,0);st(5,1000);st(6,0)");
+        // A hard polygon needs only the even-odd fill. For soft masks,
+        // reject pixels outside the conservative animation/control-point
+        // hull before evaluating the expensive contour expressions.
+        var poses=(mask.PolygonKeys??Array.Empty<MaskPolygonKey>())
+            .Select(k=>k.Vertices).Prepend(mask.PolygonVertices!).ToArray();
+        var feather=mask.LegacyFeather?0:Math.Max(mask.Feather,
+            poses.SelectMany(v=>v).Max(v=>v.EdgeFeather??mask.Feather));
+        var soft=feather>1e-7;
+        var expression = new System.Text.StringBuilder(soft?"st(4,0);st(5,1000);st(6,0)":"st(4,0)");
         for (var i = 0; i < samples.Length; i++)
         {
             var a = samples[i]; var b = samples[(i+1)%samples.Length];
@@ -277,6 +295,7 @@ internal static class ClipMaskFilterBuilder
                 .Append(");st(3,").Append(VertexCoordinate(mask,clock,b.Edge,b.T,false)).Append(')');
             expression.Append(";st(4,ld(4)+if(abs(gt(ld(1),Y/H)-gt(ld(3),Y/H)),")
                 .Append("lt(X/W,ld(0)+(Y/H-ld(1))*(ld(2)-ld(0))/(ld(3)-ld(1))),0))");
+            if(!soft)continue;
             expression.Append(";st(7,clip(((X/W-ld(0))*(ld(2)-ld(0))+(Y/H-ld(1))*(ld(3)-ld(1)))/")
                 .Append("max(0.000000000001,pow(ld(2)-ld(0),2)+pow(ld(3)-ld(1),2)),0,1))")
                 .Append(";st(8,hypot(X/W-ld(0)-ld(7)*(ld(2)-ld(0)),Y/H-ld(1)-ld(7)*(ld(3)-ld(1))))")
@@ -285,9 +304,25 @@ internal static class ClipMaskFilterBuilder
                     ")*(1-ld(7))+("+VertexExpression(mask,clock,vs=>mask.FeatherAtEdge(vs,b.Edge,b.T))+")*ld(7)")
                 .Append("),0)");
         }
-        expression.Append(";if(lte(ld(6),0.0000001),mod(ld(4),2),")
-            .Append("st(9,clip(0.5+(2*mod(ld(4),2)-1)*ld(5)/(2*ld(6)),0,1));ld(9)*ld(9)*(3-2*ld(9)))");
-        return "(" + expression + ")";
+        if(soft)
+            expression.Append(";if(lte(ld(6),0.0000001),mod(ld(4),2),")
+                .Append("st(9,clip(0.5+(2*mod(ld(4),2)-1)*ld(5)/(2*ld(6)),0,1));ld(9)*ld(9)*(3-2*ld(9)))");
+        else expression.Append(";mod(ld(4),2)");
+        var controls=poses.SelectMany(v=>v).SelectMany(v=>new[]{
+            (X:v.X,Y:v.Y),(X:v.X+v.InX,Y:v.Y+v.InY),(X:v.X+v.OutX,Y:v.Y+v.OutY)}).ToArray();
+        // A cubic lies within the convex hull of its controls; linear
+        // interpolation of the controls cannot escape their union.
+        // Include all centre-tracking extrema (and therefore shutter poses).
+        var track=mask.Track??Array.Empty<MaskTrackPoint>();
+        var minX=track.Count==0?0:track.Min(k=>k.X)-mask.CenterX;
+        var maxX=track.Count==0?0:track.Max(k=>k.X)-mask.CenterX;
+        var minY=track.Count==0?0:track.Min(k=>k.Y)-mask.CenterY;
+        var maxY=track.Count==0?0:track.Max(k=>k.Y)-mask.CenterY;
+        var padding=feather+1e-6;
+        return "if(between(X/W,"+N(controls.Min(v=>v.X)+minX-padding)+","+
+            N(controls.Max(v=>v.X)+maxX+padding)+")*between(Y/H,"+
+            N(controls.Min(v=>v.Y)+minY-padding)+","+
+            N(controls.Max(v=>v.Y)+maxY+padding)+"),("+expression+"),0)";
     }
 
     private static string VertexCoordinate(ClipMask mask, string clock, int edge, double t, bool x)

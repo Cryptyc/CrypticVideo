@@ -184,6 +184,27 @@ Check("perspective corner pin is baked, validated and rendered with transparent 
     Expect(!ClipMask.IsPinQuad(quad.Reverse().ToArray()),"reversed corner pin accepted");
 });
 
+Check("software mask raster planning preserves static and animated lifetimes", () =>
+{
+    var still=ClipMask.CreatePolygon("still");
+    var moving=new ClipMask("moving",CombineMode:MaskCombineMode.Subtract,
+        Track:new[]{new MaskTrackPoint(0,.25,.5),new MaskTrackPoint(2,.75,.5)});
+    var held=moving with {Track=new[]{new MaskTrackPoint(0,.25,.5),new MaskTrackPoint(2,.25,.5)}};
+    Expect(ClipMaskFilterBuilder.StaticRaster(still) && ClipMaskFilterBuilder.StaticRaster(held) &&
+        !ClipMaskFilterBuilder.StaticRaster(moving),"incorrect static pose detection");
+    var graph=ClipMaskFilterBuilder.VideoRaster(new[]{still,moving},.3,10,"fixture_");
+    Expect(graph.Split("trim=end_frame=1").Length==2 &&
+        graph.Split("geq=lum=").Length==3 && graph.Contains("maskedmerge=planes=8") &&
+        graph.Contains("format=yuva444p10le") && graph.Contains("all_mode=darken") &&
+        graph.Contains("T+0.3"),"raster graph lost timing, mask operation or static cache");
+    Expect(!graph.Contains("geq=lum='lum(X,Y)'"),"source colours are being evaluated by the coverage shader");
+    var hard=still with {Feather=0};
+    var hardRaster=ClipMaskFilterBuilder.VideoRaster(new[]{hard},0,8,"hard_");
+    Expect(!hardRaster.Contains("hypot(") && hardRaster.Contains("if(between("),"hard polygon did not use bounded fill");
+    Expect(ClipMaskFilterBuilder.VideoRaster(Array.Empty<ClipMask>(),0,8,"empty_")=="",
+        "unmasked clip allocated a raster");
+});
+
 Check("mask raster coordinates and stale analysis requests", () =>
 {
     var portrait=new MediaAsset { Width=1080,Height=1920 };

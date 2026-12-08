@@ -267,7 +267,7 @@ internal static class ExpandedVideoEffectsChecks
         {
             var format=depth==10?"yuva444p10le":"gbrap";
             var bytes=depth==10?2:1;
-            async Task<byte[]> Render(string chain)
+            async Task<byte[]> Render(string chain,int frames=1)
             {
                 var script=Path.Combine(Path.GetTempPath(),"cv-mask-test-"+Guid.NewGuid().ToString("N")+".ffgraph");
                 try
@@ -276,8 +276,8 @@ internal static class ExpandedVideoEffectsChecks
                     var info=new System.Diagnostics.ProcessStartInfo(ffmpeg) {
                         UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true,CreateNoWindow=true };
                     foreach(var arg in new[]{"-v","error","-nostdin","-filter_complex_threads","1","-f","lavfi","-i",
-                        "color=red@0.5:s=32x16:r=10:d=0.2,format=rgba","-/filter_complex",script,
-                        "-map","[v]","-frames:v","1","-f","rawvideo","-"})info.ArgumentList.Add(arg);
+                        "color=red@0.5:s=32x16:r=10:d=0.6,format=rgba","-/filter_complex",script,
+                        "-map","[v]","-frames:v",frames.ToString(System.Globalization.CultureInfo.InvariantCulture),"-f","rawvideo","-"})info.ArgumentList.Add(arg);
                     using var process=System.Diagnostics.Process.Start(info)??throw new InvalidOperationException("FFmpeg start failed");
                     using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(30));
                     var errors=process.StandardError.ReadToEndAsync();
@@ -293,20 +293,20 @@ internal static class ExpandedVideoEffectsChecks
                         throw;
                     }
                     if(process.ExitCode!=0)throw new InvalidOperationException(await errors);
-                    if(result.Length!=4*pixels*bytes)throw new InvalidOperationException("Unexpected planar frame size");
+                    if(result.Length!=(long)frames*4*pixels*bytes)throw new InvalidOperationException("Unexpected planar frame count/size");
                     return result.ToArray();
                 }
                 finally { try{File.Delete(script);}catch(IOException){}catch(UnauthorizedAccessException){} }
             }
-            int At(byte[] frame,int plane,int pixel)
+            int At(byte[] frame,int plane,int pixel,int frameIndex=0)
             {
-                var i=(plane*pixels+pixel)*bytes;
+                var i=((frameIndex*4+plane)*pixels+pixel)*bytes;
                 return bytes==1?frame[i]:frame[i]+256*frame[i+1];
             }
             var effect=new ClipMask("coverage",Width:.5,Height:.5,Feather:0,Application:MaskApplication.Effects);
             var original=await Render("");
             var mixed=await Render(",split=3[o][f][m];[f]negate[fx];[m]null"+
-                ClipMaskFilterBuilder.CoverageVideo(new[]{effect},0,depth)+
+                ClipMaskFilterBuilder.CoverageRaster(new[]{effect},0,depth,"testcov_")+
                 "[cov];[o][fx][cov]maskedmerge=planes=7");
             if(!Enumerable.Range(0,pixels).All(i=>At(original,3,i)==At(mixed,3,i)))
                 throw new InvalidOperationException("Effects mask changed source alpha at "+depth+" bits");
@@ -315,10 +315,45 @@ internal static class ExpandedVideoEffectsChecks
                 throw new InvalidOperationException("Effects mask colour coverage failed at "+depth+" bits");
             var left=new ClipMask("left",CenterX:.25,Width:.25,Height:.5,Feather:0);
             var right=effect with { CenterX=.75,Width=.25 };
-            var intersection=await Render(ClipMaskFilterBuilder.Video(new[]{left,right},0,depth,separateApplications:true));
+            var intersection=await Render(ClipMaskFilterBuilder.VideoRaster(new[]{left,right},0,depth,"testadj_",separateApplications:true));
             if(Enumerable.Range(0,pixels).Any(i=>At(intersection,3,i)!=0))
                 throw new InvalidOperationException("Disjoint adjustment mask groups did not intersect at "+depth+" bits");
-            Console.WriteLine("PASS mask alpha preservation and adjustment groups "+depth);
+            // Rasterize each mask once per frame, hold the static branch
+            // through EOF, and compare to the analytical reference.
+            var polygon=ClipMask.CreatePolygon("static") with { Feather=.08 };
+            var moving=new ClipMask("moving",Width:.3,Height:.7,Feather:.05,
+                CombineMode:MaskCombineMode.Subtract,MotionBlurSeconds:.08,
+                MotionBlurSamples:5,Track:new[]{new MaskTrackPoint(0,.25,.5),
+                    new MaskTrackPoint(.5,.75,.5)});
+            var group=new[]{polygon,moving};
+            const int frameCount=5;
+            var reference=await Render(ClipMaskFilterBuilder.Video(group,0,depth),frameCount);
+            var optimized=await Render(ClipMaskFilterBuilder.VideoRaster(group,0,depth,"testclip_"),frameCount);
+            var baseline=await Render("",frameCount);
+            var alphaChanged=false;
+            for(var frame=0;frame<frameCount;frame++)
+            for(var i=0;i<pixels;i++)
+            {
+                if(Enumerable.Range(0,3).Any(p=>At(baseline,p,i,frame)!=At(optimized,p,i,frame)))
+                    throw new InvalidOperationException("Raster changed source colour planes");
+                if(Math.Abs(At(reference,3,i,frame)-At(optimized,3,i,frame))>2)
+                    throw new InvalidOperationException("Raster/analytic alpha parity exceeded two code values at "+depth+" bits");
+                if(frame>0 && At(optimized,3,i,frame)!=At(optimized,3,i,0))alphaChanged=true;
+            }
+            if(!alphaChanged)throw new InvalidOperationException("Animated coverage was incorrectly cached as static.");
+            // Static masks must retain the full primary stream duration.
+            var statics=new[]{polygon,left with {CombineMode=MaskCombineMode.Intersect}};
+            var staticRaster=await Render(ClipMaskFilterBuilder.VideoRaster(statics,0,depth,"teststatic_"),frameCount);
+            if(Enumerable.Range(1,frameCount-1).Any(frame=>
+                Enumerable.Range(0,pixels).Any(i=>At(staticRaster,3,i,frame)!=At(staticRaster,3,i))))
+                throw new InvalidOperationException("Static mask raster changed between frames.");
+            var legacy=polygon with {FeatherMode=MaskFeatherMode.LegacyBox};
+            var oldLegacy=await Render(ClipMaskFilterBuilder.Video(new[]{legacy},0,depth),frameCount);
+            var newLegacy=await Render(ClipMaskFilterBuilder.VideoRaster(new[]{legacy},0,depth,"testlegacy_"),frameCount);
+            for(var frame=0;frame<frameCount;frame++)
+                if(Enumerable.Range(0,pixels).Any(i=>Math.Abs(At(oldLegacy,3,i,frame)-At(newLegacy,3,i,frame))>1))
+                    throw new InvalidOperationException("Legacy visibility blur changed.");
+            Console.WriteLine("PASS mask alpha preservation, cached/static and animated raster parity "+depth);
         }
     }
 
