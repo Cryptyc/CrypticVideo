@@ -83,7 +83,7 @@ internal static class GpuAdvancedContractTests
             "Up to four ordered effect-stack entries must retain automation.");
         var analytic = adjustment with
         {
-            Effects = adjustment.Effects with { EffectStack = new[] {
+            Effects = adjustment.Effects with { Grade = new ColorGrade(), EffectStack = new[] {
                 StackEffectRules.Create(StackEffectKind.Vignette) with
                     { Parameter1 = .3, Parameter2 = .6 },
                 StackEffectRules.Create(StackEffectKind.LensFlare) with
