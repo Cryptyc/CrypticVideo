@@ -1,0 +1,398 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Text.Json;
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>
+/// Experimental Windows D3D11/HLSL -> NV12 -> NVENC exporter. The native
+/// video loop never reads back pixels. FFmpeg remains the authoritative
+/// audio mixer, container muxer and production fallback. Only completed,
+/// independently checked output is published.
+/// </summary>
+internal static class NativeGpuExportService
+{
+    internal const string OptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_GPU_EXPORT";
+    private static readonly SemaphoreSlim NativeSession = new(1, 1);
+
+    internal static bool Enabled => string.Equals(
+        Environment.GetEnvironmentVariable(OptInVariable), "1", StringComparison.Ordinal);
+
+    // Deliberately narrower than the viewer. In particular don't flatten
+    // a 10-bit source into the preview's BGRA8 texture or change the meaning
+    // of an explicitly chosen encoder / professional delivery.
+    internal static bool SupportsSettings(RenderSequence sequence, ExportSettings settings,
+        bool background)
+    {
+        if (background || settings.Format != ProfessionalExportFormat.Mp4 ||
+            settings.Mode is not (ExportEncoderMode.Automatic or ExportEncoderMode.HardwareOnly) ||
+            settings.Codec is not (ExportVideoCodec.H264 or ExportVideoCodec.Hevc) ||
+            settings.OutputColour != VideoColourSpace.Rec709 || settings.SdrPreview ||
+            (sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) != VideoColourSpace.Rec709 ||
+            settings.TwoPass || settings.SubtitleFile is not null || settings.SubtitleSrtText is not null ||
+            settings.CaptionDelivery != SubtitleDeliveryMode.BurnIn ||
+            settings.Width is < 128 or > 3840 || settings.Height is < 128 or > 2160 ||
+            (settings.Width & 1) != 0 || (settings.Height & 1) != 0 ||
+            settings.Width * 9L != settings.Height * 16L ||
+            Math.Abs(sequence.Settings.AspectRatio - 16d / 9d) > .001 ||
+            !sequence.FrameRate.IsValid ||
+            sequence.Clips.Any(c => c.NestedSequence is not null || c.PreviewVideoPath is not null ||
+                (!c.IsAudio && !c.IsAdjustmentLayer && !c.IsStillImage &&
+                    c.ColourInfo is { } colour && (colour.BitDepth != 8 ||
+                        colour.Profile != VideoColourSpace.Rec709 || colour.FullRange || colour.Rgb))))
+            return false;
+
+        var frames = sequence.DurationSeconds * sequence.FramesPerSecond;
+        // Match the normal export's duration exactly. Partial final frames
+        // are left to FFmpeg until the two backends' rounding is certified.
+        return double.IsFinite(frames) && frames >= 1 && frames <= int.MaxValue &&
+            Math.Abs(frames - Math.Round(frames)) <= 1e-5;
+    }
+
+    internal static bool ShouldTry(RenderSequence sequence, ExportSettings settings, bool background) =>
+        Enabled && NativeGpuDecoder.IsInstalled && SupportsSettings(sequence, settings, background);
+
+    internal static long FrameCount(RenderSequence sequence) =>
+        GpuFirstFrameSchedule.LastExclusive(sequence.DurationSeconds, sequence.FrameRate);
+
+    // Sample early delivery frames at actual output dimensions. This is a
+    // conservative runtime smoke gate, not all-frame parity certification.
+    // No GPU capture/readback is performed in the encoding loop.
+    internal static long[] ParityFrames(long frameCount, SequenceFrameRate rate)
+    {
+        if (frameCount <= 0 || !rate.IsValid) throw new ArgumentOutOfRangeException(nameof(frameCount));
+        return new[] { 0L, Math.Min(1L, frameCount - 1),
+            Math.Min(frameCount - 1, (long)Math.Round(rate.Value * 2)) }
+            .Distinct().OrderBy(n => n).ToArray();
+    }
+
+    internal static async Task<ExportResult> RenderAsync(RenderSequence sequence,
+        ExportSettings settings, IProgress<RenderProgress>? progress, CancellationToken token)
+    {
+        if (!ShouldTry(sequence, settings, background: false))
+            throw new NotSupportedException("Native GPU export is not eligible.");
+        await NativeSession.WaitAsync(token).ConfigureAwait(false);
+        try
+        {
+            progress?.Report(new RenderProgress(0, "Checking native GPU export sources…"));
+            // Probe originals rather than using UI media/proxy metadata or
+            // inventing dimensions from the sequence canvas.
+            var media = new List<MediaAsset>();
+            foreach (var source in sequence.Clips.Where(c => !c.IsAudio &&
+                         !c.IsStillImage && !c.IsAdjustmentLayer)
+                     .Select(c => c.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                token.ThrowIfCancellationRequested();
+                var asset = await FfmpegMediaService.ProbeAsync(source, token).ConfigureAwait(false);
+                if (!asset.HasVideo || asset.ColourInfo is not
+                    { BitDepth: 8, Profile: VideoColourSpace.Rec709, FullRange: false, Rgb: false } ||
+                    asset.RotationDegrees != 0 ||
+                    Math.Abs(asset.FramesPerSecond - sequence.FramesPerSecond) > .001 ||
+                    Math.Abs(asset.NominalFramesPerSecond - sequence.FramesPerSecond) > .001)
+                    throw new NotSupportedException("Native export requires 8-bit, unrotated, " +
+                        "sequence-rate SDR video. FFmpeg handles high precision and other cadences.");
+                media.Add(asset);
+            }
+            if (media.Count == 0)
+                throw new NotSupportedException("Native export requires at least one video source.");
+            var plan = GpuCompositePlan.Build(sequence, media);
+            if (plan.PreparedByFfmpeg ||
+                !plan.Layers.Any(l => !l.IsAdjustment && !l.Clip.IsStillImage &&
+                    l.Clip.Start <= 0 && l.Clip.Start + l.Clip.Duration > 0))
+                throw new NotSupportedException("Native export requires original video at timeline start.");
+            var destination = Path.GetFullPath(settings.Destination);
+            var directory = Path.GetDirectoryName(destination)!;
+            Directory.CreateDirectory(directory);
+            var id = Guid.NewGuid().ToString("N");
+            var video = Path.Combine(directory, $".crypticvideo-native-{id}.mp4");
+            var output = Path.Combine(directory, $".crypticvideo-delivery-{id}.mp4");
+            var script = Path.Combine(Path.GetTempPath(), $"crypticvideo-native-{id}.txt");
+            try
+            {
+                var count = FrameCount(sequence);
+                // GPU admission is held by TimelineRenderService. Do not nest
+                // a scheduled FFmpeg process inside this managed CPU/disk lease.
+                using (var lease = await GlobalResourceManager.Shared.AcquireAsync(
+                    GlobalResourceManager.Priority.Normal, 2, 2, token, "Native GPU export")
+                    .ConfigureAwait(false))
+                {
+                    await Task.Run(() => EncodeFrames(plan, sequence, settings, video,
+                        count, progress, lease.Token), lease.Token).ConfigureAwait(false);
+                    lease.Token.ThrowIfCancellationRequested();
+                }
+                token.ThrowIfCancellationRequested();
+                progress?.Report(new RenderProgress(.88, "Mixing audio and muxing native video…"));
+                await MuxAsync(sequence, settings, video, output, script, token).ConfigureAwait(false);
+                progress?.Report(new RenderProgress(.94, "Checking native export frame count and colour…"));
+                await ValidateContainerAsync(sequence, settings, output, count, token).ConfigureAwait(false);
+                progress?.Report(new RenderProgress(.97, "Comparing decoded delivery against FFmpeg reference…"));
+                await ValidateParityAsync(sequence, settings, output, script,
+                    ParityFrames(count, sequence.FrameRate), token).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
+                if (new FileInfo(output).Length <= 0)
+                    throw new InvalidOperationException("Native GPU export produced an empty file.");
+                File.Move(output, destination, overwrite: true);
+                progress?.Report(new RenderProgress(1, "Native GPU export complete."));
+                return new ExportResult(
+                    settings.Codec == ExportVideoCodec.Hevc ? "hevc_nvenc" : "h264_nvenc",
+                    UsedGpu: true, FellBack: false, CompatibilityCodec: false,
+                    UsedGpuCompositing: true) { UsedNativeGpuCompositing = true };
+            }
+            finally
+            {
+                Delete(video);
+                Delete(output);
+                Delete(script);
+            }
+        }
+        finally { NativeSession.Release(); }
+    }
+
+    private static void EncodeFrames(GpuCompositePlan plan, RenderSequence sequence,
+        ExportSettings settings, string path, long count,
+        IProgress<RenderProgress>? progress, CancellationToken token)
+    {
+        using var measure = RendererProfiler.Measure("Native D3D11/NVENC export wall");
+        token.ThrowIfCancellationRequested();
+        var renderer = NativeGpuCompositor.Open(plan, settings.Width, settings.Height);
+        try
+        {
+            renderer.BeginExport(path, settings.Codec == ExportVideoCodec.Hevc,
+                sequence.FrameRate.Numerator, sequence.FrameRate.Denominator, settings.VideoBitrateKbps);
+            var report = Stopwatch.StartNew();
+            for (long index = 0; index < count; index++)
+            {
+                token.ThrowIfCancellationRequested();
+                var (times, layers) = plan.Evaluate(SequenceTimecode.SecondsAt(index, sequence.FrameRate));
+                // Offline delivery may not drop frames. Retry the exact
+                // same rational timestamp on busy, with a finite deadline.
+                var wait = Stopwatch.StartNew();
+                while (renderer.Render(times, layers, 0, out _) == NativeGpuCompositor.FrameStatus.Busy)
+                {
+                    token.ThrowIfCancellationRequested();
+                    if (wait.Elapsed > TimeSpan.FromSeconds(5))
+                        throw new TimeoutException("Native export frame did not become ready.");
+                    Thread.Sleep(10);
+                }
+                token.ThrowIfCancellationRequested();
+                renderer.EncodeExportFrame(0, index);
+                if (report.ElapsedMilliseconds >= 250 || index + 1 == count)
+                {
+                    progress?.Report(new RenderProgress(.85 * (index + 1d) / count,
+                        $"Native GPU video: frame {index + 1:N0} / {count:N0}"));
+                    report.Restart();
+                }
+            }
+            token.ThrowIfCancellationRequested();
+            renderer.FinishExport(count);
+            token.ThrowIfCancellationRequested();
+        }
+        finally
+        {
+            // Export owns a private compositor, never a viewer surface.
+            // Dispose all decoder leases even on cancellation/device loss.
+            renderer.DisposeUnpooled();
+        }
+    }
+
+    private static ProcessStartInfo Tool(string name)
+    {
+        var info = new ProcessStartInfo
+        {
+            FileName = FfmpegMediaService.FindTool(name),
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        return info;
+    }
+    private static void Add(ProcessStartInfo info, params string[] args)
+    {
+        foreach (var arg in args) info.ArgumentList.Add(arg);
+    }
+
+    private static async Task MuxAsync(RenderSequence sequence, ExportSettings settings,
+        string video, string output, string script, CancellationToken token)
+    {
+        var info = Tool("ffmpeg");
+        Add(info, "-hide_banner", "-loglevel", "error", "-nostdin");
+        var hasAudio = TimelineRenderService.HasAudio(sequence);
+        var videoInput = 0;
+        if (hasAudio)
+        {
+            // Reuse EXACT production input numbering and audio-only graph
+            // (including prepared VST3, nested handling and audio automation).
+            await File.WriteAllTextAsync(script, TimelineRenderService.BuildFilterGraph(
+                sequence, settings, includeVideo: false, includeAudio: true), token)
+                .ConfigureAwait(false);
+            videoInput = TimelineRenderService.AppendExportInputs(info, sequence);
+        }
+        Add(info, "-i", video);
+        if (hasAudio)
+            Add(info, "-/filter_complex", script, "-map", $"{videoInput}:v:0", "-map", "[aout]",
+                "-c:a", "aac", "-b:a", settings.AudioBitrateKbps.ToString(CultureInfo.InvariantCulture) + "k",
+                "-ar", "48000", "-ac", "2");
+        else Add(info, "-map", "0:v:0", "-an");
+        Add(info, "-c:v", "copy");
+        if (settings.Codec == ExportVideoCodec.Hevc) Add(info, "-tag:v", "hvc1");
+        Add(info, "-movflags", "+faststart", "-y", output);
+        await RunTextAsync(info, "Native export audio mux", token, executionLimit: null)
+            .ConfigureAwait(false);
+    }
+
+    private static async Task<string> RunTextAsync(ProcessStartInfo info, string name,
+        CancellationToken token, TimeSpan? executionLimit)
+    {
+        await using var child = await ChildProcess.StartScheduledAsync(info, name, token,
+            GlobalResourceManager.Priority.Normal, cpu: 2, disk: 2,
+            executionLimit: executionLimit).ConfigureAwait(false);
+        try
+        {
+            var stdout = child.Process.StandardOutput.ReadToEndAsync(child.ExecutionToken);
+            await child.Process.WaitForExitAsync(child.ExecutionToken).ConfigureAwait(false);
+            var result = await stdout.ConfigureAwait(false);
+            var errors = await child.Errors.ConfigureAwait(false);
+            child.ThrowIfStopped();
+            if (child.Process.ExitCode != 0)
+                throw new InvalidOperationException($"{name} failed: {errors}");
+            return result;
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested && !child.JobCancelled)
+        {
+            throw new TimeoutException($"{name} exceeded its execution budget.");
+        }
+    }
+
+    private static async Task ValidateContainerAsync(RenderSequence sequence, ExportSettings settings,
+        string output, long count, CancellationToken token)
+    {
+        var info = Tool("ffprobe");
+        Add(info, "-v", "error", "-show_entries",
+            "stream=codec_name,codec_type,width,height,pix_fmt,avg_frame_rate,nb_frames,start_time,duration,color_range,color_space,color_transfer,color_primaries,sample_rate,channels",
+            "-of", "json", output);
+        var json = await RunTextAsync(info, "Native delivery metadata validation", token,
+            TimeSpan.FromSeconds(45)).ConfigureAwait(false);
+        ValidateMetadata(json, settings, sequence.FrameRate, count,
+            TimelineRenderService.HasAudio(sequence));
+    }
+
+    internal static void ValidateMetadata(string json, ExportSettings settings,
+        SequenceFrameRate rate, long count, bool hasAudio)
+    {
+        using var document = JsonDocument.Parse(json);
+        var streams = document.RootElement.GetProperty("streams").EnumerateArray().ToArray();
+        static string Value(JsonElement element, string key) =>
+            element.TryGetProperty(key, out var value) ? value.ToString() : "";
+        static long Integer(JsonElement element, string key) =>
+            long.TryParse(Value(element, key), NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out var value) ? value : -1;
+        static double Real(JsonElement element, string key) =>
+            double.TryParse(Value(element, key), NumberStyles.Float,
+                CultureInfo.InvariantCulture, out var value) ? value : double.NaN;
+        var videos = streams.Where(s => Value(s, "codec_type") == "video").ToArray();
+        var audios = streams.Where(s => Value(s, "codec_type") == "audio").ToArray();
+        if (videos.Length != 1 || audios.Length != (hasAudio ? 1 : 0) ||
+            streams.Length != videos.Length + audios.Length)
+            throw new InvalidOperationException("Unexpected native delivery streams.");
+        var v = videos[0];
+        var rational = Value(v, "avg_frame_rate").Split('/');
+        var correctRate = rational.Length == 2 &&
+            int.TryParse(rational[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) &&
+            int.TryParse(rational[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var d) &&
+            n > 0 && d > 0 && (long)n * rate.Denominator == (long)d * rate.Numerator;
+        var duration = Real(v, "duration");
+        var start = Real(v, "start_time");
+        if (Value(v, "codec_name") != (settings.Codec == ExportVideoCodec.Hevc ? "hevc" : "h264") ||
+            Integer(v, "width") != settings.Width || Integer(v, "height") != settings.Height ||
+            Value(v, "pix_fmt") != "yuv420p" || !correctRate || Integer(v, "nb_frames") != count ||
+            !double.IsFinite(duration) || Math.Abs(duration - count / rate.Value) > .001 ||
+            !double.IsFinite(start) || Math.Abs(start) > .001 ||
+            Value(v, "color_range") != "tv" || Value(v, "color_space") != "bt709" ||
+            Value(v, "color_transfer") != "bt709" || Value(v, "color_primaries") != "bt709")
+            throw new InvalidOperationException("Native delivery failed frame/timebase/Rec.709 validation.");
+        if (hasAudio && (Value(audios[0], "codec_name") != "aac" ||
+            Integer(audios[0], "sample_rate") != 48000 || Integer(audios[0], "channels") != 2))
+            throw new InvalidOperationException("Native delivery failed audio stream validation.");
+    }
+
+    private static string Select(IReadOnlyList<long> frames, SequenceFrameRate rate) =>
+        "select='" + string.Join("+", frames.Select(n => "eq(n\\," +
+            n.ToString(CultureInfo.InvariantCulture) + ")")) +
+        "',setpts=N/(" + rate.Ffmpeg + "*TB),format=bgra";
+
+    private static async Task ValidateParityAsync(RenderSequence sequence, ExportSettings settings,
+        string output, string script, IReadOnlyList<long> frames, CancellationToken token)
+    {
+        var select = Select(frames, sequence.FrameRate);
+        // Reference is the production output graph at the requested delivery
+        // resolution and YUV420p, not the 960x540 viewer or a rebased slice.
+        var graph = TimelineRenderService.BuildFilterGraph(sequence, settings,
+            includeAudio: false);
+        await File.WriteAllTextAsync(script,
+            graph + ";[vout]" + select + "[cv_gpu_validation]", token).ConfigureAwait(false);
+        var reference = Tool("ffmpeg");
+        Add(reference, "-hide_banner", "-loglevel", "error", "-nostdin");
+        TimelineRenderService.AppendExportInputs(reference, sequence);
+        Add(reference, "-/filter_complex", script, "-map", "[cv_gpu_validation]");
+        var actual = Tool("ffmpeg");
+        Add(actual, "-hide_banner", "-loglevel", "error", "-nostdin", "-i", output,
+            "-map", "0:v:0", "-vf", select);
+        foreach (var info in new[] { reference, actual })
+            Add(info, "-an", "-frames:v", frames.Count.ToString(CultureInfo.InvariantCulture),
+                "-fps_mode", "passthrough", "-c:v", "rawvideo", "-threads:v", "1",
+                "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1");
+        var bytes = checked(settings.Width * settings.Height * 4);
+        var expected = new List<byte[]>(frames.Count);
+        await ReadSamplesAsync(reference, "Native export reference", frames.Count, bytes,
+            (_, pixels) => expected.Add(pixels), token).ConfigureAwait(false);
+        await ReadSamplesAsync(actual, "Native encoded samples", frames.Count, bytes, (index, pixels) =>
+        {
+            var difference = RenderingFidelityService.Compare(expected[index], pixels,
+                RenderingFidelityService.Limits.Native);
+            if (!difference.Passed)
+                throw new InvalidOperationException(
+                    $"Native encoded sample at frame {frames[index]} differs from FFmpeg " +
+                    $"(mean channel error {difference.MeanAbsoluteError:F2}, " +
+                    $"p95 {difference.P95ChannelError}, severe pixels {difference.SeverePixelPercent:F2}%).");
+        }, token).ConfigureAwait(false);
+    }
+
+    private static async Task ReadSamplesAsync(ProcessStartInfo info, string name, int count,
+        int frameBytes, Action<int, byte[]> consume, CancellationToken token)
+    {
+        await using var child = await ChildProcess.StartScheduledAsync(info, name, token,
+            GlobalResourceManager.Priority.Normal, cpu: 2, disk: 2,
+            executionLimit: TimeSpan.FromMinutes(3)).ConfigureAwait(false);
+        try
+        {
+            for (var i = 0; i < count; i++)
+            {
+                var pixels = new byte[frameBytes];
+                await child.Process.StandardOutput.BaseStream.ReadExactlyAsync(pixels,
+                    child.ExecutionToken).ConfigureAwait(false);
+                child.ThrowIfStopped();
+                consume(i, pixels);
+            }
+            var extra = new byte[1];
+            if (await child.Process.StandardOutput.BaseStream.ReadAsync(extra,
+                    child.ExecutionToken).ConfigureAwait(false) != 0)
+                throw new InvalidOperationException("Native validation returned extra samples.");
+            await child.Process.WaitForExitAsync(child.ExecutionToken).ConfigureAwait(false);
+            var errors = await child.Errors.ConfigureAwait(false);
+            child.ThrowIfStopped();
+            if (child.Process.ExitCode != 0)
+                throw new InvalidOperationException($"{name} failed: {errors}");
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested && !child.JobCancelled)
+        {
+            throw new TimeoutException($"{name} exceeded its execution budget.");
+        }
+    }
+
+    private static void Delete(string path)
+    {
+        try { File.Delete(path); }
+        catch (IOException ex) { DiagnosticsLog.LogIgnored("Native export cleanup", ex); }
+        catch (UnauthorizedAccessException ex) { DiagnosticsLog.LogIgnored("Native export cleanup", ex); }
+    }
+}
