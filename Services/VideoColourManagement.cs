@@ -118,7 +118,8 @@ internal static class VideoColourManagement
     }
 
     public static string CompositorBase(VideoColourSpace working) =>
-        Hdr(working) ? "format=yuv420p10le[base0];" :
+        Hdr(working) ? "format=yuv420p10le,setparams=range=limited:color_primaries=bt2020:" +
+            "color_trc=" + Transfer(working) + ":colorspace=bt2020nc[base0];" :
         "format=rgba[base0];";
 
     public static string ClipFormat(VideoColourSpace working) =>
