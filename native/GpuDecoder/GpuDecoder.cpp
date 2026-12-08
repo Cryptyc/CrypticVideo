@@ -631,7 +631,7 @@ struct Decoder {
     // 0 = new GPU frame presented to output slot; 1 = no frame / busy
     // negative = fatal error, returned with cv_gpu_error() for software fallback.
     int DecodeAt(double seconds, unsigned int slot,
-        double* actualSeconds, int* bits) {
+        double* actualSeconds, int* bits, bool strictExport=false) {
         inputWaitMs=0;
         if(fatal) Fail("Native decoder is no longer reusable.");
         if (!std::isfinite(seconds) || seconds < 0 || slot >= outputCount)
@@ -640,9 +640,36 @@ struct Decoder {
         // requests (live parameter changes, scrubs, or a busy later layer)
         // may hand off the previous converted texture without advancing PTS.
         const double timebase=av_q2d(stream->time_base);
-        const double tolerance=(timebase>0?timebase:.001)+.01;
+        // Delivery must never use the viewer's +/-10ms nearest-frame
+        // tolerance or synthesize timestamps. Reject a different stream,
+        // origin or pixel aspect ratio rather than silently shift frames.
+        if(strictExport) {
+            int firstVideo=-1;
+            for(unsigned i=0;i<input->nb_streams;++i) {
+                if(input->streams[i]->codecpar->codec_type==AVMEDIA_TYPE_VIDEO) {
+                    if(firstVideo>=0) Fail("Native export requires one video stream.");
+                    firstVideo=static_cast<int>(i);
+                }
+            }
+            if(firstVideo!=streamIndex || (stream->disposition & AV_DISPOSITION_ATTACHED_PIC))
+                Fail("Native export video stream does not match FFmpeg.");
+            if(stream->start_time==AV_NOPTS_VALUE || input->start_time==AV_NOPTS_VALUE ||
+                std::abs(stream->start_time*timebase -
+                    input->start_time/static_cast<double>(AV_TIME_BASE))>.001)
+                Fail("Native export requires matching known stream and container origins.");
+            const auto sar=stream->sample_aspect_ratio;
+            const auto codecSar=stream->codecpar->sample_aspect_ratio;
+            if((sar.num>0 && sar.den>0 && sar.num!=sar.den) ||
+                (codecSar.num>0 && codecSar.den>0 && codecSar.num!=codecSar.den))
+                Fail("Native export requires square pixels.");
+            if(!std::isfinite(timebase) || timebase<=0)
+                Fail("Invalid native export timestamp timebase.");
+        }
+        const double tolerance=strictExport ? std::min(.002, timebase*.51+1e-6) :
+            (timebase>0?timebase:.001)+.01;
         if(outputCount==1 && convertedValid && !forceSeek &&
-            seconds>=lastRequest && seconds<=convertedPts+tolerance) {
+            seconds>=lastRequest && seconds<=convertedPts+tolerance &&
+            (!strictExport || std::abs(seconds-convertedPts)<=tolerance)) {
             auto& previous=output[0];
             const auto key=previous.mutex->AcquireSync(0,50);
             if(key==WAIT_TIMEOUT) return 1;
@@ -685,12 +712,24 @@ struct Decoder {
                 const double rate = av_q2d(stream->time_base);
                 const int64_t origin = stream->start_time != AV_NOPTS_VALUE
                     ? stream->start_time : 0;
+                if(strictExport && timestamp==AV_NOPTS_VALUE) {
+                    api.av_frame_unref(frame);
+                    Fail("Native export source frame has no presentation timestamp.");
+                }
                 const double pts = timestamp != AV_NOPTS_VALUE ?
                     (timestamp - origin) * rate : std::max(seconds, 0.0);
                 lastDecodedTime = pts;
-                if (pts + (rate > 0 ? rate : 0.001) < seconds - 0.01) {
+                if (strictExport ? pts < seconds-tolerance :
+                    pts + (rate > 0 ? rate : 0.001) < seconds - 0.01) {
                     api.av_frame_unref(frame);
                     continue;
+                }
+                if(strictExport && (!std::isfinite(pts) ||
+                    std::abs(pts-seconds)>tolerance ||
+                    (frame->sample_aspect_ratio.num>0 && frame->sample_aspect_ratio.den>0 &&
+                     frame->sample_aspect_ratio.num!=frame->sample_aspect_ratio.den))) {
+                    api.av_frame_unref(frame);
+                    Fail("Native export source frame does not match the requested PTS or square-pixel geometry.");
                 }
                 const int depth = ConvertFrame(slot);
                 api.av_frame_unref(frame);
@@ -787,6 +826,23 @@ __declspec(dllexport) int __cdecl cv_gpu_decode(
         reinterpret_cast<Decoder*>(handle)->fatal=true;
         reinterpret_cast<Decoder*>(handle)->error =
             L"Unknown D3D11VA driver/FFmpeg decoding failure.";
+        return -1;
+    }
+}
+// Private export-only decoder entry point: preview ABI and behaviour stay unchanged.
+int __cdecl cv_gpu_decode_export(
+    void* handle, double seconds, int slot, double* pts, int* depth) noexcept {
+    if (!handle) return -1;
+    try {
+        return reinterpret_cast<Decoder*>(handle)->DecodeAt(seconds,
+            static_cast<unsigned int>(slot),pts,depth,true);
+    } catch (const std::exception& ex) {
+        auto* decoder=reinterpret_cast<Decoder*>(handle);
+        decoder->fatal=true;
+        decoder->error=Utf16(ex.what());
+        return -1;
+    } catch (...) {
+        reinterpret_cast<Decoder*>(handle)->fatal=true;
         return -1;
     }
 }
