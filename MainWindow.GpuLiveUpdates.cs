@@ -82,7 +82,8 @@ public partial class MainWindow
                 _activePlaybackAudioIdentity ??= PlaybackAudioIdentity.Of(playing);
                 soundIdentity = PlaybackAudioIdentity.Of(fresh);
                 if (!string.Equals(_activePlaybackAudioIdentity,
-                    soundIdentity, StringComparison.Ordinal))
+                    soundIdentity, StringComparison.Ordinal) &&
+                    !_compositePlayer.TryUpdateRealtimeAudio(fresh, _activePlaybackGeneration))
                     return false;
             }
 

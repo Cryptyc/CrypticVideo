@@ -126,7 +126,9 @@ public partial class MainWindow
                 Dispatcher.UIThread.Post(() =>
                 {
                     if (_closing || cancellation.IsCancellationRequested) return;
-                    if (_playingRequested) PlayCurrentSegment();
+                    if (_playingRequested && (_activePlaybackGeneration < 0 ||
+                        _activePlaybackRevision != _revision || _playbackVideoStale))
+                        PlayCurrentSegment();
                 });
             }
             catch (OperationCanceledException) { }

@@ -7,8 +7,8 @@ namespace CrypticVideo.Services;
 
 /// <summary>
 /// Bounded-window realtime FFmpeg compositor. Video and mixed stereo PCM
-/// are decoded ahead of playback in independent 60-second windows. A single
-/// WaveOut device runs continuously across those windows; video is presented
+/// are decoded ahead of playback independently. A single WASAPI (or WaveOut
+/// compatibility) device runs continuously across audio windows; video is presented
 /// against its output-device sample position rather than an unrelated timer.
 ///
 /// The filter graph is shared with MP4 export, so video layering, transforms,
@@ -24,8 +24,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     private readonly object _gate = new();
     private CancellationTokenSource? _cancel;
     private Process? _video;
-    private Process? _audio;
-    private WaveOutEvent? _output;
+    private readonly HashSet<Process> _audioProcesses = new();
+    private IWavePlayer? _output;
+    private RealtimeAudioMix? _realtimeAudioMix;
     private CancellationTokenSource? _videoCancellation;
     private VideoSwitchRequest? _videoSwitch;
     private sealed record VideoSwitchRequest(RenderSequence Sequence, double Time, int Graph);
@@ -79,7 +80,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         lock (_gate)
         {
             if (_video is not null) RendererProfiler.Register(_video);
-            if (_audio is not null) RendererProfiler.Register(_audio);
+            foreach (var audio in _audioProcesses) RendererProfiler.Register(audio);
         }
     }
 
@@ -100,6 +101,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 throw new ArgumentOutOfRangeException(nameof(endAt));
             endAt = Math.Min(end, sequence.DurationSeconds);
         }
+        var realtimeMix = RealtimeAudioMix.TryCreate(sequence);
         Interlocked.Exchange(ref _slowPreviewWindows, 0);
         var cancellation = new CancellationTokenSource();
         int generation;
@@ -111,13 +113,14 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             _playing = true;
             _gpuFirst = gpuFirst;
             _boundedPlayback = endAt.HasValue;
+            _realtimeAudioMix = realtimeMix;
         }
         _ = Task.Run(async () =>
         {
             try
             {
                 await PlayContinuouslyAsync(sequence, start, mode,
-                    generation, gpuFirst, cancellation.Token, endAt);
+                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix);
             }
             finally
             {
@@ -154,6 +157,26 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         return true;
     }
 
+    internal bool TryUpdateRealtimeAudio(RenderSequence sequence, int generation)
+    {
+        RealtimeAudioMix? current;
+        lock (_gate)
+        {
+            if (!_playing || generation != _generation || _boundedPlayback) return false;
+            current = _realtimeAudioMix;
+        }
+        if (current is null) return false;
+        var next = RealtimeAudioMix.TryCreate(sequence);
+        if (next is null || !current.CompatibleWith(next)) return false;
+        lock (_gate)
+        {
+            if (!_playing || generation != _generation ||
+                !ReferenceEquals(current, _realtimeAudioMix)) return false;
+            current.Publish(next.Parameters);
+            return true;
+        }
+    }
+
     private VideoSwitchRequest? ConsumeVideoSwitch(int generation)
     {
         lock (_gate)
@@ -172,8 +195,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     public void Stop()
     {
         CancellationTokenSource? cancellation;
-        Process? video, audio;
-        WaveOutEvent? output;
+        Process? video;
+        Process[] audio;
+        IWavePlayer? output;
         lock (_gate)
         {
             ++_generation;
@@ -183,13 +207,16 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             cancellation = _cancel;
             _cancel = null;
             video = _video;
-            audio = _audio;
+            audio = _audioProcesses.ToArray();
+            _audioProcesses.Clear();
             output = _output;
+            _output = null;
+            _realtimeAudioMix = null;
         }
         try { cancellation?.Cancel(); }
         catch (ObjectDisposedException) { }
         FfmpegMediaService.Kill(video);
-        FfmpegMediaService.Kill(audio);
+        foreach (var process in audio) FfmpegMediaService.Kill(process);
         try { output?.Stop(); } catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline audio device stop", ex); }
     }
 
@@ -208,12 +235,12 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         lock (_gate)
         {
             if (generation != _generation) return false;
-            _audio = process;
+            _audioProcesses.Add(process);
             return true;
         }
     }
 
-    private bool RememberOutput(WaveOutEvent output, int generation)
+    private bool RememberOutput(IWavePlayer output, int generation)
     {
         lock (_gate)
         {

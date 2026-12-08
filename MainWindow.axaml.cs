@@ -1733,6 +1733,12 @@ public partial class MainWindow : Window
         {
             var current = CapturePreviewSequence();
             if (Vst3AudioPreparation.HasEffects(current)) return false;
+            if (_compositePlayer.TryUpdateRealtimeAudio(current, _activePlaybackGeneration))
+            {
+                _activePlaybackSequence = current;
+                _activePlaybackAudioIdentity = PlaybackAudioIdentity.Of(current);
+                return true;
+            }
             _activePlaybackAudioIdentity ??= PlaybackAudioIdentity.Of(playing);
             return string.Equals(PlaybackAudioIdentity.Of(current),
                 _activePlaybackAudioIdentity, StringComparison.Ordinal);

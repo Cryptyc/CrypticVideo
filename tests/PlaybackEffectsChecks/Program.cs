@@ -34,6 +34,48 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("persistent realtime audio: stem eligibility, controls and bounded windows", () =>
+{
+    var clip = new RenderClip("audio", "fixture.wav", 3, 0, 300, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+    var strips = Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToArray();
+    var sequence = new RenderSequence(new[] { clip, clip with { TrackIndex = 4 } },
+        300, SequenceSettings.Default, strips, new MasterAudioSettings(LimiterEnabled: false));
+    var plan = RealtimeAudioMix.TryCreate(sequence) ?? throw new InvalidOperationException("no realtime plan");
+    Expect(plan.Stems.Length == 2, "not one stem per bus");
+    var changed = strips.ToArray();
+    changed[3] = changed[3] with { Mute = true, GainDb = -6, Pan = 1 };
+    var next = RealtimeAudioMix.TryCreate(sequence with { AudioTracks = changed })!;
+    Expect(plan.CompatibleWith(next), "fader/mute edit changed stem graph");
+    changed[3] = changed[3] with { EqLowDb = 3 };
+    Expect(!plan.CompatibleWith(RealtimeAudioMix.TryCreate(sequence with { AudioTracks = changed })!),
+        "EQ edit incorrectly kept old stem");
+    Expect(RealtimeAudioMix.TryCreate(sequence with { MasterAudio = new MasterAudioSettings() }) is null,
+        "master limiter must retain compatibility processing");
+    Near(RealtimeAudioMix.WindowSeconds(sequence, 0, 300), 300, "simple graph restarted");
+    var distant = sequence with { Clips = new[] { clip with { Start = 100, Duration = 10 } } };
+    Expect(RealtimeAudioMix.WindowSeconds(distant, 0, 300) <= 60, "distant delay not bounded");
+    Near(RealtimeAudioMix.ValueAt(new[] { new AudioAutomationPoint(0, 0),
+        new AudioAutomationPoint(2, -12) }, 1, 0), -6, "automation interpolation");
+
+    var buffers = Enumerable.Range(0, 2).Select(_ => new NAudio.Wave.BufferedWaveProvider(
+        NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(48000, 2)) { ReadFully = false }).ToArray();
+    var input = new byte[480 * 8];
+    for (var i = 0; i < input.Length; i += 4)
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(input.AsSpan(i, 4), .25f);
+    foreach (var pcm in buffers) pcm.AddSamples(input, 0, input.Length);
+    var output = new RealtimeAudioOutputProvider(buffers, plan, 0, .01);
+    var result = new byte[240 * 4];
+    output.Read(result, 0, result.Length);
+    Expect(BitConverter.ToInt16(result, 0) == 16384, "float buses not mixed");
+    plan.Publish(next.Parameters);
+    output.Read(result, 0, result.Length);
+    Expect(BitConverter.ToInt16(result, result.Length - 4) == 8192, "live mute did not ramp");
+    output.Read(result, 0, result.Length);
+    Expect(result.All(b => b == 0) && output.UnderrunFrames == 0, "final device padding counted as underrun");
+});
+
 Check("timeline interval index agrees with linear queries on 10,000 clips and live edits", () =>
 {
     var project = new EditorProject();
