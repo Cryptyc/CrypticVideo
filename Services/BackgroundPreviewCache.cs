@@ -1312,7 +1312,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             }
             finally
             {
-                child?.Dispose();
+                if (child is not null) await child.DisposeAsync();
                 TryDelete(temp);
                 if (script is not null) TryDelete(script);
             }

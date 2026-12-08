@@ -388,7 +388,7 @@ internal sealed class ProxyMediaService : IDisposable
             }
             finally
             {
-                child?.Dispose();
+                if (child is not null) await child.DisposeAsync();
                 TryDelete(staging);
             }
         }

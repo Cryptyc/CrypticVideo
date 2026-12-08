@@ -190,7 +190,7 @@ internal static class VideoStabilizationService
         };
         foreach (var argument in arguments)
             info.ArgumentList.Add(argument);
-        using var child = await ChildProcess.StartScheduledAsync(info, "FFmpeg for stabilisation", token,
+        await using var child = await ChildProcess.StartScheduledAsync(info, "FFmpeg for stabilisation", token,
             GlobalResourceManager.Priority.Normal, cpu: 2, disk: 2);
         var process = child.Process;
         try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }

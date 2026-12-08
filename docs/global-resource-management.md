@@ -14,7 +14,8 @@ Export jobs own immutable snapshots and are not cancelled by a project swap.
 
 GPU leases precede global process leases; no global lease is held across a
 nested process launch. Scheduled process disposal releases its lease after
-process exit. The existing Windows kill-on-close job object remains responsible
+process exit; scheduled callers await disposal before staging-file cleanup and
+outer lease release. The existing Windows kill-on-close job object remains responsible
 for crash cleanup.
 
 Current limits: this is finite-process admission, not a universal CPU/GPU/disk

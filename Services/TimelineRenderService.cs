@@ -1067,7 +1067,7 @@ internal static class TimelineRenderService
                 info.ArgumentList.Add(arg);
 
             progress?.Report(new RenderProgress(0, "Starting FFmpeg renderer…"));
-            using var child = await ChildProcess.StartScheduledAsync(info, "the FFmpeg renderer", token,
+            await using var child = await ChildProcess.StartScheduledAsync(info, "the FFmpeg renderer", token,
                 GlobalResourceManager.Priority.Normal, cpu: 2, disk: 2);
             var process = child.Process;
             // Reduce resource contention with the interactive editor. This

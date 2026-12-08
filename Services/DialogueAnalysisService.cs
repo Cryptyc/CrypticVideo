@@ -32,7 +32,7 @@ internal static class DialogueAnalysisService
         foreach (var arg in arguments) info.ArgumentList.Add(arg);
 
         // The analysis results are FFmpeg's log on standard error: keep all of it.
-        using var child = await ChildProcess.StartScheduledAsync(info, "FFmpeg dialogue analysis", token,
+        await using var child = await ChildProcess.StartScheduledAsync(info, "FFmpeg dialogue analysis", token,
             GlobalResourceManager.Priority.Normal, errorLimit: int.MaxValue);
         var process = child.Process;
         // Drain standard output too, so a full pipe cannot block FFmpeg.

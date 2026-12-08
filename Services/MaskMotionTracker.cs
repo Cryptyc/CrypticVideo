@@ -47,7 +47,7 @@ internal static class MaskMotionTracker
             "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1" })
             info.ArgumentList.Add(arg);
 
-        using var child = await ChildProcess.StartScheduledAsync(info, "FFmpeg for motion tracking",
+        await using var child = await ChildProcess.StartScheduledAsync(info, "FFmpeg for motion tracking",
             cancellationToken, GlobalResourceManager.Priority.Normal, cpu: 2);
         var process = child.Process;
         var frames = new List<byte[]>();

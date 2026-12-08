@@ -54,7 +54,7 @@ internal static class TimelineMediaDecoder
         })
             info.ArgumentList.Add(arg);
 
-        using var child = await ChildProcess.StartScheduledAsync(info, "the FFmpeg thumbnail decoder", token,
+        await using var child = await ChildProcess.StartScheduledAsync(info, "the FFmpeg thumbnail decoder", token,
             GlobalResourceManager.Priority.Visible);
         var process = child.Process;
         var errors = child.Errors;
@@ -96,7 +96,7 @@ internal static class TimelineMediaDecoder
         })
             info.ArgumentList.Add(arg);
 
-        using var child = await ChildProcess.StartScheduledAsync(info, "the FFmpeg thumbnail decoder", token,
+        await using var child = await ChildProcess.StartScheduledAsync(info, "the FFmpeg thumbnail decoder", token,
             GlobalResourceManager.Priority.Visible);
         var process = child.Process;
         var errors = child.Errors;
@@ -134,7 +134,7 @@ internal static class TimelineMediaDecoder
         })
             info.ArgumentList.Add(arg);
 
-        using var child = await ChildProcess.StartScheduledAsync(info, "the FFmpeg waveform decoder", token,
+        await using var child = await ChildProcess.StartScheduledAsync(info, "the FFmpeg waveform decoder", token,
             GlobalResourceManager.Priority.Visible);
         var process = child.Process;
         var errors = child.Errors;
