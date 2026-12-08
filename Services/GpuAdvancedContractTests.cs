@@ -99,6 +99,31 @@ internal static class GpuAdvancedContractTests
             analyticFrame.Effect1.X == 11 &&
             Math.Abs(analyticFrame.Effect1.Y - .5f) < 1e-5,
             "Native analytic effects must retain their controls and automation.");
+        foreach (var kind in new[] { StackEffectKind.DirectionalMotionBlur,
+            StackEffectKind.ChromaticAberration, StackEffectKind.RadialBlur,
+            StackEffectKind.Displacement })
+        {
+            var spatial = analytic with { Effects = analytic.Effects with
+            {
+                Grade = new ColorGrade(), EffectStack = new[] { StackEffectRules.Create(kind) }
+            } };
+            var constants = GpuCompositePlan.Build(Sequence(spatial),
+                Array.Empty<MediaAsset>()).Evaluate(2).Layers[0].Effect0;
+            Require(constants.X is >= 12 and <= 15 && constants.Y > 0,
+                "Expanded native spatial opcode or amount missing: " + kind);
+            bool rejected = false;
+            try
+            {
+                GpuCompositePlan.Build(Sequence(spatial with { Effects = spatial.Effects with
+                {
+                    EffectStack = new[] { StackEffectRules.Create(kind) with
+                    { AmountKeys = new[] { new StackAmountKeyframe(0, 0),
+                        new StackAmountKeyframe(4, StackEffectRules.Range(kind).Default) } } }
+                } }), Array.Empty<MediaAsset>());
+            }
+            catch (NotSupportedException) { rejected = true; }
+            Require(rejected, "Nonlinear animated spatial endpoints need software parity.");
+        }
         var temporalRejected = false;
         try
         {
