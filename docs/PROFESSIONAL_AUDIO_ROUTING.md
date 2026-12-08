@@ -23,3 +23,5 @@ Static .cvmix files retain routing, bus definitions and speaker assignment but e
 ## Validation
 
 Run PlaybackEffectsChecks on .NET 10 and the optional audio/VST3 integration modes on Windows. Regression assertions cover topology, send taps, speaker routing, isolated bus/track stem taps, plug-in discovery, mixer presets, managed sample summation and meter reset. Actual Windows compilation, vendor plug-in behavior, large routing graphs and output-device testing require acceptance testing. 
+
+Standalone FFmpeg 7.1.5 equivalent-filter verification: six checks passed for multi-send sum, discrete front/center/rear/LFE routing, and stereo/5.1 PCM WAV metadata. Each emitted exactly 48,001 frames; ffprobe confirmed both WAV files were 48 kHz/24-bit. This is not a compiled C# application test. Opt-in VST3 synthetic-delay and stem integration checks were added but not executed here.

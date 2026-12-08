@@ -121,7 +121,9 @@ internal static partial class Vst3RealtimePreview
     {
         var clips = TimelinePreviewGraph.ForAudio(sequence).Clips;
         return clips.All(c => c.TrackIndex >= 0) &&
-            clips.Select(c => c.TrackIndex).Distinct().Count() <= 8;
+            clips.Select(c => c.TrackIndex).Distinct().Count() <= 8 &&
+            (!AudioRoutingGraph.ActiveHere(sequence) ||
+                AudioGraphAdmission.Estimate(sequence, null, streamPlugins: false, reference: true) <= 96);
     }
 
     // Reuse the persistent strip/master graph for FFmpeg-only reference

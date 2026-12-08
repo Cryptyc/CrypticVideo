@@ -126,6 +126,28 @@ internal static class AudioStemExportService
         }
     }
 
+    private static async Task VerifyAsync(string target, int channels, long frames, CancellationToken token)
+    {
+        var info = new ProcessStartInfo(FfmpegMediaService.FindTool("ffprobe"))
+        { RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
+        foreach (var arg in new[] { "-v", "error", "-select_streams", "a:0", "-show_entries",
+            "stream=channels,sample_rate,bits_per_sample,duration_ts,time_base,channel_layout", "-of", "json", target })
+            info.ArgumentList.Add(arg);
+        await using var child = await ChildProcess.StartScheduledAsync(info, "Audio stem verification", token,
+            GlobalResourceManager.Priority.Visible);
+        var result = await child.Process.StandardOutput.ReadToEndAsync(child.ExecutionToken);
+        await child.WaitForSuccessAsync("Audio stem verification failed", child.ExecutionToken);
+        using var document = JsonDocument.Parse(result);
+        var stream = document.RootElement.GetProperty("streams")[0];
+        if (stream.GetProperty("channels").GetInt32() != channels ||
+            stream.GetProperty("sample_rate").GetString() != "48000" ||
+            stream.GetProperty("bits_per_sample").GetInt32() != 24 ||
+            stream.GetProperty("time_base").GetString() != "1/48000" ||
+            stream.GetProperty("duration_ts").GetInt64() != frames ||
+            (channels == 6 && stream.GetProperty("channel_layout").GetString() != "5.1"))
+            throw new InvalidDataException("Audio stem channel format or sample count differs from its manifest.");
+    }
+
     private static async Task WriteAsync(RenderSequence sequence, string target,
         AudioDeliveryLayout layout, long frames, CancellationToken token)
     {
@@ -153,12 +175,13 @@ internal static class AudioStemExportService
             foreach (var arg in new[] { "-/filter_complex", script, "-map", "[aout]", "-vn",
                 "-c:a", "pcm_s24le", "-ar", "48000", "-ac", settings.AudioChannels.ToString(CultureInfo.InvariantCulture),
                 "-rf64", "auto", "-f", "wav", "-n", target }) info.ArgumentList.Add(arg);
-            await using var child = await ChildProcess.StartScheduledAsync(info, "Audio stem export", token,
-                GlobalResourceManager.Priority.Visible, executionLimit: TimeSpan.FromHours(24));
-            await child.WaitForSuccessAsync("Audio stem export failed", child.ExecutionToken);
+            await using (var child = await ChildProcess.StartScheduledAsync(info, "Audio stem export", token,
+                GlobalResourceManager.Priority.Visible, executionLimit: TimeSpan.FromHours(24)))
+                await child.WaitForSuccessAsync("Audio stem export failed", child.ExecutionToken);
             token.ThrowIfCancellationRequested();
             if (!File.Exists(target) || new FileInfo(target).Length < checked(frames * settings.AudioChannels * 3 + 44))
                 throw new IOException("Audio stem is shorter than its scheduled sample length.");
+            await VerifyAsync(target, settings.AudioChannels, frames, token);
         }
         finally { Vst3HostClient.SafeDelete(script); }
     }

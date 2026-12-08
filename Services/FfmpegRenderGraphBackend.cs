@@ -34,7 +34,8 @@ internal sealed class FfmpegRenderGraphBackend : IRenderGraphBackend<string>
         if (graph.Request.Width != settings.Width ||
             graph.Request.Height != settings.Height ||
             graph.Request.OutputColour != settings.OutputColour ||
-            graph.Request.SdrPreview != settings.SdrPreview)
+            graph.Request.SdrPreview != settings.SdrPreview ||
+            graph.Request.AudioLayout != settings.AudioLayout)
             throw new InvalidOperationException(
                 "FFmpeg backend settings do not match the typed render graph.");
 

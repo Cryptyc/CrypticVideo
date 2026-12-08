@@ -103,6 +103,23 @@ internal static partial class Vst3RealtimePreview
         }
     }
 
+    // Gain stages never launch a process or modify a block shared by other sends.
+    private static async IAsyncEnumerable<byte[]> Scale(IAsyncEnumerable<byte[]> source, double gain,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        await foreach (var block in source.WithCancellation(token))
+        {
+            var result = new byte[block.Length];
+            for (int i = 0; i < block.Length; i += 4)
+            {
+                var sample = BinaryPrimitives.ReadSingleLittleEndian(block.AsSpan(i, 4));
+                BinaryPrimitives.WriteSingleLittleEndian(result.AsSpan(i, 4), float.IsFinite(sample)
+                    ? (float)Math.Clamp(sample * gain, -float.MaxValue, float.MaxValue) : 0);
+            }
+            yield return result;
+        }
+    }
+
     private static async IAsyncEnumerable<byte[]> RouteStreams(RenderSequence sequence,
         List<(int Index, AudioTrackSettings Strip, IAsyncEnumerable<byte[]> Source)> tracks,
         double clock, long frames, Func<string, SessionFactory> forStage,
@@ -128,8 +145,8 @@ internal static partial class Vst3RealtimePreview
         }
         IAsyncEnumerable<byte[]> Apply(IAsyncEnumerable<byte[]> source, string filters) =>
             filters == "anull" ? source : Filter(source, filters, frames, ct);
-        string Gain(double db) => db == 0 ? "anull" :
-            "volume=" + ClipEffectFilterBuilder.Number(Math.Pow(10, db / 20));
+        IAsyncEnumerable<byte[]> Gain(IAsyncEnumerable<byte[]> source, double db) =>
+            db == 0 ? source : Scale(source, Math.Pow(10, db / 20), ct);
 
         var post = new Dictionary<int, IAsyncEnumerable<byte[]>>();
         var strips = tracks.ToDictionary(t => t.Index, t => t.Strip);
@@ -150,7 +167,7 @@ internal static partial class Vst3RealtimePreview
                 var postNeeded = HasPost(track.Index) || track.Index == detector;
                 var split = Fork(track.Source, pre.Length + (postNeeded ? 1 : 0));
                 for (var i = 0; i < pre.Length; i++)
-                    destinations[pre[i].DestinationId].Add(Apply(split[i], Gain(pre[i].GainDb)));
+                    destinations[pre[i].DestinationId].Add(Gain(split[i], pre[i].GainDb));
                 if (postNeeded)
                     post.Add(track.Index, Apply(split[^1], AudioMixerFilterBuilder.TrackFader(track.Strip, clock)));
             }
@@ -174,7 +191,7 @@ internal static partial class Vst3RealtimePreview
                 var direct = reachable.Contains(Route(index).OutputId);
                 var split = Fork(source, sends.Length + (direct ? 1 : 0));
                 for (int i = 0; i < sends.Length; i++)
-                    destinations[sends[i].DestinationId].Add(Apply(split[i], Gain(sends[i].GainDb)));
+                    destinations[sends[i].DestinationId].Add(Gain(split[i], sends[i].GainDb));
                 if (direct) destinations[Route(index).OutputId].Add(split[^1]);
             }
             foreach (var id in order)
@@ -189,7 +206,7 @@ internal static partial class Vst3RealtimePreview
                 if (Active(bus.Vst3Effects))
                     input = Chain(input, Vst3EffectRules.Active(bus.Vst3Effects), clock, frames,
                         forStage(Vst3LiveControls.BusKey(id)), ct);
-                input = Apply(input, Gain(bus.GainDb));
+                input = Gain(input, bus.GainDb);
                 if (meters is not null) input = meters.Observe(id, input, ct);
                 destinations[bus.OutputBusId].Add(input);
             }

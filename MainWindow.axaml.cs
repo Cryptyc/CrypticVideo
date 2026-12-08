@@ -294,6 +294,7 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _closing = true;
+            _audioStemExport?.Cancel();
             CancelProjectResourceJobs();
             _matchFrameCancel?.Cancel();
             _ = CleanupVstAudioPreviewAsync();

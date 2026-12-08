@@ -63,6 +63,46 @@ internal static class Vst3StreamingSmoke
                 if (Math.Abs(sample - expected) > 4)
                     throw new InvalidOperationException($"Unexpected impulse sample {frame}: {sample}, expected {expected}.");
             }
+
+            // The same source branches into pre/post sends, then passes
+            // through two compensated submix workers before reconverging.
+            strips = Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToArray();
+            strips[3] = new AudioTrackSettings(Routing: new TrackAudioRouting(
+                Output: MixerDestination.Dialogue, SendEnabled: true, SendGainDb: 0, PreFader: true,
+                AdditionalSends: new[] { new MixerSend("Music", 0, false, true) }));
+            sequence = new RenderSequence(new[] { clip with { Vst3Effects = null } }, 1,
+                SequenceSettings.Default, strips, new MasterAudioSettings(LimiterEnabled: false,
+                    Buses: new MixerBusBank(Dialogue: new MixerBusSettings(OutputBusId: "Music",
+                        Vst3Effects: new[] { Effect(333) }),
+                        Music: new MixerBusSettings(Vst3Effects: new[] { Effect(700) }))));
+            pcm = new BufferedWaveProvider(new WaveFormat(rate, 16, 2))
+                { BufferDuration = TimeSpan.FromSeconds(4), ReadFully = false };
+            primed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var meters = new StreamBusMeters(sequence);
+            opened = closed = processed = 0;
+            await Vst3RealtimePreview.ProduceAsync(sequence, 0, 1, pcm, primed, timeout.Token,
+                (chain, _, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    Interlocked.Increment(ref opened);
+                    return Task.FromResult<IVst3StreamingSession>(new Delay(chain.Sum(e => int.Parse(e.Id)),
+                        () => Interlocked.Increment(ref processed), () => Interlocked.Increment(ref closed)));
+                }, meters: meters);
+            if (!await primed.Task || pcm.Read(result, 0, result.Length) != result.Length ||
+                pcm.BufferedBytes != 0 || opened != 2 || closed != 2)
+                throw new InvalidOperationException("Submix insert lifecycle/length differs.");
+            for (var frame = 0; frame < rate; frame++)
+            for (var channel = 0; channel < 2; channel++)
+            {
+                var sample = BinaryPrimitives.ReadInt16LittleEndian(result.AsSpan(frame * 4 + channel * 2, 2));
+                var expected = frame == clipStart + impulse ? 24576 : 0;
+                if (Math.Abs(sample - expected) > 4)
+                    throw new InvalidOperationException($"Routed impulse {frame}: {sample}, expected {expected}.");
+            }
+            var peaks = meters.Read();
+            if (Math.Abs(peaks.Single(p => p.Id == "Music").Left - .5) > 1e-6 ||
+                Math.Abs(peaks.Single(p => p.Id == "Auxiliary").Left - .25) > 1e-6)
+                throw new InvalidOperationException("Submix streaming peak mismatch.");
         }
         finally { File.Delete(path); }
     }

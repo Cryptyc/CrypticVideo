@@ -54,7 +54,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             DiscardOnBufferOverflow = false,
             ReadFully = false
         }).ToArray();
-        var meters = realtimeMix is null && AudioRoutingGraph.ActiveHere(sequence) ? new StreamBusMeters(sequence) : null;
+        var meters = realtimeMix is null && AudioRoutingGraph.ActiveHere(sequence) &&
+            (streamVst3 || Vst3RealtimePreview.CanStageReference(sequence)) ? new StreamBusMeters(sequence) : null;
         var renderAudio = new RealtimeAudioOutputProvider(buffers, realtimeMix,
             origin, playbackEnd, meters);
         using var workersCancel = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -231,7 +232,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                         {
                                             AudioLevels?.Invoke(generation, left, right);
                                             var peaks = handoff is null ? renderAudio.ReadBusPeaks() : handoff.ReadBusPeaks();
-                                            if (peaks is not null) BusLevels?.Invoke(generation, peaks);
+                                            BusLevels?.Invoke(generation, peaks);
                                         }
                                     },
                                     snapshot =>
