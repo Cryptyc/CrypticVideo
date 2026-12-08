@@ -11,7 +11,7 @@ namespace CrypticVideo.Services;
 internal sealed class GlobalResourceManager
 {
     internal static GlobalResourceManager Shared { get; } =
-        new(Math.Clamp(Environment.ProcessorCount / 2, 2, 8), 3);
+        new(Math.Clamp(Environment.ProcessorCount / 2, 3, 8), 3);
 
     internal enum Priority { Visible, Normal, Low, Idle }
     internal readonly record struct Snapshot(int CpuInUse, int DiskInUse,
@@ -30,7 +30,7 @@ internal sealed class GlobalResourceManager
 
     internal GlobalResourceManager(int cpuLimit, int diskLimit)
     {
-        if (cpuLimit < 2 || diskLimit < 2)
+        if (cpuLimit < 3 || diskLimit < 3)
             throw new ArgumentOutOfRangeException(nameof(cpuLimit));
         _cpuLimit = cpuLimit;
         _diskLimit = diskLimit;
@@ -60,10 +60,10 @@ internal sealed class GlobalResourceManager
     {
         var background = request.Priority >= Priority.Low;
         if (background && InteractiveLocked()) return false;
-        // Preserve one CPU and disk slot for visible work. On a two-slot
-        // machine a heavy background job still needs to make progress.
-        var cpuCap = background ? Math.Max(request.Cpu, _cpuLimit - 1) : _cpuLimit;
-        var diskCap = background ? Math.Max(request.Disk, _diskLimit - 1) : _diskLimit;
+        // All non-visible work, including long exports and analyses, leaves
+        // one admission unit available for visible decoders and probes.
+        var cpuCap = request.Priority == Priority.Visible ? _cpuLimit : _cpuLimit - 1;
+        var diskCap = request.Priority == Priority.Visible ? _diskLimit : _diskLimit - 1;
         if (request.Priority == Priority.Idle && _active != 0) return false;
         return _cpu + request.Cpu <= cpuCap && _disk + request.Disk <= diskCap;
     }
@@ -71,8 +71,12 @@ internal sealed class GlobalResourceManager
     internal async Task<Lease> AcquireAsync(Priority priority, int cpu, int disk,
         CancellationToken token)
     {
-        if (cpu < 1 || cpu > _cpuLimit || disk < 1 || disk > _diskLimit)
+        if (!Enum.IsDefined(priority)) throw new ArgumentOutOfRangeException(nameof(priority));
+        var reserve = priority == Priority.Visible ? 0 : 1;
+        if (cpu < 1 || cpu > _cpuLimit - reserve)
             throw new ArgumentOutOfRangeException(nameof(cpu));
+        if (disk < 1 || disk > _diskLimit - reserve)
+            throw new ArgumentOutOfRangeException(nameof(disk));
         token.ThrowIfCancellationRequested();
         var request = new Request(priority, cpu, disk);
         lock (_gate) { _queue.Add(request); SignalLocked(); }

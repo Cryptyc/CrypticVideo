@@ -36,15 +36,15 @@ void Near(double actual, double expected, string message) =>
 
 Check("global resource admission prioritises visible work, cancels waiters and returns leases", () =>
 {
-    var manager = new GlobalResourceManager(2, 2);
-    using var first = manager.AcquireAsync(GlobalResourceManager.Priority.Normal, 2, 2,
+    var manager = new GlobalResourceManager(3, 3);
+    using var first = manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 3, 3,
         CancellationToken.None).GetAwaiter().GetResult();
     using var cancellation = new CancellationTokenSource();
     var cancelled = manager.AcquireAsync(GlobalResourceManager.Priority.Idle, 1, 1,
         cancellation.Token);
     var low = manager.AcquireAsync(GlobalResourceManager.Priority.Low, 1, 1,
         CancellationToken.None);
-    var visible = manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 2, 2,
+    var visible = manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 3, 3,
         CancellationToken.None);
     Expect(!low.IsCompleted && !visible.IsCompleted, "budget exceeded");
     cancellation.Cancel();
@@ -57,6 +57,54 @@ Check("global resource admission prioritises visible work, cancels waiters and r
         Expect(manager.GetSnapshot().Active == 1, "incorrect lease count");
     Expect(manager.GetSnapshot().CpuInUse == 0 && manager.GetSnapshot().DiskInUse == 0 &&
         manager.GetSnapshot().Waiting == 0, "resource leak");
+});
+
+Check("long normal work leaves a visible slot even on the minimum budget", () =>
+{
+    var manager = new GlobalResourceManager(3, 3);
+    using var first = manager.AcquireAsync(GlobalResourceManager.Priority.Normal, 2, 2,
+        CancellationToken.None).GetAwaiter().GetResult();
+    using var stop = new CancellationTokenSource();
+    var second = manager.AcquireAsync(GlobalResourceManager.Priority.Normal, 1, 1, stop.Token);
+    Expect(!second.IsCompleted, "normal work consumed visible reserve");
+    using (manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 1, 1,
+        CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(manager.GetSnapshot().Active == 2, "visible work blocked by long normal job");
+    stop.Cancel();
+    try { second.GetAwaiter().GetResult(); throw new Exception("cancel ignored"); }
+    catch (OperationCanceledException) { }
+    first.Dispose();
+    Expect(manager.GetSnapshot().Active == 0 && manager.GetSnapshot().Waiting == 0,
+        "minimum-budget leases leaked");
+});
+
+Check("scheduled helper launch failure and awaited disposal release admission", () =>
+{
+    var manager = new GlobalResourceManager(3, 3);
+    var missing = new ProcessStartInfo { FileName = Path.Combine(Path.GetTempPath(),
+        "crypticvideo-missing-" + Guid.NewGuid().ToString("N")) };
+    try
+    {
+        ChildProcess.StartScheduledAsync(missing, "missing test helper", CancellationToken.None,
+            GlobalResourceManager.Priority.Normal, cpu: 2, disk: 2, manager: manager)
+            .GetAwaiter().GetResult();
+        throw new Exception("missing process unexpectedly started");
+    }
+    catch (System.ComponentModel.Win32Exception) { }
+    Expect(manager.GetSnapshot().Active == 0, "failed start leaked admission");
+    var info = new ProcessStartInfo { FileName = OperatingSystem.IsWindows() ?
+        Path.Combine(Environment.SystemDirectory, "cmd.exe") : "/bin/sh" };
+    foreach (var argument in OperatingSystem.IsWindows() ?
+        new[] { "/d", "/c", "exit", "0" } : new[] { "-c", "exit 0" })
+        info.ArgumentList.Add(argument);
+    var child = ChildProcess.StartScheduledAsync(info, "test helper", CancellationToken.None,
+        GlobalResourceManager.Priority.Normal, cpu: 2, disk: 2, manager: manager)
+        .GetAwaiter().GetResult();
+    Expect(manager.GetSnapshot().Active == 1, "child not charged");
+    child.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+    child.DisposeAsync().AsTask().GetAwaiter().GetResult();
+    Expect(manager.GetSnapshot().Active == 0 && manager.GetSnapshot().CpuInUse == 0,
+        "awaited disposal did not release exactly once");
 });
 
 Check("global resource admission reserves interactive headroom", () =>

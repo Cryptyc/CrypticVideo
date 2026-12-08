@@ -19,13 +19,14 @@ namespace CrypticVideo.Services;
 /// <item>Disposing kills a process that is still running.</item>
 /// </list>
 /// </summary>
-internal sealed class ChildProcess : IDisposable
+internal sealed class ChildProcess : IDisposable, IAsyncDisposable
 {
     /// <summary>Error messages need the last lines, not hours of log.</summary>
     public const int ErrorTailChars = 32 * 1024;
 
     private readonly CancellationTokenRegistration _registration;
-    private int _disposed;
+    private readonly object _disposeGate = new();
+    private Task? _disposeTask;
     private GlobalResourceManager.Lease? _resourceLease;
 
     public Process Process { get; }
@@ -66,15 +67,18 @@ internal sealed class ChildProcess : IDisposable
     /// Never use for latency-critical audio or interactive preview.</summary>
     internal static async Task<ChildProcess> StartScheduledAsync(ProcessStartInfo info,
         string description, CancellationToken token, GlobalResourceManager.Priority priority,
-        int cpu = 1, int disk = 1, bool drainErrors = true, int errorLimit = ErrorTailChars)
+        int cpu = 1, int disk = 1, bool drainErrors = true, int errorLimit = ErrorTailChars,
+        GlobalResourceManager? manager = null)
     {
-        var lease = await GlobalResourceManager.Shared.AcquireAsync(priority, cpu, disk, token)
+        var lease = await (manager ?? GlobalResourceManager.Shared).AcquireAsync(priority, cpu, disk, token)
             .ConfigureAwait(false);
         ChildProcess? child = null;
+        Process? process = null;
         try
         {
             token.ThrowIfCancellationRequested();
-            child = Start(info, description, token, drainErrors, errorLimit);
+            process = StartTracked(info, description);
+            child = new ChildProcess(process, token, drainErrors, errorLimit);
             child._resourceLease = lease;
             if (priority >= GlobalResourceManager.Priority.Low)
             {
@@ -86,8 +90,13 @@ internal sealed class ChildProcess : IDisposable
         }
         catch
         {
-            if (child is null) lease.Dispose();
-            else child.Dispose();
+            if (child is not null) await child.DisposeAsync().ConfigureAwait(false);
+            else if (process is not null)
+            {
+                Kill(process);
+                await ReleaseAfterExitAsync(process, lease).ConfigureAwait(false);
+            }
+            else lease.Dispose();
             throw;
         }
     }
@@ -143,21 +152,28 @@ internal sealed class ChildProcess : IDisposable
         catch (NotSupportedException) { }
     }
 
-    public void Dispose()
+    public void Dispose() => _ = BeginDispose();
+
+    // Scheduled consumers await cleanup before deleting staging files or
+    // relinquishing their outer GPU/worker lease.
+    public ValueTask DisposeAsync() => new(BeginDispose());
+
+    private Task BeginDispose()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-        _registration.Dispose();
-        Kill(Process);
-        RendererProfiler.Finished(Process);
-        var lease = Interlocked.Exchange(ref _resourceLease, null);
-        if (lease is null)
+        lock (_disposeGate)
         {
-            Process.Dispose();
-            return;
+            if (_disposeTask is not null) return _disposeTask;
+            _registration.Dispose();
+            Kill(Process);
+            var lease = Interlocked.Exchange(ref _resourceLease, null);
+            if (lease is null)
+            {
+                RendererProfiler.Finished(Process);
+                Process.Dispose();
+                return _disposeTask = Task.CompletedTask;
+            }
+            return _disposeTask = ReleaseAfterExitAsync(Process, lease);
         }
-        // Keep admission charged until the killed process has actually exited.
-        // Do not block a UI caller or release a permit while FFmpeg still runs.
-        _ = ReleaseAfterExitAsync(Process, lease);
     }
 
     private static async Task ReleaseAfterExitAsync(Process process,
@@ -167,8 +183,12 @@ internal sealed class ChildProcess : IDisposable
         catch (Exception ex) { DiagnosticsLog.LogIgnored("Scheduled process cleanup", ex); }
         finally
         {
-            try { process.Dispose(); }
-            finally { lease.Dispose(); }
+            try { RendererProfiler.Finished(process); }
+            finally
+            {
+                try { process.Dispose(); }
+                finally { lease.Dispose(); }
+            }
         }
     }
 
