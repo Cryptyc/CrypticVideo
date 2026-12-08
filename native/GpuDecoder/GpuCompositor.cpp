@@ -287,6 +287,45 @@ float3 SpatialSample(float2 uv,float radius,float sharpen,bool adjustment) {
         (center.rgb-blur)*sharpen);
     return blur;
 }
+// Bounded spatial operations use the fitted canvas texel size rather than
+// the source's encoded dimensions. The managed plan admits only a static,
+// first spatial filter with a neutral legacy/base grade.
+float4 SampleEffectSource(float2 uv,bool adjustment) {
+    return adjustment?BaseImage.Sample(LinearSampler,uv):
+        LayerImage.Sample(LinearSampler,uv);
+}
+float4 ExpandedSpatialSample(float2 uv,float2 texel,bool adjustment,float4 effect) {
+    float4 original=SampleEffectSource(uv,adjustment);
+    int kind=(int)effect.x;
+    float amount=effect.y;
+    if(amount<=.000001)return original;
+    if(kind==12 || kind==13) {
+        float angle=effect.z*3.141592653589793/180;
+        float2 direction=amount*float2(cos(angle),sin(angle))*texel;
+        if(kind==13) {
+            original.r=SampleEffectSource(uv+direction,adjustment).r;
+            original.b=SampleEffectSource(uv-direction,adjustment).b;
+        } else {
+            float3 total=0;
+            [unroll] for(int j=-4;j<=4;j++)
+                total+=SampleEffectSource(uv+direction*(j/4.0),adjustment).rgb;
+            original.rgb=total/9;
+        }
+    }
+    if(kind==14) {
+        float2 target=effect.zw+.5*texel;
+        float3 total=0;
+        [unroll] for(int j=0;j<5;j++)
+            total+=SampleEffectSource(lerp(uv,target,amount*j/4.0),adjustment).rgb;
+        original.rgb=total/5;
+    }
+    if(kind==15) {
+        float phase=effect.w*3.141592653589793/180;
+        float x=amount*sin(2*3.141592653589793*(uv.y-.5*texel.y)*effect.z+phase);
+        original=SampleEffectSource(uv+float2(x*texel.x,0),adjustment);
+    }
+    return original;
+}
 // Display-referred Rec.709 monitoring overlays. Additional is populated
 // only on the FINAL ACTIVE stage by C#, so effects, compositing and export
 // parity stay unchanged. BGRA8 cannot represent raw HDR luminance in nits;
@@ -339,8 +378,12 @@ float4 PSMain(VSOut i) : SV_TARGET {
     // pixel centres. Match its normalised coordinate convention.
     uint canvasWidth,canvasHeight;
     BaseImage.GetDimensions(canvasWidth,canvasHeight);
-    float2 effectUV=(adjust?uv:sourceUV)-
-        .5/float2(max(1,canvasWidth),max(1,canvasHeight));
+    float2 texel=1.0/float2(max(1,canvasWidth),max(1,canvasHeight));
+    float2 effectUV=(adjust?uv:sourceUV)-.5*texel;
+    if((int)Effects[0].x>=12 && (int)Effects[0].x<=15) {
+        image=ExpandedSpatialSample(adjust?uv:sourceUV,texel,adjust,Effects[0]);
+        rgb=image.rgb;
+    }
     rgb=SimpleColour(rgb,effectUV);
     float weight=saturate(Grade.x)*MaskCoverage(adjust?uv:sourceUV)
         *TransitionCoverage(uv);
@@ -1351,7 +1394,8 @@ public:
 
 extern "C" {
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
-    return 7;
+    // ABI 8 includes the expanded shader opcode contract (same buffer size).
+    return 8;
 }
 __declspec(dllexport) int __cdecl cv_composite_open(
     const wchar_t* const* paths,int count,int width,int height,
