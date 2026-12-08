@@ -20,6 +20,23 @@ internal static class ReliabilityStress
         {
             if (args[0] == "--reliability-stress-helper")
             {
+                if (args.Length == 4 && args[1] == "save-crash" &&
+                    Enum.TryParse<ProjectFileService.SaveStage>(args[3], out var crashStage) &&
+                    Enum.IsDefined(crashStage))
+                {
+                    if (await Console.In.ReadLineAsync() != "START") return 2;
+                    var path = args[2];
+                    var project = ProjectFileService.ToModel(await ProjectFileService.ReadAsync(path), path);
+                    project.ProjectName = "uncommitted crash";
+                    await ProjectFileService.SaveWithCheckpointsAsync(
+                        ProjectFileService.Capture(project, path, false, 300, 300), path, stage =>
+                        {
+                            if (stage != crashStage) return;
+                            Console.WriteLine("SAVE-READY");
+                            Thread.Sleep(Timeout.Infinite);
+                        }, CancellationToken.None);
+                    return 1; // A successful write without reaching the checkpoint is failure.
+                }
                 if (args.Length != 2) return 2;
                 if (args[1] == "flood")
                 {
@@ -463,6 +480,30 @@ internal static class ReliabilityStress
                 state.Changed(render: true);
                 state.Saved(saving);
                 Require(state.IsDirty, "Stale save completion cleared newer edit.");
+            }
+
+            // A hard kill bypasses managed finally blocks. Verify the prior
+            // primary and every published recovery file, then remove only the
+            // abandoned staging files in this disposable fixture.
+            var lastGood = await File.ReadAllBytesAsync(path);
+            foreach (var stage in new[] { ProjectFileService.SaveStage.FirstWrite,
+                ProjectFileService.SaveStage.RecoveryCopied, ProjectFileService.SaveStage.BeforeCommit })
+            {
+                using var deadline = new CancellationTokenSource(OperationTimeout);
+                using var child = Process.Start(Self("--reliability-stress-helper", "save-crash", path, stage.ToString()))!;
+                await child.StandardInput.WriteLineAsync("START");
+                child.StandardInput.Close();
+                Require(await child.StandardOutput.ReadLineAsync(deadline.Token) == "SAVE-READY",
+                    "Crash helper did not reach " + stage);
+                child.Kill();
+                await child.WaitForExitAsync(deadline.Token);
+                Require(lastGood.SequenceEqual(await File.ReadAllBytesAsync(path, deadline.Token)),
+                    "Hard kill replaced prior project at " + stage);
+                ProjectFileService.ToModel(await ProjectFileService.ReadAsync(path, deadline.Token), path);
+                foreach (var backup in Directory.EnumerateFiles(folder, "project.crypticvideo.recovery*")
+                    .Where(p => !p.EndsWith(".tmp", StringComparison.Ordinal)))
+                    ProjectFileService.ToModel(await ProjectFileService.ReadAsync(backup, deadline.Token), backup);
+                foreach (var abandoned in Directory.EnumerateFiles(folder, "*.tmp")) File.Delete(abandoned);
             }
         }
         catch { Console.Error.WriteLine("Preserved editing fixture: " + folder); throw; }
