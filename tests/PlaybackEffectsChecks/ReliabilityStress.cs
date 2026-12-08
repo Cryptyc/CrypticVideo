@@ -474,6 +474,22 @@ internal static class ReliabilityStress
                     }
                     Require(!Directory.EnumerateFiles(folder, "*.tmp").Any(), "Save staging file leaked.");
                 }
+                // Simulate an I/O error after the first real staging write.
+                // This tests rollback on an I/O fault, not physical disk exhaustion.
+                bool injected = false;
+                try
+                {
+                    await ProjectFileService.SaveWithCheckpointsAsync(modified, path, stage =>
+                    {
+                        if (stage != ProjectFileService.SaveStage.FirstWrite) return;
+                        injected = true;
+                        throw new IOException("Injected staging-write failure");
+                    }, deadline.Token);
+                    throw new InvalidOperationException("Faulted staging write reported success.");
+                }
+                catch (IOException) when (injected) { }
+                Require(injected && original.SequenceEqual(await File.ReadAllBytesAsync(path, deadline.Token)) &&
+                    !Directory.EnumerateFiles(folder, "*.tmp").Any(), "Staging I/O fault damaged prior project.");
                 var state = new ProjectEditState();
                 state.Changed(render: true);
                 var saving = state.DocumentRevision;
