@@ -119,7 +119,10 @@ missing ranges request one bounded re-prime per edit revision; arbitrary
 vendor-internal transitions cannot be guaranteed sample-identical. Indexed
 parameter deltas and retained unchanged chain snapshots reduce pipe traffic. No full-history seek
 preroll, seamless state migration, or real-time performance guarantee is
-claimed. Export keeps the existing offline path.
+claimed. The offline worker uses the same per-block delay mapper, startup negotiation
+and upstream automation clock. Larger missing wet ranges fail export
+explicitly instead of silently shifting audio; native processing stays on
+one thread in both worker modes.
 
 Intersecting clip chains open during initial lookahead (even when the clip
 starts later); normal completion requests clean worker teardown, and upstream

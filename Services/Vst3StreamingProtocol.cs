@@ -135,7 +135,10 @@ internal sealed class Vst3AdaptiveDelay
     public long Remaining => _length - _emitted;
     public long Processed => _processed;
     public Vst3AdaptiveDelay(long length, int latency)
-    { _length = length; Validate(latency); _latency = latency; }
+    {
+        if (length < 0) throw new ArgumentOutOfRangeException(nameof(length));
+        _length = length; Validate(latency); _latency = latency;
+    }
 
     private static void Validate(int latency)
     {

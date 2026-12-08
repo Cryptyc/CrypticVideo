@@ -134,3 +134,7 @@ bounded re-prime.
 Compatible parameter updates keep native instances; topology/preset edits
 can hand off to a separately primed audio graph without closing the device. Unsupported graphs retain
 offline preparation. Windows/vendor testing is required.
+
+The offline worker shares the streaming host's startup latency negotiation,
+per-stage automation clock and adaptive delay mapping. Large missing wet
+ranges fail explicitly; export never silently shifts its programme clock.
