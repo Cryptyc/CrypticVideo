@@ -14,9 +14,11 @@ linked sample-peak limiter. EQ changes crossfade for 5 ms; fader changes ramp.
 Spectral noise reduction remains FFmpeg-backed and is part of stem identity;
 a persistent strip filter now runs across dry decoder windows. The shared
 48 kHz spectral denoise path compensates its 1,200-sample analysis delay.
-The default limiter now uses a zero-lookahead managed peak limiter during
-eligible preview; its dynamics and the managed EQ/compressor/ducking are not
-claimed to be bit-identical to the FFmpeg export reference. EBU normalization
+The managed limiter uses 240 frames of pre-rendered lookahead, a linked
+peak ceiling and a bounded sliding minimum; its attack/release is not claimed
+bit-identical to FFmpeg. Compressor and ducking use the reference average
+stereo RMS detector, soft knee and timing coefficients. Managed EQ uses the
+reference biquad geometry. EBU normalization
 uses the reference FFmpeg path. VST3 snapshots use the separate stage graph.
 Large track automation envelopes use balanced FFmpeg expression trees and
 file-backed filter graphs to avoid parser recursion and Windows command-line
@@ -45,6 +47,14 @@ resident. Edits restart the bounded loop; a discontinuity in the selected
 source at the cut is not automatically crossfaded. Output-device start is
 serialized with Stop.
 
+Application-wide audio admission reserves whole graphs (not individual
+nested stages), allows at most two concurrent graphs and rejects speculative
+replacement under memory pressure or estimated cost pressure. Initial graph
+admission is cancellable; resources are released after producer teardown.
+PR #126's separate finite-helper manager is not on this PR's base; a later
+integration should consume the audio admission snapshot rather than queue
+individual latency-critical children in that scheduler.
+
 The output never intentionally drops queued samples: incomplete PCM frames
 are accumulated, and underruns stop playback instead of silently shifting
 audio relative to video. All producers are tracked and cancelled together. A stalled video queue
@@ -60,11 +70,12 @@ preview and exported audio, and monitor resource usage and WASAPI fallback.
 
 ## Remaining limitations and verification
 Most planned functions are integrated. Remaining limitations:
-seamless native plug-in latency renegotiation (one bounded automatic re-prime
-is implemented), full-history seek state, calibrated hardware round-trip
+arbitrary native plug-in latency migration (small transitions are mapped
+in-place; large missing wet ranges require a bounded re-prime), full-history
+seek state, calibrated hardware round-trip
 latency and Windows/vendor validation. Remapped/mixed-rate nested VST3 and
 very large graphs retain prepared-stem fallback. Live VST3 parameter/automation
-updates use protocol CV32; preset/topology changes can prime a replacement
+updates use protocol CV33; preset/topology changes can prime a replacement
 audio graph rather than rebuilding the device when eligible.
 
 ## Persistent VST3 preview and delay compensation
@@ -99,9 +110,12 @@ preceding programme before discarding its sample-exact output. Preset and
 topology edits can prime a replacement graph or fall back to restart.
 Parameter/automation edits publish immutable per-chain updates at
 the next unprocessed block without restarting the native processor. Existing
-buffered PCM may delay audibility. A changed reported latency rejects that block
-and requests one automatic re-prime at the current playhead per edit revision;
-repeated changes stop explicitly. This is not a seamless latency migration. No full-history seek
+buffered PCM may delay audibility. Each wet block includes its reported latency. The mapper removes duplicate
+history after an increase, interpolates missing ranges up to 240 frames after
+a decrease, and ramps transitions without recreating the processor. Larger
+missing ranges request one bounded re-prime per edit revision; arbitrary
+vendor-internal transitions cannot be guaranteed sample-identical. Indexed
+parameter deltas and retained unchanged chain snapshots reduce pipe traffic. No full-history seek
 preroll, seamless state migration, or real-time performance guarantee is
 claimed. Export keeps the existing offline path.
 

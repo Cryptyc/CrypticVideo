@@ -53,6 +53,24 @@ Check("audio graph admission bounds overlapping work and releases cancellation",
     Expect(budget.Snapshot.Graphs == 0 && budget.Snapshot.Cost == 0, "resource lease leaked");
 });
 
+Check("managed lookahead limiter preserves sample order, peak ceiling and tail", () =>
+{
+    var limiter = new RealtimeAudioDsp.LookaheadLimiter();
+    var samples = new List<double>();
+    for (var i = 0; i < 1000 + RealtimeAudioDsp.LookaheadLimiter.Frames; i++)
+    {
+        var sample = i == 500 ? 2d : i < 1000 ? .2 : 0;
+        if (limiter.Push(sample, sample * .5, true, .8, out var l, out var r))
+        {
+            Expect(Math.Abs(l) <= .800001 && Math.Abs(r - l * .5) < .000001, "ceiling/stereo link violated");
+            samples.Add(l);
+        }
+    }
+    Expect(samples.Count == 1000 && Math.Abs(samples[500] - .8) < .000001,
+        "limiter shifted peak or output length");
+    Expect(samples[499] < .2, "limiter did not anticipate next peak");
+});
+
 Check("managed compressor matches FFmpeg reference stereo RMS step response", () =>
 {
     var channel = new RealtimeAudioDsp.Channel();

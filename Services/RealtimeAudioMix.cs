@@ -147,7 +147,9 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
      private readonly double[][] _trackSamples;
     private readonly RealtimeAudioDsp.Channel[] _dsp;
     private readonly RealtimeAudioDsp.Duck _duck = new();
-    private readonly RealtimeAudioDsp.Limiter _limiter = new();
+    private readonly RealtimeAudioDsp.LookaheadLimiter _lookahead = new();
+    private bool _usingLookahead;
+    private long _delivered;
     private readonly double[] _lastLeft, _lastRight, _fromLeft, _fromRight;
     private RealtimeAudioMix.MixParameters? _previous;
     private int _ramp;
@@ -185,7 +187,7 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
         // Output APIs request complete stereo frames. Zero any trailing bytes
         // and the device's final partial buffer, without counting an underrun.
         Array.Clear(buffer, offset, count);
-        var frames = (int)Math.Min(count / 4L, Math.Max(0, _length - _position));
+        var frames = (int)Math.Min(count / 4L, Math.Max(0, _length - (_mix is null ? _position : _delivered)));
         if (frames == 0) return count;
         if (_mix is null)
         {
@@ -196,6 +198,22 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
         }
 
         var parameters = _mix.Parameters;
+        if (parameters.LimiterEnabled) _usingLookahead = true;
+        // Once enabled, keep the fixed lookahead until the graph retires.
+        // Bypassing the limiter does not discard already-rendered samples.
+        // Consume future PCM only as needed, then flush the tail with zeros.
+        var inputFrames = (int)Math.Max(0, Math.Min(_length,
+            _delivered + frames + (_usingLookahead ? RealtimeAudioDsp.LookaheadLimiter.Frames : 0)) - _position);
+        var written = 0;
+        void Emit(double left, double right)
+        {
+            if (_usingLookahead && !_lookahead.Push(left, right,
+                    parameters.LimiterEnabled, parameters.LimiterCeiling, out left, out right)) return;
+            if (written >= frames) throw new InvalidOperationException("Audio limiter emitted excess frames.");
+            WriteSample(buffer, offset + written * 4, left);
+            WriteSample(buffer, offset + written * 4 + 2, right);
+            written++;
+        }
         if (_previous is not null && !ReferenceEquals(_previous, parameters))
         {
             Array.Copy(_lastLeft, _fromLeft, _lastLeft.Length);
@@ -207,9 +225,9 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
         }
         _previous = parameters;
         for (var track = 0; track < _dsp.Length; track++) _dsp[track].Set(parameters.Dsp[track]);
-        for (var done = 0; done < frames;)
+        for (var done = 0; done < inputFrames;)
         {
-            var n = Math.Min(BlockFrames, frames - done);
+            var n = Math.Min(BlockFrames, inputFrames - done);
              for (var track = 0; track < _buffers.Length; track++)
             {
                 var read = _buffers[track].Read(_scratch, 0, n * 8);
@@ -282,14 +300,16 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
                 _lastMaster = masterGain;
                 left *= masterGain;
                 right *= masterGain;
-                _limiter.Process(parameters.LimiterEnabled, parameters.LimiterCeiling, ref left, ref right);
-                WriteSample(buffer, offset + (done + i) * 4, left);
-                WriteSample(buffer, offset + (done + i) * 4 + 2, right);
+                Emit(left, right);
             }
             _ramp = Math.Max(0, _ramp - n);
             done += n;
         }
-        _position += frames;
+        _position += inputFrames;
+        // Only the bounded delayed tail remains once all source samples
+        // have been consumed. No additional source reads or underruns.
+        while (written < frames) Emit(0, 0);
+        _delivered += frames;
         return count;
     }
 }

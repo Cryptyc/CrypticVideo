@@ -180,6 +180,67 @@ internal static class RealtimeAudioDsp
         public void Reset() => _energy = 0;
     }
 
+    /// <summary>Five milliseconds of pre-rendered programme, matching
+    /// the reference limiter's default attack lookahead. The provider
+    /// primes the ring before delivering the first sample, so the latency
+    /// never moves the audio-master timeline. Monotonic minimum deque
+    /// bounds callback work to amortized constant time per frame.</summary>
+    internal sealed class LookaheadLimiter
+    {
+        internal const int Frames = 240;
+        private const int Capacity = Frames + 2;
+        private readonly double[] _left = new double[Capacity], _right = new double[Capacity];
+        private readonly double[] _required = new double[Capacity], _minimum = new double[Capacity];
+        private readonly bool[] _enabled = new bool[Capacity];
+        private readonly long[] _indices = new long[Capacity];
+        private long _input;
+        private int _head, _count;
+        private double _gain = 1;
+        private const double ReleaseStep = 1d / (Rate * .05);
+
+        public bool Push(double left, double right, bool enabled, double ceiling,
+            out double outputLeft, out double outputRight)
+        {
+            var index = _input++;
+            var slot = (int)(index % Capacity);
+            var peak = Math.Max(Math.Abs(left), Math.Abs(right));
+            var required = enabled && peak > ceiling ? ceiling / peak : 1;
+            _left[slot] = left; _right[slot] = right;
+            _enabled[slot] = enabled; _required[slot] = required;
+            var outputIndex = index - Frames;
+            while (_count > 0 && _indices[_head] < outputIndex)
+            {
+                _head = (_head + 1) % Capacity;
+                _count--;
+            }
+            while (_count > 0 && _minimum[(_head + _count - 1) % Capacity] >= required)
+                _count--;
+            var tail = (_head + _count) % Capacity;
+            _indices[tail] = index; _minimum[tail] = required; _count++;
+            if (outputIndex < 0)
+            {
+                outputLeft = outputRight = 0;
+                return false;
+            }
+            var read = (int)(outputIndex % Capacity);
+            var target = _minimum[_head];
+            if (!_enabled[read]) _gain = 1;
+            else if (target < _gain)
+            {
+                var distance = Math.Max(1L, _indices[_head] - outputIndex + 1);
+                _gain += (target - _gain) / distance;
+            }
+            else _gain = Math.Min(target, _gain + ReleaseStep);
+            // A closer, smaller peak may require faster attack than the
+            // deque minimum; guarantee the exact ceiling for this sample.
+            var gain = _enabled[read] ? Math.Min(_gain, _required[read]) : 1;
+            _gain = gain;
+            outputLeft = _left[read] * gain;
+            outputRight = _right[read] * gain;
+            return true;
+        }
+    }
+
     internal sealed class Limiter
     {
         private double _gain = 1;
