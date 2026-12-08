@@ -591,7 +591,7 @@ internal static class TimelineRenderService
             output.Append(CanvasScale(clip.Fit, canvasWidth, canvasHeight) + ",setsar=1,format=" +
                 VideoColourManagement.ClipFormat(working));
             // Source correction is inherited before any clip-local effect or effects mask.
-            output.Append(SourceProcessingService.Video(clip.SourceCorrection, clip.SourceEffects));
+            output.Append(SourceProcessingService.Video(clip.SourceCorrection, clip.SourceEffects, layer));
             var effectsMasks = clip.Effects.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
             if (effectsMasks.Length > 0)
