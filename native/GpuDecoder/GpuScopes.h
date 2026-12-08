@@ -1,0 +1,104 @@
+#pragma once
+// Included by the D3D11 compositor. All methods run on its serialized worker.
+// The shared image is still owned by the compositor while the compute pass reads it.
+class GpuScopes {
+    static constexpr UINT bins=96, cells=bins*bins, words=1024+5*cells+1;
+    ComPtr<ID3D11ComputeShader> shader;
+    ComPtr<ID3D11Buffer> counts, staging;
+    ComPtr<ID3D11UnorderedAccessView> uav;
+    bool pending=false, unavailable=false;
+    static constexpr const char* code=R"HLSL(
+Texture2D<float4> frame : register(t0);
+RWStructuredBuffer<uint> counts : register(u0);
+[numthreads(8,8,1)]
+void main(uint3 tid:SV_DispatchThreadID) {
+    uint w,h; frame.GetDimensions(w,h);
+    uint x=tid.x*max(1u,w/240u), y=tid.y*max(1u,h/135u);
+    if(x>=w || y>=h) return;
+    uint3 rgb=(uint3)round(saturate(frame.Load(int3(x,y,0)).rgb)*255.0);
+    uint l=(uint)round(dot(float3(rgb),float3(.2126,.7152,.0722)));
+    uint wx=min(95u,x*96u/w);
+    uint wy=95u-l*96u/256u;
+    float u=(float(rgb.b)-float(l))/1.8556/255.0;
+    float v=(float(rgb.r)-float(l))/1.5748/255.0;
+    uint vx=(uint)clamp((u+.5)*96.0,0.0,95.0);
+    uint vy=(uint)clamp((.5-v)*96.0,0.0,95.0);
+    InterlockedAdd(counts[rgb.r],1);
+    InterlockedAdd(counts[256+rgb.g],1);
+    InterlockedAdd(counts[512+rgb.b],1);
+    InterlockedAdd(counts[768+l],1);
+    InterlockedAdd(counts[1024+wy*96+wx],1);
+    InterlockedAdd(counts[1024+9216+vy*96+vx],1);
+    InterlockedAdd(counts[1024+2*9216+(95-rgb.r*96/256)*96+wx],1);
+    InterlockedAdd(counts[1024+3*9216+(95-rgb.g*96/256)*96+wx],1);
+    InterlockedAdd(counts[1024+4*9216+(95-rgb.b*96/256)*96+wx],1);
+    InterlockedAdd(counts[1024+5*9216],1);
+}
+)HLSL";
+    bool Initialize(ID3D11Device* device) noexcept {
+        if(unavailable) return false;
+        if(shader) return true;
+        ComPtr<ID3DBlob> bytecode, errors;
+        D3D11_BUFFER_DESC d{};
+        d.ByteWidth=words*sizeof(UINT);
+        d.Usage=D3D11_USAGE_DEFAULT;
+        d.BindFlags=D3D11_BIND_UNORDERED_ACCESS;
+        d.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+        d.StructureByteStride=sizeof(UINT);
+        D3D11_UNORDERED_ACCESS_VIEW_DESC view{};
+        view.Format=DXGI_FORMAT_UNKNOWN;
+        view.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
+        view.Buffer.NumElements=words;
+        if(FAILED(D3DCompile(code,std::strlen(code),nullptr,nullptr,nullptr,
+            "main","cs_5_0",D3DCOMPILE_OPTIMIZATION_LEVEL3,0,&bytecode,&errors)) ||
+            FAILED(device->CreateBuffer(&d,nullptr,&counts)) ||
+            FAILED(device->CreateUnorderedAccessView(counts.Get(),&view,&uav))) {
+            Reset(); unavailable=true; return false;
+        }
+        d.Usage=D3D11_USAGE_STAGING;
+        d.BindFlags=0; d.MiscFlags=0; d.StructureByteStride=0;
+        d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        if(FAILED(device->CreateBuffer(&d,nullptr,&staging)) ||
+            FAILED(device->CreateComputeShader(bytecode->GetBufferPointer(),
+                bytecode->GetBufferSize(),nullptr,&shader))) {
+            Reset(); unavailable=true; return false;
+        }
+        return true;
+    }
+public:
+    void Reset() noexcept {
+        pending=false; shader.Reset(); counts.Reset(); staging.Reset(); uav.Reset();
+    }
+    void Invalidate() noexcept { pending=false; }
+    void Submit(ID3D11Device* device,ID3D11DeviceContext* context,
+        ID3D11ShaderResourceView* input,UINT width,UINT height) noexcept {
+        pending=false;
+        if(!Initialize(device)) return;
+        const UINT zeros[4]{};
+        context->ClearUnorderedAccessViewUint(uav.Get(),zeros);
+        context->CSSetShader(shader.Get(),nullptr,0);
+        context->CSSetShaderResources(0,1,&input);
+        context->CSSetUnorderedAccessViews(0,1,uav.GetAddressOf(),nullptr);
+        const UINT sx=std::max(1u,width/240), sy=std::max(1u,height/135);
+        context->Dispatch(((width+sx-1)/sx+7)/8,((height+sy-1)/sy+7)/8,1);
+        ID3D11ShaderResourceView* noInput=nullptr;
+        ID3D11UnorderedAccessView* noOutput=nullptr;
+        context->CSSetShaderResources(0,1,&noInput);
+        context->CSSetUnorderedAccessViews(0,1,&noOutput,nullptr);
+        context->CSSetShader(nullptr,nullptr,0);
+        context->CopyResource(staging.Get(),counts.Get());
+        pending=true;
+    }
+    // Called only after the existing compositor fence; never introduces a
+    // second wait or flush. If the result cannot be mapped, skip the sample.
+    bool Read(ID3D11DeviceContext* context,UINT* output,int capacity) noexcept {
+        if(!pending || !output || capacity!=static_cast<int>(words)) return false;
+        pending=false;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if(context->Map(staging.Get(),0,D3D11_MAP_READ,
+            D3D11_MAP_FLAG_DO_NOT_WAIT,&mapped)!=S_OK) return false;
+        std::memcpy(output,mapped.pData,words*sizeof(UINT));
+        context->Unmap(staging.Get(),0);
+        return true;
+    }
+};

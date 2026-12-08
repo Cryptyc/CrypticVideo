@@ -42,6 +42,7 @@
 #include <vector>
 using Microsoft::WRL::ComPtr;
 #include "GpuExportEncoder.h"
+#include "GpuScopes.h"
 
 extern "C" {
 int __cdecl cv_gpu_open_compositor(const wchar_t*, int, int, void**) noexcept;
@@ -783,6 +784,9 @@ class Compositor {
     ComPtr<ID3D11Texture2D> _staging;
     std::vector<std::unique_ptr<Source>> _sources;
     std::array<RenderTexture, 2> _pingpong;
+    GpuScopes _scopes;
+    bool _scopeRequested{};
+    DXGI_FORMAT _scratchFormat=DXGI_FORMAT_B8G8R8A8_UNORM;
     std::array<unsigned,2> _scratchIdle{};
     std::chrono::steady_clock::time_point _lastCapture{};
     uint64_t _textureEvictions{};
@@ -1487,6 +1491,7 @@ public:
         Check(_device->GetDeviceRemovedReason(),"GPU device removed before idle trim");
         const auto before=_textureEvictions;
         DropStaging();
+        _scopes.Reset();
         for(auto& entry:_maskCache) DropMask(entry);
         _maskRasterUnavailable=false;
         for(size_t i=0;i<_pingpong.size();++i) DropScratch(i);
@@ -1521,8 +1526,13 @@ public:
     }
 
     // Returns 0 if frame was written, 1 if hardware source/pool is busy.
+    void RequestScopes(bool enabled) noexcept { _scopeRequested=enabled; }
+    bool ReadScopes(UINT* bins,int capacity) noexcept { return _scopes.Read(_context.Get(),bins,capacity); }
     int Render(const double* times,const LayerConstants* layers,
         int slot,int* convertedCount) {
+        const bool scopeRequested=_scopeRequested;
+        _scopeRequested=false;
+        _scopes.Invalidate();
         _metrics=FrameMetrics{};
         _inputWaitMs=-1;
         if(!_poolHealthy) throw std::runtime_error("GPU compositor is no longer reusable.");
@@ -1595,8 +1605,24 @@ public:
             _metrics.decodeMs=std::chrono::duration<double,std::milli>(
                 std::chrono::steady_clock::now()-decodeStart).count();
             // Allocate only needed scratch targets before GPU timestamps.
-            for(int i=0;i<std::min(count,2);++i)
-                if(!_pingpong[i].texture) InitTarget(_pingpong[i],false);
+            // Preserve fractional values between SDR shader passes. The
+            // final shared texture remains BGRA8 for the Avalonia ABI.
+            UINT formatSupport{};
+            constexpr UINT needed=D3D11_FORMAT_SUPPORT_RENDER_TARGET |
+                D3D11_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_FORMAT_SUPPORT_TEXTURE2D;
+            if(!MemoryPressured() && SUCCEEDED(_device->CheckFormatSupport(
+                DXGI_FORMAT_R16G16B16A16_FLOAT,&formatSupport)) &&
+                (formatSupport&needed)==needed)
+                _scratchFormat=DXGI_FORMAT_R16G16B16A16_FLOAT;
+            else _scratchFormat=DXGI_FORMAT_B8G8R8A8_UNORM;
+            for(int i=0;i<std::min(count,2);++i) {
+                if(_pingpong[i].texture) {
+                    D3D11_TEXTURE2D_DESC desc{};
+                    _pingpong[i].texture->GetDesc(&desc);
+                    if(desc.Format!=_scratchFormat) DropScratch(i);
+                }
+                if(!_pingpong[i].texture) InitTarget(_pingpong[i],false,_scratchFormat);
+            }
             ++_maskClock;
             BeginTiming();
             timing=true;
@@ -1611,7 +1637,7 @@ public:
                 int remaining=count;
                 for(int i=0;i<Count();i++) {
                     if(!active[i])continue;
-                    // Identical HLSL and BGRA8 target format, without a
+                    // Identical HLSL, with a BGRA8 presentation target, without a
                     // redundant final full-frame CopyResource.
                     if(--remaining==0)
                         Draw(*_sources[i],layers[i],_pingpong[current],dest);
@@ -1622,6 +1648,8 @@ public:
                     }
                 }
             }
+            if(scopeRequested && !MemoryPressured())
+                _scopes.Submit(_device.Get(),_context.Get(),dest.view.Get(),_width,_height);
             EndTiming();
             timing=false;
             fenceAttempted=true;
@@ -1666,6 +1694,13 @@ public:
 } // namespace
 
 extern "C" {
+// Optional additive ABI: legacy preview/export clients remain compatible.
+__declspec(dllexport) void __cdecl cv_composite_request_scopes(void* handle,int enabled) noexcept {
+    if(handle) reinterpret_cast<Compositor*>(handle)->RequestScopes(enabled!=0);
+}
+__declspec(dllexport) int __cdecl cv_composite_read_scopes(void* handle,UINT* output,int capacity) noexcept {
+    return handle && reinterpret_cast<Compositor*>(handle)->ReadScopes(output,capacity) ? 0 : 1;
+}
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 12 adds explicit ring successor indices to mask vertices.
     return 14;

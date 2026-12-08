@@ -21,6 +21,8 @@ public partial class MainWindow
     private TextBlock? _professionalMonitorStatus;
     private TextBlock? _professionalScopesNote;
     private bool _professionalGpuScopesSuspended;
+    private bool _nativeScopeSampleAvailable;
+    private ViewerSignalMode _scopeSignalMode;
     private ViewerGuideMode _professionalGuide = ViewerGuideMode.Off;
     private ViewerSignalMode _professionalSignal = ViewerSignalMode.Clean;
     private double _professionalZebraThreshold = .90;
@@ -147,19 +149,24 @@ public partial class MainWindow
     {
         if (_professionalScopesNote is null) return;
         var gpuDisplay = ProfessionalGpuDisplayActive();
-        if (gpuDisplay != _professionalGpuScopesSuspended)
+        if (gpuDisplay != _professionalGpuScopesSuspended || _scopeSignalMode != _professionalSignal)
         {
             // No CPU BGRA frame exists for the native presentation path.
             // Clear old plots rather than presenting stale SDR scopes as
             // if they described the live GPU/HDR monitor.
             _videoScopes?.Reset();
             _lastScopeFrame = -1;
+            _nativeScopeSampleAvailable = false;
         }
         _professionalGpuScopesSuspended = gpuDisplay;
+        _scopeSignalMode = _professionalSignal;
         SetProfessionalText(_professionalScopesNote, gpuDisplay
-            ? "GPU monitor active: software scopes are unavailable for " +
-              "this output (no GPU readback). Zebra/false colour analyse " +
-              "the display-referred GPU signal; not calibrated HDR nits."
+            ? _professionalSignal != ViewerSignalMode.Clean
+                ? "GPU scopes paused while zebra/false colour overlays are active. Select Clean."
+                : _nativeScopeSampleAvailable
+                    ? "GPU-computed Rec.709 SDR scopes · compact bin readback · not HDR nits."
+                    : "Waiting for GPU scope sample (requires rebuilt native DLL; may skip under load)."
+
             : "Analysing composited SDR BGRA8 preview (Rec.709 chroma " +
               "approximation), up to 10×/s. Not HDR mastering scopes.");
     }

@@ -38,6 +38,11 @@ internal sealed class NativeGpuCompositingSurface : Control
     private PixelSize _size;
     private ViewerSignalMode _signalMode = ViewerSignalMode.Clean;
     private float _zebraThreshold = .90f;
+    internal Func<bool>? ScopesRequested { get; set; }
+    internal event Action<ColorScopeSample>? ScopesReady;
+    private long _lastScopeRequestAt;
+    private long _lastScopePlanEpoch = -1;
+    private long _lastScopeStillEpoch = -1;
     private long _monitorEpoch;
     private long _lastSubmittedMonitorEpoch = -1;
     /// <summary>Viewer-only D3D11 shader monitoring, NEVER stored in the
@@ -587,12 +592,28 @@ internal sealed class NativeGpuCompositingSurface : Control
             var nativeStartedAt = Stopwatch.GetTimestamp();
             GpuWorkloadAdmission.Shared.ObserveInteractive(GpuMemoryPressured,
                 preempt: audioDeadline);
+            var scopeMonitorEpoch = _monitorEpoch;
+            var requestScopes = ScopesRequested?.Invoke() == true &&
+                _signalMode == ViewerSignalMode.Clean && !GpuMemoryPressured &&
+                (_lastScopeRequestAt == 0 ||
+                 (!audioDeadline && (_lastScopeStillEpoch != stillEpoch ||
+                    _lastScopePlanEpoch != planEpoch)) ||
+                 Stopwatch.GetElapsedTime(_lastScopeRequestAt) >= TimeSpan.FromMilliseconds(100));
+            if (requestScopes)
+            {
+                _lastScopeRequestAt = Stopwatch.GetTimestamp();
+                _lastScopeStillEpoch = stillEpoch;
+                _lastScopePlanEpoch = planEpoch;
+            }
             var result = await Task.Run(() =>
             {
+                renderer.RequestScopes(requestScopes);
                 var status = renderer.Render(times, parameters, slot,
                     out var activeLayers);
+                var scopes = requestScopes && status == NativeGpuCompositor.FrameStatus.Presented
+                    ? renderer.ReadScopes() : null;
                 return (status, activeLayers, metrics: renderer.ReadMetrics(),
-                    inputWait: renderer.ReadInputWaitMs());
+                    inputWait: renderer.ReadInputWaitMs(), scopes);
             });
             if (generation != _generation || !_ready) return;
             var currentPlan = planEpoch == _planEpoch;
@@ -728,6 +749,9 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _lastPresentedAudioFrame = scheduledFrame;
             FrameSubmitted?.Invoke(timelineTime, result.activeLayers,
                 ++_frames, currentPlan);
+            if (currentPlan && scopeMonitorEpoch == _monitorEpoch &&
+                ScopesRequested?.Invoke() == true && result.scopes is { } sample)
+                ScopesReady?.Invoke(sample);
         }
         catch (Exception ex)
         {

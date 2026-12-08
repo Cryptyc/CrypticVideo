@@ -14,6 +14,15 @@ internal sealed class NativeGpuCompositor : IDisposable
     public const int MaximumSurfaces = 3;
 
     public enum FrameStatus { Presented, Busy }
+    internal void RequestScopes(bool enabled) => _api.RequestScopes(_handle, enabled);
+    internal ColorScopeSample? ReadScopes()
+    {
+        if (!_api.HasScopes) return null;
+        var bins = new int[ColorScopeAnalyzer.NativeWordCount];
+        using var pin = new PinnedArray<int>(bins);
+        return _api.ReadScopes(_handle, pin.Pointer, bins.Length)
+            ? ColorScopeAnalyzer.FromNativeBins(bins) : null;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     internal readonly struct FrameMetrics
@@ -288,6 +297,19 @@ internal sealed class NativeGpuCompositor : IDisposable
         private delegate int ExportFrameDelegate(IntPtr handle, int slot, long index);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int ExportFinishDelegate(IntPtr handle, long count);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void ScopeRequestDelegate(IntPtr handle, int enabled);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int ScopeReadDelegate(IntPtr handle, IntPtr output, int capacity);
+        private readonly ScopeRequestDelegate? _scopeRequest;
+        private readonly ScopeReadDelegate? _scopeRead;
+        public bool HasScopes => _scopeRequest is not null && _scopeRead is not null;
+        public void RequestScopes(IntPtr handle, bool enabled)
+        {
+            if (HasScopes) _scopeRequest!(handle, enabled ? 1 : 0);
+        }
+        public bool ReadScopes(IntPtr handle, IntPtr output, int capacity) =>
+            HasScopes && _scopeRead!(handle, output, capacity) == 0;
         private readonly MetricsDelegate? _metrics;
         private readonly MaskStatsDelegate? _maskStats;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -360,6 +382,12 @@ internal sealed class NativeGpuCompositor : IDisposable
             _count = Get<CountDelegate>("cv_composite_surface_count");
             _error = Get<ErrorDelegate>("cv_composite_error");
             _close = Get<CloseDelegate>("cv_composite_close");
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_request_scopes", out var scopeRequest) &&
+                NativeLibrary.TryGetExport(dll, "cv_composite_read_scopes", out var scopeRead))
+            {
+                _scopeRequest = Marshal.GetDelegateForFunctionPointer<ScopeRequestDelegate>(scopeRequest);
+                _scopeRead = Marshal.GetDelegateForFunctionPointer<ScopeReadDelegate>(scopeRead);
+            }
             if (NativeLibrary.TryGetExport(dll, "cv_composite_export_abi", out var exportAbi) &&
                 Marshal.GetDelegateForFunctionPointer<AbiDelegate>(exportAbi)() == 2 &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_open", out var exportOpen) &&

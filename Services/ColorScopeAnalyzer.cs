@@ -7,11 +7,30 @@ namespace CrypticVideo.Services;
 /// </summary>
 internal sealed record ColorScopeSample(
     int[] Red, int[] Green, int[] Blue, int[] Luma,
-    int[] Waveform, int[] Vectorscope, int SampleCount);
+    int[] Waveform, int[] Vectorscope, int SampleCount,
+    int[]? ParadeRed = null, int[]? ParadeGreen = null, int[]? ParadeBlue = null);
 
 internal static class ColorScopeAnalyzer
 {
     public const int ScopeBins = 96;
+    private const int Cells = ScopeBins * ScopeBins;
+    internal const int NativeWordCount = 1024 + 5 * Cells + 1;
+
+    internal static ColorScopeSample? FromNativeBins(int[] bins)
+    {
+        if (bins.Length != NativeWordCount || bins[^1] <= 0 ||
+            bins[^1] > 130000 || bins.Any(x => x < 0 || x > bins[^1]))
+            return null;
+        var count = bins[^1];
+        int[] Section(int start, int length) => bins.AsSpan(start, length).ToArray();
+        var sections = new[] { Section(0, 256), Section(256, 256),
+            Section(512, 256), Section(768, 256), Section(1024, Cells),
+            Section(1024 + Cells, Cells), Section(1024 + 2 * Cells, Cells),
+            Section(1024 + 3 * Cells, Cells), Section(1024 + 4 * Cells, Cells) };
+        if (sections.Any(x => x.Sum(v => (long)v) != count)) return null;
+        return new ColorScopeSample(sections[0], sections[1], sections[2], sections[3],
+            sections[4], sections[5], count, sections[6], sections[7], sections[8]);
+    }
 
     public static ColorScopeSample Analyze(byte[] bgra, int width, int height)
     {
@@ -25,6 +44,9 @@ internal static class ColorScopeAnalyzer
         var luma = new int[256];
         var waveform = new int[ScopeBins * ScopeBins];
         var vector = new int[ScopeBins * ScopeBins];
+        var paradeR = new int[Cells];
+        var paradeG = new int[Cells];
+        var paradeB = new int[Cells];
         var count = 0;
 
         // Roughly 32k samples at 960x540, <= a few ms on typical CPUs.
@@ -46,6 +68,9 @@ internal static class ColorScopeAnalyzer
             var wy = Math.Clamp(ScopeBins - 1 -
                 yy * ScopeBins / 256, 0, ScopeBins - 1);
             waveform[wy * ScopeBins + wx]++;
+            paradeR[(ScopeBins - 1 - r * ScopeBins / 256) * ScopeBins + wx]++;
+            paradeG[(ScopeBins - 1 - g * ScopeBins / 256) * ScopeBins + wx]++;
+            paradeB[(ScopeBins - 1 - b * ScopeBins / 256) * ScopeBins + wx]++;
 
             // Approximate BT.709 U/V chroma coordinates relative to grey.
             var u = (b - yy) / 1.8556 / 255.0;
@@ -55,6 +80,6 @@ internal static class ColorScopeAnalyzer
             vector[vy * ScopeBins + vx]++;
         }
         return new ColorScopeSample(red, green, blue, luma,
-            waveform, vector, count);
+            waveform, vector, count, paradeR, paradeG, paradeB);
     }
 }
