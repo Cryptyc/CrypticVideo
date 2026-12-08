@@ -100,12 +100,16 @@ Check("professional routing taps, buses, mapping and presets", () =>
     var outputs = AudioRoutingGraph.Append(graph, sequence, raw, "1");
     var text = graph.ToString();
     Expect(AudioRoutingGraph.Active(sequence), "routing not active");
+    Expect(text.Contains("apad=pad_dur=1,atrim=duration=1"), "routed stems are not aligned before inserts");
     Expect(text.Contains("c0=c0|c1=c0") && text.Contains("routePreSend"), "mapping/pre tap missing");
     Expect(text.IndexOf("routePreSend", StringComparison.Ordinal) <
         text.IndexOf("routePost" + track, StringComparison.Ordinal), "pre send after fader");
     Expect(text.Contains("sidechaincompress") && text.Contains("routeDetector" + detector), "explicit detector missing");
     Expect(outputs.Contains("[routeBus1]") && outputs.Contains("[routeBus4]"), "submix not routed");
-    Expect(RealtimeAudioMix.TryCreate(sequence) is null, "managed mixer ignored routing");
+    var clip = new RenderClip("test", "fixture.wav", track, 0, 1, 0, new ClipEffects(), true, true, "",
+        Array.Empty<ClipKeyframe>(), VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+    Expect(RealtimeAudioMix.TryCreate(sequence with { Clips = new[] { clip } })?.Parameters.Routing is not null,
+        "managed mixer did not compile routing");
     Expect(Vst3RealtimePreview.CanStageReference(sequence), "routed reference staging rejected");
     project.AudioTracks[track] = project.AudioTracks[track] with { Routing = route with { PreFader = false } };
     project.MasterAudio = project.MasterAudio with { Buses = new MixerBusBank(

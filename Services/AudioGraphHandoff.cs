@@ -52,6 +52,9 @@ internal sealed class AudioGraphLease
     {
         var hasPlugins = Vst3AudioPreparation.HasEffects(sequence);
         var mix = hasPlugins ? null : RealtimeAudioMix.TryCreate(sequence);
+        if (mix is null && (hasPlugins ? !Vst3RealtimePreview.CanStream(sequence) :
+            !Vst3RealtimePreview.CanStageReference(sequence)))
+            throw new InvalidOperationException("Audio graph exceeds streaming admission.");
         var plugins = hasPlugins ? Vst3LiveControls.TryCreate(sequence) : null;
         var stems = mix?.Stems ?? new[] { sequence };
         var format = mix is null ? new WaveFormat(48000, 16, 2) :

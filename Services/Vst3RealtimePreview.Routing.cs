@@ -32,11 +32,13 @@ internal static partial class Vst3RealtimePreview
         private readonly Queue<byte[]>[] _queues;
         private readonly bool[] _closed;
         private readonly ForkBudget _budget;
+        private readonly CancellationTokenSource _owner;
         private bool _done;
         private Exception? _failure;
-        internal PcmFork(IAsyncEnumerable<byte[]> input, int count, ForkBudget budget, CancellationToken token)
+        internal PcmFork(IAsyncEnumerable<byte[]> input, int count, ForkBudget budget, CancellationTokenSource owner)
         {
-            _source = input.GetAsyncEnumerator(token);
+            _owner = owner;
+            _source = input.GetAsyncEnumerator(owner.Token);
             _queues = Enumerable.Range(0, count).Select(_ => new Queue<byte[]>()).ToArray();
             _closed = new bool[count]; _budget = budget;
         }
@@ -74,7 +76,7 @@ internal static partial class Vst3RealtimePreview
                                     }
                                 }
                             }
-                            catch (Exception ex) { _failure = ex; throw; }
+                            catch (Exception ex) { _failure = ex; _owner.Cancel(); throw; }
                         }
                     }
                     finally { _gate.Release(); }
@@ -139,7 +141,7 @@ internal static partial class Vst3RealtimePreview
         {
             if (count == 0) return Array.Empty<IAsyncEnumerable<byte[]>>();
             if (count == 1) return new[] { source };
-            var fork = new PcmFork(source, count, budget, ct);
+            var fork = new PcmFork(source, count, budget, cancel);
             forks.Add(fork);
             return Enumerable.Range(0, count).Select(i => fork.Read(i, ct)).ToArray();
         }
@@ -201,7 +203,7 @@ internal static partial class Vst3RealtimePreview
                 var strip = new AudioTrackSettings(EqLowDb: bus.EqLowDb, EqMidDb: bus.EqMidDb,
                     EqHighDb: bus.EqHighDb, CompressorEnabled: bus.CompressorEnabled,
                     CompressorThresholdDb: bus.ThresholdDb, CompressorRatio: bus.Ratio);
-                var input = Mix(destinations[id], frames, ct);
+                var input = Mix(destinations[id], frames, ct, cancel);
                 input = Apply(input, AudioMixerFilterBuilder.TrackInserts(strip));
                 if (Active(bus.Vst3Effects))
                     input = Chain(input, Vst3EffectRules.Active(bus.Vst3Effects), clock, frames,
@@ -210,7 +212,7 @@ internal static partial class Vst3RealtimePreview
                 if (meters is not null) input = meters.Observe(id, input, ct);
                 destinations[bus.OutputBusId].Add(input);
             }
-            await foreach (var block in Mix(destinations["Master"], frames, ct)) yield return block;
+            await foreach (var block in Mix(destinations["Master"], frames, ct, cancel)) yield return block;
         }
         finally
         {

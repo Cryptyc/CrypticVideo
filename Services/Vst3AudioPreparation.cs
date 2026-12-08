@@ -84,7 +84,7 @@ internal static class Vst3AudioPreparation
             DuckAttackMs: original.DuckAttackMs,
             DuckReleaseMs: original.DuckReleaseMs);
 
-    private static bool Heard(RenderClip clip, RenderSequence sequence) =>
+    internal static bool Heard(RenderClip clip, RenderSequence sequence) =>
         clip.HasAudio &&
         (clip.IsAudio || string.IsNullOrEmpty(clip.LinkGroupId) ||
          !sequence.Clips.Any(other => other.IsAudio &&
@@ -115,8 +115,13 @@ internal static class Vst3AudioPreparation
         // sources. Their VST3 processing must be prepared before the parent
         // graph, otherwise the parent would silently render their dry audio.
         var clips = new List<RenderClip>(original.Clips.Count + 8);
-        foreach (var clip in original.Clips)
+        foreach (var originalClip in original.Clips)
         {
+            // Freeze linked-audio suppression before replacing track clips with
+            // wet stems. A later render must never resurrect the original embedded
+            // stream because its linked audio companion was bounced away.
+            var clip = originalClip.HasAudio && !Heard(originalClip, original)
+                ? originalClip with { HasAudio = false } : originalClip;
             token.ThrowIfCancellationRequested();
             if (clip.NestedSequence is { } nested && HasEffects(nested))
             {
@@ -166,6 +171,10 @@ internal static class Vst3AudioPreparation
         }
         clips.AddRange(extra);
         source = original with { Clips = clips.ToArray() };
+        // Keep the insert ordering fixed for the entire preparation pass.
+        // Baking the only non-default mapping must not change subsequent
+        // tracks from routed pre-fader inserts to legacy post-fader inserts.
+        var routed = AudioRoutingGraph.ActiveHere(source);
         var strips = (source.AudioTracks ??
             Enumerable.Range(0, source.Tracks?.Count ?? 5)
                 .Select(_ => new AudioTrackSettings()).ToArray()).ToArray();
@@ -176,7 +185,13 @@ internal static class Vst3AudioPreparation
             if (chain.Count == 0) continue;
             var live = source.Clips.Where(c => c.TrackIndex == track &&
                 Heard(c, source)).ToArray();
-            if (live.Length == 0) continue;
+            if (live.Length == 0)
+            {
+                // This inactive chain has no input and must not be discovered
+                // again when the prepared snapshot is handed to another stage.
+                strips[track] = strips[track] with { Vst3Effects = null };
+                continue;
+            }
             progress?.Report(new RenderProgress(0,
                 "Preparing track VST3 effects: " +
                 (source.Tracks is { } tracks && track < tracks.Count
@@ -188,7 +203,7 @@ internal static class Vst3AudioPreparation
             var wet = Temp("track-wet");
             // A routed strip must leave fader, pan and sends for the parent
             // graph. Bake channel mapping and inserts before the native VST.
-            var routing = AudioRoutingGraph.ActiveHere(source);
+            var routing = routed;
             var originalStrip = strips[track];
             var stageStrip = originalStrip with
             {
@@ -203,10 +218,10 @@ internal static class Vst3AudioPreparation
             var busStrips = strips.Select((strip, index) =>
                 index == track ? stageStrip : new AudioTrackSettings()).ToArray();
             var bus = Isolate(source, live,
-                source.DurationSeconds, busStrips);
+                source.DurationSeconds, busStrips) with { AudioAutomationStart = source.AudioAutomationStart };
             await MixToWavAsync(bus, dry, token);
             await Vst3HostClient.ProcessWavAsync(dry, wet, chain,
-                workspace, automationOrigin: 0, source.DurationSeconds, token);
+                workspace, automationOrigin: source.AudioAutomationStart, source.DurationSeconds, token);
             Vst3HostClient.SafeDelete(dry);
             // A baked bus has already applied its own built-in strip controls.
             strips[track] = routing
@@ -231,6 +246,7 @@ internal static class Vst3AudioPreparation
                 AudioTracks = strips.ToArray() };
         }
 
+        source = source with { AudioTracks = strips.ToArray() };
         // Bounce bus inserts in dependency order. The dry branch is consumed
         // by a muted original bus; a neutral synthetic track carries the
         // time-aligned wet signal through its bus fader to the next bus.
@@ -243,7 +259,7 @@ internal static class Vst3AudioPreparation
                 token.ThrowIfCancellationRequested();
                 var settings = bank.Get(id);
                 var chain = Vst3EffectRules.Active(settings.Vst3Effects);
-                if (settings.Mute || chain.Count == 0) continue;
+                if (settings.Mute || chain.Count == 0 || !AudioRoutingGraph.ConnectedBuses(source).Contains(id)) continue;
                 progress?.Report(new RenderProgress(0, "Preparing submix VST3 effects: " + bank.Name(id)));
                 var dry = Temp("submix-dry");
                 var wet = Temp("submix-wet");
@@ -289,7 +305,7 @@ internal static class Vst3AudioPreparation
                     ? mix with { Vst3Effects = null } : NeutralMaster
             }, dry, token);
             await Vst3HostClient.ProcessWavAsync(dry, wet, master,
-                workspace, automationOrigin: 0, source.DurationSeconds, token);
+                workspace, automationOrigin: source.AudioAutomationStart, source.DurationSeconds, token);
             Vst3HostClient.SafeDelete(dry);
             var audioIndex = source.Tracks is { } tracks
                 ? Enumerable.Range(0, tracks.Count)
@@ -308,7 +324,15 @@ internal static class Vst3AudioPreparation
                 MasterAudio = NeutralMaster, PreparedBusTracks = null, OriginalAudioStripCount = null
             };
         }
-        return source;
+        return source with
+        {
+            Clips = source.Clips.Select(c => c with { Vst3Effects = null }).ToArray(),
+            AudioTracks = source.AudioTracks?.Select(s => s with { Vst3Effects = null }).ToArray(),
+            MasterAudio = source.MasterAudio is { } preparedMaster ? preparedMaster with
+            {
+                Vst3Effects = null, Buses = preparedMaster.Buses?.WithoutPlugins()
+            } : null
+        };
     }
 
     private static async Task MixToWavAsync(RenderSequence slice,

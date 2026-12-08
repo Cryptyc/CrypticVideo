@@ -215,7 +215,8 @@ internal static partial class Vst3RealtimePreview
         var clock = sequence.AudioAutomationStart + origin;
         IAsyncEnumerable<byte[]> mixed;
         var routed = AudioRoutingGraph.ActiveHere(sequence);
-        if (!routed && !HasClipOrTrackEffects(sequence) && !CanStageReference(sequence))
+        if (!HasClipOrTrackEffects(sequence) && !CanStageReference(sequence) &&
+            !(master.Buses is { } bank && bank.Ids().Any(id => Active(bank.Get(id).Vst3Effects))))
             mixed = Dry(sequence, origin, end, token);
         else
         {
@@ -305,15 +306,34 @@ internal static partial class Vst3RealtimePreview
         "[target][send]" + AudioMixerFilterBuilder.DuckingFilter(target) +
         "[ducked];[ducked][program]amix=inputs=2:duration=longest:normalize=0[aout]";
 
+    private static async Task<T[]> ReadTogether<T>(IEnumerable<Func<CancellationToken, Task<T>>> operations, CancellationTokenSource cancel)
+    {
+        var tasks = operations.Select(async operation =>
+        {
+            try { return await operation(cancel.Token).ConfigureAwait(false); }
+            catch { cancel.Cancel(); throw; }
+        }).ToArray();
+        try { return await Task.WhenAll(tasks).ConfigureAwait(false); }
+        catch
+        {
+            var failure = tasks.SelectMany(t => t.Exception?.Flatten().InnerExceptions.AsEnumerable() ??
+                Enumerable.Empty<Exception>()).FirstOrDefault(e => e is not OperationCanceledException);
+            if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+            throw;
+        }
+    }
+
     private static async IAsyncEnumerable<byte[]> Pair(IAsyncEnumerable<byte[]> target,
         IAsyncEnumerable<byte[]> detector, long frames, [EnumeratorCancellation] CancellationToken token)
     {
-        await using var left = new Cursor(target, token);
-        await using var right = new Cursor(detector, token);
+        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
+        await using var left = new Cursor(target, cancel.Token);
+        await using var right = new Cursor(detector, cancel.Token);
         while (frames > 0)
         {
             var n = (int)Math.Min(Block, frames);
-            var inputs = await Task.WhenAll(left.ReadAsync(n), right.ReadAsync(n));
+            var inputs = await ReadTogether(new Func<CancellationToken, Task<byte[]>>[]
+                { _ => left.ReadAsync(n), _ => right.ReadAsync(n) }, cancel);
             var block = new byte[n * Bytes * 2];
             for (var i = 0; i < n; i++)
             {
@@ -323,7 +343,11 @@ internal static partial class Vst3RealtimePreview
             yield return block;
             frames -= n;
         }
-        await Task.WhenAll(left.CompleteAsync(), right.CompleteAsync());
+        await ReadTogether(new Func<CancellationToken, Task<bool>>[]
+        {
+            async _ => { await left.CompleteAsync(); return true; },
+            async _ => { await right.CompleteAsync(); return true; }
+        }, cancel);
     }
 
     private static async IAsyncEnumerable<byte[]> Silence(long frames, [EnumeratorCancellation] CancellationToken token)
@@ -460,16 +484,19 @@ internal static partial class Vst3RealtimePreview
     }
 
     private static async IAsyncEnumerable<byte[]> Mix(IReadOnlyList<IAsyncEnumerable<byte[]>> sources,
-        long frames, [EnumeratorCancellation] CancellationToken token)
+        long frames, [EnumeratorCancellation] CancellationToken token, CancellationTokenSource? owner = null)
     {
-        var cursors = sources.Select(s => new Cursor(s, token)).ToArray();
+        using var local = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var cancel = owner ?? local;
+        var cursors = sources.Select(s => new Cursor(s, cancel.Token)).ToArray();
         try
         {
             while (frames > 0)
             {
                 token.ThrowIfCancellationRequested();
                 var n = (int)Math.Min(Block, frames);
-                var inputs = await Task.WhenAll(cursors.Select(c => c.ReadAsync(n)));
+                var inputs = await ReadTogether(cursors.Select(c =>
+                    (Func<CancellationToken, Task<byte[]>>)(_ => c.ReadAsync(n))), cancel);
                 var sum = new byte[n * Bytes];
                 for (var i = 0; i < n * 2; i++)
                 {
@@ -485,10 +512,12 @@ internal static partial class Vst3RealtimePreview
                 yield return sum;
                 frames -= n;
             }
-            await Task.WhenAll(cursors.Select(c => c.CompleteAsync()));
+            await ReadTogether(cursors.Select(c => (Func<CancellationToken, Task<bool>>)(async _ =>
+            { await c.CompleteAsync(); return true; })), cancel);
         }
         finally
         {
+            if (owner is null) cancel.Cancel();
             foreach (var cursor in cursors)
                 await cursor.DisposeAsync();
         }

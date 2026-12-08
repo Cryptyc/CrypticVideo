@@ -16,6 +16,26 @@ internal static class AudioRoutingGraph
     internal static bool Active(RenderSequence sequence) => ActiveHere(sequence) ||
         sequence.Clips.Any(c => c.NestedSequence is { } child && Active(child));
 
+    // Determine actual programme connectivity in source-to-destination order.
+    // Used by offline insert preparation to match streaming: no plug-in
+    // worker is created for a bus which has no audible inputs.
+    internal static HashSet<string> ConnectedBuses(RenderSequence sequence)
+    {
+        var bank = sequence.MasterAudio?.Buses ?? new MixerBusBank();
+        var order = bank.Ordered() ?? throw new InvalidOperationException("Invalid audio bus routing graph.");
+        var connected = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var track in TimelinePreviewGraph.ForAudio(sequence).Clips.Select(c => c.TrackIndex).Distinct())
+        {
+            var route = sequence.AudioTracks is { } strips && track >= 0 && track < strips.Count
+                ? strips[track].Routing ?? new TrackAudioRouting() : new TrackAudioRouting();
+            connected.Add(route.OutputId);
+            foreach (var send in route.Sends()) connected.Add(send.DestinationId);
+        }
+        foreach (var id in order)
+            if (connected.Contains(id) && !bank.Get(id).Mute) connected.Add(bank.Get(id).OutputBusId);
+        return connected;
+    }
+
     internal static string ChannelFilter(MixerChannelMapping mapping) => mapping switch
     {
         MixerChannelMapping.MonoSum => "aformat=channel_layouts=stereo,pan=stereo|c0=0.5*c0+0.5*c1|c1=0.5*c0+0.5*c1",
@@ -105,7 +125,8 @@ internal static class AudioRoutingGraph
         {
             var route = Route(track);
             var pre = $"[routePre{track}]";
-            output.Append(raw + ChannelFilter(route.ChannelMapping) + "," +
+            output.Append(raw + $"apad=pad_dur={seconds},atrim=duration={seconds},asetpts=PTS-STARTPTS," +
+                ChannelFilter(route.ChannelMapping) + "," +
                 AudioMixerFilterBuilder.TrackInserts(Strip(track)) + pre + ";");
             pre = SplitSends(track, pre, true);
             var post = $"[routePost{track}]";
