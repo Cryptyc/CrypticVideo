@@ -29,7 +29,8 @@ internal static class TimelinePreviewGraph
         {
             var available = (int)Math.Min(int.MaxValue,
                 Math.Floor(sequence.VideoHistoryOffset * sequence.FramesPerSecond + 1e-5));
-            var frames = Math.Min(available, TemporalVideoHistory.Frames(origin));
+            var frames = Math.Min(available, TemporalVideoHistory.Frames(origin, sequence.VideoHistoryOffset,
+                sequence.DurationSeconds));
             if (frames > 0)
             {
                 var lead = frames / sequence.FramesPerSecond;
@@ -237,12 +238,13 @@ internal static class TimelinePreviewGraph
             });
         }
 
+        var historyOrigin = sequence.VideoHistoryOrigin ??
+            (TemporalVideoHistory.HasEffects(sequence) ? sequence : null);
         return new RenderSequence(clips, duration, sequence.Settings,
             sequence.AudioTracks, sequence.MasterAudio,
             sequence.AudioAutomationStart + start, sequence.Tracks,
-            sequence.ColourSettings,
-            sequence.VideoHistoryOrigin ?? (TemporalVideoHistory.Frames(sequence) > 0 ? sequence : null),
-            sequence.VideoHistoryOffset + start);
+            sequence.ColourSettings, historyOrigin,
+            historyOrigin is null ? 0 : sequence.VideoHistoryOffset + start);
     }
 
     private static (double In, double Out, double Lead, double? OutAt)
