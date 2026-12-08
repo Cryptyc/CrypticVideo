@@ -308,6 +308,8 @@ public sealed record AudioAutomationPoint(double Time, double Value);
 // Fixed destination slots are stable across track insertion, reorder and rename.
 public enum MixerDestination { Master, Dialogue, Music, Effects, Auxiliary }
 public enum MixerChannelMapping { Stereo, MonoSum, LeftMono, RightMono, Swap }
+public enum MixerSpeakerPosition { FrontStereo, Center, Lfe, SurroundStereo, FrontLeft, FrontRight, SurroundLeft, SurroundRight }
+public enum AudioDeliveryLayout { Stereo, Surround51 }
 
 public sealed record MixerSend(string DestinationId = "Auxiliary",
     double GainDb = -12, bool PreFader = false, bool Enabled = false)
@@ -328,7 +330,8 @@ public sealed record TrackAudioRouting(
     string DetectorTrackId = "",
     string? OutputBusId = null,
     IReadOnlyList<MixerSend>? AdditionalSends = null,
-    string? SendBusId = null)
+    string? SendBusId = null,
+    MixerSpeakerPosition MasterSpeaker = MixerSpeakerPosition.FrontStereo)
 {
     public const int MaxAdditionalSends = 4;
     [System.Text.Json.Serialization.JsonIgnore]
@@ -357,6 +360,7 @@ public sealed record TrackAudioRouting(
     public static bool Valid(TrackAudioRouting? route) => route is null ||
         (Enum.IsDefined(route.Output) && Enum.IsDefined(route.Send) &&
          route.Send != MixerDestination.Master && Enum.IsDefined(route.ChannelMapping) &&
+         Enum.IsDefined(route.MasterSpeaker) &&
          double.IsFinite(route.SendGainDb) && route.SendGainDb is >= -60 and <= 12 &&
          route.DetectorTrackId is { Length: <= 128 } &&
          (route.OutputBusId is null || route.OutputBusId.Length is > 0 and <= 128) &&
@@ -369,7 +373,8 @@ public sealed record MixerBusSettings(
     double GainDb = 0, bool Mute = false,
     double EqLowDb = 0, double EqMidDb = 0, double EqHighDb = 0,
     bool CompressorEnabled = false, double ThresholdDb = -18, double Ratio = 3,
-    string OutputBusId = "Master", IReadOnlyList<Vst3EffectInstance>? Vst3Effects = null)
+    string OutputBusId = "Master", IReadOnlyList<Vst3EffectInstance>? Vst3Effects = null,
+    MixerSpeakerPosition MasterSpeaker = MixerSpeakerPosition.FrontStereo)
 {
     public static bool Valid(MixerBusSettings? bus) => bus is null ||
         (double.IsFinite(bus.GainDb) && bus.GainDb is >= -60 and <= 12 &&
@@ -378,7 +383,7 @@ public sealed record MixerBusSettings(
          double.IsFinite(bus.EqHighDb) && bus.EqHighDb is >= -15 and <= 15 &&
          double.IsFinite(bus.ThresholdDb) && bus.ThresholdDb is >= -48 and <= 0 &&
          double.IsFinite(bus.Ratio) && bus.Ratio is >= 1 and <= 10 &&
-         bus.OutputBusId is { Length: > 0 and <= 128 } && Vst3EffectRules.Valid(bus.Vst3Effects));
+         bus.OutputBusId is { Length: > 0 and <= 128 } && Enum.IsDefined(bus.MasterSpeaker) && Vst3EffectRules.Valid(bus.Vst3Effects));
 }
 
 public sealed record CustomMixerBus(string Id, string Name, MixerBusSettings Settings);

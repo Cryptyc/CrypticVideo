@@ -26,7 +26,7 @@ internal static class NativeGpuExportService
     internal static bool SupportsSettings(RenderSequence sequence, ExportSettings settings,
         bool background)
     {
-        if (background || settings.Format != ProfessionalExportFormat.Mp4 ||
+        if (background || settings.AudioLayout != AudioDeliveryLayout.Stereo || settings.Format != ProfessionalExportFormat.Mp4 ||
             settings.Mode is not (ExportEncoderMode.Automatic or ExportEncoderMode.HardwareOnly) ||
             settings.Codec is not (ExportVideoCodec.H264 or ExportVideoCodec.Hevc) ||
             settings.OutputColour != VideoColourSpace.Rec709 || settings.SdrPreview ||

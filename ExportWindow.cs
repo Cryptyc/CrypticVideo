@@ -21,7 +21,7 @@ internal sealed class ExportWindow : Window
     private readonly RenderSequence _sequence;
     private readonly string _projectName;
     private readonly ComboBox _encoder;
-    private readonly ComboBox _profile, _codec, _mode, _audioBitrate;
+    private readonly ComboBox _profile, _codec, _mode, _audioBitrate, _audioLayout;
     private readonly ComboBox _outputColour;
     private readonly TextBlock _outputColourHint;
     private readonly TextBlock _profileDescription;
@@ -192,6 +192,11 @@ internal sealed class ExportWindow : Window
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
         body.Children.Add(Field("Audio quality", _audioBitrate));
+        _audioLayout = new ComboBox { ItemsSource = new[] { "Stereo", "5.1 surround (FL FR FC LFE BL BR)" },
+            SelectedIndex = 0, HorizontalAlignment = HorizontalAlignment.Stretch };
+        body.Children.Add(Field("Audio channel layout", _audioLayout));
+        body.Children.Add(new TextBlock { Text = "5.1 uses the master-speaker assignment on each direct track or submix output. Stereo monitoring is unchanged.",
+            TextWrapping = TextWrapping.Wrap, FontSize = 10 });
 
         // Export uses the same master-bus snapshot as preview. Make the
         // selected loudness setting visible before a long encode begins.
@@ -553,7 +558,8 @@ internal sealed class ExportWindow : Window
             mode == ExportEncoderMode.Manual ? encoder!.Name : "auto",
             resolution.Width, resolution.Height, bitrate.Value,
             AudioBitrateKbps(), OutputCodec(), mode,
-            OutputColour: OutputColour());
+            OutputColour: OutputColour(), AudioLayout: _audioLayout.SelectedIndex == 1
+                ? AudioDeliveryLayout.Surround51 : AudioDeliveryLayout.Stereo);
 
         try
         {
@@ -567,6 +573,7 @@ internal sealed class ExportWindow : Window
             _outputColour.IsEnabled = false;
             _mode.IsEnabled = false;
             _audioBitrate.IsEnabled = false;
+            _audioLayout.IsEnabled = false;
             _resolution.IsEnabled = false;
             _quality.IsEnabled = false;
             _bitrate.IsEnabled = false;
@@ -650,6 +657,7 @@ internal sealed class ExportWindow : Window
                 _outputColour.IsEnabled = true;
                 _mode.IsEnabled = true;
                 _audioBitrate.IsEnabled = true;
+                _audioLayout.IsEnabled = true;
                 _resolution.IsEnabled = true;
                 _quality.IsEnabled = true;
                 _bitrate.IsEnabled = true;

@@ -25,6 +25,24 @@ internal static class AudioRoutingGraph
         _ => "aformat=channel_layouts=stereo"
     };
 
+    // 5.1 uses FFmpeg's FL FR FC LFE BL BR order. Mono destinations
+    // sum at unity for identical stereo channels; no synthesized LFE.
+    internal static string SpeakerFilter(MixerSpeakerPosition speaker)
+    {
+        var (fl, fr, fc, lfe, bl, br) = speaker switch
+        {
+            MixerSpeakerPosition.Center => ("0*c0","0*c0","0.5*c0+0.5*c1","0*c0","0*c0","0*c0"),
+            MixerSpeakerPosition.Lfe => ("0*c0","0*c0","0*c0","0.5*c0+0.5*c1","0*c0","0*c0"),
+            MixerSpeakerPosition.SurroundStereo => ("0*c0","0*c0","0*c0","0*c0","c0","c1"),
+            MixerSpeakerPosition.FrontLeft => ("0.5*c0+0.5*c1","0*c0","0*c0","0*c0","0*c0","0*c0"),
+            MixerSpeakerPosition.FrontRight => ("0*c0","0.5*c0+0.5*c1","0*c0","0*c0","0*c0","0*c0"),
+            MixerSpeakerPosition.SurroundLeft => ("0*c0","0*c0","0*c0","0*c0","0.5*c0+0.5*c1","0*c0"),
+            MixerSpeakerPosition.SurroundRight => ("0*c0","0*c0","0*c0","0*c0","0*c0","0.5*c0+0.5*c1"),
+            _ => ("c0","c1","0*c0","0*c0","0*c0","0*c0")
+        };
+        return $"pan=5.1|FL={fl}|FR={fr}|FC={fc}|LFE={lfe}|BL={bl}|BR={br}";
+    }
+
     private static string Gain(double db) =>
         "volume=" + ClipEffectFilterBuilder.Number(Math.Pow(10, db / 20));
 
@@ -42,7 +60,7 @@ internal static class AudioRoutingGraph
     }
 
     internal static List<string> Append(StringBuilder output, RenderSequence sequence,
-        IReadOnlyDictionary<int, string> rawTracks, string seconds)
+        IReadOnlyDictionary<int, string> rawTracks, string seconds, bool surround = false)
     {
         AudioTrackSettings Strip(int i) => sequence.AudioTracks is { } strips &&
             i >= 0 && i < strips.Count ? strips[i] : new();
@@ -51,6 +69,19 @@ internal static class AudioRoutingGraph
         var order = bank.Ordered() ?? throw new InvalidOperationException("Invalid audio bus routing graph.");
         var destinations = bank.Ids().Prepend("Master").ToDictionary(d => d, _ => new List<string>());
         var programme = new Dictionary<int, string>();
+        var tap = new List<string>();
+        var tapping = sequence.RoutingTap is not null || sequence.RoutingTrackTap.HasValue;
+        bool wetTap = sequence.RoutingTap is { } tapId && sequence.RoutingTapPostFader &&
+            sequence.PreparedBusTracks?.ContainsKey(tapId) == true;
+        void Deliver(string destination, string signal, MixerSpeakerPosition speaker, string label)
+        {
+            if (surround && !tapping && destination == "Master")
+            {
+                output.Append(signal + SpeakerFilter(speaker) + label + ";");
+                signal = label;
+            }
+            destinations[destination].Add(signal);
+        }
         string SplitSends(int track, string signal, bool pre)
         {
             var sends = Route(track).Sends().Where(s => s.PreFader == pre).ToArray();
@@ -105,11 +136,14 @@ internal static class AudioRoutingGraph
         foreach (var (track, original) in programme)
         {
             var route = Route(track);
-            destinations[route.OutputId].Add(SplitSends(track, original, false));
+            var signal = SplitSends(track, original, false);
+            if (sequence.RoutingTrackTap == track ||
+                wetTap && sequence.PreparedBusTracks![sequence.RoutingTap!] == track)
+                tap.Add(signal);
+            else Deliver(route.OutputId, signal, route.MasterSpeaker, $"[routeSpeakerTrack{track}]");
         }
 
         var master = destinations["Master"];
-        var tap = new List<string>();
         var busIds = bank.Ids().ToArray();
         foreach (var destination in order)
         {
@@ -132,18 +166,19 @@ internal static class AudioRoutingGraph
             var label = $"[routeBus{index}]";
             // An offline VST insert tap is before the bus fader. The wet
             // replacement is injected downstream, not fed back into this bus.
-            if (sequence.RoutingTap == destination)
+            if (sequence.RoutingTap == destination && !wetTap)
             {
-                output.Append(AudioMixerFilterBuilder.TrackInserts(strip) + label + ";");
+                output.Append((sequence.RoutingTapPostFader ? AudioMixerFilterBuilder.TrackFilters(strip) :
+                    AudioMixerFilterBuilder.TrackInserts(strip)) + label + ";");
                 tap.Add(label);
             }
             else
             {
                 output.Append(AudioMixerFilterBuilder.TrackFilters(strip) + label + ";");
-                destinations[bus.OutputBusId].Add(label);
+                Deliver(bus.OutputBusId, label, bus.MasterSpeaker, $"[routeSpeakerBus{index}]");
             }
         }
-        if (sequence.RoutingTap is null) return master;
+        if (!tapping) return master;
         foreach (var input in master) output.Append(input + "anullsink;");
         return tap;
     }

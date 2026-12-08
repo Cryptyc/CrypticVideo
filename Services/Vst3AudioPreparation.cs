@@ -249,7 +249,7 @@ internal static class Vst3AudioPreparation
                 var wet = Temp("submix-wet");
                 await MixToWavAsync(source with
                 {
-                    RoutingTap = id,
+                    RoutingTap = id, RoutingTapPostFader = false, RoutingTrackTap = null,
                     MasterAudio = NeutralMaster with { Buses = bank }
                 }, dry, token);
                 await Vst3HostClient.ProcessWavAsync(dry, wet, chain, workspace,
@@ -258,13 +258,17 @@ internal static class Vst3AudioPreparation
                 var index = strips.Length;
                 var solo = strips.Any(s => s.Solo);
                 strips = strips.Append(new AudioTrackSettings(Solo: solo, GainDb: settings.GainDb,
-                    Routing: new TrackAudioRouting(OutputBusId: settings.OutputBusId))).ToArray();
+                    Routing: new TrackAudioRouting(OutputBusId: settings.OutputBusId, MasterSpeaker: settings.MasterSpeaker))).ToArray();
                 bank = bank.Set(id, settings with { Mute = true, Vst3Effects = null });
+                var wetTracks = (source.PreparedBusTracks ?? new Dictionary<string, int>())
+                    .ToDictionary(pair => pair.Key, pair => pair.Value);
+                wetTracks[id] = index;
                 source = source with
                 {
                     Clips = source.Clips.Append(Stem(wet, index, 0, source.DurationSeconds)).ToArray(),
                     AudioTracks = strips,
                     OriginalAudioStripCount = source.OriginalAudioStripCount ?? index,
+                    PreparedBusTracks = wetTracks,
                     MasterAudio = source.MasterAudio! with { Buses = bank }
                 };
             }
@@ -301,7 +305,7 @@ internal static class Vst3AudioPreparation
             {
                 Clips = rendered,
                 AudioTracks = strips.Select(_ => new AudioTrackSettings()).ToArray(),
-                MasterAudio = NeutralMaster
+                MasterAudio = NeutralMaster, PreparedBusTracks = null, OriginalAudioStripCount = null
             };
         }
         return source;

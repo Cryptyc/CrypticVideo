@@ -208,6 +208,9 @@ internal sealed class MixerControls
                 (s, v) => EditSend(s, send => send with { PreFader = v })));
             panel.Children.Add(new Expander { Header = "Aux send " + (slot + 2), Content = sendPanel });
         }
+        panel.Children.Add(Choice("5.1 master speaker", Enum.GetValues<MixerSpeakerPosition>,
+            s => s.ToString(), () => Route(track).MasterSpeaker,
+            s => SetRoute(track, r => r with { MasterSpeaker = s })));
         panel.Children.Add(Choice("Channel mapping", Enum.GetValues<MixerChannelMapping>,
             d => d.ToString(), () => Route(track).ChannelMapping,
             d => SetRoute(track, r => r with { ChannelMapping = d })));
@@ -250,6 +253,9 @@ internal sealed class MixerControls
                 (Bank.Set(destination(), Bank.Get(destination()) with { OutputBusId = id }).Ordered() is not null))
             .ToArray(), id => Bank.Name(id), () => Bank.Get(destination()).OutputBusId,
             id => _host.ChangeMasterMix(master => Edit(master, b => b with { OutputBusId = id }))));
+        panel.Children.Add(Choice("5.1 master speaker", Enum.GetValues<MixerSpeakerPosition>,
+            s => s.ToString(), () => Bank.Get(destination()).MasterSpeaker,
+            s => _host.ChangeMasterMix(master => Edit(master, b => b with { MasterSpeaker = s }))));
         panel.Children.Add(MeterRow("L", out var leftMeter, out var leftValue));
         panel.Children.Add(MeterRow("R", out var rightMeter, out var rightValue));
         _busMeters.Add(peaks =>
@@ -284,7 +290,7 @@ internal sealed class MixerControls
             (m, v) => Edit(m, b => b with { Ratio = v })));
         var reset = new Button { Content = "Reset bus", FontSize = 11 };
         reset.Click += (_, _) => _host.ChangeMasterMix(m => Edit(m,
-            old => new MixerBusSettings(OutputBusId: old.OutputBusId, Vst3Effects: old.Vst3Effects)));
+            old => new MixerBusSettings(OutputBusId: old.OutputBusId, Vst3Effects: old.Vst3Effects, MasterSpeaker: old.MasterSpeaker)));
         panel.Children.Add(reset);
         return panel;
     }
