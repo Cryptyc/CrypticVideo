@@ -8,6 +8,11 @@ internal static class Program
     [STAThread]
     public static void Main(string[] args)
     {
+        if (NativeExportWorker.IsMode(args))
+        {
+            Environment.ExitCode = NativeExportWorker.Run();
+            return;
+        }
         AppDomain.CurrentDomain.UnhandledException += (_, eventArgs) =>
         {
             DiagnosticsLog.Write("Unhandled application exception",
