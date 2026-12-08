@@ -70,10 +70,23 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
 
     /// <summary>Start a finite helper after application-wide admission.
     /// Never use for latency-critical audio or interactive preview.</summary>
-    internal static async Task<ChildProcess> StartScheduledAsync(ProcessStartInfo info,
+    internal static Task<ChildProcess> StartScheduledAsync(ProcessStartInfo info,
         string description, CancellationToken token, GlobalResourceManager.Priority priority,
         int cpu = 1, int disk = 1, bool drainErrors = true, int errorLimit = ErrorTailChars,
-        GlobalResourceManager? manager = null, TimeSpan? executionLimit = null)
+        GlobalResourceManager? manager = null, TimeSpan? executionLimit = null) =>
+        StartScheduledCoreAsync(info, null, description, token, priority, cpu, disk,
+            drainErrors, errorLimit, manager, executionLimit);
+
+    internal static Task<ChildProcess> StartScheduledTrackedAsync(Func<Process> factory,
+        string description, CancellationToken token, GlobalResourceManager.Priority priority,
+        int cpu = 1, int disk = 1, bool drainErrors = true, TimeSpan? executionLimit = null) =>
+        StartScheduledCoreAsync(null, factory, description, token, priority, cpu, disk,
+            drainErrors, ErrorTailChars, null, executionLimit);
+
+    private static async Task<ChildProcess> StartScheduledCoreAsync(ProcessStartInfo? info,
+        Func<Process>? factory, string description, CancellationToken token,
+        GlobalResourceManager.Priority priority, int cpu, int disk, bool drainErrors,
+        int errorLimit, GlobalResourceManager? manager, TimeSpan? executionLimit)
     {
         var lease = await (manager ?? GlobalResourceManager.Shared).AcquireAsync(priority, cpu, disk, token, description)
             .ConfigureAwait(false);
@@ -87,8 +100,12 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
             var timeout = executionLimit ?? (priority == GlobalResourceManager.Priority.Visible
                 ? TimeSpan.FromMinutes(5) : TimeSpan.FromHours(24));
             execution.CancelAfter(timeout);
-            process = StartUntracked(info, description);
-            Track(process);
+            if (factory is null)
+            {
+                process = StartUntracked(info!, description);
+                Track(process);
+            }
+            else process = factory();
             child = new ChildProcess(process, execution.Token, drainErrors, errorLimit);
             child._resourceLease = lease;
             child._execution = execution;

@@ -320,7 +320,9 @@ internal static class TimelineRenderService
         info.ArgumentList.Add("-hide_banner");
         info.ArgumentList.Add("-encoders");
 
-        using var child = ChildProcess.Start(info, "FFmpeg encoder discovery", cancellationToken);
+        await using var child = await ChildProcess.StartScheduledAsync(info, "FFmpeg encoder discovery", cancellationToken,
+            GlobalResourceManager.Priority.Visible, executionLimit: TimeSpan.FromSeconds(30));
+        cancellationToken = child.ExecutionToken;
         var process = child.Process;
         var stdout = process.StandardOutput.ReadToEndAsync(cancellationToken);
         var stderr = child.Errors;
