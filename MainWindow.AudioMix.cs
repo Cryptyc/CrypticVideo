@@ -27,6 +27,7 @@ public partial class MainWindow
     private void SyncAudioMixerControls()
     {
         _inspector?.AudioMixer.Sync();
+        _inspector?.Vst3Plugins.SyncBusScopes();
         _audioWorkspaceMix?.Sync();
     }
 
@@ -35,6 +36,12 @@ public partial class MainWindow
         if (_updatingEffects || !_project.TrackExists(track)) return;
         var before = _project.AudioTracks[track];
         var after = edit(before);
+        if (!(_project.MasterAudio.Buses ?? new MixerBusBank()).Accepts(after.Routing))
+        {
+            SetStatus("Invalid mixer destination.");
+            SynchronizeMixerPanels();
+            return;
+        }
 
         // Once a lane is automated, its knots replace the static gain/pan
         // at render time. A normal console fader movement should still be
@@ -92,6 +99,13 @@ public partial class MainWindow
         var before = _project.MasterAudio;
         var after = edit(before);
         if (after == before) return;
+        if (!MixerBusBank.Valid(after.Buses) || _project.AudioTracks.Any(s =>
+            !(after.Buses ?? new MixerBusBank()).Accepts(s.Routing)))
+        {
+            SetStatus("Routing rejected: missing bus or feedback loop.");
+            SynchronizeMixerPanels();
+            return;
+        }
         BeginEffectEdit();
         _project.MasterAudio = after;
         MarkLiveTimelineDirty();

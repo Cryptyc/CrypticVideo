@@ -64,6 +64,11 @@ public partial class MainWindow
             bus.Children.Add(WorkspaceMix.BusPanel(destination));
             channels.Children.Add(bus);
         }
+        channels.Children.Add(new StackPanel { Width = 230, Children =
+        {
+            new TextBlock { Text = "CUSTOM BUSES", FontWeight = FontWeight.SemiBold },
+            WorkspaceMix.CustomBusPanel()
+        }});
         channels.Children.Add(BuildAudioMasterStrip());
         stack.Children.Add(new ScrollViewer
         {

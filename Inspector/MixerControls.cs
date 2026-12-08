@@ -17,13 +17,17 @@ internal sealed class MixerControls
 {
     private readonly IClipEditHost _host;
     private readonly List<Action> _sync = new();
+    private bool _localSync;
 
     public MixerControls(IClipEditHost host) => _host = host;
 
     /// <summary>Copy the mix into every control built here. Call while the host is syncing.</summary>
     public void Sync()
     {
-        foreach (var sync in _sync) sync();
+        var previous = _localSync;
+        _localSync = true;
+        try { foreach (var sync in _sync) sync(); }
+        finally { _localSync = previous; }
     }
 
     // Undo can shrink the track list before the panels are rebuilt for it:
@@ -38,7 +42,7 @@ internal sealed class MixerControls
         var toggle = new CheckBox { Content = label, FontSize = 11 };
         toggle.IsCheckedChanged += (_, _) =>
         {
-            if (_host.IsSyncing) return;
+            if (_localSync || _host.IsSyncing) return;
             _host.ChangeTrackMix(track, s => write(s, toggle.IsChecked == true));
         };
         _sync.Add(() =>
@@ -55,7 +59,7 @@ internal sealed class MixerControls
         var toggle = new CheckBox { Content = label, FontSize = 11 };
         toggle.IsCheckedChanged += (_, _) =>
         {
-            if (_host.IsSyncing) return;
+            if (_localSync || _host.IsSyncing) return;
             _host.ChangeMasterMix(s => write(s, toggle.IsChecked == true));
         };
         _sync.Add(() => toggle.IsChecked = read(_host.Project.MasterAudio));
@@ -107,7 +111,7 @@ internal sealed class MixerControls
         slider.ValueChanged += (_, _) =>
         {
             valueText.Text = Format();
-            if (!_host.IsSyncing) write(slider.Value);
+            if (!_localSync && !_host.IsSyncing) write(slider.Value);
         };
         _sync.Add(() =>
         {
@@ -137,7 +141,7 @@ internal sealed class MixerControls
         bool syncing = false;
         box.SelectionChanged += (_, _) =>
         {
-            if (syncing || _host.IsSyncing || box.SelectedIndex < 0 ||
+            if (syncing || _localSync || _host.IsSyncing || box.SelectedIndex < 0 ||
                 box.SelectedIndex >= current.Length) return;
             write(current[box.SelectedIndex]);
         };
@@ -169,9 +173,9 @@ internal sealed class MixerControls
     public Control RoutingPanel(int track, bool compact = false)
     {
         var panel = new StackPanel { Spacing = 5 };
-        panel.Children.Add(Choice("Output", Enum.GetValues<MixerDestination>,
-            d => d.ToString(), () => Route(track).Output,
-            d => SetRoute(track, r => r with { Output = d })));
+        panel.Children.Add(Choice("Output", () => Bank.Ids().Prepend("Master").ToArray(),
+            id => Bank.Name(id), () => Route(track).OutputId,
+            id => SetRoute(track, r => r with { OutputBusId = id })));
         panel.Children.Add(TrackSwitch(track, "Aux send", s => s.Routing?.SendEnabled == true,
             (s, v) => s with { Routing = (s.Routing ?? new()) with { SendEnabled = v } }));
         if (compact) return panel;
@@ -184,6 +188,24 @@ internal sealed class MixerControls
             (s, v) => s with { Routing = (s.Routing ?? new()) with { SendGainDb = v } }));
         panel.Children.Add(TrackSwitch(track, "Pre-fader send", s => s.Routing?.PreFader == true,
             (s, v) => s with { Routing = (s.Routing ?? new()) with { PreFader = v } }));
+        for (var i = 0; i < TrackAudioRouting.MaxAdditionalSends; i++)
+        {
+            var slot = i;
+            var sendPanel = new StackPanel { Spacing = 4 };
+            AudioTrackSettings EditSend(AudioTrackSettings s, Func<MixerSend, MixerSend> edit) =>
+                s with { Routing = (s.Routing ?? new()).SetAdditional(slot, edit) };
+            sendPanel.Children.Add(TrackSwitch(track, "Enable", s => s.Routing?.Additional(slot).Enabled == true,
+                (s, v) => EditSend(s, send => send with { Enabled = v })));
+            sendPanel.Children.Add(Choice("Destination", () => Bank.Ids().ToArray(),
+                id => Bank.Name(id), () => Route(track).Additional(slot).DestinationId,
+                id => SetRoute(track, route => route.SetAdditional(slot, send => send with { DestinationId = id }))));
+            sendPanel.Children.Add(TrackSlider(track, "Send gain", -60, 12, "dB",
+                s => s.Routing?.Additional(slot).GainDb ?? -12,
+                (s, v) => EditSend(s, send => send with { GainDb = v })));
+            sendPanel.Children.Add(TrackSwitch(track, "Pre-fader", s => s.Routing?.Additional(slot).PreFader == true,
+                (s, v) => EditSend(s, send => send with { PreFader = v })));
+            panel.Children.Add(new Expander { Header = "Aux send " + (slot + 2), Content = sendPanel });
+        }
         panel.Children.Add(Choice("Channel mapping", Enum.GetValues<MixerChannelMapping>,
             d => d.ToString(), () => Route(track).ChannelMapping,
             d => SetRoute(track, r => r with { ChannelMapping = d })));
@@ -206,16 +228,26 @@ internal sealed class MixerControls
         return panel;
     }
 
-    public Control BusPanel(MixerDestination destination, bool compact = false)
+    private MixerBusBank Bank => _host.Project.MasterAudio.Buses ?? new();
+
+    public Control BusPanel(MixerDestination destination, bool compact = false) =>
+        BusPanel(() => destination.ToString(), compact);
+
+    private Control BusPanel(Func<string> destination, bool compact = false)
     {
         var panel = new StackPanel { Spacing = 6 };
         MixerBusSettings Bus(MasterAudioSettings master) =>
-            (master.Buses ?? new()).Get(destination);
+            (master.Buses ?? new()).Get(destination());
         MasterAudioSettings Edit(MasterAudioSettings master,
             Func<MixerBusSettings, MixerBusSettings> change) => master with
         {
-            Buses = (master.Buses ?? new()).Set(destination, change(Bus(master)))
+            Buses = (master.Buses ?? new()).Set(destination(), change(Bus(master)))
         };
+        panel.Children.Add(Choice("Bus output", () => Bank.Ids().Prepend("Master")
+            .Where(id => id != destination() &&
+                (Bank.Set(destination(), Bank.Get(destination()) with { OutputBusId = id }).Ordered() is not null))
+            .ToArray(), id => Bank.Name(id), () => Bank.Get(destination()).OutputBusId,
+            id => _host.ChangeMasterMix(master => Edit(master, b => b with { OutputBusId = id }))));
         panel.Children.Add(MasterSwitch("Mute bus", m => Bus(m).Mute,
             (m, v) => Edit(m, b => b with { Mute = v })));
         panel.Children.Add(MasterSlider("Bus gain", -60, 12, "dB", m => Bus(m).GainDb,
@@ -234,9 +266,94 @@ internal sealed class MixerControls
         panel.Children.Add(MasterSlider("Ratio", 1, 10, ":1", m => Bus(m).Ratio,
             (m, v) => Edit(m, b => b with { Ratio = v })));
         var reset = new Button { Content = "Reset bus", FontSize = 11 };
-        reset.Click += (_, _) => _host.ChangeMasterMix(m => Edit(m, _ => new()));
+        reset.Click += (_, _) => _host.ChangeMasterMix(m => Edit(m,
+            old => new MixerBusSettings(OutputBusId: old.OutputBusId, Vst3Effects: old.Vst3Effects)));
         panel.Children.Add(reset);
         return panel;
+    }
+
+    public Control CustomBusPanel()
+    {
+        var root = new StackPanel { Spacing = 6 };
+        var selected = "";
+        string Selected() => Bank.Custom?.Any(b => b.Id == selected) == true ? selected :
+            Bank.Custom?.FirstOrDefault()?.Id ?? "";
+        var name = new TextBox { Watermark = "Bus name", MaxLength = 80 };
+        var details = new StackPanel { Spacing = 6 };
+        var choice = Choice("User-defined bus", () => (Bank.Custom ?? Array.Empty<CustomMixerBus>())
+            .Select(b => b.Id).ToArray(), id => Bank.Name(id), Selected,
+            id => { selected = id; Sync(); });
+        root.Children.Add(choice);
+        var add = new Button { Content = "Add bus" };
+        add.Click += (_, _) =>
+        {
+            var id = Guid.NewGuid().ToString("N");
+            if ((Bank.Custom?.Count ?? 0) >= MixerBusBank.MaxCustomBuses) return;
+            selected = id;
+            _host.ChangeMasterMix(master =>
+            {
+                var bank = master.Buses ?? new();
+                return master with { Buses = bank with
+                {
+                    Custom = (bank.Custom ?? Array.Empty<CustomMixerBus>())
+                        .Append(new CustomMixerBus(id, "Submix " + ((bank.Custom?.Count ?? 0) + 1), new())).ToArray()
+                }};
+            });
+        };
+        root.Children.Add(add);
+        details.Children.Add(name);
+        var rename = new Button { Content = "Rename bus" };
+        rename.Click += (_, _) =>
+        {
+            var id = Selected();
+            var value = name.Text?.Trim();
+            if (id.Length == 0 || string.IsNullOrWhiteSpace(value)) return;
+            _host.ChangeMasterMix(master =>
+            {
+                var bank = master.Buses ?? new();
+                return master with { Buses = bank with
+                {
+                    Custom = (bank.Custom ?? Array.Empty<CustomMixerBus>())
+                        .Select(b => b.Id == id ? b with { Name = value } : b).ToArray()
+                }};
+            });
+        };
+        details.Children.Add(rename);
+        details.Children.Add(BusPanel(Selected));
+        var remove = new Button { Content = "Remove unused bus" };
+        remove.Click += (_, _) =>
+        {
+            var id = Selected();
+            if (id.Length == 0) return;
+            if ((Bank.Get(id).Vst3Effects?.Count ?? 0) > 0 ||
+                Bank.Ids().Any(other => other != id && Bank.Get(other).OutputBusId == id) ||
+                _host.Project.AudioTracks.Any(strip => strip.Routing is { } route &&
+                    (route.OutputId == id || route.AdditionalSends?.Any(s => s.DestinationId == id) == true)))
+            {
+                _host.SetStatus("Remove the bus's inserts and reassign all routes/sends before deleting it.");
+                return;
+            }
+            _host.ChangeMasterMix(master =>
+            {
+                var bank = master.Buses ?? new();
+                return master with { Buses = bank with
+                {
+                    Custom = (bank.Custom ?? Array.Empty<CustomMixerBus>()).Where(b => b.Id != id).ToArray()
+                }};
+            });
+        };
+        details.Children.Add(remove);
+        root.Children.Add(details);
+        _sync.Add(() =>
+        {
+            var id = Selected();
+            details.IsVisible = id.Length != 0;
+            add.IsEnabled = (Bank.Custom?.Count ?? 0) < MixerBusBank.MaxCustomBuses;
+            // Don't discard an in-progress rename during unrelated mixer edits.
+            if (!name.IsFocused) name.Text = id.Length == 0 ? "" : Bank.Name(id);
+        });
+        Sync();
+        return root;
     }
 
     /// <summary>A labelled peak meter row: channel name, bar (0–60 dB) and peak readout.</summary>

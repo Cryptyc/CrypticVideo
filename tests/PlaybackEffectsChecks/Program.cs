@@ -129,6 +129,44 @@ Check("professional routing taps, buses, mapping and presets", () =>
         "legacy default routed unexpectedly");
 });
 
+Check("multiple sends and custom bus DAG with VST3 inserts", () =>
+{
+    const string busId = "mix-id";
+    var bank = new MixerBusBank(Dialogue: new MixerBusSettings(OutputBusId: busId),
+        Custom: new[] { new CustomMixerBus(busId, "Programme", new()) });
+    Expect(MixerBusBank.Valid(bank), "valid custom routing rejected");
+    Expect(Array.IndexOf(bank.Ordered()!, "Dialogue") < Array.IndexOf(bank.Ordered()!, busId), "wrong bus order");
+    Expect(!MixerBusBank.Valid(bank.Set(busId, new MixerBusSettings(OutputBusId: "Dialogue"))), "cycle accepted");
+    Expect(!MixerBusBank.Valid(bank.Set(busId, new MixerBusSettings(OutputBusId: "missing"))), "missing output accepted");
+    var route = new TrackAudioRouting(Output: MixerDestination.Dialogue, SendEnabled: true, PreFader: true,
+        AdditionalSends: new[] { new MixerSend(busId, -6, true, true), new MixerSend("Music", -9, false, true) });
+    Expect(bank.Accepts(route) && route.Sends().Count() == 3, "multi-send routing rejected");
+    Expect(!bank.Accepts(route with { OutputBusId = "missing" }), "dangling track accepted");
+    var project = new EditorProject();
+    var track = project.Tracks.Count - 1;
+    project.AudioTracks[track] = new AudioTrackSettings(Routing: route);
+    project.MasterAudio = new MasterAudioSettings(Buses: bank);
+    var seq = new RenderSequence(Array.Empty<RenderClip>(), 1, SequenceSettings.Default,
+        project.AudioTracks, project.MasterAudio, Tracks: project.Tracks);
+    var graph = new System.Text.StringBuilder();
+    var raw = new Dictionary<int,string> { [track] = "[input]" };
+    AudioRoutingGraph.Append(graph, seq, raw, "1");
+    var text = graph.ToString();
+    Expect(text.Contains("asplit=3") && text.Contains("routePostSend"), "independent taps missing");
+    graph.Clear();
+    var tap = AudioRoutingGraph.Append(graph, seq with { RoutingTap = busId }, raw, "1");
+    Expect(tap.SequenceEqual(new[] { "[routeBus5]" }) && graph.ToString().Contains("anullsink"),
+        "insert tap did not isolate selected bus");
+    var plugin = new Vst3EffectInstance("test", "test.vst3", new string('A', 32), "Test");
+    project.MasterAudio = project.MasterAudio with { Buses = bank.Set(busId,
+        new MixerBusSettings(Vst3Effects: new[] { plugin })) };
+    seq = seq with { MasterAudio = project.MasterAudio };
+    Expect(Vst3AudioPreparation.HasEffects(seq) && !Vst3RealtimePreview.CanStream(seq), "bus insert silently omitted");
+    var preset = MixerConfiguration.Capture(project);
+    Expect(preset.Master.Buses!.Get(busId).Vst3Effects is null, "static preset leaked plug-in state");
+    Expect(preset.Resolve(project).Master.Buses!.Get(busId).Vst3Effects!.Count == 1, "preset lost existing insert");
+});
+
 Check("expanded video effects use persisted ordered stack and bounded filter graphs", () =>
 {
     ExpandedVideoEffectsChecks.Run();

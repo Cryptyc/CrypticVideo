@@ -30,6 +30,8 @@ internal sealed class Vst3PluginPanel : UserControl
         _parameters = new(StringComparer.Ordinal);
     private string? _expandedId;
     private bool _syncing;
+    private string[] _busScopes = Array.Empty<string>();
+    private string[] _busScopeNames = Array.Empty<string>();
 
     public Vst3PluginPanel(IClipEditHost host)
     {
@@ -38,7 +40,7 @@ internal sealed class Vst3PluginPanel : UserControl
         root.Children.Add(EditorTheme.SectionLabel("VST3 AUDIO EFFECTS"));
         root.Children.Add(EditorTheme.Help(
             "Third-party stereo plug-ins run only in an isolated worker. " +
-            "Clip → track → master signal order; enabled chains are prepared " +
+            "Clip → track → submix → master signal order; enabled chains are prepared " +
             "for identical playback/export results. Instruments are not supported."));
         _scope = new ComboBox
         {
@@ -97,9 +99,33 @@ internal sealed class Vst3PluginPanel : UserControl
         Sync(host.SelectedClip);
     }
 
-    private int Scope => Math.Clamp(_scope.SelectedIndex, 0, 2);
+    private int Scope => Math.Max(0, _scope.SelectedIndex);
+    private string? BusScope => Scope >= 3 && Scope - 3 < _busScopes.Length ? _busScopes[Scope - 3] : null;
+
+    internal void SyncBusScopes()
+    {
+        var bank = _host.Project.MasterAudio.Buses ?? new MixerBusBank();
+        var ids = bank.Ids().ToArray();
+        var names = ids.Select(id => bank.Name(id) + " • submix").ToArray();
+        if (_busScopes.SequenceEqual(ids) && _busScopeNames.SequenceEqual(names)) return;
+        var oldScope = Scope;
+        var oldBus = BusScope;
+        var previous = _syncing;
+        _syncing = true;
+        try
+        {
+            _busScopes = ids;
+            _busScopeNames = names;
+            _scope.ItemsSource = new[] { "Selected clip", "Selected clip's track", "Master bus" }
+                .Concat(names).ToArray();
+            var index = oldBus is null ? -1 : Array.IndexOf(ids, oldBus);
+            _scope.SelectedIndex = oldScope < 3 ? oldScope : index >= 0 ? index + 3 : 2;
+        }
+        finally { _syncing = previous; }
+        if (!previous) Sync(_host.SelectedClip);
+    }
     private int Track => _host.SelectedClip?.TrackIndex ?? 0;
-    private bool Editable => Scope == 2 ||
+    private bool Editable => Scope >= 2 ||
         _host.SelectedClip is { } clip &&
         Track < _host.Project.LockedTracks.Length &&
         !_host.Project.LockedTracks[Track];
@@ -111,8 +137,9 @@ internal sealed class Vst3PluginPanel : UserControl
             ? _host.Project.AudioTracks[Track].Vst3Effects ??
                 Array.Empty<Vst3EffectInstance>()
             : Array.Empty<Vst3EffectInstance>(),
-        _ => _host.Project.MasterAudio.Vst3Effects ??
-            Array.Empty<Vst3EffectInstance>()
+        2 => _host.Project.MasterAudio.Vst3Effects ?? Array.Empty<Vst3EffectInstance>(),
+        _ => BusScope is { } id ? (_host.Project.MasterAudio.Buses ?? new MixerBusBank())
+            .Get(id).Vst3Effects ?? Array.Empty<Vst3EffectInstance>() : Array.Empty<Vst3EffectInstance>()
     };
 
     public void Sync(TimelineClip? clip)
@@ -120,6 +147,7 @@ internal sealed class Vst3PluginPanel : UserControl
         _syncing = true;
         try
         {
+            SyncBusScopes();
             _hint.Text = Vst3HostClient.Available
                 ? "Worker ready • 48kHz stereo • sandboxed process. " +
                   "The plugin's saved project state is never automatically deleted."
@@ -132,7 +160,7 @@ internal sealed class Vst3PluginPanel : UserControl
             if (items.Count == 0)
                 _chainRows.Children.Add(EditorTheme.Help(
                     "No VST3 effects on this " + (Scope == 0 ? "clip" :
-                        Scope == 1 ? "track" : "master bus") + "."));
+                        Scope == 1 ? "track" : Scope == 2 ? "master bus" : "submix bus") + "."));
             for (var i = 0; i < items.Count; i++)
                 _chainRows.Children.Add(BuildRow(items[i], i, items.Count));
         }
@@ -221,9 +249,15 @@ internal sealed class Vst3PluginPanel : UserControl
         else if (Scope == 1)
             _host.ChangeTrackMix(Track, strip =>
                 strip with { Vst3Effects = list.ToArray() });
-        else
+        else if (Scope == 2)
+            _host.ChangeMasterMix(master => master with { Vst3Effects = list.ToArray() });
+        else if (BusScope is { } id)
             _host.ChangeMasterMix(master =>
-                master with { Vst3Effects = list.ToArray() });
+            {
+                var bank = master.Buses ?? new MixerBusBank();
+                if (!bank.Contains(id)) return master;
+                return master with { Buses = bank.Set(id, bank.Get(id) with { Vst3Effects = list.ToArray() }) };
+            });
         Sync(_host.SelectedClip);
     }
 

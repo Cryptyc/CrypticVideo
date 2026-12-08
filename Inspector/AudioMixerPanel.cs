@@ -45,6 +45,8 @@ internal sealed class AudioMixerPanel : UserControl
         foreach (var destination in Enum.GetValues<MixerDestination>().Where(d => d != MixerDestination.Master))
             body.Children.Add(new Expander { Header = destination + " • Submix", Content = _controls.BusPanel(destination) });
 
+        body.Children.Add(new Expander { Header = "User-defined buses", Content = _controls.CustomBusPanel() });
+
         var master = new StackPanel { Spacing = 9, Margin = new Thickness(6, 8) };
         master.Children.Add(_controls.MasterSlider("Master gain", -24, 12, "dB",
             s => s.GainDb, (s, v) => s with { GainDb = v }));
