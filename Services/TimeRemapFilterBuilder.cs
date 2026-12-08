@@ -16,8 +16,26 @@ internal static class TimeRemapFilterBuilder
 {
     private static string N(double v) => v.ToString("0.######", CultureInfo.InvariantCulture);
 
+    private static bool StableClock(RenderClip clip) =>
+        clip.StableVideoClock && !clip.IsAudio && !clip.IsStillImage &&
+        !clip.IsAdjustmentLayer && !clip.TimeRemap.Enabled;
+
+    private static bool StableLeafClock(RenderClip clip) =>
+        StableClock(clip) && clip.NestedSequence is null;
+
+    private static string Precise(double value) =>
+        value.ToString("0.###############", CultureInfo.InvariantCulture);
+
     public static (double Seek, double Length) InputSpan(RenderClip clip, double fps)
     {
+        if (StableLeafClock(clip))
+        {
+            // Whole-second input seek keeps the decoded timestamp lattice
+            // intact across demuxer timebases. Bounded lead and tail give
+            // the fps filter its neighbouring source samples.
+            var stableSeek = Math.Max(0, Math.Floor(clip.SourceIn) - 1);
+            return (stableSeek, clip.SourceIn - stableSeek + clip.Duration + 1);
+        }
         if (clip.IsStillImage || !clip.TimeRemap.Enabled)
             return (clip.SourceIn, clip.Duration);
         var (min, max) = clip.TimeRemap.SourceRange(clip.SourceIn, clip.Duration);
@@ -35,6 +53,22 @@ internal static class TimeRemapFilterBuilder
         // decimal value is only used for frame-length arithmetic.
         var rate = frameRate.Ffmpeg;
         var fpsValue = Math.Max(1, frameRate.Value);
+        if (StableClock(clip))
+        {
+            // Nested inputs are already decoded by a child graph. Their
+            // SourceIn is relative to the child's retained padded window.
+            // The generated trim=start prefix also tells the nested label
+            // rewriter not to inject a second SourceIn trim.
+            var stableSeek = clip.NestedSequence is null ? InputSpan(clip, fpsValue).Seek : 0;
+            var origin = clip.SourceIn - clip.SoftwareEffectTimeOffset;
+            // Do not reset to the first decoded frame: that would shift
+            // the 24->30 (or VFR->CFR) sampling phase on every window.
+            // Round the offset on a common microsecond timebase before fps.
+            return $"trim=start={Precise(Math.Max(0, origin - stableSeek))},settb=AVTB," +
+                $"setpts=PTS+round(({Precise(stableSeek - origin)})/TB)," +
+                $"fps={rate}:start_time={Precise(clip.SoftwareEffectTimeOffset)}," +
+                $"trim=duration={duration},setpts=PTS-STARTPTS,";
+        }
         if (!clip.TimeRemap.Enabled)
             return $"trim=duration={duration},setpts=PTS-STARTPTS,fps={rate},";
         var timeMap = clip.TimeRemap;
@@ -129,6 +163,11 @@ internal static class TimeRemapFilterBuilder
 
     public static string Audio(RenderClip clip, double fps)
     {
+        if (StableLeafClock(clip))
+        {
+            var (stableSeek, _) = InputSpan(clip, fps);
+            return $"atrim=start={Precise(clip.SourceIn - stableSeek)}:duration={N(clip.Duration)},asetpts=PTS-STARTPTS,";
+        }
         if (!clip.TimeRemap.Enabled)
             return $"atrim=duration={N(clip.Duration)},asetpts=PTS-STARTPTS,";
         var map = clip.TimeRemap;

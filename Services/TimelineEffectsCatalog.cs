@@ -42,9 +42,12 @@ internal sealed record TimelineEffectDefinition(
             return false;
         return Kind switch
         {
-            TimelineEffectKind.VideoStyle or TimelineEffectKind.ColourLook or
-                TimelineEffectKind.VideoAdjustment =>
+            TimelineEffectKind.VideoStyle or TimelineEffectKind.ColourLook =>
                 !clip.IsAudio && clip.Title is null,
+            TimelineEffectKind.VideoAdjustment =>
+                !clip.IsAudio && (clip.Title is null ||
+                    (StackEffectKind)Value == StackEffectKind.DropShadow) &&
+                (!clip.IsAdjustmentLayer || (StackEffectKind)Value != StackEffectKind.DropShadow),
             TimelineEffectKind.VideoRoto =>
                 !clip.IsAudio && clip.Masks.Count < ClipMask.MaxPerClip,
             TimelineEffectKind.VideoKey =>
@@ -248,6 +251,65 @@ internal static class TimelineEffectsCatalog
             new("adjust.vibrance", "Vibrance", "VIDEO ADJUSTMENTS",
                 "Adjust selective colour intensity", TimelineEffectKind.VideoAdjustment,
                 (int)StackEffectKind.Vibrance),
+
+            new("video.directional-motion-blur", "Directional Motion Blur", "BLUR & FOCUS",
+                "Simulate directional motion with adjustable angle and spatial blur length.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.DirectionalMotionBlur),
+            new("video.glow", "Soft Glow / Bloom", "LIGHT & LENS",
+                "Screen a softened image over the original for luminous bloom.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.Glow),
+            new("video.film-grain", "Film Grain (Static)", "TEXTURE & DETAIL",
+                "Fixed-seed spatial grain, stable when scrubbing.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.FilmGrain),
+            new("video.chromatic-aberration", "Chromatic Aberration", "LIGHT & LENS",
+                "Separate red and blue channels horizontally.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.ChromaticAberration),
+            new("video.radial-blur", "Radial Zoom Blur", "BLUR & FOCUS",
+                "Sample toward the image centre to simulate zoom motion.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.RadialBlur),
+            new("video.vignette", "Vignette", "LIGHT & LENS",
+                "Darken the edges toward the corners.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.Vignette),
+            new("video.lens-distortion", "Lens Distortion", "LIGHT & LENS",
+                "Apply barrel or pincushion distortion around the centre.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.LensDistortion),
+            new("video.noise-reduction", "Spatial Noise Reduction", "TEXTURE & DETAIL",
+                "Median filtering reduces isolated pixel noise without temporal history.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.NoiseReduction),
+            new("video.pixelation", "Mosaic / Pixelation", "STYLISE & DISTORT",
+                "Average neighbouring pixels into square blocks.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.Pixelation),
+            new("video.edge-detection", "Edge Detection", "STYLISE & DISTORT",
+                "Extract colour-channel edges using a Sobel operator.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.EdgeDetection),
+            new("video.displacement", "Wave Displacement", "STYLISE & DISTORT",
+                "Displace the image horizontally in a sinusoidal wave.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.Displacement),
+            new("video.tilt-shift", "Tilt-Shift", "BLUR & FOCUS",
+                "Keep the middle horizontal band sharp and blur toward the edges.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.TiltShift),
+            new("video.halation", "Red Halation", "LIGHT & LENS",
+                "Diffuse the red channel for a warm, film-inspired halo.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.Halation),
+            new("video.adaptive-sharpen", "Contrast-Adaptive Sharpen", "TEXTURE & DETAIL",
+                "Sharpen edges adaptively rather than using a fixed unsharp mask.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.AdaptiveSharpen),
+
+            new("video.lens-flare", "Lens Flare", "LIGHT & LENS",
+                "Add a controllable warm optical flare and ghost highlights.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.LensFlare),
+            new("video.drop-shadow", "Drop Shadow", "LIGHT & LENS",
+                "Cast a soft black shadow from existing transparent pixels (before clip transforms).", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.DropShadow),
+            new("video.animated-film-grain", "Film Grain (Animated)", "TEXTURE & DETAIL",
+                "Deterministic time-varying grain, using clip-local time rather than decoder state.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.AnimatedFilmGrain),
+            new("video.motion-trails", "Motion Trails", "BLUR & FOCUS",
+                "Blend the current image with four recent frames; bounded seek pre-roll.", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.MotionTrails),
+            new("video.temporal-shutter-blur", "Temporal Shutter Blur", "BLUR & FOCUS",
+                "Average three adjacent frames for a simulated long shutter (not optical flow).", TimelineEffectKind.VideoAdjustment,
+                (int)StackEffectKind.TemporalShutterBlur),
 
             new("transition.dissolve.in", "Dissolve In", "VIDEO TRANSITIONS",
                 "0.75-second fade into a clip", TimelineEffectKind.VideoFadeIn),

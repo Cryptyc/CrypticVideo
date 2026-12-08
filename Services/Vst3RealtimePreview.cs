@@ -338,7 +338,7 @@ internal static class Vst3RealtimePreview
             await foreach (var silent in Silence(total, token)) yield return silent;
             yield break;
         }
-        var visible = TimelinePreviewGraph.Slice(isolated, origin, end - origin).Clips.Single();
+        var visible = TimelinePreviewGraph.Slice(isolated, origin, end - origin, videoClock: false).Clips.Single();
         var child = clip.NestedSequence!;
         var start = Math.Round((clip.SourceIn + Math.Max(0, origin - clip.Start)) *
             child.FramesPerSecond) / child.FramesPerSecond;
@@ -488,7 +488,7 @@ internal static class Vst3RealtimePreview
         {
             token.ThrowIfCancellationRequested();
             var window = TimelinePreviewGraph.Slice(sequence, position,
-                RealtimeAudioMix.WindowSeconds(sequence, position, end));
+                RealtimeAudioMix.WindowSeconds(sequence, position, end), videoClock: false);
             var next = Math.Min(end, position + window.DurationSeconds);
             var frames = Samples(next) - Samples(position);
             if (frames <= 0) throw new InvalidDataException("Empty streaming audio window.");

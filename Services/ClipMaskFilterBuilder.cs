@@ -13,7 +13,7 @@ internal static class ClipMaskFilterBuilder
 {
     private static string N(double value) => value.ToString("0.########", CultureInfo.InvariantCulture);
 
-    public static string Video(IEnumerable<ClipMask>? masks, double localStart = 0)
+    public static string Video(IEnumerable<ClipMask>? masks, double localStart = 0, int bitDepth = 8)
     {
         var active = (masks ?? Array.Empty<ClipMask>()).Where(m => m.Enabled).ToArray();
         if (active.Length == 0) return "";
@@ -25,16 +25,24 @@ internal static class ClipMaskFilterBuilder
             opacity = "max(" + opacity + "," + ShapeAlpha(mask, clock) + ")";
         // 'alpha(X,Y)' samples existing transparency; 'a(X,Y)' is not a geq function.
         // gbrap is required so geq can preserve RGB channels and change alpha.
-        var result = ",format=gbrap,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*(" +
-            opacity + ")',format=rgba";
+        var hdr = bitDepth == 10;
+        // In HDR keep the native BT.2020 YUV code values exactly; alpha
+        // is full resolution in yuva444p10le. No 8-bit RGB detour.
+        var result = (hdr
+            ? ",format=yuva444p10le,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)'"
+            : ",format=gbrap,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)'") +
+            ":a='alpha(X,Y)*(" + opacity + ")'" +
+            (hdr ? ":interpolation=nearest" : ",format=rgba");
         // Feather only the resulting alpha plane. The subject's RGB remains
         // sharp, including colour-graded and independently keyed pixels.
         var polygonFeather = active.Where(mask =>
             mask.Shape == ClipMaskShape.Polygon).Select(mask => mask.Feather)
             .DefaultIfEmpty(0).Max();
         if (polygonFeather > 0)
-            result += ",format=yuva444p,boxblur=lr=0:lp=0:cr=0:cp=0:ar=" +
-                "min(20\\,ceil(w*" + N(polygonFeather) + ")):ap=1,format=rgba";
+            result += (hdr ? ",format=yuva444p10le" : ",format=yuva444p") +
+                ",boxblur=lr=0:lp=0:cr=0:cp=0:ar=" +
+                "min(20\\,ceil(w*" + N(polygonFeather) + ")):ap=1" +
+                (hdr ? "" : ",format=rgba");
         return result;
     }
 

@@ -101,6 +101,7 @@ internal static class ProfessionalRenderService
         CancellationToken token, bool background)
     {
         using var profiling = RendererProfiler.Measure("Professional export wall");
+        sequence = TemporalVideoHistory.PrepareClock(sequence);
         TimelineRenderService.ValidateSettings(sequence, settings);
         var encoder = Encoder(settings);
         await RequireEncoderAsync(encoder, token);

@@ -6,7 +6,27 @@ public enum StackEffectKind
     Grayscale, Sepia, Blur, Sharpen,
     Exposure, Contrast, Saturation, Gamma, Vibrance,
     ColourLook,
-    AudioGain, AudioBass, AudioTreble, AudioHighPass, AudioLowPass
+    AudioGain, AudioBass, AudioTreble, AudioHighPass, AudioLowPass,
+    // Append only: existing project enum values are part of the persistence contract.
+    DirectionalMotionBlur,
+    Glow,
+    FilmGrain,
+    ChromaticAberration,
+    RadialBlur,
+    Vignette,
+    LensDistortion,
+    NoiseReduction,
+    Pixelation,
+    EdgeDetection,
+    Displacement,
+    TiltShift,
+    Halation,
+    AdaptiveSharpen,
+    LensFlare,
+    DropShadow,
+    AnimatedFilmGrain,
+    MotionTrails,
+    TemporalShutterBlur
 }
 
 /// <summary>
@@ -24,7 +44,9 @@ public sealed record StackEffect(
     // Group metadata is persisted with each effect, so snapshot undo/redo,
     // clip duplicate/split and project save/reopen preserve group structure.
     string GroupId = "", string GroupName = "",
-    bool? GroupEnabledBeforeBypass = null);
+    bool? GroupEnabledBeforeBypass = null,
+    // Optional immutable per-kind controls; null preserves older project defaults.
+    double? Parameter1 = null, double? Parameter2 = null);
 
 /// <summary>Single source for slider limits, initial settings and validation.</summary>
 internal static class StackEffectRules
@@ -53,6 +75,25 @@ internal static class StackEffectRules
         StackEffectKind.AudioTreble => "Treble",
         StackEffectKind.AudioHighPass => "High-pass",
         StackEffectKind.AudioLowPass => "Low-pass",
+        StackEffectKind.DirectionalMotionBlur => "Directional Motion Blur",
+        StackEffectKind.Glow => "Soft Glow / Bloom",
+        StackEffectKind.FilmGrain => "Film Grain (Static)",
+        StackEffectKind.ChromaticAberration => "Chromatic Aberration",
+        StackEffectKind.RadialBlur => "Radial Zoom Blur",
+        StackEffectKind.Vignette => "Vignette",
+        StackEffectKind.LensDistortion => "Lens Distortion",
+        StackEffectKind.NoiseReduction => "Spatial Noise Reduction",
+        StackEffectKind.Pixelation => "Mosaic / Pixelation",
+        StackEffectKind.EdgeDetection => "Edge Detection",
+        StackEffectKind.Displacement => "Wave Displacement",
+        StackEffectKind.TiltShift => "Tilt-Shift",
+        StackEffectKind.Halation => "Red Halation",
+        StackEffectKind.AdaptiveSharpen => "Contrast-Adaptive Sharpen",
+        StackEffectKind.LensFlare => "Lens Flare",
+        StackEffectKind.DropShadow => "Drop Shadow",
+        StackEffectKind.AnimatedFilmGrain => "Film Grain (Animated)",
+        StackEffectKind.MotionTrails => "Motion Trails",
+        StackEffectKind.TemporalShutterBlur => "Temporal Shutter Blur",
         _ => "Unknown"
     };
 
@@ -74,8 +115,71 @@ internal static class StackEffectRules
         StackEffectKind.AudioTreble => (-12, 12, 3, "dB"),
         StackEffectKind.AudioHighPass => (20, 5000, 140, "Hz"),
         StackEffectKind.AudioLowPass => (200, 20000, 9000, "Hz"),
+        StackEffectKind.DirectionalMotionBlur => (0, 20, 5, "px"),
+        StackEffectKind.Glow => (0, 1, 0.35, "strength"),
+        StackEffectKind.FilmGrain => (0, 40, 12, "strength"),
+        StackEffectKind.ChromaticAberration => (0, 24, 3, "px"),
+        StackEffectKind.RadialBlur => (0, 0.35, 0.12, "×"),
+        StackEffectKind.Vignette => (0, 1, 0.5, "strength"),
+        StackEffectKind.LensDistortion => (-0.5, 0.5, 0.15, "×"),
+        StackEffectKind.NoiseReduction => (0, 4, 1, "px"),
+        StackEffectKind.Pixelation => (0, 64, 12, "px"),
+        StackEffectKind.EdgeDetection => (0, 2, 1, "strength"),
+        StackEffectKind.Displacement => (0, 48, 12, "px"),
+        StackEffectKind.TiltShift => (0, 1, 0.65, "strength"),
+        StackEffectKind.Halation => (0, 1, 0.25, "strength"),
+        StackEffectKind.AdaptiveSharpen => (0, 1, 0.5, "strength"),
+        StackEffectKind.LensFlare => (0, 1, 0.45, "strength"),
+        StackEffectKind.DropShadow => (0, 1, 0.65, "opacity"),
+        StackEffectKind.AnimatedFilmGrain => (0, 40, 12, "strength"),
+        StackEffectKind.MotionTrails => (0, 1, 0.55, "strength"),
+        StackEffectKind.TemporalShutterBlur => (0, 1, 0.7, "strength"),
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
+
+    // Only whitelisted parameters may appear in a persisted effect. Static
+    // detail controls complement the existing keyframeable primary amount.
+    public static (string Label, double Min, double Max, double Default, string Unit)?
+        Parameter(StackEffectKind kind, int slot) => (kind, slot) switch
+    {
+        (StackEffectKind.DirectionalMotionBlur or StackEffectKind.ChromaticAberration, 1) =>
+            ("Angle", -180, 180, 0, "°"),
+        (StackEffectKind.Glow or StackEffectKind.Halation, 1) =>
+            ("Diffusion radius", 1, 32, 8, "px"),
+        (StackEffectKind.RadialBlur or StackEffectKind.Vignette or StackEffectKind.LensFlare, 1) =>
+            ("Centre X", 0, 1, .5, "×"),
+        (StackEffectKind.RadialBlur or StackEffectKind.Vignette, 2) =>
+            ("Centre Y", 0, 1, .5, "×"),
+        (StackEffectKind.LensFlare, 2) => ("Centre Y", 0, 1, .35, "×"),
+        (StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain, 1) =>
+            ("Grain size", 1, 6, 1, "px"),
+        (StackEffectKind.AnimatedFilmGrain, 2) => ("Grain rate", 1, 60, 24, "Hz"),
+        (StackEffectKind.LensDistortion, 1) => ("Secondary curvature", -.25, .25, 0, "×"),
+        (StackEffectKind.Displacement, 1) => ("Wave cycles", .5, 8, 1, "×"),
+        (StackEffectKind.Displacement, 2) => ("Wave phase", -180, 180, 0, "°"),
+        (StackEffectKind.TiltShift, 1) => ("Focus centre", 0, 1, .5, "×"),
+        (StackEffectKind.TiltShift, 2) => ("Focus width", .05, .8, .2, "×"),
+        (StackEffectKind.DropShadow, 1) => ("Distance", 0, 48, 12, "px"),
+        (StackEffectKind.DropShadow, 2) => ("Angle", -180, 180, 45, "°"),
+        _ => null
+    };
+
+    public static double ParameterValue(StackEffect effect, int slot) =>
+        (slot == 1 ? effect.Parameter1 : effect.Parameter2) ??
+        Parameter(effect.Kind, slot)?.Default ??
+        throw new ArgumentOutOfRangeException(nameof(slot));
+
+    private static bool ValidParameter(StackEffectKind kind, int slot, double? value) =>
+        !value.HasValue || (Parameter(kind, slot) is { } range &&
+            double.IsFinite(value.Value) && value.Value >= range.Min && value.Value <= range.Max);
+
+    public static bool IsTemporal(StackEffectKind kind) =>
+        kind is StackEffectKind.MotionTrails or StackEffectKind.TemporalShutterBlur;
+
+    // Source effects are explicitly static; history belongs to timeline clips.
+    public static bool CanApplyToSource(StackEffectKind kind) =>
+        kind != StackEffectKind.ColourLook && kind != StackEffectKind.AnimatedFilmGrain &&
+        !IsTemporal(kind);
 
     public static StackEffect Create(StackEffectKind kind, ColorGrade? grade = null)
     {
@@ -90,7 +194,9 @@ internal static class StackEffectRules
         if (effect is null || !Enum.IsDefined(effect.Kind) ||
             string.IsNullOrWhiteSpace(effect.Id) || effect.Id.Length > 64 ||
             IsAudio(effect.Kind) != isAudio ||
-            !double.IsFinite(effect.Amount))
+            !double.IsFinite(effect.Amount) ||
+            !ValidParameter(effect.Kind, 1, effect.Parameter1) ||
+            !ValidParameter(effect.Kind, 2, effect.Parameter2))
             return false;
         if (effect.GroupId is null || effect.GroupName is null ||
             effect.GroupId.Length > 64 || effect.GroupName.Length > 48 ||

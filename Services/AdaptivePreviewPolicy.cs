@@ -67,10 +67,27 @@ internal static class AdaptivePreviewPolicy
     internal static int CompositionLayers(RenderSequence sequence) =>
         Math.Max(0, sequence.Clips.Count(c => !c.IsAudio));
 
+    private static int VideoEffectCost(IEnumerable<StackEffect>? effects) =>
+        (effects ?? Array.Empty<StackEffect>()).Where(e => e.Enabled &&
+            !StackEffectRules.IsAudio(e.Kind)).Sum(e => e.Kind switch
+        {
+            // Expensive per-pixel expressions, multi-pass and history
+            // filters are weighted for preview resolution/window policy.
+            StackEffectKind.DropShadow => 5,
+            StackEffectKind.MotionTrails or StackEffectKind.TemporalShutterBlur => 4,
+            StackEffectKind.DirectionalMotionBlur or StackEffectKind.RadialBlur or
+                StackEffectKind.Glow or StackEffectKind.Halation or
+                StackEffectKind.TiltShift or StackEffectKind.FilmGrain or
+                StackEffectKind.AnimatedFilmGrain or StackEffectKind.NoiseReduction => 3,
+            StackEffectKind.LensFlare or StackEffectKind.ChromaticAberration or
+                StackEffectKind.Displacement or StackEffectKind.LensDistortion => 2,
+            _ => 1
+        });
+
     internal static int EffectiveVideoEffects(RenderClip clip) =>
         (clip.SourceCorrection is { IsNeutral: false } ? 1 : 0) +
-        (clip.SourceEffects?.Count(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) ?? 0) +
-        ((clip.SoftwareEffectStack ?? clip.Effects.EffectStack)?.Count(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) ?? 0);
+        VideoEffectCost(clip.SourceEffects) +
+        VideoEffectCost(clip.SoftwareEffectStack ?? clip.Effects.EffectStack);
 
     internal static int EffectiveVideoEffects(RenderSequence sequence) => sequence.Clips.Where(c => !c.IsAudio)
         .Sum(c => EffectiveVideoEffects(c) + (c.NestedSequence is { } child ? EffectiveVideoEffects(child) : 0));

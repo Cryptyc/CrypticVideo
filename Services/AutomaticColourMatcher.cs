@@ -48,7 +48,11 @@ internal static class AutomaticColourMatcher
         EffectPreset: clip.EffectPreset,
         Grade: clip.Grade,
         EffectStack: clip.EffectStack
-            .Where(e => !StackEffectRules.IsAudio(e.Kind))
+            // Colour statistics intentionally exclude temporal effects and
+            // time-varying noise: isolated source samples have no history.
+            .Where(e => !StackEffectRules.IsAudio(e.Kind) &&
+                !StackEffectRules.IsTemporal(e.Kind) &&
+                e.Kind != StackEffectKind.AnimatedFilmGrain)
             .Select(e => e with
             {
                 Amount = StackEffectAutomation.Evaluate(e, localTime),

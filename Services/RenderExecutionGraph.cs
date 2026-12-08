@@ -62,11 +62,11 @@ internal sealed record RenderOutputOperation(
 /// uses the owning sequence's rational FPS and absolute automation origin.</summary>
 internal sealed record RenderNodeContext(SequenceSettings Settings,
     double DurationSeconds, double AudioAutomationStart,
-    ColourManagementSettings? ColourSettings)
+    ColourManagementSettings? ColourSettings, int VideoPrerollFrames = 0)
 {
     public static RenderNodeContext From(RenderSequence sequence) =>
         new(sequence.Settings, sequence.DurationSeconds,
-            sequence.AudioAutomationStart, sequence.ColourSettings);
+            sequence.AudioAutomationStart, sequence.ColourSettings, sequence.VideoPrerollFrames);
 }
 
 internal sealed record RenderGraphNode(string Id, RenderStage Stage,
@@ -258,6 +258,7 @@ internal static class RenderExecutionGraphBuilder
             throw new ArgumentException("Render graph has invalid output dimensions or timing.");
 
         using var timing = RendererProfiler.Measure("Typed execution graph build");
+        if (request.IncludeVideo) sequence = TemporalVideoHistory.PrepareClock(sequence);
         if (previous?.Request != request) previous = null;
         if (previous is not null)
             sequence = RenderSnapshotReuse.Share(previous.Snapshot, sequence);

@@ -380,7 +380,8 @@ internal static class FfmpegMediaService
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
             var effectMaskFilter = ClipMaskFilterBuilder.Video(effectsMasks,
                 animation?.LocalStart ?? 0);
-            var stackFilters = StackEffectFilterBuilder.Video(current.EffectStack);
+            var stackFilters = StackEffectFilterBuilder.Video(current.EffectStack,
+                timeOffset: animation?.LocalStart ?? 0);
             var colourFilters = ClipEffectFilterBuilder.ColourGrade(current.Grade);
             var rotationAnimated = ClipEffectFilterBuilder.Animated(frames, ClipKeyframeProperty.Rotation);
             var zoomAnimated = ClipEffectFilterBuilder.Animated(frames, ClipKeyframeProperty.Zoom);

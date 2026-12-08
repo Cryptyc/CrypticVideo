@@ -14,7 +14,7 @@ internal static class AdjustmentLayerFilterBuilder
 {
     private static string N(double n) => ClipEffectFilterBuilder.Number(n);
 
-    public static string Build(RenderClip clip, int layer, double trackOpacity)
+    public static string Build(RenderClip clip, int layer, double trackOpacity, int bitDepth = 8, double pixelScale = 1)
     {
         if (!clip.IsAdjustmentLayer || clip.IsAudio || clip.NestedSequence is not null ||
             clip.SourcePath.Length != 0 || clip.HasAudio)
@@ -26,7 +26,7 @@ internal static class AdjustmentLayerFilterBuilder
         var chain = ClipEffectFilterBuilder.Preset(clip.Effects.EffectPreset) +
             ClipEffectFilterBuilder.ColourGrade(clip.Effects.Grade) +
             StackEffectFilterBuilder.Video(clip.SoftwareEffectStack ?? clip.Effects.EffectStack,
-                layer, clip.SoftwareEffectTimeOffset);
+                layer, clip.SoftwareEffectTimeOffset, bitDepth: bitDepth, pixelScale: pixelScale);
         // Avoid conversion of neutral layers; no visual effect is produced.
         if (chain.Length == 0)
             return $"[base{layer}]null[base{layer + 1}];";
@@ -80,12 +80,16 @@ internal static class AdjustmentLayerFilterBuilder
             // existing clip alpha-mask implementation. This branch uses
             // RGBA, matching normal masked clip compositing.
             b.Append(ClipMaskFilterBuilder.Video(
-                clip.Effects.Masks, clip.MaskLocalStart));
-            b.Append(",format=gbrap,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*");
+                clip.Effects.Masks, clip.MaskLocalStart, bitDepth));
+            var hdr = bitDepth == 10;
+            b.Append(hdr
+                ? ",format=yuva444p10le,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*"
+                : ",format=gbrap,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='alpha(X,Y)*");
             b.Append(Weight("T"));
-            b.Append($"',format=rgba,setpts=PTS+{N(clip.Start)}/TB[video{layer}];");
+            b.Append(hdr ? "':interpolation=nearest" : "',format=rgba");
+            b.Append($",setpts=PTS+{N(clip.Start)}/TB[video{layer}];");
             b.Append($"[adjOriginal{layer}][video{layer}]overlay=x=0:y=0:");
-            b.Append($"format=auto:shortest=1[base{layer + 1}];");
+            b.Append($"format={(hdr ? "yuv420p10" : "auto")}:shortest=1[base{layer + 1}];");
         }
         return b.ToString();
     }

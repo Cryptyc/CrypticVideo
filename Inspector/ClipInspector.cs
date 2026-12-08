@@ -392,7 +392,6 @@ internal sealed class ClipInspector : UserControl
         _titleCard.IsVisible = motion && clip?.Title is not null &&
             Match("Title", "Text", "Graphic", "Font", "Shadow", "Panel", "Animation");
         _effectsCard.IsVisible = effects && clip is not null &&
-            clip.Title is null &&
             (Match("Effects", "Effect stack", "Filter", "Preset", "Stack") ||
              _effectStack.HasNameMatch(clip, query));
         _lookCard.IsVisible = effects && videoClip &&

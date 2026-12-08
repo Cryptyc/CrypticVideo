@@ -56,6 +56,8 @@ internal sealed class GpuCompositePlan
         GpuCompositePlan? previous = null)
     {
         using var timing = RendererProfiler.Measure("GPU native advanced graph planning");
+        if (sequence.VideoPrerollFrames != 0)
+            throw new NotSupportedException("Pre-rolled video windows require the software timeline clock.");
         if ((sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) !=
             VideoColourSpace.Rec709)
             throw new NotSupportedException(
@@ -154,7 +156,10 @@ internal sealed class GpuCompositePlan
                  StackEffectKind.Blur or StackEffectKind.Sharpen or
                  StackEffectKind.Exposure or StackEffectKind.Contrast or
                  StackEffectKind.Saturation or StackEffectKind.Gamma or
-                 StackEffectKind.Vibrance)) ||
+                 StackEffectKind.Vibrance or StackEffectKind.Vignette or
+                 StackEffectKind.LensFlare or StackEffectKind.DirectionalMotionBlur or
+                 StackEffectKind.ChromaticAberration or StackEffectKind.RadialBlur or
+                 StackEffectKind.Displacement)) ||
                 stack.Count(e => e.Kind is StackEffectKind.Blur or
                     StackEffectKind.Sharpen) > 1)
                 throw new NotSupportedException(
@@ -171,6 +176,32 @@ internal sealed class GpuCompositePlan
                     "including a polygon of up to 16 vertices. Effects-only " +
                     "or multiple masks retain FFmpeg.");
             var grade = fx.Grade is { Enabled: true } g ? g : new ColorGrade();
+            // The new shader equations only have one sampling stage and
+            // cannot reproduce intermediate clipping after arbitrary colour
+            // filters or a second spatial pass. Fail closed for those stacks.
+            if (stack.Any(e => ExpandedSpatial(e.Kind) ||
+                e.Kind is StackEffectKind.Vignette or StackEffectKind.LensFlare) &&
+                (fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral ||
+                 stack.Any(e => !ExpandedSpatial(e.Kind) &&
+                     e.Kind is not (StackEffectKind.Vignette or StackEffectKind.LensFlare)) ||
+                 clip.ColourInfo?.BitDepth > 8 ||
+                 clip.SoftwareEffectStack is not null ||
+                 Math.Abs(clip.SoftwareEffectTimeOffset) > 1e-8))
+                throw new NotSupportedException("Expanded native effects need a neutral, original SDR stack.");
+            if (stack.Any(e => ExpandedSpatial(e.Kind)) &&
+                (stack.Count(e => ExpandedSpatial(e.Kind)) != 1 ||
+                 !ExpandedSpatial(stack[0].Kind) ||
+                 stack.Any(e => e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen) ||
+                 fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral ||
+                 // The software renderer blends nonlinear spatial endpoints, not
+                 // an interpolated sampling radius. Keep those animated graphs on CPU.
+                 stack[0].AmountKeys is { Count: > 0 } ||
+                 Math.Abs(fx.Zoom - 1) > 1e-6 || Math.Abs(fx.RotationDegrees) > 1e-6 ||
+                 Math.Abs(fx.PositionX) > 1e-6 || Math.Abs(fx.PositionY) > 1e-6 ||
+                 clip.Keyframes.Any(k => k.Property is ClipKeyframeProperty.Zoom or
+                     ClipKeyframeProperty.Rotation or ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY) ||
+                 clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve)))
+                throw new NotSupportedException("Native spatial effects need a single static first pass before colour effects.");
             if (!SimpleGrade(grade))
                 throw new NotSupportedException(
                     "Complex LUTs, curves and three-way colour wheels " +
@@ -178,6 +209,17 @@ internal sealed class GpuCompositePlan
 
             if (!adjustment)
             {
+                // New analytic effects are defined on the fitted canvas.
+                // Non-16:9 PNGs cannot use the native approximation safely.
+                if (clip.IsStillImage && stack.Any(e => (e.Kind is
+                    StackEffectKind.Vignette or StackEffectKind.LensFlare) || ExpandedSpatial(e.Kind)))
+                {
+                    var still = media.FirstOrDefault(m => string.Equals(m.FilePath,
+                        clip.SourcePath, StringComparison.OrdinalIgnoreCase));
+                    if (still is null || still.Height <= 0 ||
+                        Math.Abs(still.Width / (double)still.Height - 16d / 9d) > .005)
+                        throw new NotSupportedException("Canvas-relative effects need a fitted 16:9 native source.");
+                }
                 if (!File.Exists(clip.SourcePath) ||
                     clip.IsStillImage && !clip.SourcePath.EndsWith(
                         ".png", StringComparison.OrdinalIgnoreCase))
@@ -214,6 +256,10 @@ internal sealed class GpuCompositePlan
         RendererProfiler.Observe("Incremental graph dirty nodes", graph.Delta.DirtyNodes.Count);
         return new GpuCompositePlan(list, graph, preparedByFfmpeg);
     }
+
+    private static bool ExpandedSpatial(StackEffectKind kind) =>
+        kind is StackEffectKind.DirectionalMotionBlur or StackEffectKind.ChromaticAberration or
+            StackEffectKind.RadialBlur or StackEffectKind.Displacement;
 
     private static bool SimpleGrade(ColorGrade grade) =>
         !grade.Enabled || (
@@ -397,9 +443,22 @@ internal sealed class GpuCompositePlan
                     StackEffectKind.Vibrance => 7,
                     StackEffectKind.Blur => 8,
                     StackEffectKind.Sharpen => 9,
+                    StackEffectKind.Vignette => 10,
+                    StackEffectKind.LensFlare => 11,
+                    StackEffectKind.DirectionalMotionBlur => 12,
+                    StackEffectKind.ChromaticAberration => 13,
+                    StackEffectKind.RadialBlur => 14,
+                    StackEffectKind.Displacement => 15,
                     _ => 0
                 };
-                var effectValue = new Vector4(kind, amount, 0, 0);
+                // Both additional controls fit the existing 352-byte shader ABI.
+                var effectValue = kind is >= 10 and <= 15
+                    ? new Vector4(kind, amount,
+                        StackEffectRules.Parameter(effect.Kind, 1) is null ? 0 :
+                            (float)StackEffectRules.ParameterValue(effect, 1),
+                        StackEffectRules.Parameter(effect.Kind, 2) is null ? 0 :
+                            (float)StackEffectRules.ParameterValue(effect, 2))
+                    : new Vector4(kind, amount, 0, 0);
                 switch (j)
                 {
                     case 0: param.Effect0 = effectValue; break;

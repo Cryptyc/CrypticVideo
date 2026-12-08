@@ -350,6 +350,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         bool video, bool hardware, int maxFrames,
         bool cudaCompositing = false, bool floatAudio = false)
     {
+        if (video) slice = TemporalVideoHistory.PrepareClock(slice);
         var info = new ProcessStartInfo
         {
             FileName = FfmpegMediaService.FindTool("ffmpeg"),
