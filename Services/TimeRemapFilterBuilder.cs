@@ -18,14 +18,17 @@ internal static class TimeRemapFilterBuilder
 
     private static bool StableClock(RenderClip clip) =>
         clip.StableVideoClock && !clip.IsAudio && !clip.IsStillImage &&
-        !clip.IsAdjustmentLayer && clip.NestedSequence is null && !clip.TimeRemap.Enabled;
+        !clip.IsAdjustmentLayer && !clip.TimeRemap.Enabled;
+
+    private static bool StableLeafClock(RenderClip clip) =>
+        StableClock(clip) && clip.NestedSequence is null;
 
     private static string Precise(double value) =>
         value.ToString("0.###############", CultureInfo.InvariantCulture);
 
     public static (double Seek, double Length) InputSpan(RenderClip clip, double fps)
     {
-        if (StableClock(clip))
+        if (StableLeafClock(clip))
         {
             // Whole-second input seek keeps the decoded timestamp lattice
             // intact across demuxer timebases. Bounded lead and tail give
@@ -52,7 +55,11 @@ internal static class TimeRemapFilterBuilder
         var fpsValue = Math.Max(1, frameRate.Value);
         if (StableClock(clip))
         {
-            var (stableSeek, _) = InputSpan(clip, fpsValue);
+            // Nested inputs are already decoded by a child graph. Their
+            // SourceIn is relative to the child's retained padded window.
+            // The generated trim=start prefix also tells the nested label
+            // rewriter not to inject a second SourceIn trim.
+            var stableSeek = clip.NestedSequence is null ? InputSpan(clip, fpsValue).Seek : 0;
             var origin = clip.SourceIn - clip.SoftwareEffectTimeOffset;
             // Do not reset to the first decoded frame: that would shift
             // the 24->30 (or VFR->CFR) sampling phase on every window.
@@ -156,7 +163,7 @@ internal static class TimeRemapFilterBuilder
 
     public static string Audio(RenderClip clip, double fps)
     {
-        if (StableClock(clip))
+        if (StableLeafClock(clip))
         {
             var (stableSeek, _) = InputSpan(clip, fps);
             return $"atrim=start={Precise(clip.SourceIn - stableSeek)}:duration={N(clip.Duration)},asetpts=PTS-STARTPTS,";
