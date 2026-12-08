@@ -133,6 +133,28 @@ Check("professional routing taps, buses, mapping and presets", () =>
         "legacy default routed unexpectedly");
 });
 
+Check("VST3 intermediate WAV uses 64-bit RF64 sizes and validates exact length", () =>
+{
+    using var small = new MemoryStream();
+    var header = Vst3PcmWave.WriteHeader(small, 3);
+    small.Write(new byte[24]);
+    small.Position = 0;
+    Expect(Vst3PcmWave.ReadHeader(small) == 3 && small.Position == header, "small RIFF round trip");
+    using var large = new MemoryStream();
+    const long frames = 600_000_000;
+    Expect(Vst3PcmWave.WriteHeader(large, frames) == 92, "large header size");
+    var bytes = large.ToArray();
+    Expect(System.Text.Encoding.ASCII.GetString(bytes, 0, 4) == "RF64", "large file is not RF64");
+    Expect(System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(28, 8)) ==
+        (ulong)frames * 8 && System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(36, 8)) ==
+        (ulong)frames, "RF64 size/sample count truncated");
+    large.Position = 0;
+    bool rejected = false;
+    try { Vst3PcmWave.ReadHeader(large); }
+    catch (InvalidDataException) { rejected = true; }
+    Expect(rejected, "truncated large WAV accepted");
+});
+
 Check("speculative handoff recovery is distinct from primary failure", () =>
 {
     Expect(AudioGraphHandoff.RequiresRestart(AudioGraphHandoff.RestartPrefix + "resource budget"),

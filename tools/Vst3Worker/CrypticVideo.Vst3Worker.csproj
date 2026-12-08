@@ -13,5 +13,6 @@
     <PackageReference Include="NAudio" Version="3.3.0" />
     <Compile Include="../../Models/Vst3Effects.cs" Link="Models/Vst3Effects.cs" />
     <Compile Include="../../Services/Vst3StreamingProtocol.cs" Link="Services/Vst3StreamingProtocol.cs" />
+    <Compile Include="../../Services/Vst3PcmWave.cs" Link="Services/Vst3PcmWave.cs" />
   </ItemGroup>
 </Project>

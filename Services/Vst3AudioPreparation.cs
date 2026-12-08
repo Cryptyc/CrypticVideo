@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using NAudio.Wave;
 using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
@@ -346,8 +345,16 @@ internal static class Vst3AudioPreparation
             "crypticvideo-vst3-graph-" + Guid.NewGuid().ToString("N") + ".txt");
         try
         {
-            await File.WriteAllTextAsync(script,
-                TimelinePreviewGraph.AudioFilter(slice), token);
+            var frames = Vst3PcmWave.Frames(slice.DurationSeconds);
+            var graph = TimelinePreviewGraph.AudioFilter(slice);
+            if (!graph.EndsWith("[aout]", StringComparison.Ordinal))
+                throw new InvalidDataException("VST3 audio graph has no final output.");
+            // Match the worker contract on an integer sample clock, including
+            // non-integer frame rates and short decoded source tails.
+            var length = frames.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            graph = graph[..^6] + "[vstraw];[vstraw]apad=whole_len=" + length +
+                ",atrim=end_sample=" + length + ",asetpts=PTS-STARTPTS[aout]";
+            await File.WriteAllTextAsync(script, graph, token);
             await using var child = await ChildProcess.StartScheduledTrackedAsync(
                 () => FfmpegTimelinePreviewPlayer.StartProcess(slice, script,
                     video: false, hardware: false, maxFrames: 0, floatAudio: true),
@@ -358,9 +365,10 @@ internal static class Vst3AudioPreparation
             var stderr = process.StandardError.ReadToEndAsync(token);
             await using (var target = new FileStream(output, FileMode.CreateNew,
                 FileAccess.Write, FileShare.None, 65536, useAsync: true))
-            using (var wave = new WaveFileWriter(target,
-                WaveFormat.CreateIeeeFloatWaveFormat(48000, 2)))
-                await process.StandardOutput.BaseStream.CopyToAsync(wave, token);
+            {
+                Vst3PcmWave.WriteHeader(target, frames);
+                await process.StandardOutput.BaseStream.CopyToAsync(target, token);
+            }
             await process.WaitForExitAsync(token);
             token.ThrowIfCancellationRequested();
             if (process.ExitCode != 0)
@@ -370,6 +378,8 @@ internal static class Vst3AudioPreparation
                     "Audio stem FFmpeg failed: " +
                     detail[..Math.Min(1000, detail.Length)]);
             }
+            await stderr;
+            Vst3PcmWave.Validate(output, frames);
         }
         finally
         {

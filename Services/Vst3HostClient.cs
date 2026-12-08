@@ -127,6 +127,8 @@ internal static class Vst3HostClient
         IReadOnlyList<Vst3EffectInstance> chain, string workspace,
         double automationOrigin, double duration, CancellationToken token)
     {
+        var expectedFrames = Vst3PcmWave.Frames(duration);
+        Vst3PcmWave.Validate(input, expectedFrames);
         var active = Vst3EffectRules.Active(chain);
         if (active.Count == 0)
             throw new ArgumentException("No enabled VST3 effects");
@@ -145,8 +147,9 @@ internal static class Vst3HostClient
             await RunAsync(new[] { "process", input, output, config,
                 automationOrigin.ToString("R", CultureInfo.InvariantCulture) },
                 timeout, token);
-            if (!File.Exists(output) || new FileInfo(output).Length < 44)
+            if (!File.Exists(output))
                 throw new IOException("The VST3 worker did not produce output audio.");
+            Vst3PcmWave.Validate(output, expectedFrames);
         }
         finally { SafeDelete(config); }
     }
