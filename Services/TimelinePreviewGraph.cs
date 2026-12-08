@@ -20,8 +20,31 @@ internal static class TimelinePreviewGraph
     /// linked/suppressed inputs. Removing them before building the graph
     /// preserves the graph's local 0-based input numbering.
     /// </summary>
-    public static RenderSequence ForVideo(RenderSequence sequence) =>
-        sequence with
+    public static RenderSequence ForVideo(RenderSequence sequence)
+    {
+        // Slice retains the immutable pre-slice source only for timelines
+        // with finite-history filters. Expand video inputs, but keep the
+        // requested output duration so frame-pipe and cache contracts hold.
+        if (sequence.VideoPrerollFrames == 0 && sequence.VideoHistoryOrigin is { } origin)
+        {
+            var available = (int)Math.Min(int.MaxValue,
+                Math.Floor(sequence.VideoHistoryOffset * sequence.FramesPerSecond + 1e-5));
+            var frames = Math.Min(available, TemporalVideoHistory.Frames(origin));
+            if (frames > 0)
+            {
+                var lead = frames / sequence.FramesPerSecond;
+                var expanded = Slice(origin, sequence.VideoHistoryOffset - lead,
+                    sequence.DurationSeconds + lead);
+                sequence = expanded with
+                {
+                    DurationSeconds = sequence.DurationSeconds,
+                    VideoHistoryOrigin = origin,
+                    VideoHistoryOffset = sequence.VideoHistoryOffset,
+                    VideoPrerollFrames = frames
+                };
+            }
+        }
+        return sequence with
         {
             Clips = sequence.Clips
                 .Where(clip => !clip.IsAudio &&
@@ -33,9 +56,12 @@ internal static class TimelinePreviewGraph
                     clip with { NestedSequence = ForVideo(clip.NestedSequence) })
                 .ToArray()
         };
+    }
 
     public static RenderSequence ForAudio(RenderSequence sequence)
     {
+        if (sequence.VideoPrerollFrames > 0 && sequence.VideoHistoryOrigin is { } origin)
+            sequence = Slice(origin, sequence.VideoHistoryOffset, sequence.DurationSeconds);
         AudioTrackSettings Strip(int index) =>
             sequence.AudioTracks is { } tracks && index >= 0 &&
             index < tracks.Count ? tracks[index] : new AudioTrackSettings();
@@ -54,6 +80,7 @@ internal static class TimelinePreviewGraph
                  other.LinkGroupId == clip.LinkGroupId)));
         return sequence with
         {
+            VideoHistoryOrigin = null, VideoHistoryOffset = 0, VideoPrerollFrames = 0,
             Clips = audible.Select(clip => clip.NestedSequence is null ? clip :
                 clip with { NestedSequence = ForAudio(clip.NestedSequence) })
                 .ToArray()
@@ -139,6 +166,9 @@ internal static class TimelinePreviewGraph
         if (!double.IsFinite(position) || position < 0 ||
             !double.IsFinite(windowSeconds) || windowSeconds <= 0)
             throw new ArgumentOutOfRangeException(nameof(position));
+        if (sequence.VideoPrerollFrames > 0 && sequence.VideoHistoryOrigin is { } expandedOrigin)
+            return Slice(expandedOrigin, sequence.VideoHistoryOffset + position,
+                Math.Min(windowSeconds, sequence.DurationSeconds - position));
 
         var start = Math.Max(0, Math.Round(position * sequence.FramesPerSecond) /
             sequence.FramesPerSecond);
@@ -210,7 +240,9 @@ internal static class TimelinePreviewGraph
         return new RenderSequence(clips, duration, sequence.Settings,
             sequence.AudioTracks, sequence.MasterAudio,
             sequence.AudioAutomationStart + start, sequence.Tracks,
-            sequence.ColourSettings);
+            sequence.ColourSettings,
+            sequence.VideoHistoryOrigin ?? (TemporalVideoHistory.Frames(sequence) > 0 ? sequence : null),
+            sequence.VideoHistoryOffset + start);
     }
 
     private static (double In, double Out, double Lead, double? OutAt)
