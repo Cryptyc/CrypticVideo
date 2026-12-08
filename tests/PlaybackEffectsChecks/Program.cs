@@ -1339,6 +1339,36 @@ Check("offline admission protects export and releases canceled waiters", () =>
     using var permit = cache.GetAwaiter().GetResult();
 });
 
+Check("proxy preemption retains admission until cleanup and prioritizes explicit work", () =>
+{
+    var admission = new GpuWorkloadAdmission();
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var proxy = admission.AcquireAsync(GpuWorkloadAdmission.Work.Proxy,
+        timeout.Token).GetAwaiter().GetResult();
+    var explicitJob = admission.AcquireAsync(GpuWorkloadAdmission.Work.ExplicitRender,
+        timeout.Token);
+    Expect(proxy.Preemption.IsCancellationRequested && admission.ProxyPreemptions == 1,
+        "explicit render did not preempt active proxy");
+    Expect(!explicitJob.IsCompleted, "explicit render raced proxy cleanup");
+    proxy.Dispose();
+    using (explicitJob.GetAwaiter().GetResult())
+    {
+        var retry = admission.AcquireAsync(GpuWorkloadAdmission.Work.Proxy, timeout.Token);
+        Expect(!retry.IsCompleted, "preempted proxy bypassed explicit job");
+        explicitJob.Result.Dispose();
+        using var restarted = retry.GetAwaiter().GetResult();
+        Expect(!restarted.Preemption.IsCancellationRequested, "new proxy inherited stale cancellation");
+        using var export = admission.BeginExport();
+        Expect(restarted.Preemption.IsCancellationRequested, "export did not preempt proxy");
+    }
+    using var next = admission.AcquireAsync(GpuWorkloadAdmission.Work.Proxy, timeout.Token)
+        .GetAwaiter().GetResult();
+    admission.ObserveInteractive(false, preempt: false);
+    Expect(!next.Preemption.IsCancellationRequested, "single seek killed active proxy");
+    admission.ObserveInteractive(false);
+    Expect(next.Preemption.IsCancellationRequested, "sustained interactive demand did not preempt");
+});
+
 Check("paired predictive cache trace benchmark stays bounded and reports regressions", () =>
 {
     var report = CrypticVideo.Tests.PreviewPredictionBenchmark.Run();

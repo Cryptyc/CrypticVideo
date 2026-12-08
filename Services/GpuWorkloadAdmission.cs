@@ -3,11 +3,9 @@ using System.Diagnostics;
 namespace CrypticVideo.Services;
 
 /// <summary>
-/// Process-wide admission for expensive offline FFmpeg jobs. Interactive
-/// native frames never wait for a permit. An explicit export never waits
-/// behind a long background proxy; it prevents NEW background admissions.
-/// One already-running offline job can finish under its existing below-normal
-/// process priority. Cache cancellation remains owned by its worker.
+/// Offline admission and cooperative proxy preemption. Interactive preview
+/// never awaits a permit. Cancellation callbacks (including process kill)
+/// run asynchronously, outside the UI caller and scheduler lock.
 /// </summary>
 internal sealed class GpuWorkloadAdmission
 {
@@ -15,13 +13,16 @@ internal sealed class GpuWorkloadAdmission
     internal enum Work { ExplicitRender, Proxy, Cache }
     private readonly object _gate = new();
     private readonly int[] _waiting = new int[3];
-    private bool _offlineActive;
+    private Lease? _offlineActive;
     private int _exports;
     private long _lastPreview;
     private long _lastPressure;
     private bool _hasPreview, _hasPressure;
+    private long _proxyPreemptions;
 
-    internal void ObserveInteractive(bool memoryPressure)
+    internal long ProxyPreemptions => Interlocked.Read(ref _proxyPreemptions);
+
+    internal void ObserveInteractive(bool memoryPressure, bool preempt = true)
     {
         lock (_gate)
         {
@@ -32,19 +33,37 @@ internal sealed class GpuWorkloadAdmission
                 _lastPressure = _lastPreview;
                 _hasPressure = true;
             }
+            if (preempt || memoryPressure) PreemptProxyLocked();
         }
+    }
+
+    private void PreemptProxyLocked()
+    {
+        if (_offlineActive is not { Kind: Work.Proxy } proxy ||
+            proxy.Preemption.IsCancellationRequested) return;
+        proxy.CancelLocked();
+        Interlocked.Increment(ref _proxyPreemptions);
     }
 
     internal IDisposable BeginExport()
     {
-        lock (_gate) _exports++;
-        return new Lease(this, true);
+        lock (_gate)
+        {
+            _exports++;
+            PreemptProxyLocked();
+        }
+        return new Lease(this, null);
     }
 
-    internal async Task<IDisposable> AcquireAsync(Work work, CancellationToken token)
+    internal async Task<Lease> AcquireAsync(Work work, CancellationToken token)
     {
         var index = (int)work;
-        lock (_gate) _waiting[index]++;
+        token.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            _waiting[index]++;
+            if (work == Work.ExplicitRender) PreemptProxyLocked();
+        }
         try
         {
             while (true)
@@ -59,13 +78,13 @@ internal sealed class GpuWorkloadAdmission
                     var higher = false;
                     for (var i = 0; i < index; i++)
                         higher |= _waiting[i] > 0;
-                    // Explicit render-in-place is user-requested, but must
-                    // still respect an active interactive preview or export.
-                    if (!_offlineActive && _exports == 0 && !interactive &&
-                        !memory && !higher)
+                    if (_offlineActive is null && _exports == 0 &&
+                        !interactive && !memory && !higher)
                     {
-                        _offlineActive = true;
-                        return new Lease(this, false);
+                        token.ThrowIfCancellationRequested();
+                        var lease = new Lease(this, work);
+                        _offlineActive = lease;
+                        return lease;
                     }
                 }
                 await Task.Delay(100, token).ConfigureAwait(false);
@@ -77,22 +96,51 @@ internal sealed class GpuWorkloadAdmission
         }
     }
 
-    private void Release(bool export)
+    private void Release(Lease lease)
     {
         lock (_gate)
         {
-            if (export) _exports--;
-            else _offlineActive = false;
+            if (lease.Kind is null) _exports--;
+            else if (ReferenceEquals(_offlineActive, lease)) _offlineActive = null;
         }
+        lease.DisposeCancellation();
     }
 
-    private sealed class Lease : IDisposable
+    internal sealed class Lease : IDisposable
     {
         private GpuWorkloadAdmission? _owner;
-        private readonly bool _export;
-        internal Lease(GpuWorkloadAdmission owner, bool export)
-        { _owner = owner; _export = export; }
+        private readonly CancellationTokenSource? _preemption;
+        private Task? _cancel;
+        internal Work? Kind { get; }
+        internal CancellationToken Preemption => _preemption?.Token ?? CancellationToken.None;
+
+        internal Lease(GpuWorkloadAdmission owner, Work? kind)
+        {
+            _owner = owner;
+            Kind = kind;
+            if (kind == Work.Proxy) _preemption = new CancellationTokenSource();
+        }
+
+        // Called only with the admission gate held. CancelAsync marks the
+        // token immediately but dispatches callbacks on the thread pool.
+        internal void CancelLocked() => _cancel = _preemption!.CancelAsync();
+
+        internal void DisposeCancellation()
+        {
+            if (_preemption is null) return;
+            if (_cancel is null) _preemption.Dispose();
+            else _ = DisposeAfterCancellationAsync(_cancel, _preemption);
+        }
+
+        private static async Task DisposeAfterCancellationAsync(Task cancel,
+            CancellationTokenSource source)
+        {
+            try { await cancel.ConfigureAwait(false); }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Proxy preemption", ex); }
+            finally { source.Dispose(); }
+        }
+
         public void Dispose() =>
-            Interlocked.Exchange(ref _owner, null)?.Release(_export);
+            Interlocked.Exchange(ref _owner, null)?.Release(this);
     }
 }

@@ -531,7 +531,8 @@ internal sealed class NativeGpuCompositingSurface : Control
             using var timer = RendererProfiler.Measure(
                 "Native HLSL composition + D3D11VA conversion wall");
             var nativeStartedAt = Stopwatch.GetTimestamp();
-            GpuWorkloadAdmission.Shared.ObserveInteractive(GpuMemoryPressured);
+            GpuWorkloadAdmission.Shared.ObserveInteractive(GpuMemoryPressured,
+                preempt: audioDeadline);
             var result = await Task.Run(() =>
             {
                 var status = renderer.Render(times, parameters, slot,
