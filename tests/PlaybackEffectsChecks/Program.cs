@@ -129,6 +129,32 @@ Check("professional routing taps, buses, mapping and presets", () =>
         "legacy default routed unexpectedly");
 });
 
+Check("audio stem plan and discrete 5.1 speaker routing", () =>
+{
+    var project = new EditorProject();
+    var track = project.Tracks.Count - 1;
+    project.AudioTracks[track] = new AudioTrackSettings(Routing: new TrackAudioRouting(
+        Output: MixerDestination.Dialogue, MasterSpeaker: MixerSpeakerPosition.Center));
+    project.MasterAudio = new MasterAudioSettings(Buses: new MixerBusBank(Dialogue:
+        new MixerBusSettings(MasterSpeaker: MixerSpeakerPosition.SurroundStereo)));
+    var seq = new RenderSequence(Array.Empty<RenderClip>(), 1, SequenceSettings.Default,
+        project.AudioTracks, project.MasterAudio, Tracks: project.Tracks);
+    var plan = AudioStemExportService.Plan(seq, true, true, AudioDeliveryLayout.Surround51);
+    Expect(plan.Count == 1 + project.Tracks.Count + 4 && plan[0].Channels == 6 &&
+        plan.Skip(1).All(p => p.Channels == 2), "stem channel layout");
+    Expect(plan.Select(p => p.File).Distinct().Count() == plan.Count, "duplicate stem names");
+    var graph = new System.Text.StringBuilder();
+    var raw = new Dictionary<int,string> { [track] = "[input]" };
+    AudioRoutingGraph.Append(graph, seq, raw, "1", surround: true);
+    Expect(graph.ToString().Contains("BL=c0|BR=c1") && !graph.ToString().Contains("FC=0.5*c0+0.5*c1"), "bus speaker must override track");
+    graph.Clear();
+    var taps = AudioRoutingGraph.Append(graph, seq with { RoutingTrackTap = track }, raw, "1");
+    Expect(taps.Count == 1 && !graph.ToString().Contains("pan=5.1"), "track stem not stereo");
+    graph.Clear();
+    var buses = AudioRoutingGraph.Append(graph, seq with { RoutingTap = "Dialogue", RoutingTapPostFader = true }, raw, "1");
+    Expect(buses.SequenceEqual(new[] { "[routeBus1]" }), "post fader stem tap missing");
+});
+
 Check("managed routing sums pre/post taps, downstream bus and meters", () =>
 {
     var project = new EditorProject();

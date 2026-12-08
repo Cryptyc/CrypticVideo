@@ -1,21 +1,25 @@
 # Professional audio routing and mixing
 
-## Track routing
+Each sequence has four built-in buses (Dialogue, Music, Effects and Auxiliary), up to 12 user-defined buses, and five independent track sends. Assign a track output and each send's destination in the Audio Mixer. Each send has gain, enable and pre/post-fader selection. Bus outputs may target another bus or Master; cycle and dangling-route validation protect project load and editing. Rename buses without changing route IDs; remove only unused buses without inserts. The inspector and Audio workspace share undoable controls.
 
-Each sequence owns its mixer. Select a track's output in Clip Properties → Professional Audio Mixer or the Audio Mixing Console. Outputs can target Master, any built-in submix or a user-defined bus. Expand Routing & Sends for five independently enabled sends, each with destination, level and pre/post-fader selection. Legacy single-send projects retain their original tap and gain. Pre-fader sends follow channel mapping and inserts, before gain/pan and ducking; post-fader sends follow ducking. Track mute and solo gate both tap types. Mono sum, left/right mono and stereo swap remain available.
+## Signal order
 
-## Buses
+Track mapping → built-in inserts → optional VST3 track chain → gain/pan → sidechain ducking → output and post-fader sends. Pre-fader sends are tapped after inserts, before gain/pan and ducking. Track mute/solo gates both. Bus input sum → EQ/compressor → optional VST3 chain → gain/mute → downstream bus. Master processing follows the sum. Native plug-ins remain isolated from the editor.
 
-Four built-in buses (Dialogue, Music, Effects, Auxiliary) and up to 12 custom buses are sequence-local. Use User-defined buses to add or rename a bus, choose its output, adjust gain, mute, EQ and compressor. Stable IDs are independent of display names. Each bus has one downstream output, which may be another bus or Master. The output picker excludes cyclic routes, and model validation rejects invalid graphs on load and edit. Remove a custom bus only after reassigning every route/send and removing its inserts. A muted bus suppresses its output to downstream buses.
+## Playback
 
-## VST3 inserts
+The managed stereo mixer processes eligible graphs (up to eight audio-bearing tracks) with bounded decoder stems, allocation-free per-sample routing, bus DSP, ramped send/bus gains and generation-owned peak meters. Continuous controls reuse compatible graphs; topology changes use the existing primed handoff or restart. The persistent VST3 path builds a topologically ordered streaming graph, with compensated native chains and bounded shared PCM fanout (64 MiB). Unsupported plugin graphs retain prepared-stem fallback. Meter values in the managed path are post-bus fader, pre-master; streaming VST3/reference meters measure producer lookahead, not calibrated endpoint time. Unsupported fallback paths cannot report accurate bus peaks and display unavailable. Stereo monitoring does not spatialize 5.1 positions.
 
-Choose a built-in or custom submix from the VST3 Audio Effects scope selector. Existing scan, add, bypass, reorder, parameter and preset controls work on that bus. The optional isolated VST3 worker is required for enabled inserts. Signal order: upstream sum → bus EQ/compression → VST3 chain → bus gain → downstream bus or Master. Track plug-ins in routed graphs precede track fader/send taps. Master inserts remain after master processing. The offline preparation graph bounces submix inserts in source-to-destination order, replacing dry paths with time-aligned wet stems, and reuses those stems for preview and export. Existing worker delay compensation applies to every stage.
+## Export
 
-## Persistence and limitations
+In Audio Mixing Console, choose Export audio stems. Select master + tracks + buses or master + buses, then stereo/5.1 master. Files are 48 kHz, 24-bit PCM WAV (RF64 when required), all aligned to sequence zero and exactly the scheduled frame count. Track/bus files are stereo post-fader taps. Because sends and hierarchical buses intentionally overlap, do not sum all stems to reconstruct the master. The master includes master processing. The JSON manifest records names, IDs, channels and duration. Export is staged in a new folder and published only after success; cancellation removes temporary output.
 
-Routing and insert state travel with projects, snapshots and undo. Static .cvmix configurations omit native plug-in state and automation; existing chains are preserved for matching bus IDs, and a load that would remove a bus with inserts is rejected. Bus routing is stereo at 48 kHz. The routed path uses reference FFmpeg playback, not the managed persistent audio mixer. Edits to routed VST3 chains require a new prepared bounce; no live native bus hosting or per-bus meters yet. No stem/surround export.
+Set 5.1 master speaker for tracks/buses that feed Master. Front stereo, center, LFE, surround stereo, and individual front/surround channels are supported. The final bus's speaker assignment controls its output; inner buses remain stereo. Select 5.1 in MP4 Export or stem master layout. Output order is FL FR FC LFE BL BR; no automatic bass management. The existing CLI encoder handles six-channel AAC/PCM; native GPU export falls back for surround. Master VST3 is stereo-only and must be bypassed for 5.1; track and submix inserts remain supported. Nested sequences are stereo sources to their parent. No multichannel native audio device monitoring or arbitrary surround panner yet.
 
-## Verification
+## Persistence
 
-Headless regression coverage exercises multiple taps, ordered custom buses, cycle rejection, bus insert detection, static preset preservation, and isolated tap generation. Run the existing PlaybackEffectsChecks project on a .NET 10 development environment. Windows acceptance should include actual vendor plug-ins on chained buses, cancellation, undo/save/reload, and A/B preview/export comparison. Standalone FFmpeg 7.1.5 equivalent-filter tests checked three sends, chained submix sums, isolated pre-fader bus taps, wet replacement without doubling dry signal, and nested label namespacing; all four emitted 48,000 frames with the expected constant sample value. These are not executed C# integration tests.
+Static .cvmix files retain routing, bus definitions and speaker assignment but exclude plug-in state and automation. Existing inserts are preserved for stable bus IDs; reject removal of a bus with inserts. Legacy projects default to stereo, direct-to-master and their original single send. Render snapshots detach routing and insert payloads.
+
+## Validation
+
+Run PlaybackEffectsChecks on .NET 10 and the optional audio/VST3 integration modes on Windows. Regression assertions cover topology, send taps, speaker routing, isolated bus/track stem taps, plug-in discovery, mixer presets, managed sample summation and meter reset. Actual Windows compilation, vendor plug-in behavior, large routing graphs and output-device testing require acceptance testing. 

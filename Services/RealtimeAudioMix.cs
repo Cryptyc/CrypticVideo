@@ -41,6 +41,7 @@ internal sealed class RealtimeAudioMix
         // Spectral denoise and integrated EBU normalization keep the exact
         // FFmpeg reference rather than silently substituting unrelated DSP.
         if (master.LoudnessNormalizeEnabled || strips is null ||
+            strips.Any(s => s.NoiseReductionEnabled && s.Routing is { ChannelMapping: not MixerChannelMapping.Stereo }) ||
             Vst3AudioPreparation.HasEffects(sequence))
             return null;
 

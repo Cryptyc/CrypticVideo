@@ -101,6 +101,12 @@ public partial class MainWindow
         var loadMix = new Button { Content = "Load mixer configuration…" };
         loadMix.Click += LoadMixerConfiguration_Click;
         stack.Children.Add(loadMix);
+        var stems = new Button { Content = "Export audio stems…" };
+        stems.Click += ExportAudioStems_Click;
+        stack.Children.Add(stems);
+        var cancelStems = new Button { Content = "Cancel audio stem export" };
+        cancelStems.Click += CancelAudioStemExport_Click;
+        stack.Children.Add(cancelStems);
         var cleanup = new Button { Content = "Open Dialogue Cleanup for selected clips…" };
         cleanup.Click += DialogueCleanup_Click;
         stack.Children.Add(cleanup);
