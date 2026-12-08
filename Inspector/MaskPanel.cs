@@ -224,6 +224,18 @@ internal sealed class MaskPanel : UserControl
             });
         };
         _settings.Children.Add(application);
+        var combine = new ComboBox
+        {
+            ItemsSource = new[] { "Add (union)", "Subtract", "Intersect" },
+            SelectedIndex = (int)chosen.CombineMode,
+            IsEnabled = editable, HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        combine.SelectionChanged += (_, _) =>
+        {
+            if (!_syncing && combine.SelectedIndex >= 0)
+                Mutate(mask => mask with { CombineMode = (MaskCombineMode)combine.SelectedIndex });
+        };
+        _settings.Children.Add(combine);
         if (chosen.Shape == ClipMaskShape.Polygon)
             AddPolygonSettings(clip, chosen, time, editable);
         else
@@ -294,6 +306,27 @@ internal sealed class MaskPanel : UserControl
         row.Children.Add(prev);
         row.Children.Add(next);
         _settings.Children.Add(row);
+        if (vertices.Count > 0)
+        {
+            var index = Selection.Vertex;
+            var v = chosen.UntrackedVerticesAt(time)[index];
+            void Handle(string label, double value, Func<MaskVertex,double,MaskVertex> change) =>
+                AddSlider(chosen.Id,label,-.5,.5,Math.Clamp(value,-.5,.5),
+                    (m,n) => m.EditVertexAt(time,index,p => change(p,n)),editable);
+            Handle("Incoming tangent X",v.InX,(p,n)=>p with { InX=n });
+            Handle("Incoming tangent Y",v.InY,(p,n)=>p with { InY=n });
+            Handle("Outgoing tangent X",v.OutX,(p,n)=>p with { OutX=n });
+            Handle("Outgoing tangent Y",v.OutY,(p,n)=>p with { OutY=n });
+            var reset = new Button { Content = "Reset tangents", IsEnabled = editable };
+            reset.Click += (_,_) => Mutate(m => m.EditVertexAt(time,index,p =>
+                p with { InX=0, InY=0, OutX=0, OutY=0 }));
+            _settings.Children.Add(reset);
+            AddSlider(chosen.Id,"Outgoing edge feather",0,.25,v.EdgeFeather ?? chosen.Feather,
+                (m,n) => m.EditVertexAt(time,index,p => p with { EdgeFeather=n }),editable);
+            var inherit = new Button { Content = "Use mask feather", IsEnabled=editable };
+            inherit.Click += (_,_) => Mutate(m => m.EditVertexAt(time,index,p => p with { EdgeFeather=null }));
+            _settings.Children.Add(inherit);
+        }
         var edit = new StackPanel
         {
             Orientation = Orientation.Horizontal, Spacing = 6
@@ -430,7 +463,7 @@ internal sealed class MaskPanel : UserControl
     private void AddMask(ClipMaskShape shape)
     {
         var clip = _host.SelectedClip;
-        if (clip is null || clip.IsAudio || _host.Project.LockedTracks[clip.TrackIndex] ||
+        if (clip is null || clip.IsAudio || _host.IsTrackingMask || _host.Project.LockedTracks[clip.TrackIndex] ||
             clip.Masks.Count >= ClipMask.MaxPerClip) return;
         var mask = shape == ClipMaskShape.Polygon ?
             ClipMask.CreatePolygon($"Roto {clip.Masks.Count + 1}") :
@@ -449,10 +482,12 @@ internal sealed class MaskPanel : UserControl
     private void Mutate(Func<ClipMask, ClipMask?> update)
     {
         var clip = _host.SelectedClip;
-        if (clip is null || _host.Project.LockedTracks[clip.TrackIndex]) return;
+        if (clip is null || _host.IsTrackingMask || _host.Project.LockedTracks[clip.TrackIndex]) return;
         var index = clip.Masks.FindIndex(m => m.Id == Selection.MaskId);
         if (index < 0) return;
-        var next = update(clip.Masks[index]);
+        ClipMask? next;
+        try { next = update(clip.Masks[index]); }
+        catch (InvalidOperationException ex) { _host.SetStatus(ex.Message); return; }
         if (next == clip.Masks[index]) return;
         _host.BeginEdit();
         if (next is null)
@@ -471,10 +506,12 @@ internal sealed class MaskPanel : UserControl
     {
         if (_syncing) return;
         var clip = _host.SelectedClip;
-        if (clip is null || _host.Project.LockedTracks[clip.TrackIndex]) return;
+        if (clip is null || _host.IsTrackingMask || _host.Project.LockedTracks[clip.TrackIndex]) return;
         var index = clip.Masks.FindIndex(m => m.Id == id);
         if (index < 0) return;
-        var next = update(clip.Masks[index]);
+        ClipMask next;
+        try { next = update(clip.Masks[index]); }
+        catch (InvalidOperationException ex) { _host.SetStatus(ex.Message); return; }
         if (next == clip.Masks[index]) return;
         if (next.Track is { Count: > ClipMask.MaxTrackingPoints })
             next = next with { Track = MaskMotionTracker.Simplify(next.Track, 200) };

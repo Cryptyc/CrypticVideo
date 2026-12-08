@@ -59,12 +59,27 @@ public sealed class MaskOverlay : Control
                     frame.Y + v.Y * frame.Height)).ToArray();
             if (points.Length < 3) return;
             var pen = new Pen(Brush.Parse("#FFE6B35B"), 2);
-            for (var i = 0; i < points.Length; i++)
+            var outlinePoints = mask.OutlineAt(ClipTime).Select(v =>
+                new Point(frame.X+v.X*frame.Width, frame.Y+v.Y*frame.Height)).ToArray();
+            for (var i = 0; i < outlinePoints.Length; i++)
+                context.DrawLine(pen,outlinePoints[i],outlinePoints[(i+1)%outlinePoints.Length]);
+            if (Editable)
             {
-                context.DrawLine(pen, points[i], points[(i + 1) % points.Length]);
-                if (Editable)
-                    context.DrawEllipse(Brush.Parse("#FFE9D59D"), pen,
-                        points[i], 4.5, 4.5);
+                var tangents = new Pen(Brush.Parse("#B9CDE4"),1);
+                var vertices = mask.VerticesAt(ClipTime);
+                for (var i = 0; i < points.Length; i++)
+                {
+                    var v = vertices[i];
+                    foreach (var handle in new[] {
+                        new Point(points[i].X+v.InX*frame.Width,points[i].Y+v.InY*frame.Height),
+                        new Point(points[i].X+v.OutX*frame.Width,points[i].Y+v.OutY*frame.Height) })
+                    {
+                        if (handle == points[i]) continue;
+                        context.DrawLine(tangents,points[i],handle);
+                        context.DrawEllipse(Brush.Parse("#B9CDE4"),tangents,handle,3,3);
+                    }
+                    context.DrawEllipse(Brush.Parse("#FFE9D59D"),pen,points[i],4.5,4.5);
+                }
             }
             return;
         }

@@ -81,6 +81,25 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("advanced mask curves, animated feather and ordered coverage", () =>
+{
+    var mask = ClipMask.CreatePolygon("curve");
+    mask = mask.EditVertexAt(0,0,v => v with { OutY=-.2, EdgeFeather=.04 });
+    mask = mask.EditVertexAt(2,0,v => v with { OutY=-.1, EdgeFeather=.08 });
+    Expect(ClipMask.IsValid(mask,2), "advanced contour must be valid");
+    Expect(Math.Abs(mask.UntrackedVerticesAt(1)[0].OutY+.15)<1e-8, "tangent interpolation");
+    Expect(Math.Abs(mask.UntrackedVerticesAt(1)[0].EdgeFeather!.Value-.06)<1e-8, "feather interpolation");
+    Expect(mask.OutlineVertexCount == mask.PolygonVertices!.Count+7, "bounded tessellation");
+    var split = mask.InsertPolygonVertex(0);
+    Expect(ClipMask.IsValid(split,2) && split.PolygonVertices!.Count==mask.PolygonVertices.Count+1,
+        "curve subdivision preserves topology");
+    var crop = mask.Crop(.5,1.5);
+    Expect(Math.Abs(crop.UntrackedVerticesAt(0)[0].OutY+.175)<1e-8, "crop preserves animated handles");
+    Expect(!ClipMask.IsValid(mask with { CombineMode=(MaskCombineMode)100 },2), "invalid combination");
+    var filter = ClipMaskFilterBuilder.Video(new[] { mask, new ClipMask("cut", CombineMode:MaskCombineMode.Subtract) });
+    Expect(filter.Contains("min(") && !filter.Contains("boxblur"), "per-mask coverage before composition");
+});
+
 Check("professional routing taps, buses, mapping and presets", () =>
 {
     var project = new EditorProject();

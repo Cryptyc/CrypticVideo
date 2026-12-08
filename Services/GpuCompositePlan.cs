@@ -170,7 +170,9 @@ internal sealed class GpuCompositePlan
                 Array.Empty<ClipMask>();
             if (masks.Length > 1 || masks.Any(m =>
                 m.Application != MaskApplication.Clip ||
-                !ClipMask.IsValid(m, clip.Duration + clip.MaskLocalStart)))
+                !ClipMask.IsValid(m, clip.Duration + clip.MaskLocalStart) ||
+                m.CombineMode == MaskCombineMode.Subtract || m.HasVariableFeather ||
+                m.OutlineVertexCount > 16))
                 throw new NotSupportedException(
                     "A Phase 5 shader supports one tracked clip-alpha mask, " +
                     "including a polygon of up to 16 vertices. Effects-only " +
@@ -395,7 +397,7 @@ internal sealed class GpuCompositePlan
             };
             if (mask is { Shape: ClipMaskShape.Polygon })
             {
-                var vertices = mask.VerticesAt(maskTime);
+                var vertices = mask.OutlineAt(maskTime);
                 if (vertices.Count is < 3 or > 16)
                     throw new InvalidOperationException(
                         "Animated polygon left the bounded HLSL vertex budget.");

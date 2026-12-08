@@ -8,9 +8,17 @@ public enum ClipMaskShape { Rectangle, Ellipse, Polygon }
 /// <summary>Mask the clip alpha, or blend its filtered image over the original.</summary>
 public enum MaskApplication { Clip, Effects }
 
+/// <summary>Ordered coverage operations within each mask application.</summary>
+public enum MaskCombineMode { Add, Subtract, Intersect }
+
 public sealed record MaskTrackPoint(double Time, double X, double Y);
 /// <summary>Normalized contour vertex, independent of output resolution.</summary>
-public sealed record MaskVertex(double X, double Y);
+public sealed record MaskVertex(double X, double Y,
+    double InX = 0, double InY = 0, double OutX = 0, double OutY = 0,
+    double? EdgeFeather = null)
+{
+    public bool HasHandles => InX != 0 || InY != 0 || OutX != 0 || OutY != 0;
+}
 /// <summary>All roto contour vertices at one clip-local time sample. Vertex
 /// count and order are constant across shape keys for stable interpolation.</summary>
 public sealed record MaskPolygonKey(double Time, IReadOnlyList<MaskVertex> Vertices);
@@ -27,7 +35,8 @@ public sealed record ClipMask(
     MaskApplication Application = MaskApplication.Clip,
     IReadOnlyList<MaskTrackPoint>? Track = null,
     IReadOnlyList<MaskVertex>? PolygonVertices = null,
-    IReadOnlyList<MaskPolygonKey>? PolygonKeys = null)
+    IReadOnlyList<MaskPolygonKey>? PolygonKeys = null,
+    MaskCombineMode CombineMode = MaskCombineMode.Add)
 {
     public const int MaxPerClip = 4;
     public const int MaxTrackingPoints = 256;
@@ -68,9 +77,7 @@ public sealed record ClipMask(
             var blend = Math.Clamp((time - previous.Time) /
                 Math.Max(1e-9, next.Time - previous.Time), 0, 1);
             return previous.Vertices.Zip(next.Vertices,
-                (a, b) => new MaskVertex(
-                    a.X + (b.X - a.X) * blend,
-                    a.Y + (b.Y - a.Y) * blend)).ToArray();
+                (a, b) => InterpolateVertex(a, b, blend)).ToArray();
         }
         return keys[^1].Vertices;
     }
@@ -82,10 +89,57 @@ public sealed record ClipMask(
         var dx = centre.X - CenterX;
         var dy = centre.Y - CenterY;
         if (Math.Abs(dx) < 1e-9 && Math.Abs(dy) < 1e-9) return points;
-        return points.Select(point => new MaskVertex(
-            Math.Clamp(point.X + dx, 0, 1),
-            Math.Clamp(point.Y + dy, 0, 1))).ToArray();
+        return points.Select(point => point with {
+            X = point.X + dx, Y = point.Y + dy }).ToArray();
     }
+
+    private MaskVertex InterpolateVertex(MaskVertex a, MaskVertex b, double t)
+    {
+        static double L(double x, double y, double s) => x + (y-x)*s;
+        return new MaskVertex(L(a.X,b.X,t), L(a.Y,b.Y,t),
+            L(a.InX,b.InX,t), L(a.InY,b.InY,t), L(a.OutX,b.OutX,t), L(a.OutY,b.OutY,t),
+            a.EdgeFeather is null && b.EdgeFeather is null ? null :
+                L(a.EdgeFeather ?? Feather,b.EdgeFeather ?? Feather,t));
+    }
+
+    public bool HasVariableFeather => (PolygonVertices?.Any(v => v.EdgeFeather.HasValue) ?? false) ||
+        (PolygonKeys?.Any(k => k.Vertices.Any(v => v.EdgeFeather.HasValue)) ?? false);
+
+    // Use identical fixed tessellation for every time sample (including
+    // animated handles), so preview, export and the monitor share geometry.
+    public int SegmentSteps(int index)
+    {
+        bool Curved(IReadOnlyList<MaskVertex> vs)
+        {
+            var a = vs[index]; var b = vs[(index+1)%vs.Count];
+            return a.OutX != 0 || a.OutY != 0 || b.InX != 0 || b.InY != 0;
+        }
+        return PolygonVertices is { } points && (Curved(points) ||
+            (PolygonKeys?.Any(k => Curved(k.Vertices)) ?? false)) ? 8 : 1;
+    }
+
+    public static MaskVertex SampleEdge(IReadOnlyList<MaskVertex> points, int edge, double t)
+    {
+        var a = points[edge]; var b = points[(edge+1)%points.Count];
+        var u = 1-t;
+        return new MaskVertex(
+            u*u*u*a.X + 3*u*u*t*(a.X+a.OutX) + 3*u*t*t*(b.X+b.InX) + t*t*t*b.X,
+            u*u*u*a.Y + 3*u*u*t*(a.Y+a.OutY) + 3*u*t*t*(b.Y+b.InY) + t*t*t*b.Y,
+            EdgeFeather: a.EdgeFeather);
+    }
+
+    public IReadOnlyList<MaskVertex> OutlineAt(double time)
+    {
+        var points = VerticesAt(time);
+        return Enumerable.Range(0, points.Count).SelectMany(edge =>
+        {
+            var steps = SegmentSteps(edge);
+            return Enumerable.Range(0, steps).Select(i => SampleEdge(points, edge, (double)i/steps));
+        }).ToArray();
+    }
+
+    public int OutlineVertexCount => PolygonVertices is null ? 0 :
+        Enumerable.Range(0, PolygonVertices.Count).Sum(SegmentSteps);
 
     public ClipMask PlaceVertexAt(double time, int index, double x, double y)
     {
@@ -96,13 +150,27 @@ public sealed record ClipMask(
         var dx = movement.X - CenterX;
         var dy = movement.Y - CenterY;
         var vertices = UntrackedVerticesAt(time).ToArray();
-        vertices[index] = new MaskVertex(
-            Math.Clamp(x - dx, 0, 1), Math.Clamp(y - dy, 0, 1));
+        vertices[index] = vertices[index] with {
+            X = Math.Clamp(x - dx, 0, 1), Y = Math.Clamp(y - dy, 0, 1) };
+        return WithContourKey(time, vertices);
+    }
+
+    public ClipMask EditVertexAt(double time, int index, Func<MaskVertex, MaskVertex> edit)
+    {
+        if (Shape != ClipMaskShape.Polygon || PolygonVertices is null ||
+            index < 0 || index >= PolygonVertices.Count) return this;
+        var vertices = UntrackedVerticesAt(time).ToArray();
+        vertices[index] = edit(vertices[index]);
+        return WithContourKey(time, vertices);
+    }
+
+    private ClipMask WithContourKey(double time, MaskVertex[] vertices)
+    {
         var existing = PolygonKeys ?? Array.Empty<MaskPolygonKey>();
         // First edit after t=0 must not retroactively change the earlier
         // contour. Seed a stable time-zero key before the edited frame.
         var baseline = existing.Count == 0 && time > .0005
-            ? new[] { new MaskPolygonKey(0, PolygonVertices.ToArray()) }
+            ? new[] { new MaskPolygonKey(0, PolygonVertices!.ToArray()) }
             : Array.Empty<MaskPolygonKey>();
         var frames = existing.Concat(baseline)
             .Where(key => Math.Abs(key.Time - time) > .0005)
@@ -123,10 +191,32 @@ public sealed record ClipMask(
         {
             var next = vertices[(afterIndex + 1) % vertices.Count];
             var current = vertices[afterIndex];
-            var mid = new MaskVertex((current.X + next.X) / 2,
-                (current.Y + next.Y) / 2);
-            return vertices.Take(afterIndex + 1).Append(mid)
-                .Concat(vertices.Skip(afterIndex + 1)).ToArray();
+            // De Casteljau subdivision preserves the cubic at insertion.
+            var a = (X: current.X, Y: current.Y);
+            var b = (X: current.X + current.OutX, Y: current.Y + current.OutY);
+            var c = (X: next.X + next.InX, Y: next.Y + next.InY);
+            var d = (X: next.X, Y: next.Y);
+            static (double X, double Y) Mid((double X, double Y) p, (double X, double Y) q)
+                => ((p.X + q.X) / 2, (p.Y + q.Y) / 2);
+            var ab = Mid(a,b); var bc = Mid(b,c); var cd = Mid(c,d);
+            var abc = Mid(ab,bc); var bcd = Mid(bc,cd); var centre = Mid(abc,bcd);
+            var result = vertices.ToArray();
+            result[afterIndex] = current with { OutX = ab.X-a.X, OutY = ab.Y-a.Y };
+            result[(afterIndex+1)%vertices.Count] = next with { InX = cd.X-d.X, InY = cd.Y-d.Y };
+            var mid = new MaskVertex(centre.X, centre.Y, abc.X-centre.X, abc.Y-centre.Y,
+                bcd.X-centre.X, bcd.Y-centre.Y, current.EdgeFeather);
+            // Straight legacy segments need no handles or cubic subdivision.
+            if (!current.HasHandles && !next.HasHandles)
+            {
+                result[afterIndex] = current;
+                result[(afterIndex+1)%vertices.Count] = next;
+                mid = new MaskVertex(centre.X, centre.Y, EdgeFeather: current.EdgeFeather);
+            }
+            // A curve can extend outside the image. Do not create an invalid anchor.
+            if (mid.X < 0 || mid.X > 1 || mid.Y < 0 || mid.Y > 1)
+                throw new InvalidOperationException("Cannot insert a vertex outside the image.");
+            return result.Take(afterIndex + 1).Append(mid)
+                .Concat(result.Skip(afterIndex + 1)).ToArray();
         }
         return this with
         {
@@ -217,9 +307,9 @@ public sealed record ClipMask(
             var dx = startCenter.X - CenterX;
             var dy = startCenter.Y - CenterY;
             MaskVertex[] Shift(IReadOnlyList<MaskVertex> vertices) =>
-                vertices.Select(v => new MaskVertex(
-                    Math.Clamp(v.X + dx, 0, 1),
-                    Math.Clamp(v.Y + dy, 0, 1))).ToArray();
+                vertices.Select(v => v with {
+                    X = Math.Clamp(v.X + dx, 0, 1),
+                    Y = Math.Clamp(v.Y + dy, 0, 1) }).ToArray();
             var frames = new[] { new MaskPolygonKey(0, Shift(UntrackedVerticesAt(from))) }
                 .Concat((PolygonKeys ?? Array.Empty<MaskPolygonKey>())
                     .Where(k => k.Time > from && k.Time < to)
@@ -252,10 +342,16 @@ public sealed record ClipMask(
             mask.Id.Length > 128 || string.IsNullOrWhiteSpace(mask.Name) ||
             mask.Name.Length > 80 ||
             !Enum.IsDefined(mask.Shape) || !Enum.IsDefined(mask.Application) ||
+            !Enum.IsDefined(mask.CombineMode) ||
             mask.Track?.Count > MaxTrackingPoints)
             return false;
         static bool Between(double value, double min, double max) =>
             double.IsFinite(value) && value >= min && value <= max;
+        static bool ValidVertex(MaskVertex? v) => v is not null &&
+            Between(v.X, 0, 1) && Between(v.Y, 0, 1) &&
+            Between(v.InX, -1, 1) && Between(v.InY, -1, 1) &&
+            Between(v.OutX, -1, 1) && Between(v.OutY, -1, 1) &&
+            (v.EdgeFeather is null || Between(v.EdgeFeather.Value, 0, .25));
         if (!Between(mask.CenterX, 0, 1) || !Between(mask.CenterY, 0, 1) ||
             !Between(mask.Width, .02, 1.5) || !Between(mask.Height, .02, 1.5) ||
             !Between(mask.Feather, 0, .25))
@@ -264,8 +360,7 @@ public sealed record ClipMask(
         {
             var vertices = mask.PolygonVertices;
             if (vertices is null || vertices.Count is < 3 or > MaxPolygonVertices ||
-                vertices.Any(v => v is null ||
-                    !Between(v.X, 0, 1) || !Between(v.Y, 0, 1)) ||
+                vertices.Any(v => !ValidVertex(v)) ||
                 mask.PolygonKeys?.Count > MaxPolygonKeys)
                 return false;
             var lastShape = -1.0;
@@ -274,8 +369,7 @@ public sealed record ClipMask(
                 if (key is null || !Between(key.Time, 0, duration + 1e-6) ||
                     key.Time <= lastShape || key.Vertices is null ||
                     key.Vertices.Count != vertices.Count ||
-                    key.Vertices.Any(v => v is null ||
-                        !Between(v.X, 0, 1) || !Between(v.Y, 0, 1)))
+                    key.Vertices.Any(v => !ValidVertex(v)))
                     return false;
                 lastShape = key.Time;
             }

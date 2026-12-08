@@ -150,6 +150,27 @@ internal static class MaskMotionTracker
             // generating wildly incorrect tracking coordinates.
             if (best / 165.0 > 43)
                 break;
+            // Forward/backward consistency rejects ambiguous matches and occlusion.
+            var reverseBest = double.PositiveInfinity;
+            var reverseX = bx; var reverseY = by;
+            for (var ry = -11; ry <= 11; ry++)
+            for (var rx = -11; rx <= 11; rx++)
+            {
+                var nx = bx + rx; var ny = by + ry;
+                if (nx < 15 || nx >= FrameWidth-15 || ny < 12 || ny >= FrameHeight-12)
+                    continue;
+                var error = 0;
+                for (var sy = -10; sy <= 10; sy += 2)
+                for (var sx = -14; sx <= 14; sx += 2)
+                    error += Math.Abs(next[(by+sy)*FrameWidth+bx+sx] -
+                        template[(ny+sy)*FrameWidth+nx+sx]);
+                if (error < reverseBest)
+                {
+                    reverseBest = error; reverseX = nx; reverseY = ny;
+                }
+            }
+            if (Math.Abs(reverseX-originX)>2 || Math.Abs(reverseY-originY)>2)
+                break;
             positionX += bx - currentX + SubPixel(Difference(bx - 1, by), best, Difference(bx + 1, by));
             positionY += by - currentY + SubPixel(Difference(bx, by - 1), best, Difference(bx, by + 1));
             currentX = Math.Clamp((int)Math.Round(positionX), 15, FrameWidth - 16);

@@ -159,9 +159,9 @@ public partial class MainWindow
                 return;
             }
             var index = clip.Masks.FindIndex(m => m.Id == mask.Id);
-            if (index < 0)
+            if (index < 0 || clip.Masks[index] != mask || cancellation.IsCancellationRequested)
             {
-                SetStatus("Tracking result discarded: mask was removed.");
+                SetStatus("Tracking result discarded: mask changed or analysis cancelled.");
                 return;
             }
             var updated = clip.Masks[index].WithTracking(points);
