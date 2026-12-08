@@ -2,84 +2,155 @@ using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
-/// <summary>
-/// Stateless software video filters shared by all FFmpeg render paths. Spatial
-/// sampling is intentional: a still seek must not depend on previous decoded
-/// frames. No effect accepts user-supplied filter expressions.
-/// </summary>
+/// <summary>Whitelisted spatial and finite-history software filters. The
+/// working depth is explicit for generated RGB math, and time-varying grain
+/// is a function of pixel position and the original clip clock.</summary>
 internal static class ExpandedVideoEffectFilters
 {
     private static string N(double value) => ClipEffectFilterBuilder.Number(value);
     private static int Pixels(double value, int min = 1) =>
         Math.Max(min, (int)Math.Round(value, MidpointRounding.AwayFromZero));
+    private static string Format(int depth) => depth == 10 ? ",format=gbrap10le" : ",format=gbrap";
+    private static string Rgb(int depth, Func<string, string> expression,
+        string alpha = "alpha(X,Y)", bool nearest = false) =>
+        Format(depth) + ",geq=r='" + expression("r") + "':g='" + expression("g") +
+        "':b='" + expression("b") + "':a='" + alpha + "':interpolation=" +
+        (nearest ? "nearest" : "bilinear");
+    private static string At(string c, string x, string y) => c + "(" + x + "," + y + ")";
 
-    // geq negotiates planar RGB at the input depth (including 10-bit) rather
-    // than forcing packed 8-bit RGBA. Explicit alpha and nearest sampling
-    // preserve the alpha plane for colour-only effects.
-    private static string Rgb(Func<string, string> expression, string alpha = "alpha(X,Y)") =>
-        ",geq=r='" + expression("r") + "':g='" + expression("g") +
-        "':b='" + expression("b") + "':a='" + alpha + "':interpolation=nearest";
-
-    private static string RgbIdentity => Rgb(c => c + "(X,Y)");
-
-    public static string Build(StackEffectKind kind, double a, string name)
+    public static string Build(StackEffect effect, double a, string name,
+        double timeOffset, int depth)
     {
         if (Math.Abs(a) < 1e-6) return "";
         var amount = N(a);
-        return kind switch
+        double P(int slot) => StackEffectRules.ParameterValue(effect, slot);
+        var max = depth == 10 ? 1023 : 255;
+        return effect.Kind switch
         {
             StackEffectKind.DirectionalMotionBlur =>
-                ",gblur=sigma=" + amount + ":sigmaV=0:planes=7",
-            StackEffectKind.Glow => Diffusion(a, name, redOnly: false),
-            // No temporal RNG flag: identical frames have identical grain even
-            // when decoded in a different window. Alpha strength stays zero.
-            StackEffectKind.FilmGrain => RgbIdentity +
-                ",noise=c0s=" + Pixels(a) + ":c1s=" + Pixels(a) +
-                ":c2s=" + Pixels(a) + ":c0_seed=1234:c1_seed=2345:c2_seed=3456",
-            StackEffectKind.ChromaticAberration =>
-                ",rgbashift=rh=" + Pixels(a) + ":bh=-" + Pixels(a) + ":edge=smear",
-            StackEffectKind.RadialBlur => Rgb(c => Radial(c, a)),
-            StackEffectKind.Vignette => Rgb(c =>
-                c + "(X,Y)*(1-" + amount +
-                "*min(1,2*((X/W-0.5)*(X/W-0.5)+(Y/H-0.5)*(Y/H-0.5))))"),
+                Rgb(depth, c => Directional(c, a, P(1))),
+            StackEffectKind.Glow => Diffusion(a, P(1), name, depth, false),
+            StackEffectKind.FilmGrain => Grain(a, P(1), "0", depth),
+            StackEffectKind.AnimatedFilmGrain => Grain(a, P(1),
+                "floor((T+" + N(timeOffset) + ")*" + N(P(2)) + "+0.00001)", depth),
+            StackEffectKind.ChromaticAberration => Chromatic(a, P(1), depth),
+            StackEffectKind.RadialBlur => Rgb(depth, c => Radial(c, a, P(1), P(2))),
+            StackEffectKind.Vignette => Rgb(depth, c =>
+                c + "(X,Y)*(1-" + amount + "*min(1,2*((X/W-" + N(P(1)) +
+                ")*(X/W-" + N(P(1)) + ")+(Y/H-" + N(P(2)) +
+                ")*(Y/H-" + N(P(2)) + "))))"),
             StackEffectKind.LensDistortion =>
-                ",lenscorrection=k1=" + amount + ":i=bilinear:fc=black@0",
+                ",lenscorrection=k1=" + amount + ":k2=" + N(P(1)) + ":i=bilinear:fc=black@0",
             StackEffectKind.NoiseReduction =>
                 ",median=radius=" + Pixels(a) + ":planes=7",
             StackEffectKind.Pixelation =>
                 ",pixelize=w=" + Pixels(a) + ":h=" + Pixels(a) + ":planes=7",
             StackEffectKind.EdgeDetection =>
-                RgbIdentity + ",sobel=planes=7:scale=" + amount,
-            StackEffectKind.Displacement => Displacement(a),
-            StackEffectKind.TiltShift => TiltShift(a, name),
-            StackEffectKind.Halation => Diffusion(a, name, redOnly: true),
+                Format(depth) + ",sobel=planes=7:scale=" + amount,
+            StackEffectKind.Displacement => Displacement(a, P(1), P(2), depth),
+            StackEffectKind.TiltShift => TiltShift(a, P(1), P(2), name, depth),
+            StackEffectKind.Halation => Diffusion(a, P(1), name, depth, true),
             StackEffectKind.AdaptiveSharpen =>
                 ",cas=strength=" + amount + ":planes=7",
-            _ => throw new ArgumentOutOfRangeException(nameof(kind))
+            StackEffectKind.LensFlare => Flare(a, P(1), P(2), depth, max),
+            StackEffectKind.DropShadow => Shadow(a, P(1), P(2), depth, max),
+            StackEffectKind.MotionTrails => Temporal(a, name, depth, 5, "1 1 2 3 5"),
+            StackEffectKind.TemporalShutterBlur => Temporal(a, name, depth, 3, "1 1 1"),
+            _ => throw new ArgumentOutOfRangeException(nameof(effect))
         };
     }
 
-    private static string Radial(string channel, double strength)
+    private static (double X, double Y) Vector(double distance, double degrees)
     {
-        // Five bounded taps. Their positions depend only on the current frame
-        // dimensions and amount, not playback direction or a frame counter.
-        var samples = Enumerable.Range(0, 5).Select(i =>
+        var angle = degrees * Math.PI / 180;
+        return (distance * Math.Cos(angle), distance * Math.Sin(angle));
+    }
+
+    private static string Add(string coordinate, double value) =>
+        "(" + coordinate + "+(" + N(value) + "))";
+
+    private static string Directional(string channel, double radius, double angle)
+    {
+        var (x, y) = Vector(radius, angle);
+        return "(" + string.Join("+", Enumerable.Range(-4, 9).Select(i =>
+            At(channel, Add("X", x * i / 4), Add("Y", y * i / 4)))) + ")/9";
+    }
+
+    private static string Chromatic(double amount, double angle, int depth)
+    {
+        var (x, y) = Vector(amount, angle);
+        return Rgb(depth, c => c == "g" ? "g(X,Y)" :
+            At(c, Add("X", c == "r" ? x : -x), Add("Y", c == "r" ? y : -y)));
+    }
+
+    private static string Radial(string channel, double strength, double cx, double cy)
+    {
+        return "(" + string.Join("+", Enumerable.Range(0, 5).Select(i =>
         {
             var t = N(strength * i / 4);
-            return channel + "(X+(W/2-X)*" + t + ",Y+(H/2-Y)*" + t + ")";
-        });
-        return "(" + string.Join("+", samples) + ")/5";
+            return At(channel, "X+(W*" + N(cx) + "-X)*" + t,
+                "Y+(H*" + N(cy) + "-Y)*" + t);
+        })) + ")/5";
     }
 
-    private static string Displacement(double strength)
+    private static string Grain(double strength, double size, string clock, int depth)
     {
-        var coordinates = "X+" + N(strength) + "*sin(2*PI*Y/H),Y";
-        return Rgb(c => c + "(" + coordinates + ")",
-            "alpha(" + coordinates + ")");
+        // Stateless hash of integer grain cells and clip-local grain time;
+        // no RNG reset, frame-number dependence, or thread-local state.
+        var scale = N(size);
+        var hash = "sin((floor(X/" + scale + ")*12.9898+floor(Y/" + scale +
+            ")*78.233+(" + clock + ")*37.719))*43758.5453";
+        var noise = "(2*((" + hash + ")-floor(" + hash + "))-1)";
+        var max = depth == 10 ? 1023 : 255;
+        return Rgb(depth, c => "clip(" + c + "(X,Y)+" + N(strength / 100) +
+            "*" + N(max) + "*" + noise + ",0," + N(max) + ")", nearest: true);
     }
 
-    // Each invocation (including the low/high animation endpoints) receives
-    // its own graph label. The result is a suffix with one open output.
+    private static string Displacement(double strength, double cycles, double phase, int depth)
+    {
+        var x = "X+" + N(strength) + "*sin(2*PI*Y/H*" + N(cycles) + "+" +
+            N(phase * Math.PI / 180) + ")";
+        return Rgb(depth, c => At(c, x, "Y"), At("alpha", x, "Y"));
+    }
+
+    private static string Flare(double strength, double cx, double cy, int depth, int max)
+    {
+        // Broad halo, bright core and one mirrored ghost. Analytic and
+        // resolution-independent, not a simulated physical lens.
+        string Radius(double x, double y) => "((X/W-" + N(x) + ")*(X/W-" + N(x) +
+            ")+(Y/H-" + N(y) + ")*(Y/H-" + N(y) + "))";
+        var d = Radius(cx, cy);
+        var ghost = Radius(1 - cx, 1 - cy);
+        var intensity = N(strength) + "*(0.65*exp(-180*" + d +
+            ")+0.25*exp(-14*" + d + ")+0.10*exp(-100*" + ghost + "))";
+        return Rgb(depth, c =>
+        {
+            var target = max * (c == "r" ? 1 : c == "g" ? .85 : .55);
+            return c + "(X,Y)+(" + N(target) + "-" + c + "(X,Y))*(" + intensity + ")";
+        });
+    }
+
+    private static string Shadow(double strength, double distance, double angle, int depth, int max)
+    {
+        var (x, y) = Vector(distance, angle);
+        // Sample zero beyond the canvas rather than extending the edge matte.
+        string Alpha(double dx, double dy)
+        {
+            var sx = Add("X", -x + dx);
+            var sy = Add("Y", -y + dy);
+            return "if(between(" + sx + ",0,W-1)*between(" + sy +
+                ",0,H-1)," + At("alpha", sx, sy) + ",0)";
+        }
+        var soft = "(" + string.Join("+", new[] { Alpha(0, 0), Alpha(-3, 0),
+            Alpha(3, 0), Alpha(0, -3), Alpha(0, 3) }) + ")/5";
+        var alpha = "alpha(X,Y)";
+        var combined = "(" + alpha + "+" + N(strength) + "*(" + soft +
+            ")*(1-" + alpha + "/" + N(max) + "))";
+        // Straight-alpha RGB over a black shadow. Fully opaque pixels keep
+        // their RGB; transparent pixels gain a soft black alpha silhouette.
+        return Rgb(depth, c => c + "(X,Y)*" + alpha + "/max(1," + combined + ")", combined);
+    }
+
     private static string Branch(string name, string effect, string merge)
     {
         var id = "expanded" + name;
@@ -89,28 +160,32 @@ internal static class ExpandedVideoEffectFilters
             "result];[" + id + "result]null";
     }
 
-    private static string Diffusion(double strength, string name, bool redOnly)
+    private static string Diffusion(double strength, double radius, string name, int depth, bool redOnly)
     {
         var opacity = N(strength);
-        // Planar RGB is G,B,R,A. Screen the soft image over the original.
-        // For halation only the red component participates; the original
-        // alpha is never brightened or blurred.
-        var blend = ",blend=" +
+        var blend = "blend=" +
             (redOnly ? "c0_mode=normal:c1_mode=normal:" :
                 "c0_mode=screen:c0_opacity=" + opacity +
                 ":c1_mode=screen:c1_opacity=" + opacity + ":") +
-            "c2_mode=screen:c2_opacity=" + opacity + ":c3_mode=normal:shortest=1";
-        return RgbIdentity + Branch(name, ",gblur=sigma=8:planes=7", blend.TrimStart(','));
+            "c2_mode=screen:c2_opacity=" + opacity + ":c3_expr='A':shortest=1";
+        return Format(depth) + Branch(name, ",gblur=sigma=" + N(radius) + ":planes=7", blend);
     }
 
-    private static string TiltShift(double strength, string name)
+    private static string TiltShift(double strength, double centre, double width, string name, int depth)
     {
-        // A fixed central focus band, with a smooth linear transition toward
-        // the upper and lower edges. Same weights on every colour plane.
-        var weight = N(strength) + "*min(1,max(0,(abs(2*Y/H-1)-0.2)/0.6))";
-        var expression = "A*(1-(" + weight + "))+B*(" + weight + ")";
-        return Branch(name, ",gblur=sigma=10:planes=7",
-            "blend=c0_expr='" + expression + "':c1_expr='" + expression +
-            "':c2_expr='" + expression + "':c3_expr='A':shortest=1");
+        var weight = N(strength) + "*min(1,max(0,(abs(Y/H-" + N(centre) +
+            ")-" + N(width / 2) + ")/" + N(Math.Max(.05, .5 - width / 2)) + "))";
+        return Format(depth) + Branch(name, ",gblur=sigma=10:planes=7", Blend(weight));
     }
+
+    private static string Blend(string weight)
+    {
+        var expression = "A*(1-(" + weight + "))+B*(" + weight + ")";
+        return "blend=c0_expr='" + expression + "':c1_expr='" + expression +
+            "':c2_expr='" + expression + "':c3_expr='A':shortest=1";
+    }
+
+    private static string Temporal(double amount, string name, int depth, int frames, string weights) =>
+        Format(depth) + Branch(name, ",tmix=frames=" + frames + ":weights='" + weights +
+            "':planes=7", Blend(N(amount)));
 }
