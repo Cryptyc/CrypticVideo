@@ -41,6 +41,74 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("native GPU export admission preserves software, HDR, professional and fractional-frame delivery", () =>
+{
+    var rate = SequenceFrameRate.Fps59_94;
+    var clip = new RenderClip("fixture", "fixture.mp4", 0, 0,
+        SequenceTimecode.SecondsAt(120, rate), 0,
+        new ClipEffects(), false, false, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0,
+        ColourInfo: new MediaColourInfo());
+    var sequence = new RenderSequence(new[] { clip }, clip.Duration,
+        SequenceSettings.Default with { FrameRate = rate });
+    var settings = new ExportSettings("fixture.mp4", "auto", 1920, 1080,
+        8000, Mode: ExportEncoderMode.Automatic);
+    bool Eligible(ExportSettings candidate) =>
+        NativeGpuExportService.SupportsSettings(sequence, candidate, background: false);
+    Expect(Eligible(settings), "compatible SDR export rejected");
+    Expect(Eligible(settings with { Codec = ExportVideoCodec.Hevc }), "HEVC rejected");
+    Expect(!Eligible(settings with { Mode = ExportEncoderMode.SoftwareOnly }), "software overridden");
+    Expect(!Eligible(settings with { Mode = ExportEncoderMode.Manual }), "manual encoder overridden");
+    Expect(!Eligible(settings with { TwoPass = true }), "two-pass overridden");
+    Expect(!Eligible(settings with { OutputColour = VideoColourSpace.Rec2020Pq }), "HDR quantized");
+    Expect(!Eligible(settings with { Format = ProfessionalExportFormat.MovProRes }), "master overridden");
+    Expect(!Eligible(settings with { Width = 1080, Height = 1920 }), "portrait distorted");
+    Expect(!NativeGpuExportService.SupportsSettings(sequence, settings, background: true),
+        "background export unexpectedly opted in");
+    Expect(!NativeGpuExportService.SupportsSettings(sequence with {
+        DurationSeconds = sequence.DurationSeconds + .003 }, settings, false),
+        "partial frame silently rounded");
+    Expect(!NativeGpuExportService.SupportsSettings(sequence with {
+        Clips = new[] { clip with { ColourInfo = new MediaColourInfo(BitDepth: 10) } }
+    }, settings, false), "10-bit source quantized");
+    Expect(NativeGpuExportService.FrameCount(sequence) == 120, "rational frame count wrong");
+    Expect(NativeGpuExportService.ParityFrames(120, rate).SequenceEqual(new long[] { 0, 1, 119 }),
+        "native parity samples incorrect");
+    Expect(NativeGpuExportService.ParityFrames(1, rate).SequenceEqual(new long[] { 0 }),
+        "one-frame sample duplicated");
+    var inputs = new ProcessStartInfo();
+    Expect(TimelineRenderService.AppendExportInputs(inputs, sequence) == 1 &&
+        inputs.ArgumentList.Contains("fixture.mp4"), "production input numbering changed");
+});
+
+Check("native delivery validator fails closed on wrong timing, colour, streams or frame count", () =>
+{
+    var rate = SequenceFrameRate.Fps29_97;
+    var settings = new ExportSettings("fixture.mp4", "auto", 1920, 1080, 8000,
+        Mode: ExportEncoderMode.Automatic);
+    const string valid = """
+        {"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080,
+        "pix_fmt":"yuv420p","avg_frame_rate":"30000/1001","nb_frames":"300","start_time":"0.000000",
+        "duration":"10.010000","color_range":"tv","color_space":"bt709","color_transfer":"bt709",
+        "color_primaries":"bt709"},{"codec_type":"audio","codec_name":"aac","sample_rate":"48000","channels":2}]}
+        """;
+    NativeGpuExportService.ValidateMetadata(valid, settings, rate, 300, true);
+    void Reject(string bad, bool audio = true)
+    {
+        try { NativeGpuExportService.ValidateMetadata(bad, settings, rate, 300, audio); }
+        catch (InvalidOperationException) { return; }
+        throw new InvalidOperationException("Invalid native delivery metadata was accepted.");
+    }
+    Reject(valid.Replace("\"300\"", "\"299\""));
+    Reject(valid.Replace("30000/1001", "30/1"));
+    Reject(valid.Replace("10.010000", "10.000000"));
+    Reject(valid.Replace("yuv420p", "yuv420p10le"));
+    Reject(valid.Replace("bt709", "bt2020"));
+    Reject(valid.Replace("\"tv\"", "\"pc\""));
+    Reject(valid.Replace("\"48000\"", "\"44100\""));
+    Reject(valid, audio: false);
+});
+
 Check("global resource admission prioritises visible work, cancels waiters and returns leases", () =>
 {
     var manager = new GlobalResourceManager(3, 3);
