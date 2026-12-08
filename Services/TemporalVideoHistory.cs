@@ -25,6 +25,33 @@ internal static class TemporalVideoHistory
             clip.TrackIndex < 0 || clip.TrackIndex >= tracks.Count ||
             tracks[clip.TrackIndex].Visible);
 
+    private static bool NeedsClock(RenderSequence sequence) =>
+        sequence.Clips.Any(c => Visible(sequence, c) &&
+            ((c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled &&
+                (StackEffectRules.IsTemporal(e.Kind) ||
+                 e.Kind == StackEffectKind.AnimatedFilmGrain)) == true ||
+             c.NestedSequence is { } nested && NeedsClock(nested)));
+
+    // A temporal adjustment consumes earlier frames of the underlying
+    // composite, including media with no local effects. Mark all ordinary
+    // video leaves consistently in both export and preview; do not alter
+    // projects without clock-dependent effects.
+    internal static RenderSequence PrepareClock(RenderSequence sequence, bool inherited = false)
+    {
+        if (!inherited && !NeedsClock(sequence)) return sequence;
+        var changed = false;
+        var clips = sequence.Clips.Select(c =>
+        {
+            var nested = c.NestedSequence is { } child ? PrepareClock(child, true) : null;
+            var stable = c.StableVideoClock || (!c.IsAudio && !c.IsStillImage &&
+                !c.IsAdjustmentLayer && nested is null && !c.TimeRemap.Enabled);
+            if (ReferenceEquals(nested, c.NestedSequence) && stable == c.StableVideoClock) return c;
+            changed = true;
+            return c with { NestedSequence = nested, StableVideoClock = stable };
+        }).ToArray();
+        return changed ? sequence with { Clips = clips } : sequence;
+    }
+
     internal static bool HasEffects(RenderSequence sequence) =>
         sequence.Clips.Any(c => Visible(sequence, c) &&
             Frames(c.SoftwareEffectStack ?? c.Effects.EffectStack) > 0);
