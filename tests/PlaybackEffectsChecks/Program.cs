@@ -64,6 +64,14 @@ Check("audio graph handoff is sample exact and retires the old source", () =>
     b.RetireAsync().GetAwaiter().GetResult();
 });
 
+Check("spectral denoise preserves programme sample range and automation clock", () =>
+{
+    var filter = AudioMixerFilterBuilder.TrackFilters(new AudioTrackSettings(NoiseReductionEnabled: true));
+    Expect(filter.Contains("apad=pad_len=1200,afftdn=") &&
+        filter.Contains("atrim=start_sample=1200,asetpts=PTS-STARTPTS"),
+        "denoise introduces uncorrected sample delay");
+});
+
 Check("persistent reference filter scripts preserve graph labels and avoid command-line limits", () =>
 {
     var longFilter = string.Join(",", Enumerable.Repeat("volume=1", 5000));

@@ -2114,6 +2114,11 @@ public partial class MainWindow : Window
         StopVoiceoverForPause();
         StopReverseShuttle();
         CancelVstAudioPreparation();
+        // Explicit pause/seek ends any persistent trim transport. Ordinary
+        // Play must not inherit a stale loop range before the dialog ticks.
+        _professionalTrimPlaybackStart = null;
+        _professionalTrimPlaybackEnd = null;
+        _vstLatencyRecoveryRevision = -1;
         var wasPlaying = _playingRequested;
         ClearHighFidelityStill();
         _playingRequested = false;
@@ -2354,7 +2359,8 @@ public partial class MainWindow : Window
             var captured = sequence;
             var streamVst3 = CanStreamVst3Preview(sequence);
             if (!ResolveVst3PreviewAudio(ref sequence, streamVst3)) return;
-            if (_project.PlayheadSeconds >= sequence.DurationSeconds - .001)
+            var playbackStart = _professionalTrimPlaybackStart ?? _project.PlayheadSeconds;
+            if (playbackStart >= sequence.DurationSeconds - .001)
             {
                 PausePlayback();
                 SetStatus("Playback reached the end of the timeline.");
@@ -2398,7 +2404,7 @@ public partial class MainWindow : Window
                 RequestRenderCacheSchedule();
 
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
-                _project.PlayheadSeconds, _decodeMode, gpuFirst: _activeGpuFirstPlayback,
+                playbackStart, _decodeMode, gpuFirst: _activeGpuFirstPlayback,
                 endAt: _professionalTrimPlaybackEnd, streamVst3: streamVst3,
                 loop: _professionalTrimPlaybackEnd.HasValue);
             if (_professionalTrimPlaybackEnd.HasValue)
@@ -2578,7 +2584,7 @@ public partial class MainWindow : Window
             SetStatus(error);
             return;
         }
-         PausePlayback();
+        PausePlayback();
         SetViewerPreviewFeedback("Playback failed · see status bar");
         DiagnosticsLog.Write("Preview playback failure: " + error);
         SetStatus($"Preview error: {error}");

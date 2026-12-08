@@ -12,7 +12,8 @@ The managed mixer applies live three-band EQ, linked compression, gain/pan,
 mute/solo, sample-time automation, RMS sidechain ducking, master gain and a
 linked sample-peak limiter. EQ changes crossfade for 5 ms; fader changes ramp.
 Spectral noise reduction remains FFmpeg-backed and is part of stem identity;
-a persistent strip filter now runs across dry decoder windows.
+a persistent strip filter now runs across dry decoder windows. The shared
+48 kHz spectral denoise path compensates its 1,200-sample analysis delay.
 The default limiter now uses a zero-lookahead managed peak limiter during
 eligible preview; its dynamics and the managed EQ/compressor/ducking are not
 claimed to be bit-identical to the FFmpeg export reference. EBU normalization
@@ -22,7 +23,8 @@ FFmpeg or VST3 graph (including spectral NR, loudness target and clip DSP)
 prime one independent replacement at a future frame-aligned sample boundary.
 The output callback crossfades 240 frames and retains the WASAPI device and
 clock; the retired producer is canceled off the callback. Rapid requests
-coalesce and a missed prime retries once. Ineligible or repeatedly failing
+coalesce and a missed prime retries once. Edits that also change the picture
+restart both clocks together rather than showing new pictures against old audio. Ineligible or repeatedly failing
 graphs use the bounded ordinary restart path. Audio-only edits retain the
 software video graph when its exact video signature is unchanged.
 Diagnostics and the viewer record startup, PCM queue lead, estimated endpoint
@@ -34,7 +36,8 @@ Clip and fade-lead delays use 48 kHz sample units instead of rounded
 milliseconds in the shared preview/export graph. Bounded trim playback uses
 an immutable, fully primed PCM loop of at most 3.2 seconds, including supported
 streaming VST3 effects. The sound device and sample clock stay open across
-repetitions; video deadlines advance by the exact PCM loop length. The video
+repetitions; pause/seek/dialog exit releases the loop, and edit re-primes keep
+the original In/Out. video deadlines advance by the exact PCM loop length. The video
 producer repeats bounded queues rather than keeping hundreds of BGRA frames
 resident. Edits restart the bounded loop; a discontinuity in the selected
 source at the cut is not automatically crossfaded. Output-device start is

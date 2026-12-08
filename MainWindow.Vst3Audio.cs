@@ -113,7 +113,8 @@ public partial class MainWindow
             prepared = await Vst3AudioPreparation.PrepareAsync(source, token);
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                if (_closing || token.IsCancellationRequested)
+                if (_closing || token.IsCancellationRequested ||
+                    !ReferenceEquals(_vstAudioPrepareCancel, owner))
                     return;
                 // Use a single immutable bounce for all transport windows.
                 // It is valid for its content key even if the project
@@ -134,7 +135,8 @@ public partial class MainWindow
             if (!token.IsCancellationRequested)
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
-                    if (revision != _revision || _closing) return;
+                    if (revision != _revision || _closing ||
+                        !ReferenceEquals(_vstAudioPrepareCancel, owner)) return;
                     PausePlayback();
                     SetStatus("VST3 preview could not start: " + ex.Message +
                         " Bypass the failing plug-in or inspect its preset.");
@@ -143,12 +145,15 @@ public partial class MainWindow
         finally
         {
             if (prepared is not null) await prepared.DisposeAsync();
-            if (ReferenceEquals(_vstAudioPrepareCancel, owner))
+            await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                _vstPreparingKey = null;
-                _vstAudioPrepareCancel = null;
-            }
-            owner.Dispose();
+                if (ReferenceEquals(_vstAudioPrepareCancel, owner))
+                {
+                    _vstPreparingKey = null;
+                    _vstAudioPrepareCancel = null;
+                }
+                owner.Dispose();
+            });
         }
     }
 

@@ -33,11 +33,19 @@ internal static class AudioMixerFilterBuilder
             N(keys[0].Value) + "\\," + tail + ")";
     }
 
+    // afftdn's 25 ms analysis hop at 48 kHz delays the signal by 1,200
+    // samples. Feed the tail with zeros and remove precisely that leading
+    // delay before subsequent automation/summing. Both preview and export
+    // consume the same time-aligned strip, including short clips.
+    internal static string CompensatedDenoise(string filter) =>
+        "aresample=48000,apad=pad_len=1200," + filter +
+        ",atrim=start_sample=1200,asetpts=PTS-STARTPTS";
+
     public static string TrackFilters(AudioTrackSettings strip, double sequenceOffset = 0)
     {
         var filters = new List<string>();
         if (strip.NoiseReductionEnabled)
-            filters.Add($"afftdn=nr={N(Math.Max(.1, strip.NoiseReductionDb))}");
+            filters.Add(CompensatedDenoise($"afftdn=nr={N(Math.Max(.1, strip.NoiseReductionDb))}"));
         if (strip.EqLowDb != 0)
             filters.Add($"bass=g={N(strip.EqLowDb)}:f=120");
         if (strip.EqMidDb != 0)

@@ -19,6 +19,7 @@ public partial class MainWindow
     private Action<int, double>? _professionalTrimLoopEnded;
     private Action<int, int>? _professionalTrimLoopStarted;
     private Action<string>? _professionalTrimLoopFailed;
+    private double? _professionalTrimPlaybackStart;
     private double? _professionalTrimPlaybackEnd;
     private int _matchFrameSerial;
     private CancellationTokenSource? _matchFrameCancel;
@@ -222,15 +223,20 @@ public partial class MainWindow
         long lastProgress = 0;
         void StopLoop(string? reason = null, bool pause = true)
         {
+            // The dialog owns an indefinitely repeating PCM stream, not
+            // a one-shot segment. Stop even if the project/clip is invalid
+            // or a restart has temporarily detached the generation.
+            var ownsLoop = looping && _professionalTrimPlaybackEnd.HasValue;
             looping = false;
             timer.Stop();
             _professionalTrimLoopEnded = null;
             _professionalTrimLoopStarted = null;
             _professionalTrimLoopFailed = null;
             naturalEnd = false;
+            _professionalTrimPlaybackStart = null;
             _professionalTrimPlaybackEnd = null;
             loop.Content = "Loop cut in program viewer";
-            if (pause && Valid()) PausePlayback();
+            if (ownsLoop || (pause && Valid())) PausePlayback();
             if (reason is not null) info.Text = reason;
         }
         void RestartLoop()
@@ -245,6 +251,7 @@ public partial class MainWindow
             naturalEnd = false;
             loopGeneration = -1;
             SeekTo(loopStart);
+            _professionalTrimPlaybackStart = loopStart;
             _professionalTrimPlaybackEnd = loopEnd;
             lastProgress = _compositePlayer.PresentationTicks;
             progressWatch.Restart();
@@ -275,8 +282,15 @@ public partial class MainWindow
         {
             if (!looping || !Valid()) { StopLoop(pause: false); return; }
             if (naturalEnd) { RestartLoop(); return; }
-            if (!_playingRequested)
+            if (!_playingRequested || !_professionalTrimPlaybackEnd.HasValue)
             { StopLoop("Loop stopped: playback ended unexpectedly or was interrupted.", pause: false); return; }
+            if (_activePlaybackGeneration < 0 && loopGeneration >= 0)
+            {
+                // An edit may re-prime the same owned loop. Its new start
+                // callback renews the generation without abandoning the In.
+                loopGeneration = -1;
+                progressWatch.Restart();
+            }
             if (loopGeneration < 0)
             {
                 var limit = _vstAudioPrepareCancel is { IsCancellationRequested: false }
