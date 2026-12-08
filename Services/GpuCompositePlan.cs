@@ -154,7 +154,8 @@ internal sealed class GpuCompositePlan
                  StackEffectKind.Blur or StackEffectKind.Sharpen or
                  StackEffectKind.Exposure or StackEffectKind.Contrast or
                  StackEffectKind.Saturation or StackEffectKind.Gamma or
-                 StackEffectKind.Vibrance)) ||
+                 StackEffectKind.Vibrance or StackEffectKind.Vignette or
+                 StackEffectKind.LensFlare)) ||
                 stack.Count(e => e.Kind is StackEffectKind.Blur or
                     StackEffectKind.Sharpen) > 1)
                 throw new NotSupportedException(
@@ -178,6 +179,17 @@ internal sealed class GpuCompositePlan
 
             if (!adjustment)
             {
+                // New analytic effects are defined on the fitted canvas.
+                // Non-16:9 PNGs cannot use the native approximation safely.
+                if (clip.IsStillImage && stack.Any(e => e.Kind is
+                    StackEffectKind.Vignette or StackEffectKind.LensFlare))
+                {
+                    var still = media.FirstOrDefault(m => string.Equals(m.FilePath,
+                        clip.SourcePath, StringComparison.OrdinalIgnoreCase));
+                    if (still is null || still.Height <= 0 ||
+                        Math.Abs(still.Width / (double)still.Height - 16d / 9d) > .005)
+                        throw new NotSupportedException("Canvas-relative effects need a fitted 16:9 native source.");
+                }
                 if (!File.Exists(clip.SourcePath) ||
                     clip.IsStillImage && !clip.SourcePath.EndsWith(
                         ".png", StringComparison.OrdinalIgnoreCase))
@@ -397,9 +409,16 @@ internal sealed class GpuCompositePlan
                     StackEffectKind.Vibrance => 7,
                     StackEffectKind.Blur => 8,
                     StackEffectKind.Sharpen => 9,
+                    StackEffectKind.Vignette => 10,
+                    StackEffectKind.LensFlare => 11,
                     _ => 0
                 };
-                var effectValue = new Vector4(kind, amount, 0, 0);
+                // Both additional controls fit the existing 352-byte shader ABI.
+                var effectValue = kind is 10 or 11
+                    ? new Vector4(kind, amount,
+                        (float)StackEffectRules.ParameterValue(effect, 1),
+                        (float)StackEffectRules.ParameterValue(effect, 2))
+                    : new Vector4(kind, amount, 0, 0);
                 switch (j)
                 {
                     case 0: param.Effect0 = effectValue; break;
