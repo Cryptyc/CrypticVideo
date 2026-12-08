@@ -444,6 +444,21 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float s=sin(Transform.w),c=cos(Transform.w);
     float2 sourceUV=float2(c*offset.x+s*offset.y,
         -s*offset.x+c*offset.y)/zoom+.5;
+    if(!adjust && Operation.y<-.5) {
+        // The admitted native pin has no other masks/effects/affine
+        // operations. Evaluate the same integer-pixel normalized inverse
+        // homography as FFmpeg geq and sample [0,W-1] / [0,H-1].
+        float2 size=MaskControl.zw;
+        float2 dst=(i.position.xy-.5)/size;
+        float denominator=dot(Polygon[1].zw,dst)+1;
+        if(denominator<.000001)
+            return float4(MonitorSignal(base.rgb,i.position.xy),base.a);
+        float2 warped=float2(dot(Polygon[0].xyz,float3(dst,1)),
+            dot(float3(Polygon[0].w,Polygon[1].xy),float3(dst,1)))/denominator;
+        if(any(warped<0)||any(warped>1))
+            return float4(MonitorSignal(base.rgb,i.position.xy),base.a);
+        sourceUV=(warped*(size-1)+.5)/size;
+    }
     if(!adjust&&(any(sourceUV<0)||any(sourceUV>1)))
         return float4(MonitorSignal(base.rgb,i.position.xy),base.a);
 
@@ -1653,7 +1668,7 @@ public:
 extern "C" {
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 12 adds explicit ring successor indices to mask vertices.
-    return 12;
+    return 13;
 }
 __declspec(dllexport) int __cdecl cv_composite_open(
     const wchar_t* const* paths,int count,int width,int height,

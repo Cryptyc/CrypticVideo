@@ -13,7 +13,7 @@ namespace CrypticVideo.Services;
 internal sealed record GpuCompositeLayer(RenderClip Clip,
     double TrackOpacity, IReadOnlyList<ClipMask> Masks,
     ColorGrade BasicGrade, bool Grayscale, bool IsAdjustment = false,
-    IReadOnlyList<int[]>? MaskPlans = null);
+    IReadOnlyList<int[]>? MaskPlans = null, ClipMask? CornerPin = null);
 
 /// <summary>
 /// Explicit blittable native ABI: 3662 float4 slots = 58592 bytes. Keep the
@@ -176,15 +176,32 @@ internal sealed class GpuCompositePlan
                     "HLSL supports up to four ordered colour effects, " +
                     "including at most one spatial blur or sharpen pass.");
 
-            var masks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
+            var activeMasks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
                 Array.Empty<ClipMask>();
-            if (masks.Length > ClipMask.MaxPerClip || masks.Any(m =>
-                m.Application == MaskApplication.CornerPin || m.LegacyFeather ||
+            if (activeMasks.Length > ClipMask.MaxPerClip || activeMasks.Any(m =>
+                m.LegacyFeather ||
                 !ClipMask.IsValid(m, clip.FullMaskDuration) ||
                 m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height)).Sum() > GpuLayerConstants.MaskVertexBudget))
                 throw new NotSupportedException(
                     "Native mask bank exceeds its validated four-mask/128 vertices per mask budget.");
+            var pins=activeMasks.Where(m=>m.Application==MaskApplication.CornerPin).ToArray();
+            var masks=activeMasks.Where(m=>m.Application!=MaskApplication.CornerPin).ToArray();
+            var pin=pins.FirstOrDefault();
             var grade = fx.Grade is { Enabled: true } g ? g : new ColorGrade();
+            // The first native projective path is deliberately restricted
+            // to canvas-stretched, neutral overlays. The software pipeline
+            // evaluates masks/effects before the warp, then transforms it;
+            // applying those operations after a single GPU sampling pass
+            // would silently change filtering and edge alpha.
+            if(pin is not null && (pins.Length!=1 || adjustment || clip.Fit!=CanvasFit.Stretch ||
+                masks.Length!=0 || stack.Length!=0 || fx.EffectPreset!=ClipEffectPreset.None ||
+                !grade.IsNeutral || Math.Abs(fx.Zoom-1)>1e-6 ||
+                Math.Abs(fx.RotationDegrees)>1e-6 || Math.Abs(fx.PositionX)>1e-6 ||
+                Math.Abs(fx.PositionY)>1e-6 ||
+                clip.Keyframes.Any(k=>k.Property is ClipKeyframeProperty.Zoom or
+                    ClipKeyframeProperty.Rotation or ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY) ||
+                clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve)))
+                throw new NotSupportedException("Native corner pin requires a neutral Stretch overlay without other video masks/effects or motion transitions.");
             // The new shader equations only have one sampling stage and
             // cannot reproduce intermediate clipping after arbitrary colour
             // filters or a second spatial pass. Fail closed for those stacks.
@@ -244,7 +261,7 @@ internal sealed class GpuCompositePlan
                     throw new NotSupportedException(
                         "Native motion graphics require a generated PNG still or " +
                         "an available GPU-decodable video.");
-                if (clip.Fit != CanvasFit.Fit)
+                if (clip.Fit != CanvasFit.Fit && !(pin is not null && clip.Fit==CanvasFit.Stretch))
                     throw new NotSupportedException(
                         "Canvas fill/stretch and unusual pixel aspect ratios " +
                         "require FFmpeg preparation.");
@@ -267,7 +284,7 @@ internal sealed class GpuCompositePlan
             list.Add(new GpuCompositeLayer(clip, track?.Opacity ?? 1,
                 masks, grade,
                 fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment,
-                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray()));
+                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin));
         }
 
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
@@ -445,6 +462,15 @@ internal sealed class GpuCompositePlan
                 param.Polygon7 = values[7];
             }
 
+            if(l.CornerPin is { } cornerPin)
+            {
+                // Operation.Y=-1 selects the inverse projective path.
+                // Legacy polygon diagnostic slots are unused in this mode.
+                var h=CornerPinFilter.MapAt(cornerPin,maskTime);
+                param.Operation.Y=-1;
+                param.Polygon0=new Vector4((float)h.A,(float)h.B,(float)h.C,(float)h.D);
+                param.Polygon1=new Vector4((float)h.E,(float)h.F,(float)h.G,(float)h.H);
+            }
             param.Operation.Z = l.Masks.Count;
             for (var maskIndex = 0; maskIndex < l.Masks.Count; maskIndex++)
             {

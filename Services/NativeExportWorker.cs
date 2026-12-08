@@ -10,7 +10,7 @@ namespace CrypticVideo.Services;
 internal static class NativeExportWorker
 {
     internal const string Argument = "--native-export-worker";
-    private const int Magic = 0x43564536; // CVE6: compound contour topology
+    private const int Magic = 0x43564537; // CVE7: native inverse corner pin
     private const byte Ack = 0xAC;
     private static readonly TimeSpan OperationLimit = TimeSpan.FromSeconds(45);
 
