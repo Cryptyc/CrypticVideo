@@ -1,0 +1,432 @@
+using System.Diagnostics;
+using System.Reflection;
+using System.Text.Json;
+using CrypticVideo.Models;
+using CrypticVideo.Services;
+
+internal static class ReliabilityStress
+{
+    private static readonly string[] Scenarios =
+        ["resources", "audio-admission", "editing-persistence", "scrub-generations", "helper-faults"];
+    private static readonly TimeSpan CaseTimeout = TimeSpan.FromMinutes(5);
+    private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(15);
+
+    internal static bool IsMode(string[] args) => args.Length > 0 && args[0] is
+        "--reliability-stress" or "--reliability-stress-worker" or "--reliability-stress-helper";
+
+    internal static async Task<int> RunAsync(string[] args)
+    {
+        try
+        {
+            if (args[0] == "--reliability-stress-helper")
+            {
+                if (args.Length != 2) return 2;
+                if (args[1] == "flood")
+                {
+                    for (var i = 0; i < 2048; i++) Console.Error.WriteLine(new string('x', 128));
+                    Console.Error.WriteLine("END-OF-ERROR-TAIL");
+                    return 17;
+                }
+                if (args[1] == "stall")
+                {
+                    Console.WriteLine("READY");
+                    await Task.Delay(Timeout.InfiniteTimeSpan);
+                }
+                return 2;
+            }
+            if (args[0] == "--reliability-stress-worker")
+            {
+                if (args.Length != 4 || !Scenarios.Contains(args[1]) ||
+                    !int.TryParse(args[2], out var workerSeed) ||
+                    !int.TryParse(args[3], out var workerRounds) || workerRounds is < 1 or > 10000)
+                    return 2;
+                Console.WriteLine($"BEGIN {args[1]} seed={workerSeed} rounds={workerRounds}");
+                switch (args[1])
+                {
+                    case "resources": await Resources(workerSeed, workerRounds); break;
+                    case "audio-admission": await Audio(workerSeed, workerRounds); break;
+                    case "editing-persistence": await Editing(workerSeed, workerRounds); break;
+                    case "scrub-generations": await Scrub(workerSeed, workerRounds); break;
+                    case "helper-faults": await Helpers(workerRounds); break;
+                }
+                Console.WriteLine("PASS " + args[1]);
+                return 0;
+            }
+            int seed = 142026, rounds = 100;
+            if (args.Length > 4 ||
+                (args.Length >= 2 && !int.TryParse(args[1], out seed)) ||
+                (args.Length >= 3 && (!int.TryParse(args[2], out rounds) || rounds is < 1 or > 10000)))
+            {
+                Console.Error.WriteLine("Usage: --reliability-stress [seed] [rounds 1..10000] [report-root]");
+                return 2;
+            }
+            var root = Path.GetFullPath(args.Length == 4 ? args[3] :
+                Path.Combine(Path.GetTempPath(), "CrypticVideo-reliability"));
+            var folder = Path.Combine(root, DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" +
+                Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            return await RunParent(seed, rounds, folder);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine(ex);
+            return 1;
+        }
+    }
+
+    private static ProcessStartInfo Self(params string[] args)
+    {
+        var path = Environment.ProcessPath ?? throw new InvalidOperationException("Missing process path.");
+        var info = new ProcessStartInfo(path)
+        {
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        // Supports apphost.exe and dotnet <assembly.dll>.
+        if (Path.GetFileNameWithoutExtension(path).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
+            info.ArgumentList.Add(Assembly.GetExecutingAssembly().Location);
+        foreach (var arg in args) info.ArgumentList.Add(arg);
+        return info;
+    }
+
+    private sealed record Result(string Scenario, string Status, int? ExitCode,
+        double Seconds, string Stdout, string Stderr, string? Error);
+
+    private static async Task<int> RunParent(int seed, int rounds, string folder)
+    {
+        var results = new List<Result>();
+        var report = Path.Combine(folder, "report.json");
+        async Task Publish(bool complete)
+        {
+            var data = new
+            {
+                Schema = 1, Seed = seed, Rounds = rounds, Complete = complete,
+                Runtime = Environment.Version.ToString(), OS = Environment.OSVersion.ToString(),
+                Environment.ProcessorCount, CaseTimeoutSeconds = CaseTimeout.TotalSeconds,
+                Passed = complete && results.Count == Scenarios.Length && results.All(x => x.Status == "passed"),
+                Results = results
+            };
+            await File.WriteAllTextAsync(report + ".tmp",
+                JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true }));
+            File.Move(report + ".tmp", report, overwrite: true);
+        }
+        Console.WriteLine($"Reliability seed={seed} rounds={rounds} report={report}");
+        await Publish(false);
+        foreach (var scenario in Scenarios)
+        {
+            var watch = Stopwatch.StartNew();
+            string stdout = scenario + ".stdout.log", stderr = scenario + ".stderr.log";
+            string status = "failed";
+            string? error = null;
+            int? exit = null;
+            Process? process = null;
+            try
+            {
+                await using var outFile = File.Create(Path.Combine(folder, stdout));
+                await using var errFile = File.Create(Path.Combine(folder, stderr));
+                using var deadline = new CancellationTokenSource(CaseTimeout);
+                process = Process.Start(Self("--reliability-stress-worker", scenario,
+                    seed.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    rounds.ToString(System.Globalization.CultureInfo.InvariantCulture)))
+                    ?? throw new InvalidOperationException("Failed to launch stress worker.");
+                var output = process.StandardOutput.BaseStream.CopyToAsync(outFile, deadline.Token);
+                var errors = process.StandardError.BaseStream.CopyToAsync(errFile, deadline.Token);
+                try
+                {
+                    await Task.WhenAll(process.WaitForExitAsync(deadline.Token), output, errors)
+                        .WaitAsync(deadline.Token);
+                    exit = process.ExitCode;
+                    status = exit == 0 ? "passed" : "failed";
+                }
+                catch (OperationCanceledException) when (deadline.IsCancellationRequested)
+                {
+                    status = "timeout";
+                    error = "Worker exceeded the case deadline.";
+                    ChildProcess.Kill(process);
+                    try { await process.WaitForExitAsync().WaitAsync(OperationTimeout); }
+                    catch (Exception ex) { error += " Cleanup: " + ex.Message; }
+                    // Observe pending pipe operations before disposing log streams.
+                    try { await Task.WhenAll(output, errors).WaitAsync(OperationTimeout); }
+                    catch (Exception ex) { error += " Pipe cleanup: " + ex.Message; }
+                }
+            }
+            catch (Exception ex) { error = ex.ToString(); status = "failed"; }
+            finally
+            {
+                if (process is not null)
+                {
+                    ChildProcess.Kill(process);
+                    process.Dispose();
+                }
+            }
+            results.Add(new(scenario, status, exit, watch.Elapsed.TotalSeconds, stdout, stderr, error));
+            Console.WriteLine($"{status.ToUpperInvariant()} {scenario} ({watch.Elapsed.TotalSeconds:F2}s)");
+            await Publish(false);
+        }
+        await Publish(true);
+        return results.All(x => x.Status == "passed") ? 0 : 1;
+    }
+
+    private static void Require(bool value, string message)
+    {
+        if (!value) throw new InvalidOperationException(message);
+    }
+
+    private static void Step(int round)
+    {
+        if (round % 25 == 0) Console.WriteLine($"round={round}");
+    }
+
+    private static void Empty(GlobalResourceManager manager)
+    {
+        var s = manager.GetSnapshot();
+        Require(s.Active == 0 && s.Waiting == 0 && s.CpuInUse == 0 && s.DiskInUse == 0 &&
+            manager.GetJobs().Count == 0, "Finite helper leases or queued jobs leaked.");
+    }
+
+    private static async Task Resources(int seed, int rounds)
+    {
+        var random = new Random(seed);
+        var manager = new GlobalResourceManager(6, 4);
+        for (int round = 0; round < rounds; round++)
+        {
+            Step(round);
+            using var stop = new CancellationTokenSource(OperationTimeout);
+            // Saturate the manager, then race queued cancellations against release.
+            using var held = await manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 6, 4, stop.Token);
+            manager.ApplyPressure(true, true, true);
+            var specs = Enumerable.Range(0, 16).Select(i => (
+                Priority: (GlobalResourceManager.Priority)random.Next(4),
+                Cpu: random.Next(1, 3), Disk: random.Next(1, 3),
+                Cancel: random.Next(3) == 0, Delay: random.Next(4), Id: i)).ToArray();
+            var tokens = specs.Select(_ => CancellationTokenSource.CreateLinkedTokenSource(stop.Token)).ToArray();
+            try
+            {
+                var pending = specs.Select(s => manager.AcquireAsync(s.Priority, s.Cpu, s.Disk,
+                    tokens[s.Id].Token, "stress-" + s.Id)).ToArray();
+                Require(manager.GetSnapshot().Waiting == specs.Length, "Saturated manager admitted queued work.");
+                var workers = specs.Select(async s =>
+                {
+                    try
+                    {
+                        using var lease = await pending[s.Id];
+                        var snapshot = manager.GetSnapshot();
+                        Require(snapshot.CpuInUse is >= 0 and <= 6 && snapshot.DiskInUse is >= 0 and <= 4,
+                            "Resource hard cap exceeded.");
+                        await Task.Delay(s.Delay, stop.Token);
+                        // Multiple completion paths may dispose the same lease.
+                        await Task.WhenAll(Task.Run(lease.Dispose), Task.Run(lease.Dispose));
+                    }
+                    catch (OperationCanceledException) when (tokens[s.Id].IsCancellationRequested && !stop.IsCancellationRequested) { }
+                }).ToArray();
+                var cancel = Task.Run(async () =>
+                {
+                    foreach (var s in specs.Where(x => x.Cancel))
+                    {
+                        await Task.Yield();
+                        tokens[s.Id].Cancel();
+                    }
+                });
+                manager.ApplyPressure(false, false, false);
+                held.Dispose();
+                await Task.WhenAll(workers.Append(cancel)).WaitAsync(stop.Token);
+                Empty(manager);
+            }
+            finally
+            {
+                manager.ApplyPressure(false, false, false);
+                foreach (var token in tokens) { token.Cancel(); token.Dispose(); }
+            }
+        }
+    }
+
+    private static async Task Audio(int seed, int rounds)
+    {
+        var random = new Random(seed ^ 0x451);
+        var admission = new AudioGraphAdmission(12);
+        for (int round = 0; round < rounds; round++)
+        {
+            Step(round);
+            using var deadline = new CancellationTokenSource(OperationTimeout);
+            using var cancel = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+            var cost = random.Next(6, 12);
+            using var primary = await admission.AcquirePrimaryAsync(cost, deadline.Token);
+            using var replacement = admission.TryAcquireReplacement(12 - cost, false)
+                ?? throw new InvalidOperationException("Replacement unexpectedly rejected.");
+            Require(admission.TryAcquireReplacement(1, false) is null, "Third graph admitted.");
+            var pending = admission.AcquirePrimaryAsync(12, cancel.Token);
+            Require(!pending.IsCompleted && admission.Snapshot.WaitingPrimary == 1, "Primary failed to queue.");
+            Require(admission.TryAcquireReplacement(1, true) is null, "Pressure admitted speculation.");
+            if (random.Next(2) == 0)
+            {
+                await Task.WhenAll(Task.Run(cancel.Cancel), Task.Run(replacement.Dispose),
+                    Task.Run(primary.Dispose));
+            }
+            else
+            {
+                replacement.Dispose();
+                Require(admission.TryAcquireReplacement(1, false) is null, "Replacement bypassed waiting primary.");
+                primary.Dispose();
+            }
+            try
+            {
+                using var next = await pending.WaitAsync(deadline.Token);
+                Require(admission.Snapshot.Graphs == 1 && admission.Snapshot.Cost == 12,
+                    "Incorrect accounting after graph handoff.");
+            }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested && !deadline.IsCancellationRequested) { }
+            Require(admission.Snapshot == (0, 0, 0), "Persistent audio admission leaked.");
+        }
+    }
+
+    private static async Task Editing(int seed, int rounds)
+    {
+        var random = new Random(seed ^ 0x852);
+        var folder = Path.Combine(Path.GetTempPath(), "cv-stress-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        var path = Path.Combine(folder, "project.crypticvideo");
+        try
+        {
+            var project = new EditorProject();
+            var media = new MediaAsset { FilePath = Path.Combine(folder, "offline.mp4"),
+                DurationSeconds = 600, HasVideo = true, Width = 1920, Height = 1080, FramesPerSecond = 30 };
+            project.Media.Add(media);
+            for (int i = 0; i < 128; i++)
+                project.Clips.Add(new TimelineClip { Name = "clip-" + i, MediaId = media.Id,
+                    TrackIndex = 2, Start = i * 4, Duration = 3 });
+            var history = new TimelineEditHistory();
+            for (int round = 0; round < rounds; round++)
+            {
+                Step(round);
+                var index = random.Next(project.Clips.Count);
+                var clip = project.Clips[index];
+                var selected = new[] { clip.Id };
+                var before = TimelineState.Capture(project, selected);
+                var changed = TimelineEditTransaction.TryApply(project, before, () => selected, () =>
+                {
+                    clip.Duration = clip.Duration == 3 ? 2 : 3;
+                    if (round % 4 == 0) throw new InvalidOperationException("Injected transaction fault.");
+                    return true;
+                }, out var after, out var error, out var restored);
+                if (round % 4 == 0)
+                {
+                    Require(!changed && restored && after is null && error is InvalidOperationException &&
+                        before.SameClips(TimelineState.Capture(project, selected)), "Faulted edit was not rolled back.");
+                }
+                else
+                {
+                    Require(changed && after is not null && history.Record(before, after), "Valid edit was lost.");
+                    history.Undo(after!)!.Restore(project);
+                    Require(before.SameClips(TimelineState.Capture(project, selected)), "Undo diverged.");
+                    history.Redo(before)!.Restore(project);
+                    Require(after!.SameClips(TimelineState.Capture(project, selected)), "Redo diverged.");
+                }
+                // Bound disk work during long soaks, but always save the final state.
+                if (round % 10 != 0 && round != rounds - 1) continue;
+                using var deadline = new CancellationTokenSource(OperationTimeout);
+                var doc = ProjectFileService.Capture(project, path, false, 300, 300);
+                await ProjectFileService.SaveAsync(doc, path, deadline.Token);
+                var reopened = ProjectFileService.ToModel(await ProjectFileService.ReadAsync(path, deadline.Token), path);
+                Require(TimelineState.Capture(project, selected).SameClips(
+                    TimelineState.Capture(reopened, selected)), "Saved timeline diverged on reload.");
+                var original = await File.ReadAllBytesAsync(path, deadline.Token);
+                using var cancelled = new CancellationTokenSource();
+                cancelled.Cancel();
+                try
+                {
+                    await ProjectFileService.SaveAsync(doc, path, cancelled.Token);
+                    throw new InvalidOperationException("Pre-cancelled save succeeded.");
+                }
+                catch (OperationCanceledException) { }
+                Require(original.SequenceEqual(await File.ReadAllBytesAsync(path, deadline.Token)),
+                    "Cancelled save replaced the last good file.");
+                Require(!Directory.EnumerateFiles(folder, "*.tmp").Any(), "Save staging file leaked.");
+            }
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
+    private static async Task Scrub(int seed, int rounds)
+    {
+        var random = new Random(seed ^ 0x1234);
+        for (int round = 0; round < rounds; round++)
+        {
+            Step(round);
+            int start = random.Next(0, 100000);
+            var session = new ScrubDecoderSession(new ScrubDecoderSession.Window(start, 65), start);
+            using var cancel = new CancellationTokenSource();
+            var paused = session.BeforeReadAsync(20, cancel.Token);
+            Require(!paused.IsCompleted, "Decoder did not backpressure.");
+            try
+            {
+                switch (random.Next(3))
+                {
+                    case 0:
+                        Require(session.TryRetarget(start + 25), "Reachable forward target rejected.");
+                        Require(await paused.WaitAsync(OperationTimeout), "Retarget failed to wake read.");
+                        Require(session.ShouldRetain(25), "Current target not retained.");
+                        break;
+                    case 1:
+                        session.Complete();
+                        Require(!await paused.WaitAsync(OperationTimeout), "Retired decoder resumed.");
+                        break;
+                    default:
+                        cancel.Cancel();
+                        try { await paused.WaitAsync(OperationTimeout); throw new InvalidOperationException("Cancelled read returned."); }
+                        catch (OperationCanceledException) { }
+                        break;
+                }
+            }
+            finally { session.Complete(); }
+            Require(!session.TryRetarget(start + 25) &&
+                !await session.BeforeReadAsync(21, CancellationToken.None), "Completed decoder remained live.");
+            int generation = round + 1, revision = round + 2;
+            Require(PreviewFrameConsistency.AcceptPlayback(generation, true, generation, revision, revision) &&
+                !PreviewFrameConsistency.AcceptPlayback(generation - 1, true, generation, revision, revision) &&
+                !PreviewFrameConsistency.AcceptPlayback(generation, true, generation, revision - 1, revision) &&
+                !PreviewFrameConsistency.AcceptStill(true, revision, revision, generation, generation) &&
+                ScrubDecoderSession.IsSupersededNativeFrame(generation - 1, generation),
+                "Stale output passed generation checks.");
+        }
+    }
+
+    private static async Task Helpers(int rounds)
+    {
+        var manager = new GlobalResourceManager(3, 3);
+        // Process startup is deliberately bounded independently of the cheap managed loops.
+        for (int round = 0; round < Math.Min(rounds, 40); round++)
+        {
+            Step(round);
+            using var deadline = new CancellationTokenSource(OperationTimeout);
+            if (round % 2 == 0)
+            {
+                await using (var child = await ChildProcess.StartScheduledAsync(
+                    Self("--reliability-stress-helper", "flood"), "stderr flood", deadline.Token,
+                    GlobalResourceManager.Priority.Normal, manager: manager, errorLimit: 4096))
+                {
+                    Require(await child.WaitAsync(deadline.Token) == 17, "Nonzero exit code lost.");
+                    var errors = await child.Errors.WaitAsync(deadline.Token);
+                    Require(errors.Length <= 4096 && errors.Contains("END-OF-ERROR-TAIL"),
+                        "Error drain blocked or lost bounded tail.");
+                }
+            }
+            else
+            {
+                await using (var child = await ChildProcess.StartScheduledAsync(
+                    Self("--reliability-stress-helper", "stall"), "stalled helper", deadline.Token,
+                    GlobalResourceManager.Priority.Normal, manager: manager))
+                {
+                    using var observer = Process.GetProcessById(child.Process.Id);
+                    Require(await child.Process.StandardOutput.ReadLineAsync(deadline.Token) == "READY",
+                        "Helper never became ready.");
+                    Require(manager.Cancel(manager.GetJobs().Single().Id), "Helper cancellation rejected.");
+                    try { await child.WaitAsync(deadline.Token); throw new InvalidOperationException("Cancelled helper reported completion."); }
+                    catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
+                    await child.DisposeAsync();
+                    await observer.WaitForExitAsync(deadline.Token);
+                }
+            }
+            Empty(manager);
+        }
+    }
+}
