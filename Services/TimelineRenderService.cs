@@ -47,7 +47,11 @@ internal sealed record RenderSequence(IReadOnlyList<RenderClip> Clips,
     // Preview windows shift t=0; automation stays in absolute sequence time.
     double AudioAutomationStart = 0,
     IReadOnlyList<TimelineTrack>? Tracks = null,
-    ColourManagementSettings? ColourSettings = null)
+    ColourManagementSettings? ColourSettings = null,
+    // Preview-only metadata. Never serialized into projects or native export jobs.
+    [property: System.Text.Json.Serialization.JsonIgnore] RenderSequence? VideoHistoryOrigin = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] double VideoHistoryOffset = 0,
+    [property: System.Text.Json.Serialization.JsonIgnore] int VideoPrerollFrames = 0)
 {
     public SequenceFrameRate FrameRate => Settings.FrameRate;
     /// <summary>Decimal rate for arithmetic; pass <see cref="FrameRate"/> to FFmpeg.</summary>
@@ -502,7 +506,10 @@ internal static class TimelineRenderService
         if (hardwareVideo && cudaCompositing)
             throw new ArgumentException("D3D11 hardware frames cannot be passed to CUDA compositing.");
         var output = new StringBuilder();
-        var seconds = Number(sequence.DurationSeconds);
+        if (includeAudio && sequence.VideoPrerollFrames > 0)
+            throw new InvalidOperationException("Video history windows must be rendered separately from audio.");
+        var seconds = Number(sequence.DurationSeconds +
+            sequence.VideoPrerollFrames / sequence.FramesPerSecond);
         var colour = sequence.ColourSettings ?? new ColourManagementSettings();
         var working = colour.WorkingSpace;
         if (cudaCompositing && VideoColourManagement.Hdr(working))
@@ -566,7 +573,8 @@ internal static class TimelineRenderService
                     clip.TrackIndex >= 0 && clip.TrackIndex < definitions.Count
                         ? definitions[clip.TrackIndex].Opacity : 1;
                 output.Append(AdjustmentLayerFilterBuilder.Build(
-                    clip, layer, trackOpacityForLayer));
+                    clip, layer, trackOpacityForLayer,
+                    VideoColourManagement.Hdr(working) ? 10 : 8));
                 continue;
             }
             var frames = clip.Keyframes;
@@ -591,7 +599,8 @@ internal static class TimelineRenderService
             output.Append(CanvasScale(clip.Fit, canvasWidth, canvasHeight) + ",setsar=1,format=" +
                 VideoColourManagement.ClipFormat(working));
             // Source correction is inherited before any clip-local effect or effects mask.
-            output.Append(SourceProcessingService.Video(clip.SourceCorrection, clip.SourceEffects, layer));
+            output.Append(SourceProcessingService.Video(clip.SourceCorrection, clip.SourceEffects, layer,
+                VideoColourManagement.Hdr(working) ? 10 : 8));
             var effectsMasks = clip.Effects.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
             if (effectsMasks.Length > 0)
@@ -602,7 +611,8 @@ internal static class TimelineRenderService
             // The new ordered stack runs after legacy style/base grade and
             // before transforms/compositing, preserving effect order.
             output.Append(StackEffectFilterBuilder.Video(clip.SoftwareEffectStack ?? clip.Effects.EffectStack,
-                layer, clip.SoftwareEffectTimeOffset));
+                layer, clip.SoftwareEffectTimeOffset,
+                bitDepth: VideoColourManagement.Hdr(working) ? 10 : 8));
             if (effectsMasks.Length > 0)
             {
                 output.Append(ClipMaskFilterBuilder.Video(effectsMasks, clip.MaskLocalStart));
@@ -683,6 +693,8 @@ internal static class TimelineRenderService
         if (cudaCompositing) output.Append("hwdownload,format=yuv420p,");
         if (letterbox && (canvasWidth != settings.Width || canvasHeight != settings.Height))
             output.Append($"pad={settings.Width}:{settings.Height}:(ow-iw)/2:(oh-ih)/2:color=black,");
+        if (sequence.VideoPrerollFrames > 0)
+            output.Append($"trim=start_frame={sequence.VideoPrerollFrames},setpts=PTS-STARTPTS,");
         output.Append(VideoColourManagement.Final(working, outputProfile, colour));
         }
 
