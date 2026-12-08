@@ -728,6 +728,10 @@ struct RenderTexture {
 };
 // Keep a bounded, device-local LRU of combined coverage textures. The
 // full bank is retained only as a CPU equality key, not a per-draw upload.
+struct MaskCacheStats {
+    uint64_t hits{},misses{},geometryBytes{},headerBytes{},rasterBytes{},directDraws{};
+};
+static_assert(sizeof(MaskCacheStats)==48,"Mask cache telemetry ABI mismatch");
 struct MaskCacheEntry {
     RenderTexture raster;
     std::array<Float4,3640> key{};
@@ -749,6 +753,8 @@ class Compositor {
     ComPtr<ID3D11ShaderResourceView> _maskGeometryView;
     std::array<MaskCacheEntry,4> _maskCache;
     uint64_t _maskClock{};
+    MaskCacheStats _maskStats{};
+    bool _maskRasterUnavailable{};
     static constexpr uint64_t kMaskCacheBytes=64ull*1024*1024;
     static constexpr UINT kHeaderBytes=22*sizeof(Float4);
     ComPtr<ID3D11SamplerState> _sampler;
@@ -986,13 +992,17 @@ class Compositor {
         _staging.Reset();
     }
 
+    void DropMask(MaskCacheEntry& entry) noexcept {
+        if(entry.raster.texture) ++_textureEvictions;
+        entry.raster=RenderTexture{};
+        entry.count=0;
+    }
+
     void EvictIdleTextures(const std::array<bool,kMaxStages>& active,int count) {
         const bool pressure=MemoryPressured();
         for(auto& entry:_maskCache) {
             if(entry.raster.texture && (pressure || count==0 || _maskClock-entry.lastUse>120)) {
-                entry.raster=RenderTexture{};
-                entry.count=0;
-                ++_textureEvictions;
+                DropMask(entry);
             }
         }
         if(pressure) gDecoderPool.Trim(false);
@@ -1079,12 +1089,14 @@ class Compositor {
         for(int sample=0;sample<7;++sample) {
             const int offset=sample*520;
             std::memcpy(dest+offset,params.maskBank+offset,8*sizeof(Float4));
+            _maskStats.geometryBytes+=8*sizeof(Float4);
             for(int mask=0;mask<count;++mask) {
                 const auto& h=params.maskBank[offset+mask];
                 if(h.x<=0)continue;
                 const int n=h.x==3?std::clamp(static_cast<int>(std::abs(h.w)),3,128):1;
                 const int first=offset+8+mask*128;
                 std::memcpy(dest+first,params.maskBank+first,n*sizeof(Float4));
+                _maskStats.geometryBytes+=n*sizeof(Float4);
             }
         }
         _context->Unmap(_maskGeometry.Get(),0);
@@ -1094,10 +1106,18 @@ class Compositor {
         std::array<Float4,22>& header,int count) {
         if(count==0)return nullptr;
         const uint64_t bytes=static_cast<uint64_t>(_width)*_height*4;
-        if(!_maskPs || MemoryPressured() || bytes>kMaskCacheBytes) {
+        // A single cheap primitive is usually faster in the composite
+        // itself. Rasterize polygon masks and expensive combinations.
+        bool complex=count>1;
+        for(int mask=0;mask<count;++mask)
+            complex=complex || params.maskBank[mask].x==3 || params.maskBank[520+mask].x>0;
+        auto direct=[&]()->ID3D11ShaderResourceView* {
+            ++_maskStats.directDraws;
             UploadMaskGeometry(params,count);
             return nullptr;
-        }
+        };
+        if(!complex || !_maskPs || _maskRasterUnavailable || MemoryPressured() || bytes>kMaskCacheBytes)
+            return direct();
         const size_t capacity=static_cast<size_t>(std::min<uint64_t>(
             _maskCache.size(),kMaskCacheBytes/bytes));
         MaskCacheEntry* victim=nullptr;
@@ -1106,32 +1126,33 @@ class Compositor {
             if(entry.raster.texture && entry.count==count &&
                 std::memcmp(entry.key.data(),params.maskBank,sizeof(params.maskBank))==0) {
                 entry.lastUse=_maskClock;
+                ++_maskStats.hits;
                 return entry.raster.view.Get();
             }
             if(!victim || !entry.raster.texture ||
                 (victim->raster.texture && entry.lastUse<victim->lastUse))victim=&entry;
         }
-        if(!victim) {
-            UploadMaskGeometry(params,count);
-            return nullptr;
-        }
+        if(!victim)return direct();
         if(!victim->raster.texture) {
+            SampleMemory();
             if(_metrics.budgetBytes && _metrics.usageBytes+bytes>
                 static_cast<uint64_t>(_metrics.budgetBytes*.90)) {
-                UploadMaskGeometry(params,count);
-                return nullptr;
+                return direct();
             }
             try {
                 InitTarget(victim->raster,false,DXGI_FORMAT_R16G16_UNORM);
             } catch(...) {
-                victim->raster=RenderTexture{};
+                DropMask(*victim);
                 Check(_device->GetDeviceRemovedReason(),"GPU mask raster device removed");
-                UploadMaskGeometry(params,count);
-                return nullptr;
+                // Avoid repeated allocation failure in the hot path.
+                _maskRasterUnavailable=true;
+                return direct();
             }
         }
+        ++_maskStats.misses;
         UploadMaskGeometry(params,count);
         _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
+        _maskStats.headerBytes+=kHeaderBytes;
         _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
         _context->PSSetShaderResources(3,1,_maskGeometryView.GetAddressOf());
         _context->OMSetRenderTargets(1,victim->raster.target.GetAddressOf(),nullptr);
@@ -1171,6 +1192,7 @@ class Compositor {
         _context->OMSetRenderTargets(1,output.target.GetAddressOf(),nullptr);
         _context->PSSetShader(_ps.Get(),nullptr,0);
         _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
+        _maskStats.headerBytes+=kHeaderBytes;
         _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
         _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
         ID3D11ShaderResourceView* resources[]={
@@ -1449,10 +1471,18 @@ public:
         Check(_device->GetDeviceRemovedReason(),"GPU device removed before idle trim");
         const auto before=_textureEvictions;
         DropStaging();
+        for(auto& entry:_maskCache) DropMask(entry);
+        _maskRasterUnavailable=false;
         for(size_t i=0;i<_pingpong.size();++i) DropScratch(i);
         for(auto& source:_sources) DropSource(*source);
         gDecoderPool.Trim(false);
         return _textureEvictions-before;
+    }
+    MaskCacheStats MaskStats() const noexcept {
+        auto stats=_maskStats;
+        for(const auto& entry:_maskCache)
+            if(entry.raster.texture) stats.rasterBytes+=static_cast<uint64_t>(_width)*_height*4;
+        return stats;
     }
     FrameMetrics Metrics() const noexcept {return _metrics;}
     double InputWaitMs() const noexcept {return _inputWaitMs;}
@@ -1661,6 +1691,12 @@ __declspec(dllexport) int __cdecl cv_composite_render(
         compositor->SetError(ex);
         return -1;
     } catch(...) {compositor->InvalidatePool();return -1;}
+}
+__declspec(dllexport) int __cdecl cv_composite_mask_cache_stats(
+    void* handle,MaskCacheStats* stats) noexcept {
+    if(!handle || !stats)return -1;
+    *stats=reinterpret_cast<Compositor*>(handle)->MaskStats();
+    return 0;
 }
 // Additive pool ABI. Older managed clients still work; new clients trim
 // on a managed timer and explicitly clear before a device-reset teardown.

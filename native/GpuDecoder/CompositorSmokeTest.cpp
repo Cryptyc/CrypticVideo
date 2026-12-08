@@ -40,7 +40,11 @@ struct PoolStats {
     uint64_t hits, misses, returns, evictions, idle, estimatedBytes;
 };
 static_assert(sizeof(PoolStats)==48,"Decoder pool telemetry ABI mismatch");
+struct MaskCacheStats {
+    uint64_t hits,misses,geometryBytes,headerBytes,rasterBytes,directDraws;
+};
 extern "C" {
+__declspec(dllimport) int __cdecl cv_composite_mask_cache_stats(void*,MaskCacheStats*) noexcept;
 __declspec(dllimport) void __cdecl cv_composite_enable_decoder_pool() noexcept;
 __declspec(dllimport) void __cdecl cv_composite_trim_decoder_pool(int) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_decoder_pool_stats(PoolStats*) noexcept;
@@ -487,6 +491,54 @@ int wmain(int argc, wchar_t** argv) {
                             !PatternPixelsMatch(bgra))) {
                             std::fputs("GPU clean mode did not restore parity.\n",stderr);
                             result=34;
+                        }
+                    }
+                    if(result==0) {
+                        // Known PNG and a hard polygon: exercise cache hit,
+                        // unrelated colour edit, geometry invalidation, and
+                        // the same worker's pause-memory trim.
+                        MaskCacheStats before{},first{},repeat{},changed{},trimmed{};
+                        cv_composite_mask_cache_stats(known,&before);
+                        LayerConstants masked=neutral;
+                        masked.additional={};
+                        masked.operation.z=1;
+                        masked.maskBank[0]={3,0,0,4};
+                        masked.maskBank[4]={.19f,.19f,.81f,.81f};
+                        masked.maskBank[8]={.2f,.2f,0,0};
+                        masked.maskBank[9]={.8f,.2f,0,0};
+                        masked.maskBank[10]={.8f,.8f,0,0};
+                        masked.maskBank[11]={.2f,.8f,0,0};
+                        auto render=[&](std::vector<unsigned char>& pixels) {
+                            int active=0;
+                            return cv_composite_render(known,sourceTime,&masked,0,&active)==0 &&
+                                active==1 && cv_composite_capture(known,0,pixels.data(),
+                                    static_cast<int>(pixels.size()))==0;
+                        };
+                        std::vector<unsigned char> cached(bgra.size()),modified(bgra.size());
+                        if(before.geometryBytes!=0 || !render(bgra) ||
+                            cv_composite_mask_cache_stats(known,&first)!=0 ||
+                            !render(cached) || bgra!=cached ||
+                            cv_composite_mask_cache_stats(known,&repeat)!=0) {
+                            std::fputs("GPU mask raster repeat/geometry upload regression.\n",stderr);
+                            result=36;
+                        } else if(first.misses>before.misses &&
+                            (repeat.hits!=first.hits+1 || repeat.geometryBytes!=first.geometryBytes)) {
+                            std::fputs("GPU mask cache did not reuse identical geometry.\n",stderr);
+                            result=37;
+                        }
+                        if(result==0) {
+                            masked.colour.y=.15f;
+                            if(!render(modified) || cv_composite_mask_cache_stats(known,&changed)!=0 ||
+                                (repeat.misses>before.misses && changed.hits!=repeat.hits+1))result=38;
+                            masked.colour.y=0;
+                            masked.maskBank[0].w=-4;
+                            if(result==0 && (!render(modified) || modified==cached ||
+                                cv_composite_mask_cache_stats(known,&changed)!=0 ||
+                                (repeat.misses>before.misses && changed.misses<=repeat.misses)))result=39;
+                            uint64_t evictions=0;
+                            if(result==0 && (cv_composite_trim_paused(known,&evictions)!=0 ||
+                                cv_composite_mask_cache_stats(known,&trimmed)!=0 ||
+                                trimmed.rasterBytes!=0 || !render(modified)))result=40;
                         }
                     }
                     cv_composite_close(known);
