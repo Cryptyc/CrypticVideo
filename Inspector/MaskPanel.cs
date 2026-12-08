@@ -203,6 +203,7 @@ internal sealed class MaskPanel : UserControl
             _settings.Children.Add(new TextBlock { Text="Baked projective attachment. Remove or disable to restore the unwarped overlay.",TextWrapping=TextWrapping.Wrap });
             return;
         }
+        AddTrackingReport(clip,chosen);
         var id = chosen.Id;
         var time = ClipTime(clip);
         var centre = chosen.CenterAt(time);
@@ -318,6 +319,69 @@ internal sealed class MaskPanel : UserControl
             });
             _settings.Children.Add(clear);
         }
+    }
+
+    private void AddTrackingReport(TimelineClip clip,ClipMask mask)
+    {
+        var report=MaskTrackingReports.Get(mask,_host.Project);
+        if(report is null)return;
+        var summary=new TextBlock {
+            Text=$"Last tracking pass · {report.MeanConfidence:P0} mean fit quality\n"+
+                $"{report.RequestedStart:0.00}–{report.RequestedEnd:0.00}s · {report.StopReason}",
+            TextWrapping=TextWrapping.Wrap,FontSize=11,Foreground=Brush.Parse("#BBD0EB") };
+        _settings.Children.Add(summary);
+        var quality=report.At(ClipTime(clip));
+        if(quality is not null)
+            _settings.Children.Add(new TextBlock {
+                Text=$"At playhead: {quality.State} · {quality.Confidence:P0} · "+
+                    $"{quality.Inliers}/{quality.Visible} visible features",
+                FontSize=11,TextWrapping=TextWrapping.Wrap,
+                Foreground=Brush.Parse(quality.State==MaskMotionTracker.TrackingState.Lost?"#FF9D91":
+                    quality.State==MaskMotionTracker.TrackingState.LowConfidence?"#FFD18A":"#BBD0EB") });
+        // Coalesce adjacent uncertain samples. Keep the inspector bounded
+        // even on a noisy 512-sample pass. Include unexamined tails.
+        var intervals=new List<(double Start,double End,MaskMotionTracker.TrackingState State)>();
+        void Add(double time,MaskMotionTracker.TrackingState state,bool consecutive)
+        {
+            if(consecutive && intervals.Count>0 && intervals[^1].State==state)
+            {
+                var last=intervals[^1];intervals[^1]=(last.Start,time,state);
+            }
+            else intervals.Add((time,time,state));
+        }
+        var ordered=report.Samples.OrderBy(s=>s.Time).ToArray();
+        if(ordered.Length>0 && report.RequestedStart<ordered[0].Time-1e-6)
+            intervals.Add((report.RequestedStart,ordered[0].Time,MaskMotionTracker.TrackingState.Lost));
+        var adjacent=false;
+        foreach(var sample in ordered)
+        {
+            if(sample.State==MaskMotionTracker.TrackingState.Reliable){adjacent=false;continue;}
+            Add(sample.Time,sample.State,adjacent);adjacent=true;
+        }
+        if(ordered.Length>0 && report.RequestedEnd>ordered[^1].Time+1e-6)
+            intervals.Add((ordered[^1].Time,report.RequestedEnd,MaskMotionTracker.TrackingState.Lost));
+        foreach(var interval in intervals.Take(8))
+        {
+            var seek=new Button { Content=$"{interval.State}: {interval.Start:0.00}–{interval.End:0.00}s  ↗",
+                HorizontalAlignment=HorizontalAlignment.Stretch };
+            seek.Click+=(_,_)=>_host.SeekTo(clip.Start+interval.Start);
+            _settings.Children.Add(seek);
+        }
+        if(intervals.Count>8)_settings.Children.Add(new TextBlock {
+            Text=$"{intervals.Count-8} more intervals · use Next tracking warning",FontSize=10 });
+        if(intervals.Count>0)
+        {
+            var next=new Button {Content="Next tracking warning"};
+            next.Click+=(_,_)=>{
+                var time=ClipTime(clip);
+                var warning=intervals.FindIndex(i=>i.Start>time+.001);
+                _host.SeekTo(clip.Start+intervals[warning<0?0:warning].Start);
+            };
+            _settings.Children.Add(next);
+        }
+        _settings.Children.Add(new TextBlock {
+            Text="Fit quality is diagnostic, not a probability. Lost ranges may hold or interpolate existing geometry. Review them manually.",
+            FontSize=10,TextWrapping=TextWrapping.Wrap,Foreground=Brush.Parse("#BBD0EB") });
     }
 
     private void AddPolygonSettings(TimelineClip clip, ClipMask chosen, double time, bool editable)

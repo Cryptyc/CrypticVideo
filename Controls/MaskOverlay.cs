@@ -30,6 +30,7 @@ public sealed class MaskOverlay : Control
     public double Rotation { get; set; }
     public double OffsetX { get; set; }
     public double OffsetY { get; set; }
+    internal CrypticVideo.Services.MaskMotionTracker.TrackingSample? TrackingSample { get; set; }
     public double ClipTime { get; private set; }
     public bool Editable { get; private set; }
     public event Action? EditStarted;
@@ -85,6 +86,12 @@ public sealed class MaskOverlay : Control
         if (Mask is not { } mask) return;
         var frame = ImageArea();
         if (frame.Width <= 0 || frame.Height <= 0) return;
+        var colour=TrackingSample?.State switch {
+            CrypticVideo.Services.MaskMotionTracker.TrackingState.Lost=>"#FFFF7777",
+            CrypticVideo.Services.MaskMotionTracker.TrackingState.LowConfidence=>"#FFFFBD66",
+            CrypticVideo.Services.MaskMotionTracker.TrackingState.Reacquired=>"#FF78D9C0",
+            CrypticVideo.Services.MaskMotionTracker.TrackingState.Offscreen=>"#FF91BEFF",
+            _=>"#FFE6B35B" };
         using var rotation = context.PushTransform(RotationMatrix(frame));
         if (mask.Shape == ClipMaskShape.Polygon)
         {
@@ -92,7 +99,7 @@ public sealed class MaskOverlay : Control
                 .Select(v => new Point(frame.X + v.X * frame.Width,
                     frame.Y + v.Y * frame.Height)).ToArray();
             if (points.Length < 3) return;
-            var pen = new Pen(Brush.Parse("#FFE6B35B"), 2);
+            var pen = new Pen(Brush.Parse(colour), 2);
             var outlinePoints = mask.OutlineAt(ClipTime,mask.TessellationPlan(TessellationPixels)).Select(v =>
                 new Point(frame.X+v.X*frame.Width, frame.Y+v.Y*frame.Height)).ToArray();
             for (var i = 0; i < outlinePoints.Length; i++)
@@ -119,7 +126,7 @@ public sealed class MaskOverlay : Control
         }
         var centre = mask.CenterAt(ClipTime);
         var rect = MaskArea(frame, centre.X, centre.Y, mask.Width, mask.Height);
-        var outline = new Pen(Brush.Parse("#FFE6B35B"), 2);
+        var outline = new Pen(Brush.Parse(colour), 2);
         var feather = new Pen(Brush.Parse("#B7E8C47E"), 1);
         var bounds = new Rect(rect.X - mask.Feather * frame.Width,
             rect.Y - mask.Feather * frame.Height,

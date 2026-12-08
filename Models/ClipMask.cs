@@ -58,6 +58,13 @@ public sealed record ClipMask(
     public const int MaxPerClip = 4;
     public const int MaxTrackingPoints = 512;
     public const int MaxPolygonVertices = 16;
+    // Off-image contours are legal, but bound coordinates to avoid runaway
+    // projective fits and pathological renderer inputs. Corner pins remain
+    // separately constrained to the canvas.
+    public const double MinContourCoordinate = -4;
+    public const double MaxContourCoordinate = 5;
+    public static bool IsContourCoordinate(double v) => double.IsFinite(v) &&
+        v >= MinContourCoordinate && v <= MaxContourCoordinate;
     public const int MaxPolygonKeys = 48; // manually authored keys
     public const int MaxGeneratedPolygonKeys = 512;
     public const int MaxTotalPolygonKeys = MaxPolygonKeys + MaxGeneratedPolygonKeys;
@@ -243,7 +250,8 @@ public sealed record ClipMask(
         var dy = movement.Y - CenterY;
         var vertices = UntrackedVerticesAt(time).ToArray();
         vertices[index] = vertices[index] with {
-            X = Math.Clamp(x - dx, 0, 1), Y = Math.Clamp(y - dy, 0, 1) };
+            X = Math.Clamp(x - dx, MinContourCoordinate, MaxContourCoordinate),
+            Y = Math.Clamp(y - dy, MinContourCoordinate, MaxContourCoordinate) };
         return WithContourKey(time, vertices);
     }
 
@@ -304,9 +312,8 @@ public sealed record ClipMask(
                 result[(afterIndex+1)%vertices.Count] = next;
                 mid = new MaskVertex(centre.X, centre.Y, EdgeFeather: current.EdgeFeather);
             }
-            // A curve can extend outside the image. Do not create an invalid anchor.
-            if (mid.X < 0 || mid.X > 1 || mid.Y < 0 || mid.Y > 1)
-                throw new InvalidOperationException("Cannot insert a vertex outside the image.");
+            if (!IsContourCoordinate(mid.X) || !IsContourCoordinate(mid.Y))
+                throw new InvalidOperationException("Inserted vertex exceeds the supported contour extent.");
             return result.Take(afterIndex + 1).Append(mid)
                 .Concat(result.Skip(afterIndex + 1)).ToArray();
         }
@@ -440,7 +447,7 @@ public sealed record ClipMask(
         static bool Between(double value, double min, double max) =>
             double.IsFinite(value) && value >= min && value <= max;
         static bool ValidVertex(MaskVertex? v) => v is not null &&
-            Between(v.X, 0, 1) && Between(v.Y, 0, 1) &&
+            IsContourCoordinate(v.X) && IsContourCoordinate(v.Y) &&
             Between(v.InX, -1, 1) && Between(v.InY, -1, 1) &&
             Between(v.OutX, -1, 1) && Between(v.OutY, -1, 1) &&
             (v.EdgeFeather is null || Between(v.EdgeFeather.Value, 0, .25));

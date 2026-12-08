@@ -50,6 +50,7 @@ public partial class MainWindow
         _maskOverlay.Rotation = canvasMask ? 0 : affine.Rotation;
         _maskOverlay.OffsetX = canvasMask ? 0 : affine.X/w;
         _maskOverlay.OffsetY = canvasMask ? 0 : affine.Y/h;
+        _maskOverlay.TrackingSample = MaskTrackingReports.Get(mask,_project)?.At(local);
         _maskOverlay.Show(mask, local,
             !_project.LockedTracks[clip.TrackIndex] &&
             _maskTrackingCancellation is null && mask is not null &&
@@ -230,7 +231,7 @@ public partial class MainWindow
         {
             if (mask.Shape == ClipMaskShape.Polygon && mask.TrackingMode != MaskTrackingMode.Translation)
             {
-                var keys = await MaskMotionTracker.TrackContourAsync(asset.FilePath,
+                var tracked = await MaskMotionTracker.TrackContourAsync(asset.FilePath,
                     sourceIn,duration,start,mask,backwards,cancellation.Token,rasterAspect,rate);
                 var contourIndex = clip.Masks.FindIndex(m => m.Id == mask.Id);
                 if (cancellation.IsCancellationRequested || !request.Current(_project) ||
@@ -240,14 +241,23 @@ public partial class MainWindow
                     SetStatus("Contour tracking discarded: clip or mask changed.");
                     return;
                 }
+                var keys=tracked.Keys;
+                if(keys.Length<2)
+                {
+                    MaskTrackingReports.Set(mask,request,tracked.Report);
+                    SetStatus("Contour tracking failed: "+tracked.Report.StopReason);
+                    return;
+                }
                 var contour = mask.WithContourTracking(keys);
                 if (!ClipMask.IsValid(contour,duration))
                     throw new InvalidOperationException("The tracked contour is outside the supported range.");
                 BeginEdit();
                 clip.Masks[contourIndex] = contour;
+                MaskTrackingReports.Set(contour,request,tracked.Report);
                 CommitEdit();
                 QueueEffectRefresh(clip);
-                SetStatus($"Tracked {mask.TrackingMode} across {keys.Length} samples; inspect the shape keys.");
+                SetStatus($"Tracked {mask.TrackingMode}: {keys.Length} samples, " +
+                    $"{tracked.Report.MeanConfidence:P0} mean fit quality. {tracked.Report.StopReason}");
                 return;
             }
             // Track a textured feature near the currently drawn polygon,
@@ -271,9 +281,9 @@ public partial class MainWindow
                     CenterX = cx, CenterY = cy, Track = null
                 };
             }
-            var rawPoints = await MaskMotionTracker.TrackAsync(asset.FilePath,
+            var trackedMotion = await MaskMotionTracker.TrackAsync(asset.FilePath,
                 sourceIn, duration, start, trackingMask, backwards, cancellation.Token,rate);
-            var points = rawPoints.Select(p => new MaskTrackPoint(p.Time,
+            var points = trackedMotion.Keys.Select(p => new MaskTrackPoint(p.Time,
                 Math.Clamp(p.X + deltaX, 0, 1),
                 Math.Clamp(p.Y + deltaY, 0, 1))).ToArray();
             if (!request.Current(_project))
@@ -287,15 +297,22 @@ public partial class MainWindow
                 SetStatus("Tracking result discarded: mask changed or analysis cancelled.");
                 return;
             }
+            if(points.Length<2)
+            {
+                MaskTrackingReports.Set(mask,request,trackedMotion.Report);
+                SetStatus("Mask tracking failed: "+trackedMotion.Report.StopReason);
+                return;
+            }
             var updated = clip.Masks[index].WithTracking(points);
             if(updated.Track!.Count>ClipMask.MaxTrackingPoints)
                 updated = updated with { Track = MaskMotionTracker.Simplify(updated.Track,ClipMask.MaxTrackingPoints) };
             BeginEdit();
             clip.Masks[index] = updated;
+            MaskTrackingReports.Set(updated,request,trackedMotion.Report);
             CommitEdit();
             QueueEffectRefresh(clip);
-            SetStatus($"Tracked {mask.Name} across {points.Length} motion samples. " +
-                "Inspect the result, then track another pass if needed.");
+            SetStatus($"Tracked {mask.Name}: {points.Length} motion samples, " +
+                $"{trackedMotion.Report.MeanConfidence:P0} mean fit quality. {trackedMotion.Report.StopReason}");
         }
         catch (OperationCanceledException)
         {

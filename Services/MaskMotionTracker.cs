@@ -61,7 +61,7 @@ internal static class MaskMotionTracker
         }
     }
 
-    public static Task<MaskTrackPoint[]> TrackAsync(
+    public static Task<TrackingResult<MaskTrackPoint>> TrackAsync(
         string path,double sourceIn,double duration,double playhead,
         ClipMask mask,bool backwards,CancellationToken cancellationToken,
         SequenceFrameRate? frameRate=null) =>
@@ -70,7 +70,7 @@ internal static class MaskMotionTracker
             (frames,window,anchorTime,token)=>Analyze(frames,window,anchorTime,
                 mask.CenterAt(anchorTime),backwards,token));
 
-    public static Task<MaskPolygonKey[]> TrackContourAsync(
+    public static Task<TrackingResult<MaskPolygonKey>> TrackContourAsync(
         string path,double sourceIn,double duration,double playhead,
         ClipMask mask,bool backwards,CancellationToken cancellationToken,double rasterAspect=16.0/9,
         SequenceFrameRate? frameRate=null) =>
@@ -129,148 +129,268 @@ internal static class MaskMotionTracker
         return await Task.Run(()=>analyze(frames,window,anchorTime,cancellationToken),cancellationToken);
     }
 
-    private static MaskPolygonKey[] AnalyzeContour(IReadOnlyList<FramePyramid> frames,
+    internal enum TrackingState { Reliable, LowConfidence, Offscreen, Lost, Reacquired }
+    internal sealed record TrackingSample(double Time,double Confidence,int Visible,int Inliers,
+        TrackingState State);
+    internal sealed record TrackingReport(IReadOnlyList<TrackingSample> Samples,
+        double RequestedStart,double RequestedEnd,string StopReason)
+    {
+        public int LostCount=>Samples.Count(s=>s.State==TrackingState.Lost);
+        public double MeanConfidence=>Samples.Count==0?0:Samples.Average(s=>s.Confidence);
+        public TrackingSample? At(double time)
+        {
+            if(Samples.Count==0 || time<RequestedStart-1e-6 || time>RequestedEnd+1e-6)return null;
+            // Unexamined tail is lost, not a held high-confidence sample.
+            var min=Samples.Min(s=>s.Time);var max=Samples.Max(s=>s.Time);
+            if(time<min-1e-6 || time>max+1e-6)return new(time,0,0,0,TrackingState.Lost);
+            return Samples.MinBy(s=>Math.Abs(s.Time-time));
+        }
+    }
+    internal sealed record TrackingResult<T>(T[] Keys,TrackingReport Report);
+    private sealed class Feature(double x,double y,int index)
+    {
+        internal readonly double X=x,Y=y;
+        internal double LastX=x,LastY=y;
+        internal int LastIndex=index;
+    }
+
+    internal static bool IsVisibleFeature(double x,double y) =>
+        x>=32d/FrameWidth && x<=(FrameWidth-33d)/FrameWidth &&
+        y>=24d/FrameHeight && y<=(FrameHeight-25d)/FrameHeight;
+
+    private static bool MatchFeature(IReadOnlyList<FramePyramid> frames,Feature feature,
+        int next,(double X,double Y) predicted,CancellationToken token,out (double X,double Y) point)
+    {
+        point=default;
+        if(!IsVisibleFeature(predicted.X,predicted.Y))return false;
+        var x=feature.LastX*FrameWidth;var y=feature.LastY*FrameHeight;
+        if(!TryMatch(frames[feature.LastIndex],frames[next],x,y,token,out var forward,
+            (predicted.X*FrameWidth,predicted.Y*FrameHeight)) ||
+            !IsVisibleFeature(forward.X/FrameWidth,forward.Y/FrameHeight) ||
+            !TryMatch(frames[next],frames[feature.LastIndex],forward.X,forward.Y,token,
+                out var reverse,(x,y)) ||
+            Math.Abs(reverse.X-x)>3 || Math.Abs(reverse.Y-y)>3)return false;
+        point=(forward.X/FrameWidth,forward.Y/FrameHeight);
+        return true;
+    }
+
+    internal static bool TryTransformContour(IReadOnlyList<MaskVertex> original,
+        PlanarHomography homography,double ratio,double dx,double dy,out MaskVertex[] vertices)
+    {
+        vertices=Array.Empty<MaskVertex>();
+        if(!double.IsFinite(ratio) || ratio<=0)return false;
+        // The entire cubic control hull must stay on the same side of the
+        // projective horizon; checking anchors alone misses tangent poles.
+        foreach(var v in original)
+            if(new[]{(v.X,v.Y),(v.X+v.InX,v.Y+v.InY),(v.X+v.OutX,v.Y+v.OutY)}
+                .Any(p=>homography.Denominator(p.Item1*ratio,p.Item2)<.08))return false;
+        var result=original.Select(v=>{
+            var p=homography.Map(v.X*ratio,v.Y);
+            var a=homography.MapVector(v.X*ratio,v.Y,v.InX*ratio,v.InY);
+            var b=homography.MapVector(v.X*ratio,v.Y,v.OutX*ratio,v.OutY);
+            return v with {X=p.X/ratio-dx,Y=p.Y-dy,InX=a.X/ratio,InY=a.Y,
+                OutX=b.X/ratio,OutY=b.Y};
+        }).ToArray();
+        if(result.Any(v=>!ClipMask.IsContourCoordinate(v.X)||!ClipMask.IsContourCoordinate(v.Y)||
+            !double.IsFinite(v.InX+v.InY+v.OutX+v.OutY) ||
+            Math.Abs(v.InX)>1 || Math.Abs(v.InY)>1 || Math.Abs(v.OutX)>1 || Math.Abs(v.OutY)>1))
+            return false;
+        vertices=result;return true;
+    }
+
+    private static TrackingResult<MaskPolygonKey> AnalyzeContour(IReadOnlyList<FramePyramid> frames,
         TrackingWindow window,double playhead,ClipMask mask,bool backwards,CancellationToken token,double rasterAspect)
     {
-        var outline = mask.OutlineAt(playhead);
-        if (outline.Count < 3) throw new InvalidOperationException("Draw a polygon first.");
-        var left = outline.Min(v=>v.X); var right = outline.Max(v=>v.X);
-        var top = outline.Min(v=>v.Y); var bottom = outline.Max(v=>v.Y);
+        var outline=mask.OutlineAt(playhead);
+        if(outline.Count<3)throw new InvalidOperationException("Draw a polygon first.");
+        // Sample the visible intersection of the contour, not its entire
+        // off-image bounding box. This permits restarting a partial track.
+        var left=Math.Max(.07,outline.Min(v=>v.X));var right=Math.Min(.93,outline.Max(v=>v.X));
+        var top=Math.Max(.09,outline.Min(v=>v.Y));var bottom=Math.Min(.91,outline.Max(v=>v.Y));
         bool Inside(double x,double y)
         {
             var inside=false;
             for(var i=0;i<outline.Count;i++)
             {
-                var a=outline[i]; var b=outline[(i+1)%outline.Count];
-                if ((a.Y>y)!=(b.Y>y) && x<a.X+(y-a.Y)*(b.X-a.X)/(b.Y-a.Y))
-                    inside=!inside;
+                var a=outline[i];var b=outline[(i+1)%outline.Count];
+                if((a.Y>y)!=(b.Y>y) && x<a.X+(y-a.Y)*(b.X-a.X)/(b.Y-a.Y))inside=!inside;
             }
             return inside;
         }
-        var planar = mask.TrackingMode == MaskTrackingMode.PlanarPerspective;
-        var grid = planar ? new[] {.15,.38,.62,.85} : new[] {.2,.5,.8};
-        var trajectories = new List<MaskTrackPoint[]>();
-        var anchors = new List<(double X,double Y)>();
-        foreach (var fy in grid)
-        foreach (var fx in grid)
+        var planar=mask.TrackingMode==MaskTrackingMode.PlanarPerspective;
+        var minimum=planar?4:2;
+        var grid=planar?new[]{.1,.36,.64,.9}:new[]{.15,.5,.85};
+        var index=backwards?frames.Count-1:0;var step=backwards?-1:1;
+        var features=new List<Feature>();
+        if(left<right && top<bottom)
+        foreach(var fy in grid)
+        foreach(var fx in grid)
         {
             token.ThrowIfCancellationRequested();
-            var x=left+(right-left)*fx; var y=top+(bottom-top)*fy;
-            if (x<.07 || x>.93 || y<.09 || y>.91 || !Inside(x,y)) continue;
-            if (anchors.Any(a=>Math.Pow((x-a.X)*FrameWidth,2)+
-                Math.Pow((y-a.Y)*FrameHeight,2)<576)) continue;
-            try
-            {
-                trajectories.Add(Analyze(frames,window,playhead,(x,y),backwards,token));
-                anchors.Add((x,y));
-            }
-            catch (InvalidOperationException) { /* Insufficient texture at this anchor. */ }
+            var x=left+(right-left)*fx;var y=top+(bottom-top)*fy;
+            if(!IsVisibleFeature(x,y)||!Inside(x,y)||
+                features.Any(a=>Math.Pow((x-a.X)*FrameWidth,2)+Math.Pow((y-a.Y)*FrameHeight,2)<576))continue;
+            // Verify local texture at the anchor, without advancing the
+            // track. An untextured patch must not count as a feature.
+            if(TryMatch(frames[index],frames[index],x*FrameWidth,y*FrameHeight,token,out _))
+                features.Add(new Feature(x,y,index));
         }
-        var minimum = planar ? 4 : 2;
-        if (trajectories.Count < minimum)
-            throw new InvalidOperationException(planar
-                ? "Planar tracking needs at least four well-separated textured regions on the same surface."
-                : "Rotation/scale tracking needs at least two textured regions.");
-        var original = mask.VerticesAt(playhead);
-        var result = new List<MaskPolygonKey> {
-            new(playhead,mask.UntrackedVerticesAt(playhead).ToArray()) };
-        var times=trajectories.SelectMany(p=>p.Select(k=>k.Time))
-            .Where(t=>Math.Abs(t-playhead)>.0005).Distinct().OrderBy(t=>Math.Abs(t-playhead));
-        // Coordinates are source-normalized; fit rotation and scale in
-        // fitted-raster pixel geometry rather than the stretched analysis grid.
-        var ratio = rasterAspect;
-        foreach(var time in times)
+        var result=new List<MaskPolygonKey>();
+        var samples=new List<TrackingSample>();
+        string reason="";
+        TrackingResult<MaskPolygonKey> Finish() => new(result.OrderBy(k=>k.Time).ToArray(),
+            new TrackingReport(samples.OrderBy(s=>s.Time).ToArray(),window.Start,
+                window.TimeAt(window.Count-1),reason));
+        if(features.Count<minimum)
+        {
+            reason=$"Need {minimum} well-separated visible textured features.";
+            samples.Add(new(playhead,0,features.Count,0,TrackingState.Lost));
+            return Finish();
+        }
+        var original=mask.VerticesAt(playhead);
+        result.Add(new(playhead,mask.UntrackedVerticesAt(playhead).ToArray()));
+        samples.Add(new(playhead,1,features.Count,features.Count,TrackingState.Reliable));
+        var ratio=rasterAspect;
+        var last=new PlanarHomography(1,0,0,0,1,0,0,0);
+        var previous=last;var lastIndex=index;var previousIndex=index;
+        var gaps=0;
+        // Reacquisition is bounded to three samples / 0.35 seconds.
+        // Missing frames never become generated measured keys.
+        var maxGap=Math.Max(1,Math.Min(3,(int)Math.Floor(.35*window.Rate.Value/window.Stride)));
+        for(var next=index+step;next>=0 && next<frames.Count;next+=step)
         {
             token.ThrowIfCancellationRequested();
-            var matches=trajectories.Where(p=>time>=p[0].Time && time<=p[^1].Time)
-                .Select(p=>
-                {
-                    var start=backwards?p[^1]:p[0];
-                    var end=At(p,time);
-                    return (X:start.X*ratio,Y:start.Y,U:end.X*ratio,V:end.Y);
-                }).ToArray();
-            PlanarHomography homography;
-            if (planar)
+            var time=window.TimeAt(next);
+            var found=new List<(Feature Feature,double X,double Y,double U,double V)>();
+            var visible=0;
+            foreach(var feature in features)
             {
-                if(!PlanarHomography.TryFit(matches,token,out homography)) break;
+                var p=last.Map(feature.X*ratio,feature.Y);
+                var q=previous.Map(feature.X*ratio,feature.Y);
+                var delta=lastIndex==previousIndex?0:(next-lastIndex)/(double)(lastIndex-previousIndex);
+                // Use the previous reliable transform as a short-term
+                // velocity predictor, not as evidence for a new fit.
+                var predicted=(X:(p.X+(p.X-q.X)*delta)/ratio,Y:p.Y+(p.Y-q.Y)*delta);
+                if(!IsVisibleFeature(predicted.X,predicted.Y))continue;
+                visible++;
+                if(MatchFeature(frames,feature,next,predicted,token,out var point))
+                    found.Add((feature,feature.X*ratio,feature.Y,point.X*ratio,point.Y));
             }
+            var matches=found.Select(p=>(p.X,p.Y,p.U,p.V)).ToArray();
+            PlanarHomography fit=default;
+            int[] inliers=Array.Empty<int>();
+            bool accepted;
+            if(planar)accepted=PlanarHomography.TryFit(matches,token,out fit,out inliers);
             else
             {
-                if(!TryFitSimilarity(matches,out var fit)) break;
-                homography = new PlanarHomography(fit.A,-fit.B,fit.Tx,
-                    fit.B,fit.A,fit.Ty,0,0);
-            }
-            // A projective pole must not cross the selected plane. Reject a
-            // horizon crossing or a collapsed contour rather than distorting it.
-            if (outline.Any(v=>homography.Denominator(v.X*ratio,v.Y)<.08)) break;
-            (double X,double Y) Map(double x,double y)
-            {
-                var mapped=homography.Map(x*ratio,y);
-                return (mapped.X/ratio,mapped.Y);
-            }
-            (double X,double Y) Tangent(MaskVertex v,double hx,double hy)
-            {
-                var vector=homography.MapVector(v.X*ratio,v.Y,hx*ratio,hy);
-                return (vector.X/ratio,vector.Y);
+                accepted=TryFitSimilarity(matches,token,out var similarity,out inliers);
+                if(accepted)fit=new(similarity.A,-similarity.B,similarity.Tx,
+                    similarity.B,similarity.A,similarity.Ty,0,0);
             }
             var centre=mask.CenterAt(time);
-            var dx=centre.X-mask.CenterX; var dy=centre.Y-mask.CenterY;
-            var vertices=original.Select(v=>
+            var dx=centre.X-mask.CenterX;var dy=centre.Y-mask.CenterY;
+            if(!accepted || !TryTransformContour(original,fit,ratio,dx,dy,out var vertices))
             {
-                var p=Map(v.X,v.Y); var a=Tangent(v,v.InX,v.InY);
-                var b=Tangent(v,v.OutX,v.OutY);
-                return v with { X=p.X-dx,Y=p.Y-dy,InX=a.X,InY=a.Y,
-                    OutX=b.X,OutY=b.Y };
-            }).ToArray();
-            // Reject an unsupported/out-of-image contour instead of clipping
-            // a transformed anchor and silently deforming the shape.
-            if(vertices.Any(v=>!double.IsFinite(v.X+v.Y+v.InX+v.InY+v.OutX+v.OutY) ||
-                v.X<0 || v.X>1 || v.Y<0 || v.Y>1 ||
-                Math.Abs(v.InX)>1 || Math.Abs(v.InY)>1 ||
-                Math.Abs(v.OutX)>1 || Math.Abs(v.OutY)>1)) break;
-            result.Add(new MaskPolygonKey(time,vertices));
+                gaps++;
+                samples.Add(new(time,0,visible,0,TrackingState.Lost));
+                if(gaps>=maxGap)
+                {
+                    reason=visible<minimum?"Too few visible features; surface left the frame.":
+                        "Consensus lost or projective contour became unstable.";
+                    break;
+                }
+                continue;
+            }
+            // Only consensus-approved features may advance their template.
+            foreach(var i in inliers)
+            {
+                var match=found[i];var feature=match.Feature;
+                feature.LastX=match.U/ratio;feature.LastY=match.V;feature.LastIndex=next;
+            }
+            var rms=Math.Sqrt(inliers.Average(i=>PlanarHomography.Error(fit,matches[i])));
+            var quality=Math.Clamp((double)inliers.Length/Math.Max(minimum,visible)*
+                (1-.5*Math.Min(1,rms/PlanarHomography.InlierError)),0,1);
+            var offscreen=vertices.Any(v=>v.X+dx<0 || v.X+dx>1 || v.Y+dy<0 || v.Y+dy>1);
+            var state=gaps>0?TrackingState.Reacquired:quality<.7?TrackingState.LowConfidence:
+                offscreen?TrackingState.Offscreen:TrackingState.Reliable;
+            samples.Add(new(time,quality,visible,inliers.Length,state));
+            result.Add(new(time,vertices,Generated:true));
+            previous=last;previousIndex=lastIndex;last=fit;lastIndex=next;gaps=0;
+            // Retain the last accepted template for features that leave
+            // the frame. Reappearance must pass bidirectional matching
+            // and consensus before updating it.
         }
-        if(result.Count<2) throw new InvalidOperationException("Contour tracking lost the selected surface.");
-        return result.OrderBy(k=>k.Time).ToArray();
-    }
-
-    private static MaskTrackPoint At(IReadOnlyList<MaskTrackPoint> points,double time)
-    {
-        for(var i=1;i<points.Count;i++)
-        {
-            var a=points[i-1]; var b=points[i];
-            if(time>b.Time) continue;
-            var t=Math.Clamp((time-a.Time)/Math.Max(1e-9,b.Time-a.Time),0,1);
-            return new(time,a.X+(b.X-a.X)*t,a.Y+(b.Y-a.Y)*t);
-        }
-        return points[^1];
+        if(string.IsNullOrEmpty(reason))
+            reason=frames.Count<window.Count?"Source ended before the requested window.":"Requested pass completed.";
+        return Finish();
     }
 
     internal static bool TryFitSimilarity(
         IReadOnlyList<(double X,double Y,double U,double V)> matches,
-        out (double A,double B,double Tx,double Ty) fit)
+        out (double A,double B,double Tx,double Ty) fit) =>
+        TryFitSimilarity(matches,CancellationToken.None,out fit,out _);
+
+    internal static bool TryFitSimilarity(
+        IReadOnlyList<(double X,double Y,double U,double V)> matches,CancellationToken token,
+        out (double A,double B,double Tx,double Ty) fit,out int[] inliers)
     {
-        fit=default;
-        if(matches.Count<2) return false;
-        var x=matches.Average(p=>p.X); var y=matches.Average(p=>p.Y);
-        var u=matches.Average(p=>p.U); var v=matches.Average(p=>p.V);
-        var denom=matches.Sum(p=>(p.X-x)*(p.X-x)+(p.Y-y)*(p.Y-y));
-        if(denom<.0025) return false;
-        var a=matches.Sum(p=>(p.X-x)*(p.U-u)+(p.Y-y)*(p.V-v))/denom;
-        var b=matches.Sum(p=>(p.X-x)*(p.V-v)-(p.Y-y)*(p.U-u))/denom;
-        var tx=u-a*x+b*y; var ty=v-b*x-a*y;
-        var scale=Math.Sqrt(a*a+b*b);
-        if(!double.IsFinite(scale) || scale<.25 || scale>4 ||
-            matches.Any(p=>Math.Pow(a*p.X-b*p.Y+tx-p.U,2)+
-                Math.Pow(b*p.X+a*p.Y+ty-p.V,2)>.0009)) return false;
-        fit=(a,b,tx,ty);
-        return true;
+        fit=default;inliers=Array.Empty<int>();
+        if(matches.Count is <2 or >16 || matches.Any(p=>!double.IsFinite(p.X+p.Y+p.U+p.V)))return false;
+        const double tolerance=.018;
+        static bool Solve(IReadOnlyList<(double X,double Y,double U,double V)> points,
+            out (double A,double B,double Tx,double Ty) result)
+        {
+            result=default;
+            var x=points.Average(p=>p.X);var y=points.Average(p=>p.Y);
+            var u=points.Average(p=>p.U);var v=points.Average(p=>p.V);
+            var denom=points.Sum(p=>(p.X-x)*(p.X-x)+(p.Y-y)*(p.Y-y));
+            if(denom<1e-6)return false;
+            var a=points.Sum(p=>(p.X-x)*(p.U-u)+(p.Y-y)*(p.V-v))/denom;
+            var b=points.Sum(p=>(p.X-x)*(p.V-v)-(p.Y-y)*(p.U-u))/denom;
+            var scale=Math.Sqrt(a*a+b*b);
+            if(!double.IsFinite(scale)||scale<.25||scale>4)return false;
+            result=(a,b,u-a*x+b*y,v-b*x-a*y);return true;
+        }
+        double Error((double A,double B,double Tx,double Ty) model,int i)
+        {
+            var p=matches[i];
+            var x=model.A*p.X-model.B*p.Y+model.Tx-p.U;
+            var y=model.B*p.X+model.A*p.Y+model.Ty-p.V;
+            return x*x+y*y;
+        }
+        int[] best=Array.Empty<int>();var error=double.PositiveInfinity;
+        void Score((double A,double B,double Tx,double Ty) candidate)
+        {
+            var ids=Enumerable.Range(0,matches.Count).Where(i=>Error(candidate,i)<=tolerance*tolerance).ToArray();
+            var sum=ids.Sum(i=>Error(candidate,i));
+            if(ids.Length>best.Length || (ids.Length==best.Length && sum<error)){best=ids;error=sum;}
+        }
+        if(Solve(matches,out var all))Score(all);
+        if(best.Length<matches.Count)
+        for(var i=0;i<matches.Count-1;i++)
+        for(var j=i+1;j<matches.Count;j++)
+        {
+            token.ThrowIfCancellationRequested();
+            if(Solve(new[]{matches[i],matches[j]},out var hypothesis))Score(hypothesis);
+        }
+        var minimum=Math.Max(2,(int)Math.Ceiling(matches.Count*.6));
+        if(best.Length<minimum)return false;
+        for(var pass=0;pass<3;pass++)
+        {
+            if(!Solve(best.Select(i=>matches[i]).ToArray(),out var refined))return false;
+            var ids=Enumerable.Range(0,matches.Count).Where(i=>Error(refined,i)<=tolerance*tolerance).ToArray();
+            if(ids.Length<minimum)return false;
+            if(ids.SequenceEqual(best)){fit=refined;inliers=ids;return true;}
+            best=ids;
+        }
+        return false;
     }
 
     // Coarse search covers large displacements, then progressively smaller
     // windows refine the same feature at half and full resolution.
     internal static bool TryMatch(FramePyramid previous,FramePyramid next,double x,double y,
-        CancellationToken token,out (double X,double Y) match)
+        CancellationToken token,out (double X,double Y) match,
+        (double X,double Y)? prediction=null)
     {
         match=default;
         int bestX=0,bestY=0;
@@ -318,8 +438,8 @@ internal static class MaskMotionTracker
                         target[(py+sy)*width+px+sx]);
                 return sum;
             }
-            var predictedX=predicted?bestX*2:originX;
-            var predictedY=predicted?bestY*2:originY;
+            var predictedX=predicted?bestX*2:prediction.HasValue?(int)Math.Round(prediction.Value.X/scale):originX;
+            var predictedY=predicted?bestY*2:prediction.HasValue?(int)Math.Round(prediction.Value.Y/scale):originY;
             var search=predicted?3:12;
             var best=int.MaxValue;var bestDistance=int.MaxValue;
             for(var dy=-search;dy<=search;dy++)
@@ -343,10 +463,10 @@ internal static class MaskMotionTracker
                     y+bestY-originY+SubPixel(Difference(bestX,bestY-1),best,Difference(bestX,bestY+1)));
             }
         }
-        return true;
+        return predicted;
     }
 
-    private static MaskTrackPoint[] Analyze(IReadOnlyList<FramePyramid> frames,
+    private static TrackingResult<MaskTrackPoint> Analyze(IReadOnlyList<FramePyramid> frames,
         TrackingWindow window,double playhead,(double X,double Y) anchor,
         bool backwards,CancellationToken token)
     {
@@ -354,6 +474,8 @@ internal static class MaskMotionTracker
         double y=Math.Clamp(anchor.Y*FrameHeight,24,FrameHeight-25);
         var startX=x;var startY=y;
         var points=new List<MaskTrackPoint>{new(playhead,anchor.X,anchor.Y)};
+        var samples=new List<TrackingSample>{new(playhead,1,1,1,TrackingState.Reliable)};
+        var reason="Requested pass completed.";
         var index=backwards?frames.Count-1:0;var delta=backwards?-1:1;
         while(index+delta>=0&&index+delta<frames.Count)
         {
@@ -361,16 +483,28 @@ internal static class MaskMotionTracker
             var next=index+delta;
             if(!TryMatch(frames[index],frames[next],x,y,token,out var forward) ||
                 !TryMatch(frames[next],frames[index],forward.X,forward.Y,token,out var reverse) ||
-                Math.Abs(reverse.X-x)>3 || Math.Abs(reverse.Y-y)>3)break;
+                Math.Abs(reverse.X-x)>3 || Math.Abs(reverse.Y-y)>3)
+            {
+                reason="Translation feature lost.";
+                samples.Add(new(window.TimeAt(next),0,1,0,TrackingState.Lost));break;
+            }
+            var confidence=Math.Clamp(1-Math.Sqrt(Math.Pow(reverse.X-x,2)+Math.Pow(reverse.Y-y,2))/6,0,1);
             x=forward.X;y=forward.Y;index=next;
             var nx=anchor.X+(x-startX)/FrameWidth;
             var ny=anchor.Y+(y-startY)/FrameHeight;
-            if(nx<0||nx>1||ny<0||ny>1)break;
+            if(nx<0||nx>1||ny<0||ny>1)
+            {
+                reason="Translation centre left the frame.";
+                samples.Add(new(window.TimeAt(index),0,0,0,TrackingState.Lost));break;
+            }
+            samples.Add(new(window.TimeAt(index),confidence,1,1,
+                confidence<.7?TrackingState.LowConfidence:TrackingState.Reliable));
             points.Add(new MaskTrackPoint(window.TimeAt(index),nx,ny));
         }
-        if(points.Count<2)throw new InvalidOperationException(
-            "Tracking lost the selected detail immediately. Move the mask over a textured subject.");
-        return points.OrderBy(p=>p.Time).ToArray();
+        if(reason=="Requested pass completed." && frames.Count<window.Count)
+            reason="Source ended before the requested window.";
+        return new(points.OrderBy(p=>p.Time).ToArray(),new TrackingReport(
+            samples.OrderBy(s=>s.Time).ToArray(),window.Start,window.TimeAt(window.Count-1),reason));
     }
 
     /// <summary>
