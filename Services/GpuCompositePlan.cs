@@ -210,6 +210,7 @@ internal sealed class GpuCompositePlan
         }
 
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
+        RendererProfiler.Observe("Incremental graph reused subtrees", graph.ReusedSubtrees);
         RendererProfiler.Observe("Incremental graph dirty nodes", graph.Delta.DirtyNodes.Count);
         return new GpuCompositePlan(list, graph, preparedByFfmpeg);
     }

@@ -20,10 +20,67 @@ internal static class RenderSnapshotReuse
     private static bool Same<T>(IReadOnlyList<T>? a, IReadOnlyList<T>? b) =>
         a is null ? b is null : b is not null && a.SequenceEqual(b);
 
+    private static bool Same<T>(IReadOnlyList<T>? a, IReadOnlyList<T>? b,
+        Func<T,T,bool> equal)
+    {
+        if (a is null || b is null) return a is null && b is null;
+        if (a.Count != b.Count) return false;
+        for (var i = 0; i < a.Count; i++)
+            if (!equal(a[i], b[i])) return false;
+        return true;
+    }
+
+    private static bool StackEqual(StackEffect a, StackEffect b) =>
+        (a with { AmountKeys = null }) == (b with { AmountKeys = null }) &&
+        Same(a.AmountKeys, b.AmountKeys);
+
+    private static bool MaskEqual(ClipMask a, ClipMask b) =>
+        (a with { Track = null, PolygonVertices = null, PolygonKeys = null }) ==
+        (b with { Track = null, PolygonVertices = null, PolygonKeys = null }) &&
+        Same(a.Track, b.Track) && Same(a.PolygonVertices, b.PolygonVertices) &&
+        Same(a.PolygonKeys, b.PolygonKeys, (x,y) =>
+            x.Time == y.Time && Same(x.Vertices, y.Vertices));
+
+    private static bool VstEqual(Vst3EffectInstance a, Vst3EffectInstance b) =>
+        (a with { Parameters = null }) == (b with { Parameters = null }) &&
+        Same(a.Parameters, b.Parameters, (x,y) =>
+            (x with { Keys = null }) == (y with { Keys = null }) && Same(x.Keys,y.Keys));
+
+    internal static bool TrackEqual(AudioTrackSettings? a, AudioTrackSettings? b) =>
+        a is null ? b is null : b is not null &&
+        (a with { GainAutomation = null, PanAutomation = null, Vst3Effects = null }) ==
+        (b with { GainAutomation = null, PanAutomation = null, Vst3Effects = null }) &&
+        Same(a.GainAutomation,b.GainAutomation) && Same(a.PanAutomation,b.PanAutomation) &&
+        Same(a.Vst3Effects,b.Vst3Effects,VstEqual);
+
+    private static bool MasterEqual(MasterAudioSettings? a, MasterAudioSettings? b) =>
+        a is null ? b is null : b is not null &&
+        (a with { Vst3Effects = null }) == (b with { Vst3Effects = null }) &&
+        Same(a.Vst3Effects,b.Vst3Effects,VstEqual);
+
+    // Capture detaches nested collection payloads before sharing them with
+    // a later snapshot. Record equality alone cannot prove array contents.
+    internal static IReadOnlyList<StackEffect>? DetachStack(IReadOnlyList<StackEffect>? stack) =>
+        stack?.Select(x => x with { AmountKeys = x.AmountKeys?.ToArray() }).ToArray();
+
+    internal static IReadOnlyList<Vst3EffectInstance>? DetachVst(IReadOnlyList<Vst3EffectInstance>? chain) =>
+        chain?.Select(x => x with { Parameters = x.Parameters?.Select(p =>
+            p with { Keys = p.Keys?.ToArray() }).ToArray() }).ToArray();
+
+    internal static AudioTrackSettings DetachTrack(AudioTrackSettings track) => track with
+    {
+        GainAutomation = track.GainAutomation?.ToArray(),
+        PanAutomation = track.PanAutomation?.ToArray(),
+        Vst3Effects = DetachVst(track.Vst3Effects)
+    };
+
+    internal static MasterAudioSettings DetachMaster(MasterAudioSettings master) =>
+        master with { Vst3Effects = DetachVst(master.Vst3Effects) };
+
     private static bool EffectsEqual(ClipEffects a, ClipEffects b) =>
         (a with { EffectStack = null, Masks = null, DialogueCleanup = null }) ==
         (b with { EffectStack = null, Masks = null, DialogueCleanup = null }) &&
-        Same(a.EffectStack, b.EffectStack) && Same(a.Masks, b.Masks) &&
+        Same(a.EffectStack, b.EffectStack, StackEqual) && Same(a.Masks, b.Masks, MaskEqual) &&
         (a.DialogueCleanup is null ? b.DialogueCleanup is null :
             b.DialogueCleanup is not null &&
             (a.DialogueCleanup with { NoiseBands = null }) ==
@@ -41,15 +98,62 @@ internal static class RenderSnapshotReuse
             Vst3Effects = b.Vst3Effects, SoftwareEffectStack = b.SoftwareEffectStack,
             SourceEffects = b.SourceEffects, NestedSequence = b.NestedSequence }) == b &&
         EffectsEqual(a.Effects, b.Effects) && Same(a.Keyframes, b.Keyframes) &&
-        RemapEqual(a.Remap, b.Remap) && Same(a.Vst3Effects, b.Vst3Effects) &&
-        Same(a.SoftwareEffectStack, b.SoftwareEffectStack) && Same(a.SourceEffects, b.SourceEffects);
+        RemapEqual(a.Remap, b.Remap) && Same(a.Vst3Effects, b.Vst3Effects, VstEqual) &&
+        Same(a.SoftwareEffectStack, b.SoftwareEffectStack, StackEqual) &&
+        Same(a.SourceEffects, b.SourceEffects, StackEqual);
+
+    // Execution equivalence is deliberately separate from payload sharing:
+    // the current graph always retains the fresh complete clip record.
+    // Non-effect fields (source, timing, remap, colour, transitions etc.)
+    // remain conservative until their full backend dependencies are split.
+    private static RenderClip StageClip(RenderStage stage, RenderClip clip)
+    {
+        if (stage == RenderStage.VideoAdjustment) return clip;
+        var fx = clip.Effects;
+        var effects = stage switch
+        {
+            RenderStage.VideoEffects => new ClipEffects(EffectPreset: fx.EffectPreset,
+                Grade: fx.Grade, EffectStack: fx.EffectStack,
+                Masks: fx.Masks?.Where(m => m.Application == MaskApplication.Effects).ToArray()),
+            RenderStage.VideoKey => new ClipEffects(Key: fx.Key),
+            RenderStage.VideoMask => new ClipEffects(
+                Masks: fx.Masks?.Where(m => m.Application == MaskApplication.Clip).ToArray()),
+            RenderStage.VideoTransform or RenderStage.VideoComposite =>
+                new ClipEffects(RotationDegrees: fx.RotationDegrees, Zoom: fx.Zoom,
+                    PositionX: fx.PositionX, PositionY: fx.PositionY, Opacity: fx.Opacity),
+            RenderStage.AudioEffects => new ClipEffects(VolumeDb: fx.VolumeDb,
+                EffectStack: fx.EffectStack?.Where(e => StackEffectRules.IsAudio(e.Kind)).ToArray(),
+                DialogueCleanup: fx.DialogueCleanup),
+            _ => new ClipEffects()
+        };
+        return clip with
+        {
+            Effects = effects,
+            Keyframes = stage switch
+            {
+                RenderStage.VideoTransform or RenderStage.VideoComposite => clip.Keyframes
+                    .Where(k => k.Property != ClipKeyframeProperty.VolumeDb).ToArray(),
+                RenderStage.AudioEffects => clip.Keyframes
+                    .Where(k => k.Property == ClipKeyframeProperty.VolumeDb).ToArray(),
+                _ => Array.Empty<ClipKeyframe>()
+            },
+            SoftwareEffectStack = stage == RenderStage.VideoEffects ? clip.SoftwareEffectStack : null,
+            Vst3Effects = stage == RenderStage.AudioEffects ? clip.Vst3Effects : null
+        };
+    }
+
+    internal static bool SameStage(RenderStage stage, RenderClip a, RenderClip b) =>
+        ReferenceEquals(a,b) || ClipEqual(StageClip(stage,a), StageClip(stage,b));
 
     internal static bool SameSequenceMetadata(RenderSequence a, RenderSequence b) =>
-        (a with { Clips = b.Clips, Tracks = b.Tracks, AudioTracks = b.AudioTracks }) == b &&
-        Same(a.Tracks, b.Tracks) && Same(a.AudioTracks, b.AudioTracks);
+        (a with { Clips = b.Clips, Tracks = b.Tracks, AudioTracks = b.AudioTracks,
+            MasterAudio = b.MasterAudio }) == b &&
+        Same(a.Tracks, b.Tracks) && Same(a.AudioTracks, b.AudioTracks, TrackEqual) &&
+        MasterEqual(a.MasterAudio,b.MasterAudio);
 
-    internal static RenderSequence Share(RenderSequence before, RenderSequence after)
+    internal static RenderSequence Share(RenderSequence before, RenderSequence after, int depth = 0)
     {
+        if (depth > 32) throw new InvalidOperationException("Nested render graph exceeds depth limit.");
         if (ReferenceEquals(before, after)) return before;
         var keys = Keys(before);
         var old = before.Clips.Select((clip, i) => (clip, key: keys[i]))
@@ -60,7 +164,7 @@ internal static class RenderSnapshotReuse
         {
             if (!old.TryGetValue(nextKeys[i], out var prior)) return clip;
             if (prior.NestedSequence is { } child && clip.NestedSequence is { } next)
-                clip = clip with { NestedSequence = Share(child, next) };
+                clip = clip with { NestedSequence = Share(child, next, depth + 1) };
             return ClipEqual(prior, clip) ? prior : clip;
         }).ToArray();
         if (SameSequenceMetadata(before, after) && clips.Length == before.Clips.Count &&
@@ -86,18 +190,35 @@ internal sealed record RenderGraphDelta(
         (RenderAdjustmentOperation x, RenderAdjustmentOperation y) =>
             ReferenceEquals(x.Clip, y.Clip) && x.Track == y.Track,
         (RenderSequenceOperation x, RenderSequenceOperation y) => ReferenceEquals(x.Sequence, y.Sequence),
-        (RenderTrackOperation x, RenderTrackOperation y) => x == y,
+        (RenderTrackOperation x, RenderTrackOperation y) => x.TrackIndex == y.TrackIndex &&
+            x.VideoTrack == y.VideoTrack && RenderSnapshotReuse.TrackEqual(x.AudioTrack,y.AudioTrack),
         (RenderOutputOperation x, RenderOutputOperation y) => x == y,
         _ => false
     };
 
+    private static bool SameStagePayload(RenderGraphNode a, RenderGraphNode b) =>
+        (a.Operation, b.Operation) switch
+        {
+            (RenderSourceOperation x, RenderSourceOperation y) =>
+                x.PhysicalInput == y.PhysicalInput && x.Nested == y.Nested &&
+                RenderSnapshotReuse.SameStage(a.Stage,x.Clip,y.Clip),
+            (RenderClipOperation x, RenderClipOperation y) =>
+                RenderSnapshotReuse.SameStage(a.Stage,x.Clip,y.Clip),
+            (RenderCompositeOperation x, RenderCompositeOperation y) =>
+                x.Track == y.Track && RenderSnapshotReuse.SameStage(a.Stage,x.Clip,y.Clip),
+            _ => false
+        };
+
     private static bool SameLocal(RenderGraphNode a, RenderGraphNode b) =>
         a.Stage == b.Stage && a.Format == b.Format && a.Context == b.Context &&
         a.Inputs.SequenceEqual(b.Inputs) &&
-        (SamePayload(a.Operation, b.Operation) ||
-            ((a.Stage is RenderStage.VideoCanvas or RenderStage.AudioSilence) &&
+        (SamePayload(a.Operation, b.Operation) || SameStagePayload(a,b) ||
+            ((a.Stage is RenderStage.VideoCanvas or RenderStage.AudioSilence or RenderStage.AudioMasterMix) &&
                 a.Operation is RenderSequenceOperation x && b.Operation is RenderSequenceOperation y &&
                 RenderSnapshotReuse.SameSequenceMetadata(x.Sequence, y.Sequence)));
+
+    internal static RenderGraphDelta Cold(IReadOnlyList<RenderGraphNode> nodes) =>
+        new(0, Array.AsReadOnly(nodes.Select(n => n.Id).ToArray()), Array.Empty<string>());
 
     internal static RenderGraphDelta Between(RenderExecutionGraph? before, RenderExecutionGraph after)
     {

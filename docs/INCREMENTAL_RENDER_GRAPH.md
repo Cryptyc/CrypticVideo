@@ -45,3 +45,26 @@ still fall back to software refresh. The playback audio identity includes the
 recording generation, so matching paths and filter strings alone cannot retain
 an outdated audio stream. Contract checks cover these cases. No build or runtime
 checks were executed.
+
+
+## P2 review follow-up
+
+Dirty propagation now uses stage-local clip effect and keyframe dependencies
+rather than treating every effect edit as a source change. Current nodes still
+carry the complete current snapshot payload; execution equivalence never
+substitutes outdated whole-clip records. Source/timing/format fields remain
+conservative. Nested effect masks, polygon animation, effect amounts and VST3
+parameter curves use structural comparison; capture detaches collection
+payloads including track/master automation and plug-in settings.
+
+Cold builds materialize delta diagnostics only on request. Identical sequence
+instances can reuse a contiguous compiled subtree when the request, stream
+selection and absolute physical input bindings match. Descendant offsets are
+rebased to the new graph; old graphs are not retained. Source indexing and
+final graph validation still run, and shifted input slots force recompilation.
+Profiler counters report reused subtrees independently of reused nodes.
+
+Contract tests cover stage-level invalidation, fresh payloads, deep equality,
+animated edits, subtree reuse, slot relocation and cold diagnostics. These
+checks have not been executed in this review; actual GPU intermediate pixel
+caching and incremental FFmpeg execution remain separate future work.

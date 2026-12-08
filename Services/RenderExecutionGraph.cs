@@ -73,6 +73,12 @@ internal sealed record RenderGraphNode(string Id, RenderStage Stage,
     RenderStreamFormat Format, IReadOnlyList<string> Inputs,
     RenderOperation Operation, RenderNodeContext? Context = null);
 
+// A contiguous, topologically ordered compiled sequence instance. Offsets
+// refer to the owning graph only; never retain a chain of previous graphs.
+internal sealed record RenderGraphSubtree(string Prefix, RenderSequence Sequence,
+    bool VideoEnabled, bool AudioEnabled, int Start, int Count,
+    int SlotStart, int SlotCount, string? Video, string? Audio);
+
 /// <summary>Immutable plan plus original immutable snapshot for compatibility
 /// adapters. SourceInputs follow the exact FFmpeg numeric-input ordering,
 /// even for muted or nested branches omitted from active output paths.</summary>
@@ -84,12 +90,18 @@ internal sealed class RenderExecutionGraph
     public IReadOnlyList<RenderClip> SourceInputs { get; }
     public string? VideoOutput { get; }
     public string? AudioOutput { get; }
-    public RenderGraphDelta Delta { get; }
+    private RenderGraphDelta? _delta;
+    // Cold compatibility builds do not pay for delta materialization unless
+    // a diagnostic consumer explicitly requests it.
+    public RenderGraphDelta Delta => _delta ??= RenderGraphDelta.Cold(Nodes);
+    internal IReadOnlyDictionary<string, RenderGraphSubtree> Subtrees { get; }
+    internal int ReusedSubtrees { get; }
 
     internal RenderExecutionGraph(RenderSequence snapshot, RenderGraphRequest request,
         IReadOnlyList<RenderGraphNode> nodes, IReadOnlyList<RenderClip> inputs,
         string? videoOutput, string? audioOutput,
-        RenderExecutionGraph? previous = null)
+        RenderExecutionGraph? previous = null,
+        Dictionary<string, RenderGraphSubtree>? subtrees = null, int reusedSubtrees = 0)
     {
         Snapshot = snapshot;
         Request = request;
@@ -98,7 +110,10 @@ internal sealed class RenderExecutionGraph
         VideoOutput = videoOutput;
         AudioOutput = audioOutput;
         Validate();
-        Delta = RenderGraphDelta.Between(previous, this);
+        Subtrees = new System.Collections.ObjectModel.ReadOnlyDictionary<string, RenderGraphSubtree>(
+            subtrees ?? new Dictionary<string, RenderGraphSubtree>(StringComparer.Ordinal));
+        ReusedSubtrees = reusedSubtrees;
+        if (previous is not null) _delta = RenderGraphDelta.Between(previous, this);
     }
 
     public RenderGraphNode Find(string id) =>
@@ -184,7 +199,8 @@ internal sealed class RenderExecutionGraph
                 var source = (RenderSourceOperation)node.Operation;
                 if (!source.Nested &&
                     (source.PhysicalInput is not int slot ||
-                     slot < 0 || slot >= SourceInputs.Count))
+                     slot < 0 || slot >= SourceInputs.Count ||
+                     !ReferenceEquals(SourceInputs[slot], source.Clip)))
                     throw new InvalidOperationException(
                         "Render graph physical source index is out of bounds.");
                 if ((source.Nested && count != 1) ||
@@ -261,7 +277,10 @@ internal static class RenderExecutionGraphBuilder
         private int _nextSlot;
         private readonly RenderExecutionGraph? _previous;
         private RenderNodeContext? _context;
-        private readonly Dictionary<string, RenderGraphNode> _priorNodes;
+        private readonly Dictionary<string, RenderGraphNode>? _priorNodes;
+        private readonly Dictionary<string, RenderGraphSubtree> _subtrees = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, (int Start, int Count)> _slots = new(StringComparer.Ordinal);
+        private int _reusedSubtrees;
         private readonly Dictionary<RenderSequence, string[]> _keys = new(ReferenceEqualityComparer.Instance);
 
         private string[] Keys(RenderSequence sequence)
@@ -274,8 +293,7 @@ internal static class RenderExecutionGraphBuilder
         public Builder(RenderSequence root, RenderGraphRequest request, RenderExecutionGraph? previous)
         {
             _previous = previous;
-            _priorNodes = previous?.Nodes.ToDictionary(n => n.Id, StringComparer.Ordinal)
-                ?? new(StringComparer.Ordinal);
+            _priorNodes = previous?.Nodes.ToDictionary(n => n.Id, StringComparer.Ordinal);
             _root = root;
             _request = request;
             IndexInputs(root, "root/", 0);
@@ -294,7 +312,7 @@ internal static class RenderExecutionGraphBuilder
                 throw new InvalidOperationException(
                     "Typed source ordering differs from the FFmpeg input planner.");
             return new RenderExecutionGraph(_root, _request,
-                _nodes, _sourceClips, video, audio, _previous);
+                _nodes, _sourceClips, video, audio, _previous, _subtrees, _reusedSubtrees);
         }
 
         private void IndexInputs(RenderSequence sequence, string prefix, int depth)
@@ -304,6 +322,7 @@ internal static class RenderExecutionGraphBuilder
                     "Nested render graph cycle or excessive depth.");
             try
             {
+                var start = _nextSlot;
                 for (var i = 0; i < sequence.Clips.Count; i++)
                 {
                     var clip = sequence.Clips[i];
@@ -316,6 +335,7 @@ internal static class RenderExecutionGraphBuilder
                         _sourceClips.Add(clip);
                     }
                 }
+                _slots.Add(prefix, (start, _nextSlot - start));
             }
             finally { _visiting.Remove(sequence); }
         }
@@ -327,13 +347,45 @@ internal static class RenderExecutionGraphBuilder
             if (_nodes.Count >= MaximumNodes)
                 throw new InvalidOperationException(
                     "Render graph exceeded its bounded node limit.");
-            var node = _priorNodes.TryGetValue(id, out var old) &&
+            var node = _priorNodes is not null && _priorNodes.TryGetValue(id, out var old) &&
                 old.Stage == stage && old.Format == format && old.Context == _context &&
                 old.Inputs.SequenceEqual(inputs) && RenderGraphDelta.SamePayload(old.Operation, operation)
                 ? old : new RenderGraphNode(id, stage, format,
                     Array.AsReadOnly(inputs), operation, _context);
             _nodes.Add(node);
             return node;
+        }
+
+        private bool TryReuseSubtree(RenderSequence sequence, string prefix,
+            bool videoEnabled, bool audioEnabled, out (string? Video, string? Audio) output)
+        {
+            output = default;
+            if (_previous is null || !_previous.Subtrees.TryGetValue(prefix, out var prior) ||
+                !ReferenceEquals(sequence, prior.Sequence) ||
+                prior.VideoEnabled != videoEnabled || prior.AudioEnabled != audioEnabled)
+                return false;
+            var slots = _slots[prefix];
+            // Physical input indices are absolute, including hidden and audio
+            // branches. Refuse reuse if even an unused preceding leaf shifted.
+            if (slots.Start != prior.SlotStart || slots.Count != prior.SlotCount)
+                return false;
+            for (var i = 0; i < slots.Count; i++)
+                if (!ReferenceEquals(_sourceClips[slots.Start + i],
+                        _previous.SourceInputs[prior.SlotStart + i]))
+                    return false;
+            if (_nodes.Count + prior.Count > MaximumNodes)
+                throw new InvalidOperationException("Render graph exceeded its bounded node limit.");
+            var offset = _nodes.Count - prior.Start;
+            for (var i = 0; i < prior.Count; i++)
+                _nodes.Add(_previous.Nodes[prior.Start + i]);
+            // Retain descendant descriptors for the next edit without
+            // referencing the previous graph or retaining its obsolete nodes.
+            foreach (var child in _previous.Subtrees.Values)
+                if (child.Prefix.StartsWith(prefix, StringComparison.Ordinal))
+                    _subtrees.Add(child.Prefix, child with { Start = child.Start + offset });
+            _reusedSubtrees++;
+            output = (prior.Video, prior.Audio);
+            return true;
         }
 
         private (string? Video, string? Audio) Visit(RenderSequence sequence,
@@ -344,6 +396,9 @@ internal static class RenderExecutionGraphBuilder
                     "Nested render graph cycle or excessive depth.");
             try
             {
+                if (TryReuseSubtree(sequence, prefix, videoEnabled, audioEnabled, out var reused))
+                    return reused;
+                var nodeStart = _nodes.Count;
                 var working = sequence.ColourSettings?.WorkingSpace ??
                     VideoColourSpace.Rec709;
                 var (canvasWidth, canvasHeight) = sequence.Settings.FitWithin(
@@ -540,6 +595,10 @@ internal static class RenderExecutionGraphBuilder
                             mixed).Id;
                     }
                 }
+                var slots = _slots[prefix];
+                _subtrees.Add(prefix, new RenderGraphSubtree(prefix, sequence, videoEnabled,
+                    audioEnabled, nodeStart, _nodes.Count - nodeStart,
+                    slots.Start, slots.Count, videoOut, audioOut));
                 return (videoOut, audioOut);
             }
             finally { _visiting.Remove(sequence); }

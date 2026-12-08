@@ -245,12 +245,14 @@ internal static class TimelineRenderService
                     }
                 }
 
+                var effects = clip.GetEffects();
+                effects = effects with { EffectStack = RenderSnapshotReuse.DetachStack(effects.EffectStack) };
                 clips.Add(new RenderClip(clip.Name, source,
                     clip.TrackIndex, clip.Start, clip.Duration,
                     still ? 0 : clip.SourceIn,
                     asset is not null && hasAudio
-                        ? clip.GetEffects() with { DialogueCleanup = SourceProcessingService.EffectiveCleanup(clip.DialogueCleanup, asset) }
-                        : clip.GetEffects(), clip.IsAudio, hasAudio,
+                        ? effects with { DialogueCleanup = SourceProcessingService.EffectiveCleanup(clip.DialogueCleanup, asset).DeepCopy() }
+                        : effects, clip.IsAudio, hasAudio,
                     clip.LinkGroupId, clip.Keyframes.ToArray(),
                     clip.VideoTransition, clip.VideoFadeIn, clip.VideoFadeOut,
                     clip.AudioTransition, clip.AudioFadeIn, clip.AudioFadeOut,
@@ -266,10 +268,10 @@ internal static class TimelineRenderService
                     Fit: clip.Fit,
                     BlendMode: clip.IsAudio || clip.IsAdjustmentLayer
                         ? ClipBlendMode.Normal : clip.BlendMode,
-                    Vst3Effects: clip.Vst3Effects.ToArray(),
+                    Vst3Effects: RenderSnapshotReuse.DetachVst(clip.Vst3Effects),
                     SourceCorrection: !clip.IsAudio && asset?.SourceSettings.Correction is { IsNeutral: false } correction ? correction : null,
                     SourceAudioMapping: asset?.SourceSettings.AudioMapping ?? SourceAudioMapping.Original,
-                    SourceEffects: asset?.SourceSettings.Effects?.ToArray(),
+                    SourceEffects: RenderSnapshotReuse.DetachStack(asset?.SourceSettings.Effects),
                     ClipId: clip.Id, SourceGeneration: asset?.SourceGeneration ?? "",
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
@@ -288,7 +290,7 @@ internal static class TimelineRenderService
                 throw new InvalidOperationException(
                     "Timeline duration must be between 0 and 24 hours.");
             var render = new RenderSequence(clips.ToArray(), duration, sequence.Settings,
-                sequence.AudioTracks.ToArray(), sequence.MasterAudio,
+                sequence.AudioTracks.Select(RenderSnapshotReuse.DetachTrack).ToArray(), RenderSnapshotReuse.DetachMaster(sequence.MasterAudio),
                 Tracks: sequence.Tracks.ToArray(),
                 ColourSettings: project.ColourSettings);
             var sources = TimelineNestedGraph.LeafInputs(render);
