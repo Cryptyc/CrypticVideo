@@ -160,6 +160,50 @@ Check("scheduled helper launch failure and awaited disposal release admission", 
         "awaited disposal did not release exactly once");
 });
 
+Check("scheduled helper watchdog and monitor cancellation stop a real helper", () =>
+{
+    var manager = new GlobalResourceManager(3, 3);
+    ProcessStartInfo Slow()
+    {
+        var info = new ProcessStartInfo { FileName = OperatingSystem.IsWindows()
+            ? Path.Combine(Environment.SystemDirectory, "cmd.exe") : "/bin/sh" };
+        foreach (var arg in OperatingSystem.IsWindows()
+            ? new[] { "/d", "/c", "ping", "-n", "30", "127.0.0.1" }
+            : new[] { "-c", "sleep 30" }) info.ArgumentList.Add(arg);
+        info.RedirectStandardOutput = info.RedirectStandardError = true;
+        return info;
+    }
+    void Run(bool monitor)
+    {
+        var child = ChildProcess.StartScheduledAsync(Slow(), "slow helper",
+            CancellationToken.None, GlobalResourceManager.Priority.Normal,
+            manager: manager, executionLimit: monitor ? TimeSpan.FromSeconds(30) :
+                TimeSpan.FromMilliseconds(200)).GetAwaiter().GetResult();
+        try
+        {
+            if (monitor)
+                Expect(manager.Cancel(manager.GetJobs().Single().Id), "monitor cancel failed");
+            try
+            {
+                child.WaitAsync().WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                throw new Exception("cancelled helper reported success");
+            }
+            catch (OperationCanceledException) { }
+        }
+        finally { child.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult(); }
+        Expect(manager.GetSnapshot().Active == 0, "stopped helper leaked admission");
+    }
+    Run(false);
+    Run(true);
+});
+
+Check("idle proxy project resets do not retain cancellation generations", () =>
+{
+    using var proxies = new ProxyMediaService();
+    for (var i = 0; i < 100; i++) proxies.ResetProject();
+    Expect(proxies.RetiringGenerationCount == 0, "idle proxy generations accumulated");
+});
+
 Check("global resource admission reserves interactive headroom", () =>
 {
     var manager = new GlobalResourceManager(4, 3);

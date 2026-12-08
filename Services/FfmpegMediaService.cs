@@ -68,10 +68,9 @@ internal static class FfmpegMediaService
 
         // Cancelling an import, or running out of time, stops ffprobe
         // instead of leaving it running.
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        limit.CancelAfter(ProbeTimeout);
-        var token = limit.Token;
-        using var child = ChildProcess.Start(info, "ffprobe", token);
+        await using var child = await ChildProcess.StartScheduledAsync(info, "Read source metadata",
+            cancellationToken, GlobalResourceManager.Priority.Visible, executionLimit: ProbeTimeout);
+        var token = child.ExecutionToken;
         var process = child.Process;
         string json, error;
         Task<string>? stdout = null;
@@ -82,7 +81,7 @@ internal static class FfmpegMediaService
             json = await stdout;
             error = await child.Errors.WaitAsync(token);
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && !child.JobCancelled)
         {
             throw new InvalidOperationException(
                 $"Reading {Path.GetFileName(path)} took longer than {ProbeTimeout.TotalSeconds:0} seconds, so it was stopped. " +
@@ -93,15 +92,15 @@ internal static class FfmpegMediaService
         {
             // Portable-proxy probing is part of the admission lease.
             // Join before deletion of the staging file or encoder retry.
-            ChildProcess.Kill(process);
-            await process.WaitForExitAsync(CancellationToken.None);
-            await child.Errors;
-            if (stdout is not null)
+            await ChildProcess.StopAndWaitAsync(process);
+            try
             {
-                try { await stdout; }
-                catch (Exception ex) when (ex is OperationCanceledException or IOException) { }
+                await child.Errors.WaitAsync(TimeSpan.FromSeconds(5));
+                if (stdout is not null) await stdout.WaitAsync(TimeSpan.FromSeconds(5));
             }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or TimeoutException) { }
         }
+        token.ThrowIfCancellationRequested();
         if (process.ExitCode != 0)
             throw new InvalidOperationException($"ffprobe failed for {Path.GetFileName(path)}: {error.Trim()}");
 

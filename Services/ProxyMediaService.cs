@@ -49,6 +49,10 @@ internal sealed class ProxyMediaService : IDisposable
     public event Action<ProxyUpdate>? Changed;
     public bool Enabled { get { lock (_gate) return _enabled; } }
     public int Revision => Volatile.Read(ref _readyRevision);
+    internal int RetiringGenerationCount
+    {
+        get { lock (_gate) return _activeBatchCancellation is null ? 0 : 1; }
+    }
 
     public ProxyMediaService()
     {

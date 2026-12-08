@@ -128,9 +128,18 @@ internal sealed class GlobalResourceManager
 
     private void OnWake()
     {
-        if (_sampleHost) PreviewHostCounters.Request();
-        var host = _sampleHost ? PreviewHostCounters.Current : HostLoad.Unknown;
-        var memory = _sampleHost && AdaptivePreviewPolicy.HighMemoryPressure();
+        var host = HostLoad.Unknown;
+        bool memory = false;
+        if (_sampleHost)
+        {
+            try
+            {
+                PreviewHostCounters.Request();
+                host = PreviewHostCounters.Current;
+                memory = AdaptivePreviewPolicy.HighMemoryPressure();
+            }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Resource pressure sampling", ex); }
+        }
         lock (_gate)
         {
             if (_sampleHost)
