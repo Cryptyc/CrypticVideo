@@ -171,7 +171,7 @@ internal static class AudioStemExportService
             };
             foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1",
                 "-filter_complex_threads", "1" }) info.ArgumentList.Add(arg);
-            TimelineRenderService.AppendExportInputs(info, audio);
+            TimelineRenderService.AppendExportInputs(info, audio, prepareVideoClock: false);
             foreach (var arg in new[] { "-/filter_complex", script, "-map", "[aout]", "-vn",
                 "-c:a", "pcm_s24le", "-ar", "48000", "-ac", settings.AudioChannels.ToString(CultureInfo.InvariantCulture),
                 "-rf64", "auto", "-f", "wav", "-n", target }) info.ArgumentList.Add(arg);

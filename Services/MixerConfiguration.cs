@@ -15,7 +15,7 @@ internal sealed record MixerConfiguration(int Version,
             GainAutomation = null, PanAutomation = null, Vst3Effects = null
         }).ToArray();
         var ids = strips.Select(s => string.IsNullOrEmpty(s.Routing?.DetectorTrackId)
-            ? -1 : project.Tracks.FindIndex(t => t.Id == s.Routing.DetectorTrackId)).ToArray();
+            ? -1 : project.Tracks.FindIndex(t => t.Id == s.Routing.DetectorTrackId) is var i && i >= 0 ? i : -2).ToArray();
         for (int i = 0; i < strips.Length; i++)
             if (strips[i].Routing is { } route)
                 strips[i] = strips[i] with { Routing = route with { DetectorTrackId = "" } };
@@ -34,10 +34,17 @@ internal sealed record MixerConfiguration(int Version,
         Master.Vst3Effects is null && ProjectFileService.ValidMasterBus(Master) &&
         Strips.All(s => (Master.Buses ?? new()).Accepts(s.Routing)) &&
         (Master.Buses is null || Master.Buses.Ids().All(id => Master.Buses.Get(id).Vst3Effects is null)) &&
-        DetectorIndices.Select((source, target) => source == -1 ||
+        DetectorIndices.Select((source, target) => source is -1 or -2 ||
             (source >= 0 && source < TrackKinds.Length && source != target &&
              TrackKinds[source] == TimelineTrackKind.Audio &&
              TrackKinds[target] == TimelineTrackKind.Audio)).All(v => v);
+
+    private static string UnavailableDetector(EditorProject project)
+    {
+        string id;
+        do { id = Guid.NewGuid().ToString("N"); } while (project.Tracks.Any(t => t.Id == id));
+        return id;
+    }
 
     internal (AudioTrackSettings[] Tracks, MasterAudioSettings Master) Resolve(EditorProject project)
     {
@@ -54,7 +61,8 @@ internal sealed record MixerConfiguration(int Version,
                 // sequence's editable automation or native plugin chains.
                 GainAutomation = existing.GainAutomation, PanAutomation = existing.PanAutomation,
                 Vst3Effects = existing.Vst3Effects,
-                Routing = route with { DetectorTrackId = detector < 0 ? "" : project.Tracks[detector].Id }
+                Routing = route with { DetectorTrackId = detector == -2 ? UnavailableDetector(project) :
+                    detector < 0 ? "" : project.Tracks[detector].Id }
             };
         }).ToArray();
         // Preserve existing insert chains for stable bus IDs. Refuse a

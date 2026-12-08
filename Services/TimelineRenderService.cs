@@ -1177,11 +1177,11 @@ internal static class TimelineRenderService
     }
 
 
-    internal static int AppendExportInputs(ProcessStartInfo info, RenderSequence sequence)
+    internal static int AppendExportInputs(ProcessStartInfo info, RenderSequence sequence, bool prepareVideoClock = true)
     {
         // Each clip is its own input. Pre-input seek/limit prevents reading
         // the full source for a trim late in a long recording.
-        sequence = TemporalVideoHistory.PrepareClock(sequence);
+        if (prepareVideoClock) sequence = TemporalVideoHistory.PrepareClock(sequence);
         var inputs = TimelineNestedGraph.LeafInputs(sequence);
         foreach (var clip in inputs)
         {

@@ -90,6 +90,9 @@ internal static class Vst3AudioPreparation
          !sequence.Clips.Any(other => other.IsAudio &&
              other.LinkGroupId == clip.LinkGroupId));
 
+    internal static RenderClip SuppressLinkedEmbeddedAudio(RenderClip clip, RenderSequence sequence) =>
+        clip.HasAudio && !Heard(clip, sequence) ? clip with { HasAudio = false } : clip;
+
     private static RenderClip Stem(string path, int track, double start,
         double duration, string linkGroupId = "") =>
         new("VST3 audio stem", path, track, start, duration, 0,
@@ -120,8 +123,7 @@ internal static class Vst3AudioPreparation
             // Freeze linked-audio suppression before replacing track clips with
             // wet stems. A later render must never resurrect the original embedded
             // stream because its linked audio companion was bounced away.
-            var clip = originalClip.HasAudio && !Heard(originalClip, original)
-                ? originalClip with { HasAudio = false } : originalClip;
+            var clip = SuppressLinkedEmbeddedAudio(originalClip, original);
             token.ThrowIfCancellationRequested();
             if (clip.NestedSequence is { } nested && HasEffects(nested))
             {

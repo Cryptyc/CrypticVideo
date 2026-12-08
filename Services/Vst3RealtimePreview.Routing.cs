@@ -98,10 +98,13 @@ internal static partial class Vst3RealtimePreview
 
         public async ValueTask DisposeAsync()
         {
-            await _source.DisposeAsync();
-            foreach (var queue in _queues)
-                while (queue.TryDequeue(out var block)) _budget.Remove(block.Length);
-            _gate.Dispose();
+            try { await _source.DisposeAsync(); }
+            finally
+            {
+                foreach (var queue in _queues)
+                    while (queue.TryDequeue(out var block)) _budget.Remove(block.Length);
+                _gate.Dispose();
+            }
         }
     }
 
@@ -184,7 +187,7 @@ internal static partial class Vst3RealtimePreview
                 var graph = "[0:a]asplit=2[aa][bb];[aa]pan=stereo|c0=c0|c1=c1[target];" +
                     "[bb]pan=stereo|c0=c2|c1=c3[detector];[target][detector]" +
                     AudioMixerFilterBuilder.DuckingFilter(strips[target]) + "[aout]";
-                post[target] = Filter(Pair(post[target], detectorInput, frames, ct),
+                post[target] = Filter(Pair(post[target], detectorInput, frames, ct, cancel),
                     graph, frames, ct, complex: true, inputChannels: 4);
             }
             foreach (var (index, source) in post)
@@ -218,7 +221,8 @@ internal static partial class Vst3RealtimePreview
         {
             cancel.Cancel();
             for (int i = forks.Count - 1; i >= 0; i--)
-                await forks[i].DisposeAsync();
+                try { await forks[i].DisposeAsync(); }
+                catch (Exception ex) { DiagnosticsLog.LogIgnored("Audio routing fork cleanup", ex); }
         }
     }
 }

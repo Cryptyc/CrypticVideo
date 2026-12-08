@@ -103,8 +103,49 @@ internal static class Vst3StreamingSmoke
             if (Math.Abs(peaks.Single(p => p.Id == "Music").Left - .5) > 1e-6 ||
                 Math.Abs(peaks.Single(p => p.Id == "Auxiliary").Left - .25) > 1e-6)
                 throw new InvalidOperationException("Submix streaming peak mismatch.");
+
+            // The first bus fails while a sibling waits. The routed graph
+            // must cancel the sibling instead of waiting for the outer timeout.
+            var bank = sequence.MasterAudio!.Buses!;
+            sequence = sequence with { MasterAudio = sequence.MasterAudio with
+            {
+                Buses = bank.Set("Auxiliary", new MixerBusSettings(Vst3Effects: new[] { Effect(1) }))
+            }};
+            pcm = new BufferedWaveProvider(new WaveFormat(rate, 16, 2))
+                { BufferDuration = TimeSpan.FromSeconds(4), ReadFully = false };
+            primed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var failureTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var blocked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var failed = false;
+            try
+            {
+                await Vst3RealtimePreview.ProduceAsync(sequence, 0, 1, pcm, primed, failureTimeout.Token,
+                    (chain, _, _) => Task.FromResult<IVst3StreamingSession>(
+                        new BranchFailure(chain[0].Id == "1", blocked)));
+            }
+            catch (IOException) { failed = true; }
+            catch (InvalidOperationException) { failed = true; }
+            if (!failed || failureTimeout.IsCancellationRequested)
+                throw new InvalidOperationException("Parallel route fault was swallowed or stalled.");
         }
         finally { File.Delete(path); }
+    }
+
+    private sealed class BranchFailure(bool block, TaskCompletionSource<bool> entered) : IVst3StreamingSession
+    {
+        public int Latency => 0;
+        public async Task<byte[]> ProcessAsync(byte[] input, CancellationToken token)
+        {
+            if (block)
+            {
+                entered.TrySetResult(true);
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            }
+            await entered.Task.WaitAsync(token);
+            throw new IOException("Injected routed chain failure");
+        }
+        public Task CompleteAsync(CancellationToken token) => Task.CompletedTask;
+        public void Dispose() { }
     }
 
     private sealed class Delay : IVst3StreamingSession

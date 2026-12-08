@@ -133,6 +133,33 @@ Check("professional routing taps, buses, mapping and presets", () =>
         "legacy default routed unexpectedly");
 });
 
+Check("prepared VST audio cannot resurrect linked embedded audio", () =>
+{
+    var video = new RenderClip("linked video", "fixture.mp4", 0, 0, 1, 0,
+        new ClipEffects(), false, true, "link", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+    var companion = video with { Name = "linked audio", IsAudio = true, TrackIndex = 3 };
+    var sequence = new RenderSequence(new[] { video, companion }, 1, SequenceSettings.Default);
+    var frozen = Vst3AudioPreparation.SuppressLinkedEmbeddedAudio(video, sequence);
+    Expect(!frozen.HasAudio, "linked video stream was not suppressed before baking");
+    var replacement = companion with { LinkGroupId = "" };
+    Expect(TimelinePreviewGraph.ForAudio(sequence with { Clips = new[] { frozen, replacement } })
+        .Clips.Count == 1, "wet track stem resurrected embedded audio");
+});
+
+Check("portable mixer preserves unavailable explicit sidechain", () =>
+{
+    var project = new EditorProject();
+    var track = project.Tracks.Count - 1;
+    project.AudioTracks[track] = new AudioTrackSettings(DuckingEnabled: true,
+        Routing: new TrackAudioRouting(DetectorTrackId: "deleted-track"));
+    var config = MixerConfiguration.Capture(project);
+    Expect(config.DetectorIndices[track] == -2 && config.ValidFor(project), "unavailable detector lost");
+    var resolved = config.Resolve(project);
+    var id = resolved.Tracks[track].Routing!.DetectorTrackId;
+    Expect(id.Length > 0 && project.Tracks.All(t => t.Id != id), "preset enabled automatic detector");
+});
+
 Check("audio stem plan and discrete 5.1 speaker routing", () =>
 {
     var project = new EditorProject();

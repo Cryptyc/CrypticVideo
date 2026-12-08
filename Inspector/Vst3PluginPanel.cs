@@ -465,6 +465,14 @@ internal sealed class Vst3PluginPanel : UserControl
 
     private async Task LoadPresetAsync(Vst3EffectInstance effect)
     {
+        var project = _host.Project;
+        var sequenceId = project.ActiveSequenceId;
+        var scope = Scope;
+        var bus = BusScope;
+        var clip = _host.SelectedClip;
+        var track = Track;
+        bool SameScope() => ReferenceEquals(project, _host.Project) && project.ActiveSequenceId == sequenceId &&
+            Scope == scope && BusScope == bus && (scope >= 2 || (scope == 1 ? Track == track : ReferenceEquals(clip, _host.SelectedClip)));
         var storage = TopLevel.GetTopLevel(this)?.StorageProvider;
         if (storage is null) return;
         var files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
@@ -482,6 +490,7 @@ internal sealed class Vst3PluginPanel : UserControl
         try
         {
             var state = await Vst3HostClient.PresetStateAsync(effect, path);
+            if (!SameScope() || !Chain.Any(p => p == effect)) return;
             Mutate(chain =>
             {
                 var index = chain.FindIndex(p => p.Id == effect.Id);
