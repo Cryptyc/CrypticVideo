@@ -51,6 +51,8 @@ internal static class ReliabilityStress
                     case "gpu-admission": await Gpu(workerRounds); break;
                     case "helper-faults": await Helpers(workerRounds); break;
                 }
+                using (var self = Process.GetCurrentProcess())
+                    Console.WriteLine($"METRICS managedAllocatedBytes={GC.GetTotalAllocatedBytes()} peakWorkingSetBytes={self.PeakWorkingSet64}");
                 Console.WriteLine("PASS " + args[1]);
                 return 0;
             }
@@ -127,9 +129,11 @@ internal static class ReliabilityStress
                 await using var outFile = File.Create(Path.Combine(folder, stdout));
                 await using var errFile = File.Create(Path.Combine(folder, stderr));
                 using var deadline = new CancellationTokenSource(CaseTimeout);
-                process = Process.Start(Self("--reliability-stress-worker", scenario,
+                var info = Self("--reliability-stress-worker", scenario,
                     seed.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    rounds.ToString(System.Globalization.CultureInfo.InvariantCulture)))
+                    rounds.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                info.Environment["CRYPTICVIDEO_STRESS_ARTIFACTS"] = folder;
+                process = Process.Start(info)
                     ?? throw new InvalidOperationException("Failed to launch stress worker.");
                 var output = process.StandardOutput.BaseStream.CopyToAsync(outFile, deadline.Token);
                 var errors = process.StandardError.BaseStream.CopyToAsync(errFile, deadline.Token);
@@ -284,7 +288,8 @@ internal static class ReliabilityStress
     private static async Task Editing(int seed, int rounds)
     {
         var random = new Random(seed ^ 0x852);
-        var folder = Path.Combine(Path.GetTempPath(), "cv-stress-" + Guid.NewGuid().ToString("N"));
+        var folder = Path.Combine(Environment.GetEnvironmentVariable("CRYPTICVIDEO_STRESS_ARTIFACTS")
+            ?? Path.GetTempPath(), "cv-stress-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(folder);
         var path = Path.Combine(folder, "project.crypticvideo");
         try
@@ -329,8 +334,10 @@ internal static class ReliabilityStress
                 var doc = ProjectFileService.Capture(project, path, false, 300, 300);
                 await ProjectFileService.SaveAsync(doc, path, deadline.Token);
                 var reopened = ProjectFileService.ToModel(await ProjectFileService.ReadAsync(path, deadline.Token), path);
-                Require(TimelineState.Capture(project, selected).SameClips(
-                    TimelineState.Capture(reopened, selected)), "Saved timeline diverged on reload.");
+                Require(project.Clips.Select(c => (c.Id, c.MediaId, c.TrackIndex, c.Start, c.Duration, c.SourceIn, c.Name))
+                    .SequenceEqual(reopened.Clips.Select(c =>
+                        (c.Id, c.MediaId, c.TrackIndex, c.Start, c.Duration, c.SourceIn, c.Name))) &&
+                    reopened.Media.Count == project.Media.Count, "Saved timeline diverged on reload.");
                 var original = await File.ReadAllBytesAsync(path, deadline.Token);
                 using var cancelled = new CancellationTokenSource();
                 cancelled.Cancel();
@@ -343,6 +350,12 @@ internal static class ReliabilityStress
                 Require(original.SequenceEqual(await File.ReadAllBytesAsync(path, deadline.Token)),
                     "Cancelled save replaced the last good file.");
                 Require(!Directory.EnumerateFiles(folder, "*.tmp").Any(), "Save staging file leaked.");
+                var state = new ProjectEditState();
+                state.Changed(render: true);
+                var saving = state.DocumentRevision;
+                state.Changed(render: true);
+                state.Saved(saving);
+                Require(state.IsDirty, "Stale save completion cleared newer edit.");
             }
         }
         finally { Directory.Delete(folder, recursive: true); }
