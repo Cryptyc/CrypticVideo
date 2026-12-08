@@ -1291,6 +1291,54 @@ Check("native GPU workload predicts render pressure without quality flapping", (
         workload.SampleCount == 0, "a new source plan retained old workload");
 });
 
+Check("native GPU memory hysteresis and timestamp source changes", () =>
+{
+    var workload = new GpuPreviewWorkloadBudget();
+    workload.ObserveMemory(.95);
+    workload.ObserveMemory(.95);
+    Expect(!workload.MemoryPressured, "transient allocation pressure throttled preview");
+    workload.ObserveMemory(.95);
+    Expect(workload.MemoryPressured && workload.SlowWindows >= 2,
+        "sustained budget pressure failed to reduce workload");
+    workload.ObserveMemory(null);
+    workload.ObserveMemory(double.NaN);
+    for (var i = 0; i < 7; i++) workload.ObserveMemory(.70);
+    Expect(workload.MemoryPressured, "memory pressure recovered prematurely");
+    workload.ObserveMemory(.70);
+    Expect(!workload.MemoryPressured, "healthy DXGI budget did not recover");
+    workload.ObserveFrame(90, null, 30);
+    workload.ObserveFrame(90, 5, 30);
+    Expect(workload.EstimatedRenderMs == 5 && workload.SampleCount == 1,
+        "wall estimate polluted first native timestamp");
+    workload.ObserveFrame(90, null, 30);
+    Expect(workload.EstimatedRenderMs == 5 && workload.SampleCount == 1,
+        "unavailable query polluted valid native measurements");
+    workload.Reset();
+    Expect(!workload.MemoryPressured && workload.SampleCount == 0,
+        "plan reset retained stale memory or timestamp state");
+});
+
+Check("offline admission protects export and releases canceled waiters", () =>
+{
+    var admission = new GpuWorkloadAdmission();
+    var export = admission.BeginExport();
+    using var token = new CancellationTokenSource();
+    var deferred = admission.AcquireAsync(GpuWorkloadAdmission.Work.Proxy, token.Token);
+    Expect(!deferred.IsCompleted, "proxy started during foreground export");
+    token.Cancel();
+    try { deferred.GetAwaiter().GetResult(); throw new Exception("canceled job admitted"); }
+    catch (OperationCanceledException) { }
+    export.Dispose();
+    export.Dispose(); // lease must be idempotent
+    using var proxy = admission.AcquireAsync(GpuWorkloadAdmission.Work.Proxy,
+        CancellationToken.None).GetAwaiter().GetResult();
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var cache = admission.AcquireAsync(GpuWorkloadAdmission.Work.Cache, timeout.Token);
+    Expect(!cache.IsCompleted, "offline jobs ran concurrently");
+    proxy.Dispose();
+    using var permit = cache.GetAwaiter().GetResult();
+});
+
 Check("paired predictive cache trace benchmark stays bounded and reports regressions", () =>
 {
     var report = CrypticVideo.Tests.PreviewPredictionBenchmark.Run();

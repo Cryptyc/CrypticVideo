@@ -1132,6 +1132,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
             segment.Key + "." + Guid.NewGuid().ToString("N") + ".partial.mkv");
         string? script = null;
         ChildProcess? child = null;
+        using var admission = await GpuWorkloadAdmission.Shared.AcquireAsync(
+            segment.Manual ? GpuWorkloadAdmission.Work.ExplicitRender :
+                GpuWorkloadAdmission.Work.Cache, token);
         try
         {
             if (BeforeRenderAsync is { } before)

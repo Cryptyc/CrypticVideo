@@ -20,6 +20,26 @@ internal sealed class GpuPreviewWorkloadBudget
     internal int SlowWindows => Math.Max(_slowWindows, _memoryPressured ? 2 : 0);
     internal int SampleCount => _samples;
 
+    private bool _hasNativeTiming;
+
+    internal void ObserveFrame(double wallMilliseconds, double? gpuMilliseconds,
+        double framesPerSecond)
+    {
+        if (gpuMilliseconds is { } gpu && double.IsFinite(gpu) && gpu >= 0 &&
+            gpu <= 5000)
+        {
+            if (!_hasNativeTiming)
+            {
+                _hasNativeTiming = true;
+                _samples = _overBudgetRun = _healthyRun = _slowWindows = 0;
+                _estimatedMs = 0;
+            }
+            ObserveRender(Math.Max(.001, gpu), framesPerSecond);
+        }
+        else if (!_hasNativeTiming)
+            ObserveRender(wallMilliseconds, framesPerSecond);
+    }
+
     internal void ObserveRender(double wallMilliseconds, double framesPerSecond)
     {
         if (!double.IsFinite(wallMilliseconds) ||
@@ -94,6 +114,7 @@ internal sealed class GpuPreviewWorkloadBudget
 
     internal void Reset()
     {
+        _hasNativeTiming = false;
         _estimatedMs = 0;
         _samples = 0;
         _overBudgetRun = 0;

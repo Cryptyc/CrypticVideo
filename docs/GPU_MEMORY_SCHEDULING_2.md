@@ -9,12 +9,22 @@ Decoder preparation is elapsed wall time, not decoder hardware execution.
 DXGI adapter-local process memory usage/budget is sampled on the compositor
 worker. 90%/75% pressure hysteresis (3/8 playback samples) contributes to
 adaptive preview sizing at existing safe quality boundaries and background
-cache throttling. Under native pressure, idle PNG GPU resources (120 frames)
-and diagnostic staging are reclaimed; PNGs reload on demand. Shared keyed
-textures and decoder allocations remain owned by their existing lifetime
-rules. The two fixed compiled shader bytecodes are process cached. Existing
+cache throttling. Under native pressure, idle PNG and decoder GPU resources (120 frames)
+and diagnostic staging are reclaimed; layers reload on demand. Decoder
+sessions remain exclusive to their compositor layer. Shared keyed textures
+are never evicted while acquired; the Avalonia output pool is not evictable. The two fixed compiled shader bytecodes are process cached. Existing
 ping-pong and triple-buffer targets remain allocated for the compositor
 lifetime; parity capture can reuse one staging target until pressure.
+
+## Work admission
+
+Native frame dispatch never waits for offline jobs. New offline jobs defer
+during recent native interactive demand or budget pressure; one offline
+job is admitted at a time, with explicit render-in-place/background
+deliveries ahead of proxies and speculative cache jobs. Foreground export
+bypasses the offline permit and defers subsequent offline admissions. An
+already-running offline process is not forcibly suspended; existing cache
+preemption/cancellation and below-normal process priority are retained.
 
 ## Validation (manual Windows)
 - Build native DLL, run existing compositor smoke test and compare parity.
@@ -25,7 +35,7 @@ lifetime; parity capture can reuse one staging target until pressure.
 - Verify old ABI 7 DLL still opens and reports unavailable timestamp telemetry.
 
 ## Remaining scope
-Cross-compositor decoder pooling, cross-job export/proxy admission, broader
+Cross-compositor decoder pooling, preemption of running proxy jobs, broader
 texture eviction, storage/CPU bottleneck classification and Windows runtime
 validation are not delivered by this initial change. FFmpeg fallback remains
 unchanged. No CI workflows or build checks were added.

@@ -531,6 +531,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             using var timer = RendererProfiler.Measure(
                 "Native HLSL composition + D3D11VA conversion wall");
             var nativeStartedAt = Stopwatch.GetTimestamp();
+            GpuWorkloadAdmission.Shared.ObserveInteractive(GpuMemoryPressured);
             var result = await Task.Run(() =>
             {
                 var status = renderer.Render(times, parameters, slot,
@@ -549,14 +550,13 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _lastNativeWallMs = wallMs;
                 var metrics = result.metrics;
                 _gpuWorkload.ObserveMemory(metrics.MemoryRatio);
+                GpuWorkloadAdmission.Shared.ObserveInteractive(GpuMemoryPressured);
                 if (result.status == NativeGpuCompositor.FrameStatus.Busy)
                     _gpuWorkload.ObserveBusy();
-                else if (metrics.HasGpuTiming)
-                    _gpuWorkload.ObserveRender(Math.Max(.001, metrics.GpuMs),
-                        _monitorSettings.FrameRate.Value);
                 else
-                    _gpuWorkload.ObserveRender(wallMs,
-                        _monitorSettings.FrameRate.Value); // legacy DLL fallback
+                    _gpuWorkload.ObserveFrame(wallMs,
+                        metrics.HasGpuTiming ? metrics.GpuMs : null,
+                        _monitorSettings.FrameRate.Value);
                 if (metrics.HasGpuTiming)
                     RendererProfiler.Observe("Native D3D11 timestamp execution ms", metrics.GpuMs);
                 if (double.IsFinite(metrics.DecodeMs) && metrics.DecodeMs >= 0)

@@ -464,6 +464,23 @@ class Compositor {
             "Cannot sample transparent title GPU texture");
     }
 
+    void OpenDecoder(Source& source) {
+        if(cv_gpu_open(source.path.c_str(),_width,_height,&source.decoder)!=0)
+            throw std::runtime_error(
+                "Cannot create persistent D3D11VA decoder for GPU layer.");
+        auto shared=cv_gpu_shared_handle(source.decoder,0);
+        if(!shared)
+            throw std::runtime_error(
+                "D3D11VA decoder did not export a shared texture.");
+        Check(_device->OpenSharedResource(shared,
+            __uuidof(ID3D11Texture2D),
+            reinterpret_cast<void**>(source.texture.GetAddressOf())),
+            "Decoder and GPU compositor devices cannot share D3D11 textures");
+        Check(source.texture.As(&source.mutex),"D3D11VA layer has no keyed mutex");
+        Check(_device->CreateShaderResourceView(source.texture.Get(),
+            nullptr,&source.view),"Decoder source texture cannot be shader sampled");
+    }
+
     void InitTelemetry() {
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> adapter;
@@ -534,11 +551,17 @@ class Compositor {
             auto& source=*_sources[i];
             if(active[i]) {source.idleFrames=0;continue;}
             source.idleFrames=std::min(source.idleFrames+1,120u);
-            // Only immutable PNGs may be evicted: no shared decoder or
-            // Avalonia texture is ever reclaimed while another device owns it.
-            if(pressure && source.still && source.idleFrames>=120) {
+            // This runs after the existing fence and ReleaseSources.
+            // Inactive layers have no outstanding decoder or shader work.
+            // Never reclaim an Avalonia output or an acquired source.
+            if(pressure && source.idleFrames>=120 && !source.acquired) {
                 source.view.Reset();
+                source.mutex.Reset();
                 source.texture.Reset();
+                if(source.decoder) {
+                    cv_gpu_close(source.decoder);
+                    source.decoder=nullptr;
+                }
             }
         }
     }
@@ -654,22 +677,8 @@ public:
                 if(++hardwareDecoders>kMaxDecoders)
                     throw std::runtime_error(
                         "GPU plan exceeds four persistent hardware decoders.");
-                if(cv_gpu_open(path.c_str(),width,height,&source->decoder)!=0)
-                    throw std::runtime_error(
-                        "Cannot create persistent D3D11VA decoder for GPU layer.");
-                auto shared=cv_gpu_shared_handle(source->decoder,0);
-                if(!shared)
-                    throw std::runtime_error(
-                        "D3D11VA decoder did not export a shared texture.");
-                Check(_device->OpenSharedResource(shared,
-                    __uuidof(ID3D11Texture2D),
-                    reinterpret_cast<void**>(source->texture.GetAddressOf())),
-                    "Decoder and GPU compositor devices cannot share D3D11 textures");
-                Check(source->texture.As(&source->mutex),
-                    "D3D11VA layer has no keyed mutex");
-                Check(_device->CreateShaderResourceView(source->texture.Get(),
-                    nullptr,&source->view),
-                    "Decoder source texture cannot be shader sampled");
+                source->path=path;
+                OpenDecoder(*source);
             }
             _sources.push_back(std::move(source));
         }
@@ -844,6 +853,7 @@ public:
                 }
                 double pts{};
                 int bits{};
+                if(!_sources[i]->decoder) OpenDecoder(*_sources[i]);
                 const int decoded=cv_gpu_decode(_sources[i]->decoder,
                     times[i],0,&pts,&bits);
                 if(decoded==1) {

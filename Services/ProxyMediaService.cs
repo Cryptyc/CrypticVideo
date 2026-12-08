@@ -236,6 +236,10 @@ internal sealed class ProxyMediaService : IDisposable
     private async Task BuildAsync(Job job, CancellationToken token)
     {
         if (IsReady(job.Destination)) return;
+        using var admission = await GpuWorkloadAdmission.Shared.AcquireAsync(
+            GpuWorkloadAdmission.Work.Proxy, token);
+        token.ThrowIfCancellationRequested();
+        if (IsReady(job.Destination)) return;
         Directory.CreateDirectory(CacheDirectory);
         var staging = Path.Combine(CacheDirectory,
             "." + job.Key + "-" + Guid.NewGuid().ToString("N") + ".tmp.mp4");
