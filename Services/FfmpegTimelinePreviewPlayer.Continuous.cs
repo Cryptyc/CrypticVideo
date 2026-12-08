@@ -794,7 +794,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                    position < playbackEnd - .25 / sequence.FramesPerSecond)
             {
                 var window = TimelinePreviewGraph.Slice(sequence, position,
-                    RealtimeAudioMix.WindowSeconds(sequence, position, playbackEnd));
+                    RealtimeAudioMix.WindowSeconds(sequence, position, playbackEnd), videoClock: false);
                 var end = position + window.DurationSeconds;
                 var startSample = (long)Math.Round(position * SampleRate);
                 var endSample = (long)Math.Round(end * SampleRate);
