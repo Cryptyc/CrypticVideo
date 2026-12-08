@@ -638,17 +638,17 @@ internal static class TimelineRenderService
                 var hdrMask = VideoColourManagement.Hdr(working);
                 var maskFormat = hdrMask ? "yuva444p10le" : "gbrap";
                 output.Append($",format={maskFormat}[maskfiltered{layer}];[maskcoverage{layer}]null");
-                output.Append(ClipMaskFilterBuilder.CoverageVideo(effectsMasks, clip.MaskLocalStart, hdrMask ? 10 : 8,
-                    Math.Max(sequence.Settings.Width,sequence.Settings.Height)));
+                output.Append(ClipMaskFilterBuilder.CoverageRaster(effectsMasks, clip.MaskLocalStart, hdrMask ? 10 : 8,
+                    $"maskrasterfx{layer}_",Math.Max(sequence.Settings.Width,sequence.Settings.Height)));
                 output.Append($"[maskweight{layer}];[maskoriginal{layer}]format={maskFormat}[maskbase{layer}];" +
                     $"[maskbase{layer}][maskfiltered{layer}][maskweight{layer}]maskedmerge=planes=7[maskresult{layer}];[maskresult{layer}]null");
             }
             // Keying is independent of any mask limiting colour/effect
             // processing, but precedes the visibility/rotoscope masks.
             output.Append(VideoKeyFilterBuilder.Video(clip.Effects.Key));
-            output.Append(ClipMaskFilterBuilder.Video(clip.Effects.Masks?.Where(mask =>
+            output.Append(ClipMaskFilterBuilder.VideoRaster(clip.Effects.Masks?.Where(mask =>
                 mask.Application == MaskApplication.Clip), clip.MaskLocalStart,
-                VideoColourManagement.Hdr(working) ? 10 : 8,
+                VideoColourManagement.Hdr(working) ? 10 : 8,$"maskrasterclip{layer}_",
                 referencePixels:Math.Max(sequence.Settings.Width,sequence.Settings.Height)));
             output.Append(CornerPinFilter.Video(clip.Effects.Masks,clip.MaskLocalStart,
                 VideoColourManagement.Hdr(working) ? 10 : 8));

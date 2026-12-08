@@ -33,6 +33,119 @@ internal static class ClipMaskFilterBuilder
         return result;
     }
 
+    // Production software path: evaluate coverage once into a single
+    // full-range plane. Reuse the raster for RGB/alpha, and keep static
+    // masks as one frame in FFmpeg's framesync cache for the graph lifetime.
+    // Legacy visibility feather intentionally blurs incoming alpha and
+    // must keep its existing post-combination operation.
+    internal static string VideoRaster(IEnumerable<ClipMask>? masks,double localStart,int bitDepth,
+        string label,bool separateApplications=false,int referencePixels=3840)
+    {
+        var active=(masks??Array.Empty<ClipMask>()).Where(m=>m.Enabled &&
+            m.Application!=MaskApplication.CornerPin).ToArray();
+        if(active.Length==0)return "";
+        if(active.Any(m=>m.LegacyFeather))
+            return Video(active,localStart,bitDepth,separateApplications,referencePixels);
+        ValidateRasterMasks(active);
+        var format=bitDepth==10?"yuva444p10le":"gbrap";
+        var b=new System.Text.StringBuilder();
+        b.Append($",format={format},split=3[{label}zero][{label}original][{label}input];");
+        b.Append($"[{label}input]null");
+        b.Append(Raster(active,localStart,bitDepth,label+"cov",separateApplications,referencePixels));
+        b.Append($"[{label}weight];[{label}zero]lut=a=0[{label}transparent];");
+        // Only alpha is blended; RGB/YUV planes are bit-for-bit preserved.
+        b.Append($"[{label}transparent][{label}original][{label}weight]maskedmerge=planes=8[{label}out];[{label}out]null");
+        if(bitDepth!=10)b.Append(",format=rgba");
+        return b.ToString();
+    }
+
+    internal static string CoverageRaster(IEnumerable<ClipMask> masks,double localStart,int bitDepth,
+        string label,int referencePixels=3840)
+    {
+        var active=masks.Where(m=>m.Enabled && m.Application==MaskApplication.Effects).ToArray();
+        if(active.Length==0)return CoverageVideo(active,localStart,bitDepth,referencePixels);
+        ValidateRasterMasks(active);
+        return Raster(active,localStart,bitDepth,label,false,referencePixels);
+    }
+
+    private static void ValidateRasterMasks(ClipMask[] masks)
+    {
+        if(masks.Length>ClipMask.MaxPerClip || masks.Any(m=>!ClipMask.IsValid(m,double.MaxValue)))
+            throw new ArgumentException("Invalid clip mask.");
+    }
+
+    internal static bool StaticRaster(ClipMask mask) =>
+        mask.Track is not { Count: > 1 } && mask.PolygonKeys is not { Count: > 1 };
+
+    private static string Raster(ClipMask[] active,double localStart,int bitDepth,
+        string label,bool separateApplications,int referencePixels)
+    {
+        var format=bitDepth==10?"yuva444p10le":"gbrap";
+        var maximum=bitDepth==10?"1023":"255";
+        var clock=Math.Abs(localStart)<1e-8?"T":"(T+"+N(localStart)+")";
+        var b=new System.Text.StringBuilder($",format={format},extractplanes=a");
+        var sequence=0;
+        string Name()=>label+(sequence++).ToString(CultureInfo.InvariantCulture);
+        var inputs=active.Select(_=>Name()).ToArray();
+        if(active.Length>1)b.Append($",split={active.Length}");
+        foreach(var input in inputs)b.Append($"[{input}]");
+        b.Append(';');
+        var values=new (string Pad,bool Static)[active.Length];
+        for(var i=0;i<active.Length;i++)
+        {
+            var m=active[i];
+            var still=StaticRaster(m);
+            var pad=Name();
+            b.Append($"[{inputs[i]}]");
+            if(still)b.Append("trim=end_frame=1,");
+            // Evaluate the polygon/ellipse only once (not four times for
+            // the colour and alpha planes). All frame times remain local.
+            b.Append("geq=lum='").Append(maximum).Append("*(")
+                .Append(ShapeAlpha(m,clock,referencePixels))
+                .Append(")':interpolation=nearest");
+            if(m.CombineMode==MaskCombineMode.Subtract)b.Append(",negate");
+            b.Append($"[{pad}];");
+            values[i]=(pad,still);
+        }
+        (string Pad,bool Static) Combine((string Pad,bool Static) a,(string Pad,bool Static) c,string mode)
+        {
+            // Framesync uses the primary input's duration and timestamps.
+            // When mixing static and animated masks the animated branch
+            // must be primary. min/max/multiply are commutative after
+            // subtraction has been converted to inverted coverage.
+            if(a.Static && !c.Static)(a,c)=(c,a);
+            var pad=Name();
+            b.Append($"[{a.Pad}][{c.Pad}]blend=");
+            if(mode=="multiply")b.Append($"all_expr='A*B/{maximum}'");
+            else b.Append("all_mode=").Append(mode);
+            b.Append($"[{pad}];");
+            return (pad,a.Static&&c.Static);
+        }
+        (string Pad,bool Static)? Group(MaskApplication? application)
+        {
+            (string Pad,bool Static)? result=null;
+            for(var i=0;i<active.Length;i++)
+            {
+                if(application.HasValue && active[i].Application!=application.Value)continue;
+                result=result is null?values[i]:Combine(result.Value,values[i],
+                    active[i].CombineMode==MaskCombineMode.Add?"lighten":"darken");
+            }
+            return result;
+        }
+        var first=Group(separateApplications?MaskApplication.Clip:null);
+        var second=separateApplications?Group(MaskApplication.Effects):null;
+        var combined=first is null?second!.Value:second is null?first.Value:
+            Combine(first.Value,second.Value,"multiply");
+        b.Append($"[{combined.Pad}]");
+        var legacy=LegacyRadius(active);
+        if(legacy is not null)b.Append("boxblur=lr=").Append(legacy).Append(":lp=1:cr=0:cp=0:ar=0:ap=0,");
+        // No range conversion or re-evaluation: map the same grayscale
+        // plane directly to every output plane, including alpha.
+        b.Append("mergeplanes=map0s=0:map0p=0:map1s=0:map1p=0:map2s=0:map2p=0:map3s=0:map3p=0:format=")
+            .Append(format);
+        return b.ToString();
+    }
+
     private static string? LegacyRadius(IEnumerable<ClipMask> masks)
     {
         var feather=masks.Where(m=>m.LegacyFeather).Select(m=>m.Feather).DefaultIfEmpty(0).Max();

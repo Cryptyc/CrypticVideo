@@ -79,8 +79,9 @@ internal static class AdjustmentLayerFilterBuilder
             // Preserve polygon/feather/track/invert behaviour from the
             // existing clip alpha-mask implementation. This branch uses
             // RGBA, matching normal masked clip compositing.
-            b.Append(ClipMaskFilterBuilder.Video(
-                clip.Effects.Masks, clip.MaskLocalStart, bitDepth, separateApplications: true,referencePixels:referencePixels));
+            b.Append(ClipMaskFilterBuilder.VideoRaster(
+                clip.Effects.Masks, clip.MaskLocalStart, bitDepth,$"maskrasteradj{layer}_",
+                separateApplications: true,referencePixels:referencePixels));
             var hdr = bitDepth == 10;
             b.Append(hdr
                 ? ",format=yuva444p10le,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*"
