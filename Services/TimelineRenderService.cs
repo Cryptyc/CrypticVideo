@@ -1096,6 +1096,7 @@ internal static class TimelineRenderService
             finally
             {
                 FfmpegMediaService.Kill(process);
+                await process.WaitForExitAsync(CancellationToken.None);
                 try { await Task.WhenAll(errors, reporting); } catch (IOException) { }
             }
         }

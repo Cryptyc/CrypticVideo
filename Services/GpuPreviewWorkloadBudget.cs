@@ -21,6 +21,7 @@ internal sealed class GpuPreviewWorkloadBudget
     internal int SampleCount => _samples;
 
     private bool _hasNativeTiming;
+    private int _missingTiming, _missingMemory;
 
     internal void ObserveFrame(double wallMilliseconds, double? gpuMilliseconds,
         double framesPerSecond)
@@ -28,16 +29,22 @@ internal sealed class GpuPreviewWorkloadBudget
         if (gpuMilliseconds is { } gpu && double.IsFinite(gpu) && gpu >= 0 &&
             gpu <= 5000)
         {
+            _missingTiming = 0;
             if (!_hasNativeTiming)
             {
+                ResetTiming();
                 _hasNativeTiming = true;
-                _samples = _overBudgetRun = _healthyRun = _slowWindows = 0;
-                _estimatedMs = 0;
             }
             ObserveRender(Math.Max(.001, gpu), framesPerSecond);
         }
-        else if (!_hasNativeTiming)
-            ObserveRender(wallMilliseconds, framesPerSecond);
+        else
+        {
+            // An occasional disjoint query must not pollute hardware
+            // estimates. Persistent loss switches back to a wall estimator
+            // rather than freezing the last cost/pressure forever.
+            if (_hasNativeTiming && ++_missingTiming >= 4) ResetTiming();
+            if (!_hasNativeTiming) ObserveRender(wallMilliseconds, framesPerSecond);
+        }
     }
 
     internal void ObserveRender(double wallMilliseconds, double framesPerSecond)
@@ -78,7 +85,12 @@ internal sealed class GpuPreviewWorkloadBudget
     internal void ObserveMemory(double? ratio)
     {
         if (ratio is not { } value || !double.IsFinite(value) || value < 0)
+        {
+            _memoryHighRun = _memoryHealthyRun = 0;
+            if (++_missingMemory >= 8) ResetMemory();
             return;
+        }
+        _missingMemory = 0;
         if (value >= .90)
         {
             _memoryHealthyRun = 0;
@@ -112,15 +124,26 @@ internal sealed class GpuPreviewWorkloadBudget
         int nativeRenderPressure) =>
         Math.Clamp(Math.Max(audioDrops, nativeRenderPressure), 0, 4);
 
-    internal void Reset()
+    internal void ResetTiming()
     {
         _hasNativeTiming = false;
+        _missingTiming = 0;
         _estimatedMs = 0;
         _samples = 0;
         _overBudgetRun = 0;
         _healthyRun = 0;
         _slowWindows = 0;
-        _memoryHighRun = _memoryHealthyRun = 0;
+    }
+
+    internal void ResetMemory()
+    {
+        _memoryHighRun = _memoryHealthyRun = _missingMemory = 0;
         _memoryPressured = false;
+    }
+
+    internal void Reset()
+    {
+        ResetTiming();
+        ResetMemory();
     }
 }

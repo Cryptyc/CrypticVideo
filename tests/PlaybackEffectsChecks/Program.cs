@@ -1369,6 +1369,41 @@ Check("proxy preemption retains admission until cleanup and prioritizes explicit
     Expect(next.Preemption.IsCancellationRequested, "sustained interactive demand did not preempt");
 });
 
+Check("speculative cache yields to proxy and explicit work, then resumes", () =>
+{
+    var admission = new GpuWorkloadAdmission();
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    using var cache = admission.AcquireAsync(GpuWorkloadAdmission.Work.Cache,
+        timeout.Token).GetAwaiter().GetResult();
+    var proxy = admission.AcquireAsync(GpuWorkloadAdmission.Work.Proxy, timeout.Token);
+    Expect(cache.Preemption.IsCancellationRequested && !proxy.IsCompleted,
+        "speculative cache retained priority or released before cleanup");
+    cache.Dispose();
+    using var lease = proxy.GetAwaiter().GetResult();
+    var explicitJob = admission.AcquireAsync(GpuWorkloadAdmission.Work.ExplicitRender, timeout.Token);
+    Expect(lease.Preemption.IsCancellationRequested && !explicitJob.IsCompleted,
+        "explicit render did not displace proxy");
+    lease.Dispose();
+    using var explicitLease = explicitJob.GetAwaiter().GetResult();
+    admission.ObserveInteractive(true);
+    Expect(!explicitLease.Preemption.IsCancellationRequested,
+        "user delivery unexpectedly preempted");
+});
+
+Check("native pressure recovers after unavailable telemetry", () =>
+{
+    var workload = new GpuPreviewWorkloadBudget();
+    for (var i = 0; i < 3; i++) workload.ObserveMemory(.95);
+    workload.ResetTiming();
+    Expect(workload.MemoryPressured, "shader edit discarded known device pressure");
+    for (var i = 0; i < 8; i++) workload.ObserveMemory(null);
+    Expect(!workload.MemoryPressured, "unavailable memory data latched pressure forever");
+    workload.ObserveFrame(40, 5, 30);
+    for (var i = 0; i < 8; i++) workload.ObserveFrame(70, null, 30);
+    Expect(workload.EstimatedRenderMs > 60 && workload.SlowWindows > 0,
+        "lost timestamps froze the adaptive cost estimate");
+});
+
 Check("preview bottleneck classifier distinguishes evidence and unknowns", () =>
 {
     var cpu = new HostLoad(95, 10, 1, 0);

@@ -27,6 +27,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     private readonly DispatcherTimer _idleTrim = new()
         { Interval = TimeSpan.FromSeconds(2) };
     private bool _trimmedSinceFrame;
+    private bool _idleTrimming;
     private CompositionDrawingSurface? _surface;
     private CompositionSurfaceVisual? _visual;
     private ICompositionGpuInterop? _interop;
@@ -61,7 +62,10 @@ internal sealed class NativeGpuCompositingSurface : Control
     private readonly GpuPreviewWorkloadBudget _gpuWorkload = new();
     private double _lastNativeWallMs;
     internal double EstimatedNativeRenderWallMs => _lastNativeWallMs;
-    internal bool GpuMemoryPressured => _gpuWorkload.MemoryPressured;
+    private long _lastMemorySampleAt;
+    internal bool GpuMemoryPressured => _ready && _gpuWorkload.MemoryPressured &&
+        _lastMemorySampleAt != 0 &&
+        Stopwatch.GetElapsedTime(_lastMemorySampleAt) < TimeSpan.FromSeconds(3);
     internal int WorkloadSlowWindows => _gpuWorkload.SlowWindows;
     // Largest output height this device has actually opened after a larger
     // size failed (0 = no known limit). Keeps a 4K attempt that runs out of
@@ -128,10 +132,10 @@ internal sealed class NativeGpuCompositingSurface : Control
         // A live parameter swap changes the complexity of the shader graph.
         // Recalibrate against the next native frames without restarting
         // decoders, the GPU texture pool, or the master audio clock.
-        _gpuWorkload.Reset();
+        _gpuWorkload.ResetTiming();
         _lastNativeWallMs = 0;
         _transportSlowWindows = 0;
-        _slowWindows = 0;
+        _slowWindows = GpuMemoryPressured ? _gpuWorkload.SlowWindows : 0;
         _lastSubmittedAudioFrame = -1;
         _lastPresentedAudioFrame = -1;
         // A paused old request must not retry after the current edit.
@@ -177,6 +181,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                 Stopwatch.GetElapsedTime(_lastAdmittedAt) < TimeSpan.FromSeconds(10))
                 return;
             _trimmedSinceFrame = true;
+            _idleTrimming = true;
             _rendering = true;
             _renderStarted = Stopwatch.GetTimestamp();
             _worker = TrimPausedAsync(renderer, _generation);
@@ -231,6 +236,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         {
             if (generation == _generation)
             {
+                _idleTrimming = false;
                 _rendering = false;
                 _renderStarted = 0;
             }
@@ -297,6 +303,9 @@ internal sealed class NativeGpuCompositingSurface : Control
         // the existing surface, or it would tear down live GPU playback.
         _resize.Stop();
         CancelPendingStillTime();
+        // Idle trimming is maintenance, not a video frame. Join before
+        // starting a new audio clock so it cannot steal its first deadline.
+        if (_idleTrimming) await _worker;
         if (!_ready) return false;
         if (TargetSize() == _size) return true;
         var plan = _plan;
@@ -331,6 +340,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         if (forcedSize is null)
         {
             _gpuWorkload.Reset();
+            _lastMemorySampleAt = 0;
             _lastNativeWallMs = 0;
             // A completely new native plan must not inherit transport
             // pressure from a different graph/playback generation.
@@ -584,13 +594,24 @@ internal sealed class NativeGpuCompositingSurface : Control
             // Compatible live effects can swap while the previous frame
             // is in flight. An old-plan completion may still be displayed,
             // but it must NOT train the new shader graph's cost estimator.
+            // A memory sample describes the device, not the shader
+            // parameters. Observe paused renders too; never inherit stale
+            // pressure across long idle gaps or a dead compositor.
+            if (_lastMemorySampleAt != 0 &&
+                Stopwatch.GetElapsedTime(_lastMemorySampleAt) >= TimeSpan.FromSeconds(3))
+            {
+                _gpuWorkload.ResetMemory();
+                _lastMemorySampleAt = 0;
+            }
+            var memory = result.metrics.MemoryRatio;
+            _gpuWorkload.ObserveMemory(memory);
+            if (memory.HasValue) _lastMemorySampleAt = Stopwatch.GetTimestamp();
             if (audioDeadline && currentPlan)
             {
                 var wallMs = Stopwatch.GetElapsedTime(nativeStartedAt)
                     .TotalMilliseconds;
                 _lastNativeWallMs = wallMs;
                 var metrics = result.metrics;
-                _gpuWorkload.ObserveMemory(metrics.MemoryRatio);
                 GpuWorkloadAdmission.Shared.ObserveInteractive(GpuMemoryPressured);
                 if (result.status == NativeGpuCompositor.FrameStatus.Busy)
                     _gpuWorkload.ObserveBusy();
@@ -625,6 +646,8 @@ internal sealed class NativeGpuCompositingSurface : Control
                     Math.Max(0, wallMs -
                         1000d / _monitorSettings.FrameRate.Value));
             }
+            _slowWindows = GpuPreviewWorkloadBudget.EffectiveSlowWindows(
+                _transportSlowWindows, _gpuWorkload.SlowWindows);
             // A frame from a superseded plan epoch is still presented. Only
             // one render is ever in flight, so it can never appear after a
             // frame of the newer plan, and it comes from one complete,
@@ -754,6 +777,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         ++_planEpoch;
         _idleTrim.Stop();
         _ready = false;
+        _lastMemorySampleAt = 0;
+        _gpuWorkload.ResetMemory();
         _resize.Stop();
         _stillRetry.Stop();
         _latestStillTime = null;
@@ -818,6 +843,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         _lastSubmittedAudioFrame = -1;
         _lastPresentedAudioFrame = -1;
         _lastSubmittedPlanEpoch = -1;
+        _idleTrimming = false;
         _rendering = false;
     }
 

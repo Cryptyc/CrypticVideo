@@ -223,7 +223,9 @@ internal sealed class ProxyMediaService : IDisposable
                                 await BuildAsync(job, attempt.Token);
                                 break;
                             }
-                            catch (OperationCanceledException) when (
+                            catch (Exception ex) when (
+                                attempt.IsCancellationRequested &&
+                                ex is OperationCanceledException or IOException or InvalidOperationException &&
                                 admission.Preemption.IsCancellationRequested &&
                                 !linked.IsCancellationRequested)
                             {
@@ -238,7 +240,8 @@ internal sealed class ProxyMediaService : IDisposable
                 catch (OperationCanceledException) { }
                 catch (Exception ex)
                 {
-                    Notify(new ProxyUpdate(job.Name, ProxyState.Failed, Error: ex.Message));
+                    if (!batchToken.IsCancellationRequested && !_closing.IsCancellationRequested)
+                        Notify(new ProxyUpdate(job.Name, ProxyState.Failed, Error: ex.Message));
                 }
                 finally
                 {

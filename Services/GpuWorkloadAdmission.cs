@@ -33,16 +33,18 @@ internal sealed class GpuWorkloadAdmission
                 _lastPressure = _lastPreview;
                 _hasPressure = true;
             }
-            if (preempt || memoryPressure) PreemptProxyLocked();
+            if (preempt || memoryPressure) PreemptLowerLocked(Work.ExplicitRender);
         }
     }
 
-    private void PreemptProxyLocked()
+    private void PreemptLowerLocked(Work higher)
     {
-        if (_offlineActive is not { Kind: Work.Proxy } proxy ||
-            proxy.Preemption.IsCancellationRequested) return;
-        proxy.CancelLocked();
-        Interlocked.Increment(ref _proxyPreemptions);
+        if (_offlineActive is not { } active ||
+            active.Kind is not { } kind ||
+            kind == Work.ExplicitRender || (int)kind <= (int)higher ||
+            active.Preemption.IsCancellationRequested) return;
+        active.CancelLocked();
+        if (kind == Work.Proxy) Interlocked.Increment(ref _proxyPreemptions);
     }
 
     internal IDisposable BeginExport()
@@ -50,7 +52,7 @@ internal sealed class GpuWorkloadAdmission
         lock (_gate)
         {
             _exports++;
-            PreemptProxyLocked();
+            PreemptLowerLocked(Work.ExplicitRender);
         }
         return new Lease(this, null);
     }
@@ -62,7 +64,7 @@ internal sealed class GpuWorkloadAdmission
         lock (_gate)
         {
             _waiting[index]++;
-            if (work == Work.ExplicitRender) PreemptProxyLocked();
+            PreemptLowerLocked(work);
         }
         try
         {
@@ -118,7 +120,7 @@ internal sealed class GpuWorkloadAdmission
         {
             _owner = owner;
             Kind = kind;
-            if (kind == Work.Proxy) _preemption = new CancellationTokenSource();
+            if (kind is Work.Proxy or Work.Cache) _preemption = new CancellationTokenSource();
         }
 
         // Called only with the admission gate held. CancelAsync marks the
