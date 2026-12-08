@@ -277,7 +277,8 @@ internal static class Vst3AudioPreparation
             if (process is not null)
             {
                 FfmpegMediaService.Kill(process);
-                process.Dispose();
+                try { await process.WaitForExitAsync(CancellationToken.None); }
+                finally { process.Dispose(); }
             }
             Vst3HostClient.SafeDelete(script);
         }

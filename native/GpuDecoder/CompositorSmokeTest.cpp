@@ -30,7 +30,21 @@ struct alignas(16) LayerConstants {
     Float4 polygon[8], effects[4];
 };
 static_assert(sizeof(LayerConstants)==352, "HLSL parameter layout must be stable");
+struct FrameMetrics {
+    double gpuMs, decodeMs;
+    uint64_t usageBytes, budgetBytes;
+};
+static_assert(sizeof(FrameMetrics)==32, "Telemetry ABI must be stable");
+struct PoolStats {
+    uint64_t hits, misses, returns, evictions, idle, estimatedBytes;
+};
+static_assert(sizeof(PoolStats)==48,"Decoder pool telemetry ABI mismatch");
 extern "C" {
+__declspec(dllimport) void __cdecl cv_composite_enable_decoder_pool() noexcept;
+__declspec(dllimport) void __cdecl cv_composite_trim_decoder_pool(int) noexcept;
+__declspec(dllimport) int __cdecl cv_composite_decoder_pool_stats(PoolStats*) noexcept;
+__declspec(dllimport) int __cdecl cv_composite_trim_paused(void*,uint64_t*) noexcept;
+__declspec(dllimport) int __cdecl cv_composite_metrics(void*,FrameMetrics*) noexcept;
 __declspec(dllimport) unsigned int __cdecl cv_composite_abi() noexcept;
 __declspec(dllimport) int __cdecl cv_composite_discard(void*,int) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_capture(
@@ -109,6 +123,99 @@ static bool PatternPixelsMatch(const std::vector<unsigned char>& pixels) {
         check(120,210,0,0,255) && check(840,465,0,255,255);
 }
 
+// Separate from the shader smoke cases: a deliberately invalid readback
+// elsewhere poisons the pool epoch, so test with a fresh single-layer graph.
+static bool TestDecoderPool(const wchar_t* path) {
+    cv_composite_enable_decoder_pool();
+    cv_composite_trim_decoder_pool(1);
+    struct Cleanup {
+        void* cold{}, *warm{}, *parallel{}, *otherSize{};
+        ~Cleanup() {
+            cv_composite_trim_decoder_pool(1);
+            for(auto h:{cold,warm,parallel,otherSize})
+                if(h) cv_composite_close(h);
+            cv_composite_trim_decoder_pool(1);
+        }
+    } handles;
+    const wchar_t* paths[]={path};
+    LayerConstants params{};
+    params.transform={0,0,1,0};
+    params.colour={1,0,1,1};
+    params.colour2={1,0,0,0};
+    params.mask={.5f,.5f,1,1};
+    params.transition={0,1,1,.015f};
+    params.maskControl={.02f,0,0,0};
+    const auto capture=[&](void* h,double time,std::vector<uint8_t>& pixels) {
+        int active=0;
+        return cv_composite_render(h,&time,&params,0,&active)==0 &&
+            active==1 && cv_composite_capture(h,0,pixels.data(),
+                static_cast<int>(pixels.size()))==0;
+    };
+    std::vector<uint8_t> expected(960*540*4), rewound(expected.size());
+    if(cv_composite_open(paths,1,960,540,&handles.cold)!=0 ||
+        !capture(handles.cold,.04,expected) ||
+        !capture(handles.cold,.04,rewound) || expected!=rewound) return false;
+    double later=.28;
+    int active=0;
+    if(cv_composite_render(handles.cold,&later,&params,0,&active)!=0 ||
+        cv_composite_discard(handles.cold,0)!=0 ||
+        !capture(handles.cold,.04,rewound) || expected!=rewound) return false;
+    cv_composite_close(handles.cold);
+    handles.cold=nullptr;
+    PoolStats before{};
+    if(cv_composite_decoder_pool_stats(&before)!=0) return false;
+    if(before.idle==0) {
+        std::puts("Decoder pool reuse SKIPPED: identity, DXGI budget or cost policy disallows retention.");
+        if(cv_composite_open(paths,1,960,540,&handles.cold)!=0 ||
+            !capture(handles.cold,.04,rewound) || expected!=rewound) return false;
+        auto shared=cv_composite_shared_handle(handles.cold,0);
+        uint64_t evictions=0;
+        return cv_composite_trim_paused(handles.cold,&evictions)==0 &&
+            evictions>=2 && cv_composite_shared_handle(handles.cold,0)==shared &&
+            capture(handles.cold,.04,rewound) && expected==rewound;
+    }
+    if(before.idle!=1 || before.estimatedBytes>1024ull*1024*1024)
+        return false;
+    // Dimensions are a hard compatibility boundary.
+    if(cv_composite_open(paths,1,640,360,&handles.otherSize)!=0) return false;
+    PoolStats mismatch{};
+    if(cv_composite_decoder_pool_stats(&mismatch)!=0 ||
+        mismatch.hits!=before.hits || mismatch.idle!=1) return false;
+    if(cv_composite_open(paths,1,960,540,&handles.warm)!=0 ||
+        !capture(handles.warm,.04,rewound) || expected!=rewound) return false;
+    PoolStats reused{};
+    if(cv_composite_decoder_pool_stats(&reused)!=0 ||
+        reused.hits!=before.hits+1 || reused.idle!=0) return false;
+    // Same-file second owner must create an independent session, not
+    // remove a lease that is currently active in the warm compositor.
+    if(cv_composite_open(paths,1,960,540,&handles.parallel)!=0) return false;
+    PoolStats exclusive{};
+    if(cv_composite_decoder_pool_stats(&exclusive)!=0 ||
+        exclusive.hits!=reused.hits || exclusive.misses<=reused.misses)
+        return false;
+    cv_composite_close(handles.parallel);
+    handles.parallel=nullptr;
+    // Invalidate while warm and mismatched-size owners are still active.
+    // Neither may return an old-epoch decoder after the explicit reset.
+    cv_composite_trim_decoder_pool(1);
+    cv_composite_close(handles.warm);
+    handles.warm=nullptr;
+    cv_composite_close(handles.otherSize);
+    handles.otherSize=nullptr;
+    PoolStats cleared{};
+    if(cv_composite_decoder_pool_stats(&cleared)!=0 || cleared.idle!=0 ||
+        cleared.estimatedBytes!=0) return false;
+    if(cv_composite_open(paths,1,960,540,&handles.cold)!=0 ||
+        !capture(handles.cold,.04,rewound) || expected!=rewound) return false;
+    auto shared=cv_composite_shared_handle(handles.cold,0);
+    uint64_t evictions=0;
+    if(cv_composite_trim_paused(handles.cold,&evictions)!=0 || evictions<2 ||
+        cv_composite_shared_handle(handles.cold,0)!=shared ||
+        !capture(handles.cold,.04,rewound) || expected!=rewound) return false;
+    std::puts("Cross-compositor decoder pool: exclusive reuse, rewind parity, dimension isolation, reset and idle trim PASSED.");
+    return true;
+}
+
 int wmain(int argc, wchar_t** argv) {
     if(argc<2 || argc>3) {
         std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4]\n",stderr);
@@ -162,6 +269,19 @@ int wmain(int argc, wchar_t** argv) {
                     result=7;
                     break;
                 }
+                FrameMetrics metrics{};
+                if(cv_composite_metrics(compositor,&metrics)!=0 ||
+                    !(metrics.gpuMs==-1 || (metrics.gpuMs>=0 && metrics.gpuMs<5000)) ||
+                    !(metrics.decodeMs>=0) ||
+                    (!metrics.budgetBytes && metrics.usageBytes)) {
+                    std::fputs("Invalid native frame telemetry.\n",stderr);
+                    result=7;
+                    break;
+                }
+                std::printf("GPU timestamp %.3f ms (-1 unavailable), preparation %.3f ms, local budget %llu/%llu bytes\n",
+                    metrics.gpuMs,metrics.decodeMs,
+                    static_cast<unsigned long long>(metrics.usageBytes),
+                    static_cast<unsigned long long>(metrics.budgetBytes));
                 auto handle=cv_composite_shared_handle(compositor,slot);
                 if(!handle || (slot>0 &&handle==previous[slot-1])) {
                     std::fputs("Shared GPU output missing or aliased.\n",stderr);
@@ -433,6 +553,10 @@ int wmain(int argc, wchar_t** argv) {
             }
             cv_composite_close(advanced);
         }
+    }
+    if(result==0 && !TestDecoderPool(argv[1])) {
+        std::fputs("Cross-compositor decoder pool regression failed.\n",stderr);
+        result=35;
     }
     if(result==0) std::puts("Phase 5 GPU compositor shaders and fixed output pool PASSED.");
     return result;

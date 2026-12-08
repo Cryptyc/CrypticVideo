@@ -51,8 +51,8 @@ public partial class MainWindow
         {
             Text = "Live timings cover the current FFmpeg preview and its CPU bitmap " +
                 "presentation. GPU-engine and dedicated-memory counters are best-effort " +
-                "Windows per-process samples. True GPU shader/command execution time is " +
-                "not yet measurable without the future native D3D11 timestamp-query backend.",
+                "Windows per-process samples. Native D3D11 timestamp execution, decoder " +
+                "preparation and DXGI budget pressure are reported separately when available.",
             FontSize = 11, TextWrapping = TextWrapping.Wrap,
             Foreground = EditorTheme.Secondary
         });
@@ -274,6 +274,9 @@ public partial class MainWindow
                     ? MiB(bytes) : "N/A"),
                 "GPU kernel execution time: " + sample.GpuKernelTime,
                 "GPU counters: " + sample.GpuCoverage,
+                "Native decoder pool: " + NativeGpuCompositor.DecoderPoolDiagnostics,
+                "Preview bottleneck: " + PreviewHostCounters.Description,
+                $"Proxy preemptions (session): {GpuWorkloadAdmission.Shared.ProxyPreemptions}",
                 "",
                 "STAGE                           total    p50 ms   p95 ms   p99 ms",
                 "---------------------------------------------------------------"
@@ -290,6 +293,7 @@ public partial class MainWindow
         updates.Tick += async (_, _) =>
         {
             if (_rendererDiagnosticsWindow != window) return;
+            PreviewHostCounters.Request();
             lastSnapshot = RendererProfiler.Capture(lastGpu?.EngineActivity,
                 lastGpu?.DedicatedBytes,
                 lastGpu?.Coverage ?? "Sampling Windows GPU counters…");

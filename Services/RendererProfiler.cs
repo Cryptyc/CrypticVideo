@@ -91,7 +91,16 @@ internal static class RendererProfiler
         long? GpuDedicatedMemoryBytes,
         string GpuCoverage)
     {
-        public string GpuKernelTime => "N/A — requires native D3D11 timestamp queries";
+        public string GpuKernelTime
+        {
+            get
+            {
+                var stage = Stages.FirstOrDefault(x =>
+                    x.Stage == "Native D3D11 timestamp execution ms");
+                return stage is null ? "N/A — no native timestamp samples" :
+                    $"{stage.MeanMs:0.00} ms mean (native compositor only)";
+            }
+        }
     }
 
     internal readonly struct Measurement : IDisposable

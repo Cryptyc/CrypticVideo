@@ -1291,6 +1291,142 @@ Check("native GPU workload predicts render pressure without quality flapping", (
         workload.SampleCount == 0, "a new source plan retained old workload");
 });
 
+Check("native GPU memory hysteresis and timestamp source changes", () =>
+{
+    var workload = new GpuPreviewWorkloadBudget();
+    workload.ObserveMemory(.95);
+    workload.ObserveMemory(.95);
+    Expect(!workload.MemoryPressured, "transient allocation pressure throttled preview");
+    workload.ObserveMemory(.95);
+    Expect(workload.MemoryPressured && workload.SlowWindows >= 2,
+        "sustained budget pressure failed to reduce workload");
+    workload.ObserveMemory(null);
+    workload.ObserveMemory(double.NaN);
+    for (var i = 0; i < 7; i++) workload.ObserveMemory(.70);
+    Expect(workload.MemoryPressured, "memory pressure recovered prematurely");
+    workload.ObserveMemory(.70);
+    Expect(!workload.MemoryPressured, "healthy DXGI budget did not recover");
+    workload.ObserveFrame(90, null, 30);
+    workload.ObserveFrame(90, 5, 30);
+    Expect(workload.EstimatedRenderMs == 5 && workload.SampleCount == 1,
+        "wall estimate polluted first native timestamp");
+    workload.ObserveFrame(90, null, 30);
+    Expect(workload.EstimatedRenderMs == 5 && workload.SampleCount == 1,
+        "unavailable query polluted valid native measurements");
+    workload.Reset();
+    Expect(!workload.MemoryPressured && workload.SampleCount == 0,
+        "plan reset retained stale memory or timestamp state");
+});
+
+Check("offline admission protects export and releases canceled waiters", () =>
+{
+    var admission = new GpuWorkloadAdmission();
+    var export = admission.BeginExport();
+    using var token = new CancellationTokenSource();
+    var deferred = admission.AcquireAsync(GpuWorkloadAdmission.Work.Proxy, token.Token);
+    Expect(!deferred.IsCompleted, "proxy started during foreground export");
+    token.Cancel();
+    try { deferred.GetAwaiter().GetResult(); throw new Exception("canceled job admitted"); }
+    catch (OperationCanceledException) { }
+    export.Dispose();
+    export.Dispose(); // lease must be idempotent
+    using var proxy = admission.AcquireAsync(GpuWorkloadAdmission.Work.Proxy,
+        CancellationToken.None).GetAwaiter().GetResult();
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var cache = admission.AcquireAsync(GpuWorkloadAdmission.Work.Cache, timeout.Token);
+    Expect(!cache.IsCompleted, "offline jobs ran concurrently");
+    proxy.Dispose();
+    using var permit = cache.GetAwaiter().GetResult();
+});
+
+Check("proxy preemption retains admission until cleanup and prioritizes explicit work", () =>
+{
+    var admission = new GpuWorkloadAdmission();
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var proxy = admission.AcquireAsync(GpuWorkloadAdmission.Work.Proxy,
+        timeout.Token).GetAwaiter().GetResult();
+    var explicitJob = admission.AcquireAsync(GpuWorkloadAdmission.Work.ExplicitRender,
+        timeout.Token);
+    Expect(proxy.Preemption.IsCancellationRequested && admission.ProxyPreemptions == 1,
+        "explicit render did not preempt active proxy");
+    Expect(!explicitJob.IsCompleted, "explicit render raced proxy cleanup");
+    proxy.Dispose();
+    using (explicitJob.GetAwaiter().GetResult())
+    {
+        var retry = admission.AcquireAsync(GpuWorkloadAdmission.Work.Proxy, timeout.Token);
+        Expect(!retry.IsCompleted, "preempted proxy bypassed explicit job");
+        explicitJob.Result.Dispose();
+        using var restarted = retry.GetAwaiter().GetResult();
+        Expect(!restarted.Preemption.IsCancellationRequested, "new proxy inherited stale cancellation");
+        using var export = admission.BeginExport();
+        Expect(restarted.Preemption.IsCancellationRequested, "export did not preempt proxy");
+    }
+    using var next = admission.AcquireAsync(GpuWorkloadAdmission.Work.Proxy, timeout.Token)
+        .GetAwaiter().GetResult();
+    admission.ObserveInteractive(false, preempt: false);
+    Expect(!next.Preemption.IsCancellationRequested, "single seek killed active proxy");
+    admission.ObserveInteractive(false);
+    Expect(next.Preemption.IsCancellationRequested, "sustained interactive demand did not preempt");
+});
+
+Check("speculative cache yields to proxy and explicit work, then resumes", () =>
+{
+    var admission = new GpuWorkloadAdmission();
+    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    using var cache = admission.AcquireAsync(GpuWorkloadAdmission.Work.Cache,
+        timeout.Token).GetAwaiter().GetResult();
+    var proxy = admission.AcquireAsync(GpuWorkloadAdmission.Work.Proxy, timeout.Token);
+    Expect(cache.Preemption.IsCancellationRequested && !proxy.IsCompleted,
+        "speculative cache retained priority or released before cleanup");
+    cache.Dispose();
+    using var lease = proxy.GetAwaiter().GetResult();
+    var explicitJob = admission.AcquireAsync(GpuWorkloadAdmission.Work.ExplicitRender, timeout.Token);
+    Expect(lease.Preemption.IsCancellationRequested && !explicitJob.IsCompleted,
+        "explicit render did not displace proxy");
+    lease.Dispose();
+    using var explicitLease = explicitJob.GetAwaiter().GetResult();
+    admission.ObserveInteractive(true);
+    Expect(!explicitLease.Preemption.IsCancellationRequested,
+        "user delivery unexpectedly preempted");
+});
+
+Check("native pressure recovers after unavailable telemetry", () =>
+{
+    var workload = new GpuPreviewWorkloadBudget();
+    for (var i = 0; i < 3; i++) workload.ObserveMemory(.95);
+    workload.ResetTiming();
+    Expect(workload.MemoryPressured, "shader edit discarded known device pressure");
+    for (var i = 0; i < 8; i++) workload.ObserveMemory(null);
+    Expect(!workload.MemoryPressured, "unavailable memory data latched pressure forever");
+    workload.ObserveFrame(40, 5, 30);
+    for (var i = 0; i < 8; i++) workload.ObserveFrame(70, null, 30);
+    Expect(workload.EstimatedRenderMs > 60 && workload.SlowWindows > 0,
+        "lost timestamps froze the adaptive cost estimate");
+});
+
+Check("preview bottleneck classifier distinguishes evidence and unknowns", () =>
+{
+    var cpu = new HostLoad(95, 10, 1, 0);
+    var disk = new HostLoad(20, 95, 30, 0);
+    var mixed = new HostLoad(95, 95, 30, 0);
+    Expect(PreviewBottleneckPolicy.Classify(60, 33, 40, 0, false, cpu)
+        == PreviewBottleneck.GpuExecution, "measured GPU pressure was misclassified");
+    Expect(PreviewBottleneckPolicy.Classify(60, 33, 5, 0, false, cpu)
+        == PreviewBottleneck.Cpu, "CPU contention missed");
+    Expect(PreviewBottleneckPolicy.Classify(60, 33, 5, 30, false, disk)
+        == PreviewBottleneck.Storage, "corroborated storage contention missed");
+    Expect(PreviewBottleneckPolicy.Classify(60, 33, 5, 30, false, HostLoad.Unknown)
+        == PreviewBottleneck.InputWait, "unverified demux wait called disk contention");
+    Expect(PreviewBottleneckPolicy.Classify(60, 33, 5, 30, false, mixed)
+        == PreviewBottleneck.DecodeOrScheduling, "mixed host pressure falsely attributed");
+    Expect(PreviewBottleneckPolicy.Classify(10, 33, 5, 0, true, cpu)
+        == PreviewBottleneck.GpuMemory, "memory pressure masked by healthy frame");
+    Expect(PreviewBottleneckPolicy.Classify(10, 33, 5, 0, false, disk)
+        == PreviewBottleneck.Healthy, "healthy playback falsely throttled");
+    Expect(PreviewBottleneckPolicy.Classify(double.NaN, 33, null, null, false, HostLoad.Unknown)
+        == PreviewBottleneck.Unknown, "missing evidence fabricated a diagnosis");
+});
+
 Check("paired predictive cache trace benchmark stays bounded and reports regressions", () =>
 {
     var report = CrypticVideo.Tests.PreviewPredictionBenchmark.Run();

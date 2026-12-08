@@ -627,6 +627,10 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 // If the active job succeeds, Ready() skips it instead.
                 .Where(segment => !Ready(segment) && !_failed.Contains(segment.Key))
                 .DistinctBy(segment => segment.Key).ToList();
+            // A speculative tile waiting for global admission must not
+            // hide a newly queued explicit range behind the single worker.
+            if (!_activeManual && _activeKey is not null && _pending.Any(s => s.Manual))
+                _activeCancellation?.Cancel();
             if (_activeKey is not null &&
                 !(_activeManual && KnownSegmentsLocked().Any(s => s.Manual && s.Key == _activeKey)) &&
                 PreviewSchedulingPolicy.PreemptChangedCacheJob(
@@ -1043,16 +1047,30 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 }
 
                 NotifyChanged();
-                var startedAt = Stopwatch.GetTimestamp();
-                Task task = RenderSegmentAsync(job, version, cancellation.Token);
+                bool admissionPreempted = false;
+                async Task<double> RenderAdmittedAsync()
+                {
+                    using var admission = await GpuWorkloadAdmission.Shared.AcquireAsync(
+                        job.Manual ? GpuWorkloadAdmission.Work.ExplicitRender :
+                            GpuWorkloadAdmission.Work.Cache, cancellation.Token);
+                    using var attempt = CancellationTokenSource.CreateLinkedTokenSource(
+                        cancellation.Token, admission.Preemption);
+                    // Measure actual work, not arbitrary queue/admission delay.
+                    var startedAt = Stopwatch.GetTimestamp();
+                    try
+                    {
+                        await RenderSegmentAsync(job, version, attempt.Token);
+                        return Stopwatch.GetElapsedTime(startedAt).TotalSeconds;
+                    }
+                    finally { admissionPreempted = admission.Preemption.IsCancellationRequested; }
+                }
+                var task = RenderAdmittedAsync();
                 lock (_gate) _activeTask = task;
                 try
                 {
-                    await task;
-                    if (!cancellation.IsCancellationRequested && Ready(job))
+                    var seconds = await task;
+                    if (!cancellation.IsCancellationRequested && !admissionPreempted && Ready(job))
                     {
-                        var seconds = Stopwatch.GetElapsedTime(startedAt)
-                            .TotalSeconds;
                         lock (_gate)
                         {
                             if (seconds > 0 && double.IsFinite(seconds))
@@ -1075,11 +1093,11 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 catch (OperationCanceledException) { }
                 catch (Exception ex)
                 {
-                    if (!cancellation.IsCancellationRequested)
+                    if (!cancellation.IsCancellationRequested && !admissionPreempted)
                     {
                         lock (_gate)
                         {
-                            if (!cancellation.IsCancellationRequested &&
+                            if (!cancellation.IsCancellationRequested && !admissionPreempted &&
                                 (!job.Manual || CurrentSegmentLocked(job)))
                             {
                                 _failed.Add(job.Key);
@@ -1096,11 +1114,17 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     {
                         // Foreground preemption pauses, rather than loses,
                         // an explicit request; superseded jobs are never retried.
-                        if (job.Manual && cancellation.IsCancellationRequested &&
-                            _enabled && !_disposed &&
-                            CurrentSegmentLocked(job) && !_pending.Any(s => s.Key == job.Key) &&
-                            !Ready(job))
-                            _pending.Insert(0, job);
+                        var retry = job.Manual && cancellation.IsCancellationRequested &&
+                            CurrentSegmentLocked(job) ||
+                            admissionPreempted && !job.Manual &&
+                            KnownSegmentsLocked().Any(s => s.Key == job.Key);
+                        if (retry && _enabled && !_disposed && _clearVersion == version &&
+                            !_pending.Any(s => s.Key == job.Key) && !Ready(job))
+                        {
+                            // Manual ranges retain priority over speculative tiles.
+                            if (job.Manual) _pending.Insert(0, job);
+                            else _pending.Add(job);
+                        }
                         _activeKey = null;
                         _activeManual = false;
                         _activeTileIndex = -1;
@@ -1132,6 +1156,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             segment.Key + "." + Guid.NewGuid().ToString("N") + ".partial.mkv");
         string? script = null;
         ChildProcess? child = null;
+        Task<string>? progressDrain = null;
         try
         {
             if (BeforeRenderAsync is { } before)
@@ -1208,7 +1233,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
             catch (Exception ex) when (ex is InvalidOperationException or
                 System.ComponentModel.Win32Exception) { }
-            var progress = segment.Manual
+            var progress = progressDrain = segment.Manual
                 ? ChildProcess.ReadTailAsync(process.StandardOutput, 8192) : Task.FromResult("");
             await process.WaitForExitAsync(token);
             var message = await child.Errors;
@@ -1273,9 +1298,22 @@ internal sealed class BackgroundPreviewCache : IDisposable
         }
         finally
         {
-            child?.Dispose();
-            TryDelete(temp);
-            if (script is not null) TryDelete(script);
+            try
+            {
+                if (child is not null)
+                {
+                    ChildProcess.Kill(child.Process);
+                    await child.Process.WaitForExitAsync(CancellationToken.None);
+                    await child.Errors;
+                    if (progressDrain is not null) await progressDrain;
+                }
+            }
+            finally
+            {
+                child?.Dispose();
+                TryDelete(temp);
+                if (script is not null) TryDelete(script);
+            }
         }
     }
 

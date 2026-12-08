@@ -64,6 +64,9 @@ public partial class MainWindow
         }
         else _rapidCacheSeekCount = 0;
         _cacheLastSeekSeconds = seconds;
+        GpuWorkloadAdmission.Shared.ObserveInteractive(
+            _gpuCompositeSurface?.GpuMemoryPressured == true,
+            preempt: _rapidCacheSeekCount >= 3);
         // Invalidate a planner already hashing the previous viewport.
         // Otherwise it could finish later and unsuspend the FFV1 worker
         // during the newest drag gesture.
@@ -106,6 +109,20 @@ public partial class MainWindow
         // a new all-time maximum masked consecutive 115/120 ms slow ticks.
         var throttle = _cachePlaybackPressure.Observe(
             presented, dropped, sample.MaximumLatenessMs);
+        if (_playingRequested)
+        {
+            PreviewHostCounters.Request();
+            if (!_activeGpuFirstPlayback)
+                PreviewHostCounters.Publish(PreviewBottleneckPolicy.Classify(
+                    throttle ? double.NaN : 0,
+                    1000d / _project.SequenceSettings.FrameRate.Value,
+                    null, null, false, PreviewHostCounters.Current,
+                    transportSlow: throttle));
+        }
+        var gpuMemory = _gpuCompositeSurface?.GpuMemoryPressured == true;
+        throttle |= gpuMemory;
+        if (throttle && _playingRequested)
+            GpuWorkloadAdmission.Shared.ObserveInteractive(gpuMemory);
         _renderCache.SetPlaybackPressure(throttle);
         // This hysteretic signal is derived from the CURRENT playback
         // intervals. The player's cumulative slow-window history may

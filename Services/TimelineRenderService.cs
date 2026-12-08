@@ -820,6 +820,10 @@ internal static class TimelineRenderService
         CancellationToken token, bool background = false)
     {
         ValidateSettings(sequence, settings);
+        using var admission = background
+            ? await GpuWorkloadAdmission.Shared.AcquireAsync(
+                GpuWorkloadAdmission.Work.ExplicitRender, token)
+            : GpuWorkloadAdmission.Shared.BeginExport();
         // Prepare plug-in clips/track buses/master exactly once for *every*
         // export format and every FFmpeg encoder retry. The isolated worker
         // may fail, in which case export stops instead of silently losing
@@ -1092,6 +1096,7 @@ internal static class TimelineRenderService
             finally
             {
                 FfmpegMediaService.Kill(process);
+                await process.WaitForExitAsync(CancellationToken.None);
                 try { await Task.WhenAll(errors, reporting); } catch (IOException) { }
             }
         }

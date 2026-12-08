@@ -188,6 +188,7 @@ internal static class ProfessionalRenderService
                 finally
                 {
                     FfmpegMediaService.Kill(process);
+                    await process.WaitForExitAsync(CancellationToken.None);
                     try { await Task.WhenAll(errors, updates); }
                     catch (Exception ex) when (ex is IOException or
                         ObjectDisposedException or OperationCanceledException) { }

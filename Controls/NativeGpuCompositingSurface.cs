@@ -24,6 +24,10 @@ internal sealed class NativeGpuCompositingSurface : Control
         new ICompositionImportedGpuImage?[PoolSize];
     private readonly DispatcherTimer _resize = new()
         { Interval = TimeSpan.FromMilliseconds(300) };
+    private readonly DispatcherTimer _idleTrim = new()
+        { Interval = TimeSpan.FromSeconds(2) };
+    private bool _trimmedSinceFrame;
+    private bool _idleTrimming;
     private CompositionDrawingSurface? _surface;
     private CompositionSurfaceVisual? _visual;
     private ICompositionGpuInterop? _interop;
@@ -56,7 +60,12 @@ internal sealed class NativeGpuCompositingSurface : Control
     private int _slowWindows;
     private int _transportSlowWindows;
     private readonly GpuPreviewWorkloadBudget _gpuWorkload = new();
-    internal double EstimatedNativeRenderWallMs => _gpuWorkload.EstimatedRenderMs;
+    private double _lastNativeWallMs;
+    internal double EstimatedNativeRenderWallMs => _lastNativeWallMs;
+    private long _lastMemorySampleAt;
+    internal bool GpuMemoryPressured => _ready && _gpuWorkload.MemoryPressured &&
+        _lastMemorySampleAt != 0 &&
+        Stopwatch.GetElapsedTime(_lastMemorySampleAt) < TimeSpan.FromSeconds(3);
     internal int WorkloadSlowWindows => _gpuWorkload.SlowWindows;
     // Largest output height this device has actually opened after a larger
     // size failed (0 = no known limit). Keeps a 4K attempt that runs out of
@@ -123,9 +132,10 @@ internal sealed class NativeGpuCompositingSurface : Control
         // A live parameter swap changes the complexity of the shader graph.
         // Recalibrate against the next native frames without restarting
         // decoders, the GPU texture pool, or the master audio clock.
-        _gpuWorkload.Reset();
+        _gpuWorkload.ResetTiming();
+        _lastNativeWallMs = 0;
         _transportSlowWindows = 0;
-        _slowWindows = 0;
+        _slowWindows = GpuMemoryPressured ? _gpuWorkload.SlowWindows : 0;
         _lastSubmittedAudioFrame = -1;
         _lastPresentedAudioFrame = -1;
         // A paused old request must not retry after the current edit.
@@ -163,6 +173,19 @@ internal sealed class NativeGpuCompositingSurface : Control
     {
         IsVisible = false;
         IsHitTestVisible = false;
+        _idleTrim.Tick += (_, _) =>
+        {
+            if (!_ready || !_pausedQuality || _rendering || _trimmedSinceFrame ||
+                _latestStillTime is not null || _compositor is not { } renderer ||
+                _lastAdmittedAt == 0 ||
+                Stopwatch.GetElapsedTime(_lastAdmittedAt) < TimeSpan.FromSeconds(10))
+                return;
+            _trimmedSinceFrame = true;
+            _idleTrimming = true;
+            _rendering = true;
+            _renderStarted = Stopwatch.GetTimestamp();
+            _worker = TrimPausedAsync(renderer, _generation);
+        };
         _stillRetry.Tick += (_, _) =>
         {
             if (!_ready || _latestStillTime is not { } latest)
@@ -196,6 +219,28 @@ internal sealed class NativeGpuCompositingSurface : Control
                 Fail("GPU compositor resize recovery failed: " + ex.Message);
             }
         };
+    }
+
+    private async Task TrimPausedAsync(NativeGpuCompositor renderer, int generation)
+    {
+        try
+        {
+            var count = await Task.Run(renderer.TrimPausedResources);
+            RendererProfiler.Observe("Native paused texture evictions", count);
+        }
+        catch (Exception ex)
+        {
+            if (generation == _generation) Fail("GPU idle trim failed: " + ex.Message);
+        }
+        finally
+        {
+            if (generation == _generation)
+            {
+                _idleTrimming = false;
+                _rendering = false;
+                _renderStarted = 0;
+            }
+        }
     }
 
     private void UpdateVisualPlacement()
@@ -258,6 +303,9 @@ internal sealed class NativeGpuCompositingSurface : Control
         // the existing surface, or it would tear down live GPU playback.
         _resize.Stop();
         CancelPendingStillTime();
+        // Idle trimming is maintenance, not a video frame. Join before
+        // starting a new audio clock so it cannot steal its first deadline.
+        if (_idleTrimming) await _worker;
         if (!_ready) return false;
         if (TargetSize() == _size) return true;
         var plan = _plan;
@@ -292,6 +340,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         if (forcedSize is null)
         {
             _gpuWorkload.Reset();
+            _lastMemorySampleAt = 0;
+            _lastNativeWallMs = 0;
             // A completely new native plan must not inherit transport
             // pressure from a different graph/playback generation.
             _transportSlowWindows = 0;
@@ -331,6 +381,8 @@ internal sealed class NativeGpuCompositingSurface : Control
             _interop = interop;
             ElementComposition.SetElementChildVisual(this, _visual);
             _ready = true;
+            _trimmedSinceFrame = false;
+            _idleTrim.Start();
             _rendering = false;
             _renderStarted = 0;
             _lastAdmittedAt = Stopwatch.GetTimestamp();
@@ -350,6 +402,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         }
         catch (Exception ex)
         {
+            if (generation != _generation) return false;
             if (reportFailure)
                 Fail("Native GPU compositor unavailable: " + ex.Message);
             else
@@ -363,7 +416,11 @@ internal sealed class NativeGpuCompositingSurface : Control
             }
             return false;
         }
-        finally { created?.Dispose(); }
+        finally
+        {
+            // Superseded startup must not return decoders to a reset pool.
+            if (created is not null) await Task.Run(created.DisposeUnpooled);
+        }
     }
 
     private void Unsupported(string message)
@@ -455,6 +512,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _rendering = true;
             _renderStarted = Stopwatch.GetTimestamp();
             _lastAdmittedAt = _renderStarted;
+            _trimmedSinceFrame = false;
             if (audioDeadline)
             {
                 _lastSubmittedAudioFrame = frame;
@@ -527,34 +585,72 @@ internal sealed class NativeGpuCompositingSurface : Control
             using var timer = RendererProfiler.Measure(
                 "Native HLSL composition + D3D11VA conversion wall");
             var nativeStartedAt = Stopwatch.GetTimestamp();
+            GpuWorkloadAdmission.Shared.ObserveInteractive(GpuMemoryPressured,
+                preempt: audioDeadline);
             var result = await Task.Run(() =>
             {
                 var status = renderer.Render(times, parameters, slot,
                     out var activeLayers);
-                return (status, activeLayers);
+                return (status, activeLayers, metrics: renderer.ReadMetrics(),
+                    inputWait: renderer.ReadInputWaitMs());
             });
             if (generation != _generation || !_ready) return;
             var currentPlan = planEpoch == _planEpoch;
             // Compatible live effects can swap while the previous frame
             // is in flight. An old-plan completion may still be displayed,
             // but it must NOT train the new shader graph's cost estimator.
+            // A memory sample describes the device, not the shader
+            // parameters. Observe paused renders too; never inherit stale
+            // pressure across long idle gaps or a dead compositor.
+            if (_lastMemorySampleAt != 0 &&
+                Stopwatch.GetElapsedTime(_lastMemorySampleAt) >= TimeSpan.FromSeconds(3))
+            {
+                _gpuWorkload.ResetMemory();
+                _lastMemorySampleAt = 0;
+            }
+            var memory = result.metrics.MemoryRatio;
+            _gpuWorkload.ObserveMemory(memory);
+            if (memory.HasValue) _lastMemorySampleAt = Stopwatch.GetTimestamp();
             if (audioDeadline && currentPlan)
             {
                 var wallMs = Stopwatch.GetElapsedTime(nativeStartedAt)
                     .TotalMilliseconds;
+                _lastNativeWallMs = wallMs;
+                var metrics = result.metrics;
+                GpuWorkloadAdmission.Shared.ObserveInteractive(GpuMemoryPressured);
                 if (result.status == NativeGpuCompositor.FrameStatus.Busy)
                     _gpuWorkload.ObserveBusy();
                 else
-                    _gpuWorkload.ObserveRender(wallMs,
+                    _gpuWorkload.ObserveFrame(wallMs,
+                        metrics.HasGpuTiming ? metrics.GpuMs : null,
                         _monitorSettings.FrameRate.Value);
-                _slowWindows = GpuPreviewWorkloadBudget.EffectiveSlowWindows(
-                    _transportSlowWindows, _gpuWorkload.SlowWindows);
+                PreviewHostCounters.Request();
+                var cause = PreviewBottleneckPolicy.Classify(wallMs,
+                    1000d / _monitorSettings.FrameRate.Value,
+                    metrics.HasGpuTiming ? metrics.GpuMs : null,
+                    result.inputWait, GpuMemoryPressured, PreviewHostCounters.Current,
+                    result.status == NativeGpuCompositor.FrameStatus.Busy,
+                    nativeFrame: true);
+                PreviewHostCounters.Publish(cause);
+                if (cause is PreviewBottleneck.Cpu or PreviewBottleneck.Storage)
+                    GpuWorkloadAdmission.Shared.ObserveInteractive(false);
+                if (result.inputWait is { } inputWait)
+                    RendererProfiler.Observe("Native demux and seek wall ms", inputWait);
+                if (metrics.HasGpuTiming)
+                    RendererProfiler.Observe("Native D3D11 timestamp execution ms", metrics.GpuMs);
+                if (double.IsFinite(metrics.DecodeMs) && metrics.DecodeMs >= 0)
+                    RendererProfiler.Observe("Native decoder preparation wall ms", metrics.DecodeMs);
+                if (metrics.MemoryRatio is { } ratio)
+                    RendererProfiler.Observe("Native DXGI local budget used percent", ratio * 100);
+                RendererProfiler.Observe("Native GPU timing available", metrics.HasGpuTiming ? 1 : 0);
                 RendererProfiler.Observe("Native GPU composition wall ms",
                     wallMs);
                 RendererProfiler.Observe("Native GPU frame-budget overrun",
                     Math.Max(0, wallMs -
                         1000d / _monitorSettings.FrameRate.Value));
             }
+            _slowWindows = GpuPreviewWorkloadBudget.EffectiveSlowWindows(
+                _transportSlowWindows, _gpuWorkload.SlowWindows);
             // A frame from a superseded plan epoch is still presented. Only
             // one render is ever in flight, so it can never appear after a
             // frame of the newer plan, and it comes from one complete,
@@ -569,6 +665,15 @@ internal sealed class NativeGpuCompositingSurface : Control
                 if (++_busyCount >= 24)
                     throw new TimeoutException(
                         "Native GPU compositor produced no frame in 24 requests.");
+                // Admission only queues work; Busy did not display a still.
+                // Retry only the current epoch, not a newer scrub/transport.
+                if (!audioDeadline && _pausedQuality && currentPlan &&
+                    stillEpoch == _stillRequestEpoch &&
+                    _latestStillTime is null)
+                {
+                    _latestStillTime = timelineTime;
+                    _stillRetry.Start();
+                }
                 return;
             }
             _busyCount = 0;
@@ -662,8 +767,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         _resize.Stop();
         _stillRetry.Stop();
         _latestStillTime = null;
+        _ = StopAsync(discardDecoders: true);
         Failed?.Invoke(reason);
-        _ = StopAsync();
     }
 
     public void SimulateDeviceLoss()
@@ -674,25 +779,28 @@ internal sealed class NativeGpuCompositingSurface : Control
     public async Task<bool> ResetAsync()
     {
         var plan = _plan;
-        await StopAsync();
+        await StopAsync(discardDecoders: true);
         return plan is not null && await StartAsync(plan);
     }
 
-    public Task StopAsync()
+    public Task StopAsync(bool discardDecoders = false)
     {
         ++_generation;
         ++_planEpoch;
+        _idleTrim.Stop();
         _ready = false;
+        _lastMemorySampleAt = 0;
+        _gpuWorkload.ResetMemory();
         _resize.Stop();
         _stillRetry.Stop();
         _latestStillTime = null;
         IsVisible = false;
         var previous = _teardown;
-        _teardown = ReleaseAsync(previous);
+        _teardown = ReleaseAsync(previous, discardDecoders);
         return _teardown;
     }
 
-    private async Task ReleaseAsync(Task previous)
+    private async Task ReleaseAsync(Task previous, bool discardDecoders)
     {
         await previous;
         try { await _worker; }
@@ -733,14 +841,21 @@ internal sealed class NativeGpuCompositingSurface : Control
         _surface?.Dispose();
         _surface = null;
         _interop = null;
-        _compositor?.Dispose();
+        var compositor = _compositor;
         _compositor = null;
+        // The pool may release FFmpeg and D3D resources on close. Avoid
+        // blocking the UI, and join teardown before another surface opens.
+        if (compositor is not null)
+            await Task.Run(() => compositor.Dispose(discardDecoders));
+        else if (discardDecoders)
+            await Task.Run(NativeGpuCompositor.ClearDecoderPool);
         _lastPresentedSlot = -1;
         _lastGpuPresentationAt = 0;
         _latestAudioFrame = -1;
         _lastSubmittedAudioFrame = -1;
         _lastPresentedAudioFrame = -1;
         _lastSubmittedPlanEpoch = -1;
+        _idleTrimming = false;
         _rendering = false;
     }
 

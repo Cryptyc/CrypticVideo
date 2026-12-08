@@ -209,15 +209,39 @@ internal sealed class ProxyMediaService : IDisposable
                     {
                         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
                             _closing.Token, batchToken);
-                        if (!linked.IsCancellationRequested)
-                            await BuildAsync(job, linked.Token);
+                        while (!linked.IsCancellationRequested)
+                        {
+                            // Retain the same job and scheduled key on
+                            // preemption. A user clear/disable cancels the
+                            // batch and cannot resurrect this generation.
+                            using var admission = await GpuWorkloadAdmission.Shared.AcquireAsync(
+                                GpuWorkloadAdmission.Work.Proxy, linked.Token);
+                            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(
+                                linked.Token, admission.Preemption);
+                            try
+                            {
+                                await BuildAsync(job, attempt.Token);
+                                break;
+                            }
+                            catch (Exception ex) when (
+                                attempt.IsCancellationRequested &&
+                                (ex is OperationCanceledException or IOException or InvalidOperationException) &&
+                                admission.Preemption.IsCancellationRequested &&
+                                !linked.IsCancellationRequested)
+                            {
+                                if (!linked.IsCancellationRequested)
+                                    Notify(new ProxyUpdate(job.Name, ProxyState.Queued));
+                                RendererProfiler.Observe("Proxy preempted", 1);
+                            }
+                        }
                     }
                     finally { _encoder.Release(); }
                 }
                 catch (OperationCanceledException) { }
                 catch (Exception ex)
                 {
-                    Notify(new ProxyUpdate(job.Name, ProxyState.Failed, Error: ex.Message));
+                    if (!batchToken.IsCancellationRequested && !_closing.IsCancellationRequested)
+                        Notify(new ProxyUpdate(job.Name, ProxyState.Failed, Error: ex.Message));
                 }
                 finally
                 {
@@ -236,11 +260,13 @@ internal sealed class ProxyMediaService : IDisposable
     private async Task BuildAsync(Job job, CancellationToken token)
     {
         if (IsReady(job.Destination)) return;
+        token.ThrowIfCancellationRequested();
         Directory.CreateDirectory(CacheDirectory);
         var staging = Path.Combine(CacheDirectory,
             "." + job.Key + "-" + Guid.NewGuid().ToString("N") + ".tmp.mp4");
 
         ChildProcess? child = null;
+        Task? progressDrain = null;
         try
         {
             if (job.PortableSource is { } portable && IsReady(portable))
@@ -275,8 +301,7 @@ internal sealed class ProxyMediaService : IDisposable
                 }
                 if (compatible)
                 {
-                    File.Move(staging, job.Destination, overwrite: true);
-                    Interlocked.Increment(ref _readyRevision);
+                    PublishReady(job, staging, token);
                     Notify(new ProxyUpdate(job.Name, ProxyState.Ready, 1));
                     return;
                 }
@@ -312,7 +337,7 @@ internal sealed class ProxyMediaService : IDisposable
             }
             Notify(new ProxyUpdate(job.Name, ProxyState.Building));
             var errors = child.Errors;
-            var progress = ReadProgressAsync(process.StandardOutput, job, token);
+            var progress = progressDrain = ReadProgressAsync(process.StandardOutput, job, token);
 
             await process.WaitForExitAsync(token);
             await Task.WhenAll(errors, progress);
@@ -328,14 +353,47 @@ internal sealed class ProxyMediaService : IDisposable
                     StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Source media changed during proxy generation.");
 
-            File.Move(staging, job.Destination, overwrite: true);
-            Interlocked.Increment(ref _readyRevision);
+            PublishReady(job, staging, token);
             Notify(new ProxyUpdate(job.Name, ProxyState.Ready, 1));
         }
         finally
         {
-            child?.Dispose();
-            TryDelete(staging);
+            try
+            {
+                if (child is not null)
+                {
+                    // Keep the admission lease until the old process has
+                    // exited and both pipes are drained. No overlapping
+                    // attempts and no deletion of an open temporary file.
+                    ChildProcess.Kill(child.Process);
+                    await child.Process.WaitForExitAsync(CancellationToken.None);
+                    try { await child.Errors; }
+                    catch (Exception ex) { DiagnosticsLog.LogIgnored("Proxy stderr drain", ex); }
+                    if (progressDrain is not null)
+                    {
+                        try { await progressDrain; }
+                        catch (OperationCanceledException) { }
+                        catch (Exception ex) { DiagnosticsLog.LogIgnored("Proxy progress drain", ex); }
+                    }
+                }
+            }
+            finally
+            {
+                child?.Dispose();
+                TryDelete(staging);
+            }
+        }
+    }
+
+    private void PublishReady(Job job, string staging, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            if (_disposed || !_enabled || job.Epoch != _epoch)
+                throw new OperationCanceledException(token);
+            File.Move(staging, job.Destination, overwrite: true);
+            Interlocked.Increment(ref _readyRevision);
         }
     }
 

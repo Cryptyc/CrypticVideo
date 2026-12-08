@@ -19,12 +19,13 @@
 #endif
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
@@ -226,6 +227,12 @@ struct Decoder {
     int streamIndex{-1};
     double lastDecodedTime{-1.0};
     bool reachedEof{false};
+    bool forceSeek{false};
+    double inputWaitMs{};
+    double lastRequest{-1}, convertedPts{-1};
+    int convertedDepth{};
+    bool convertedValid{};
+    bool fatal{};
     bool hwFormatChosen{false};
     std::wstring error;
     int width{}, height{};
@@ -240,6 +247,7 @@ struct Decoder {
     // conversion has actually finished (not just until command submission).
     ComPtr<ID3D11Query> conversionFence;
     std::array<Output, kOutputs> output{};
+    unsigned int outputCount{kOutputs};
 
     ~Decoder() {
         // Tear down GPU views before FFmpeg releases decoder-owned hardware.
@@ -281,7 +289,10 @@ struct Decoder {
         return AV_PIX_FMT_NONE;
     }
 
-    void Open(const std::wstring& path, int targetWidth, int targetHeight) {
+    void Open(const std::wstring& path, int targetWidth, int targetHeight,
+        unsigned int slots=kOutputs) {
+        if(slots!=1 && slots!=kOutputs) Fail("Invalid decoder output count.");
+        outputCount=slots;
         if (path.empty() || targetWidth < 2 || targetHeight < 2 ||
             targetWidth > 3840 || targetHeight > 2160 ||
             (targetWidth & 1) || (targetHeight & 1))
@@ -405,9 +416,11 @@ struct Decoder {
         videoContext->VideoProcessorSetOutputBackgroundColor(
             processor.Get(), FALSE, &black);
 
-        // Bound the *presentation* pool at exactly three BGRA textures.
-        // FFmpeg manages its separate decoder reference-picture pool.
-        for (auto& s : output) {
+        // Standalone presentation needs three outputs. A compositor
+        // synchronously consumes slot zero and never uses the other two.
+        // FFmpeg still owns its independent reference-picture pool.
+        for (unsigned int i=0;i<outputCount;++i) {
+            auto& s=output[i];
             D3D11_TEXTURE2D_DESC tex{};
             tex.Width = static_cast<UINT>(width);
             tex.Height = static_cast<UINT>(height);
@@ -435,10 +448,12 @@ struct Decoder {
         packet = api.av_packet_alloc();
         frame = api.av_frame_alloc();
         if (!packet || !frame) Fail("Cannot allocate FFmpeg packet/frame.");
+        if(outputCount==1 && input->pb &&
+            (input->pb->seekable & AVIO_SEEKABLE_NORMAL)) forceSeek=true;
     }
 
     int ConvertFrame(unsigned int slot) {
-        if (slot >= kOutputs) Fail("Output texture slot out of range.");
+        if (slot >= outputCount) Fail("Output texture slot out of range.");
         if (device->GetDeviceRemovedReason() != S_OK)
             Fail("D3D11 device removed; restart hardware decoder.");
         if (frame->format != AV_PIX_FMT_D3D11 || !frame->data[0])
@@ -479,9 +494,11 @@ struct Decoder {
         auto& s = output[slot];
         const HRESULT acquired = s.mutex->AcquireSync(0, 50);
         if (acquired == WAIT_TIMEOUT) return 1; // compositor still reading
-        CheckHr(acquired, "D3D11 frame pool keyed mutex acquisition failed");
+        if (acquired != S_OK)
+            Fail("D3D11 frame pool keyed mutex acquisition failed or was abandoned.");
 
         bool owned = true;
+        bool submitted=false, fenceComplete=false;
         try {
             D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputViewDesc{};
             inputViewDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
@@ -517,6 +534,7 @@ struct Decoder {
             D3D11_VIDEO_PROCESSOR_STREAM processorStream{};
             processorStream.Enable = TRUE;
             processorStream.pInputSurface = inputView.Get();
+            submitted=true;
             CheckHr(videoContext->VideoProcessorBlt(
                 processor.Get(), s.view.Get(), 0, 1, &processorStream),
                 "NV12/P010 GPU video processor conversion failed");
@@ -539,25 +557,104 @@ struct Decoder {
                     nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
             }
             CheckHr(queryStatus, "D3D11 conversion fence query failed");
+            fenceComplete=true;
             CheckHr(device->GetDeviceRemovedReason(),
                 "D3D11 GPU was removed during colour conversion");
             CheckHr(s.mutex->ReleaseSync(1),
                 "D3D11 GPU texture release to Avalonia failed");
             owned = false;
         } catch (...) {
-            if (owned) s.mutex->ReleaseSync(0);
+            // Do not release a possibly in-flight conversion to another
+            // owner. The fatal error causes this decoder to be discarded.
+            if (owned && (!submitted || fenceComplete)) s.mutex->ReleaseSync(0);
             throw;
         }
         return description.Format == DXGI_FORMAT_P010 ? 10 : 8;
+    }
+
+    // No graphics commands or decoder operations are allowed while idle.
+    // Query device health and the actual adapter's process-local budget.
+    bool PoolInfo(LUID expected, uint64_t* estimate) noexcept {
+        if (fatal || !device || device->GetDeviceRemovedReason()!=S_OK ||
+            !input || !input->pb || !(input->pb->seekable & AVIO_SEEKABLE_NORMAL))
+            return false;
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIAdapter3> budgetAdapter;
+        DXGI_ADAPTER_DESC desc{};
+        DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+        if (FAILED(device.As(&dxgi)) ||
+            FAILED(dxgi->GetAdapter(&adapter)) ||
+            FAILED(adapter->GetDesc(&desc)) ||
+            desc.AdapterLuid.HighPart!=expected.HighPart ||
+            desc.AdapterLuid.LowPart!=expected.LowPart ||
+            FAILED(adapter.As(&budgetAdapter)) ||
+            FAILED(budgetAdapter->QueryVideoMemoryInfo(
+                0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&memory)) ||
+            !memory.Budget ||
+            static_cast<double>(memory.CurrentUsage)/memory.Budget>=.75)
+            return false;
+        // Conservative accounting heuristic, not a measurement of driver
+        // allocations: 24 four-byte reference surfaces + actual BGRA outputs.
+        const uint64_t bytes=24ull*4*sourceWidth*sourceHeight+
+            static_cast<uint64_t>(outputCount)*4*width*height;
+        if(bytes>memory.Budget/8) return false;
+        if(estimate) *estimate=bytes;
+        return true;
+    }
+
+    bool PrepareReuse() noexcept {
+        // Only the compositor-only decoder path calls this, after its
+        // consumer references are gone and all source fences completed.
+        // A stuck key or abandoned resource must never enter another graph.
+        for(unsigned int i=0;i<outputCount;++i) {
+            auto& slot=output[i];
+            if(!slot.mutex || slot.mutex->AcquireSync(0,0)!=S_OK)
+                return false;
+            if(slot.mutex->ReleaseSync(0)!=S_OK) return false;
+        }
+        // The next owner seeks even if its first target is zero, identical,
+        // or just after the previous owner's cursor. Do not carry EOF,
+        // pending packets or a stale reference picture across ownership.
+        if(frame) api.av_frame_unref(frame);
+        if(packet) api.av_packet_unref(packet);
+        api.avcodec_flush_buffers(codec);
+        forceSeek=true;
+        convertedValid=false;
+        lastRequest=-1;
+        lastDecodedTime=-1;
+        reachedEof=false;
+        error.clear();
+        return true;
     }
 
     // 0 = new GPU frame presented to output slot; 1 = no frame / busy
     // negative = fatal error, returned with cv_gpu_error() for software fallback.
     int DecodeAt(double seconds, unsigned int slot,
         double* actualSeconds, int* bits) {
-        if (!std::isfinite(seconds) || seconds < 0 || slot >= kOutputs)
+        inputWaitMs=0;
+        if(fatal) Fail("Native decoder is no longer reusable.");
+        if (!std::isfinite(seconds) || seconds < 0 || slot >= outputCount)
             Fail("Invalid native hardware decode request.");
-        if ((lastDecodedTime < 0 && seconds > 0.05) ||
+        // The compositor consumes exactly one output synchronously. Repeat
+        // requests (live parameter changes, scrubs, or a busy later layer)
+        // may hand off the previous converted texture without advancing PTS.
+        const double timebase=av_q2d(stream->time_base);
+        const double tolerance=(timebase>0?timebase:.001)+.01;
+        if(outputCount==1 && convertedValid && !forceSeek &&
+            seconds>=lastRequest && seconds<=convertedPts+tolerance) {
+            auto& previous=output[0];
+            const auto key=previous.mutex->AcquireSync(0,50);
+            if(key==WAIT_TIMEOUT) return 1;
+            if(key!=S_OK || previous.mutex->ReleaseSync(1)!=S_OK)
+                Fail("Cannot recycle the converted compositor frame.");
+            lastRequest=seconds;
+            if(actualSeconds) *actualSeconds=convertedPts;
+            if(bits) *bits=convertedDepth;
+            return 0;
+        }
+        if (forceSeek || (outputCount==1 && lastRequest>=0 && seconds<lastRequest) ||
+            (lastDecodedTime < 0 && seconds > 0.05) ||
             (lastDecodedTime >= 0 &&
                 (seconds < lastDecodedTime - 0.035 ||
                  seconds > lastDecodedTime + kSeekingThresholdSeconds))) {
@@ -568,10 +665,16 @@ struct Decoder {
                 ? stream->start_time : 0;
             const int64_t timestamp = origin + static_cast<int64_t>(
                 seconds * base.den / base.num);
-            CheckAv(api.av_seek_frame(input, streamIndex, timestamp,
-                AVSEEK_FLAG_BACKWARD), "av_seek_frame(D3D11VA)");
+            const auto seekStart=std::chrono::steady_clock::now();
+            const int seekResult=api.av_seek_frame(input,streamIndex,timestamp,
+                AVSEEK_FLAG_BACKWARD);
+            inputWaitMs+=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-seekStart).count();
+            CheckAv(seekResult,"av_seek_frame(D3D11VA)");
             api.avcodec_flush_buffers(codec);
             reachedEof = false;
+            forceSeek = false;
+            convertedValid=false;
             lastDecodedTime = -1;
         }
         for (int packetCount = 0; packetCount < kMaximumPacketsPerRequest;
@@ -591,7 +694,18 @@ struct Decoder {
                 }
                 const int depth = ConvertFrame(slot);
                 api.av_frame_unref(frame);
-                if (depth == 1) return 1;
+                if (depth == 1) {
+                    // The selected frame has already been consumed from
+                    // libavcodec. Re-seek on retry instead of skipping it.
+                    if(outputCount==1) {forceSeek=true;convertedValid=false;}
+                    return 1;
+                }
+                if(outputCount==1) {
+                    lastRequest=seconds;
+                    convertedPts=pts;
+                    convertedDepth=depth;
+                    convertedValid=true;
+                }
                 if (actualSeconds) *actualSeconds = pts;
                 if (bits) *bits = depth;
                 return 0;
@@ -600,7 +714,10 @@ struct Decoder {
                 CheckAv(decoded, "avcodec_receive_frame");
             if (decoded == AVERROR_EOF) return 1;
             if (reachedEof) return 1;
+            const auto readStart=std::chrono::steady_clock::now();
             const int read = api.av_read_frame(input, packet);
+            inputWaitMs+=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-readStart).count();
             if (read < 0) {
                 reachedEof = true;
                 api.avcodec_send_packet(codec, nullptr); // drain delayed frames
@@ -626,14 +743,15 @@ thread_local std::wstring lastError;
 extern "C" {
 // ABI version permits managed callers to reject stale native builds.
 __declspec(dllexport) unsigned int __cdecl cv_gpu_abi() noexcept { return 3; }
-__declspec(dllexport) int __cdecl cv_gpu_open(
-    const wchar_t* path, int width, int height, void** result) noexcept {
+static int OpenDecoderWithSlots(
+    const wchar_t* path, int width, int height, void** result,
+    unsigned int slots) noexcept {
     if (!result) return -1;
     *result = nullptr;
     try {
         if (!path) Error("No video source path provided.");
         auto instance = std::make_unique<Decoder>();
-        instance->Open(path, width, height);
+        instance->Open(path, width, height, slots);
         *result = instance.release();
         lastError.clear();
         return 0;
@@ -645,6 +763,14 @@ __declspec(dllexport) int __cdecl cv_gpu_open(
         return -1;
     }
 }
+__declspec(dllexport) int __cdecl cv_gpu_open(
+    const wchar_t* path,int width,int height,void** result) noexcept {
+    return OpenDecoderWithSlots(path,width,height,result,kOutputs);
+}
+int __cdecl cv_gpu_open_compositor(
+    const wchar_t* path,int width,int height,void** result) noexcept {
+    return OpenDecoderWithSlots(path,width,height,result,1);
+}
 __declspec(dllexport) int __cdecl cv_gpu_decode(
     void* handle, double seconds, int slot, double* pts, int* depth) noexcept {
     if (!handle) return -1;
@@ -654,9 +780,11 @@ __declspec(dllexport) int __cdecl cv_gpu_decode(
             pts, depth);
     } catch (const std::exception& ex) {
         auto* decoder = reinterpret_cast<Decoder*>(handle);
+        decoder->fatal=true;
         decoder->error = Utf16(ex.what());
         return -1;
     } catch (...) {
+        reinterpret_cast<Decoder*>(handle)->fatal=true;
         reinterpret_cast<Decoder*>(handle)->error =
             L"Unknown D3D11VA driver/FFmpeg decoding failure.";
         return -1;
@@ -664,8 +792,10 @@ __declspec(dllexport) int __cdecl cv_gpu_decode(
 }
 __declspec(dllexport) void* __cdecl cv_gpu_shared_handle(
     void* decoder, int slot) noexcept {
-    if (!decoder || slot < 0 || slot >= static_cast<int>(kOutputs)) return nullptr;
-    return reinterpret_cast<Decoder*>(decoder)->output[slot].handle;
+    if (!decoder || slot < 0) return nullptr;
+    auto* instance=reinterpret_cast<Decoder*>(decoder);
+    return static_cast<unsigned int>(slot)<instance->outputCount ?
+        instance->output[slot].handle : nullptr;
 }
 __declspec(dllexport) const wchar_t* __cdecl cv_gpu_error(void* decoder) noexcept {
     return decoder
@@ -673,7 +803,18 @@ __declspec(dllexport) const wchar_t* __cdecl cv_gpu_error(void* decoder) noexcep
         : lastError.c_str();
 }
 __declspec(dllexport) int __cdecl cv_gpu_surface_count(void* decoder) noexcept {
-    return decoder ? static_cast<int>(kOutputs) : 0;
+    return decoder ? static_cast<int>(reinterpret_cast<Decoder*>(decoder)->outputCount) : 0;
+}
+// Internal cross-translation-unit helpers. The standalone decoder ABI and
+// ownership remain unchanged; standalone presentation never enters the pool.
+bool __cdecl cv_gpu_pool_info(void* handle,LUID adapter,uint64_t* estimate) noexcept {
+    return handle && reinterpret_cast<Decoder*>(handle)->PoolInfo(adapter,estimate);
+}
+double __cdecl cv_gpu_input_wait_ms(void* handle) noexcept {
+    return handle ? reinterpret_cast<Decoder*>(handle)->inputWaitMs : 0;
+}
+bool __cdecl cv_gpu_prepare_reuse(void* handle) noexcept {
+    return handle && reinterpret_cast<Decoder*>(handle)->PrepareReuse();
 }
 __declspec(dllexport) void __cdecl cv_gpu_close(void* decoder) noexcept {
     delete reinterpret_cast<Decoder*>(decoder);
