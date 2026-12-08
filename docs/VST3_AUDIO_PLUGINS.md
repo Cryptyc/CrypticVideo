@@ -74,9 +74,10 @@ are untouched during preparation.
 persistent isolated workers, binary float PCM blocks and per-chain automatic
 delay compensation. Preview primes compensated lookahead instead of bouncing
 the entire timeline. Master-only chains preserve the existing FFmpeg mix;
-flat staged graphs retain built-in track/master filters. Complex/nested
-VST3 graphs, staged ducking, bounded trim playback and graphs beyond the
-staged resource limits still use cached prepared stems. Rebuild the optional
+flat staged graphs retain built-in track/master filters. Staged ducking uses the reference FFmpeg sidechain filter. Forward,
+same-rate, frame-aligned nested VST3 streams recursively. Complex remapped
+or mixed-rate nested graphs and graphs beyond staged resource limits still
+use cached prepared stems; trim loops repeat fully prepared short PCM. Rebuild the optional
 worker for the new protocol. See [persistent audio](PERSISTENT_REALTIME_AUDIO.md)
 for eligibility, failure handling and validation.
 

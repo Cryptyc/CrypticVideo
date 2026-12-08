@@ -18,6 +18,7 @@ internal sealed class Vst3LiveControls
 
     public static string ClipKey(RenderClip clip) => "clip:" + clip.ClipId;
     public static string TrackKey(int index) => "track:" + index;
+    public static string NestedPrefix(RenderClip clip) => "nested:" + clip.ClipId + "/";
     public const string MasterKey = "master";
 
     public static Vst3LiveControls? TryCreate(RenderSequence sequence)
@@ -36,12 +37,25 @@ internal sealed class Vst3LiveControls
             return chains.TryAdd(key, snapshot);
         }
 
-        foreach (var clip in TimelinePreviewGraph.ForAudio(sequence).Clips)
-            if (!Add(ClipKey(clip), clip.Vst3Effects)) return null;
-        if (sequence.AudioTracks is { } strips)
-            for (var i = 0; i < strips.Count; i++)
-                if (!Add(TrackKey(i), strips[i].Vst3Effects)) return null;
-        if (!Add(MasterKey, sequence.MasterAudio?.Vst3Effects)) return null;
+        var placements = new List<object>();
+        bool Visit(RenderSequence current, string scope)
+        {
+            placements.Add(new { Scope = scope, current.AudioAutomationStart });
+            foreach (var clip in TimelinePreviewGraph.ForAudio(current).Clips)
+            {
+                if (!Add(scope + ClipKey(clip), clip.Vst3Effects)) return false;
+                var nested = clip.NestedSequence is { } child && Vst3AudioPreparation.HasEffects(child);
+                if (nested || Vst3EffectRules.Active(clip.Vst3Effects).Count > 0)
+                    placements.Add(new { Scope = scope, clip.ClipId, clip.TrackIndex,
+                        clip.Start, clip.Duration, clip.SourceIn });
+                if (nested && !Visit(clip.NestedSequence!, scope + NestedPrefix(clip))) return false;
+            }
+            if (current.AudioTracks is { } strips)
+                for (var i = 0; i < strips.Count; i++)
+                    if (!Add(scope + TrackKey(i), strips[i].Vst3Effects)) return false;
+            return Add(scope + MasterKey, current.MasterAudio?.Vst3Effects);
+        }
+        if (!Visit(sequence, "")) return null;
         var topology = chains.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => new
         {
             pair.Key,
@@ -51,10 +65,8 @@ internal sealed class Vst3LiveControls
         // of an otherwise identical plugin does not retain the wrong chain.
         var identity = PlaybackAudioIdentity.Of(sequence) + "\n" + JsonSerializer.Serialize(new
         {
-            sequence.AudioAutomationStart,
             Topology = topology,
-            Clips = TimelinePreviewGraph.ForAudio(sequence).Clips.Where(c => c.Vst3Effects?.Any(e => e.Active) == true)
-                .Select(c => new { c.ClipId, c.TrackIndex, c.Start, c.Duration })
+            Placements = placements
         });
         return new Vst3LiveControls(new Snapshot(chains), identity);
     }

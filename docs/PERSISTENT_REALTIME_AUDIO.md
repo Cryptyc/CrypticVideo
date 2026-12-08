@@ -6,7 +6,7 @@ format, including endpoint sample-rate conversion. A small remaining audio
 graph keeps one FFmpeg process for its full duration rather than rebuilding every
 60 seconds; complex/distant/nested graphs retain bounded, frame-aligned windows.
 
-For flat sequences with at most eight audio-bearing tracks, no active VST3
+For sequences with at most eight audio-bearing tracks, no active VST3
 or integrated loudness normalization, each track has a bounded float PCM stem.
 The managed mixer applies live three-band EQ, linked compression, gain/pan,
 mute/solo, sample-time automation, RMS sidechain ducking, master gain and a
@@ -44,8 +44,9 @@ preview and exported audio, and monitor resource usage and WASAPI fallback.
 
 ## Outstanding PR 10 scope
 Spectral NR/EBU normalization parameter updates, arbitrary clip DSP,
-staged VST3 sidechain/nested processing, seamless dynamic latency renegotiation
-and measured endpoint latency remain outstanding. Live VST3 parameter/automation
+seamless dynamic latency renegotiation and measured endpoint latency remain
+outstanding. Remapped/mixed-rate nested VST3 and very large graphs retain
+prepared-stem fallback. Live VST3 parameter/automation
 updates use protocol CV32; preset/topology edits still rebuild.
 
 ## Persistent VST3 preview and delay compensation
@@ -60,11 +61,16 @@ its original timeline range. Downstream automation accounts for upstream
 plug-in latency. The audio device starts only after compensated PCM is primed.
 No IPC, native plug-in work, or waits occur on the audio-device callback.
 
-Master-only chains run after the existing complete graph (including ducking).
-Flat clip/track chains support the default master limiter and normalization;
-cross-track ducking, nested clip/track graphs, nested VST3,
-and staged graphs above eight tracks or twelve clip chains still
-use prepared stems. Playback seeks/restarts reset native state; preset and topology edits restart
+Master-only chains run after the existing complete graph. Staged clip/track
+chains retain exact FFmpeg master limiting, normalization and sidechain
+ducking; paired target/detector buses use a four-channel float pipe and the
+shared sidechaincompress filter. Nested VST3 streams recursively through the
+parent's clip graph for forward, same-rate, frame-aligned source ranges.
+Child chains are scoped by nested clip ID. Remapped/mixed-rate nested VST3,
+depth above four, more than 24 total chains or staged graphs above eight
+tracks or twelve special clip sources still use prepared stems. Persistent
+track filters now span decoder windows. Live VST3 wet lookahead is bounded
+to 600 ms (plus filter/endpoint buffering), with a 200 ms priming target. Playback seeks/restarts reset native state; preset and topology edits restart
 the graph. Parameter/automation edits publish immutable per-chain updates at
 the next unprocessed block without restarting the native processor. Existing
 buffered PCM may delay audibility. A changed reported latency rejects that block

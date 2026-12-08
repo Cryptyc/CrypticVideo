@@ -102,7 +102,14 @@ Check("VST3 streaming delay compensation: serial and parallel chains", () =>
     Near(live.Chain(Vst3LiveControls.ClipKey(clip))![0].Parameters![0].Value, .7,
         "parameter update did not reach retained chain");
     strips[3] = strips[3] with { DuckingEnabled = true };
-    Expect(!Vst3RealtimePreview.CanStream(sequence), "unsupported staged ducking accepted");
+    Expect(Vst3RealtimePreview.CanStream(sequence), "staged ducking rejected");
+    Expect(Vst3RealtimePreview.DuckGraph(strips[3]).Contains("sidechaincompress="),
+        "staged graph lost reference ducking");
+    var nestedClip = clip with { ClipId = "nested", Vst3Effects = null, NestedSequence = sequence };
+    var nested = sequence with { Clips = new[] { nestedClip }, AudioTracks = null };
+    Expect(Vst3RealtimePreview.CanStream(nested), "aligned nested VST chain rejected");
+    Expect(Vst3LiveControls.TryCreate(nested)?.Chain("nested:nested/" +
+        Vst3LiveControls.ClipKey(clip))?.Length == 1, "nested chain scope lost");
     var masterOnly = sequence with { Clips = new[] { clip with { Vst3Effects = null } },
         MasterAudio = new MasterAudioSettings(Vst3Effects: new[] { effect }) };
     Expect(Vst3RealtimePreview.CanStream(masterOnly), "master-only streaming should preserve ducking");

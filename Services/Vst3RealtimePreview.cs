@@ -15,6 +15,10 @@ internal static class Vst3RealtimePreview
     private const int Rate = Vst3StreamingProtocol.Rate;
     private const int Block = Vst3StreamingProtocol.BlockFrames;
     private const int Bytes = Vst3StreamingProtocol.FrameBytes;
+    // Bound wet PCM queued ahead so live parameter changes are audible
+    // sooner. Complex filters have their own additional internal buffering.
+    internal const double LivePrimeSeconds = .20;
+    internal const double LiveLookaheadSeconds = .60;
     private static readonly MasterAudioSettings NeutralMaster = new(LimiterEnabled: false);
     // The opt-in graph smoke test supplies a deterministic delay processor,
     // exercising the real FFmpeg and compensation pipeline without vendor DLLs.
@@ -22,40 +26,68 @@ internal static class Vst3RealtimePreview
         IReadOnlyList<Vst3EffectInstance> chain, double origin, CancellationToken token);
     private static bool Active(IReadOnlyList<Vst3EffectInstance>? chain) =>
         Vst3EffectRules.Active(chain).Count != 0;
+    private static bool NestedEffects(RenderClip clip) =>
+        clip.NestedSequence is { } child && Vst3AudioPreparation.HasEffects(child);
     private static bool HasClipOrTrackEffects(RenderSequence sequence) =>
-        sequence.Clips.Any(c => c.HasAudio && Active(c.Vst3Effects)) ||
+        sequence.Clips.Any(c => c.HasAudio && (Active(c.Vst3Effects) || NestedEffects(c))) ||
         sequence.AudioTracks?.Any(s => Active(s.Vst3Effects)) == true;
 
     public static bool CanStream(RenderSequence sequence)
     {
-        if (!Vst3AudioPreparation.HasEffects(sequence) ||
-            sequence.Clips.Any(c => c.NestedSequence is { } child && Vst3AudioPreparation.HasEffects(child)))
-            return false;
-        // Master-only runs after the complete existing FFmpeg audio graph,
-        // including sidechain and nested sources. Staged graphs retain the
-        // existing prepared-stem path for cross-track ducking and nesting.
-        if (!HasClipOrTrackEffects(sequence)) return Active(sequence.MasterAudio?.Vst3Effects);
-        if (sequence.Clips.Any(c => c.NestedSequence is not null) ||
-            sequence.AudioTracks?.Any(s => s.DuckingEnabled) == true)
-            return false;
+        if (!Vst3AudioPreparation.HasEffects(sequence)) return false;
+        var budget = 24;
+        return Eligible(sequence, 0, ref budget);
+    }
+
+    private static bool Eligible(RenderSequence sequence, int depth, ref int budget)
+    {
+        if (depth > 4) return false;
         var clips = TimelinePreviewGraph.ForAudio(sequence).Clips;
-        return clips.All(c => c.TrackIndex >= 0) &&
-            clips.Select(c => c.TrackIndex).Distinct().Count() <= 8 &&
-            clips.Count(c => Active(c.Vst3Effects)) <= 12;
+        var stages = clips.Count(c => Active(c.Vst3Effects)) +
+            (sequence.AudioTracks?.Count(s => Active(s.Vst3Effects)) ?? 0) +
+            (Active(sequence.MasterAudio?.Vst3Effects) ? 1 : 0);
+        budget -= stages;
+        if (budget < 0) return false;
+        if (HasClipOrTrackEffects(sequence) &&
+            (clips.Any(c => c.TrackIndex < 0) ||
+             clips.Select(c => c.TrackIndex).Distinct().Count() > 8 ||
+             clips.Count(c => Active(c.Vst3Effects) || NestedEffects(c)) > 12))
+            return false;
+
+        foreach (var clip in clips.Where(NestedEffects))
+        {
+            var child = clip.NestedSequence!;
+            // Existing nested graph slicing uses frame grids. Retain the
+            // prepared path for remapped/mixed-rate nested VST sources until
+            // their sample-clock remapping is supported.
+            bool Aligned(double time) => Math.Abs(time * child.FramesPerSecond -
+                Math.Round(time * child.FramesPerSecond)) < 1e-4;
+            if (clip.TimeRemap.Enabled || sequence.FrameRate != child.FrameRate ||
+                !Aligned(clip.Start) || !Aligned(clip.SourceIn) || !Aligned(clip.Duration) ||
+                clip.SourceIn < 0 || clip.SourceIn + clip.Duration > child.DurationSeconds + 1e-6 ||
+                !Eligible(child, depth + 1, ref budget))
+                return false;
+        }
+        return true;
     }
 
     // Include plugin state, routing and automation, unlike FFmpeg-only
     // identity. Video-only edits may retain the existing worker generation.
     public static string Identity(RenderSequence sequence) =>
-        PlaybackAudioIdentity.Of(sequence) + "\nVST3:" + JsonSerializer.Serialize(new
-        {
-            sequence.AudioAutomationStart,
-            Clips = TimelinePreviewGraph.ForAudio(sequence).Clips
-                .Where(c => Active(c.Vst3Effects)).Select(c => new
-                { c.ClipId, c.TrackIndex, c.Start, c.Duration, c.Vst3Effects }),
-            Tracks = sequence.AudioTracks?.Select(t => t.Vst3Effects),
-            Master = sequence.MasterAudio?.Vst3Effects
-        });
+        PlaybackAudioIdentity.Of(sequence) + "\nVST3:" + JsonSerializer.Serialize(PluginIdentity(sequence));
+
+    private static object PluginIdentity(RenderSequence sequence) => new
+    {
+        sequence.AudioAutomationStart,
+        Clips = TimelinePreviewGraph.ForAudio(sequence).Clips
+            .Where(c => Active(c.Vst3Effects) || NestedEffects(c)).Select(c => new
+            {
+                c.ClipId, c.TrackIndex, c.Start, c.Duration, c.SourceIn, c.Vst3Effects,
+                Nested = NestedEffects(c) ? PluginIdentity(c.NestedSequence!) : null
+            }),
+        Tracks = sequence.AudioTracks?.Select(t => t.Vst3Effects),
+        Master = sequence.MasterAudio?.Vst3Effects
+    };
 
     public static async Task ProduceAsync(RenderSequence sequence, double origin, double end,
         BufferedWaveProvider pcm, TaskCompletionSource<bool> primed, CancellationToken token,
@@ -70,8 +102,9 @@ internal static class Vst3RealtimePreview
         var source = Build(sequence, origin, end, frames, ForStage, token);
         await using var cursor = new Cursor(source, token);
         var output = new byte[Block * 4];
-        var primeBytes = (int)(pcm.WaveFormat.AverageBytesPerSecond * .35);
-        var maxBytes = (int)(pcm.WaveFormat.AverageBytesPerSecond * (wholeLoop ? 3.5 : 2.5));
+        var primeBytes = (int)(pcm.WaveFormat.AverageBytesPerSecond * LivePrimeSeconds);
+        var maxBytes = (int)(pcm.WaveFormat.AverageBytesPerSecond *
+            (wholeLoop ? 3.5 : live is not null ? LiveLookaheadSeconds : 2.5));
         for (long at = 0; at < frames;)
         {
             while (pcm.BufferedBytes > maxBytes) await Task.Delay(5, token);
@@ -107,37 +140,61 @@ internal static class Vst3RealtimePreview
             mixed = Dry(sequence, origin, end, token);
         else
         {
-            var tracks = new List<IAsyncEnumerable<byte[]>>();
+            var tracks = new List<(int Index, AudioTrackSettings Strip, IAsyncEnumerable<byte[]> Source)>();
             var audible = TimelinePreviewGraph.ForAudio(sequence);
             foreach (var group in audible.Clips.GroupBy(c => c.TrackIndex).OrderBy(g => g.Key))
             {
                 var index = group.Key;
                 var strip = sequence.AudioTracks is { } strips && index < strips.Count
                     ? strips[index] : new AudioTrackSettings();
-                var cleanStrip = strip with { Mute = false, Solo = false, Vst3Effects = null };
+                var cleanStrip = strip with { Mute = false, Solo = false, DuckingEnabled = false, Vst3Effects = null };
                 IAsyncEnumerable<byte[]> track;
-                if (group.Any(c => Active(c.Vst3Effects)))
+                if (group.Any(c => Active(c.Vst3Effects) || NestedEffects(c)))
                 {
                     var sources = new List<IAsyncEnumerable<byte[]>>();
-                    var dry = group.Where(c => !Active(c.Vst3Effects)).ToArray();
+                    var dry = group.Where(c => !Active(c.Vst3Effects) && !NestedEffects(c)).ToArray();
                     if (dry.Length > 0)
                         sources.Add(Dry(Isolate(audible, dry, index, new()), origin, end, token));
-                    foreach (var clip in group.Where(c => Active(c.Vst3Effects)))
+                    foreach (var clip in group.Where(c => Active(c.Vst3Effects) || NestedEffects(c)))
                     {
                         var isolated = Isolate(audible, new[] { clip }, index, new());
-                        sources.Add(ClipChain(Dry(isolated, origin, end, token), clip,
-                            origin, frames, forStage(Vst3LiveControls.ClipKey(clip)), token));
+                        var input = NestedEffects(clip)
+                            ? NestedInput(isolated, clip, origin, end, frames, forStage, token)
+                            : Dry(isolated, origin, end, token);
+                        if (Active(clip.Vst3Effects))
+                            input = ClipChain(input, clip, origin, frames,
+                                forStage(Vst3LiveControls.ClipKey(clip)), token);
+                        sources.Add(input);
                     }
                     track = Mix(sources, frames, token);
-                    track = Filter(track, AudioMixerFilterBuilder.TrackFilters(cleanStrip, clock), frames, token);
                 }
                 else
-                    track = Dry(Isolate(audible, group.ToArray(), index, cleanStrip), origin, end, token);
+                    track = Dry(Isolate(audible, group.ToArray(), index, new()), origin, end, token);
+                // Keep stateful strip filters alive across all dry decoder
+                // windows, whether or not this track has clip plug-ins.
+                track = Filter(track, AudioMixerFilterBuilder.TrackFilters(cleanStrip, clock), frames, token);
                 if (Active(strip.Vst3Effects))
                     track = Chain(track, Vst3EffectRules.Active(strip.Vst3Effects), clock, frames, forStage(Vst3LiveControls.TrackKey(index)), token);
-                tracks.Add(track);
+                tracks.Add((index, strip, track));
             }
-            mixed = Mix(tracks, frames, token);
+            // Use the same detector selection and exact FFmpeg sidechain
+            // compressor as the shared render graph, after VST3 track chains.
+            var audioStart = sequence.Tracks?.Count(t => t.Kind == TimelineTrackKind.Video) ?? 3;
+            var target = tracks.FindIndex(t => t.Index >= audioStart && t.Strip.DuckingEnabled);
+            var detector = target < 0 ? -1 : tracks.FindLastIndex(t =>
+                t.Index >= audioStart && t.Index != tracks[target].Index);
+            if (detector >= 0)
+            {
+                var targetBus = tracks[target];
+                var detectorBus = tracks[detector];
+                var combined = Filter(Pair(targetBus.Source, detectorBus.Source, frames, token),
+                    DuckGraph(targetBus.Strip), frames, token, complex: true, inputChannels: 4);
+                var buses = tracks.Where((_, i) => i != target && i != detector)
+                    .Select(t => t.Source).Append(combined).ToArray();
+                mixed = Mix(buses, frames, token);
+            }
+            else
+                mixed = Mix(tracks.Select(t => t.Source).ToArray(), frames, token);
             mixed = Filter(mixed, AudioMixerFilterBuilder.MasterFilters(master).TrimEnd(','), frames, token);
         }
         return Active(master.Vst3Effects)
@@ -153,6 +210,93 @@ internal static class Vst3RealtimePreview
             .Select(i => i == track ? strip : new AudioTrackSettings()).ToArray(),
         MasterAudio = NeutralMaster
     };
+
+    internal static string DuckGraph(AudioTrackSettings target) =>
+        "[0:a]asplit=2[aa][bb];[aa]pan=stereo|c0=c0|c1=c1[target];" +
+        "[bb]pan=stereo|c0=c2|c1=c3[detector];[detector]asplit=2[send][program];" +
+        "[target][send]" + AudioMixerFilterBuilder.DuckingFilter(target) +
+        "[ducked];[ducked][program]amix=inputs=2:duration=longest:normalize=0[aout]";
+
+    private static async IAsyncEnumerable<byte[]> Pair(IAsyncEnumerable<byte[]> target,
+        IAsyncEnumerable<byte[]> detector, long frames, [EnumeratorCancellation] CancellationToken token)
+    {
+        await using var left = new Cursor(target, token);
+        await using var right = new Cursor(detector, token);
+        while (frames > 0)
+        {
+            var n = (int)Math.Min(Block, frames);
+            var inputs = await Task.WhenAll(left.ReadAsync(n), right.ReadAsync(n));
+            var block = new byte[n * Bytes * 2];
+            for (var i = 0; i < n; i++)
+            {
+                Buffer.BlockCopy(inputs[0], i * Bytes, block, i * Bytes * 2, Bytes);
+                Buffer.BlockCopy(inputs[1], i * Bytes, block, i * Bytes * 2 + Bytes, Bytes);
+            }
+            yield return block;
+            frames -= n;
+        }
+        await Task.WhenAll(left.CompleteAsync(), right.CompleteAsync());
+    }
+
+    private static async IAsyncEnumerable<byte[]> Silence(long frames, [EnumeratorCancellation] CancellationToken token)
+    {
+        while (frames > 0)
+        {
+            token.ThrowIfCancellationRequested();
+            var n = (int)Math.Min(Block, frames);
+            yield return new byte[n * Bytes];
+            frames -= n;
+        }
+        await Task.CompletedTask;
+    }
+
+    // Recursively render a child VST graph, feed its aligned float samples
+    // through the parent's existing clip filter graph, then place the result
+    // on the parent sample clock. No child wet file or entire-sequence buffer.
+    private static async IAsyncEnumerable<byte[]> NestedInput(RenderSequence isolated,
+        RenderClip clip, double origin, double end, long total, Func<string, SessionFactory> forStage,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        var first = Math.Clamp(Samples(clip.Start) - Samples(origin), 0, total);
+        var last = Math.Clamp(Samples(clip.Start + clip.Duration) - Samples(origin), first, total);
+        if (first == last)
+        {
+            await foreach (var silent in Silence(total, token)) yield return silent;
+            yield break;
+        }
+        var visible = TimelinePreviewGraph.Slice(isolated, origin, end - origin).Clips.Single();
+        var child = clip.NestedSequence!;
+        var start = Math.Round((clip.SourceIn + Math.Max(0, origin - clip.Start)) *
+            child.FramesPerSecond) / child.FramesPerSecond;
+        var stop = Math.Min(child.DurationSeconds, start + visible.Duration);
+        var childFrames = Samples(stop) - Samples(start);
+        if (childFrames <= 0 || Math.Abs(childFrames - (last - first)) > 1)
+            throw new InvalidDataException("Nested VST3 sample range is not aligned.");
+        var childSource = Build(child, start, stop, childFrames,
+            key => forStage(Vst3LiveControls.NestedPrefix(clip) + key), token);
+        var parent = visible with
+        {
+            Start = 0, Duration = (last - first) / (double)Rate,
+            SourceIn = 0, NestedSequence = null, Remap = null,
+            IsAudio = true, HasAudio = true, LinkGroupId = "",
+            SourcePath = "pipe:0"
+        };
+        var parentGraph = TimelinePreviewGraph.AudioFilter(isolated with
+        {
+            Clips = new[] { parent }, DurationSeconds = parent.Duration,
+            AudioAutomationStart = 0
+        });
+        var input = Filter(childSource, parentGraph, last - first, token, complex: true);
+        await using var cursor = new Cursor(input, token);
+        // Prime the nested worker before the parent begins its leading gap.
+        var n = (int)Math.Min(Block, last - first);
+        var primed = await cursor.ReadAsync(n);
+        await foreach (var silent in Silence(first, token)) yield return silent;
+        yield return primed;
+        await foreach (var block in Take(cursor, last - first - n, token)) yield return block;
+        await cursor.CompleteAsync();
+        await foreach (var silent in Silence(total - last, token)) yield return silent;
+    }
 
     private static async IAsyncEnumerable<byte[]> ClipChain(IAsyncEnumerable<byte[]> source,
         RenderClip clip, double origin, long total, SessionFactory factory,
@@ -309,7 +453,8 @@ internal static class Vst3RealtimePreview
     }
 
     private static async IAsyncEnumerable<byte[]> Filter(IAsyncEnumerable<byte[]> source,
-        string filters, long frames, [EnumeratorCancellation] CancellationToken token)
+        string filters, long frames, [EnumeratorCancellation] CancellationToken token,
+        bool complex = false, int inputChannels = 2)
     {
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
         var info = new ProcessStartInfo(FfmpegMediaService.FindTool("ffmpeg"))
@@ -317,12 +462,32 @@ internal static class Vst3RealtimePreview
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
         };
         foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-threads", "1", "-filter_threads", "1",
-            "-f", "f32le", "-ar", "48000", "-ac", "2", "-i", "pipe:0",
-            "-af", filters + ",aresample=48000,apad=whole_len=" + frames +
-                ",atrim=end_sample=" + frames + ",asetpts=PTS-STARTPTS",
-            "-f", "f32le", "-acodec", "pcm_f32le", "-ar", "48000", "-ac", "2", "pipe:1" })
+            "-threads", "1", "-filter_threads", "1", "-filter_complex_threads", "1",
+            "-f", "f32le", "-ar", "48000", "-ac", inputChannels.ToString() })
             info.ArgumentList.Add(arg);
+        if (inputChannels == 4)
+        {
+            info.ArgumentList.Add("-channel_layout");
+            info.ArgumentList.Add("quad");
+        }
+        info.ArgumentList.Add("-i");
+        info.ArgumentList.Add("pipe:0");
+        var tail = "aresample=48000,apad=whole_len=" + frames +
+            ",atrim=end_sample=" + frames + ",asetpts=PTS-STARTPTS";
+        if (complex)
+        {
+            info.ArgumentList.Add("-filter_complex");
+            info.ArgumentList.Add(filters + ";[aout]" + tail + "[vstout]");
+            info.ArgumentList.Add("-map");
+            info.ArgumentList.Add("[vstout]");
+        }
+        else
+        {
+            info.ArgumentList.Add("-af");
+            info.ArgumentList.Add(filters + "," + tail);
+        }
+        foreach (var arg in new[] { "-f", "f32le", "-acodec", "pcm_f32le", "-ar", "48000",
+            "-ac", "2", "pipe:1" }) info.ArgumentList.Add(arg);
         using var child = ChildProcess.Start(info, "VST3 streaming mixer filters", cancel.Token);
         // Drain and feed concurrently: both anonymous pipes are bounded and
         // neither may wait for the other to finish the entire sequence.
@@ -376,6 +541,8 @@ internal static class Vst3RealtimePreview
                 if (count == 0) break;
                 read += count;
             }
+            if (read != block.Length && upstream is not null)
+                await upstream.WaitAsync(TimeSpan.FromSeconds(3), token);
             if (upstream is { IsCompleted: true, IsCompletedSuccessfully: false }) await upstream;
             if (read != block.Length &&
                 (!allowShort || read % Bytes != 0 || frames - read / Bytes > Rate / 100))
