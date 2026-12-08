@@ -49,6 +49,7 @@ const wchar_t* __cdecl cv_gpu_error(void*) noexcept;
 void __cdecl cv_gpu_close(void*) noexcept;
 bool __cdecl cv_gpu_pool_info(void*,LUID,uint64_t*) noexcept;
 bool __cdecl cv_gpu_prepare_reuse(void*) noexcept;
+double __cdecl cv_gpu_input_wait_ms(void*) noexcept;
 }
 namespace {
 thread_local std::wstring gOpenFailure;
@@ -589,6 +590,7 @@ class Compositor {
     ComPtr<ID3D11Query> _disjoint, _timestampBegin, _timestampEnd;
     ComPtr<IDXGIAdapter3> _adapter;
     FrameMetrics _metrics;
+    double _inputWaitMs{-1};
     ComPtr<ID3D11Texture2D> _staging;
     std::vector<std::unique_ptr<Source>> _sources;
     std::array<RenderTexture, 2> _pingpong;
@@ -1115,6 +1117,7 @@ public:
         return _textureEvictions-before;
     }
     FrameMetrics Metrics() const noexcept {return _metrics;}
+    double InputWaitMs() const noexcept {return _inputWaitMs;}
     int Count() const {return static_cast<int>(_sources.size());}
     void* SharedHandle(int slot) const {
         return slot>=0 &&slot<kPoolSize?_outputs[slot].handle:nullptr;
@@ -1137,6 +1140,7 @@ public:
     int Render(const double* times,const LayerConstants* layers,
         int slot,int* convertedCount) {
         _metrics=FrameMetrics{};
+        _inputWaitMs=-1;
         SampleMemory();
         if(!times ||!layers ||slot<0 ||slot>=kPoolSize)
             throw std::runtime_error("Invalid native compositing frame request");
@@ -1153,6 +1157,7 @@ public:
             const auto decodeStart=std::chrono::steady_clock::now();
             int current=0;
             int count=0;
+            _inputWaitMs=0;
             std::array<bool,kMaxStages> active{};
             // PREPARE all inputs before submitting GPU draws. If a decoder
             // is busy we can release every keyed source immediately: no
@@ -1173,6 +1178,7 @@ public:
                 if(!_sources[i]->decoder) OpenDecoder(*_sources[i]);
                 const int decoded=cv_gpu_decode(_sources[i]->decoder,
                     times[i],0,&pts,&bits);
+                _inputWaitMs+=cv_gpu_input_wait_ms(_sources[i]->decoder);
                 if(decoded==1) {
                     ReleaseSources();
                     if(!_poolHealthy)
@@ -1313,6 +1319,9 @@ __declspec(dllexport) int __cdecl cv_composite_trim_paused(
     auto* compositor=reinterpret_cast<Compositor*>(handle);
     try {*evictions=compositor->TrimPaused();return 0;}
     catch(...) {compositor->InvalidatePool();return -1;}
+}
+__declspec(dllexport) double __cdecl cv_composite_input_wait_ms(void* handle) noexcept {
+    return handle ? reinterpret_cast<Compositor*>(handle)->InputWaitMs() : -1;
 }
 __declspec(dllexport) int __cdecl cv_composite_metrics(
     void* handle,FrameMetrics* metrics) noexcept {

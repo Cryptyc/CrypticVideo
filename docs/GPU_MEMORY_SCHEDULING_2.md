@@ -34,10 +34,8 @@ preemption/cancellation and below-normal process priority are retained.
   and no resize in an active playback generation.
 - Verify old ABI 7 DLL still opens and reports unavailable timestamp telemetry.
 
-## Remaining scope
-Preemption of running proxy jobs, broader
-texture eviction, storage/CPU bottleneck classification and Windows runtime
-validation are not delivered by this initial change. FFmpeg fallback remains
+## Validation status
+Windows runtime validation remains outstanding. FFmpeg fallback remains
 unchanged. No CI workflows or build checks were added.
 
 ## Cross-compositor decoder session pool
@@ -75,3 +73,35 @@ and reset epoch invalidation. It explicitly reports a skip if the machine's
 file identity or budget policy prevents retaining the fixture. Renderer
 Diagnostics shows live idle sessions, estimated idle cost, and cumulative
 hits/misses/returns/evictions separately from millisecond stages.
+
+## Final PR 8 additions
+
+Proxy leases have a distinct asynchronous preemption token. Foreground
+export, explicit offline work, sustained scrubbing, native playback and
+observed transport/memory pressure cancel active proxy attempts. A canceled
+attempt kills and joins FFmpeg, drains pipes, removes partial output, and
+retries the same queued job after admission; disable/clear/shutdown cancel
+the batch instead. No partial proxy is published. Restarts are from the
+beginning, not checkpointed encoder resumes.
+
+Compositor-only decoders allocate one shared BGRA output rather than three;
+standalone native video presentation and the Avalonia ring remain triple
+buffered. Scratch allocation is lazy (0/1/2 targets for 0/1/2+ layers) and
+the final HLSL pass targets the shared output directly. Fence-complete idle
+resources expire after 120 frames (30 for sources under pressure); staging
+expires after 10 seconds or pressure. After a 10-second paused idle period,
+a serialized worker trims sources and transient textures but preserves all
+imported output handles and the displayed frame. Sources reopen on demand.
+Pool byte estimate now uses actual decoder output count.
+
+Native demux/read/seek elapsed times are separate from GPU timestamps.
+Demand-driven Windows PDH host CPU, total physical-disk busy and average
+transfer latency samples are collected off UI/render threads, no more than
+once per two seconds and expire after five seconds. The classifier reports
+GPU memory, GPU execution, suspected CPU or storage contention, input wait,
+mixed/unknown or healthy. Host counters are correlations, not per-file
+causal measurements; unavailable or conflicting evidence is not fabricated.
+Existing adaptive quality and audio master clock policies remain in force.
+Diagnostics shows the current diagnosis, host evidence and proxy preemption
+count. Windows build, smoke execution, hardware parity and performance
+measurements remain unverified.

@@ -1369,6 +1369,29 @@ Check("proxy preemption retains admission until cleanup and prioritizes explicit
     Expect(next.Preemption.IsCancellationRequested, "sustained interactive demand did not preempt");
 });
 
+Check("preview bottleneck classifier distinguishes evidence and unknowns", () =>
+{
+    var cpu = new HostLoad(95, 10, 1, 0);
+    var disk = new HostLoad(20, 95, 30, 0);
+    var mixed = new HostLoad(95, 95, 30, 0);
+    Expect(PreviewBottleneckPolicy.Classify(60, 33, 40, 0, false, cpu)
+        == PreviewBottleneck.GpuExecution, "measured GPU pressure was misclassified");
+    Expect(PreviewBottleneckPolicy.Classify(60, 33, 5, 0, false, cpu)
+        == PreviewBottleneck.Cpu, "CPU contention missed");
+    Expect(PreviewBottleneckPolicy.Classify(60, 33, 5, 30, false, disk)
+        == PreviewBottleneck.Storage, "corroborated storage contention missed");
+    Expect(PreviewBottleneckPolicy.Classify(60, 33, 5, 30, false, HostLoad.Unknown)
+        == PreviewBottleneck.InputWait, "unverified demux wait called disk contention");
+    Expect(PreviewBottleneckPolicy.Classify(60, 33, 5, 30, false, mixed)
+        == PreviewBottleneck.DecodeOrScheduling, "mixed host pressure falsely attributed");
+    Expect(PreviewBottleneckPolicy.Classify(10, 33, 5, 0, true, cpu)
+        == PreviewBottleneck.GpuMemory, "memory pressure masked by healthy frame");
+    Expect(PreviewBottleneckPolicy.Classify(10, 33, 5, 0, false, disk)
+        == PreviewBottleneck.Healthy, "healthy playback falsely throttled");
+    Expect(PreviewBottleneckPolicy.Classify(double.NaN, 33, null, null, false, HostLoad.Unknown)
+        == PreviewBottleneck.Unknown, "missing evidence fabricated a diagnosis");
+});
+
 Check("paired predictive cache trace benchmark stays bounded and reports regressions", () =>
 {
     var report = CrypticVideo.Tests.PreviewPredictionBenchmark.Run();

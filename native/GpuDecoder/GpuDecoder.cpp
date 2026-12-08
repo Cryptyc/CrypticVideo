@@ -25,6 +25,7 @@
 #include <array>
 #include <cerrno>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <cstdint>
 #include <filesystem>
@@ -227,6 +228,7 @@ struct Decoder {
     double lastDecodedTime{-1.0};
     bool reachedEof{false};
     bool forceSeek{false};
+    double inputWaitMs{};
     bool hwFormatChosen{false};
     std::wstring error;
     int width{}, height{};
@@ -615,6 +617,7 @@ struct Decoder {
     // negative = fatal error, returned with cv_gpu_error() for software fallback.
     int DecodeAt(double seconds, unsigned int slot,
         double* actualSeconds, int* bits) {
+        inputWaitMs=0;
         if (!std::isfinite(seconds) || seconds < 0 || slot >= outputCount)
             Fail("Invalid native hardware decode request.");
         if (forceSeek || (lastDecodedTime < 0 && seconds > 0.05) ||
@@ -628,8 +631,12 @@ struct Decoder {
                 ? stream->start_time : 0;
             const int64_t timestamp = origin + static_cast<int64_t>(
                 seconds * base.den / base.num);
-            CheckAv(api.av_seek_frame(input, streamIndex, timestamp,
-                AVSEEK_FLAG_BACKWARD), "av_seek_frame(D3D11VA)");
+            const auto seekStart=std::chrono::steady_clock::now();
+            const int seekResult=api.av_seek_frame(input,streamIndex,timestamp,
+                AVSEEK_FLAG_BACKWARD);
+            inputWaitMs+=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-seekStart).count();
+            CheckAv(seekResult,"av_seek_frame(D3D11VA)");
             api.avcodec_flush_buffers(codec);
             reachedEof = false;
             forceSeek = false;
@@ -661,7 +668,10 @@ struct Decoder {
                 CheckAv(decoded, "avcodec_receive_frame");
             if (decoded == AVERROR_EOF) return 1;
             if (reachedEof) return 1;
+            const auto readStart=std::chrono::steady_clock::now();
             const int read = api.av_read_frame(input, packet);
+            inputWaitMs+=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-readStart).count();
             if (read < 0) {
                 reachedEof = true;
                 api.avcodec_send_packet(codec, nullptr); // drain delayed frames
@@ -751,6 +761,9 @@ __declspec(dllexport) int __cdecl cv_gpu_surface_count(void* decoder) noexcept {
 // ownership remain unchanged; standalone presentation never enters the pool.
 bool __cdecl cv_gpu_pool_info(void* handle,LUID adapter,uint64_t* estimate) noexcept {
     return handle && reinterpret_cast<Decoder*>(handle)->PoolInfo(adapter,estimate);
+}
+double __cdecl cv_gpu_input_wait_ms(void* handle) noexcept {
+    return handle ? reinterpret_cast<Decoder*>(handle)->inputWaitMs : 0;
 }
 bool __cdecl cv_gpu_prepare_reuse(void* handle) noexcept {
     return handle && reinterpret_cast<Decoder*>(handle)->PrepareReuse();

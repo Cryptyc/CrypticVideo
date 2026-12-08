@@ -42,6 +42,9 @@ internal sealed class NativeGpuCompositor : IDisposable
         _handle == IntPtr.Zero ? FrameMetrics.Unavailable :
             _api.Metrics(_handle);
 
+    internal double? ReadInputWaitMs() =>
+        _handle == IntPtr.Zero ? null : _api.InputWaitMs(_handle);
+
     private NativeGpuCompositor(IntPtr handle, Api api)
     {
         _handle = handle;
@@ -222,6 +225,9 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly ErrorDelegate _error;
         private readonly CloseDelegate _close;
         private readonly MetricsDelegate? _metrics;
+        private readonly InputWaitDelegate? _inputWait;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate double InputWaitDelegate(IntPtr handle);
         private readonly TrimPoolDelegate? _trimPool;
         private readonly TrimPausedDelegate? _trimPaused;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -287,6 +293,8 @@ internal sealed class NativeGpuCompositor : IDisposable
             _close = Get<CloseDelegate>("cv_composite_close");
             if (NativeLibrary.TryGetExport(dll, "cv_composite_metrics", out var metrics))
                 _metrics = Marshal.GetDelegateForFunctionPointer<MetricsDelegate>(metrics);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_input_wait_ms", out var inputWait))
+                _inputWait = Marshal.GetDelegateForFunctionPointer<InputWaitDelegate>(inputWait);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_trim_paused", out var paused))
                 _trimPaused = Marshal.GetDelegateForFunctionPointer<TrimPausedDelegate>(paused);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_enable_decoder_pool", out var enable) &&
@@ -323,6 +331,11 @@ internal sealed class NativeGpuCompositor : IDisposable
         public static void ClearLoadedPool()
         {
             if (Loader.IsValueCreated) Loader.Value.TrimPool(clear: true);
+        }
+        public double? InputWaitMs(IntPtr handle)
+        {
+            var value = _inputWait?.Invoke(handle);
+            return value is { } ms && double.IsFinite(ms) && ms >= 0 ? ms : null;
         }
         public void TrimPool(bool clear) => _trimPool?.Invoke(clear ? 1 : 0);
         public ulong TrimPaused(IntPtr handle)

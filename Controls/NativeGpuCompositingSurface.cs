@@ -576,7 +576,8 @@ internal sealed class NativeGpuCompositingSurface : Control
             {
                 var status = renderer.Render(times, parameters, slot,
                     out var activeLayers);
-                return (status, activeLayers, metrics: renderer.ReadMetrics());
+                return (status, activeLayers, metrics: renderer.ReadMetrics(),
+                    inputWait: renderer.ReadInputWaitMs());
             });
             if (generation != _generation || !_ready) return;
             var currentPlan = planEpoch == _planEpoch;
@@ -597,6 +598,17 @@ internal sealed class NativeGpuCompositingSurface : Control
                     _gpuWorkload.ObserveFrame(wallMs,
                         metrics.HasGpuTiming ? metrics.GpuMs : null,
                         _monitorSettings.FrameRate.Value);
+                PreviewHostCounters.Request();
+                var cause = PreviewBottleneckPolicy.Classify(wallMs,
+                    1000d / _monitorSettings.FrameRate.Value,
+                    metrics.HasGpuTiming ? metrics.GpuMs : null,
+                    result.inputWait, GpuMemoryPressured, PreviewHostCounters.Current,
+                    result.status == NativeGpuCompositor.FrameStatus.Busy);
+                PreviewHostCounters.Publish(cause);
+                if (cause is PreviewBottleneck.Cpu or PreviewBottleneck.Storage)
+                    GpuWorkloadAdmission.Shared.ObserveInteractive(false);
+                if (result.inputWait is { } inputWait)
+                    RendererProfiler.Observe("Native demux and seek wall ms", inputWait);
                 if (metrics.HasGpuTiming)
                     RendererProfiler.Observe("Native D3D11 timestamp execution ms", metrics.GpuMs);
                 if (double.IsFinite(metrics.DecodeMs) && metrics.DecodeMs >= 0)

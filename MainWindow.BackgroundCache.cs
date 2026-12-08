@@ -109,6 +109,16 @@ public partial class MainWindow
         // a new all-time maximum masked consecutive 115/120 ms slow ticks.
         var throttle = _cachePlaybackPressure.Observe(
             presented, dropped, sample.MaximumLatenessMs);
+        if (_playingRequested)
+        {
+            PreviewHostCounters.Request();
+            if (!_activeGpuFirstPlayback)
+                PreviewHostCounters.Publish(PreviewBottleneckPolicy.Classify(
+                    throttle ? double.NaN : 0,
+                    1000d / _project.SequenceSettings.FrameRate.Value,
+                    null, null, false, PreviewHostCounters.Current,
+                    transportSlow: throttle));
+        }
         var gpuMemory = _gpuCompositeSurface?.GpuMemoryPressured == true;
         throttle |= gpuMemory;
         if (throttle && _playingRequested)

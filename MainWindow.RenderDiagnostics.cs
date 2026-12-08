@@ -275,6 +275,8 @@ public partial class MainWindow
                 "GPU kernel execution time: " + sample.GpuKernelTime,
                 "GPU counters: " + sample.GpuCoverage,
                 "Native decoder pool: " + NativeGpuCompositor.DecoderPoolDiagnostics,
+                "Preview bottleneck: " + PreviewHostCounters.Description,
+                $"Proxy preemptions (session): {GpuWorkloadAdmission.Shared.ProxyPreemptions}",
                 "",
                 "STAGE                           total    p50 ms   p95 ms   p99 ms",
                 "---------------------------------------------------------------"
@@ -291,6 +293,7 @@ public partial class MainWindow
         updates.Tick += async (_, _) =>
         {
             if (_rendererDiagnosticsWindow != window) return;
+            PreviewHostCounters.Request();
             lastSnapshot = RendererProfiler.Capture(lastGpu?.EngineActivity,
                 lastGpu?.DedicatedBytes,
                 lastGpu?.Coverage ?? "Sampling Windows GPU counters…");
