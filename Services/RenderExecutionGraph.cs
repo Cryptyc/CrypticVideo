@@ -57,9 +57,21 @@ internal sealed record RenderOutputOperation(
     VideoColourSpace ColourSpace, bool IsNested, bool PadAudio)
     : RenderOperation;
 
+/// <summary>Sequence-local execution parameters used even by operations
+/// whose payload consists only of a clip or a track. In particular FFmpeg
+/// uses the owning sequence's rational FPS and absolute automation origin.</summary>
+internal sealed record RenderNodeContext(SequenceSettings Settings,
+    double DurationSeconds, double AudioAutomationStart,
+    ColourManagementSettings? ColourSettings)
+{
+    public static RenderNodeContext From(RenderSequence sequence) =>
+        new(sequence.Settings, sequence.DurationSeconds,
+            sequence.AudioAutomationStart, sequence.ColourSettings);
+}
+
 internal sealed record RenderGraphNode(string Id, RenderStage Stage,
     RenderStreamFormat Format, IReadOnlyList<string> Inputs,
-    RenderOperation Operation);
+    RenderOperation Operation, RenderNodeContext? Context = null);
 
 /// <summary>Immutable plan plus original immutable snapshot for compatibility
 /// adapters. SourceInputs follow the exact FFmpeg numeric-input ordering,
@@ -248,6 +260,7 @@ internal static class RenderExecutionGraphBuilder
             new(ReferenceEqualityComparer.Instance);
         private int _nextSlot;
         private readonly RenderExecutionGraph? _previous;
+        private RenderNodeContext? _context;
         private readonly Dictionary<string, RenderGraphNode> _priorNodes;
         private readonly Dictionary<RenderSequence, string[]> _keys = new(ReferenceEqualityComparer.Instance);
 
@@ -315,10 +328,10 @@ internal static class RenderExecutionGraphBuilder
                 throw new InvalidOperationException(
                     "Render graph exceeded its bounded node limit.");
             var node = _priorNodes.TryGetValue(id, out var old) &&
-                old.Stage == stage && old.Format == format &&
+                old.Stage == stage && old.Format == format && old.Context == _context &&
                 old.Inputs.SequenceEqual(inputs) && RenderGraphDelta.SamePayload(old.Operation, operation)
                 ? old : new RenderGraphNode(id, stage, format,
-                    Array.AsReadOnly(inputs), operation);
+                    Array.AsReadOnly(inputs), operation, _context);
             _nodes.Add(node);
             return node;
         }
@@ -356,6 +369,9 @@ internal static class RenderExecutionGraphBuilder
                             prefix + Keys(sequence)[i] + "/", neededVideo, neededAudio, depth + 1);
                 }
 
+                // Children have already emitted all their nodes. Rebind the
+                // local context before emitting any parent operations.
+                _context = RenderNodeContext.From(sequence);
                 string? videoOut = null;
                 if (videoEnabled)
                 {

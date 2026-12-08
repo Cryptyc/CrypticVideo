@@ -14,8 +14,20 @@ internal static class GpuLivePlanCompatibility
             current.PreparedByFfmpeg || next.PreparedByFfmpeg ||
             current.Layers.Count != next.Layers.Count ||
             current.SourcePaths.Count != next.SourcePaths.Count ||
-            current.VideoOutputNode != next.VideoOutputNode)
+            current.VideoOutputNode != next.VideoOutputNode ||
+            current.Graph.Request != next.Graph.Request ||
+            RenderNodeContext.From(current.Graph.Snapshot) != RenderNodeContext.From(next.Graph.Snapshot))
             return false;
+
+        // Timing reuse requires an unambiguous captured identity in both
+        // snapshots, not merely a nonempty string on a layer.
+        static HashSet<string> UniqueIds(RenderSequence sequence) => sequence.Clips
+            .Where(c => !string.IsNullOrEmpty(c.ClipId))
+            .GroupBy(c => c.ClipId, StringComparer.Ordinal)
+            .Where(g => g.Count() == 1).Select(g => g.Key)
+            .ToHashSet(StringComparer.Ordinal);
+        var currentIds = UniqueIds(current.Graph.Snapshot);
+        var nextIds = UniqueIds(next.Graph.Snapshot);
 
         for (var index = 0; index < current.Layers.Count; index++)
         {
@@ -35,7 +47,7 @@ internal static class GpuLivePlanCompatibility
                     StringComparison.OrdinalIgnoreCase) ||
                 left.ClipId != right.ClipId ||
                 left.SourceGeneration != right.SourceGeneration ||
-                (string.IsNullOrEmpty(left.ClipId) && (left.TrackIndex != right.TrackIndex ||
+                ((!currentIds.Contains(left.ClipId) || !nextIds.Contains(right.ClipId)) && (left.TrackIndex != right.TrackIndex ||
                     left.Start != right.Start || left.Duration != right.Duration ||
                     left.SourceIn != right.SourceIn)) ||
                 left.IsStillImage != right.IsStillImage ||

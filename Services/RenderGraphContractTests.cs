@@ -99,6 +99,46 @@ internal static class RenderGraphContractTests
             { Effects = new ClipEffects(AdjustmentStrength: .5) }), request, adjusted);
         Require(adjustedNext.Delta.DirtyNodes.Any(id => adjustedNext.Find(id).Stage == RenderStage.VideoAdjustment),
             "changed adjustment was not invalidated");
+        // The clip may be byte-for-byte unchanged while its owning timebase
+        // changes. Its time-remap, placement and effects still require new
+        // execution context rather than reusing old instruction identities.
+        var rateChanged = RenderExecutionGraphBuilder.Build(Sequence(a, b) with
+            { Settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps25 } },
+            request, first);
+        Require(rateChanged.Delta.DirtyNodes.Count == rateChanged.Nodes.Count &&
+            rateChanged.Delta.ReusedNodes == 0, "timebase change reused outdated node context");
+        var childRateChanged = RenderExecutionGraphBuilder.Build(Sequence(nested with
+        {
+            NestedSequence = Sequence(b) with
+                { Settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps25 } }
+        }), request, nestedFirst);
+        var childSource = nestedFirst.Nodes.Single(n => n.Operation is RenderSourceOperation s &&
+            s.Clip.ClipId == "b");
+        Require(childRateChanged.Delta.DirtyNodes.Contains(childSource.Id) &&
+            childRateChanged.Delta.DirtyNodes.Contains(childRateChanged.VideoOutput!),
+            "child timebase change did not invalidate its source and parent output");
+        var sound = Clip("sound", 3, true, true) with { ClipId = "sound", SourceGeneration = "old" };
+        var audio = Sequence(sound);
+        var audioRequest = RenderGraphRequest.From(Settings(), false, true, true);
+        var audioFirst = RenderExecutionGraphBuilder.Build(audio, audioRequest);
+        var shiftedAutomation = RenderExecutionGraphBuilder.Build(audio with
+            { AudioAutomationStart = 2 }, audioRequest, audioFirst);
+        Require(shiftedAutomation.Delta.DirtyNodes.Count == shiftedAutomation.Nodes.Count,
+            "absolute audio automation origin reused outdated track context");
+        Require(PlaybackAudioIdentity.Of(audio) != PlaybackAudioIdentity.Of(Sequence(sound with
+            { SourceGeneration = "new" })), "same-path recording replacement reused audio identity");
+        var duplicate = adjustment with { TrackIndex = 0 };
+        var duplicateSequence = Sequence(adjustment, duplicate);
+        var duplicatePlan = GpuCompositePlan.Build(duplicateSequence, Array.Empty<MediaAsset>());
+        var duplicateMoved = GpuCompositePlan.Build(Sequence(adjustment,
+            duplicate with { Start = 1, Duration = 5 }), Array.Empty<MediaAsset>());
+        Require(!GpuLivePlanCompatibility.CanSwap(duplicatePlan, duplicateMoved),
+            "ambiguous clip identity allowed a timing swap");
+        var contextChanged = GpuCompositePlan.Build(duplicateSequence with
+            { Settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps25 } },
+            Array.Empty<MediaAsset>());
+        Require(!GpuLivePlanCompatibility.CanSwap(duplicatePlan, contextChanged),
+            "GPU timing context changed without reinitialization");
         _cases++;
     }
 

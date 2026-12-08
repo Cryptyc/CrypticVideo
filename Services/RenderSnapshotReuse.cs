@@ -92,7 +92,8 @@ internal sealed record RenderGraphDelta(
     };
 
     private static bool SameLocal(RenderGraphNode a, RenderGraphNode b) =>
-        a.Stage == b.Stage && a.Format == b.Format && a.Inputs.SequenceEqual(b.Inputs) &&
+        a.Stage == b.Stage && a.Format == b.Format && a.Context == b.Context &&
+        a.Inputs.SequenceEqual(b.Inputs) &&
         (SamePayload(a.Operation, b.Operation) ||
             ((a.Stage is RenderStage.VideoCanvas or RenderStage.AudioSilence) &&
                 a.Operation is RenderSequenceOperation x && b.Operation is RenderSequenceOperation y &&

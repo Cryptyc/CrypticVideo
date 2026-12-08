@@ -31,3 +31,17 @@ adjustment edits, undo/redo, proxy switches and unsupported effects. Run typed
 graph contract checks from diagnostics and PlaybackEffectsChecks. Windows native
 pixel parity and timing benchmarks are required before claiming speedup.
 No CI workflow or build automation added.
+
+
+## Review hardening
+
+Node identity now includes owning-sequence execution context (rational frame
+rate/canvas, duration, absolute audio automation origin and colour settings).
+A nested instance's context is assigned independently of its parent. Changes
+invalidate dependent nodes even when the clip payload itself is unchanged.
+Native timing swaps require unique identities in both snapshots and unchanged
+request/sequence context. Paused live updates that cannot admit a current
+still fall back to software refresh. The playback audio identity includes the
+recording generation, so matching paths and filter strings alone cannot retain
+an outdated audio stream. Contract checks cover these cases. No build or runtime
+checks were executed.
