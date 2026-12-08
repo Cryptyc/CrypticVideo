@@ -73,6 +73,22 @@ public partial class MainWindow
             (StackEffectRules.IsAudio(k) ? asset.HasAudio : asset.HasVideo)).ToArray();
         var kind = new ComboBox { ItemsSource = kinds, SelectedIndex = kinds.Length > 0 ? 0 : -1 };
         var amount = new TextBox { Watermark = "Effect amount" };
+        var parameterFields = new[] { new TextBox(), new TextBox() };
+        var parameterLabels = new[] { new TextBlock(), new TextBlock() };
+        void SetParameters(StackEffectKind selected, StackEffect? instance = null)
+        {
+            for (var i = 0; i < parameterFields.Length; i++)
+            {
+                var slot = i + 1;
+                var range = StackEffectRules.Parameter(selected, slot);
+                parameterFields[i].IsVisible = parameterLabels[i].IsVisible = range.HasValue;
+                if (range is not { } p) continue;
+                parameterLabels[i].Text = p.Label;
+                parameterFields[i].Watermark = $"{p.Min:0.###} to {p.Max:0.###} {p.Unit}";
+                parameterFields[i].Text = (instance is null ? p.Default :
+                    StackEffectRules.ParameterValue(instance, slot)).ToString("R", CultureInfo.InvariantCulture);
+            }
+        }
         var effectEnabled = new CheckBox { Content = "Enabled", IsChecked = true };
         var list = new ListBox { Height = 110 };
         void RefreshEffects(int index = -1)
@@ -88,6 +104,7 @@ public partial class MainWindow
             var range = StackEffectRules.Range(k);
             amount.Watermark = $"{range.Min:0.###} to {range.Max:0.###} {range.Unit}";
             amount.Text = range.Default.ToString("R", CultureInfo.InvariantCulture);
+            SetParameters(k);
         };
         list.SelectionChanged += (_, _) =>
         {
@@ -96,17 +113,29 @@ public partial class MainWindow
             kind.SelectedItem = e.Kind;
             amount.Text = e.Amount.ToString("R", CultureInfo.InvariantCulture);
             effectEnabled.IsChecked = e.Enabled;
+            SetParameters(e.Kind, e);
         };
         if (kind.SelectedItem is StackEffectKind initial)
         {
             var range = StackEffectRules.Range(initial);
             amount.Text = range.Default.ToString("R", CultureInfo.InvariantCulture);
             amount.Watermark = $"{range.Min:0.###} to {range.Max:0.###} {range.Unit}";
+            SetParameters(initial);
+        }
+        else
+        {
+            foreach (var field in parameterFields) field.IsVisible = false;
+            foreach (var label in parameterLabels) label.IsVisible = false;
         }
         RefreshEffects();
         content.Children.Add(list);
         content.Children.Add(kind);
         content.Children.Add(amount);
+        for (var i = 0; i < parameterFields.Length; i++)
+        {
+            content.Children.Add(parameterLabels[i]);
+            content.Children.Add(parameterFields[i]);
+        }
         content.Children.Add(effectEnabled);
         var fxActions = new WrapPanel { Orientation = Orientation.Horizontal };
         void FxButton(string label, Action action)
@@ -122,11 +151,11 @@ public partial class MainWindow
                 (update && (index < 0 || index >= effects.Count))) return;
             var e = new StackEffect(update ? effects[index].Id : Guid.NewGuid().ToString("N"),
                 k, Read(amount), effectEnabled.IsChecked == true,
-                Parameter1: update && effects[index].Kind == k ? effects[index].Parameter1 : null,
-                Parameter2: update && effects[index].Kind == k ? effects[index].Parameter2 : null);
+                Parameter1: StackEffectRules.Parameter(k, 1) is null ? null : Read(parameterFields[0]),
+                Parameter2: StackEffectRules.Parameter(k, 2) is null ? null : Read(parameterFields[1]));
             if (!StackEffectRules.IsValid(e, StackEffectRules.IsAudio(k)) ||
                 (!update && effects.Count >= StackEffectRules.MaxPerClip))
-            { feedback.Text = "Invalid amount or effect limit reached."; return; }
+            { feedback.Text = "Invalid effect parameters or effect limit reached."; return; }
             if (update) effects[index] = e;
             else { effects.Add(e); index = effects.Count - 1; }
             RefreshEffects(index);
