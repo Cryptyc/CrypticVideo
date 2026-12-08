@@ -25,24 +25,30 @@ internal static class TemporalVideoHistory
             clip.TrackIndex < 0 || clip.TrackIndex >= tracks.Count ||
             tracks[clip.TrackIndex].Visible);
 
-    private static bool NeedsClock(RenderSequence sequence) =>
-        sequence.Clips.Any(c => Visible(sequence, c) &&
+    private static bool NeedsClock(RenderSequence sequence, int depth = 0)
+    {
+        if (depth > 32)
+            throw new InvalidOperationException("Nested temporal render graph exceeds its depth limit.");
+        return sequence.Clips.Any(c => Visible(sequence, c) &&
             ((c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled &&
                 (StackEffectRules.IsTemporal(e.Kind) ||
                  e.Kind == StackEffectKind.AnimatedFilmGrain)) == true ||
-             c.NestedSequence is { } nested && NeedsClock(nested)));
+             c.NestedSequence is { } nested && NeedsClock(nested, depth + 1)));
+    }
 
     // A temporal adjustment consumes earlier frames of the underlying
     // composite, including media with no local effects. Mark all ordinary
     // video leaves consistently in both export and preview; do not alter
     // projects without clock-dependent effects.
-    internal static RenderSequence PrepareClock(RenderSequence sequence, bool inherited = false)
+    internal static RenderSequence PrepareClock(RenderSequence sequence, bool inherited = false, int depth = 0)
     {
+        if (depth > 32)
+            throw new InvalidOperationException("Nested temporal render graph exceeds its depth limit.");
         if (!inherited && !NeedsClock(sequence)) return sequence;
         var changed = false;
         var clips = sequence.Clips.Select(c =>
         {
-            var nested = c.NestedSequence is { } child ? PrepareClock(child, true) : null;
+            var nested = c.NestedSequence is { } child ? PrepareClock(child, true, depth + 1) : null;
             var stable = c.StableVideoClock || (!c.IsAudio && !c.IsStillImage &&
                 !c.IsAdjustmentLayer && nested is null && !c.TimeRemap.Enabled);
             if (ReferenceEquals(nested, c.NestedSequence) && stable == c.StableVideoClock) return c;
