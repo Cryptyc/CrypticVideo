@@ -603,7 +603,8 @@ internal sealed class NativeGpuCompositingSurface : Control
                     1000d / _monitorSettings.FrameRate.Value,
                     metrics.HasGpuTiming ? metrics.GpuMs : null,
                     result.inputWait, GpuMemoryPressured, PreviewHostCounters.Current,
-                    result.status == NativeGpuCompositor.FrameStatus.Busy);
+                    result.status == NativeGpuCompositor.FrameStatus.Busy,
+                    nativeFrame: true);
                 PreviewHostCounters.Publish(cause);
                 if (cause is PreviewBottleneck.Cpu or PreviewBottleneck.Storage)
                     GpuWorkloadAdmission.Shared.ObserveInteractive(false);

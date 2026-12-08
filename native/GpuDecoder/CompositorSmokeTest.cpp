@@ -164,7 +164,13 @@ static bool TestDecoderPool(const wchar_t* path) {
     if(cv_composite_decoder_pool_stats(&before)!=0) return false;
     if(before.idle==0) {
         std::puts("Decoder pool reuse SKIPPED: identity, DXGI budget or cost policy disallows retention.");
-        return true;
+        if(cv_composite_open(paths,1,960,540,&handles.cold)!=0 ||
+            !capture(handles.cold,.04,rewound) || expected!=rewound) return false;
+        auto shared=cv_composite_shared_handle(handles.cold,0);
+        uint64_t evictions=0;
+        return cv_composite_trim_paused(handles.cold,&evictions)==0 &&
+            evictions>=2 && cv_composite_shared_handle(handles.cold,0)==shared &&
+            capture(handles.cold,.04,rewound) && expected==rewound;
     }
     if(before.idle!=1 || before.estimatedBytes>1024ull*1024*1024)
         return false;

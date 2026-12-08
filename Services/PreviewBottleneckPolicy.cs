@@ -27,7 +27,7 @@ internal static class PreviewBottleneckPolicy
 
     internal static PreviewBottleneck Classify(double wallMs, double frameBudgetMs,
         double? gpuMs, double? inputWaitMs, bool memoryPressure, HostLoad host,
-        bool transportSlow = false)
+        bool transportSlow = false, bool nativeFrame = false)
     {
         if (memoryPressure) return PreviewBottleneck.GpuMemory;
         if (!double.IsFinite(frameBudgetMs) || frameBudgetMs <= 0)
@@ -44,7 +44,7 @@ internal static class PreviewBottleneckPolicy
         bool cpuPressure = AtLeast(host.CpuPercent, 85);
         // Software transport pressure has no per-source demux measurement;
         // its CPU/disk diagnoses are explicitly correlations only.
-        if (diskPressure && (nativeInputEvidence || transportSlow && inputWaitMs is null)
+        if (diskPressure && (nativeInputEvidence || transportSlow && !nativeFrame && inputWaitMs is null)
             && !cpuPressure) return PreviewBottleneck.Storage;
         if (cpuPressure && !diskPressure && !nativeInputEvidence)
             return PreviewBottleneck.Cpu;

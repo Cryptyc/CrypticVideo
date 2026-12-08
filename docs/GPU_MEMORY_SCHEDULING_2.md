@@ -1,6 +1,6 @@
-# GPU Memory Management and Scheduling 2.0 — initial implementation
+# GPU Memory Management and Scheduling 2.0
 
-Native D3D11 timestamps bracket compositor clear, shader passes and output copy,
+Native D3D11 timestamps bracket compositor clear and shader passes,
 after source preparation. The existing fence is reused; telemetry never waits
 on a second fence. Disjoint or unavailable timestamps are unknown. Old ABI 7
 DLLs remain supported, with an explicitly identified wall-time fallback.
@@ -9,12 +9,11 @@ Decoder preparation is elapsed wall time, not decoder hardware execution.
 DXGI adapter-local process memory usage/budget is sampled on the compositor
 worker. 90%/75% pressure hysteresis (3/8 playback samples) contributes to
 adaptive preview sizing at existing safe quality boundaries and background
-cache throttling. Under native pressure, idle PNG and decoder GPU resources (120 frames)
-and diagnostic staging are reclaimed; layers reload on demand. Decoder
+cache throttling. Idle PNG and decoder GPU resources, scratch and staging
+are reclaimed by the policy below; layers reload on demand. Decoder
 sessions remain exclusive to their compositor layer. Shared keyed textures
-are never evicted while acquired; the Avalonia output pool is not evictable. The two fixed compiled shader bytecodes are process cached. Existing
-ping-pong and triple-buffer targets remain allocated for the compositor
-lifetime; parity capture can reuse one staging target until pressure.
+are never evicted while acquired; the Avalonia output ring is not evictable.
+The two fixed shader bytecodes are process cached.
 
 ## Work admission
 
@@ -22,9 +21,10 @@ Native frame dispatch never waits for offline jobs. New offline jobs defer
 during recent native interactive demand or budget pressure; one offline
 job is admitted at a time, with explicit render-in-place/background
 deliveries ahead of proxies and speculative cache jobs. Foreground export
-bypasses the offline permit and defers subsequent offline admissions. An
-already-running offline process is not forcibly suspended; existing cache
-preemption/cancellation and below-normal process priority are retained.
+bypasses the offline permit and defers subsequent offline admissions.
+Proxy attempts are cooperatively canceled and retried; an active explicit
+delivery is not forcibly suspended. Existing cache cancellation and
+below-normal background process priority are retained.
 
 ## Validation (manual Windows)
 - Build native DLL, run existing compositor smoke test and compare parity.
@@ -33,6 +33,9 @@ preemption/cancellation and below-normal process priority are retained.
 - Apply GPU memory pressure and verify cache throttle, recovery, PNG reload,
   and no resize in an active playback generation.
 - Verify old ABI 7 DLL still opens and reports unavailable timestamp telemetry.
+- Preempt a long proxy with export and sustained scrub; verify partial cleanup, retry, and clear/disable without resurrection.
+- Exercise 0/1/2+ layers, pause trim, shader parity and stable output handles.
+- Compare CPU/storage classification under real load and missing PDH counters.
 
 ## Validation status
 Windows runtime validation remains outstanding. FFmpeg fallback remains
@@ -53,7 +56,7 @@ unchanged and simultaneous layers use independent leases.
 
 At most two idle sessions and 1 GiB of estimated idle cost are retained for
 10 seconds. The estimate is a conservative policy heuristic (24 four-byte
-reference surfaces plus three BGRA outputs), not exact allocation telemetry.
+reference surfaces plus the actual one BGRA output), not exact allocation telemetry.
 Retention additionally requires usage below 75% of the actual adapter budget
 and estimated cost <= one eighth of that budget per session. A two-second
 managed timer trims expired or pressured entries even without playback.

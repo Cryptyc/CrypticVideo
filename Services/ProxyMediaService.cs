@@ -227,7 +227,8 @@ internal sealed class ProxyMediaService : IDisposable
                                 admission.Preemption.IsCancellationRequested &&
                                 !linked.IsCancellationRequested)
                             {
-                                Notify(new ProxyUpdate(job.Name, ProxyState.Queued));
+                                if (!linked.IsCancellationRequested)
+                                    Notify(new ProxyUpdate(job.Name, ProxyState.Queued));
                                 RendererProfiler.Observe("Proxy preempted", 1);
                             }
                         }
@@ -297,9 +298,7 @@ internal sealed class ProxyMediaService : IDisposable
                 }
                 if (compatible)
                 {
-                    token.ThrowIfCancellationRequested();
-                    File.Move(staging, job.Destination, overwrite: true);
-                    Interlocked.Increment(ref _readyRevision);
+                    PublishReady(job, staging, token);
                     Notify(new ProxyUpdate(job.Name, ProxyState.Ready, 1));
                     return;
                 }
@@ -351,9 +350,7 @@ internal sealed class ProxyMediaService : IDisposable
                     StringComparison.OrdinalIgnoreCase))
                 throw new IOException("Source media changed during proxy generation.");
 
-            token.ThrowIfCancellationRequested();
-            File.Move(staging, job.Destination, overwrite: true);
-            Interlocked.Increment(ref _readyRevision);
+            PublishReady(job, staging, token);
             Notify(new ProxyUpdate(job.Name, ProxyState.Ready, 1));
         }
         finally
@@ -382,6 +379,18 @@ internal sealed class ProxyMediaService : IDisposable
                 child?.Dispose();
                 TryDelete(staging);
             }
+        }
+    }
+
+    private void PublishReady(Job job, string staging, CancellationToken token)
+    {
+        lock (_gate)
+        {
+            token.ThrowIfCancellationRequested();
+            if (_disposed || !_enabled || job.Epoch != _epoch)
+                throw new OperationCanceledException(token);
+            File.Move(staging, job.Destination, overwrite: true);
+            Interlocked.Increment(ref _readyRevision);
         }
     }
 
