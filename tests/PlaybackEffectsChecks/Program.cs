@@ -64,6 +64,16 @@ Check("audio graph handoff is sample exact and retires the old source", () =>
     b.RetireAsync().GetAwaiter().GetResult();
 });
 
+Check("persistent reference filter scripts preserve graph labels and avoid command-line limits", () =>
+{
+    var longFilter = string.Join(",", Enumerable.Repeat("volume=1", 5000));
+    var simple = Vst3RealtimePreview.StageFilterGraph(longFilter, "anull", false);
+    Expect(simple.Length > 32767 && simple.StartsWith("[0:a]") && simple.EndsWith("[vstout]"),
+        "long stage graph was truncated or lost its output label");
+    var complex = Vst3RealtimePreview.StageFilterGraph("[0:a]anull[aout]", "anull", true);
+    Expect(complex == "[0:a]anull[aout];[aout]anull[vstout]", "complex stage labels changed");
+});
+
 Check("bounded trim loop repeats PCM without gaps or resetting sample phase", () =>
 {
     var pcm = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };

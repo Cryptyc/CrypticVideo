@@ -1727,7 +1727,8 @@ public partial class MainWindow : Window
     {
         // GPU-first audio continuity is managed by TryApplyGpuLiveEdit.
         // VST3 stems remain snapshot-scoped and cannot use this fast path.
-        if (_activeGpuFirstPlayback || _activePlaybackSequence is not { } playing)
+        if (_activeGpuFirstPlayback || _professionalTrimPlaybackEnd.HasValue ||
+            !_compositePlayer.IsPlaying || _activePlaybackSequence is not { } playing)
             return false;
         try
         {
@@ -1738,6 +1739,9 @@ public partial class MainWindow : Window
             var identity = PlaybackSoundIdentity(current);
             if (string.Equals(_activePlaybackAudioIdentity, identity, StringComparison.Ordinal))
                 return true;
+            // A new picture must never be shown against the old audio
+            // during the replacement graph's 1.25–2.5 s preparation lead.
+            if (!CanRetainPictureForAudioEdit(playing, current)) return false;
             var updated = hasPlugins
                 ? _compositePlayer.TryUpdateVst3Audio(current, _activePlaybackGeneration)
                 : _compositePlayer.TryUpdateRealtimeAudio(current, _activePlaybackGeneration);
@@ -1756,6 +1760,9 @@ public partial class MainWindow : Window
         }
     }
 
+    private static bool CanRetainPictureForAudioEdit(RenderSequence previous, RenderSequence next) =>
+        PlaybackVideoIdentity.Of(previous) == PlaybackVideoIdentity.Of(next);
+
     private static string PlaybackSoundIdentity(RenderSequence sequence) =>
         Vst3AudioPreparation.HasEffects(sequence) ? Vst3RealtimePreview.Identity(sequence) :
             PlaybackAudioIdentity.Of(sequence);
@@ -1764,7 +1771,8 @@ public partial class MainWindow : Window
     /// with the current project. False when playback must restart.</summary>
     private bool TryReplacePlaybackVideo()
     {
-        if (!_playingRequested || _activePlaybackGeneration < 0) return false;
+        if (!_playingRequested || _activePlaybackGeneration < 0 ||
+            !_compositePlayer.IsPlaying || _professionalTrimPlaybackEnd.HasValue) return false;
         // Already showing this revision (a multicam cut swapped immediately
         // and its debounced refresh arrived afterwards).
         if (!_playbackVideoStale && _activePlaybackRevision == _revision) return true;

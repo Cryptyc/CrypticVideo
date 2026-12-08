@@ -32,6 +32,7 @@ public partial class MainWindow
         // replacement and is left to that established pipeline.
         (!_playingRequested ||
          (_activeGpuFirstPlayback && _activePlaybackGeneration >= 0 &&
+          _compositePlayer.IsPlaying && !_professionalTrimPlaybackEnd.HasValue &&
           _activePlaybackSequence is not null));
 
     /// <summary>
@@ -81,6 +82,7 @@ public partial class MainWindow
                 soundIdentity = PlaybackSoundIdentity(fresh);
                 if (!string.Equals(_activePlaybackAudioIdentity, soundIdentity, StringComparison.Ordinal))
                 {
+                    if (!CanRetainPictureForAudioEdit(playing, fresh)) return false;
                     var updated = hasPlugins
                         ? _compositePlayer.TryUpdateVst3Audio(fresh, _activePlaybackGeneration)
                         : _compositePlayer.TryUpdateRealtimeAudio(fresh, _activePlaybackGeneration);

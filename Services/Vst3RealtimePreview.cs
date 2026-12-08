@@ -547,20 +547,32 @@ internal static class Vst3RealtimePreview
         info.ArgumentList.Add("pipe:0");
         var tail = "aresample=48000,apad=whole_len=" + frames +
             ",atrim=end_sample=" + frames + ",asetpts=PTS-STARTPTS";
-        if (complex)
-        {
-            info.ArgumentList.Add("-filter_complex");
-            info.ArgumentList.Add(filters + ";[aout]" + tail + "[vstout]");
-            info.ArgumentList.Add("-map");
-            info.ArgumentList.Add("[vstout]");
-        }
-        else
-        {
-            info.ArgumentList.Add("-af");
-            info.ArgumentList.Add(filters + "," + tail);
-        }
+        var script = Path.Combine(Path.GetTempPath(), "crypticvideo-audio-stage-" +
+            Guid.NewGuid().ToString("N") + ".txt");
+        var graph = StageFilterGraph(filters, tail, complex);
+        info.ArgumentList.Add("-/filter_complex");
+        info.ArgumentList.Add(script);
+        info.ArgumentList.Add("-map");
+        info.ArgumentList.Add("[vstout]");
         foreach (var arg in new[] { "-f", "f32le", "-acodec", "pcm_f32le", "-ar", "48000",
             "-ac", "2", "pipe:1" }) info.ArgumentList.Add(arg);
+        try
+        {
+            await File.WriteAllTextAsync(script, graph, cancel.Token);
+            await foreach (var block in RunFilter(source, info, frames, cancel, token))
+                yield return block;
+        }
+        finally { Vst3HostClient.SafeDelete(script); }
+    }
+
+    internal static string StageFilterGraph(string filters, string tail, bool complex) =>
+        complex ? filters + ";[aout]" + tail + "[vstout]" :
+            "[0:a]" + filters + "," + tail + "[vstout]";
+
+    private static async IAsyncEnumerable<byte[]> RunFilter(IAsyncEnumerable<byte[]> source,
+        ProcessStartInfo info, long frames, CancellationTokenSource cancel,
+        [EnumeratorCancellation] CancellationToken token)
+    {
         using var child = ChildProcess.Start(info, "VST3 streaming mixer filters", cancel.Token);
         // Drain and feed concurrently: both anonymous pipes are bounded and
         // neither may wait for the other to finish the entire sequence.

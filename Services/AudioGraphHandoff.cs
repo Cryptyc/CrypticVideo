@@ -72,6 +72,7 @@ internal sealed class AudioGraphLease
                     await Vst3RealtimePreview.ProduceReferenceAsync(sequence, start, end,
                         buffers[0], primed[0], false, cancel.Token);
             }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
             catch
             {
                 cancel.Cancel();
@@ -206,6 +207,7 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
     private RenderSequence? _requested;
     private Task? _worker;
     private bool _running;
+    private bool _disposed;
     private string? _failure;
 
     public AudioGraphHandoff(AudioGraphLease initial, double origin, double end, double fps,
@@ -224,7 +226,7 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
     {
         lock (_gate)
         {
-            if (_running || _cancel.IsCancellationRequested || _switch.Active.Managed is not { } current)
+            if (_disposed || _running || _cancel.IsCancellationRequested || _switch.Active.Managed is not { } current)
                 return false;
             var next = RealtimeAudioMix.TryCreate(sequence);
             if (next is null || !current.CompatibleWith(next)) return false;
@@ -237,7 +239,7 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
     {
         lock (_gate)
         {
-            if (_running || _cancel.IsCancellationRequested || _switch.Active.Plugins is not { } current)
+            if (_disposed || _running || _cancel.IsCancellationRequested || _switch.Active.Plugins is not { } current)
                 return false;
             var next = Vst3LiveControls.TryCreate(sequence);
             if (next is null || !current.CompatibleWith(next)) return false;
@@ -255,7 +257,7 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
             return false;
         lock (_gate)
         {
-            if (_cancel.IsCancellationRequested || Failure is not null) return false;
+            if (_disposed || _cancel.IsCancellationRequested || Failure is not null) return false;
             _requested = sequence;
             if (!_running)
             {
@@ -347,9 +349,15 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        _cancel.Cancel();
         Task? work;
-        lock (_gate) { _requested = null; work = _worker; }
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _requested = null;
+            work = _worker;
+        }
+        _cancel.Cancel();
         try { if (work is not null) await work; }
         finally
         {
