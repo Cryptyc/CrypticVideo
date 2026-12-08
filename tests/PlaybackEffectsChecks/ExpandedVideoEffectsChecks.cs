@@ -144,6 +144,8 @@ internal static class ExpandedVideoEffectsChecks
             withoutHistory, 4, 1 / fps)).VideoPrerollFrames == 0,
             "unrelated historical effects warmed an unrelated window");
 
+        Require(TemporalVideoHistory.EstimateBufferBytes(scene, 1920, 1080) ==
+            1920L * 1080 * 4 * (7 + 5), "temporal buffer estimate lost stacked frames");
         var child = scene with { Clips = new[] {
             media with { Effects = new ClipEffects(EffectStack: new[] { keyed }),
                 SourceEffects = new[] { glow } } } };
@@ -155,6 +157,20 @@ internal static class ExpandedVideoEffectsChecks
             nestedGraph.Contains("[n1_expandedsource0_0original]") &&
             nestedGraph.Contains("[n0_fxLow0_0]") && nestedGraph.Contains("[n1_fxLow0_0]"),
             "nested source or animated graph labels collide");
+        var temporalChild = child with
+        {
+            Settings = child.Settings with { FrameRate = SequenceFrameRate.Fps24 }
+        };
+        var nestedTemporal = scene with { Clips = new[] {
+            nested with { NestedSequence = temporalChild, SourceIn = 1d / 30,
+                Duration = 6, Effects = new ClipEffects(EffectStack: temporal) } } };
+        var nestedWindow = TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(
+            nestedTemporal, 31d / 30, 1d / 30));
+        var parent = nestedWindow.Clips[0];
+        Require(parent.StableVideoClock && parent.SourceIn > 0 &&
+            parent.NestedSequence!.Clips[0].StableVideoClock &&
+            TimeRemapFilterBuilder.Video(parent, nestedTemporal.FrameRate).Contains("fps=30:start_time="),
+            "mixed-rate nested window lost parent sampling phase");
         Require(!StackEffectRules.CanApplyToSource(StackEffectKind.MotionTrails) &&
             !StackEffectRules.CanApplyToSource(StackEffectKind.TemporalShutterBlur) &&
             !StackEffectRules.CanApplyToSource(StackEffectKind.AnimatedFilmGrain),
