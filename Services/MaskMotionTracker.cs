@@ -133,24 +133,26 @@ internal static class MaskMotionTracker
     internal sealed record TrackingSample(double Time,double Confidence,int Visible,int Inliers,
         TrackingState State);
     internal sealed record TrackingReport(IReadOnlyList<TrackingSample> Samples,
-        double RequestedStart,double RequestedEnd,string StopReason)
+        double RequestedStart,double RequestedEnd,string StopReason,double SampleSpacing,int RequestedSamples)
     {
-        public int LostCount=>Samples.Count(s=>s.State==TrackingState.Lost);
-        public double MeanConfidence=>Samples.Count==0?0:Samples.Average(s=>s.Confidence);
+        public int MeasuredCount=>Samples.Count(s=>s.State!=TrackingState.Lost);
+        public int LostCount=>Math.Max(0,RequestedSamples-MeasuredCount);
+        public double MeanConfidence=>RequestedSamples<=0?0:Samples.Sum(s=>s.Confidence)/RequestedSamples;
         public TrackingSample? At(double time)
         {
             if(Samples.Count==0 || time<RequestedStart-1e-6 || time>RequestedEnd+1e-6)return null;
             // Unexamined tail is lost, not a held high-confidence sample.
             var min=Samples.Min(s=>s.Time);var max=Samples.Max(s=>s.Time);
-            if(time<min-1e-6 || time>max+1e-6)return new(time,0,0,0,TrackingState.Lost);
+            if(time<min-SampleSpacing*.5 || time>max+SampleSpacing*.5)
+                return new(time,0,0,0,TrackingState.Lost);
             return Samples.MinBy(s=>Math.Abs(s.Time-time));
         }
     }
     internal sealed record TrackingResult<T>(T[] Keys,TrackingReport Report);
-    private sealed class Feature(double x,double y,int index)
+    private sealed class Feature(double x,double y,int index,double? observedX=null,double? observedY=null)
     {
         internal readonly double X=x,Y=y;
-        internal double LastX=x,LastY=y;
+        internal double LastX=observedX??x,LastY=observedY??y;
         internal int LastIndex=index;
     }
 
@@ -198,7 +200,7 @@ internal static class MaskMotionTracker
         vertices=result;return true;
     }
 
-    private static TrackingResult<MaskPolygonKey> AnalyzeContour(IReadOnlyList<FramePyramid> frames,
+    internal static TrackingResult<MaskPolygonKey> AnalyzeContour(IReadOnlyList<FramePyramid> frames,
         TrackingWindow window,double playhead,ClipMask mask,bool backwards,CancellationToken token,double rasterAspect)
     {
         var outline=mask.OutlineAt(playhead);
@@ -240,7 +242,7 @@ internal static class MaskMotionTracker
         string reason="";
         TrackingResult<MaskPolygonKey> Finish() => new(result.OrderBy(k=>k.Time).ToArray(),
             new TrackingReport(samples.OrderBy(s=>s.Time).ToArray(),window.Start,
-                window.TimeAt(window.Count-1),reason));
+                window.TimeAt(window.Count-1),reason,window.TimeAt(1)-window.Start,window.Count));
         if(features.Count<minimum)
         {
             reason=$"Need {minimum} well-separated visible textured features.";
@@ -289,7 +291,10 @@ internal static class MaskMotionTracker
             }
             var centre=mask.CenterAt(time);
             var dx=centre.X-mask.CenterX;var dy=centre.Y-mask.CenterY;
-            if(!accepted || !TryTransformContour(original,fit,ratio,dx,dy,out var vertices))
+            // Do not accept a minimal accidental fit among mostly failed
+            // visible features. Off-image features are excluded from this denominator.
+            if(!accepted || inliers.Length<Math.Max(minimum,(int)Math.Ceiling(visible*.4)) ||
+                !TryTransformContour(original,fit,ratio,dx,dy,out var vertices))
             {
                 gaps++;
                 samples.Add(new(time,0,visible,0,TrackingState.Lost));
@@ -309,16 +314,47 @@ internal static class MaskMotionTracker
             }
             var rms=Math.Sqrt(inliers.Average(i=>PlanarHomography.Error(fit,matches[i])));
             var quality=Math.Clamp((double)inliers.Length/Math.Max(minimum,visible)*
-                (1-.5*Math.Min(1,rms/PlanarHomography.InlierError)),0,1);
+                (1-.5*Math.Min(1,rms/PlanarHomography.InlierError))*
+                (inliers.Length==minimum?.8:1),0,1);
             var offscreen=vertices.Any(v=>v.X+dx<0 || v.X+dx>1 || v.Y+dy<0 || v.Y+dy>1);
             var state=gaps>0?TrackingState.Reacquired:quality<.7?TrackingState.LowConfidence:
                 offscreen?TrackingState.Offscreen:TrackingState.Reliable;
             samples.Add(new(time,quality,visible,inliers.Length,state));
             result.Add(new(time,vertices,Generated:true));
             previous=last;previousIndex=lastIndex;last=fit;lastIndex=next;gaps=0;
-            // Retain the last accepted template for features that leave
-            // the frame. Reappearance must pass bidirectional matching
-            // and consensus before updating it.
+            // Re-seed newly visible parts of the same plane after a strong
+            // fit. Back-project new templates into the original coordinate
+            // system, so subsequent poses still use one consistent frame of
+            // reference. Keep old off-screen templates until their slots
+            // are needed; never replace a feature accepted in this frame.
+            if(quality>=.75 && inliers.Length>=minimum)
+            {
+                var projected=outline.Select(v=>{
+                    var q=fit.Map(v.X*ratio,v.Y);return (X:q.X/ratio,Y:q.Y);
+                }).ToArray();
+                var l=Math.Max(.07,projected.Min(v=>v.X));var r=Math.Min(.93,projected.Max(v=>v.X));
+                var t=Math.Max(.09,projected.Min(v=>v.Y));var b=Math.Min(.91,projected.Max(v=>v.Y));
+                if(l<r && t<b)
+                foreach(var fy in grid)
+                foreach(var fx in grid)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var x=l+(r-l)*fx;var y=t+(b-t)*fy;
+                    if(!IsVisibleFeature(x,y) ||
+                        !fit.TryInversePoint(x*ratio,y,out var source) ||
+                        !Inside(source.X/ratio,source.Y) ||
+                        features.Any(a=>Math.Pow((source.X/ratio-a.X)*FrameWidth,2)+
+                            Math.Pow((source.Y-a.Y)*FrameHeight,2)<576))continue;
+                    if(features.Any(a=>a.LastIndex==next &&
+                        Math.Pow((x-a.LastX)*FrameWidth,2)+Math.Pow((y-a.LastY)*FrameHeight,2)<576))continue;
+                    var stale=features.Where(a=>Math.Abs(next-a.LastIndex)>maxGap+1)
+                        .OrderByDescending(a=>Math.Abs(next-a.LastIndex)).FirstOrDefault();
+                    if(features.Count>=16 && stale is null)continue;
+                    if(!TryMatch(frames[next],frames[next],x*FrameWidth,y*FrameHeight,token,out _))continue;
+                    if(features.Count>=16)features.Remove(stale!);
+                    features.Add(new Feature(source.X/ratio,source.Y,next,x,y));
+                }
+            }
         }
         if(string.IsNullOrEmpty(reason))
             reason=frames.Count<window.Count?"Source ended before the requested window.":"Requested pass completed.";
@@ -504,7 +540,8 @@ internal static class MaskMotionTracker
         if(reason=="Requested pass completed." && frames.Count<window.Count)
             reason="Source ended before the requested window.";
         return new(points.OrderBy(p=>p.Time).ToArray(),new TrackingReport(
-            samples.OrderBy(s=>s.Time).ToArray(),window.Start,window.TimeAt(window.Count-1),reason));
+            samples.OrderBy(s=>s.Time).ToArray(),window.Start,window.TimeAt(window.Count-1),reason,
+            window.TimeAt(1)-window.Start,window.Count));
     }
 
     /// <summary>

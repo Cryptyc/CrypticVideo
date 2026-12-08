@@ -151,6 +151,129 @@ Check("planar perspective fits homography and rejects outlier or degenerate trac
         TrackingMode:MaskTrackingMode.PlanarPerspective),2),"nonpolygon planar mode accepted");
 });
 
+Check("robust similarity rejects outliers and reports surviving feature identities", () =>
+{
+    const double a=.91,b=.21,tx=.08,ty=-.04;
+    var anchors=new[]{(.1,.2),(.4,.15),(.8,.25),(.2,.7),(.5,.8),(.85,.75),(.4,.45),(.7,.5)};
+    var matches=anchors.Select(p=>(X:p.Item1,Y:p.Item2,
+        U:a*p.Item1-b*p.Item2+tx,V:b*p.Item1+a*p.Item2+ty)).ToArray();
+    matches[1]=(matches[1].X,matches[1].Y,.97,.95);
+    matches[6]=(matches[6].X,matches[6].Y,.03,.01);
+    Expect(MaskMotionTracker.TryFitSimilarity(matches,CancellationToken.None,out var fit,out var inliers),
+        "similarity consensus rejected a coherent majority");
+    Expect(inliers.SequenceEqual(new[]{0,2,3,4,5,7}),"outliers entered feature update set");
+    Near(fit.A,a,"robust similarity a");Near(fit.B,b,"robust similarity b");
+    Near(fit.Tx,tx,"robust similarity tx");Near(fit.Ty,ty,"robust similarity ty");
+    var incompatible=Enumerable.Range(0,8).Select(i=>(X:anchors[i].Item1,Y:anchors[i].Item2,
+        U:(i%3)*.34,V:(i%4)*.29)).ToArray();
+    Expect(!MaskMotionTracker.TryFitSimilarity(incompatible,out _),"unrelated motion accepted");
+});
+
+Check("normalized QR handles small off-centre planes and rejects near rank loss", () =>
+{
+    var truth=new PlanarHomography(.98,.08,.04,-.04,1.02,.03,.16,-.09);
+    var source=new[]{(.901,.892),(.909,.892),(.909,.899),(.901,.899),
+        (.904,.894),(.907,.897),(.903,.898)};
+    var matches=source.Select(p=>{
+        var q=truth.Map(p.Item1,p.Item2);return (X:p.Item1,Y:p.Item2,U:q.X,V:q.Y);
+    }).ToArray();
+    Expect(PlanarHomography.TryFit(matches,CancellationToken.None,out var fit,out var inliers) &&
+        inliers.Length==matches.Length,"small normalized plane rejected");
+    var expected=truth.Map(.905,.895);var actual=fit.Map(.905,.895);
+    Near(actual.X,expected.X,"small plane x");Near(actual.Y,expected.Y,"small plane y");
+    Expect(fit.TryInversePoint(actual.X,actual.Y,out var inverse),"inverse back-projection failed");
+    Near(inverse.X,.905,"inverse x");Near(inverse.Y,.895,"inverse y");
+    var nearLine=Enumerable.Range(0,8).Select(i=>{
+        var x=.1+i*.1;var y=.5+1e-10*(i%2);var q=truth.Map(x,y);
+        return (X:x,Y:y,U:q.X,V:q.Y);
+    }).ToArray();
+    Expect(!PlanarHomography.TryFit(nearLine,CancellationToken.None,out _),
+        "nearly rank-deficient homography accepted");
+});
+
+Check("offscreen contours survive tracking, editing, trim and serialization", () =>
+{
+    var mask=ClipMask.CreatePolygon("offscreen") with {TrackingMode=MaskTrackingMode.PlanarPerspective};
+    var original=mask.VerticesAt(0);
+    var translated=new PlanarHomography(1,0,.55*16/9,0,1,0,0,0);
+    Expect(MaskMotionTracker.TryTransformContour(original,translated,16d/9,0,0,out var moved),
+        "offscreen contour rejected");
+    Expect(moved.Any(v=>v.X>1),"offscreen vertices clamped");
+    for(var i=0;i<moved.Length;i++)Near(moved[i].X,original[i].X+.55,"offscreen displacement");
+    var tracked=mask.WithContourTracking(new[]{new MaskPolygonKey(0,original),
+        new MaskPolygonKey(1,moved)});
+    Expect(ClipMask.IsValid(tracked,1),"offscreen tracked mask invalid");
+    var trimmed=tracked.Crop(.5,1);
+    Expect(ClipMask.IsValid(trimmed,.5),"offscreen crop invalid");
+    Near(trimmed.VerticesAt(.5)[2].X,moved[2].X,"offscreen crop changed pose");
+    var edited=tracked.EditVertexAt(1,0,v=>v with {EdgeFeather=.02});
+    Expect(ClipMask.IsValid(edited,1),"manual correction rejected offscreen geometry");
+    var loaded=System.Text.Json.JsonSerializer.Deserialize<ClipMask>(
+        System.Text.Json.JsonSerializer.Serialize(edited));
+    Expect(loaded is not null && ClipMask.IsValid(loaded,1),"offscreen mask round trip failed");
+    var pin=new[]{new MaskVertex(.7,.2),new MaskVertex(1.1,.2),
+        new MaskVertex(1.1,.8),new MaskVertex(.7,.8)};
+    Expect(!ClipMask.IsPinQuad(pin),"offscreen corner pin silently admitted");
+    Expect(!MaskMotionTracker.TryTransformContour(original,
+        new PlanarHomography(1,0,10,0,1,0,0,0),16d/9,0,0,out _),"runaway contour accepted");
+    Expect(!MaskMotionTracker.TryTransformContour(original,
+        new PlanarHomography(1,0,0,0,1,0,-2,0),16d/9,0,0,out _),"projective pole accepted");
+});
+
+Check("tracking confidence includes missing tails and supports frame inspection", () =>
+{
+    var report=new MaskMotionTracker.TrackingReport(new[]{
+        new MaskMotionTracker.TrackingSample(0,1,9,9,MaskMotionTracker.TrackingState.Reliable),
+        new MaskMotionTracker.TrackingSample(.1,0,4,0,MaskMotionTracker.TrackingState.Lost),
+        new MaskMotionTracker.TrackingSample(.2,.8,5,4,MaskMotionTracker.TrackingState.Reacquired)
+    },0,.4,"Surface lost.",.1,5);
+    Expect(report.MeasuredCount==2 && report.LostCount==3,"unexamined tail not counted");
+    Near(report.MeanConfidence,.36,"pass confidence includes unmeasured samples");
+    Expect(report.At(.1)?.State==MaskMotionTracker.TrackingState.Lost &&
+        report.At(.2)?.State==MaskMotionTracker.TrackingState.Reacquired &&
+        report.At(.4)?.State==MaskMotionTracker.TrackingState.Lost &&
+        report.At(.5) is null,"confidence lookup is misleading");
+});
+
+Check("partially offscreen planar track retains visible features and recovers short gaps", () =>
+{
+    var w=MaskMotionTracker.FrameWidth;var h=MaskMotionTracker.FrameHeight;
+    // Deterministic multiscale texture, not periodic checkerboard aliases.
+    var random=new Random(833);var cells=new byte[65*37];random.NextBytes(cells);
+    var texture=new byte[w*h];
+    for(var y=0;y<h;y++)
+    for(var x=0;x<w;x++)
+    {
+        var cx=x/8;var cy=y/8;var fx=(x%8)/8d;var fy=(y%8)/8d;
+        var a=cells[cy*65+cx]*(1-fx)+cells[cy*65+cx+1]*fx;
+        var b=cells[(cy+1)*65+cx]*(1-fx)+cells[(cy+1)*65+cx+1]*fx;
+        texture[y*w+x]=(byte)(a*(1-fy)+b*fy);
+    }
+    var frames=new List<MaskMotionTracker.FramePyramid>();
+    for(var i=0;i<7;i++)
+    {
+        var pixels=new byte[w*h];
+        var shift=i*10;
+        if(i!=3)
+            for(var y=0;y<h;y++)
+                Array.Copy(texture,y*w,pixels,y*w+shift,w-shift);
+        frames.Add(new MaskMotionTracker.FramePyramid(pixels));
+    }
+    var mask=ClipMask.CreatePolygon("partial") with {TrackingMode=MaskTrackingMode.PlanarPerspective,
+        PolygonVertices=new[]{new MaskVertex(.48,.2),new MaskVertex(.94,.2),
+            new MaskVertex(.94,.8),new MaskVertex(.48,.8)}};
+    var window=new MaskMotionTracker.TrackingWindow(0,1,frames.Count,SequenceFrameRate.Fps30);
+    var tracked=MaskMotionTracker.AnalyzeContour(frames,window,0,mask,false,CancellationToken.None,16d/9);
+    Expect(tracked.Keys.Length>=5 && tracked.Keys[^1].Time>=window.TimeAt(6)-1e-8,
+        "track stopped at partial offscreen extent or short occlusion");
+    Expect(tracked.Keys[^1].Vertices.Any(v=>v.X>1),"offscreen vertices lost");
+    Expect(tracked.Report.Samples.Any(s=>s.State==MaskMotionTracker.TrackingState.Lost) &&
+        tracked.Report.Samples.Any(s=>s.State==MaskMotionTracker.TrackingState.Reacquired),
+        "lost/reacquired range not reported");
+    Expect(tracked.Keys.All(k=>Math.Abs(k.Time-window.TimeAt(3))>1e-8),
+        "occluded frame was falsely recorded as a measured key");
+});
+
 Check("mask temporal shutter samples preserve static coverage and animate motion", () =>
 {
     var mask=new ClipMask("blur",MotionBlurSeconds:.04,Track:new[] {

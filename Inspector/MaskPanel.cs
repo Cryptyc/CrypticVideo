@@ -327,6 +327,7 @@ internal sealed class MaskPanel : UserControl
         if(report is null)return;
         var summary=new TextBlock {
             Text=$"Last tracking pass · {report.MeanConfidence:P0} mean fit quality\n"+
+                $"{report.MeasuredCount}/{report.RequestedSamples} measured samples · {report.LostCount} lost/unanalysed\n"+
                 $"{report.RequestedStart:0.00}–{report.RequestedEnd:0.00}s · {report.StopReason}",
             TextWrapping=TextWrapping.Wrap,FontSize=11,Foreground=Brush.Parse("#BBD0EB") };
         _settings.Children.Add(summary);
@@ -351,7 +352,8 @@ internal sealed class MaskPanel : UserControl
         }
         var ordered=report.Samples.OrderBy(s=>s.Time).ToArray();
         if(ordered.Length>0 && report.RequestedStart<ordered[0].Time-1e-6)
-            intervals.Add((report.RequestedStart,ordered[0].Time,MaskMotionTracker.TrackingState.Lost));
+            intervals.Add((report.RequestedStart,Math.Max(report.RequestedStart,ordered[0].Time-report.SampleSpacing),
+                MaskMotionTracker.TrackingState.Lost));
         var adjacent=false;
         foreach(var sample in ordered)
         {
@@ -359,7 +361,8 @@ internal sealed class MaskPanel : UserControl
             Add(sample.Time,sample.State,adjacent);adjacent=true;
         }
         if(ordered.Length>0 && report.RequestedEnd>ordered[^1].Time+1e-6)
-            intervals.Add((ordered[^1].Time,report.RequestedEnd,MaskMotionTracker.TrackingState.Lost));
+            intervals.Add((Math.Min(report.RequestedEnd,ordered[^1].Time+report.SampleSpacing),report.RequestedEnd,
+                MaskMotionTracker.TrackingState.Lost));
         foreach(var interval in intervals.Take(8))
         {
             var seek=new Button { Content=$"{interval.State}: {interval.Start:0.00}–{interval.End:0.00}s  ↗",

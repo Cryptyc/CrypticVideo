@@ -27,8 +27,4 @@ internal static class MaskTrackingReports
         return entry.Report;
     }
 
-    // Called during viewer painting: avoid repeated file stats on each
-    // displayed frame. The inspector checks full source identity on sync.
-    internal static MaskMotionTracker.TrackingReport? GetValidated(ClipMask? mask,EditorProject project) =>
-        Get(mask,project);
 }

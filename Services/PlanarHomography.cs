@@ -26,6 +26,18 @@ internal readonly record struct PlanarHomography(
             ((D-p.Y*G)*dx+(E-p.Y*H)*dy)/w);
     }
 
+    internal bool TryInversePoint(double u,double v,out (double X,double Y) point)
+    {
+        point=default;
+        var a=A-u*G;var b=B-u*H;var c=D-v*G;var d=E-v*H;
+        var e=u-C;var f=v-F;var det=a*d-b*c;
+        var scale=Math.Max(a*a+b*b,c*c+d*d);
+        if(!double.IsFinite(det) || Math.Abs(det)<Math.Max(1e-12,scale*1e-8))return false;
+        var x=(e*d-b*f)/det;var y=(a*f-e*c)/det;
+        if(!double.IsFinite(x+y) || Denominator(x,y)<.08)return false;
+        point=(x,y);return true;
+    }
+
     internal const double InlierError=.018; // normalized image-height units
 
     internal static bool TryFit(IReadOnlyList<(double X,double Y,double U,double V)> matches,
@@ -59,12 +71,18 @@ internal readonly record struct PlanarHomography(
         if(best.Length<n)
         {
             var sample=new (double X,double Y,double U,double V)[4];
+            // Exhaust small sets, spread a bounded deterministic hypothesis
+            // budget over the full combination space for larger sets.
+            var total=n*(n-1)*(n-2)*(n-3)/24;
+            var budget=Math.Min(total,384);var index=0;var chosen=0;
             for(var i=0;i<n-3;i++)
             for(var j=i+1;j<n-2;j++)
             for(var k=j+1;k<n-1;k++)
             for(var l=k+1;l<n;l++)
             {
                 token.ThrowIfCancellationRequested();
+                if(index++!=(int)((long)chosen*total/budget))continue;
+                chosen++;
                 sample[0]=matches[i];sample[1]=matches[j];
                 sample[2]=matches[k];sample[3]=matches[l];
                 if(!NonCollinear(sample) || !Solve(sample,out var candidate))continue;
@@ -158,7 +176,7 @@ internal readonly record struct PlanarHomography(
             }
             var length=Math.Sqrt(norm);
             if(i==0)first=length;
-            if(!double.IsFinite(length) || length<=Math.Max(1e-12,first*1e-7))return false;
+            if(!double.IsFinite(length) || length<=Math.Max(1e-12,first*1e-6))return false;
             r[i,i]=length;
             for(var k=0;k<rows;k++){a[i,k]/=length;yb[i]+=a[i,k]*b[k];}
             for(var j=i+1;j<8;j++)
