@@ -142,7 +142,7 @@ internal sealed class EffectStackPanel : UserControl
     /// </summary>
     public bool HasNameMatch(TimelineClip? clip, string query)
     {
-        if (clip is null || clip.Title is not null) return false;
+        if (clip is null) return false;
         if (string.IsNullOrWhiteSpace(query)) return true;
         return clip.EffectStack.Any(effect => EffectName(effect)
                 .Contains(query, StringComparison.OrdinalIgnoreCase)) ||
@@ -173,8 +173,8 @@ internal sealed class EffectStackPanel : UserControl
     /// </summary>
     public void Sync(TimelineClip? clip)
     {
-        IsVisible = clip is not null && clip.Title is null;
-        if (clip is null || clip.Title is not null) return;
+        IsVisible = clip is not null;
+        if (clip is null) return;
 
         var editable = !_host.Project.LockedTracks[clip.TrackIndex];
         _selectedEffects.RemoveWhere(id => !clip.EffectStack.Any(e => e.Id == id));
