@@ -207,6 +207,8 @@ internal sealed class SoftwareMaskStreams : IDisposable
         if(_script is not null)
             try{File.Delete(_script);}catch(IOException){}catch(UnauthorizedAccessException){}
         // The token remains usable by workers unwinding socket cancellation.
-        _stop.Dispose();
+        // Do not dispose the CTS until all accepting/serving tasks have
+        // unwound; token registrations can still be in flight. It has no
+        // wait handle and is collectible with the completed batch.
     }
 }
