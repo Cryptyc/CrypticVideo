@@ -56,7 +56,9 @@ internal sealed class NativeGpuCompositingSurface : Control
     private int _slowWindows;
     private int _transportSlowWindows;
     private readonly GpuPreviewWorkloadBudget _gpuWorkload = new();
-    internal double EstimatedNativeRenderWallMs => _gpuWorkload.EstimatedRenderMs;
+    private double _lastNativeWallMs;
+    internal double EstimatedNativeRenderWallMs => _lastNativeWallMs;
+    internal bool GpuMemoryPressured => _gpuWorkload.MemoryPressured;
     internal int WorkloadSlowWindows => _gpuWorkload.SlowWindows;
     // Largest output height this device has actually opened after a larger
     // size failed (0 = no known limit). Keeps a 4K attempt that runs out of
@@ -124,6 +126,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         // Recalibrate against the next native frames without restarting
         // decoders, the GPU texture pool, or the master audio clock.
         _gpuWorkload.Reset();
+        _lastNativeWallMs = 0;
         _transportSlowWindows = 0;
         _slowWindows = 0;
         _lastSubmittedAudioFrame = -1;
@@ -292,6 +295,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         if (forcedSize is null)
         {
             _gpuWorkload.Reset();
+            _lastNativeWallMs = 0;
             // A completely new native plan must not inherit transport
             // pressure from a different graph/playback generation.
             _transportSlowWindows = 0;
@@ -531,7 +535,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             {
                 var status = renderer.Render(times, parameters, slot,
                     out var activeLayers);
-                return (status, activeLayers);
+                return (status, activeLayers, metrics: renderer.ReadMetrics());
             });
             if (generation != _generation || !_ready) return;
             var currentPlan = planEpoch == _planEpoch;
@@ -542,11 +546,24 @@ internal sealed class NativeGpuCompositingSurface : Control
             {
                 var wallMs = Stopwatch.GetElapsedTime(nativeStartedAt)
                     .TotalMilliseconds;
+                _lastNativeWallMs = wallMs;
+                var metrics = result.metrics;
+                _gpuWorkload.ObserveMemory(metrics.MemoryRatio);
                 if (result.status == NativeGpuCompositor.FrameStatus.Busy)
                     _gpuWorkload.ObserveBusy();
+                else if (metrics.HasGpuTiming)
+                    _gpuWorkload.ObserveRender(Math.Max(.001, metrics.GpuMs),
+                        _monitorSettings.FrameRate.Value);
                 else
                     _gpuWorkload.ObserveRender(wallMs,
-                        _monitorSettings.FrameRate.Value);
+                        _monitorSettings.FrameRate.Value); // legacy DLL fallback
+                if (metrics.HasGpuTiming)
+                    RendererProfiler.Observe("Native D3D11 timestamp execution ms", metrics.GpuMs);
+                if (double.IsFinite(metrics.DecodeMs) && metrics.DecodeMs >= 0)
+                    RendererProfiler.Observe("Native decoder preparation wall ms", metrics.DecodeMs);
+                if (metrics.MemoryRatio is { } ratio)
+                    RendererProfiler.Observe("Native DXGI local budget used percent", ratio * 100);
+                RendererProfiler.Observe("Native GPU timing available", metrics.HasGpuTiming ? 1 : 0);
                 _slowWindows = GpuPreviewWorkloadBudget.EffectiveSlowWindows(
                     _transportSlowWindows, _gpuWorkload.SlowWindows);
                 RendererProfiler.Observe("Native GPU composition wall ms",

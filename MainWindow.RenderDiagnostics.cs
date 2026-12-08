@@ -51,8 +51,8 @@ public partial class MainWindow
         {
             Text = "Live timings cover the current FFmpeg preview and its CPU bitmap " +
                 "presentation. GPU-engine and dedicated-memory counters are best-effort " +
-                "Windows per-process samples. True GPU shader/command execution time is " +
-                "not yet measurable without the future native D3D11 timestamp-query backend.",
+                "Windows per-process samples. Native D3D11 timestamp execution, decoder " +
+                "preparation and DXGI budget pressure are reported separately when available.",
             FontSize = 11, TextWrapping = TextWrapping.Wrap,
             Foreground = EditorTheme.Secondary
         });

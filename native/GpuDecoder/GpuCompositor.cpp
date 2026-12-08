@@ -25,7 +25,8 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
-#include <dxgi1_2.h>
+#include <dxgi1_4.h>
+#include <chrono>
 #include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -333,6 +334,13 @@ float4 PSMain(VSOut i) : SV_TARGET {
 }
 )HLSL";
 
+// Additive ABI: invalid timing is -1, unavailable budget is zero.
+struct FrameMetrics {
+    double gpuMs{-1}, decodeMs{-1};
+    uint64_t usageBytes{}, budgetBytes{};
+};
+static_assert(sizeof(FrameMetrics)==32, "Managed telemetry ABI mismatch");
+
 struct Source {
     void* decoder{};
     bool adjustment{};
@@ -341,6 +349,8 @@ struct Source {
     ComPtr<ID3D11ShaderResourceView> view;
     ComPtr<IDXGIKeyedMutex> mutex;
     bool acquired{};
+    std::wstring path;
+    unsigned idleFrames{};
 
     ~Source() {
         // Never destroy a native decoder while source key is held.
@@ -373,6 +383,10 @@ class Compositor {
     ComPtr<ID3D11SamplerState> _sampler;
     ComPtr<ID3D11Buffer> _constants;
     ComPtr<ID3D11Query> _fence;
+    ComPtr<ID3D11Query> _disjoint, _timestampBegin, _timestampEnd;
+    ComPtr<IDXGIAdapter3> _adapter;
+    FrameMetrics _metrics;
+    ComPtr<ID3D11Texture2D> _staging;
     std::vector<std::unique_ptr<Source>> _sources;
     std::array<RenderTexture, 2> _pingpong;
     std::array<FinalTexture, kPoolSize> _outputs;
@@ -448,6 +462,85 @@ class Compositor {
         Check(_device->CreateShaderResourceView(source.texture.Get(),
             nullptr,&source.view),
             "Cannot sample transparent title GPU texture");
+    }
+
+    void InitTelemetry() {
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        if(SUCCEEDED(_device.As(&dxgi)) &&
+            SUCCEEDED(dxgi->GetAdapter(&adapter)))
+            adapter.As(&_adapter);
+        D3D11_QUERY_DESC desc{};
+        desc.Query=D3D11_QUERY_TIMESTAMP_DISJOINT;
+        if(FAILED(_device->CreateQuery(&desc,&_disjoint))) return;
+        desc.Query=D3D11_QUERY_TIMESTAMP;
+        if(FAILED(_device->CreateQuery(&desc,&_timestampBegin)) ||
+            FAILED(_device->CreateQuery(&desc,&_timestampEnd))) {
+            _disjoint.Reset();
+            _timestampBegin.Reset();
+            _timestampEnd.Reset();
+        }
+    }
+
+    void SampleMemory() noexcept {
+        DXGI_QUERY_VIDEO_MEMORY_INFO info{};
+        if(_adapter && SUCCEEDED(_adapter->QueryVideoMemoryInfo(
+            0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&info))) {
+            _metrics.usageBytes=info.CurrentUsage;
+            _metrics.budgetBytes=info.Budget;
+        } else {
+            _metrics.usageBytes=0;
+            _metrics.budgetBytes=0;
+        }
+    }
+
+    bool MemoryPressured() const noexcept {
+        return _metrics.budgetBytes &&
+            static_cast<double>(_metrics.usageBytes) /
+                _metrics.budgetBytes >= .90;
+    }
+
+    void BeginTiming() noexcept {
+        if(!_disjoint) return;
+        _context->Begin(_disjoint.Get());
+        _context->End(_timestampBegin.Get());
+    }
+
+    void EndTiming() noexcept {
+        if(!_disjoint) return;
+        _context->End(_timestampEnd.Get());
+        _context->End(_disjoint.Get());
+    }
+
+    // The existing output fence already completed; never flush or wait
+    // for telemetry. Disjoint clocks and unavailable samples stay unknown.
+    void ResolveTiming() noexcept {
+        if(!_disjoint) return;
+        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT clock{};
+        UINT64 begin{},end{};
+        constexpr auto flags=D3D11_ASYNC_GETDATA_DONOTFLUSH;
+        if(_context->GetData(_disjoint.Get(),&clock,sizeof(clock),flags)==S_OK &&
+            !clock.Disjoint && clock.Frequency &&
+            _context->GetData(_timestampBegin.Get(),&begin,sizeof(begin),flags)==S_OK &&
+            _context->GetData(_timestampEnd.Get(),&end,sizeof(end),flags)==S_OK &&
+            end>=begin)
+            _metrics.gpuMs=1000.0*static_cast<double>(end-begin)/clock.Frequency;
+    }
+
+    void EvictIdleTextures(const std::array<bool,kMaxStages>& active) {
+        const bool pressure=MemoryPressured();
+        if(pressure) _staging.Reset();
+        for(size_t i=0;i<_sources.size();++i) {
+            auto& source=*_sources[i];
+            if(active[i]) {source.idleFrames=0;continue;}
+            source.idleFrames=std::min(source.idleFrames+1,120u);
+            // Only immutable PNGs may be evicted: no shared decoder or
+            // Avalonia texture is ever reclaimed while another device owns it.
+            if(pressure && source.still && source.idleFrames>=120) {
+                source.view.Reset();
+                source.texture.Reset();
+            }
+        }
     }
 
     void InitTarget(RenderTexture& target, bool shared) {
@@ -538,6 +631,7 @@ public:
             "Cannot create hardware D3D11 compositing device");
         if(level<D3D_FEATURE_LEVEL_11_0)
             throw std::runtime_error("GPU compositing requires D3D11 feature level 11.");
+        InitTelemetry();
         // All source decoders must be GPU-shareable with this device. This
         // fails cleanly on multi-adapter laptops if cross-GPU sharing is
         // unavailable; the FFmpeg graph remains the fallback.
@@ -554,6 +648,7 @@ public:
             } else if(path.size()>=4 &&
                 _wcsicmp(path.c_str()+path.size()-4,L".png")==0) {
                 source->still=true;
+                source->path=path;
                 LoadPng(*source,path.c_str());
             } else {
                 if(++hardwareDecoders>kMaxDecoders)
@@ -579,10 +674,10 @@ public:
             _sources.push_back(std::move(source));
         }
 
-        ComPtr<ID3DBlob> bytecode,errors;
-        auto compile=[&](const char* entry,const char* target) {
-            bytecode.Reset();
-            errors.Reset();
+        // Bytecode is device-independent; cache the two fixed shader
+        // variants once per process, but create device-local shader objects.
+        auto compile=[](const char* entry,const char* target) {
+            ComPtr<ID3DBlob> bytecode,errors;
             const HRESULT result=D3DCompile(kShader,std::strlen(kShader),
                 "GpuComposite.hlsl",nullptr,nullptr,entry,target,
                 D3DCOMPILE_ENABLE_STRICTNESS,0,&bytecode,&errors);
@@ -593,14 +688,15 @@ public:
                     errors->GetBufferSize());
                 throw std::runtime_error(reason);
             }
+            return bytecode;
         };
-        compile("VSMain","vs_4_0");
-        Check(_device->CreateVertexShader(bytecode->GetBufferPointer(),
-            bytecode->GetBufferSize(),nullptr,&_vs),
+        static const auto vertexBytecode=compile("VSMain","vs_4_0");
+        static const auto pixelBytecode=compile("PSMain","ps_4_0");
+        Check(_device->CreateVertexShader(vertexBytecode->GetBufferPointer(),
+            vertexBytecode->GetBufferSize(),nullptr,&_vs),
             "Cannot create HLSL vertex shader");
-        compile("PSMain","ps_4_0");
-        Check(_device->CreatePixelShader(bytecode->GetBufferPointer(),
-            bytecode->GetBufferSize(),nullptr,&_ps),
+        Check(_device->CreatePixelShader(pixelBytecode->GetBufferPointer(),
+            pixelBytecode->GetBufferSize(),nullptr,&_ps),
             "Cannot create HLSL composite shader");
         D3D11_BUFFER_DESC cb{};
         cb.ByteWidth=sizeof(LayerConstants);
@@ -649,7 +745,7 @@ public:
 
     // Diagnostic-only: copy the completed output into CPU BGRA without
     // modifying the real-time Avalonia presentation path. Each call consumes
-    // key 1 and restores key 0 exactly once. No staging surface persists.
+    // key 1 and restores key 0 exactly once. One diagnostic staging surface may be reused until memory pressure.
     void Capture(int slot,uint8_t* pixels,int capacity) {
         if(slot<0 ||slot>=kPoolSize ||!pixels ||
             static_cast<int64_t>(capacity) <
@@ -667,13 +763,13 @@ public:
             desc.BindFlags=0;
             desc.MiscFlags=0;
             desc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
-            ComPtr<ID3D11Texture2D> staging;
-            Check(_device->CreateTexture2D(&desc,nullptr,&staging),
-                "Cannot allocate diagnostic GPU staging texture");
-            _context->CopyResource(staging.Get(),dest.texture.Get());
+            if(!_staging)
+                Check(_device->CreateTexture2D(&desc,nullptr,&_staging),
+                    "Cannot allocate diagnostic GPU staging texture");
+            _context->CopyResource(_staging.Get(),dest.texture.Get());
             WaitFence();
             D3D11_MAPPED_SUBRESOURCE mapped{};
-            Check(_context->Map(staging.Get(),0,D3D11_MAP_READ,0,&mapped),
+            Check(_context->Map(_staging.Get(),0,D3D11_MAP_READ,0,&mapped),
                 "Cannot map GPU parity staging frame");
             const size_t rowBytes=static_cast<size_t>(_width)*4;
             for(int y=0;y<_height;y++) {
@@ -681,7 +777,9 @@ public:
                     static_cast<const uint8_t*>(mapped.pData)+
                         static_cast<size_t>(y)*mapped.RowPitch,rowBytes);
             }
-            _context->Unmap(staging.Get(),0);
+            _context->Unmap(_staging.Get(),0);
+            SampleMemory();
+            if(MemoryPressured()) _staging.Reset();
             Check(dest.mutex->ReleaseSync(0),
                 "Cannot recycle captured GPU parity texture");
             owned=false;
@@ -691,6 +789,7 @@ public:
         }
     }
 
+    FrameMetrics Metrics() const noexcept {return _metrics;}
     int Count() const {return static_cast<int>(_sources.size());}
     void* SharedHandle(int slot) const {
         return slot>=0 &&slot<kPoolSize?_outputs[slot].handle:nullptr;
@@ -712,6 +811,8 @@ public:
     // Returns 0 if frame was written, 1 if hardware source/pool is busy.
     int Render(const double* times,const LayerConstants* layers,
         int slot,int* convertedCount) {
+        _metrics=FrameMetrics{};
+        SampleMemory();
         if(!times ||!layers ||slot<0 ||slot>=kPoolSize)
             throw std::runtime_error("Invalid native compositing frame request");
         Check(_device->GetDeviceRemovedReason(),
@@ -721,9 +822,9 @@ public:
         if(acquire==WAIT_TIMEOUT) return 1;
         Check(acquire,"Cannot acquire Avalonia GPU output slot");
         bool outputOwned=true;
+        bool timing=false;
         try {
-            const FLOAT clear[]={0,0,0,1};
-            _context->ClearRenderTargetView(_pingpong[0].target.Get(),clear);
+            const auto decodeStart=std::chrono::steady_clock::now();
             int current=0;
             int count=0;
             std::array<bool,kMaxStages> active{};
@@ -735,6 +836,8 @@ public:
                     throw std::runtime_error("Nonfinite source PTS");
                 if(times[i]<0)continue;
                 if(_sources[i]->still ||_sources[i]->adjustment) {
+                    if(_sources[i]->still && !_sources[i]->texture)
+                        LoadPng(*_sources[i],_sources[i]->path.c_str());
                     active[i]=true;
                     count++;
                     continue;
@@ -762,6 +865,12 @@ public:
                 active[i]=true;
                 count++;
             }
+            _metrics.decodeMs=std::chrono::duration<double,std::milli>(
+                std::chrono::steady_clock::now()-decodeStart).count();
+            BeginTiming();
+            timing=true;
+            const FLOAT clear[]={0,0,0,1};
+            _context->ClearRenderTargetView(_pingpong[0].target.Get(),clear);
             // Composite in the exact bottom-to-top order determined by
             // RenderExecutionGraph. Inputs are held until the GPU fence.
             for(int i=0;i<Count();i++) {
@@ -777,8 +886,13 @@ public:
             }
             _context->CopyResource(dest.texture.Get(),
                 _pingpong[current].texture.Get());
+            EndTiming();
+            timing=false;
             WaitFence();
+            ResolveTiming();
             ReleaseSources(); // protects D3D11VA source array slices
+            SampleMemory();
+            EvictIdleTextures(active);
             Check(dest.mutex->ReleaseSync(1),
                 "Cannot release composed output to Avalonia");
             outputOwned=false;
@@ -790,6 +904,7 @@ public:
             // fails. Keep decoder input slices leased until a bounded GPU
             // fence or a device-removal failure. The caller disposes this
             // compositor and activates FFmpeg on any error.
+            if(timing) EndTiming();
             try {WaitFence();} catch(...) {}
             ReleaseSources();
             if(outputOwned)dest.mutex->ReleaseSync(0);
@@ -839,6 +954,12 @@ __declspec(dllexport) int __cdecl cv_composite_render(
         compositor->SetError(ex);
         return -1;
     } catch(...) {return -1;}
+}
+__declspec(dllexport) int __cdecl cv_composite_metrics(
+    void* handle,FrameMetrics* metrics) noexcept {
+    if(!handle || !metrics) return -1;
+    *metrics=reinterpret_cast<Compositor*>(handle)->Metrics();
+    return 0;
 }
 __declspec(dllexport) int __cdecl cv_composite_discard(
     void* handle,int slot) noexcept {

@@ -106,6 +106,7 @@ public partial class MainWindow
         // a new all-time maximum masked consecutive 115/120 ms slow ticks.
         var throttle = _cachePlaybackPressure.Observe(
             presented, dropped, sample.MaximumLatenessMs);
+        throttle |= _gpuCompositeSurface?.GpuMemoryPressured == true;
         _renderCache.SetPlaybackPressure(throttle);
         // This hysteretic signal is derived from the CURRENT playback
         // intervals. The player's cumulative slow-window history may

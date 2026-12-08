@@ -15,6 +15,33 @@ internal sealed class NativeGpuCompositor : IDisposable
 
     public enum FrameStatus { Presented, Busy }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal readonly struct FrameMetrics
+    {
+        public readonly double GpuMs;
+        public readonly double DecodeMs;
+        public readonly ulong UsageBytes;
+        public readonly ulong BudgetBytes;
+
+        public FrameMetrics(double gpuMs, double decodeMs,
+            ulong usageBytes, ulong budgetBytes)
+        {
+            GpuMs = gpuMs;
+            DecodeMs = decodeMs;
+            UsageBytes = usageBytes;
+            BudgetBytes = budgetBytes;
+        }
+        public static FrameMetrics Unavailable => new(-1, -1, 0, 0);
+        public bool HasGpuTiming => double.IsFinite(GpuMs) && GpuMs >= 0;
+        public double? MemoryRatio => BudgetBytes == 0 ? null :
+            (double)UsageBytes / BudgetBytes;
+    }
+
+    // Called by the same single worker as Render, before returning to UI.
+    internal FrameMetrics ReadMetrics() =>
+        _handle == IntPtr.Zero ? FrameMetrics.Unavailable :
+            _api.Metrics(_handle);
+
     private NativeGpuCompositor(IntPtr handle, Api api)
     {
         _handle = handle;
@@ -181,6 +208,7 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly CountDelegate _count;
         private readonly ErrorDelegate _error;
         private readonly CloseDelegate _close;
+        private readonly MetricsDelegate? _metrics;
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate uint AbiDelegate();
@@ -203,6 +231,8 @@ internal sealed class NativeGpuCompositor : IDisposable
         internal delegate IntPtr ErrorDelegate(IntPtr handle);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate void CloseDelegate(IntPtr handle);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate int MetricsDelegate(IntPtr handle, out FrameMetrics metrics);
 
         private Api(IntPtr dll)
         {
@@ -225,6 +255,8 @@ internal sealed class NativeGpuCompositor : IDisposable
             _count = Get<CountDelegate>("cv_composite_surface_count");
             _error = Get<ErrorDelegate>("cv_composite_error");
             _close = Get<CloseDelegate>("cv_composite_close");
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_metrics", out var metrics))
+                _metrics = Marshal.GetDelegateForFunctionPointer<MetricsDelegate>(metrics);
         }
         private static Api OpenExports()
         {
@@ -253,6 +285,9 @@ internal sealed class NativeGpuCompositor : IDisposable
         public string Error(IntPtr handle) =>
             Marshal.PtrToStringUni(_error(handle)) ??
             "Unknown HLSL/D3D11 compositing error.";
+        public FrameMetrics Metrics(IntPtr handle) =>
+            _metrics is not null && _metrics(handle, out var sample) == 0
+                ? sample : FrameMetrics.Unavailable;
         public void Close(IntPtr handle) => _close(handle);
     }
 }

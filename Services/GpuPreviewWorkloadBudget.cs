@@ -1,11 +1,9 @@
 namespace CrypticVideo.Services;
 
 /// <summary>
-/// Estimates actual native-compositor *wall time*, including thread-pool
-/// scheduling, GPU shaders and D3D11VA. It intentionally does not claim
-/// hardware GPU timestamp-query measurements. Only a safe quality boundary
-/// may act on its recommendation; a live playback generation never resizes
-/// textures or changes the audio clock.
+/// Hysteretic native compositor cost and DXGI memory pressure. Timestamp
+/// execution is preferred; older DLLs use an explicitly labelled wall-time
+/// fallback. Only safe quality boundaries may act on the recommendation.
 /// </summary>
 internal sealed class GpuPreviewWorkloadBudget
 {
@@ -13,9 +11,13 @@ internal sealed class GpuPreviewWorkloadBudget
     private int _samples;
     private int _overBudgetRun;
     private int _healthyRun;
+    private int _memoryHighRun, _memoryHealthyRun;
+    private bool _memoryPressured;
+    internal bool MemoryPressured => _memoryPressured;
 
     internal double EstimatedRenderMs => _estimatedMs;
-    internal int SlowWindows { get; private set; }
+    private int _slowWindows;
+    internal int SlowWindows => Math.Max(_slowWindows, _memoryPressured ? 2 : 0);
     internal int SampleCount => _samples;
 
     internal void ObserveRender(double wallMilliseconds, double framesPerSecond)
@@ -35,14 +37,14 @@ internal sealed class GpuPreviewWorkloadBudget
         {
             _healthyRun = 0;
             if (++_overBudgetRun >= 2)
-                SlowWindows = Math.Min(4, SlowWindows + 1);
+                _slowWindows = Math.Min(4, _slowWindows + 1);
         }
         else if (_estimatedMs < frameBudgetMs * .80)
         {
             _overBudgetRun = 0;
             if (++_healthyRun >= 4)
             {
-                SlowWindows = Math.Max(0, SlowWindows - 1);
+                _slowWindows = Math.Max(0, _slowWindows - 1);
                 _healthyRun = 0;
             }
         }
@@ -53,11 +55,37 @@ internal sealed class GpuPreviewWorkloadBudget
         }
     }
 
+    internal void ObserveMemory(double? ratio)
+    {
+        if (ratio is not { } value || !double.IsFinite(value) || value < 0)
+            return;
+        if (value >= .90)
+        {
+            _memoryHealthyRun = 0;
+            if (++_memoryHighRun >= 3)
+            {
+                _memoryPressured = true;
+                _memoryHighRun = 3;
+            }
+        }
+        else if (value <= .75)
+        {
+            _memoryHighRun = 0;
+            if (++_memoryHealthyRun >= 8)
+            {
+                _memoryPressured = false;
+                _memoryHealthyRun = 8;
+            }
+        }
+        else
+            _memoryHighRun = _memoryHealthyRun = 0;
+    }
+
     internal void ObserveBusy()
     {
         _healthyRun = 0;
         if (++_overBudgetRun >= 2)
-            SlowWindows = Math.Min(4, SlowWindows + 1);
+            _slowWindows = Math.Min(4, _slowWindows + 1);
     }
 
     internal static int EffectiveSlowWindows(int audioDrops,
@@ -70,6 +98,8 @@ internal sealed class GpuPreviewWorkloadBudget
         _samples = 0;
         _overBudgetRun = 0;
         _healthyRun = 0;
-        SlowWindows = 0;
+        _slowWindows = 0;
+        _memoryHighRun = _memoryHealthyRun = 0;
+        _memoryPressured = false;
     }
 }
