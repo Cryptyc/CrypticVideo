@@ -56,6 +56,8 @@ internal sealed class GpuCompositePlan
         GpuCompositePlan? previous = null)
     {
         using var timing = RendererProfiler.Measure("GPU native advanced graph planning");
+        if (sequence.VideoPrerollFrames != 0)
+            throw new NotSupportedException("Pre-rolled video windows require the software timeline clock.");
         if ((sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) !=
             VideoColourSpace.Rec709)
             throw new NotSupportedException(
@@ -174,6 +176,18 @@ internal sealed class GpuCompositePlan
                     "including a polygon of up to 16 vertices. Effects-only " +
                     "or multiple masks retain FFmpeg.");
             var grade = fx.Grade is { Enabled: true } g ? g : new ColorGrade();
+            // The new shader equations only have one sampling stage and
+            // cannot reproduce intermediate clipping after arbitrary colour
+            // filters or a second spatial pass. Fail closed for those stacks.
+            if (stack.Any(e => ExpandedSpatial(e.Kind) ||
+                e.Kind is StackEffectKind.Vignette or StackEffectKind.LensFlare) &&
+                (fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral ||
+                 stack.Any(e => !ExpandedSpatial(e.Kind) &&
+                     e.Kind is not (StackEffectKind.Vignette or StackEffectKind.LensFlare)) ||
+                 clip.ColourInfo?.BitDepth > 8 ||
+                 clip.SoftwareEffectStack is not null ||
+                 Math.Abs(clip.SoftwareEffectTimeOffset) > 1e-8))
+                throw new NotSupportedException("Expanded native effects need a neutral, original SDR stack.");
             if (stack.Any(e => ExpandedSpatial(e.Kind)) &&
                 (stack.Count(e => ExpandedSpatial(e.Kind)) != 1 ||
                  !ExpandedSpatial(stack[0].Kind) ||
@@ -181,7 +195,12 @@ internal sealed class GpuCompositePlan
                  fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral ||
                  // The software renderer blends nonlinear spatial endpoints, not
                  // an interpolated sampling radius. Keep those animated graphs on CPU.
-                 stack[0].AmountKeys is { Count: > 0 }))
+                 stack[0].AmountKeys is { Count: > 0 } ||
+                 Math.Abs(fx.Zoom - 1) > 1e-6 || Math.Abs(fx.RotationDegrees) > 1e-6 ||
+                 Math.Abs(fx.PositionX) > 1e-6 || Math.Abs(fx.PositionY) > 1e-6 ||
+                 clip.Keyframes.Any(k => k.Property is ClipKeyframeProperty.Zoom or
+                     ClipKeyframeProperty.Rotation or ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY) ||
+                 clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve)))
                 throw new NotSupportedException("Native spatial effects need a single static first pass before colour effects.");
             if (!SimpleGrade(grade))
                 throw new NotSupportedException(
