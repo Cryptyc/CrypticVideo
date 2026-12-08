@@ -4,6 +4,12 @@ using System.Text.Json;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
+if (NativeExportWorker.IsMode(args))
+{
+    Environment.ExitCode = NativeExportWorker.Run();
+    return;
+}
+
 // Dispatch isolated stress workers before running the ordinary regression suite.
 if (ReliabilityStress.IsMode(args))
 {
