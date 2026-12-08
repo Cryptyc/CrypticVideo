@@ -132,6 +132,7 @@ internal sealed class AudioMixerPanel : UserControl
 
     /// <summary>Copy the sequence's mix into the strips. Call while the host is syncing.</summary>
     public void Sync() => _controls.Sync();
+    internal void ShowBusPeaks(IReadOnlyList<CrypticVideo.Services.BusPeak>? peaks) => _controls.ShowBusPeaks(peaks);
 
     /// <summary>Show post-limiter peaks (linear, 0–1) from playback.</summary>
     public void ShowPeaks(double left, double right)

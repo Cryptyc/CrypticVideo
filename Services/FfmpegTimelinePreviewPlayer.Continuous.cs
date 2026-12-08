@@ -227,7 +227,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                     (left, right) =>
                                     {
                                         if (generation == Generation)
+                                        {
                                             AudioLevels?.Invoke(generation, left, right);
+                                            var peaks = handoff is null ? renderAudio.ReadBusPeaks() : handoff.ReadBusPeaks();
+                                            if (peaks is not null) BusLevels?.Invoke(generation, peaks);
+                                        }
                                     },
                                     snapshot =>
                                     {

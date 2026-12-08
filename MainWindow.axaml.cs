@@ -227,6 +227,8 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() => OnPlaybackFailure(generation, message));
         _compositePlayer.AudioLevels += (generation, left, right) =>
             Dispatcher.UIThread.Post(() => UpdateAudioMeters(generation, left, right));
+        _compositePlayer.BusLevels += (generation, peaks) =>
+            Dispatcher.UIThread.Post(() => UpdateBusMeters(generation, peaks));
         _compositePlayer.AudioTelemetry += (generation, snapshot) =>
             Dispatcher.UIThread.Post(() => UpdateAudioWorkspaceTelemetry(generation, snapshot));
         Timeline.TrackMuteChanged += (track, value) =>

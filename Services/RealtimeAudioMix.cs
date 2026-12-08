@@ -14,7 +14,7 @@ internal sealed class RealtimeAudioMix
     private const int MaxStems = 8;
     internal sealed record MixParameters(AudioTrackSettings[] Strips, double MasterGain,
         bool AnySolo, RealtimeAudioDsp.Strip[] Dsp, bool LimiterEnabled, double LimiterCeiling,
-        int DuckTarget, int DuckDetector);
+        int DuckTarget, int DuckDetector, RealtimeBusPlan? Routing = null);
     private MixParameters _parameters;
     private readonly string _identity;
     private readonly int[] _tracks;
@@ -40,7 +40,7 @@ internal sealed class RealtimeAudioMix
         var strips = sequence.AudioTracks;
         // Spectral denoise and integrated EBU normalization keep the exact
         // FFmpeg reference rather than silently substituting unrelated DSP.
-        if (AudioRoutingGraph.Active(sequence) || master.LoudnessNormalizeEnabled || strips is null ||
+        if (master.LoudnessNormalizeEnabled || strips is null ||
             Vst3AudioPreparation.HasEffects(sequence))
             return null;
 
@@ -54,7 +54,7 @@ internal sealed class RealtimeAudioMix
                 GainAutomation = null, PanAutomation = null,
                 EqLowDb = 0, EqMidDb = 0, EqHighDb = 0, CompressorEnabled = false,
                 CompressorThresholdDb = -18, CompressorRatio = 4,
-                DuckingEnabled = false
+                DuckingEnabled = false, Routing = null
             }).ToArray(),
             MasterAudio = new MasterAudioSettings(LimiterEnabled: false)
         };
@@ -77,11 +77,13 @@ internal sealed class RealtimeAudioMix
         bool Audible(int i) => !selected[i].Mute && (!solo || selected[i].Solo);
         var duckTarget = Enumerable.Range(0, tracks.Length)
             .FirstOrDefault(i => tracks[i] >= audioStart && selected[i].DuckingEnabled && Audible(i), -1);
-        var detector = duckTarget < 0 ? -1 : Enumerable.Range(0, tracks.Length)
-            .LastOrDefault(i => i != duckTarget && tracks[i] >= audioStart && Audible(i), -1);
+        var detectorTrack = duckTarget < 0 ? -1 : AudioRoutingGraph.Detector(sequence,
+            tracks[duckTarget], tracks.Where((_, i) => Audible(i)));
+        var detector = Array.IndexOf(tracks, detectorTrack);
+        var routing = AudioRoutingGraph.ActiveHere(sequence) ? new RealtimeBusPlan(sequence, tracks) : null;
         var parameters = new MixParameters(selected, RealtimeAudioDsp.Linear(master.GainDb),
             solo, selected.Select(RealtimeAudioDsp.Strip.From).ToArray(), master.LimiterEnabled,
-            RealtimeAudioDsp.Linear(master.LimiterCeilingDb), duckTarget, detector);
+            RealtimeAudioDsp.Linear(master.LimiterCeilingDb), duckTarget, detector, routing);
         return new RealtimeAudioMix(stems, tracks, parameters,
             PlaybackAudioIdentity.Of(neutral), sequence.AudioAutomationStart);
     }
@@ -89,6 +91,7 @@ internal sealed class RealtimeAudioMix
     public bool CompatibleWith(RealtimeAudioMix other) =>
         _automationStart == other._automationStart &&
         _tracks.SequenceEqual(other._tracks) &&
+        Parameters.Routing?.Topology == other.Parameters.Routing?.Topology &&
         string.Equals(_identity, other._identity, StringComparison.Ordinal);
 
     public void Publish(MixParameters parameters) => Volatile.Write(ref _parameters, parameters);
@@ -146,6 +149,10 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
     private readonly byte[] _scratch = new byte[BlockFrames * 8];
      private readonly double[][] _trackSamples;
     private readonly RealtimeAudioDsp.Channel[] _dsp;
+    private readonly double[][] _preSamples;
+    private readonly RealtimeBusMixer? _busMixer;
+    private readonly double[] _gate, _gateFrom;
+    internal BusPeak[]? ReadBusPeaks() => _busMixer?.ReadPeaks();
     private readonly RealtimeAudioDsp.Duck _duck = new();
     private readonly RealtimeAudioDsp.LookaheadLimiter _lookahead = new();
     private bool _usingLookahead;
@@ -173,6 +180,9 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
         _fromRight = new double[buffers.Length];
         _trackSamples = buffers.Select(_ => new double[BlockFrames * 2]).ToArray();
         _dsp = buffers.Select(_ => new RealtimeAudioDsp.Channel()).ToArray();
+        _preSamples = buffers.Select(_ => new double[BlockFrames * 2]).ToArray();
+        _gate = new double[buffers.Length]; _gateFrom = new double[buffers.Length];
+        if (mix?.Parameters.Routing is { } routing) _busMixer = new RealtimeBusMixer(routing);
     }
 
     private static void WriteSample(byte[] output, int offset, double value)
@@ -219,11 +229,13 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
             Array.Copy(_lastLeft, _fromLeft, _lastLeft.Length);
             Array.Copy(_lastRight, _fromRight, _lastRight.Length);
             _fromMaster = _lastMaster;
+            Array.Copy(_gate, _gateFrom, _gate.Length);
             _ramp = RampFrames;
             if (_previous.DuckTarget != parameters.DuckTarget ||
                 _previous.DuckDetector != parameters.DuckDetector) _duck.Reset();
         }
         _previous = parameters;
+        if (parameters.Routing is { } routing) _busMixer!.Publish(routing);
         for (var track = 0; track < _dsp.Length; track++) _dsp[track].Set(parameters.Dsp[track]);
         for (var done = 0; done < inputFrames;)
         {
@@ -272,7 +284,15 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
                         l = float.IsFinite(sl) ? sl : 0;
                         r = float.IsFinite(sr) ? sr : 0;
                     }
+                    if (parameters.Routing is { } plan)
+                        RealtimeBusMixer.Map(plan.Tracks[track].Mapping, ref l, ref r);
                     _dsp[track].Process(ref l, ref r);
+                    var gate = active ? 1d : 0d;
+                    if (_ramp > i) gate = _gateFrom[track] + (gate - _gateFrom[track]) *
+                        (RampFrames - _ramp + i + 1) / RampFrames;
+                    _gate[track] = gate;
+                    _preSamples[track][i * 2] = l * gate;
+                    _preSamples[track][i * 2 + 1] = r * gate;
                     trackSamples[i * 2] = l * left;
                     trackSamples[i * 2 + 1] = r * right;
                 }
@@ -287,12 +307,17 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
                         parameters.Dsp[parameters.DuckTarget]);
                 }
                 double left = 0, right = 0;
+                _busMixer?.BeginFrame();
                 for (var track = 0; track < _trackSamples.Length; track++)
                 {
                     var gain = track == parameters.DuckTarget ? duckGain : 1;
-                    left += _trackSamples[track][i * 2] * gain;
-                    right += _trackSamples[track][i * 2 + 1] * gain;
+                    var l = _trackSamples[track][i * 2] * gain;
+                    var r = _trackSamples[track][i * 2 + 1] * gain;
+                    if (_busMixer is null) { left += l; right += r; }
+                    else _busMixer.Track(track, _preSamples[track][i * 2],
+                        _preSamples[track][i * 2 + 1], l, r);
                 }
+                if (_busMixer is not null) (left, right) = _busMixer.FinishFrame();
                 // The master fader is after ducking and before the limiter.
                 var masterGain = parameters.MasterGain;
                 if (_ramp > i) masterGain = _fromMaster + (masterGain - _fromMaster) *
@@ -310,6 +335,7 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
         // have been consumed. No additional source reads or underruns.
         while (written < frames) Emit(0, 0);
         _delivered += frames;
+        _busMixer?.PublishPeaks();
         return count;
     }
 }

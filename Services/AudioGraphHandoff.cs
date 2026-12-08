@@ -224,6 +224,7 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
         _cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
     }
     public IWaveProvider Provider => _switch;
+    internal BusPeak[]? ReadBusPeaks() => _switch.Active.Output.ReadBusPeaks();
     public double QueueMs => _switch.QueueMs;
     public long UnderrunFrames => _switch.UnderrunFrames;
     public string? Failure => Volatile.Read(ref _failure) ?? _switch.Failure;
@@ -259,7 +260,8 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
         if (sequence.DurationSeconds != _end || sequence.FramesPerSecond != _fps ||
             _end - _origin - _switch.SubmittedFrames / 48000d < 1.5 ||
             (Vst3AudioPreparation.HasEffects(sequence) && !Vst3RealtimePreview.CanStream(sequence)) ||
-            (!Vst3AudioPreparation.HasEffects(sequence) && !Vst3RealtimePreview.CanStageReference(sequence)))
+            (!Vst3AudioPreparation.HasEffects(sequence) && RealtimeAudioMix.TryCreate(sequence) is null &&
+                !Vst3RealtimePreview.CanStageReference(sequence)))
             return false;
         lock (_gate)
         {

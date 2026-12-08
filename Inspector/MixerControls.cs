@@ -17,6 +17,9 @@ internal sealed class MixerControls
 {
     private readonly IClipEditHost _host;
     private readonly List<Action> _sync = new();
+    private readonly List<Action<IReadOnlyList<CrypticVideo.Services.BusPeak>?>> _busMeters = new();
+    internal void ShowBusPeaks(IReadOnlyList<CrypticVideo.Services.BusPeak>? peaks)
+    { foreach (var show in _busMeters) show(peaks); }
     private bool _localSync;
 
     public MixerControls(IClipEditHost host) => _host = host;
@@ -247,6 +250,21 @@ internal sealed class MixerControls
                 (Bank.Set(destination(), Bank.Get(destination()) with { OutputBusId = id }).Ordered() is not null))
             .ToArray(), id => Bank.Name(id), () => Bank.Get(destination()).OutputBusId,
             id => _host.ChangeMasterMix(master => Edit(master, b => b with { OutputBusId = id }))));
+        panel.Children.Add(MeterRow("L", out var leftMeter, out var leftValue));
+        panel.Children.Add(MeterRow("R", out var rightMeter, out var rightValue));
+        _busMeters.Add(peaks =>
+        {
+            var id = destination();
+            var peak = peaks?.FirstOrDefault(p => p.Id == id);
+            void Set(ProgressBar meter, TextBlock value, double? sample)
+            {
+                var db = sample is > 0 ? Math.Clamp(20 * Math.Log10(sample.Value), -60, 12) : -60;
+                meter.Value = Math.Clamp(db + 60, 0, 60);
+                value.Text = sample is null ? "—" : db <= -60 ? "−∞" : $"{db:0.0} dBFS";
+            }
+            Set(leftMeter, leftValue, peak?.Id == id ? peak.Value.Left : null);
+            Set(rightMeter, rightValue, peak?.Id == id ? peak.Value.Right : null);
+        });
         panel.Children.Add(MasterSwitch("Mute bus", m => Bus(m).Mute,
             (m, v) => Edit(m, b => b with { Mute = v })));
         panel.Children.Add(MasterSlider("Bus gain", -60, 12, "dB", m => Bus(m).GainDb,

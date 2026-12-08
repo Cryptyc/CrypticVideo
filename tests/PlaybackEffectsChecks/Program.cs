@@ -129,6 +129,32 @@ Check("professional routing taps, buses, mapping and presets", () =>
         "legacy default routed unexpectedly");
 });
 
+Check("managed routing sums pre/post taps, downstream bus and meters", () =>
+{
+    var project = new EditorProject();
+    int track = project.Tracks.Count - 1;
+    project.AudioTracks[track] = new AudioTrackSettings(Routing: new TrackAudioRouting(
+        Output: MixerDestination.Dialogue, SendEnabled: true, PreFader: true, SendGainDb: 0,
+        AdditionalSends: new[] { new MixerSend("Music", 0, false, true) }));
+    project.MasterAudio = new MasterAudioSettings(Buses: new MixerBusBank(
+        Dialogue: new MixerBusSettings(OutputBusId: "Music"),
+        Music: new MixerBusSettings(GainDb: -6)));
+    var seq = new RenderSequence(Array.Empty<RenderClip>(), 1, SequenceSettings.Default,
+        project.AudioTracks, project.MasterAudio, Tracks: project.Tracks);
+    var plan = new RealtimeBusPlan(seq, new[] { track });
+    var mixer = new RealtimeBusMixer(plan);
+    mixer.BeginFrame();
+    mixer.Track(0, .2, .4, .1, .2);
+    var sample = mixer.FinishFrame();
+    Near(sample.Left, .2 + .2 * Math.Pow(10, -6d/20), "left sum");
+    Near(sample.Right, .4 + .4 * Math.Pow(10, -6d/20), "right sum");
+    mixer.PublishPeaks();
+    var peaks = mixer.ReadPeaks();
+    Near(peaks.Single(p => p.Id == "Dialogue").Left, .1, "dialogue meter");
+    Near(peaks.Single(p => p.Id == "Auxiliary").Right, .4, "pre-fader meter");
+    Expect(mixer.ReadPeaks().All(p => p.Left == 0 && p.Right == 0), "meter stale");
+});
+
 Check("multiple sends and custom bus DAG with VST3 inserts", () =>
 {
     const string busId = "mix-id";

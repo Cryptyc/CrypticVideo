@@ -158,5 +158,17 @@ public partial class MainWindow
         _inspector?.AudioMixer.ShowPeaks(left, right);
     }
 
-    private void ResetAudioMeters() => _inspector?.AudioMixer.ResetMeters();
+    private void UpdateBusMeters(int generation, CrypticVideo.Services.BusPeak[] peaks)
+    {
+        if (_closing || !_playingRequested || generation != _activePlaybackGeneration) return;
+        _inspector?.AudioMixer.ShowBusPeaks(peaks);
+        _audioWorkspaceMix?.ShowBusPeaks(peaks);
+    }
+
+    private void ResetAudioMeters()
+    {
+        _inspector?.AudioMixer.ResetMeters();
+        _inspector?.AudioMixer.ShowBusPeaks(null);
+        _audioWorkspaceMix?.ShowBusPeaks(null);
+    }
 }
