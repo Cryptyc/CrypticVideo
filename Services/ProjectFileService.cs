@@ -180,10 +180,23 @@ internal static partial class ProjectFileService
     /// </summary>
     public static Task SaveAsync(ProjectFile project, string path,
         CancellationToken token = default) =>
-        Task.Run(() => WriteAsync(project, path, token), token);
+        Task.Run(() => WriteAsync(project, path, token, null), token);
 
-    private static async Task WriteAsync(ProjectFile project, string path, CancellationToken token)
+    // Per-operation checkpoints used only by the reliability harness. No
+    // mutable global hooks or change to normal editor call sites.
+    internal enum SaveStage { FirstWrite, BeforeFlush, BeforeRecovery, RecoveryCopied, BeforeCommit }
+    internal static Task SaveWithCheckpointsAsync(ProjectFile project, string path,
+        Action<SaveStage> checkpoint, CancellationToken token) =>
+        Task.Run(() => WriteAsync(project, path, token, checkpoint), token);
+
+    private static async Task WriteAsync(ProjectFile project, string path, CancellationToken token,
+        Action<SaveStage>? checkpoint)
     {
+        void Reach(SaveStage stage)
+        {
+            checkpoint?.Invoke(stage);
+            token.ThrowIfCancellationRequested();
+        }
         var target = Path.GetFullPath(path);
         var directory = Path.GetDirectoryName(target)!;
         Directory.CreateDirectory(directory);
@@ -198,17 +211,20 @@ internal static partial class ProjectFileService
             await using (var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write,
                 FileShare.None, 64 * 1024, FileOptions.Asynchronous))
             {
-                using var bounded = new BoundedProjectWriteStream(file, MaximumProjectBytes);
+                using var bounded = new BoundedProjectWriteStream(file, MaximumProjectBytes,
+                    checkpoint is null ? null : () => Reach(SaveStage.FirstWrite));
                 await JsonSerializer.SerializeAsync(bounded, project, JsonOptions, token);
+                Reach(SaveStage.BeforeFlush);
                 await bounded.FlushAsync(token);
                 file.Flush(flushToDisk: true);
             }
-            token.ThrowIfCancellationRequested();
+            Reach(SaveStage.BeforeRecovery);
             // Rotate only fully readable project snapshots. A failed save
             // never changes the previous target, nor its recovery versions.
             try
             {
-                await RecoveryJournal.SnapshotPreviousAsync(target, token);
+                await RecoveryJournal.SnapshotPreviousAsync(target, token,
+                    checkpoint is null ? null : () => Reach(SaveStage.RecoveryCopied));
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -217,7 +233,7 @@ internal static partial class ProjectFileService
                 // primary atomic project save.
                 DiagnosticsLog.Write("Could not rotate project recovery copies", ex);
             }
-            token.ThrowIfCancellationRequested();
+            Reach(SaveStage.BeforeCommit);
             File.Move(temporary, target, overwrite: true);
             var written = new FileInfo(target);
             Saved[target] = (written.Length, written.LastWriteTimeUtc);
