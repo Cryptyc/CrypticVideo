@@ -34,6 +34,23 @@ if (args.Length > 0 && args[0] == "--native-export-smoke")
     return;
 }
 
+if (args.Length > 0 && args[0] == "--expanded-effects-smoke")
+{
+    try
+    {
+        if (args.Length != 2)
+            throw new ArgumentException("Usage: --expanded-effects-smoke <ffmpeg executable>");
+        await ExpandedVideoEffectsChecks.RunFfmpegAsync(args[1]);
+        Console.WriteLine("PASS expanded video effect FFmpeg acceptance");
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine("FAIL expanded video effect FFmpeg acceptance: " + ex);
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
 // This headless console harness is intentionally opt-in. It exercises the
 // same production frame-identity, keyframe and undo paths used by the GUI,
 // without Avalonia windows, FFmpeg launches or an automated CI workflow.
