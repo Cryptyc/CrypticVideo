@@ -6,7 +6,22 @@ public enum StackEffectKind
     Grayscale, Sepia, Blur, Sharpen,
     Exposure, Contrast, Saturation, Gamma, Vibrance,
     ColourLook,
-    AudioGain, AudioBass, AudioTreble, AudioHighPass, AudioLowPass
+    AudioGain, AudioBass, AudioTreble, AudioHighPass, AudioLowPass,
+    // Append only: existing project enum values are part of the persistence contract.
+    DirectionalMotionBlur,
+    Glow,
+    FilmGrain,
+    ChromaticAberration,
+    RadialBlur,
+    Vignette,
+    LensDistortion,
+    NoiseReduction,
+    Pixelation,
+    EdgeDetection,
+    Displacement,
+    TiltShift,
+    Halation,
+    AdaptiveSharpen
 }
 
 /// <summary>
@@ -53,6 +68,20 @@ internal static class StackEffectRules
         StackEffectKind.AudioTreble => "Treble",
         StackEffectKind.AudioHighPass => "High-pass",
         StackEffectKind.AudioLowPass => "Low-pass",
+        StackEffectKind.DirectionalMotionBlur => "Directional Motion Blur",
+        StackEffectKind.Glow => "Soft Glow / Bloom",
+        StackEffectKind.FilmGrain => "Film Grain (Static)",
+        StackEffectKind.ChromaticAberration => "Chromatic Aberration",
+        StackEffectKind.RadialBlur => "Radial Zoom Blur",
+        StackEffectKind.Vignette => "Vignette",
+        StackEffectKind.LensDistortion => "Lens Distortion",
+        StackEffectKind.NoiseReduction => "Spatial Noise Reduction",
+        StackEffectKind.Pixelation => "Mosaic / Pixelation",
+        StackEffectKind.EdgeDetection => "Edge Detection",
+        StackEffectKind.Displacement => "Wave Displacement",
+        StackEffectKind.TiltShift => "Tilt-Shift",
+        StackEffectKind.Halation => "Red Halation",
+        StackEffectKind.AdaptiveSharpen => "Contrast-Adaptive Sharpen",
         _ => "Unknown"
     };
 
@@ -74,6 +103,20 @@ internal static class StackEffectRules
         StackEffectKind.AudioTreble => (-12, 12, 3, "dB"),
         StackEffectKind.AudioHighPass => (20, 5000, 140, "Hz"),
         StackEffectKind.AudioLowPass => (200, 20000, 9000, "Hz"),
+        StackEffectKind.DirectionalMotionBlur => (0, 20, 5, "px"),
+        StackEffectKind.Glow => (0, 1, 0.35, "strength"),
+        StackEffectKind.FilmGrain => (0, 40, 12, "strength"),
+        StackEffectKind.ChromaticAberration => (0, 24, 3, "px"),
+        StackEffectKind.RadialBlur => (0, 0.35, 0.12, "×"),
+        StackEffectKind.Vignette => (0, 1, 0.5, "strength"),
+        StackEffectKind.LensDistortion => (-0.5, 0.5, 0.15, "×"),
+        StackEffectKind.NoiseReduction => (0, 4, 1, "px"),
+        StackEffectKind.Pixelation => (0, 64, 12, "px"),
+        StackEffectKind.EdgeDetection => (0, 2, 1, "strength"),
+        StackEffectKind.Displacement => (0, 48, 12, "px"),
+        StackEffectKind.TiltShift => (0, 1, 0.65, "strength"),
+        StackEffectKind.Halation => (0, 1, 0.25, "strength"),
+        StackEffectKind.AdaptiveSharpen => (0, 1, 0.5, "strength"),
         _ => throw new ArgumentOutOfRangeException(nameof(kind))
     };
 
