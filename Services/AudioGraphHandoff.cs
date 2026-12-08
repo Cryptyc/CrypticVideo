@@ -15,14 +15,15 @@ internal sealed class AudioGraphLease
     public CancellationTokenSource Cancel { get; }
     public Task Worker { get; }
     private readonly bool _ownsCancel;
+    private readonly AudioGraphAdmission.Lease? _admission;
     private int _disposed;
 
     public AudioGraphLease(RealtimeAudioOutputProvider output, BufferedWaveProvider[] buffers,
         RealtimeAudioMix? managed, Vst3LiveControls? plugins, CancellationTokenSource cancel,
-        Task worker, bool ownsCancel)
+        Task worker, bool ownsCancel, AudioGraphAdmission.Lease? admission = null)
     {
         Output = output; Buffers = buffers; Managed = managed; Plugins = plugins;
-        Cancel = cancel; Worker = worker; _ownsCancel = ownsCancel;
+        Cancel = cancel; Worker = worker; _ownsCancel = ownsCancel; _admission = admission;
     }
 
     public double QueueMs => Buffers.Min(b =>
@@ -38,11 +39,16 @@ internal sealed class AudioGraphLease
             catch (OperationCanceledException) when (Cancel.IsCancellationRequested) { }
             catch (Exception ex) { DiagnosticsLog.LogIgnored("Retired audio graph", ex); }
         }
-        finally { if (_ownsCancel) Cancel.Dispose(); }
+        finally
+        {
+            if (_ownsCancel) Cancel.Dispose();
+            _admission?.Dispose();
+        }
     }
 
     public static (AudioGraphLease Lease, Task<bool[]> Primed) Start(RenderSequence sequence,
-        double start, double end, CancellationToken parent)
+        double start, double end, CancellationToken parent,
+        AudioGraphAdmission.Lease admission)
     {
         var hasPlugins = Vst3AudioPreparation.HasEffects(sequence);
         var mix = hasPlugins ? null : RealtimeAudioMix.TryCreate(sequence);
@@ -82,7 +88,7 @@ internal sealed class AudioGraphLease
         }
         var worker = Task.WhenAll(Enumerable.Range(0, stems.Length)
             .Select(i => Task.Run(() => Produce(i))));
-        return (new AudioGraphLease(output, buffers, mix, plugins, cancel, worker, true),
+        return (new AudioGraphLease(output, buffers, mix, plugins, cancel, worker, true, admission),
             Task.WhenAll(primed.Select(p => p.Task)));
     }
 }
@@ -291,7 +297,16 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
                     var time = Math.Ceiling((_origin + _switch.SubmittedFrames / 48000d + lead) * _fps) / _fps;
                     if (time + AudioSwitchProvider.FadeFrames / 48000d >= _end) break;
                     var sample = LoopPcmProvider.Frames(_origin, time);
-                    var candidate = AudioGraphLease.Start(next, time, _end, token);
+                    var hasPlugins = Vst3AudioPreparation.HasEffects(next);
+                    var cost = AudioGraphAdmission.Estimate(next,
+                        hasPlugins ? null : RealtimeAudioMix.TryCreate(next), hasPlugins, !hasPlugins);
+                    var admission = AudioGraphAdmission.Shared.TryAcquireReplacement(cost,
+                        AdaptivePreviewPolicy.HighMemoryPressure());
+                    if (admission is null)
+                        throw new InvalidOperationException("Replacement audio graph exceeds concurrent resource budget.");
+                    (AudioGraphLease Lease, Task<bool[]> Primed) candidate;
+                    try { candidate = AudioGraphLease.Start(next, time, _end, token, admission); }
+                    catch { admission.Dispose(); throw; }
                     try
                     {
                         bool[] ready;

@@ -219,18 +219,25 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
                 var staticGain = active ? Math.Pow(10, strip.GainDb / 20) : 0;
                 var trackSamples = _trackSamples[track];
                 var staticPan = Math.Clamp(strip.Pan, -1, 1);
+                var panAutomated = strip.PanAutomation is { Count: > 0 };
+                var gainAutomated = active && strip.GainAutomation is { Count: > 0 };
+                var staticLeft = Math.Cos(Math.Max(0, staticPan) * Math.PI / 2);
+                var staticRight = Math.Cos(Math.Max(0, -staticPan) * Math.PI / 2);
                 for (var i = 0; i < n; i++)
                 {
                     var time = _origin + (_position + done + i) / (double)RealtimeAudioMix.Rate;
-                    var gain = active && strip.GainAutomation is { Count: > 0 }
+                    var gain = gainAutomated
                         ? Math.Pow(10, RealtimeAudioMix.ValueAt(
                             strip.GainAutomation, time, strip.GainDb) / 20)
                         : staticGain;
-                    var pan = strip.PanAutomation is { Count: > 0 }
-                        ? Math.Clamp(RealtimeAudioMix.ValueAt(strip.PanAutomation, time, staticPan), -1, 1)
-                        : staticPan;
-                    var left = gain * Math.Cos(Math.Max(0, pan) * Math.PI / 2);
-                    var right = gain * Math.Cos(Math.Max(0, -pan) * Math.PI / 2);
+                    var left = gain * staticLeft;
+                    var right = gain * staticRight;
+                    if (panAutomated)
+                    {
+                        var pan = Math.Clamp(RealtimeAudioMix.ValueAt(strip.PanAutomation, time, staticPan), -1, 1);
+                        left = gain * Math.Cos(Math.Max(0, pan) * Math.PI / 2);
+                        right = gain * Math.Cos(Math.Max(0, -pan) * Math.PI / 2);
+                    }
                     if (_ramp > i)
                     {
                         var t = (RampFrames - _ramp + i + 1) / (double)RampFrames;

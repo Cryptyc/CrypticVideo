@@ -30,7 +30,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
 
     private async Task PlayContinuouslyAsync(RenderSequence sequence, double start,
         PreviewDecodeMode mode, int generation, bool gpuFirst, CancellationToken token,
-        double? endAt, RealtimeAudioMix? realtimeMix, bool streamVst3, bool loop, Vst3LiveControls? vstControls)
+        double? endAt, RealtimeAudioMix? realtimeMix, bool streamVst3, bool loop, Vst3LiveControls? vstControls,
+        AudioGraphAdmission.Lease admission)
     {
         var playbackEnd = endAt ?? sequence.DurationSeconds;
         var strictAudio = endAt.HasValue;
@@ -216,7 +217,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                 else if (!strictAudio)
                                 {
                                     var initial = new AudioGraphLease(renderAudio, buffers, realtimeMix,
-                                        vstControls, audioCancel, audioWorker, ownsCancel: false);
+                                        vstControls, audioCancel, audioWorker, ownsCancel: false, admission: admission);
                                     handoff = new AudioGraphHandoff(initial, origin, playbackEnd,
                                         sequence.FramesPerSecond, playbackToken, Fail);
                                     source = handoff.Provider;

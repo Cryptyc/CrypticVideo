@@ -34,6 +34,40 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("audio graph admission bounds overlapping work and releases cancellation", () =>
+{
+    var budget = new AudioGraphAdmission(12);
+    using var primary = budget.AcquirePrimaryAsync(8, CancellationToken.None).GetAwaiter().GetResult();
+    Expect(budget.TryAcquireReplacement(5, false) is null, "oversized overlap admitted");
+    Expect(budget.TryAcquireReplacement(4, true) is null, "speculation under pressure admitted");
+    using var replacement = budget.TryAcquireReplacement(4, false)!;
+    Expect(replacement is not null && budget.Snapshot.Graphs == 2, "valid overlap rejected");
+    using var cancel = new CancellationTokenSource();
+    var waiting = budget.AcquirePrimaryAsync(6, cancel.Token);
+    Expect(!waiting.IsCompleted && budget.Snapshot.WaitingPrimary == 1, "primary bypassed capacity");
+    cancel.Cancel();
+    try { waiting.GetAwaiter().GetResult(); } catch (OperationCanceledException) { }
+    Expect(budget.Snapshot.WaitingPrimary == 0, "cancelled admission stranded");
+    replacement!.Dispose();
+    primary.Dispose();
+    Expect(budget.Snapshot.Graphs == 0 && budget.Snapshot.Cost == 0, "resource lease leaked");
+});
+
+Check("managed compressor matches FFmpeg reference stereo RMS step response", () =>
+{
+    var channel = new RealtimeAudioDsp.Channel();
+    channel.Set(RealtimeAudioDsp.Strip.From(new AudioTrackSettings(
+        CompressorEnabled: true, CompressorThresholdDb: -18, CompressorRatio: 4)));
+    for (var i = 0; i < 48000; i++)
+    {
+        double l = i < 12000 ? .03 : .6;
+        double r = i < 12000 ? .03 : .2;
+        channel.Process(ref l, ref r);
+        if (i == 12100) Expect(Math.Abs(l - .37464777) < .00001, "attack response differs");
+        if (i == 24000) Expect(Math.Abs(l - .2521194) < .00001, "steady RMS response differs");
+    }
+});
+
 Check("audio graph handoff is sample exact and retires the old source", () =>
 {
     AudioGraphLease Lease(short sample, int frames)

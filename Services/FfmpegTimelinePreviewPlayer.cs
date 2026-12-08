@@ -132,11 +132,36 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         {
             try
             {
+                // Reserve the whole graph before opening any of its
+                // persistent children. A superseded generation releases
+                // its lease only after producer cleanup.
+                var reference = !streamVst3 && realtimeMix is null &&
+                    !Vst3AudioPreparation.HasEffects(sequence) && Vst3RealtimePreview.CanStageReference(sequence);
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
+                limit.CancelAfter(TimeSpan.FromSeconds(8));
+                using var admission = await AudioGraphAdmission.Shared.AcquirePrimaryAsync(
+                    AudioGraphAdmission.Estimate(sequence, realtimeMix, streamVst3, reference), limit.Token);
                 await PlayContinuouslyAsync(sequence, start, mode,
-                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3, loop, vstControls);
+                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3, loop, vstControls, admission);
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                if (generation == Generation)
+                    PlaybackFailed?.Invoke(generation, "Audio preview admission/start: " + ex.Message);
             }
             finally
             {
+                lock (_gate)
+                {
+                    if (generation == _generation)
+                    {
+                        _playing = false;
+                        _cancel = null;
+                        _realtimeAudioMix = null;
+                        _vst3LiveControls = null;
+                    }
+                }
                 cancellation.Dispose();
             }
         });

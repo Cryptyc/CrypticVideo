@@ -66,7 +66,7 @@ internal static class RealtimeAudioDsp
             Coeff.Eq(6000, s.EqHighDb, 2), s.CompressorEnabled,
             Linear(s.CompressorThresholdDb), Math.Max(1, s.CompressorRatio),
             Linear(s.DuckThresholdDb), Math.Max(1, s.DuckRatio),
-            Smooth(s.DuckAttackMs), Smooth(s.DuckReleaseMs));
+            DetectorCoefficient(s.DuckAttackMs), DetectorCoefficient(s.DuckReleaseMs));
     }
 
     private struct Filter
@@ -105,11 +105,11 @@ internal static class RealtimeAudioDsp
     internal sealed class Channel
     {
         private const int Fade = 240;
-        private static readonly double Attack = Smooth(20), Release = Smooth(250);
+        private static readonly double Attack = DetectorCoefficient(20), Release = DetectorCoefficient(250);
         private EqState _eq, _oldEq;
         private Strip? _current, _old;
         private int _fade;
-        private double _compression = 1;
+        private double _energy;
 
         public void Set(Strip next)
         {
@@ -137,32 +137,47 @@ internal static class RealtimeAudioDsp
                 r = oldR + (r - oldR) * mix;
                 if (--_fade == 0) _old = null;
             }
-            var peak = Math.Max(Math.Abs(l), Math.Abs(r));
-            var target = s.Compressor ? Gain(peak, s.Threshold, s.Ratio) : 1;
-            _compression = Approach(_compression, target, Attack, Release);
-            l *= _compression;
-            r *= _compression;
+            _energy = Detect(_energy, l, r, Attack, Release);
+            var gain = s.Compressor ? SoftKneeGain(_energy, s.Threshold, s.Ratio) : 1;
+            l *= gain;
+            r *= gain;
         }
     }
 
-    internal static double Gain(double level, double threshold, double ratio) =>
-        level <= threshold || level <= 0 ? 1 :
-        Math.Pow(Math.Max(1e-12, threshold) / level, 1 - 1 / Math.Max(1, ratio));
+    // FFmpeg acompressor/sidechaincompress defaults: average channel link,
+    // RMS detector, 2.82843 linear knee, 4000/(rate*ms) detector coefficient.
+    // Both preview and the shared filter builder keep these choices.
+    internal static double DetectorCoefficient(double ms) =>
+        Math.Min(1, 4000 / (Rate * Math.Max(.01, ms)));
+    internal static double Detect(double state, double left, double right, double attack, double release)
+    {
+        var average = (Math.Abs(left) + Math.Abs(right)) * .5;
+        var energy = average * average;
+        return state + (energy - state) * (energy > state ? attack : release);
+    }
+    internal static double SoftKneeGain(double energy, double threshold, double ratio)
+    {
+        if (energy <= 0 || ratio <= 1) return 1;
+        var level = Math.Sqrt(energy);
+        const double halfKnee = .5198603854199589; // log(sqrt(8))/2
+        if (level <= threshold * .5946035575013605) return 1;
+        var relative = Math.Log(level / Math.Max(1e-12, threshold));
+        var compressed = relative >= halfKnee ? relative :
+            (relative + halfKnee) * (relative + halfKnee) / (4 * halfKnee);
+        return Math.Exp((1 / ratio - 1) * compressed);
+    }
     internal static double Approach(double current, double target, double attack, double release) =>
         target + (current - target) * (target < current ? attack : release);
 
     internal sealed class Duck
     {
-        private double _energy, _gain = 1;
-        private static readonly double RmsSmooth = Smooth(10);
+        private double _energy;
         public double Process(double l, double r, Strip settings)
         {
-            _energy = (l * l + r * r) * .5 * (1 - RmsSmooth) + _energy * RmsSmooth;
-            _gain = Approach(_gain, Gain(Math.Sqrt(_energy), settings.DuckThreshold,
-                settings.DuckRatio), settings.DuckAttack, settings.DuckRelease);
-            return _gain;
+            _energy = Detect(_energy, l, r, settings.DuckAttack, settings.DuckRelease);
+            return SoftKneeGain(_energy, settings.DuckThreshold, settings.DuckRatio);
         }
-        public void Reset() { _energy = 0; _gain = 1; }
+        public void Reset() => _energy = 0;
     }
 
     internal sealed class Limiter
