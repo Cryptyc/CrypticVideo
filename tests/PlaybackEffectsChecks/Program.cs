@@ -56,6 +56,9 @@ Check("persistent realtime audio: stem eligibility, controls and bounded windows
     Near(RealtimeAudioMix.WindowSeconds(sequence, 0, 300), 300, "simple graph restarted");
     var distant = sequence with { Clips = new[] { clip with { Start = 100, Duration = 10 } } };
     Expect(RealtimeAudioMix.WindowSeconds(distant, 0, 300) <= 60, "distant delay not bounded");
+    var scheduled = sequence with { Clips = new[] { clip with { Start = 1.0 / 48000 } } };
+    Expect(TimelinePreviewGraph.AudioFilter(scheduled).Contains("adelay=1S:all=1"),
+        "clip start rounded to milliseconds");
     Near(RealtimeAudioMix.ValueAt(new[] { new AudioAutomationPoint(0, 0),
         new AudioAutomationPoint(2, -12) }, 1, 0), -6, "automation interpolation");
 
@@ -74,6 +77,11 @@ Check("persistent realtime audio: stem eligibility, controls and bounded windows
     Expect(BitConverter.ToInt16(result, result.Length - 4) == 8192, "live mute did not ramp");
     output.Read(result, 0, result.Length);
     Expect(result.All(b => b == 0) && output.UnderrunFrames == 0, "final device padding counted as underrun");
+    var empty = new NAudio.Wave.BufferedWaveProvider(new NAudio.Wave.WaveFormat(48000, 16, 2))
+        { ReadFully = false };
+    var starved = new RealtimeAudioOutputProvider(new[] { empty }, null, 0, .005);
+    starved.Read(result, 0, result.Length);
+    Expect(starved.UnderrunFrames == 240 && result.All(b => b == 0), "underrun not detected");
 });
 
 Check("timeline interval index agrees with linear queries on 10,000 clips and live edits", () =>

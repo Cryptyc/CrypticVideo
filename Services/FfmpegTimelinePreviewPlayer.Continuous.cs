@@ -122,7 +122,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         try
                         {
                             var results = await Task.WhenAll(audioPrimed.Select(p => p.Task)).WaitAsync(
-                                TimeSpan.FromMilliseconds(strictAudio ? 8000 : 1800), token);
+                                TimeSpan.FromMilliseconds(strictAudio || realtimeMix is not null ? 8000 : 1800), token);
                             ready = results.All(result => result);
                         }
                         catch (TimeoutException)
@@ -149,9 +149,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                             AudioTelemetry?.Invoke(generation, snapshot);
                                     });
                                 output = OpenAudioDevice(metered);
-                                if (!RememberOutput(output, generation)) return;
                                 audioClock = new DeviceAudioClock((IWavePosition)output);
-                                output.Play();
+                                if (!StartOutput(output, generation)) return;
                             }
                             catch (Exception ex)
                             {
@@ -703,9 +702,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     }
 
     /// <summary>
-    /// Hardware waveOutGetPosition reports bytes actually played (rather
-    /// than the number of bytes queued by FFmpeg). It is sampled on the
-    /// presentation worker, so all video frames follow that same clock.
+    /// Hardware output position reports bytes actually played (rather
+    /// than bytes queued by FFmpeg). Both endpoints use their own hardware
+    /// format and a single presentation clock.
     /// </summary>
     private static IWavePlayer OpenAudioDevice(IWaveProvider provider)
     {

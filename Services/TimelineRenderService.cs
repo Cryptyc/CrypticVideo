@@ -706,7 +706,7 @@ internal static class TimelineRenderService
             for (var n = 0; n < audio.Length; n++)
             {
                 var (clip, index) = audio[n];
-                var delayMs = Math.Max(0L, (long)Math.Round(clip.Start * 1000));
+                var delaySamples = Math.Max(0L, (long)Math.Round(clip.Start * 48000));
                 output.Append($"[{index}:a:0]");
                 output.Append(SourceProcessingService.AudioMapping(clip.SourceAudioMapping));
                 output.Append(TimeRemapFilterBuilder.Audio(clip,
@@ -716,13 +716,15 @@ internal static class TimelineRenderService
                 output.Append($"volume={gain}:eval=frame");
                 output.Append(StackEffectFilterBuilder.Audio(clip.Effects.EffectStack));
                 output.Append(DialogueCleanupFilterBuilder.Audio(clip.Effects.DialogueCleanup));
-                output.Append(",");
+                // Sample delays are expressed in the common 48 kHz rate.
+                // Keep exact clip scheduling even at fractional frame rates.
+                output.Append(",aresample=48000,");
                 if (clip.AudioTransition != AudioTransitionKind.None)
                 {
                     var inSeconds = Math.Max(0, clip.AudioFadeIn);
                     var outSeconds = Math.Max(0, clip.AudioFadeOut);
                     if (clip.AudioFadeLead > 0)
-                        output.Append($"adelay={Number(Math.Round(clip.AudioFadeLead * 1000))}:all=1,");
+                        output.Append($"adelay={Math.Max(0L, (long)Math.Round(clip.AudioFadeLead * 48000))}S:all=1,");
                     if (inSeconds > 0)
                         output.Append($"afade=t=in:st=0:d={Number(inSeconds)},");
                     if (outSeconds > 0)
@@ -730,7 +732,7 @@ internal static class TimelineRenderService
                     if (clip.AudioFadeLead > 0)
                         output.Append($"atrim=start={Number(clip.AudioFadeLead)}:duration={Number(clip.Duration)},asetpts=PTS-STARTPTS,");
                 }
-                output.Append($"adelay={delayMs}:all=1[audio{n}];");
+                output.Append($"adelay={delaySamples}S:all=1[audio{n}];");
             }
 
             var buses = new List<string>();

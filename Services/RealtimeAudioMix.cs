@@ -91,7 +91,9 @@ internal sealed class RealtimeAudioMix
             return remaining;
         var fps = sequence.FramesPerSecond;
         var frames = Math.Max(1, Math.Floor(TimelinePreviewGraph.WindowSeconds * fps));
-        return Math.Min(remaining, frames / fps);
+        var window = Math.Min(remaining, frames / fps);
+        // Avoid creating a final fractional-frame window that Slice rejects.
+        return remaining - window < .25 / fps ? remaining : window;
     }
 
     // Binary search avoids scanning hundreds of automation keys per sample.
@@ -156,6 +158,7 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
         // and the device's final partial buffer, without counting an underrun.
         Array.Clear(buffer, offset, count);
         var frames = (int)Math.Min(count / 4L, Math.Max(0, _length - _position));
+        if (frames == 0) return count;
         if (_mix is null)
         {
             var bytes = _buffers[0].Read(buffer, offset, frames * 4);

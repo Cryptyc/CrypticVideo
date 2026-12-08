@@ -17,6 +17,10 @@ The default master limiter is intentionally not approximated: disable it only
 if the project calls for an unmastered preview. Prepared VST3 stems retain
 their existing workflow; live plug-in processing is not implemented here.
 
+Clip and fade-lead delays use 48 kHz sample units instead of rounded
+milliseconds in the shared preview/export graph. Bounded trim playback retains
+the existing FFmpeg mix, and output-device start is serialized with Stop.
+
 The output never intentionally drops queued samples: incomplete PCM frames
 are accumulated, and underruns stop playback instead of silently shifting
 audio relative to video. All producers are tracked and cancelled together.

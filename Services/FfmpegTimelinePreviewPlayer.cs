@@ -101,7 +101,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 throw new ArgumentOutOfRangeException(nameof(endAt));
             endAt = Math.Min(end, sequence.DurationSeconds);
         }
-        var realtimeMix = RealtimeAudioMix.TryCreate(sequence);
+        var realtimeMix = endAt.HasValue ? null : RealtimeAudioMix.TryCreate(sequence);
         Interlocked.Exchange(ref _slowPreviewWindows, 0);
         var cancellation = new CancellationTokenSource();
         int generation;
@@ -240,12 +240,15 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         }
     }
 
-    private bool RememberOutput(IWavePlayer output, int generation)
+    private bool StartOutput(IWavePlayer output, int generation)
     {
         lock (_gate)
         {
-            if (generation != _generation) return false;
+            if (generation != _generation || !_playing) return false;
             _output = output;
+            // Serialize publication and start against Stop: an obsolete
+            // generation must never reopen its device after cancellation.
+            output.Play();
             return true;
         }
     }
