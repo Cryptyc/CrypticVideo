@@ -23,6 +23,8 @@ internal sealed class MaskPanel : UserControl
     private string[] _targetIds = Array.Empty<string>();
     // Set while the controls are being filled: picker changes then are not user choices.
     private bool _syncing;
+    private readonly TextBlock _modelStatus;
+    private readonly Button _configureModel,_forgetModel,_isolateSubject;
 
     private MaskSelection Selection => _host.MaskSelection;
 
@@ -58,9 +60,29 @@ internal sealed class MaskPanel : UserControl
             addRow.Children.Add(control);
         }
         root.Children.Add(addRow);
-        var isolate=new Button { Content="AI isolate subject (local ONNX…)" };
-        isolate.Click += async (_,_) => await _host.IsolateSubjectAsync();
-        root.Children.Add(isolate);
+        _modelStatus=new TextBlock {FontSize=10,TextWrapping=TextWrapping.Wrap,
+            Foreground=Brush.Parse("#B9CDE4")};
+        root.Children.Add(_modelStatus);
+        var modelRow=new WrapPanel {Orientation=Orientation.Horizontal};
+        _configureModel=new Button {Content="Choose / validate model…"};
+        _configureModel.Click+=async (_,_)=>await _host.ConfigureSubjectModelAsync();
+        _forgetModel=new Button {Content="Forget model"};
+        _forgetModel.Click+=(_,_)=>{
+            if(_host.IsTrackingMask)return;
+            try
+            {
+                SubjectModelPreferences.Save(null);
+                SubjectModelCache.Clear();
+                _host.SetStatus("Local AI model selection cleared.");
+                Sync(_host.SelectedClip);
+            }
+            catch(Exception ex){_host.SetStatus("Cannot clear model: "+ex.Message);}
+        };
+        modelRow.Children.Add(_configureModel);modelRow.Children.Add(_forgetModel);
+        root.Children.Add(modelRow);
+        _isolateSubject=new Button {Content="AI isolate subject (local ONNX)"};
+        _isolateSubject.Click+=async (_,_)=>await _host.IsolateSubjectAsync();
+        root.Children.Add(_isolateSubject);
         _picker = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
         _picker.SelectionChanged += (_, _) =>
         {
@@ -162,6 +184,16 @@ internal sealed class MaskPanel : UserControl
             if (!clip!.Masks.Any(mask => mask.Id == Selection.MaskId))
                 Selection.MaskId = clip.Masks.FirstOrDefault()?.Id;
             var chosen = Selection.MaskOf(clip);
+            var model=SubjectModelPreferences.Load();
+            _modelStatus.Text=model is null?"No trusted local AI model configured.":
+                "Local model: "+System.IO.Path.GetFileName(model.Path)+
+                (System.IO.File.Exists(model.Path)?" (validated selection; checked before use)":" (missing — choose again)");
+            _configureModel.IsEnabled=!_host.IsTrackingMask;
+            _forgetModel.IsEnabled=!_host.IsTrackingMask && model is not null;
+            _isolateSubject.IsEnabled=!_host.IsTrackingMask && !project.LockedTracks[clip.TrackIndex] &&
+                !clip.IsAdjustmentLayer && clip.Title is null && string.IsNullOrEmpty(clip.SourceSequenceId) &&
+                !clip.TimeRemap.Enabled && !clip.Stabilization.Enabled && clip.Masks.Count<ClipMask.MaxPerClip &&
+                project.Media.Any(a=>a.Id==clip.MediaId && a.HasVideo);
             var editable = !project.LockedTracks[clip.TrackIndex] && !_host.IsTrackingMask;
             _picker.ItemsSource = clip.Masks.Select(mask =>
                 $"{mask.Name} · {mask.Shape}" + (mask.Enabled ? "" : " · Off")).ToArray();

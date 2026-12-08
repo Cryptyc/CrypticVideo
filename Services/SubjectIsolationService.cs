@@ -12,13 +12,11 @@ internal static class SubjectIsolationService
     internal const int Side=320;
     private const int Pixels=Side*Side;
 
-    internal static async Task<MaskVertex[]> IsolateAsync(string path,double sourceTime,
-        string model,CancellationToken token)
+    internal sealed record SubjectContour(MaskVertex[] Vertices,int[] RingCounts);
+
+    internal static async Task<SubjectContour> IsolateAsync(string path,double sourceTime,
+        SubjectModelSettings model,CancellationToken token)
     {
-        var file=new FileInfo(model);
-        if(!file.Exists || file.Length<=0 || file.Length>256L*1024*1024 ||
-            !file.Extension.Equals(".onnx",StringComparison.OrdinalIgnoreCase))
-            throw new InvalidOperationException("Choose a self-contained ONNX model no larger than 256 MiB.");
         if(!double.IsFinite(sourceTime) || sourceTime<0) throw new ArgumentException("Invalid source time.");
         var info=new ProcessStartInfo { FileName=FfmpegMediaService.FindTool("ffmpeg"),
             UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true };
@@ -38,17 +36,13 @@ internal static class SubjectIsolationService
         return await Task.Run(()=>Infer(rgb,model,lease.Token),lease.Token);
     }
 
-    private static MaskVertex[] Infer(byte[] rgb,string path,CancellationToken token)
+    private static SubjectContour Infer(byte[] rgb,SubjectModelSettings model,CancellationToken token) =>
+        SubjectModelCache.Use(model,token,session=>Run(session,rgb,token));
+
+    private static SubjectContour Run(InferenceSession session,byte[] rgb,CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        using var settings=new SessionOptions { IntraOpNumThreads=2,InterOpNumThreads=1,
-            GraphOptimizationLevel=GraphOptimizationLevel.ORT_ENABLE_BASIC };
-        using var session=new InferenceSession(path,settings);
-        if(session.InputMetadata.Count!=1)throw new InvalidOperationException("Expected one RGB input.");
-        var input=session.InputMetadata.First();var shape=input.Value.Dimensions;
-        if(input.Value.ElementType!=typeof(float) || shape.Length!=4 ||
-            (shape[0]!=1 && shape[0]!=-1) || shape[1]!=3 || shape[2]!=Side || shape[3]!=Side)
-            throw new InvalidOperationException("Model must accept float32 [1,3,320,320] RGB.");
+        var input=session.InputMetadata.First();
         var tensor=new DenseTensor<float>(new[]{1,3,Side,Side});
         var mean=new[]{.485f,.456f,.406f};var std=new[]{.229f,.224f,.225f};
         var max=Math.Max(1,(int)rgb.Max());
@@ -56,10 +50,7 @@ internal static class SubjectIsolationService
         for(var y=0;y<Side;y++)
         for(var x=0;x<Side;x++)
             tensor[0,c,y,x]=(rgb[(y*Side+x)*3+c]/(float)max-mean[c])/std[c];
-        var output=session.OutputMetadata.First();var dims=output.Value.Dimensions;
-        if(output.Value.ElementType!=typeof(float) || dims.Length!=4 ||
-            (dims[0]!=1 && dims[0]!=-1) || dims[1]!=1 || dims[2]!=Side || dims[3]!=Side)
-            throw new InvalidOperationException("Expected first fused float32 [1,1,320,320] foreground output.");
+        var output=session.OutputMetadata.First();
         token.ThrowIfCancellationRequested();
         using var options=new RunOptions();
         using var registration=token.Register(()=>{try {options.Terminate=true;}catch(ObjectDisposedException){}});
@@ -68,7 +59,10 @@ internal static class SubjectIsolationService
             using var results=session.Run(new[]{NamedOnnxValue.CreateFromTensor(input.Key,tensor)},
                 new[]{output.Key},options);
             token.ThrowIfCancellationRequested();
-            return Contour(results.First().AsTensor<float>().ToArray(),token);
+            var prediction=results.First().AsTensor<float>();
+            if(!prediction.Dimensions.SequenceEqual(new[]{1,1,Side,Side}))
+                throw new InvalidOperationException("Unexpected model output dimensions.");
+            return ExtractContours(prediction.ToArray(),token);
         }
         catch(OnnxRuntimeException) when(token.IsCancellationRequested)
         {
@@ -76,14 +70,20 @@ internal static class SubjectIsolationService
         }
     }
 
-    internal static MaskVertex[] Contour(float[] values,CancellationToken token)
+    // Compatibility helper for existing single-region fixtures.
+    internal static MaskVertex[] Contour(float[] values,CancellationToken token) =>
+        ExtractContours(values,token).Vertices;
+
+    internal static SubjectContour ExtractContours(float[] values,CancellationToken token)
     {
         if(values.Length!=Pixels || values.Any(v=>!float.IsFinite(v)))
             throw new InvalidOperationException("Invalid segmentation output.");
         var min=values.Min();var max=values.Max();
         if(max-min<1e-5f)throw new InvalidOperationException("Model found no distinct subject.");
         var threshold=min+(max-min)*.5f;
-        var visited=new bool[Pixels];var best=new List<int>();var queue=new Queue<int>();
+        var visited=new bool[Pixels];var inside=new bool[Pixels];var queue=new Queue<int>();
+        var foreground=0;
+        // Keep every significant connected component, excluding noise specks.
         for(var start=0;start<Pixels;start++)
         {
             if((start&1023)==0)token.ThrowIfCancellationRequested();
@@ -103,10 +103,12 @@ internal static class SubjectIsolationService
                 }
                 Add(x-1,y);Add(x+1,y);Add(x,y-1);Add(x,y+1);
             }
-            if(component.Count>best.Count)best=component;
+            if(component.Count<64)continue;
+            foreach(var i in component)inside[i]=true;
+            foreground+=component.Count;
         }
-        if(best.Count<64 || best.Count>Pixels*.98)throw new InvalidOperationException("No usable foreground region.");
-        var inside=new bool[Pixels];foreach(var i in best)inside[i]=true;
+        if(foreground<64 || foreground>Pixels*.98)
+            throw new InvalidOperationException("No usable foreground region.");
         bool In(int x,int y)=>x>=0&&x<Side&&y>=0&&y<Side&&inside[y*Side+x];
         var edges=new Dictionary<(int X,int Y),List<(int X,int Y)>>();
         void Edge((int X,int Y) a,(int X,int Y) b)
@@ -114,15 +116,29 @@ internal static class SubjectIsolationService
             if(!edges.TryGetValue(a,out var list))edges[a]=list=new();
             list.Add(b);
         }
-        foreach(var i in best)
+        for(var i=0;i<Pixels;i++)
         {
+            if((i&1023)==0)token.ThrowIfCancellationRequested();
+            if(!inside[i])continue;
             var x=i%Side;var y=i/Side;
             if(!In(x,y-1))Edge((x,y),(x+1,y));
             if(!In(x+1,y))Edge((x+1,y),(x+1,y+1));
             if(!In(x,y+1))Edge((x+1,y+1),(x,y+1));
             if(!In(x-1,y))Edge((x,y+1),(x,y));
         }
-        List<(int X,int Y)> outer=new();double largest=0;
+        static double Cross((int X,int Y) a,(int X,int Y) b,(int X,int Y) c)
+            =>(double)(b.X-a.X)*(c.Y-a.Y)-(double)(b.Y-a.Y)*(c.X-a.X);
+        static double SignedArea(IReadOnlyList<(int X,int Y)> loop)
+        {
+            double area=0;
+            for(var i=0;i<loop.Count;i++)
+            {
+                var a=loop[i];var b=loop[(i+1)%loop.Count];
+                area+=(double)a.X*b.Y-(double)b.X*a.Y;
+            }
+            return area*.5;
+        }
+        var rings=new List<List<(int X,int Y)>>();
         foreach(var start in edges.Keys.ToArray())
         {
             while(edges.TryGetValue(start,out var remaining)&&remaining.Count>0)
@@ -132,6 +148,7 @@ internal static class SubjectIsolationService
                 var previous=(X:start.X-1,Y:start.Y);
                 do
                 {
+                    if((loop.Count&1023)==0)token.ThrowIfCancellationRequested();
                     loop.Add(current);
                     if(!edges.TryGetValue(current,out var next)||next.Count==0)break;
                     var dx=current.X-previous.X;var dy=current.Y-previous.Y;
@@ -143,37 +160,84 @@ internal static class SubjectIsolationService
                     }
                     var end=next.OrderBy(Rank).First();next.Remove(end);previous=current;current=end;
                 }while(current!=start);
-                if(current!=start||loop.Count<3)continue;
-                double area=0;
-                for(var i=0;i<loop.Count;i++)
-                {
-                    var a=loop[i];var b=loop[(i+1)%loop.Count];
-                    area+=(double)a.X*b.Y-(double)b.X*a.Y;
-                }
-                if(area>largest){largest=area;outer=loop;}
+                if(current!=start||loop.Count<3||Math.Abs(SignedArea(loop))<64)continue;
+                var points=loop.Where((p,i)=>Cross(loop[(i+loop.Count-1)%loop.Count],p,
+                    loop[(i+1)%loop.Count])!=0).ToList();
+                if(points.Count>=3)rings.Add(points);
             }
         }
-        if(outer.Count<3)throw new InvalidOperationException("Could not trace subject boundary.");
-        static double Area((int X,int Y) a,(int X,int Y) b,(int X,int Y) c)
-            =>Math.Abs((double)(b.X-a.X)*(c.Y-a.Y)-(double)(b.Y-a.Y)*(c.X-a.X));
-        var points=outer.Where((b,i)=>Area(outer[(i+outer.Count-1)%outer.Count],b,
-            outer[(i+1)%outer.Count])>0).ToList();
-        // Bound the quadratic simplification stage for pathological noisy
-        // predictions. Ask for a better model instead of freezing the editor.
-        if(points.Count>4096)
-            throw new InvalidOperationException("Foreground is too fragmented to form a reliable contour.");
-        while(points.Count>ClipMask.MaxPolygonVertices)
+        if(rings.Count==0)throw new InvalidOperationException("Could not trace subject boundaries.");
+        if(rings.Count>ClipMask.MaxPolygonRings || rings.Sum(r=>r.Count)>4096)
+            throw new InvalidOperationException("Foreground has too many significant contours. Choose a cleaner frame or model.");
+        // Allocate the shared detail budget by removing the smallest
+        // triangle globally. Preserve ring orientation, and reject
+        // shortcuts that cross other boundary segments.
+        static bool Crossing((int X,int Y) a,(int X,int Y) b,(int X,int Y) c,(int X,int Y) d)
+            =>Cross(a,b,c)*Cross(a,b,d)<0 && Cross(c,d,a)*Cross(c,d,b)<0;
+        bool SafeRemoval(int ring,int i)
+        {
+            var points=rings[ring];var n=points.Count;
+            var prev=(i+n-1)%n;var next=(i+1)%n;
+            var a=points[prev];var b=points[next];
+            for(var j=0;j<rings.Count;j++)
+            {
+                var other=rings[j];
+                for(var k=0;k<other.Count;k++)
+                {
+                    if(j==ring && (k==prev||k==i))continue;
+                    if(Crossing(a,b,other[k],other[(k+1)%other.Count]))return false;
+                }
+            }
+            return true;
+        }
+        // Remove low-area vertices with a bounded number of candidate
+        // intersection checks per step. Reject unrepresentable geometry
+        // rather than connecting rings or silently erasing a hole.
+        var total=rings.Sum(r=>r.Count);
+        while(total>ClipMask.MaxPolygonVertices)
         {
             token.ThrowIfCancellationRequested();
-            var index=0;var error=double.PositiveInfinity;
-            for(var i=0;i<points.Count;i++)
+            var candidates=new List<(double Error,int Ring,int Index)>();
+            for(var j=0;j<rings.Count;j++)
             {
-                var area=Area(points[(i+points.Count-1)%points.Count],points[i],points[(i+1)%points.Count]);
-                if(area<error){index=i;error=area;}
+                var r=rings[j];if(r.Count<=4)continue;
+                for(var i=0;i<r.Count;i++)
+                    candidates.Add((Math.Abs(Cross(r[(i+r.Count-1)%r.Count],r[i],r[(i+1)%r.Count])),j,i));
             }
-            points.RemoveAt(index);
+            var found=false;
+            foreach(var candidate in candidates.OrderBy(c=>c.Error).Take(64))
+            {
+                if(!SafeRemoval(candidate.Ring,candidate.Index))continue;
+                var r=rings[candidate.Ring];var original=SignedArea(r);
+                var point=r[candidate.Index];r.RemoveAt(candidate.Index);
+                var after=SignedArea(r);
+                if(Math.Sign(original)!=Math.Sign(after) || Math.Abs(after)<1)
+                {r.Insert(candidate.Index,point);continue;}
+                total--;found=true;break;
+            }
+            if(!found)throw new InvalidOperationException("Subject detail exceeds the editable contour budget.");
         }
-        if(points.Count<3)throw new InvalidOperationException("Subject contour collapsed.");
-        return points.Select(p=>new MaskVertex(p.X/(double)Side,p.Y/(double)Side)).ToArray();
+        // Validate the simplified topology against the original foreground.
+        // A removed tiny hole/speck is permitted; large coverage errors are not.
+        int difference=0;
+        for(var y=0;y<Side;y+=2)
+        {
+            token.ThrowIfCancellationRequested();
+            for(var x=0;x<Side;x+=2)
+            {
+                var covered=false;var px=x+.5;var py=y+.5;
+                foreach(var r in rings)
+                for(var i=0;i<r.Count;i++)
+                {
+                    var a=r[i];var b=r[(i+1)%r.Count];
+                    if((a.Y>py)!=(b.Y>py) && px<a.X+(py-a.Y)*(b.X-a.X)/(b.Y-a.Y))covered=!covered;
+                }
+                if(covered!=inside[y*Side+x])difference++;
+            }
+        }
+        if(difference*4>Math.Max(128,foreground*.18))
+            throw new InvalidOperationException("Subject detail cannot be represented reliably with 64 editable vertices.");
+        return new(rings.SelectMany(r=>r.Select(p=>new MaskVertex(p.X/(double)Side,p.Y/(double)Side))).ToArray(),
+            rings.Select(r=>r.Count).ToArray());
     }
 }

@@ -22,6 +22,7 @@ public partial class MainWindow
     bool IClipEditHost.IsTrackingMask => _maskTrackingCancellation is not null;
     Task IClipEditHost.TrackMaskAsync(bool backwards) => TrackMaskAsync(backwards);
     Task IClipEditHost.IsolateSubjectAsync() => IsolateSubjectAsync();
+    Task IClipEditHost.ConfigureSubjectModelAsync() => ConfigureSubjectModelAsync();
     void IClipEditHost.CancelMaskTracking() => _maskTrackingCancellation?.Cancel();
     void IClipEditHost.RefreshMaskOverlay() => UpdateMaskOverlay();
 
@@ -137,6 +138,40 @@ public partial class MainWindow
         };
     }
 
+    private async Task<SubjectModelSettings?> PickSubjectModelAsync(CancellationToken token)
+    {
+        var picked=await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions {
+            Title="Choose a trusted self-contained local U²-Net ONNX model (320×320 RGB)",
+            AllowMultiple=false,
+            FileTypeFilter=new[]{new FilePickerFileType("ONNX model"){Patterns=new[]{"*.onnx"}}}
+        });
+        var path=picked.FirstOrDefault()?.TryGetLocalPath();
+        if(string.IsNullOrWhiteSpace(path))return null;
+        token.ThrowIfCancellationRequested();
+        SetStatus("Validating local ONNX model and memory requirements…");
+        var model=await SubjectModelCache.ValidateAsync(path,token);
+        token.ThrowIfCancellationRequested();
+        SubjectModelPreferences.Save(model);
+        SetStatus("Validated subject model: "+System.IO.Path.GetFileName(model.Path));
+        return model;
+    }
+
+    private async Task ConfigureSubjectModelAsync()
+    {
+        if(_maskTrackingCancellation is not null)return;
+        using var cancellation=new CancellationTokenSource();
+        _maskTrackingCancellation=cancellation;
+        UpdateInspector();
+        try {await PickSubjectModelAsync(cancellation.Token);}
+        catch(OperationCanceledException){SetStatus("Model validation cancelled.");}
+        catch(Exception ex){SetStatus("Model validation failed: "+ex.Message);}
+        finally
+        {
+            if(ReferenceEquals(_maskTrackingCancellation,cancellation))_maskTrackingCancellation=null;
+            UpdateInspector();
+        }
+    }
+
     private async Task IsolateSubjectAsync()
     {
         var project=_project;
@@ -157,33 +192,32 @@ public partial class MainWindow
             Math.Max(0,duration-1.0/project.FrameRate));
         try
         {
-            var picked=await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions {
-                Title="Choose a trusted local U²-Net ONNX model (320×320 RGB)",AllowMultiple=false,
-                FileTypeFilter=new[]{new FilePickerFileType("ONNX model"){Patterns=new[]{"*.onnx"}}}
-            });
-            var model=picked.FirstOrDefault()?.TryGetLocalPath();
-            if(string.IsNullOrWhiteSpace(model)) return;
             bool Current()=>request.Current(_project) && clip.Masks.Count<ClipMask.MaxPerClip;
             if(!Current() || _maskTrackingCancellation is not null) return;
             PausePlayback();
             using var cancellation=new CancellationTokenSource();
             _maskTrackingCancellation=cancellation;
             UpdateInspector();
-            SetStatus("Isolating subject on the current source frame (local CPU inference)…");
             try
             {
+                var model=SubjectModelPreferences.Load()??await PickSubjectModelAsync(cancellation.Token);
+                if(model is null)return;
+                cancellation.Token.ThrowIfCancellationRequested();
+                if(!Current()){SetStatus("Isolation discarded: clip or source changed.");return;}
+                SetStatus("Isolating subject on the current source frame (local CPU inference)…");
                 var contour=await SubjectIsolationService.IsolateAsync(asset.FilePath,time,model,cancellation.Token);
                 cancellation.Token.ThrowIfCancellationRequested();
                 if(!Current()) {SetStatus("Isolation discarded: clip or source changed.");return;}
                 var mask=ClipMask.CreatePolygon("AI subject") with {
-                    PolygonVertices=contour, TrackingMode=MaskTrackingMode.Similarity };
+                    PolygonVertices=contour.Vertices,PolygonRingCounts=contour.RingCounts,
+                    TrackingMode=MaskTrackingMode.Similarity };
                 if(!ClipMask.IsValid(mask,duration)) throw new InvalidOperationException("Invalid AI contour.");
                 BeginEdit();
                 clip.Masks.Add(mask);
                 if(ReferenceEquals(SelectedClip(),clip)) _maskSelection.MaskId=mask.Id;
                 CommitEdit();
                 QueueEffectRefresh(clip);
-                SetStatus("Subject contour created. Refine its vertices or track it forward/backward.");
+                SetStatus($"Subject isolated: {contour.RingCounts.Length} contour(s), {contour.Vertices.Length} editable vertices. Refine or track the mask.");
             }
             finally
             {
