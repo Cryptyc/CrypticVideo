@@ -147,11 +147,14 @@ internal sealed class AudioSwitchProvider : IWaveProvider
                 if (pending is not null) n = (int)Math.Min(n, pending.Sample - position);
                 active.Output.Read(buffer, offset + done * 4, n * 4);
             }
-            else if ((_fade == 0 && position > pending.Sample) || Failure is not null)
+            else if ((_fade == 0 && position > pending.Sample) ||
+                Volatile.Read(ref _failure) is not null || pending.Lease.Worker.IsFaulted ||
+                active.Worker.IsFaulted)
             {
+                // Avoid touching Task.Exception on the endpoint thread.
                 // Do not publish misaligned samples if an unusually large
                 // endpoint read crossed the scheduling guard.
-                Volatile.Write(ref _failure, "Audio graph handoff missed its sample deadline.");
+                Volatile.Write(ref _failure, "Audio graph handoff missed its deadline or a producer failed.");
                 active.Output.Read(buffer, offset + done * 4, n * 4);
             }
             else
@@ -273,8 +276,7 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
                 RenderSequence next;
                 lock (_gate)
                 {
-                    if (_requested is not { } request)
-                    { _running = false; return; }
+                    if (_requested is not { } request) return;
                     next = request;
                     _requested = null;
                 }
@@ -328,7 +330,19 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
             Volatile.Write(ref _failure, ex.Message);
             if (!token.IsCancellationRequested) _failed("Audio graph handoff: " + ex.Message);
         }
-        finally { lock (_gate) _running = false; }
+        finally
+        {
+            lock (_gate)
+            {
+                // An edit can arrive after the empty-queue check but before
+                // this worker exits. Keep ownership until this atomic exit
+                // and start exactly one successor if necessary.
+                if (_requested is not null && !token.IsCancellationRequested && Failure is null)
+                    _worker = Task.Run(WorkAsync);
+                else
+                    _running = false;
+            }
+        }
     }
 
     public async ValueTask DisposeAsync()

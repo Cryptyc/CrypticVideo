@@ -1,4 +1,4 @@
-# PR 10 — Persistent real-time audio engine (initial integration)
+# PR 10 — Persistent real-time audio engine
 
 Timeline preview now prefers shared event-driven WASAPI, falling back to WaveOut
 if initialization fails. The video clock follows the actual endpoint byte
@@ -52,7 +52,7 @@ gain/pan/mute/solo edits while playing (master limiter off), master limiter
 compatibility, device unplug, seeks, trim loops, and GPU-first playback. Compare
 preview and exported audio, and monitor resource usage and WASAPI fallback.
 
-## Outstanding PR 10 scope
+## Remaining limitations and verification
 Most planned functions are integrated. Remaining limitations:
 seamless native plug-in latency renegotiation (one bounded automatic re-prime
 is implemented), full-history seek state, calibrated hardware round-trip
@@ -73,7 +73,8 @@ its original timeline range. Downstream automation accounts for upstream
 plug-in latency. The audio device starts only after compensated PCM is primed.
 No IPC, native plug-in work, or waits occur on the audio-device callback.
 
-Master-only chains run after the existing complete graph. Staged clip/track
+Master-only chains run after the reference mix (staged when eligible).
+Staged clip/track
 chains retain exact FFmpeg master limiting, normalization and sidechain
 ducking; paired target/detector buses use a four-channel float pipe and the
 shared sidechaincompress filter. Nested VST3 streams recursively through the
@@ -86,7 +87,8 @@ audio, including non-VST3 EBU normalization; very large graphs retain the
 bounded compatibility path. Live VST3 wet lookahead is bounded
 to 600 ms (plus filter/endpoint buffering), with a 200 ms priming target. Playback seeks/restarts reset native state and process up to one second of
 preceding programme before discarding its sample-exact output. Preset and
-topology edits restart the graph. Parameter/automation edits publish immutable per-chain updates at
+topology edits can prime a replacement graph or fall back to restart.
+Parameter/automation edits publish immutable per-chain updates at
 the next unprocessed block without restarting the native processor. Existing
 buffered PCM may delay audibility. A changed reported latency rejects that block
 and requests one automatic re-prime at the current playhead per edit revision;

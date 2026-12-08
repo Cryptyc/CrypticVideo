@@ -73,8 +73,8 @@ are untouched during preparation.
 **Streaming preview (PR 10):** supported clip, track and master chains use
 persistent isolated workers, binary float PCM blocks and per-chain automatic
 delay compensation. Preview primes compensated lookahead instead of bouncing
-the entire timeline. Master-only chains preserve the existing FFmpeg mix;
-flat staged graphs retain built-in track/master filters. Staged ducking uses the reference FFmpeg sidechain filter. Forward,
+the entire timeline. Master-only chains preserve the reference FFmpeg mix;
+staged graphs retain persistent built-in track/master filters. Staged ducking uses the reference FFmpeg sidechain filter. Forward,
 same-rate, frame-aligned nested VST3 streams recursively. Complex remapped
 or mixed-rate nested graphs and graphs beyond staged resource limits still
 use cached prepared stems; trim loops repeat fully prepared short PCM. Rebuild the optional

@@ -6,7 +6,8 @@ namespace CrypticVideo.Services;
 
 /// <summary>Persistent per-track FFmpeg stems with a managed, sample-clocked
 /// output mixer. The compatibility graph remains authoritative for master
-/// mastering, sidechain processing, nested graphs and plug-in hosting.</summary>
+/// integrated loudness, spectral NR and plug-in hosting. The managed
+/// preview path provides bounded live EQ, compression, ducking and limiting.</summary>
 internal sealed class RealtimeAudioMix
 {
     public const int Rate = 48000;

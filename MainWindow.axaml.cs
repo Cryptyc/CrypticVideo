@@ -1772,8 +1772,17 @@ public partial class MainWindow : Window
         var fresh = CapturePreviewSequence();
         // Audio-only edits do not reopen a software video decoder. Use the
         // exact video graph and source identity, not the mutable project model.
-        if (_activePlaybackVideoSequence is not { } previous ||
-            PlaybackVideoIdentity.Of(previous) != PlaybackVideoIdentity.Of(fresh))
+        var sameVideo = false;
+        try
+        {
+            sameVideo = _activePlaybackVideoSequence is { } previous &&
+                PlaybackVideoIdentity.Of(previous) == PlaybackVideoIdentity.Of(fresh);
+        }
+        catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
+        {
+            DiagnosticsLog.LogIgnored("Playback video identity", ex);
+        }
+        if (!sameVideo)
         {
             if (!_compositePlayer.ReplaceVideoGraph(fresh, _project.PlayheadSeconds,
                     out var videoGraph)) return false;
