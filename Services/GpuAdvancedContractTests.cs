@@ -81,6 +81,35 @@ internal static class GpuAdvancedContractTests
             frame.Layers[0].Effect1.X == 2 &&
             frame.Layers[0].Effect1.Y > 0,
             "Up to four ordered effect-stack entries must retain automation.");
+        var analytic = adjustment with
+        {
+            Effects = adjustment.Effects with { EffectStack = new[] {
+                StackEffectRules.Create(StackEffectKind.Vignette) with
+                    { Parameter1 = .3, Parameter2 = .6 },
+                StackEffectRules.Create(StackEffectKind.LensFlare) with
+                    { AmountKeys = new[] { new StackAmountKeyframe(0, 0),
+                        new StackAmountKeyframe(4, 1) } }
+            } }
+        };
+        var analyticFrame = GpuCompositePlan.Build(Sequence(analytic),
+            Array.Empty<MediaAsset>()).Evaluate(2).Layers[0];
+        Require(analyticFrame.Effect0.X == 10 &&
+            Math.Abs(analyticFrame.Effect0.Z - .3f) < 1e-5 &&
+            Math.Abs(analyticFrame.Effect0.W - .6f) < 1e-5 &&
+            analyticFrame.Effect1.X == 11 &&
+            Math.Abs(analyticFrame.Effect1.Y - .5f) < 1e-5,
+            "Native analytic effects must retain their controls and automation.");
+        var temporalRejected = false;
+        try
+        {
+            GpuCompositePlan.Build(Sequence(analytic with
+            {
+                Effects = analytic.Effects with { EffectStack = new[] {
+                    StackEffectRules.Create(StackEffectKind.MotionTrails) } }
+            }), Array.Empty<MediaAsset>());
+        }
+        catch (NotSupportedException) { temporalRejected = true; }
+        Require(temporalRejected, "Temporal effects must not disappear in native GPU rendering.");
         Require(graph.Evaluate(-1).Times[0] == -1 &&
             graph.Evaluate(6).Times[0] == -1,
             "Adjustment stage must obey clip visibility intervals.");
