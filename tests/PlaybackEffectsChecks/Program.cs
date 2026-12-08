@@ -4,6 +4,13 @@ using System.Text.Json;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
+// Dispatch isolated stress workers before running the ordinary regression suite.
+if (ReliabilityStress.IsMode(args))
+{
+    Environment.ExitCode = await ReliabilityStress.RunAsync(args);
+    return;
+}
+
 // This headless console harness is intentionally opt-in. It exercises the
 // same production frame-identity, keyframe and undo paths used by the GUI,
 // without Avalonia windows, FFmpeg launches or an automated CI workflow.
