@@ -7,7 +7,7 @@ using CrypticVideo.Services;
 internal static class ReliabilityStress
 {
     private static readonly string[] Scenarios =
-        ["resources", "audio-admission", "editing-persistence", "scrub-generations", "large-timeline-cache", "gpu-admission", "helper-faults", "runner-lifetime"];
+        ["resources", "audio-admission", "editing-persistence", "scrub-generations", "large-timeline-cache", "gpu-admission", "helper-faults", "runner-lifetime", "deep-history", "cache-cycles", "runner-regression"];
     private static readonly TimeSpan CaseTimeout = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(15);
 
@@ -88,10 +88,21 @@ internal static class ReliabilityStress
                     case "helper-faults": await Helpers(workerRounds); break;
                     case "runner-lifetime": await RunnerLifetime(); break;
                     case "integration": await ReliabilityIntegration.RunAsync(workerSeed, workerRounds); break;
+                    case "deep-history": ReliabilityCoverage.DeepHistory(workerRounds); break;
+                    case "cache-cycles": ReliabilityCoverage.CacheCycles(workerSeed, workerRounds); break;
+                    case "runner-regression": await RunnerRegression(); break;
                 }
+                ReliabilityCoverage.Measure(workerRounds, final: true);
                 using (var self = Process.GetCurrentProcess())
                     Console.WriteLine($"METRICS managedAllocatedBytes={GC.GetTotalAllocatedBytes()} peakWorkingSetBytes={self.PeakWorkingSet64}");
                 Console.WriteLine("PASS " + args[1]);
+                if (Environment.GetEnvironmentVariable("CRYPTICVIDEO_STRESS_COMPLETION") is { } completion)
+                    await File.WriteAllTextAsync(completion, JsonSerializer.Serialize(new
+                    {
+                        Scenario = args[1], Rounds = workerRounds,
+                        Completed = args[1] is "runner-lifetime" or "runner-regression" ? 1 :
+                            args[1] == "deep-history" ? Math.Max(120, workerRounds) : workerRounds
+                    }));
                 return 0;
             }
             int seed = 142026, rounds = args[0] == "--reliability-integration" ? 20 : 100;
@@ -264,6 +275,7 @@ internal static class ReliabilityStress
     private static void Step(int round)
     {
         if (round % 25 == 0) Console.WriteLine($"round={round}");
+        ReliabilityCoverage.Measure(round);
     }
 
     private static void Empty(GlobalResourceManager manager)
@@ -406,6 +418,7 @@ internal static class ReliabilityStress
             for (int i = 0; i < 128; i++)
                 project.Clips.Add(new TimelineClip { Name = "clip-" + i, MediaId = media.Id,
                     TrackIndex = 2, Start = i * 4, Duration = 3 });
+            ReliabilityCoverage.EnrichProject(project);
             var history = new TimelineEditHistory();
             for (int round = 0; round < rounds; round++)
             {
@@ -438,7 +451,9 @@ internal static class ReliabilityStress
                 using var deadline = new CancellationTokenSource(OperationTimeout);
                 var doc = ProjectFileService.Capture(project, path, false, 300, 300);
                 await ProjectFileService.SaveAsync(doc, path, deadline.Token);
-                var reopened = ProjectFileService.ToModel(await ProjectFileService.ReadAsync(path, deadline.Token), path);
+                var loaded = await ProjectFileService.ReadAsync(path, deadline.Token);
+                ReliabilityCoverage.CheckFingerprint(project, doc, path, loaded);
+                var reopened = ProjectFileService.ToModel(loaded, path);
                 Require(project.Clips.Select(c => (c.Id, c.MediaId, c.TrackIndex, c.Start, c.Duration, c.SourceIn, c.Name))
                     .SequenceEqual(reopened.Clips.Select(c =>
                         (c.Id, c.MediaId, c.TrackIndex, c.Start, c.Duration, c.SourceIn, c.Name))) &&
@@ -633,7 +648,7 @@ internal static class ReliabilityStress
     {
         var admission = new GpuWorkloadAdmission();
         var workload = new GpuPreviewWorkloadBudget();
-        for (int round = 0; round < Math.Min(rounds, 40); round++)
+        for (int round = 0; round < rounds; round++)
         {
             Step(round);
             using var deadline = new CancellationTokenSource(OperationTimeout);
@@ -668,8 +683,7 @@ internal static class ReliabilityStress
     private static async Task Helpers(int rounds)
     {
         var manager = new GlobalResourceManager(3, 3);
-        // Process startup is deliberately bounded independently of the cheap managed loops.
-        for (int round = 0; round < Math.Min(rounds, 40); round++)
+        for (int round = 0; round < rounds; round++)
         {
             Step(round);
             using var deadline = new CancellationTokenSource(OperationTimeout);
