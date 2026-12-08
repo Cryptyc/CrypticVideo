@@ -63,8 +63,121 @@ internal static class Vst3StreamingSmoke
                 if (Math.Abs(sample - expected) > 4)
                     throw new InvalidOperationException($"Unexpected impulse sample {frame}: {sample}, expected {expected}.");
             }
+
+            // The same source branches into pre/post sends, then passes
+            // through two compensated submix workers before reconverging.
+            strips = Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToArray();
+            strips[3] = new AudioTrackSettings(Routing: new TrackAudioRouting(
+                Output: MixerDestination.Dialogue, SendEnabled: true, SendGainDb: 0, PreFader: true,
+                AdditionalSends: new[] { new MixerSend("Music", 0, false, true) }));
+            sequence = new RenderSequence(new[] { clip with { Vst3Effects = null } }, 1,
+                SequenceSettings.Default, strips, new MasterAudioSettings(LimiterEnabled: false,
+                    Buses: new MixerBusBank(Dialogue: new MixerBusSettings(OutputBusId: "Music",
+                        Vst3Effects: new[] { Effect(333) }),
+                        Music: new MixerBusSettings(Vst3Effects: new[] { Effect(700) }))));
+            pcm = new BufferedWaveProvider(new WaveFormat(rate, 16, 2))
+                { BufferDuration = TimeSpan.FromSeconds(4), ReadFully = false };
+            primed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var meters = new StreamBusMeters(sequence);
+            opened = closed = processed = 0;
+            await Vst3RealtimePreview.ProduceAsync(sequence, 0, 1, pcm, primed, timeout.Token,
+                (chain, _, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    Interlocked.Increment(ref opened);
+                    return Task.FromResult<IVst3StreamingSession>(new Delay(chain.Sum(e => int.Parse(e.Id)),
+                        () => Interlocked.Increment(ref processed), () => Interlocked.Increment(ref closed)));
+                }, meters: meters);
+            if (!await primed.Task || pcm.Read(result, 0, result.Length) != result.Length ||
+                pcm.BufferedBytes != 0 || opened != 2 || closed != 2)
+                throw new InvalidOperationException("Submix insert lifecycle/length differs.");
+            for (var frame = 0; frame < rate; frame++)
+            for (var channel = 0; channel < 2; channel++)
+            {
+                var sample = BinaryPrimitives.ReadInt16LittleEndian(result.AsSpan(frame * 4 + channel * 2, 2));
+                var expected = frame == clipStart + impulse ? 24576 : 0;
+                if (Math.Abs(sample - expected) > 4)
+                    throw new InvalidOperationException($"Routed impulse {frame}: {sample}, expected {expected}.");
+            }
+            var peaks = meters.Read();
+            if (Math.Abs(peaks.Single(p => p.Id == "Music").Left - .5) > 1e-6 ||
+                Math.Abs(peaks.Single(p => p.Id == "Auxiliary").Left - .25) > 1e-6)
+                throw new InvalidOperationException("Submix streaming peak mismatch.");
+
+            // The first bus fails while a sibling waits. The routed graph
+            // must cancel the sibling instead of waiting for the outer timeout.
+            var bank = sequence.MasterAudio!.Buses!;
+            sequence = sequence with { MasterAudio = sequence.MasterAudio with
+            {
+                Buses = bank.Set("Auxiliary", new MixerBusSettings(Vst3Effects: new[] { Effect(1) }))
+            }};
+            pcm = new BufferedWaveProvider(new WaveFormat(rate, 16, 2))
+                { BufferDuration = TimeSpan.FromSeconds(4), ReadFully = false };
+            primed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var failureTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var blocked = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var failed = false;
+            try
+            {
+                await Vst3RealtimePreview.ProduceAsync(sequence, 0, 1, pcm, primed, failureTimeout.Token,
+                    (chain, _, _) => Task.FromResult<IVst3StreamingSession>(
+                        new BranchFailure(chain[0].Id == "1", blocked)));
+            }
+            catch (IOException) { failed = true; }
+            catch (InvalidOperationException) { failed = true; }
+            if (!failed || failureTimeout.IsCancellationRequested)
+                throw new InvalidOperationException("Parallel route fault was swallowed or stalled.");
+
+            // A downstream process that exits without consuming stdin must
+            // release a producer whose token was captured before the filter.
+            // The local feed token alone cannot release that producer.
+            using var external = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            using var graph = CancellationTokenSource.CreateLinkedTokenSource(external.Token);
+            using var filter = CancellationTokenSource.CreateLinkedTokenSource(graph.Token);
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var exited = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            async IAsyncEnumerable<byte[]> Blocked()
+            {
+                entered.TrySetResult(true);
+                try { await Task.Delay(Timeout.InfiniteTimeSpan, graph.Token); }
+                finally { exited.TrySetResult(true); }
+                yield break;
+            }
+            var info = new System.Diagnostics.ProcessStartInfo(FfmpegMediaService.FindTool("ffmpeg"))
+            {
+                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            info.ArgumentList.Add("-version");
+            failed = false;
+            try
+            {
+                await foreach (var _ in Vst3RealtimePreview.RunFilter(Blocked(), info, rate,
+                    filter, graph.Token, graph)) { }
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException or OperationCanceledException)
+            { failed = true; }
+            if (!failed || !entered.Task.IsCompletedSuccessfully || !exited.Task.IsCompletedSuccessfully ||
+                !graph.IsCancellationRequested || external.IsCancellationRequested)
+                throw new InvalidOperationException("Downstream failure did not cancel captured upstream token before teardown.");
         }
         finally { File.Delete(path); }
+    }
+
+    private sealed class BranchFailure(bool block, TaskCompletionSource<bool> entered) : IVst3StreamingSession
+    {
+        public int Latency => 0;
+        public async Task<byte[]> ProcessAsync(byte[] input, CancellationToken token)
+        {
+            if (block)
+            {
+                entered.TrySetResult(true);
+                await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            }
+            await entered.Task.WaitAsync(token);
+            throw new IOException("Injected routed chain failure");
+        }
+        public Task CompleteAsync(CancellationToken token) => Task.CompletedTask;
+        public void Dispose() { }
     }
 
     private sealed class Delay : IVst3StreamingSession

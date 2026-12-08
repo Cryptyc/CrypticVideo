@@ -112,6 +112,29 @@ internal static class AudioStreamingIntegration
             Impulses(result, Impulse);
             Check(instances == 1 && disposed == 1, "Latency transition recreated or leaked native session");
 
+            var stemRoot = Path.Combine(Path.GetTempPath(), "cryptic-stem-integration-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(stemRoot);
+            try
+            {
+                var stemSequence = Sequence(new[] { Clip(path, 0, "stem") }, 1);
+                var stemStrips = stemSequence.AudioTracks!.ToArray();
+                stemStrips[3] = new AudioTrackSettings(Routing: new TrackAudioRouting(
+                    Output: MixerDestination.Dialogue));
+                stemSequence = stemSequence with { AudioTracks = stemStrips,
+                    MasterAudio = new MasterAudioSettings(LimiterEnabled: false,
+                        Buses: new MixerBusBank(Dialogue: new MixerBusSettings(MasterSpeaker: MixerSpeakerPosition.Center))) };
+                var output = await AudioStemExportService.ExportAsync(stemSequence, stemRoot,
+                    true, true, AudioDeliveryLayout.Surround51, null, token);
+                Check(File.Exists(Path.Combine(output, "manifest.json")), "Missing stem manifest");
+                using var masterWave = new WaveFileReader(Path.Combine(output, "00-master.wav"));
+                Check(masterWave.WaveFormat.Channels == 6 && masterWave.WaveFormat.BitsPerSample == 24 &&
+                    masterWave.Length == Rate * 6 * 3, "Surround WAV format/length differs");
+                using var dialogue = new WaveFileReader(Path.Combine(output, "bus-01-Dialogue.wav"));
+                Check(dialogue.WaveFormat.Channels == 2 && dialogue.Length == Rate * 2 * 3,
+                    "Stereo bus stem format/length differs");
+            }
+            finally { Directory.Delete(stemRoot, recursive: true); }
+
             // Fault and cancellation must propagate through downstream
             // FFmpeg stages rather than becoming padded silence.
             sequence = sequence with { MasterAudio = new MasterAudioSettings() };

@@ -268,7 +268,9 @@ internal static class TimelinePreviewGraph
             sequence.AudioTracks, sequence.MasterAudio,
             sequence.AudioAutomationStart + start, sequence.Tracks,
             sequence.ColourSettings, historyOrigin,
-            historyOrigin is null ? 0 : sequence.VideoHistoryOffset + start);
+            historyOrigin is null ? 0 : sequence.VideoHistoryOffset + start) with { OriginalAudioStripCount = sequence.OriginalAudioStripCount, RoutingTap = sequence.RoutingTap,
+                RoutingTapPostFader = sequence.RoutingTapPostFader, RoutingTrackTap = sequence.RoutingTrackTap,
+                PreparedBusTracks = sequence.PreparedBusTracks };
     }
 
     private static (double In, double Out, double Lead, double? OutAt)

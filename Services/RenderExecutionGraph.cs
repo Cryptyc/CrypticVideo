@@ -34,8 +34,8 @@ internal sealed record RenderStreamFormat(
         RenderPixelFormat pixels, int width = 0, int height = 0) =>
         new(RenderStream.Video, pixels, colour, width, height);
 
-    public static RenderStreamFormat Audio() =>
-        new(RenderStream.Audio, SampleRate: 48000, Channels: 2);
+    public static RenderStreamFormat Audio(int channels = 2) =>
+        new(RenderStream.Audio, SampleRate: 48000, Channels: channels);
 }
 
 /// <summary>Typed payloads, rather than backend-specific filter strings.</summary>
@@ -229,12 +229,13 @@ internal sealed class RenderExecutionGraph
 internal sealed record RenderGraphRequest(
     int Width, int Height, VideoColourSpace OutputColour,
     bool SdrPreview = false, bool IncludeVideo = true,
-    bool IncludeAudio = true, bool PadAudio = false)
+    bool IncludeAudio = true, bool PadAudio = false,
+    AudioDeliveryLayout AudioLayout = AudioDeliveryLayout.Stereo)
 {
     public static RenderGraphRequest From(ExportSettings settings,
         bool includeVideo, bool includeAudio, bool padAudio) =>
         new(settings.Width, settings.Height, settings.OutputColour,
-            settings.SdrPreview, includeVideo, includeAudio, padAudio);
+            settings.SdrPreview, includeVideo, includeAudio, padAudio, settings.AudioLayout);
 }
 
 /// <summary>
@@ -409,6 +410,9 @@ internal static class RenderExecutionGraphBuilder
                         ? RenderPixelFormat.Yuva444P10 : RenderPixelFormat.Rgba8,
                     canvasWidth, canvasHeight);
                 var audioFormat = RenderStreamFormat.Audio();
+                var masterFormat = RenderStreamFormat.Audio(prefix == "root/" &&
+                    _request.AudioLayout == AudioDeliveryLayout.Surround51 &&
+                    sequence.RoutingTap is null && !sequence.RoutingTrackTap.HasValue ? 6 : 2);
                 var child = new Dictionary<int, (string? Video, string? Audio)>();
                 var audioIndices = AudioUses(sequence).ToHashSet();
                 // Emit nested children before parent consumers. A nested
@@ -586,12 +590,12 @@ internal static class RenderExecutionGraphBuilder
                     {
                         var mixed = buses.Count == 0
                             ? Add(prefix + "silence", RenderStage.AudioSilence,
-                                audioFormat, new RenderSequenceOperation(sequence)).Id
+                                masterFormat, new RenderSequenceOperation(sequence)).Id
                             : Add(prefix + "master", RenderStage.AudioMasterMix,
-                                audioFormat, new RenderSequenceOperation(sequence),
+                                masterFormat, new RenderSequenceOperation(sequence),
                                 buses.Values.ToArray()).Id;
                         audioOut = Add(prefix + "aout", RenderStage.AudioOutput,
-                            audioFormat, new RenderOutputOperation(working,
+                            masterFormat, new RenderOutputOperation(working,
                                 prefix != "root/", _request.PadAudio),
                             mixed).Id;
                     }

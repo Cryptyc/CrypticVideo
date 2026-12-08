@@ -81,6 +81,229 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("professional routing taps, buses, mapping and presets", () =>
+{
+    var project = new EditorProject();
+    var track = project.Tracks.Count - 1;
+    var detector = track - 1;
+    var route = new TrackAudioRouting(MixerDestination.Dialogue,
+        MixerDestination.Auxiliary, true, -6, true,
+        MixerChannelMapping.LeftMono, project.Tracks[detector].Id);
+    project.AudioTracks[track] = new AudioTrackSettings(GainDb: -12,
+        DuckingEnabled: true, Routing: route);
+    project.MasterAudio = new MasterAudioSettings(Buses: new MixerBusBank(
+        Dialogue: new MixerBusSettings(GainDb: -6)));
+    var sequence = new RenderSequence(Array.Empty<RenderClip>(), 1,
+        SequenceSettings.Default, project.AudioTracks, project.MasterAudio, Tracks: project.Tracks);
+    var graph = new System.Text.StringBuilder();
+    var raw = new Dictionary<int, string> { [track] = "[sourceA]", [detector] = "[sourceB]" };
+    var outputs = AudioRoutingGraph.Append(graph, sequence, raw, "1");
+    var text = graph.ToString();
+    Expect(AudioRoutingGraph.Active(sequence), "routing not active");
+    Expect(text.Contains("apad=pad_dur=1,atrim=duration=1"), "routed stems are not aligned before inserts");
+    Expect(text.Contains("c0=c0|c1=c0") && text.Contains("routePreSend"), "mapping/pre tap missing");
+    Expect(text.IndexOf("routePreSend", StringComparison.Ordinal) <
+        text.IndexOf("routePost" + track, StringComparison.Ordinal), "pre send after fader");
+    Expect(text.Contains("sidechaincompress") && text.Contains("routeDetector" + detector), "explicit detector missing");
+    Expect(outputs.Contains("[routeBus1]") && outputs.Contains("[routeBus4]"), "submix not routed");
+    var clip = new RenderClip("test", "fixture.wav", track, 0, 1, 0, new ClipEffects(), true, true, "",
+        Array.Empty<ClipKeyframe>(), VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+    Expect(RealtimeAudioMix.TryCreate(sequence with { Clips = new[] { clip } })?.Parameters.Routing is not null,
+        "managed mixer did not compile routing");
+    Expect(Vst3RealtimePreview.CanStageReference(sequence), "routed reference staging rejected");
+    project.AudioTracks[track] = project.AudioTracks[track] with { Routing = route with { PreFader = false } };
+    project.MasterAudio = project.MasterAudio with { Buses = new MixerBusBank(
+        Auxiliary: new MixerBusSettings(Mute: true)) };
+    sequence = sequence with { MasterAudio = project.MasterAudio };
+    graph.Clear();
+    outputs = AudioRoutingGraph.Append(graph, sequence, raw, "1");
+    Expect(graph.ToString().Contains("routePostSend") && graph.ToString().Contains("anullsink"),
+        "post-fader/muted bus graph incorrect");
+    Expect(!outputs.Contains("[routeBus4]"), "muted bus reached master");
+    var preset = MixerConfiguration.Capture(project);
+    var roundTrip = JsonSerializer.Deserialize<MixerConfiguration>(JsonSerializer.Serialize(preset))!;
+    var destination = new EditorProject();
+    var applied = roundTrip.Resolve(destination);
+    Expect(applied.Tracks[track].Routing!.DetectorTrackId == destination.Tracks[detector].Id,
+        "preset retained source project track id");
+    Expect(!TrackAudioRouting.Valid(route with { Send = MixerDestination.Master }), "invalid send accepted");
+    Expect(!TrackAudioRouting.Valid(route with { SendGainDb = double.NaN }), "nonfinite send accepted");
+    Expect(!MixerBusBank.Valid(new MixerBusBank(Music: new MixerBusSettings(Ratio: 0))), "invalid bus accepted");
+    Expect(!AudioRoutingGraph.Active(sequence with { AudioTracks = null, MasterAudio = null }),
+        "legacy default routed unexpectedly");
+});
+
+Check("VST3 intermediate WAV uses 64-bit RF64 sizes and validates exact length", () =>
+{
+    using var small = new MemoryStream();
+    var header = Vst3PcmWave.WriteHeader(small, 3);
+    small.Write(new byte[24]);
+    small.Position = 0;
+    Expect(Vst3PcmWave.ReadHeader(small) == 3 && small.Position == header, "small RIFF round trip");
+    using var large = new MemoryStream();
+    const long frames = 600_000_000;
+    Expect(Vst3PcmWave.WriteHeader(large, frames) == 92, "large header size");
+    var bytes = large.ToArray();
+    Expect(System.Text.Encoding.ASCII.GetString(bytes, 0, 4) == "RF64", "large file is not RF64");
+    Expect(System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(28, 8)) ==
+        (ulong)frames * 8 && System.Buffers.Binary.BinaryPrimitives.ReadUInt64LittleEndian(bytes.AsSpan(36, 8)) ==
+        (ulong)frames, "RF64 size/sample count truncated");
+    large.Position = 0;
+    bool rejected = false;
+    try { Vst3PcmWave.ReadHeader(large); }
+    catch (InvalidDataException) { rejected = true; }
+    Expect(rejected, "truncated large WAV accepted");
+});
+
+Check("speculative handoff recovery is distinct from primary failure", () =>
+{
+    Expect(AudioGraphHandoff.RequiresRestart(AudioGraphHandoff.RestartPrefix + "resource budget"),
+        "handoff rejection cannot recover");
+    Expect(!AudioGraphHandoff.RequiresRestart("Audio preview: native worker failed"),
+        "primary worker failure would restart indefinitely");
+});
+
+Check("native insert placement preserves legacy faders and speaker routing", () =>
+{
+    var strip = new AudioTrackSettings(GainDb: -12, Pan: .4,
+        Routing: new TrackAudioRouting(DetectorTrackId: "detector",
+            MasterSpeaker: MixerSpeakerPosition.Center));
+    var seq = new RenderSequence(Array.Empty<RenderClip>(), 1, SequenceSettings.Default,
+        new[] { strip });
+    Expect(!AudioRoutingGraph.ActiveHere(seq), "speaker metadata activated stereo routing");
+    Expect(!AudioRoutingGraph.NativeBeforeFader(strip), "legacy insert moved");
+    var baked = Vst3AudioPreparation.RestorePreparedStrip(strip);
+    Expect(baked.GainDb == 0 && baked.Pan == 0 &&
+        baked.Routing!.MasterSpeaker == MixerSpeakerPosition.Center &&
+        baked.Routing.DetectorTrackId == "detector", "legacy bake lost routing or reapplied fader");
+    var post = strip with { Routing = strip.Routing! with { OutputBusId = "Dialogue", SendEnabled = true } };
+    Expect(!AudioRoutingGraph.NativeBeforeFader(post), "post send moved native insert");
+    Expect(Vst3AudioPreparation.RestorePreparedStrip(post).Routing!.OutputId == "Dialogue",
+        "post insert bake lost destination");
+    var pre = post with { Routing = post.Routing! with { PreFader = true } };
+    Expect(AudioRoutingGraph.NativeBeforeFader(pre), "pre tap omits native insert");
+    baked = Vst3AudioPreparation.RestorePreparedStrip(pre);
+    Expect(baked.GainDb == -12 && baked.Pan == .4 && baked.Routing!.PreFader,
+        "pre-fader bake did not retain fader/send");
+});
+
+Check("prepared VST audio cannot resurrect linked embedded audio", () =>
+{
+    var video = new RenderClip("linked video", "fixture.mp4", 0, 0, 1, 0,
+        new ClipEffects(), false, true, "link", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+    var companion = video with { Name = "linked audio", IsAudio = true, TrackIndex = 3 };
+    var sequence = new RenderSequence(new[] { video, companion }, 1, SequenceSettings.Default);
+    var frozen = Vst3AudioPreparation.SuppressLinkedEmbeddedAudio(video, sequence);
+    Expect(!frozen.HasAudio, "linked video stream was not suppressed before baking");
+    var replacement = companion with { LinkGroupId = "" };
+    Expect(TimelinePreviewGraph.ForAudio(sequence with { Clips = new[] { frozen, replacement } })
+        .Clips.Count == 1, "wet track stem resurrected embedded audio");
+});
+
+Check("portable mixer preserves unavailable explicit sidechain", () =>
+{
+    var project = new EditorProject();
+    var track = project.Tracks.Count - 1;
+    project.AudioTracks[track] = new AudioTrackSettings(DuckingEnabled: true,
+        Routing: new TrackAudioRouting(DetectorTrackId: "deleted-track"));
+    var config = MixerConfiguration.Capture(project);
+    Expect(config.DetectorIndices[track] == -2 && config.ValidFor(project), "unavailable detector lost");
+    var resolved = config.Resolve(project);
+    var id = resolved.Tracks[track].Routing!.DetectorTrackId;
+    Expect(id.Length > 0 && project.Tracks.All(t => t.Id != id), "preset enabled automatic detector");
+});
+
+Check("audio stem plan and discrete 5.1 speaker routing", () =>
+{
+    var project = new EditorProject();
+    var track = project.Tracks.Count - 1;
+    project.AudioTracks[track] = new AudioTrackSettings(Routing: new TrackAudioRouting(
+        Output: MixerDestination.Dialogue, MasterSpeaker: MixerSpeakerPosition.Center));
+    project.MasterAudio = new MasterAudioSettings(Buses: new MixerBusBank(Dialogue:
+        new MixerBusSettings(MasterSpeaker: MixerSpeakerPosition.SurroundStereo)));
+    var seq = new RenderSequence(Array.Empty<RenderClip>(), 1, SequenceSettings.Default,
+        project.AudioTracks, project.MasterAudio, Tracks: project.Tracks);
+    var plan = AudioStemExportService.Plan(seq, true, true, AudioDeliveryLayout.Surround51);
+    Expect(plan.Count == 1 + project.Tracks.Count + 4 && plan[0].Channels == 6 &&
+        plan.Skip(1).All(p => p.Channels == 2), "stem channel layout");
+    Expect(plan.Select(p => p.File).Distinct().Count() == plan.Count, "duplicate stem names");
+    var graph = new System.Text.StringBuilder();
+    var raw = new Dictionary<int,string> { [track] = "[input]" };
+    AudioRoutingGraph.Append(graph, seq, raw, "1", surround: true);
+    Expect(graph.ToString().Contains("BL=c0|BR=c1") && !graph.ToString().Contains("FC=0.5*c0+0.5*c1"), "bus speaker must override track");
+    graph.Clear();
+    var taps = AudioRoutingGraph.Append(graph, seq with { RoutingTrackTap = track }, raw, "1");
+    Expect(taps.Count == 1 && !graph.ToString().Contains("pan=5.1"), "track stem not stereo");
+    graph.Clear();
+    var buses = AudioRoutingGraph.Append(graph, seq with { RoutingTap = "Dialogue", RoutingTapPostFader = true }, raw, "1");
+    Expect(buses.SequenceEqual(new[] { "[routeBus1]" }), "post fader stem tap missing");
+});
+
+Check("managed routing sums pre/post taps, downstream bus and meters", () =>
+{
+    var project = new EditorProject();
+    int track = project.Tracks.Count - 1;
+    project.AudioTracks[track] = new AudioTrackSettings(Routing: new TrackAudioRouting(
+        Output: MixerDestination.Dialogue, SendEnabled: true, PreFader: true, SendGainDb: 0,
+        AdditionalSends: new[] { new MixerSend("Music", 0, false, true) }));
+    project.MasterAudio = new MasterAudioSettings(Buses: new MixerBusBank(
+        Dialogue: new MixerBusSettings(OutputBusId: "Music"),
+        Music: new MixerBusSettings(GainDb: -6)));
+    var seq = new RenderSequence(Array.Empty<RenderClip>(), 1, SequenceSettings.Default,
+        project.AudioTracks, project.MasterAudio, Tracks: project.Tracks);
+    var plan = new RealtimeBusPlan(seq, new[] { track });
+    var mixer = new RealtimeBusMixer(plan);
+    mixer.BeginFrame();
+    mixer.Track(0, .2, .4, .1, .2);
+    var sample = mixer.FinishFrame();
+    Near(sample.Left, .2 + .2 * Math.Pow(10, -6d/20), "left sum");
+    Near(sample.Right, .4 + .4 * Math.Pow(10, -6d/20), "right sum");
+    mixer.PublishPeaks();
+    var peaks = mixer.ReadPeaks();
+    Near(peaks.Single(p => p.Id == "Dialogue").Left, .1, "dialogue meter");
+    Near(peaks.Single(p => p.Id == "Auxiliary").Right, .4, "pre-fader meter");
+    Expect(mixer.ReadPeaks().All(p => p.Left == 0 && p.Right == 0), "meter stale");
+});
+
+Check("multiple sends and custom bus DAG with VST3 inserts", () =>
+{
+    const string busId = "mix-id";
+    var bank = new MixerBusBank(Dialogue: new MixerBusSettings(OutputBusId: busId),
+        Custom: new[] { new CustomMixerBus(busId, "Programme", new()) });
+    Expect(MixerBusBank.Valid(bank), "valid custom routing rejected");
+    Expect(Array.IndexOf(bank.Ordered()!, "Dialogue") < Array.IndexOf(bank.Ordered()!, busId), "wrong bus order");
+    Expect(!MixerBusBank.Valid(bank.Set(busId, new MixerBusSettings(OutputBusId: "Dialogue"))), "cycle accepted");
+    Expect(!MixerBusBank.Valid(bank.Set(busId, new MixerBusSettings(OutputBusId: "missing"))), "missing output accepted");
+    var route = new TrackAudioRouting(Output: MixerDestination.Dialogue, SendEnabled: true, PreFader: true,
+        AdditionalSends: new[] { new MixerSend(busId, -6, true, true), new MixerSend("Music", -9, false, true) });
+    Expect(bank.Accepts(route) && route.Sends().Count() == 3, "multi-send routing rejected");
+    Expect(!bank.Accepts(route with { OutputBusId = "missing" }), "dangling track accepted");
+    var project = new EditorProject();
+    var track = project.Tracks.Count - 1;
+    project.AudioTracks[track] = new AudioTrackSettings(Routing: route);
+    project.MasterAudio = new MasterAudioSettings(Buses: bank);
+    var seq = new RenderSequence(Array.Empty<RenderClip>(), 1, SequenceSettings.Default,
+        project.AudioTracks, project.MasterAudio, Tracks: project.Tracks);
+    var graph = new System.Text.StringBuilder();
+    var raw = new Dictionary<int,string> { [track] = "[input]" };
+    AudioRoutingGraph.Append(graph, seq, raw, "1");
+    var text = graph.ToString();
+    Expect(text.Contains("asplit=3") && text.Contains("routePostSend"), "independent taps missing");
+    graph.Clear();
+    var tap = AudioRoutingGraph.Append(graph, seq with { RoutingTap = busId }, raw, "1");
+    Expect(tap.SequenceEqual(new[] { "[routeBus5]" }) && graph.ToString().Contains("anullsink"),
+        "insert tap did not isolate selected bus");
+    var plugin = new Vst3EffectInstance("test", "test.vst3", new string('A', 32), "Test");
+    project.MasterAudio = project.MasterAudio with { Buses = bank.Set(busId,
+        new MixerBusSettings(Vst3Effects: new[] { plugin })) };
+    seq = seq with { MasterAudio = project.MasterAudio };
+    Expect(Vst3AudioPreparation.HasEffects(seq) && Vst3RealtimePreview.CanStream(seq), "eligible bus insert not streamed");
+    var preset = MixerConfiguration.Capture(project);
+    Expect(preset.Master.Buses!.Get(busId).Vst3Effects is null, "static preset leaked plug-in state");
+    Expect(preset.Resolve(project).Master.Buses!.Get(busId).Vst3Effects!.Count == 1, "preset lost existing insert");
+});
+
 Check("expanded video effects use persisted ordered stack and bounded filter graphs", () =>
 {
     ExpandedVideoEffectsChecks.Run();

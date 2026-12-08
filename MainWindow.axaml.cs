@@ -227,6 +227,8 @@ public partial class MainWindow : Window
             Dispatcher.UIThread.Post(() => OnPlaybackFailure(generation, message));
         _compositePlayer.AudioLevels += (generation, left, right) =>
             Dispatcher.UIThread.Post(() => UpdateAudioMeters(generation, left, right));
+        _compositePlayer.BusLevels += (generation, peaks) =>
+            Dispatcher.UIThread.Post(() => UpdateBusMeters(generation, peaks));
         _compositePlayer.AudioTelemetry += (generation, snapshot) =>
             Dispatcher.UIThread.Post(() => UpdateAudioWorkspaceTelemetry(generation, snapshot));
         Timeline.TrackMuteChanged += (track, value) =>
@@ -292,6 +294,7 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _closing = true;
+            _audioStemExport?.Cancel();
             CancelProjectResourceJobs();
             _matchFrameCancel?.Cancel();
             _ = CleanupVstAudioPreviewAsync();
@@ -2601,6 +2604,17 @@ public partial class MainWindow : Window
     private void OnPlaybackFailure(int generation, string error)
     {
         if (_closing || generation != _activePlaybackGeneration) return;
+        if (_playingRequested && !_professionalTrimPlaybackEnd.HasValue && AudioGraphHandoff.RequiresRestart(error))
+        {
+            // Only speculative handoff errors take this path. The replacement
+            // primary graph has no pending handoff, so a genuine start/worker
+            // failure follows the ordinary error path rather than looping.
+            DiagnosticsLog.Write(error);
+            StopOutdatedPlayback();
+            SetStatus("Restarting audio preview with updated routing…");
+            PlayCurrentSegment();
+            return;
+        }
         if (TryRecoverVstLatency(error)) return;
         if (_professionalTrimPlaybackEnd.HasValue && _professionalTrimLoopFailed is { } loopFailed)
         {

@@ -328,7 +328,7 @@ internal static class ProfessionalRenderService
                 Add("-c:a", "aac", "-b:a",
                     settings.AudioBitrateKbps.ToString(CultureInfo.InvariantCulture) + "k");
             else Add("-c:a", "pcm_s24le");
-            Add("-ar", "48000", "-ac", "2");
+            Add("-ar", "48000", "-ac", settings.AudioChannels.ToString(CultureInfo.InvariantCulture));
         }
         var profile = settings.OutputColour;
         Add("-color_primaries", VideoColourManagement.PrimariesTag(profile),

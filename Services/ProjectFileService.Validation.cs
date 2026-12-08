@@ -213,7 +213,8 @@ internal static partial class ProjectFileService
         if (strips is null || strips.Count != count) return "its mixer strips do not match its tracks";
         for (var i = 0; i < strips.Count; i++)
             if (!ValidAudioStrip(strips[i])) return $"the mixer strip for track {i + 1} has a value out of range";
-        if (!ValidMasterBus(master)) return "its master bus has a value out of range";
+        if (!ValidMasterBus(master)) return "its master bus has a value out of range or invalid routing graph";
+        if (strips.Any(s => !(master!.Buses ?? new()).Accepts(s.Routing))) return "a mixer route points to a missing bus";
         return null;
     }
 
@@ -515,7 +516,7 @@ internal static partial class ProjectFileService
         return null;
     }
 
-    private static bool ValidAudioStrip(AudioTrackSettings? strip) =>
+    internal static bool ValidAudioStrip(AudioTrackSettings? strip) =>
         strip is not null &&
         InRange(strip.GainDb, -60, 12) &&
         InRange(strip.Pan, -1, 1) &&
@@ -531,15 +532,15 @@ internal static partial class ProjectFileService
         InRange(strip.DuckRatio, 1, 20) &&
         InRange(strip.DuckAttackMs, 1, 1000) &&
         InRange(strip.DuckReleaseMs, 20, 3000) &&
-        Vst3EffectRules.Valid(strip.Vst3Effects);
+        Vst3EffectRules.Valid(strip.Vst3Effects) && TrackAudioRouting.Valid(strip.Routing);
 
-    private static bool ValidMasterBus(MasterAudioSettings? master) =>
+    internal static bool ValidMasterBus(MasterAudioSettings? master) =>
         master is not null &&
         InRange(master.GainDb, -24, 12) &&
         InRange(master.LimiterCeilingDb, -12, 0) &&
         InRange(master.TargetLufs, -30, -8) &&
         InRange(master.TruePeakDb, -9, -.1) &&
-        Vst3EffectRules.Valid(master.Vst3Effects);
+        Vst3EffectRules.Valid(master.Vst3Effects) && MixerBusBank.Valid(master.Buses);
 
     private static bool InRange(double value, double min, double max) =>
         double.IsFinite(value) && value >= min && value <= max;

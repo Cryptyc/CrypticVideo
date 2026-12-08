@@ -20,6 +20,7 @@ internal sealed class Vst3LiveControls
     public static string TrackKey(int index) => "track:" + index;
     public static string NestedPrefix(RenderClip clip) => "nested:" + clip.ClipId + "/";
     public const string MasterKey = "master";
+    public static string BusKey(string id) => "bus:" + id;
 
     public static Vst3LiveControls? TryCreate(RenderSequence sequence)
     {
@@ -53,6 +54,9 @@ internal sealed class Vst3LiveControls
             if (current.AudioTracks is { } strips)
                 for (var i = 0; i < strips.Count; i++)
                     if (!Add(scope + TrackKey(i), strips[i].Vst3Effects)) return false;
+            if (current.MasterAudio?.Buses is { } bank)
+                foreach (var id in bank.Ids())
+                    if (!Add(scope + BusKey(id), bank.Get(id).Vst3Effects)) return false;
             return Add(scope + MasterKey, current.MasterAudio?.Vst3Effects);
         }
         if (!Visit(sequence, "")) return null;

@@ -51,7 +51,12 @@ internal sealed record RenderSequence(IReadOnlyList<RenderClip> Clips,
     // Preview-only metadata. Never serialized into projects or native export jobs.
     [property: System.Text.Json.Serialization.JsonIgnore] RenderSequence? VideoHistoryOrigin = null,
     [property: System.Text.Json.Serialization.JsonIgnore] double VideoHistoryOffset = 0,
-    [property: System.Text.Json.Serialization.JsonIgnore] int VideoPrerollFrames = 0)
+    [property: System.Text.Json.Serialization.JsonIgnore] int VideoPrerollFrames = 0,
+    [property: System.Text.Json.Serialization.JsonIgnore] string? RoutingTap = null,
+    int? OriginalAudioStripCount = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] bool RoutingTapPostFader = false,
+    [property: System.Text.Json.Serialization.JsonIgnore] int? RoutingTrackTap = null,
+    IReadOnlyDictionary<string, int>? PreparedBusTracks = null)
 {
     public SequenceFrameRate FrameRate => Settings.FrameRate;
     /// <summary>Decimal rate for arithmetic; pass <see cref="FrameRate"/> to FFmpeg.</summary>
@@ -86,7 +91,11 @@ internal sealed record ExportSettings(
     string? SubtitleFile = null,
     string? SubtitleSrtText = null,
     SubtitleDeliveryMode CaptionDelivery = SubtitleDeliveryMode.BurnIn,
-    string? CaptionSidecarText = null);
+    string? CaptionSidecarText = null,
+    AudioDeliveryLayout AudioLayout = AudioDeliveryLayout.Stereo)
+{
+    public int AudioChannels => AudioLayout == AudioDeliveryLayout.Surround51 ? 6 : 2;
+}
 
 internal sealed record ExportResult(string Encoder, bool UsedGpu, bool FellBack,
     bool CompatibilityCodec, bool UsedGpuCompositing = false)
@@ -368,6 +377,10 @@ internal static class TimelineRenderService
         if (settings.VideoBitrateKbps is < 500 or > 120000 ||
             settings.AudioBitrateKbps is < 64 or > 320)
             throw new ArgumentException("Video bitrate must be 0.5–120 Mbps and audio 64–320 kbps.");
+        if (!Enum.IsDefined(settings.AudioLayout)) throw new ArgumentException("Invalid audio channel layout.");
+        if (settings.AudioLayout == AudioDeliveryLayout.Surround51 &&
+            Vst3EffectRules.Active(sequence.MasterAudio?.Vst3Effects).Count != 0)
+            throw new ArgumentException("5.1 output requires stereo-only master VST3 inserts to be bypassed. Submix inserts remain supported.");
         if (!Enum.IsDefined(settings.OutputColour) ||
             !ColourManagementSettings.IsValid(sequence.ColourSettings))
             throw new ArgumentException("Invalid HDR output or working colour settings.");
@@ -759,6 +772,11 @@ internal static class TimelineRenderService
             }
 
             var buses = new List<string>();
+            var surround = settings.AudioLayout == AudioDeliveryLayout.Surround51 &&
+                sequence.RoutingTap is null && !sequence.RoutingTrackTap.HasValue;
+            var tapping = sequence.RoutingTap is not null || sequence.RoutingTrackTap.HasValue;
+            var routed = AudioRoutingGraph.ActiveHere(sequence) || surround || tapping;
+            var rawTracks = new Dictionary<int, string>();
             foreach (var group in audio.Select((item, n) => (item.clip.TrackIndex, n))
                          .GroupBy(item => item.TrackIndex).OrderBy(group => group.Key))
             {
@@ -769,12 +787,25 @@ internal static class TimelineRenderService
                     output.Append($"[audio{member.n}]");
                 if (members.Length > 1)
                     output.Append($"amix=inputs={members.Length}:duration=longest:normalize=0,");
-                output.Append(AudioMixerFilterBuilder.TrackFilters(strip,
-                    sequence.AudioAutomationStart));
-                output.Append($"[track{group.Key}];");
-                buses.Add($"[track{group.Key}]");
+                if (routed)
+                {
+                    var raw = $"[routeRaw{group.Key}]";
+                    output.Append("anull" + raw + ";");
+                    rawTracks.Add(group.Key, raw);
+                }
+                else
+                {
+                    output.Append(AudioMixerFilterBuilder.TrackFilters(strip,
+                        sequence.AudioAutomationStart));
+                    output.Append($"[track{group.Key}];");
+                    buses.Add($"[track{group.Key}]");
+                }
             }
 
+            if (routed)
+                buses = AudioRoutingGraph.Append(output, sequence, rawTracks, seconds, surround);
+            else
+            {
             // Duck the first enabled music strip against a different
             // audible audio lane. Track IDs travel with mixer settings
             // during reorders, preserving ducking even when indices change.
@@ -807,19 +838,21 @@ internal static class TimelineRenderService
                 }
             }
 
+            }
+
             if (buses.Count == 0)
             {
                 // Muting all tracks must produce silence, not an invalid
                 // unmapped [aout] when there are still audio-bearing inputs.
                 if (padAudio || HasAudio(sequence))
-                    output.Append($"anullsrc=r=48000:cl=stereo,atrim=duration={seconds},asetpts=PTS-STARTPTS[aout];");
+                    output.Append($"anullsrc=r=48000:cl={(surround ? "5.1" : "stereo")},atrim=duration={seconds},asetpts=PTS-STARTPTS[aout];");
             }
             else
             {
                 foreach (var bus in buses) output.Append(bus);
                 if (buses.Count > 1)
                     output.Append($"amix=inputs={buses.Count}:duration=longest:normalize=0,");
-                output.Append(AudioMixerFilterBuilder.MasterFilters(
+                output.Append(tapping ? "anull," : AudioMixerFilterBuilder.MasterFilters(
                     sequence.MasterAudio ?? new MasterAudioSettings()));
                 if (padAudio) output.Append($"apad=pad_dur={seconds},");
                 output.Append($"atrim=duration={seconds},asetpts=PTS-STARTPTS[aout];");
@@ -1086,7 +1119,7 @@ internal static class TimelineRenderService
             {
                 foreach (var arg in new[] { "-c:a", "aac", "-b:a",
                     settings.AudioBitrateKbps.ToString(CultureInfo.InvariantCulture) + "k",
-                    "-ar", "48000", "-ac", "2" })
+                    "-ar", "48000", "-ac", settings.AudioChannels.ToString(CultureInfo.InvariantCulture) })
                     info.ArgumentList.Add(arg);
             }
 
@@ -1144,11 +1177,11 @@ internal static class TimelineRenderService
     }
 
 
-    internal static int AppendExportInputs(ProcessStartInfo info, RenderSequence sequence)
+    internal static int AppendExportInputs(ProcessStartInfo info, RenderSequence sequence, bool prepareVideoClock = true)
     {
         // Each clip is its own input. Pre-input seek/limit prevents reading
         // the full source for a trim late in a long recording.
-        sequence = TemporalVideoHistory.PrepareClock(sequence);
+        if (prepareVideoClock) sequence = TemporalVideoHistory.PrepareClock(sequence);
         var inputs = TimelineNestedGraph.LeafInputs(sequence);
         foreach (var clip in inputs)
         {

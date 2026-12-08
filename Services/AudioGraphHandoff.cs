@@ -52,6 +52,9 @@ internal sealed class AudioGraphLease
     {
         var hasPlugins = Vst3AudioPreparation.HasEffects(sequence);
         var mix = hasPlugins ? null : RealtimeAudioMix.TryCreate(sequence);
+        if (mix is null && (hasPlugins ? !Vst3RealtimePreview.CanStream(sequence) :
+            !Vst3RealtimePreview.CanStageReference(sequence)))
+            throw new InvalidOperationException("Audio graph exceeds streaming admission.");
         var plugins = hasPlugins ? Vst3LiveControls.TryCreate(sequence) : null;
         var stems = mix?.Stems ?? new[] { sequence };
         var format = mix is null ? new WaveFormat(48000, 16, 2) :
@@ -63,7 +66,8 @@ internal sealed class AudioGraphLease
         var primed = stems.Select(_ => new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
         var cancel = CancellationTokenSource.CreateLinkedTokenSource(parent);
-        var output = new RealtimeAudioOutputProvider(buffers, mix, start, end);
+        var meters = mix is null && AudioRoutingGraph.ActiveHere(sequence) ? new StreamBusMeters(sequence) : null;
+        var output = new RealtimeAudioOutputProvider(buffers, mix, start, end, meters);
         async Task Produce(int i)
         {
             try
@@ -73,10 +77,10 @@ internal sealed class AudioGraphLease
                         buffers[i], primed[i], cancel.Token);
                 else if (hasPlugins)
                     await Vst3RealtimePreview.ProduceAsync(sequence, start, end, buffers[0],
-                        primed[0], cancel.Token, live: plugins);
+                        primed[0], cancel.Token, live: plugins, meters: meters);
                 else
                     await Vst3RealtimePreview.ProduceReferenceAsync(sequence, start, end,
-                        buffers[0], primed[0], false, cancel.Token);
+                        buffers[0], primed[0], false, cancel.Token, meters: meters);
             }
             catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
             catch
@@ -224,9 +228,13 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
         _cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
     }
     public IWaveProvider Provider => _switch;
+    internal BusPeak[]? ReadBusPeaks() => _switch.Active.Output.ReadBusPeaks();
     public double QueueMs => _switch.QueueMs;
     public long UnderrunFrames => _switch.UnderrunFrames;
-    public string? Failure => Volatile.Read(ref _failure) ?? _switch.Failure;
+    internal const string RestartPrefix = "Audio graph restart required: ";
+    internal static bool RequiresRestart(string message) => message.StartsWith(RestartPrefix, StringComparison.Ordinal);
+    public string? Failure => Volatile.Read(ref _failure) ??
+        (_switch.Failure is { } error ? RestartPrefix + error : null);
 
     public bool TryUpdateManaged(RenderSequence sequence)
     {
@@ -259,7 +267,8 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
         if (sequence.DurationSeconds != _end || sequence.FramesPerSecond != _fps ||
             _end - _origin - _switch.SubmittedFrames / 48000d < 1.5 ||
             (Vst3AudioPreparation.HasEffects(sequence) && !Vst3RealtimePreview.CanStream(sequence)) ||
-            (!Vst3AudioPreparation.HasEffects(sequence) && !Vst3RealtimePreview.CanStageReference(sequence)))
+            (!Vst3AudioPreparation.HasEffects(sequence) && RealtimeAudioMix.TryCreate(sequence) is null &&
+                !Vst3RealtimePreview.CanStageReference(sequence)))
             return false;
         lock (_gate)
         {
@@ -344,8 +353,11 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            Volatile.Write(ref _failure, ex.Message);
-            if (!token.IsCancellationRequested) _failed("Audio graph handoff: " + ex.Message);
+            // Speculative graph rejection is not an active playback fault.
+            // The UI restarts the latest snapshot at its presented playhead.
+            var message = RestartPrefix + ex.Message;
+            Volatile.Write(ref _failure, message);
+            if (!token.IsCancellationRequested) _failed(message);
         }
         finally
         {

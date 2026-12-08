@@ -54,8 +54,10 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             DiscardOnBufferOverflow = false,
             ReadFully = false
         }).ToArray();
+        var meters = realtimeMix is null && AudioRoutingGraph.ActiveHere(sequence) &&
+            (streamVst3 || Vst3RealtimePreview.CanStageReference(sequence)) ? new StreamBusMeters(sequence) : null;
         var renderAudio = new RealtimeAudioOutputProvider(buffers, realtimeMix,
-            origin, playbackEnd);
+            origin, playbackEnd, meters);
         using var workersCancel = CancellationTokenSource.CreateLinkedTokenSource(token);
         using var audioCancel = CancellationTokenSource.CreateLinkedTokenSource(
             workersCancel.Token);
@@ -117,14 +119,14 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         var audioWorker = !hasAudibleAudio ? Task.CompletedTask :
             streamVst3 ? Task.Run(() => RunAudio(() => Vst3RealtimePreview.ProduceAsync(sequence,
                 origin, playbackEnd, buffers[0], audioPrimed[0], audioCancel.Token,
-                wholeLoop: loop, live: vstControls), audioPrimed[0])) :
+                wholeLoop: loop, live: vstControls, meters: meters), audioPrimed[0])) :
             realtimeMix is not null
                 ? Task.WhenAll(audioSequences.Select((stem, index) => Task.Run(() =>
                     RunAudio(() => Vst3RealtimePreview.ProduceFloatStemAsync(stem, origin, playbackEnd,
                         buffers[index], audioPrimed[index], audioCancel.Token), audioPrimed[index]))))
                 : referenceAudio
                     ? Task.Run(() => RunAudio(() => Vst3RealtimePreview.ProduceReferenceAsync(sequence,
-                        origin, playbackEnd, buffers[0], audioPrimed[0], loop, audioCancel.Token), audioPrimed[0]))
+                        origin, playbackEnd, buffers[0], audioPrimed[0], loop, audioCancel.Token, meters: meters), audioPrimed[0]))
                     : Task.Run(() => RunAudio(() => ProduceAudioAsync(sequence, origin, buffers[0], audioPrimed[0],
                         generation, audioCancel.Token, playbackEnd, false, loop), audioPrimed[0]));
         var playbackToken = workersCancel.Token;
@@ -152,7 +154,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             if (Volatile.Read(ref workerFailure) is { } failure)
                 throw new InvalidOperationException(failure);
             if (handoff?.Failure is { } handoffError)
-                throw new InvalidOperationException("Audio graph handoff: " + handoffError);
+                throw new InvalidOperationException(handoffError);
             if (audioClock is null) return;
             _ = audioClock.Seconds;
             if (audioClock.DeviceUnavailable)
@@ -227,7 +229,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                     (left, right) =>
                                     {
                                         if (generation == Generation)
+                                        {
                                             AudioLevels?.Invoke(generation, left, right);
+                                            var peaks = handoff is null ? renderAudio.ReadBusPeaks() : handoff.ReadBusPeaks();
+                                            BusLevels?.Invoke(generation, peaks);
+                                        }
                                     },
                                     snapshot =>
                                     {

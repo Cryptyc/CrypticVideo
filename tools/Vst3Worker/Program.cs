@@ -137,17 +137,8 @@ static void ProcessFile(string source, string destination,
     IReadOnlyList<Vst3EffectInstance> chain, double startSeconds)
 {
     var active = chain.Where(effect => effect.Active).ToArray();
-    using var reader = new WaveFileReader(source);
-    if (reader.WaveFormat.SampleRate != 48000 ||
-        reader.WaveFormat.Channels != 2 ||
-        reader.WaveFormat.Encoding != WaveFormatEncoding.IeeeFloat ||
-        reader.WaveFormat.BitsPerSample != 32)
-        throw new InvalidDataException(
-            "VST3 input must be 48kHz stereo IEEE float WAV.");
-    if (reader.Length % Vst3StreamingProtocol.FrameBytes != 0)
-        throw new InvalidDataException("VST3 source contains a partial stereo frame.");
-    var lengthSamples = reader.Length / Vst3StreamingProtocol.FrameBytes;
-    var wave = WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+    using var reader = File.OpenRead(source);
+    var lengthSamples = Vst3PcmWave.ReadHeader(reader);
     var opened = new List<(Vst3Module Module, Vst3Plugin Plugin,
         Vst3EffectInstance Config)>();
     try
@@ -172,7 +163,8 @@ static void ProcessFile(string source, string destination,
             }
             catch { plugin.Dispose(); module.Dispose(); throw; }
         }
-        using var writer = new WaveFileWriter(destination, wave);
+        using var writer = new FileStream(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        var header = Vst3PcmWave.WriteHeader(writer, lengthSamples);
         var bytes = new byte[512 * 8];
         var a = new float[512 * 2];
         var b = new float[512 * 2];
@@ -212,6 +204,8 @@ static void ProcessFile(string source, string destination,
             Block(frames, true);
         }
         writer.Flush();
+        if (writer.Length - header != checked(lengthSamples * Vst3PcmWave.FrameBytes))
+            throw new InvalidDataException("VST3 output sample count differs from input.");
         Console.Write(JsonSerializer.Serialize(new
         {
             Frames = lengthSamples, SampleRate = 48000,

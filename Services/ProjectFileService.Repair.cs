@@ -184,6 +184,21 @@ internal static partial class ProjectFileService
             master = RepairMaster(master);
             note?.Invoke("its master bus settings were out of range and were corrected");
         }
+        for (var i = 0; i < strips.Count; i++)
+        {
+            var bank = master!.Buses ?? new MixerBusBank();
+            if (bank.Accepts(strips[i].Routing)) continue;
+            var route = strips[i].Routing ?? new();
+            strips[i] = strips[i] with { Routing = route with
+            {
+                OutputBusId = bank.Contains(route.OutputId) ? route.OutputBusId : "Master",
+                SendBusId = bank.Contains(route.SendId) ? route.SendBusId : "Auxiliary",
+                SendEnabled = route.SendEnabled && bank.Contains(route.SendId),
+                AdditionalSends = route.AdditionalSends?.Select(s => bank.Contains(s.DestinationId)
+                    ? s : s with { DestinationId = "Auxiliary", Enabled = false }).ToArray()
+            }};
+            note?.Invoke("Reset a mixer route pointing to a missing bus.");
+        }
         return (locked, strips, master!);
     }
 
@@ -207,6 +222,7 @@ internal static partial class ProjectFileService
             DuckRatio = Clamp(strip.DuckRatio, 1, 20, d.DuckRatio),
             DuckAttackMs = Clamp(strip.DuckAttackMs, 1, 1000, d.DuckAttackMs),
             DuckReleaseMs = Clamp(strip.DuckReleaseMs, 20, 3000, d.DuckReleaseMs),
+            Routing = TrackAudioRouting.Valid(strip.Routing) ? strip.Routing : null,
             Vst3Effects = Vst3EffectRules.Repair(strip.Vst3Effects)
         };
         return ValidAudioStrip(repaired) ? repaired : d;
@@ -222,6 +238,7 @@ internal static partial class ProjectFileService
             LimiterCeilingDb = Clamp(master.LimiterCeilingDb, -12, 0, d.LimiterCeilingDb),
             TargetLufs = Clamp(master.TargetLufs, -30, -8, d.TargetLufs),
             TruePeakDb = Clamp(master.TruePeakDb, -9, -.1, d.TruePeakDb),
+            Buses = MixerBusBank.Valid(master.Buses) ? master.Buses : null,
             Vst3Effects = Vst3EffectRules.Repair(master.Vst3Effects)
         };
         return ValidMasterBus(repaired) ? repaired : d;
