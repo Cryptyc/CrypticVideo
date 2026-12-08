@@ -7,7 +7,7 @@ using CrypticVideo.Services;
 internal static class ReliabilityStress
 {
     private static readonly string[] Scenarios =
-        ["resources", "audio-admission", "editing-persistence", "scrub-generations", "large-timeline-cache", "gpu-admission", "helper-faults", "runner-lifetime", "deep-history", "cache-cycles", "runner-regression"];
+        ["resources", "audio-admission", "editing-persistence", "scrub-generations", "large-timeline-cache", "gpu-admission", "helper-faults", "runner-lifetime", "deep-history", "cache-cycles", "runner-regression", "mask-cycles"];
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(15);
 
     internal static bool IsMode(string[] args) => args.Length > 0 && args[0] is
@@ -110,6 +110,7 @@ internal static class ReliabilityStress
                     case "deep-history": ReliabilityCoverage.DeepHistory(workerRounds); break;
                     case "cache-cycles": ReliabilityCoverage.CacheCycles(workerSeed, workerRounds); break;
                     case "runner-regression": await RunnerRegression(); break;
+                    case "mask-cycles": MaskRegressionStress.Run(workerSeed,workerRounds); break;
                 }
                 int completedRounds = StressRunnerSupport.ExpectedCompleted(args[1], workerRounds);
                 ReliabilityCoverage.Measure(completedRounds, final: true);

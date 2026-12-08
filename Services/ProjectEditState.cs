@@ -124,6 +124,7 @@ internal static class TimelineEditValidation
             after.Tracks.Select(t => t.Id).Distinct(StringComparer.Ordinal).Count() != after.Tracks.Length ||
             !SequenceSettings.IsValid(after.Settings))
             throw new InvalidOperationException("Invalid track layout or sequence settings.");
+        ProjectMaskStorageBudget.Validate(project,before,after);
         var old = before.Clips.GroupBy(c => c.Id).ToDictionary(g => g.Key, g => g.First());
         var media = project.Media.Select(m => m.Id).ToHashSet(StringComparer.Ordinal);
         var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -166,7 +167,7 @@ internal static class ProjectSaveFingerprint
                 s.MasterAudio,s.Clips,s.MulticamGroups,s.ReviewComments,s.ReviewVersions,
                 s.ReviewSignoffs,s.PrerenderRegions
             })
-        });
+        },CompactProjectMaskConverter.DocumentOptions);
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
     }
 }

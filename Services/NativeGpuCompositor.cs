@@ -37,6 +37,15 @@ internal sealed class NativeGpuCompositor : IDisposable
             (double)UsageBytes / BudgetBytes;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal readonly struct MaskCacheStats
+    {
+        public readonly ulong Hits,Misses,GeometryBytes,HeaderBytes,RasterBytes,DirectDraws;
+    }
+
+    internal MaskCacheStats? ReadMaskCacheStats() =>
+        _handle==IntPtr.Zero?null:_api.MaskStats(_handle);
+
     // Called by the same single worker as Render, before returning to UI.
     internal FrameMetrics ReadMetrics() =>
         _handle == IntPtr.Zero ? FrameMetrics.Unavailable :
@@ -71,7 +80,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             (height & 1) != 0)
             throw new NotSupportedException(
                 "Native D3D11 compositing requires Windows and even ≤3840×2160 output.");
-        if (Marshal.SizeOf<GpuLayerConstants>() != 352)
+        if (Marshal.SizeOf<GpuLayerConstants>() != GpuLayerConstants.AbiBytes)
             throw new InvalidOperationException(
                 "GPU HLSL constant layout does not match the native ABI.");
 
@@ -133,6 +142,14 @@ internal sealed class NativeGpuCompositor : IDisposable
         if (status != 0)
             throw new InvalidOperationException(
                 "D3D11 HLSL GPU compositing failed: " + _api.Error(_handle));
+        if(RendererProfiler.Enabled && ReadMaskCacheStats() is { } masks)
+        {
+            RendererProfiler.Observe("GPU mask cache hits (session)",masks.Hits);
+            RendererProfiler.Observe("GPU mask raster misses (session)",masks.Misses);
+            RendererProfiler.Observe("GPU mask geometry upload bytes (session)",masks.GeometryBytes);
+            RendererProfiler.Observe("GPU mask header upload bytes (session)",masks.HeaderBytes);
+            RendererProfiler.Observe("GPU mask resident bytes",masks.RasterBytes);
+        }
         return FrameStatus.Presented;
     }
 
@@ -247,7 +264,7 @@ internal sealed class NativeGpuCompositor : IDisposable
 
     private sealed class Api
     {
-        private const uint ExpectedAbi = 8;
+        private const uint ExpectedAbi = 14;
         private static readonly Lazy<Api> Loader =
             new(OpenExports, LazyThreadSafetyMode.ExecutionAndPublication);
         private readonly AbiDelegate _abi;
@@ -272,6 +289,11 @@ internal sealed class NativeGpuCompositor : IDisposable
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int ExportFinishDelegate(IntPtr handle, long count);
         private readonly MetricsDelegate? _metrics;
+        private readonly MaskStatsDelegate? _maskStats;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int MaskStatsDelegate(IntPtr handle,out MaskCacheStats stats);
+        internal MaskCacheStats? MaskStats(IntPtr handle) =>
+            _maskStats is not null && _maskStats(handle,out var stats)==0?stats:null;
         private readonly InputWaitDelegate? _inputWait;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate double InputWaitDelegate(IntPtr handle);
@@ -328,7 +350,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             // the real cause.
             if (_abi() != ExpectedAbi)
                 throw new NotSupportedException(
-                    "GPU compositor ABI mismatch. Rebuild the expanded-effects " +
+                    "GPU compositor ABI mismatch. Rebuild the advanced-mask " +
                     "live-update DLL with -p:BuildNativeGpuDecoder=true.");
             _open = Get<OpenDelegate>("cv_composite_open");
             _frame = Get<FrameDelegate>("cv_composite_render");
@@ -352,6 +374,8 @@ internal sealed class NativeGpuCompositor : IDisposable
                 _closeUnpooled = Marshal.GetDelegateForFunctionPointer<CloseDelegate>(unpooled);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_metrics", out var metrics))
                 _metrics = Marshal.GetDelegateForFunctionPointer<MetricsDelegate>(metrics);
+            if(NativeLibrary.TryGetExport(dll,"cv_composite_mask_cache_stats",out var maskStats))
+                _maskStats=Marshal.GetDelegateForFunctionPointer<MaskStatsDelegate>(maskStats);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_input_wait_ms", out var inputWait))
                 _inputWait = Marshal.GetDelegateForFunctionPointer<InputWaitDelegate>(inputWait);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_trim_paused", out var paused))

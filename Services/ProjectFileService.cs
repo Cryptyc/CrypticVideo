@@ -12,14 +12,15 @@ namespace CrypticVideo.Services;
 internal static partial class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 23;
+    public const int CurrentVersion = 27;
     internal const long MaximumProjectBytes = 32L * 1024 * 1024;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true,
         PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        PropertyNameCaseInsensitive = true
+        PropertyNameCaseInsensitive = true,
+        Converters = { new CompactProjectMaskConverter() }
     };
 
     public static string UntitledAutosavePath =>
@@ -30,7 +31,7 @@ internal static partial class ProjectFileService
         projectPath is null ? UntitledAutosavePath : projectPath + ".autosave";
 
     public static ProjectFile Capture(EditorProject project, string outputPath, bool swapped,
-        double leftWidth, double rightWidth)
+        double leftWidth, double rightWidth,bool includeMasks=true)
     {
         var directory = Path.GetDirectoryName(Path.GetFullPath(outputPath))!;
         return new ProjectFile
@@ -97,9 +98,20 @@ internal static partial class ProjectFileService
                 ReviewSignoffs = seq.ReviewSignoffs.ToList(),
                 PrerenderRegions = ManualPrerenderRange.Normalize(seq.PrerenderRegions,
                     seq.DurationSeconds, seq.Settings.FrameRate).ToList(),
-                Clips = seq.Clips.Select(clip => CaptureClip(clip, directory)).ToList()
+                Clips = seq.Clips.Select(clip => CaptureClip(clip, directory,includeMasks)).ToList()
             }).ToList()
         };
+    }
+
+    // Exact serialized size of the rest of the document (no large
+    // contour copies or full JSON buffer). A conservative mask admission
+    // leaves room for paths/dock values that can differ at the next save.
+    internal static long MeasureWithoutMasks(EditorProject project)
+    {
+        var document=Capture(project,UntitledAutosavePath,false,250,250,includeMasks:false);
+        using var counter=new BoundedProjectWriteStream(Stream.Null,MaximumProjectBytes);
+        JsonSerializer.Serialize(counter,document,JsonOptions);
+        return counter.Length;
     }
 
     private static ColorGrade? PortableGrade(ColorGrade? grade, string directory)
@@ -115,7 +127,7 @@ internal static partial class ProjectFileService
             Path.IsPathFullyQualified(path) ? path : Path.Combine(directory, path)) };
     }
 
-    private static ClipEntry CaptureClip(TimelineClip c, string directory) => new()
+    private static ClipEntry CaptureClip(TimelineClip c, string directory,bool includeMasks) => new()
     {
         Id = c.Id, Name = c.Name, MediaId = c.MediaId,
         SourceSequenceId = c.SourceSequenceId,
@@ -136,7 +148,7 @@ internal static partial class ProjectFileService
         Stabilization = c.Stabilization, VideoKey = c.VideoKey,
         TimeRemap = c.TimeRemap.DeepCopy(),
         Opacity = c.Opacity, BlendMode = c.BlendMode, Grade = PortableGrade(c.Grade, directory),
-        Masks = c.Masks.Select(mask => mask.DeepCopy()).ToList(),
+        Masks = includeMasks?c.Masks.Select(mask => mask.DeepCopy()).ToList():new List<ClipMask>(),
         EffectStack = c.EffectStack.Select(effect => effect with
         {
             Grade = PortableGrade(effect.Grade, directory)
@@ -264,13 +276,35 @@ internal static partial class ProjectFileService
         }
         CheckVersion(data.Version);
         Repair(data);
+        MigrateLegacyMaskFeather(data);
         Validate(data);
         return data;
+    }
+
+    internal static void MigrateLegacyMaskFeather(ProjectFile data)
+    {
+        if(data.Version>=24)return;
+        IEnumerable<ClipEntry> clips=data.Version>=5?data.Sequences.SelectMany(s=>s.Clips):data.Clips;
+        foreach(var clip in clips)
+        {
+            for(var i=0;i<clip.Masks.Count;i++)
+            {
+                var m=clip.Masks[i];
+                // Draft PR5 projects may already have advanced contours.
+                if(m.Shape==ClipMaskShape.Polygon && m.Application!=MaskApplication.CornerPin &&
+                    !m.HasVariableFeather && m.MotionBlurSeconds==0 &&
+                    m.TrackingMode==MaskTrackingMode.Translation && m.CombineMode==MaskCombineMode.Add &&
+                    !(m.PolygonVertices?.Any(v=>v.HasHandles)??false) &&
+                    !(m.PolygonKeys?.Any(k=>k.Generated || k.Vertices.Any(v=>v.HasHandles))??false))
+                    clip.Masks[i]=m with { FeatherMode=MaskFeatherMode.LegacyBox };
+            }
+        }
     }
 
     public static EditorProject ToModel(ProjectFile data, string projectPath)
     {
         Validate(data);
+        MigrateLegacyMaskFeather(data);
         var directory = Path.GetDirectoryName(Path.GetFullPath(projectPath))!;
         var result = new EditorProject
         {

@@ -34,6 +34,31 @@ if (args.Length > 0 && args[0] == "--native-export-smoke")
     return;
 }
 
+if (args.Length > 0 && args[0] == "--subject-model-smoke")
+{
+    try
+    {
+        if(args.Length!=3)throw new ArgumentException("Usage: --subject-model-smoke <trusted self-contained model.onnx> <video with subject>");
+        var before=SubjectModelCache.Stats;
+        var model=await SubjectModelCache.ValidateAsync(Path.GetFullPath(args[1]),CancellationToken.None);
+        var first=await SubjectIsolationService.IsolateAsync(args[2],0,model,CancellationToken.None);
+        var second=await SubjectIsolationService.IsolateAsync(args[2],0,model,CancellationToken.None);
+        var after=SubjectModelCache.Stats;
+        if(after.Loads!=before.Loads+1 || after.Hits<before.Hits+2 ||
+            !first.Vertices.SequenceEqual(second.Vertices) || !first.RingCounts.SequenceEqual(second.RingCounts))
+            throw new InvalidOperationException("Subject session was not reused or inference was nondeterministic.");
+        var rejected=false;
+        try {SubjectModelCache.Use(model with {Sha256=new string('0',64)},CancellationToken.None,_=>true);}
+        catch(InvalidOperationException){rejected=true;}
+        if(!rejected || SubjectModelCache.Stats.Resident)
+            throw new InvalidOperationException("Changed model fingerprint did not retire the cached session.");
+        Console.WriteLine("PASS local model validation, repeat inference, cache reuse and fingerprint invalidation");
+    }
+    catch(Exception ex){Console.Error.WriteLine("FAIL subject model acceptance: "+ex);Environment.ExitCode=1;}
+    finally {SubjectModelCache.Clear();}
+    return;
+}
+
 if (args.Length > 0 && args[0] == "--expanded-effects-smoke")
 {
     try
@@ -80,6 +105,559 @@ void Expect(bool condition, string message)
 void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
+
+Check("advanced mask curves, animated feather and ordered coverage", () =>
+{
+    var mask = ClipMask.CreatePolygon("curve");
+    mask = mask.EditVertexAt(0,0,v => v with { OutY=-.2, EdgeFeather=.04 });
+    mask = mask.EditVertexAt(2,0,v => v with { OutY=-.1, EdgeFeather=.08 });
+    Expect(ClipMask.IsValid(mask,2), "advanced contour must be valid");
+    Expect(Math.Abs(mask.UntrackedVerticesAt(1)[0].OutY+.15)<1e-8, "tangent interpolation");
+    Expect(Math.Abs(mask.UntrackedVerticesAt(1)[0].EdgeFeather!.Value-.06)<1e-8, "feather interpolation");
+    Expect(mask.OutlineVertexCount > mask.PolygonVertices!.Count &&
+        mask.OutlineVertexCount<=ClipMask.MaxOutlineVertices,"bounded adaptive tessellation");
+    Expect(mask.TessellationPlan(4096)[0]>mask.TessellationPlan(256)[0],
+        "higher resolution did not refine curve");
+    var points=mask.UntrackedVerticesAt(0);
+    Near(mask.FeatherAtEdge(points,0,1),mask.FeatherAtEdge(points,1,0),"shared feather endpoint");
+    Near(mask.FeatherAtEdge(points,0,.5),.04,"edge midpoint feather");
+    var legacy=mask with { FeatherMode=MaskFeatherMode.LegacyBox };
+    Expect(ClipMaskFilterBuilder.Video(new[]{legacy}).Contains("boxblur"),"legacy blur missing");
+    Expect(ClipMaskFilterBuilder.CoverageVideo(new[]{legacy with { Application=MaskApplication.Effects }},0).Contains("boxblur"),"legacy effects feather missing");
+    var split = mask.InsertPolygonVertex(0);
+    Expect(ClipMask.IsValid(split,2) && split.PolygonVertices!.Count==mask.PolygonVertices.Count+1,
+        "curve subdivision preserves topology");
+    var crop = mask.Crop(.5,1.5);
+    Expect(Math.Abs(crop.UntrackedVerticesAt(0)[0].OutY+.175)<1e-8, "crop preserves animated handles");
+    Expect(!ClipMask.IsValid(mask with { CombineMode=(MaskCombineMode)100 },2), "invalid combination");
+    var filter = ClipMaskFilterBuilder.Video(new[] { mask, new ClipMask("cut", CombineMode:MaskCombineMode.Subtract) });
+    Expect(filter.Contains("min(") && !filter.Contains("boxblur"), "per-mask coverage before composition");
+});
+
+Check("similarity mask tracking fits rotation, scale and translation", () =>
+{
+    var anchors = new[] { (X:.2,Y:.2), (X:.7,Y:.2), (X:.3,Y:.8) };
+    const double a=1.1,b=.3,tx=.05,ty=-.02;
+    var matches=anchors.Select(p=>(p.X,p.Y,U:a*p.X-b*p.Y+tx,V:b*p.X+a*p.Y+ty)).ToArray();
+    Expect(MaskMotionTracker.TryFitSimilarity(matches,out var fit),"fit rejected");
+    Near(fit.A,a,"similarity scale/rotation real"); Near(fit.B,b,"similarity imaginary");
+    Near(fit.Tx,tx,"similarity translation x"); Near(fit.Ty,ty,"similarity translation y");
+    Expect(!MaskMotionTracker.TryFitSimilarity(new[] { matches[0], matches[0] },out _),
+        "degenerate feature geometry accepted");
+    var mask=ClipMask.CreatePolygon("track") with { Track=new[] {
+        new MaskTrackPoint(0,.5,.5),new MaskTrackPoint(2,.9,.5) } };
+    var crop=mask.Crop(1,2);
+    Near(crop.VerticesAt(0)[2].X,mask.VerticesAt(1)[2].X,"trim preserves offscreen contour");
+});
+
+Check("planar perspective fits homography and rejects outlier or degenerate tracks", () =>
+{
+    var truth=new PlanarHomography(.95,.12,.05,-.08,1.05,.02,.19,-.11);
+    var source=new[] { (.2,.2),(.8,.2),(.8,.8),(.2,.8),(.5,.3),(.7,.6),(.3,.55) };
+    var matches=source.Select(q=>
+    {
+        var p=truth.Map(q.Item1,q.Item2);
+        return (X:q.Item1,Y:q.Item2,U:p.X,V:p.Y);
+    }).ToArray();
+    matches[^1]=(matches[^1].X,matches[^1].Y,.98,.05);
+    Expect(PlanarHomography.TryFit(matches,CancellationToken.None,out var fit),
+        "perspective consensus rejected");
+    var expected=truth.Map(.43,.62);var actual=fit.Map(.43,.62);
+    Near(actual.X,expected.X,"projective x"); Near(actual.Y,expected.Y,"projective y");
+    var tangent=fit.MapVector(.43,.62,.1,-.03);
+    var shifted=fit.Map(.43+1e-5*.1,.62-1e-5*.03);
+    Expect(Math.Abs(tangent.X-(shifted.X-actual.X)/1e-5)<1e-6 &&
+        Math.Abs(tangent.Y-(shifted.Y-actual.Y)/1e-5)<1e-6,"projective tangent derivative");
+    var line=Enumerable.Range(0,5).Select(i=>(X:i*.1,Y:.3,U:i*.2,V:.4)).ToArray();
+    Expect(!PlanarHomography.TryFit(line,CancellationToken.None,out _),"collinear homography accepted");
+    Expect(ClipMask.IsValid(ClipMask.CreatePolygon("planar") with {
+        TrackingMode=MaskTrackingMode.PlanarPerspective },2),"planar polygon rejected");
+    Expect(!ClipMask.IsValid(new ClipMask("ellipse",ClipMaskShape.Ellipse,
+        TrackingMode:MaskTrackingMode.PlanarPerspective),2),"nonpolygon planar mode accepted");
+});
+
+Check("robust similarity rejects outliers and reports surviving feature identities", () =>
+{
+    const double a=.91,b=.21,tx=.08,ty=-.04;
+    var anchors=new[]{(.1,.2),(.4,.15),(.8,.25),(.2,.7),(.5,.8),(.85,.75),(.4,.45),(.7,.5)};
+    var matches=anchors.Select(p=>(X:p.Item1,Y:p.Item2,
+        U:a*p.Item1-b*p.Item2+tx,V:b*p.Item1+a*p.Item2+ty)).ToArray();
+    matches[1]=(matches[1].X,matches[1].Y,.97,.95);
+    matches[6]=(matches[6].X,matches[6].Y,.03,.01);
+    Expect(MaskMotionTracker.TryFitSimilarity(matches,CancellationToken.None,out var fit,out var inliers),
+        "similarity consensus rejected a coherent majority");
+    Expect(inliers.SequenceEqual(new[]{0,2,3,4,5,7}),"outliers entered feature update set");
+    Near(fit.A,a,"robust similarity a");Near(fit.B,b,"robust similarity b");
+    Near(fit.Tx,tx,"robust similarity tx");Near(fit.Ty,ty,"robust similarity ty");
+    var incompatible=Enumerable.Range(0,8).Select(i=>(X:anchors[i].Item1,Y:anchors[i].Item2,
+        U:(i%3)*.34,V:(i%4)*.29)).ToArray();
+    Expect(!MaskMotionTracker.TryFitSimilarity(incompatible,out _),"unrelated motion accepted");
+});
+
+Check("normalized QR handles small off-centre planes and rejects near rank loss", () =>
+{
+    var truth=new PlanarHomography(.98,.08,.04,-.04,1.02,.03,.16,-.09);
+    var source=new[]{(.901,.892),(.909,.892),(.909,.899),(.901,.899),
+        (.904,.894),(.907,.897),(.903,.898)};
+    var matches=source.Select(p=>{
+        var q=truth.Map(p.Item1,p.Item2);return (X:p.Item1,Y:p.Item2,U:q.X,V:q.Y);
+    }).ToArray();
+    Expect(PlanarHomography.TryFit(matches,CancellationToken.None,out var fit,out var inliers) &&
+        inliers.Length==matches.Length,"small normalized plane rejected");
+    var expected=truth.Map(.905,.895);var actual=fit.Map(.905,.895);
+    Near(actual.X,expected.X,"small plane x");Near(actual.Y,expected.Y,"small plane y");
+    Expect(fit.TryInversePoint(actual.X,actual.Y,out var inverse),"inverse back-projection failed");
+    Near(inverse.X,.905,"inverse x");Near(inverse.Y,.895,"inverse y");
+    var nearLine=Enumerable.Range(0,8).Select(i=>{
+        var x=.1+i*.1;var y=.5+1e-10*(i%2);var q=truth.Map(x,y);
+        return (X:x,Y:y,U:q.X,V:q.Y);
+    }).ToArray();
+    Expect(!PlanarHomography.TryFit(nearLine,CancellationToken.None,out _),
+        "nearly rank-deficient homography accepted");
+});
+
+Check("offscreen contours survive tracking, editing, trim and serialization", () =>
+{
+    var mask=ClipMask.CreatePolygon("offscreen") with {TrackingMode=MaskTrackingMode.PlanarPerspective};
+    var original=mask.VerticesAt(0);
+    var translated=new PlanarHomography(1,0,.55*16/9,0,1,0,0,0);
+    Expect(MaskMotionTracker.TryTransformContour(original,translated,16d/9,0,0,out var moved),
+        "offscreen contour rejected");
+    Expect(moved.Any(v=>v.X>1),"offscreen vertices clamped");
+    for(var i=0;i<moved.Length;i++)Near(moved[i].X,original[i].X+.55,"offscreen displacement");
+    var tracked=mask.WithContourTracking(new[]{new MaskPolygonKey(0,original),
+        new MaskPolygonKey(1,moved)});
+    Expect(ClipMask.IsValid(tracked,1),"offscreen tracked mask invalid");
+    var trimmed=tracked.Crop(.5,1);
+    Expect(ClipMask.IsValid(trimmed,.5),"offscreen crop invalid");
+    Near(trimmed.VerticesAt(.5)[2].X,moved[2].X,"offscreen crop changed pose");
+    var edited=tracked.EditVertexAt(1,0,v=>v with {EdgeFeather=.02});
+    Expect(ClipMask.IsValid(edited,1),"manual correction rejected offscreen geometry");
+    var loaded=System.Text.Json.JsonSerializer.Deserialize<ClipMask>(
+        System.Text.Json.JsonSerializer.Serialize(edited));
+    Expect(loaded is not null && ClipMask.IsValid(loaded,1),"offscreen mask round trip failed");
+    var pin=new[]{new MaskVertex(.7,.2),new MaskVertex(1.1,.2),
+        new MaskVertex(1.1,.8),new MaskVertex(.7,.8)};
+    Expect(!ClipMask.IsPinQuad(pin),"offscreen corner pin silently admitted");
+    Expect(!MaskMotionTracker.TryTransformContour(original,
+        new PlanarHomography(1,0,10,0,1,0,0,0),16d/9,0,0,out _),"runaway contour accepted");
+    Expect(!MaskMotionTracker.TryTransformContour(original,
+        new PlanarHomography(1,0,0,0,1,0,-2,0),16d/9,0,0,out _),"projective pole accepted");
+});
+
+Check("tracking confidence includes missing tails and supports frame inspection", () =>
+{
+    var report=new MaskMotionTracker.TrackingReport(new[]{
+        new MaskMotionTracker.TrackingSample(0,1,9,9,MaskMotionTracker.TrackingState.Reliable),
+        new MaskMotionTracker.TrackingSample(.1,0,4,0,MaskMotionTracker.TrackingState.Lost),
+        new MaskMotionTracker.TrackingSample(.2,.8,5,4,MaskMotionTracker.TrackingState.Reacquired)
+    },0,.4,"Surface lost.",.1,5);
+    Expect(report.MeasuredCount==2 && report.LostCount==3,"unexamined tail not counted");
+    Near(report.MeanConfidence,.36,"pass confidence includes unmeasured samples");
+    Expect(report.At(.1)?.State==MaskMotionTracker.TrackingState.Lost &&
+        report.At(.2)?.State==MaskMotionTracker.TrackingState.Reacquired &&
+        report.At(.4)?.State==MaskMotionTracker.TrackingState.Lost &&
+        report.At(.5) is null,"confidence lookup is misleading");
+});
+
+Check("partially offscreen planar track retains visible features and recovers short gaps", () =>
+{
+    var w=MaskMotionTracker.FrameWidth;var h=MaskMotionTracker.FrameHeight;
+    // Deterministic multiscale texture, not periodic checkerboard aliases.
+    var random=new Random(833);var cells=new byte[65*37];random.NextBytes(cells);
+    var texture=new byte[w*h];
+    for(var y=0;y<h;y++)
+    for(var x=0;x<w;x++)
+    {
+        var cx=x/8;var cy=y/8;var fx=(x%8)/8d;var fy=(y%8)/8d;
+        var a=cells[cy*65+cx]*(1-fx)+cells[cy*65+cx+1]*fx;
+        var b=cells[(cy+1)*65+cx]*(1-fx)+cells[(cy+1)*65+cx+1]*fx;
+        texture[y*w+x]=(byte)(a*(1-fy)+b*fy);
+    }
+    var frames=new List<MaskMotionTracker.FramePyramid>();
+    for(var i=0;i<7;i++)
+    {
+        var pixels=new byte[w*h];
+        var shift=i*10;
+        if(i!=3)
+            for(var y=0;y<h;y++)
+                Array.Copy(texture,y*w,pixels,y*w+shift,w-shift);
+        frames.Add(new MaskMotionTracker.FramePyramid(pixels));
+    }
+    var mask=ClipMask.CreatePolygon("partial") with {TrackingMode=MaskTrackingMode.PlanarPerspective,
+        PolygonVertices=new[]{new MaskVertex(.48,.2),new MaskVertex(.94,.2),
+            new MaskVertex(.94,.8),new MaskVertex(.48,.8)}};
+    var window=new MaskMotionTracker.TrackingWindow(0,1,frames.Count,SequenceFrameRate.Fps30);
+    var tracked=MaskMotionTracker.AnalyzeContour(frames,window,0,mask,false,CancellationToken.None,16d/9);
+    Expect(tracked.Keys.Length>=5 && tracked.Keys[^1].Time>=window.TimeAt(6)-1e-8,
+        "track stopped at partial offscreen extent or short occlusion");
+    Expect(tracked.Keys[^1].Vertices.Any(v=>v.X>1),"offscreen vertices lost");
+    Expect(tracked.Report.Samples.Any(s=>s.State==MaskMotionTracker.TrackingState.Lost) &&
+        tracked.Report.Samples.Any(s=>s.State==MaskMotionTracker.TrackingState.Reacquired),
+        "lost/reacquired range not reported");
+    Expect(tracked.Keys.All(k=>Math.Abs(k.Time-window.TimeAt(3))>1e-8),
+        "occluded frame was falsely recorded as a measured key");
+});
+
+Check("mask temporal shutter samples preserve static coverage and animate motion", () =>
+{
+    var mask=new ClipMask("blur",MotionBlurSeconds:.04,Track:new[] {
+        new MaskTrackPoint(0,.2,.5),new MaskTrackPoint(1,.8,.5) });
+    Expect(ClipMask.IsValid(mask,1) && mask.HasMotionBlur,"animated blur rejected");
+    Near(mask.CenterAt(mask.SampleTime(.5,1)).X,.488,"opening shutter");
+    Near(mask.CenterAt(mask.SampleTime(.5,2)).X,.512,"closing shutter");
+    Expect(ClipMaskFilterBuilder.Video(new[]{mask}).Contains("/3"),"temporal alpha averaging missing");
+    var high=mask with { MotionBlurSamples=7 };
+    Expect(high.ShutterSampleCount==7 && ClipMaskFilterBuilder.Video(new[]{high}).Contains("/7"),"seven shutter samples missing");
+    var sampleTimes=Enumerable.Range(0,7).Select(i=>high.SampleTime(.5,i)).OrderBy(t=>t).ToArray();
+    for(var i=1;i<sampleTimes.Length;i++)Near(sampleTimes[i]-sampleTimes[i-1],.04/6,"uniform shutter spacing");
+    Expect(!ClipMask.IsValid(mask with { MotionBlurSamples=9 },1),"unsupported shutter sample count accepted");
+    Expect(!((mask with { Track=null }).HasMotionBlur),"static mask needs no sampling");
+    Expect(!ClipMask.IsValid(mask with { MotionBlurSeconds=.2 },1),"invalid shutter accepted");
+});
+
+Check("perspective corner pin is baked, validated and rendered with transparent outside", () =>
+{
+    var quad=new[]{new MaskVertex(.2,.2),new MaskVertex(.8,.25),
+        new MaskVertex(.7,.8),new MaskVertex(.25,.75)};
+    var map=CornerPinFilter.Inverse(quad);
+    Near(map.Map(quad[0].X,quad[0].Y).X,0,"top left x");
+    Near(map.Map(quad[2].X,quad[2].Y).Y,1,"bottom right y");
+    var src=ClipMask.CreatePolygon("quad") with { PolygonVertices=quad,
+        PolygonKeys=new[]{new MaskPolygonKey(0,quad),new MaskPolygonKey(2,quad)} };
+    var pin=CornerPinFilter.Bake(src,1,2,0,4);
+    Expect(ClipMask.IsValid(pin,4) && pin.PolygonKeys![0].Time==1,"pin local timing");
+    Expect(ClipMaskFilterBuilder.Video(new[]{pin})=="","pin is not an alpha mask");
+    Expect(CornerPinFilter.Video(new[]{pin}).Contains("alpha(clip(ld(1)*W-0.5"),"inverse alpha sample missing");
+    Expect(!ClipMask.IsPinQuad(quad.Reverse().ToArray()),"reversed corner pin accepted");
+});
+
+Check("interactive pin edits retain valid exact coefficients and manual key boundaries", () =>
+{
+    var identity=CornerPinFilter.Create();
+    var pin=CornerPinFilter.EditCorner(identity,1,0,.2,.15,3);
+    Expect(ClipMask.IsValid(pin,3) && pin.PolygonKeys!.Count==2 &&
+        pin.PolygonKeys[0].Generated && !pin.PolygonKeys[1].Generated,"manual edit did not preserve baseline");
+    var map=CornerPinFilter.MapAt(pin,1);
+    Near(map.Map(.2,.15).X,0,"edited corner x");
+    Near(map.Map(.2,.15).Y,0,"edited corner y");
+    var held=CornerPinFilter.SetKey(pin,1.5,3);
+    Expect(held.PolygonKeys!.Count==3,"set pin key failed");
+    var reset=CornerPinFilter.ResetPose(held,2,3);
+    Near(CornerPinFilter.MapAt(reset,2).A,1,"reset pose inverse");
+    var removed=CornerPinFilter.RemoveKey(reset,1.5,3);
+    Expect(removed.PolygonKeys!.Count==3 && ClipMask.IsValid(removed,3),"remove pin key invalid");
+    var invalid=false;
+    try{CornerPinFilter.EditCorner(pin,1,0,.99,.99,3);}
+    catch(InvalidOperationException){invalid=true;}
+    Expect(invalid,"crossing corner edit accepted");
+    var bad=pin with {PolygonKeys=pin.PolygonKeys!.Select(k=>k with {
+        PinTransform=new MaskPinTransform(1,0,0,0,1,0,0,0)}).ToArray()};
+    Expect(!ClipMask.IsValid(bad,3),"mismatched stored coefficients admitted");
+    var opposite=identity with {PolygonKeys=new[]{
+        new MaskPolygonKey(0,identity.PolygonVertices!),
+        new MaskPolygonKey(1,new[]{new MaskVertex(1,1),new MaskVertex(0,1),
+            new MaskVertex(0,0),new MaskVertex(1,0)})}};
+    Expect(!ClipMask.IsValid(opposite,3),"interpolated singular transform admitted despite valid endpoints");
+    var trimmed=removed.Crop(.37,2.25);
+    Expect(ClipMask.IsValid(trimmed,1.88),"trimmed edited pin invalid");
+    var expected=CornerPinFilter.MapAt(removed,.9);
+    var actual=CornerPinFilter.MapAt(trimmed,.53);
+    Near(actual.A,expected.A,"trim pin inverse");
+    Near(actual.H,expected.H,"trim pin projective coefficient");
+});
+
+Check("compact masks preserve every vertex, manual pin keys and history metadata", () =>
+{
+    var quad=CornerPinFilter.Create();
+    var pin=CornerPinFilter.ResetPose(CornerPinFilter.EditCorner(quad,1,0,.12,.15,3),2,3);
+    var source=new TimelineClip {Duration=3,TrackIndex=2,Fit=CanvasFit.Stretch};
+    source.Masks.Add(pin);
+    var detached=ClipAttributeSnapshot.Capture(source).WithoutSourceAnalysis().Values.Masks[0];
+    Expect(detached.PolygonKeys!.Count(k=>!k.Generated)==2 &&
+        CornerPinFilter.MapAt(detached,1)==CornerPinFilter.MapAt(pin,1),
+        "manual pin animation lost on unrelated-media copy");
+    Expect(CornerPinFilter.Video(new[]{quad})=="","static identity pin unnecessarily resamples");
+    var mask=ClipMask.CreatePolygon("compact").EditVertexAt(1,0,
+        v=>v with {InX=.01345678912345,OutY=-.2,EdgeFeather=.017});
+    var options=CompactProjectMaskConverter.DocumentOptions;
+    var json=JsonSerializer.Serialize(mask,options);
+    var legacy=JsonSerializer.Serialize(mask);
+    var read=JsonSerializer.Deserialize<ClipMask>(json,options)!;
+    var old=JsonSerializer.Deserialize<ClipMask>(legacy,options)!;
+    Expect(read.PolygonKeys![1].Vertices.SequenceEqual(mask.PolygonKeys![1].Vertices) &&
+        old.PolygonKeys![1].Vertices.SequenceEqual(mask.PolygonKeys[1].Vertices),
+        "compact or legacy mask vertex changed during load");
+    Expect(json.Length<legacy.Length,"compact serialization did not reduce size");
+    var project=new EditorProject();
+    project.Clips.Add(source);
+    var before=TimelineState.Capture(project,Array.Empty<string>());
+    source.Masks[0]=pin with {PolygonKeys=pin.PolygonKeys!.Select(k=>k with {Generated=false}).ToArray()};
+    var after=TimelineState.Capture(project,Array.Empty<string>());
+    Expect(before.Clips[0].MasksJson!=after.Clips[0].MasksJson,"generated-key history metadata was stale");
+    before.Restore(project);
+    Expect(project.Clips[0].Masks[0].PolygonKeys![0].Generated,"compact history restore lost provenance");
+});
+
+Check("project-wide mask budget includes other sequences and refuses growth", () =>
+{
+    var project=new EditorProject();
+    var vertices=Enumerable.Range(0,64).Select(i=>{
+        var a=2*Math.PI*i/64;return new MaskVertex(.5+.3*Math.Cos(a),.5+.3*Math.Sin(a));
+    }).ToArray();
+    var mask=ClipMask.CreatePolygon("dense") with {PolygonVertices=vertices,
+        PolygonKeys=Enumerable.Range(0,512).Select(i=>new MaskPolygonKey(i/30d,
+            vertices.Select(v=>v with {X=v.X+.01*Math.Sin(i*.1),
+                InX=.01,InY=.02,OutX=.03,OutY=.04,EdgeFeather=.011}).ToArray(),Generated:true)).ToArray()};
+    var size=ProjectMaskStorageBudget.Bytes(new[]{mask});
+    Expect(size>0 && size<ProjectMaskStorageBudget.Limit,"dense mask unexpectedly exceeds entire budget");
+    var other=project.CreateSequence("Other");
+    var count=(int)(ProjectMaskStorageBudget.Limit/size);
+    for(var i=0;i<count;i++)
+    {
+        var c=new TimelineClip {TrackIndex=2,Duration=18};c.Masks.Add(mask with {Id=Guid.NewGuid().ToString("N")});other.Clips.Add(c);
+    }
+    var before=TimelineState.Capture(project,Array.Empty<string>());
+    var added=new TimelineClip {TrackIndex=2,Duration=18};added.Masks.Add(mask);project.Clips.Add(added);
+    var after=TimelineState.Capture(project,Array.Empty<string>());
+    var rejected=false;
+    try{ProjectMaskStorageBudget.Validate(project,before,after);}
+    catch(InvalidOperationException){rejected=true;}
+    Expect(rejected,"project-wide budget ignored another sequence");
+});
+
+Check("software mask raster planning preserves static and animated lifetimes", () =>
+{
+    var still=ClipMask.CreatePolygon("still");
+    var moving=new ClipMask("moving",CombineMode:MaskCombineMode.Subtract,
+        Track:new[]{new MaskTrackPoint(0,.25,.5),new MaskTrackPoint(2,.75,.5)});
+    var held=moving with {Track=new[]{new MaskTrackPoint(0,.25,.5),new MaskTrackPoint(2,.25,.5)}};
+    Expect(ClipMaskFilterBuilder.StaticRaster(still) && ClipMaskFilterBuilder.StaticRaster(held) &&
+        !ClipMaskFilterBuilder.StaticRaster(moving),"incorrect static pose detection");
+    var graph=ClipMaskFilterBuilder.VideoRaster(new[]{still,moving},.3,10,"fixture_");
+    Expect(graph.Split("trim=end_frame=1").Length==2 &&
+        graph.Split("geq=lum=").Length==3 && graph.Contains("maskedmerge=planes=8") &&
+        graph.Contains("format=yuva444p10le") && graph.Contains("all_mode=darken") &&
+        graph.Contains("T+0.3"),"raster graph lost timing, mask operation or static cache");
+    Expect(!graph.Contains("geq=lum='lum(X,Y)'"),"source colours are being evaluated by the coverage shader");
+    var hard=still with {Feather=0};
+    var hardRaster=ClipMaskFilterBuilder.VideoRaster(new[]{hard},0,8,"hard_");
+    Expect(!hardRaster.Contains("hypot(") && hardRaster.Contains("if(between("),"hard polygon did not use bounded fill");
+    Expect(ClipMaskFilterBuilder.VideoRaster(Array.Empty<ClipMask>(),0,8,"empty_")=="",
+        "unmasked clip allocated a raster");
+});
+
+Check("mask raster coordinates and stale analysis requests", () =>
+{
+    var portrait=new MediaAsset { Width=1080,Height=1920 };
+    var fit=MaskGeometry.RasterSize(CanvasFit.Fit,MaskGeometry.SourceAspect(portrait,16d/9),960,540);
+    Near(fit.Width,303.75,"portrait raster width"); Near(fit.Height,540,"portrait raster height");
+    var fill=MaskGeometry.RasterSize(CanvasFit.Fill,9d/16,960,540);
+    Near(fill.Width,960,"portrait fill width"); Near(fill.Height,960*16d/9,"portrait fill height");
+    var rotated=MaskGeometry.CanvasPoint(.75,.5,400,200,960,540,2,90,96,-54);
+    Near(rotated.X,.6,"rotated attachment X"); Near(rotated.Y,.4+200d/540,"rotated attachment Y");
+    var path=Path.GetTempFileName();
+    try
+    {
+        File.WriteAllText(path,"source");
+        var project=new EditorProject();
+        var asset=new MediaAsset { FilePath=path,HasVideo=true,Width=1080,Height=1920 };
+        project.Media.Add(asset);
+        var clip=new TimelineClip { MediaId=asset.Id,Duration=2,TrackIndex=0 };
+        project.Clips.Add(clip);
+        var request=new MaskGeometry.AnalysisRequest(project,clip,asset);
+        Expect(request.Current(project),"unchanged source rejected");
+        clip.Fit=CanvasFit.Stretch;
+        Expect(!request.Current(project),"changed fit accepted");
+        clip.Fit=CanvasFit.Fit;
+        clip.TimeRemap=new ClipTimeRemap(Enabled:true);
+        Expect(!request.Current(project),"remapped source accepted");
+        clip.TimeRemap=new();
+        File.AppendAllText(path,"changed");
+        Expect(!request.Current(project),"replaced file accepted");
+    }
+    finally { File.Delete(path); }
+});
+
+Check("generated contour keys reserve manual corrections and retain them on retracking", () =>
+{
+    var mask=ClipMask.CreatePolygon("roto").EditVertexAt(0,0,v=>v with { X=.31 })
+        .EditVertexAt(1,0,v=>v with { X=.33 });
+    var samples=Enumerable.Range(0,701).Select(i=>new MaskPolygonKey(i/100d,
+        mask.PolygonVertices!.Select(v=>v with { X=v.X+.02*Math.Sin(i*.1) }).ToArray())).ToArray();
+    var tracked=mask.WithContourTracking(samples);
+    Expect(ClipMask.IsValid(tracked,7),"long tracking bank rejected");
+    Expect(tracked.PolygonKeys!.Count(k=>!k.Generated)==2 &&
+        tracked.PolygonKeys.Count(k=>k.Generated)==ClipMask.MaxGeneratedPolygonKeys,
+        "tracking used the manual key budget");
+    Near(tracked.UntrackedVerticesAt(1)[0].X,.33,"manual correction overwritten");
+    tracked=tracked.EditVertexAt(3.123,0,v=>v with { X=.36 });
+    Expect(ClipMask.IsValid(tracked,7) && tracked.PolygonKeys!.Count(k=>!k.Generated)==3,
+        "manual correction cannot be added after full tracking bank");
+    var retracked=tracked.WithContourTracking(samples);
+    Near(retracked.UntrackedVerticesAt(3.123)[0].X,.36,"retracking erased manual correction");
+    Expect(ClipMask.IsValid(retracked.Crop(.123,6.7),6.577),"trim invalidated key bank");
+});
+
+Check("perspective trimming preserves exact animated inverse coefficients", () =>
+{
+    var a=new[]{new MaskVertex(.2,.2),new MaskVertex(.8,.25),
+        new MaskVertex(.7,.8),new MaskVertex(.25,.75)};
+    var b=new[]{new MaskVertex(.25,.15),new MaskVertex(.75,.30),
+        new MaskVertex(.8,.75),new MaskVertex(.2,.82)};
+    var src=ClipMask.CreatePolygon("plane") with { PolygonVertices=a,
+        PolygonKeys=new[]{new MaskPolygonKey(0,a),new MaskPolygonKey(2,b)} };
+    var pin=CornerPinFilter.Bake(src,0,2,0,2);
+    var cropped=pin.Crop(.37,1.63);
+    Expect(ClipMask.IsValid(cropped,1.26),"trimmed corner pin invalid");
+    var expected=CornerPinFilter.BoundaryKey(pin,1.1,0).PinTransform!;
+    var actual=CornerPinFilter.BoundaryKey(cropped,1.1-.37,0).PinTransform!;
+    Near(actual.A,expected.A,"inverse A");Near(actual.B,expected.B,"inverse B");
+    Near(actual.C,expected.C,"inverse C");Near(actual.D,expected.D,"inverse D");
+    Near(actual.E,expected.E,"inverse E");Near(actual.F,expected.F,"inverse F");
+    Near(actual.G,expected.G,"inverse G");Near(actual.H,expected.H,"inverse H");
+    var saved=System.Text.Json.JsonSerializer.Deserialize<ClipMask>(
+        System.Text.Json.JsonSerializer.Serialize(cropped));
+    Expect(saved is not null && ClipMask.IsValid(saved,1.26) &&
+        saved.PolygonKeys![0].PinTransform==cropped.PolygonKeys![0].PinTransform,
+        "exact crop boundary not serialized");
+});
+
+Check("pre-v24 polygon feather migration and saved compatibility choices", () =>
+{
+    var legacy=ClipMask.CreatePolygon("legacy");
+    var advanced=ClipMask.CreatePolygon("advanced").EditVertexAt(0,0,v=>v with { OutX=.1 });
+    var entry=new ClipEntry { Masks=new List<ClipMask>{legacy,advanced,new ClipMask("rectangle")} };
+    var project=new ProjectFile { Version=23,Sequences=new List<SequenceEntry>{
+        new SequenceEntry { Clips=new List<ClipEntry>{entry} } } };
+    ProjectFileService.MigrateLegacyMaskFeather(project);
+    Expect(entry.Masks[0].FeatherMode==MaskFeatherMode.LegacyBox &&
+        entry.Masks[1].FeatherMode==MaskFeatherMode.Smooth &&
+        entry.Masks[2].FeatherMode==MaskFeatherMode.Smooth,"legacy migration altered advanced or primitive masks");
+    entry.Masks[0]=entry.Masks[0] with { FeatherMode=MaskFeatherMode.Smooth,MotionBlurSamples=7,
+        TrackingSampling=MaskTrackingSampling.Fast };
+    project.Version=ProjectFileService.CurrentVersion;
+    ProjectFileService.MigrateLegacyMaskFeather(project);
+    var saved=System.Text.Json.JsonSerializer.Deserialize<ClipMask>(
+        System.Text.Json.JsonSerializer.Serialize(entry.Masks[0]));
+    Expect(saved is not null && saved.FeatherMode==MaskFeatherMode.Smooth &&
+        saved.MotionBlurSamples==7 && saved.TrackingSampling==MaskTrackingSampling.Fast,
+        "saved mask quality settings lost");
+});
+
+Check("tracking uses exact frame lattice and bounded multiresolution matching", () =>
+{
+    var rate=SequenceFrameRate.Fps29_97;
+    var forward=MaskMotionTracker.Window(60,10,false,rate,MaskTrackingSampling.EveryFrame);
+    var backward=MaskMotionTracker.Window(60,10,true,rate,MaskTrackingSampling.EveryFrame);
+    Expect(forward.Count==MaskMotionTracker.MaxAnalysisFrames,"tracking memory cap");
+    Near(forward.TimeAt(0),backward.TimeAt(backward.Count-1),"backward anchor frame");
+    Near(forward.TimeAt(1)-forward.TimeAt(0),1001d/30000,"NTSC frame spacing");
+    var fast=MaskMotionTracker.Window(60,10,false,rate,MaskTrackingSampling.Fast);
+    Expect(fast.Stride==4 && fast.Count<forward.Count,"fast mode must sample fewer frames");
+    var w=MaskMotionTracker.FrameWidth;var h=MaskMotionTracker.FrameHeight;
+    // Unique deterministic texture translated beyond the old fine search.
+    var shifted=new byte[w*h];
+    var texture=new byte[w*h];
+    for(var y=0;y<h;y++)
+        for(var x=0;x<w;x++)
+            texture[y*w+x]=(byte)(120+45*Math.Sin(x*.057+y*.025)+
+                35*Math.Cos(y*.083-x*.039)+25*Math.Sin(x*.14-y*.11));
+    for(var y=0;y<h-20;y++)
+        for(var x=0;x<w-32;x++)shifted[(y+20)*w+x+32]=texture[y*w+x];
+    var a=new MaskMotionTracker.FramePyramid(texture);
+    var b=new MaskMotionTracker.FramePyramid(shifted);
+    Expect(MaskMotionTracker.TryMatch(a,b,w/2,h/2,CancellationToken.None,out var match),
+        "coarse-to-fine match failed");
+    Expect(Math.Abs(match.X-w/2-32)<1 && Math.Abs(match.Y-h/2-20)<1,
+        "coarse-to-fine match misplaced");
+});
+
+Check("AI subject contour retains concavity and rejects empty predictions", () =>
+{
+    var side=SubjectIsolationService.Side;
+    var values=new float[side*side];
+    for(var y=40;y<240;y++)
+    for(var x=40;x<240;x++)
+        if(x<100 || y>180)values[y*side+x]=1;
+    values[10*side+10]=1;
+    var contour=SubjectIsolationService.Contour(values,CancellationToken.None);
+    Expect(contour.Length>=6 && contour.Length<=ClipMask.MaxPolygonVertices,"concavity or budget lost");
+    Expect(contour.All(v=>v.X>=40.0/side && v.Y>=40.0/side),"isolated speck included");
+    var rejected=false;
+    try {SubjectIsolationService.Contour(new float[side*side],CancellationToken.None);}
+    catch(InvalidOperationException){rejected=true;}
+    Expect(rejected,"empty segmentation accepted");
+});
+
+Check("compound AI subject keeps disconnected regions and holes in one editable mask", () =>
+{
+    var side=SubjectIsolationService.Side;
+    var values=new float[side*side];
+    for(var y=25;y<295;y++)
+    for(var x=15;x<300;x++)
+    {
+        var ring=x>=20 && x<180 && y>=40 && y<280 &&
+            !(x>=65 && x<135 && y>=105 && y<210);
+        var island=Math.Pow((x-240)/44d,2)+Math.Pow((y-155)/64d,2)<1;
+        if(ring||island)values[y*side+x]=1;
+    }
+    values[1]=1;
+    var contour=SubjectIsolationService.ExtractContours(values,CancellationToken.None);
+    Expect(contour.RingCounts.Length==3 && contour.Vertices.Length>16 &&
+        contour.Vertices.Length<=ClipMask.MaxPolygonVertices,"lost region, hole or increased detail");
+    var mask=ClipMask.CreatePolygon("compound") with {PolygonVertices=contour.Vertices,
+        PolygonRingCounts=contour.RingCounts,Feather=0};
+    Expect(ClipMask.IsValid(mask,2),"compound contour invalid");
+    bool Contains(ClipMask m,double x,double y)
+    {
+        var plan=m.TessellationPlan();var outline=m.OutlineAt(0,plan);var next=m.OutlineNextIndices(plan);
+        var inside=false;
+        for(var i=0;i<outline.Count;i++)
+        {
+            var a=outline[i];var b=outline[next[i]];
+            if((a.Y>y)!=(b.Y>y) && x<a.X+(y-a.Y)*(b.X-a.X)/(b.Y-a.Y))inside=!inside;
+        }
+        return inside;
+    }
+    Expect(Contains(mask,40d/side,150d/side) && !Contains(mask,100d/side,150d/side) &&
+        Contains(mask,240d/side,155d/side) && !Contains(mask,195d/side,155d/side),
+        "compound fill erased hole or bridged disconnected regions");
+    var first=mask.PolygonRingCounts![0];
+    Expect(mask.NextVertex(first-1)==0 && mask.NextVertex(first)==first+1,"ring closure crossed contours");
+    var reduced=mask.RemovePolygonVertex(first-1);
+    Expect(ClipMask.IsValid(reduced,2) && reduced.PolygonRingCounts![0]==first-1 &&
+        reduced.PolygonRingCounts[1]==mask.PolygonRingCounts[1],"vertex deletion corrupted ring offsets");
+    var restored=reduced.InsertPolygonVertex(first-2);
+    Expect(ClipMask.IsValid(restored,2) && restored.PolygonRingCounts![0]==first,"vertex insertion corrupted topology");
+    var loaded=JsonSerializer.Deserialize<ClipMask>(JsonSerializer.Serialize(mask));
+    Expect(loaded is not null && ClipMask.IsValid(loaded,2) && Contains(loaded,240d/side,155d/side),
+        "compound contour serialization failed");
+    Expect(!ClipMask.IsValid(mask with {PolygonRingCounts=new[]{2,contour.Vertices.Length-2}},2),
+        "invalid ring topology accepted");
+    var copy=mask.DeepCopy();
+    Expect(!ReferenceEquals(copy.PolygonRingCounts,mask.PolygonRingCounts),"ring topology aliased in deep copy");
+});
+
+Check("local AI model preferences round trip and reject malformed settings", () =>
+{
+    var file=Path.Combine(Path.GetTempPath(),"cv-model-settings-"+Guid.NewGuid().ToString("N")+".json");
+    try
+    {
+        var model=new SubjectModelSettings(Path.GetFullPath("fixture.onnx"),new string('A',64));
+        SubjectModelPreferences.Write(file,model);
+        Expect(SubjectModelPreferences.Read(file)==model,"model selection did not persist");
+        SubjectModelPreferences.Write(file,model with {Sha256="invalid"});
+        Expect(SubjectModelPreferences.Read(file) is null,"invalid fingerprint accepted");
+        SubjectModelPreferences.Write(file,null);
+        Expect(SubjectModelPreferences.Read(file) is null,"forgotten model selection restored");
+        File.WriteAllText(file,"broken");
+        Expect(SubjectModelPreferences.Read(file) is null,"corrupt preference accepted");
+        Expect(SubjectModelCache.Estimate(SubjectModelCache.MaxModelBytes)==SubjectModelCache.MaxSessionEstimate,
+            "model admission estimate is inconsistent");
+    }
+    finally{File.Delete(file);}
+});
 
 Check("professional routing taps, buses, mapping and presets", () =>
 {
@@ -424,7 +1002,7 @@ Check("isolated native worker protocol is bounded, preserves uniforms and reject
         new GpuLayerConstants { Operation = new System.Numerics.Vector4(5, 6, 7, 8) }
     };
     var packet = NativeExportWorker.Frame(times, uniforms);
-    Expect(packet.Length == 2 * (sizeof(double) + 352), "worker frame protocol size changed");
+    Expect(packet.Length == 2 * (sizeof(double) + GpuLayerConstants.AbiBytes), "worker frame protocol size changed");
     var decodedTimes = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, double>(
         packet.AsSpan(0, 2 * sizeof(double)));
     var decodedLayers = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, GpuLayerConstants>(

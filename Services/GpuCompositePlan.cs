@@ -11,13 +11,20 @@ namespace CrypticVideo.Services;
 /// is prepared by the established FFmpeg backend (explicit hybrid mode).
 /// </summary>
 internal sealed record GpuCompositeLayer(RenderClip Clip,
-    double TrackOpacity, ClipMask? VisibilityMask,
-    ColorGrade BasicGrade, bool Grayscale, bool IsAdjustment = false);
+    double TrackOpacity, IReadOnlyList<ClipMask> Masks,
+    ColorGrade BasicGrade, bool Grayscale, bool IsAdjustment = false,
+    IReadOnlyList<int[]>? MaskPlans = null, ClipMask? CornerPin = null);
 
 /// <summary>
-/// Explicit blittable native ABI: 22 float4 slots = 352 bytes. Keep the
+/// Explicit blittable native ABI: 3662 float4 slots = 58592 bytes. Keep the
 /// HLSL constant buffer and C++ LayerConstants in exactly this order.
 /// </summary>
+[System.Runtime.CompilerServices.InlineArray(3640)]
+internal struct GpuMaskBank
+{
+    private Vector4 _element0;
+}
+
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 internal struct GpuLayerConstants
 {
@@ -26,6 +33,9 @@ internal struct GpuLayerConstants
     public Vector4 Polygon0, Polygon1, Polygon2, Polygon3;
     public Vector4 Polygon4, Polygon5, Polygon6, Polygon7;
     public Vector4 Effect0, Effect1, Effect2, Effect3;
+    public GpuMaskBank MaskBank;
+    public const int AbiBytes = 58592;
+    public const int MaskVertexBudget = 128;
 }
 
 internal sealed class GpuCompositePlan
@@ -166,16 +176,32 @@ internal sealed class GpuCompositePlan
                     "HLSL supports up to four ordered colour effects, " +
                     "including at most one spatial blur or sharpen pass.");
 
-            var masks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
+            var activeMasks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
                 Array.Empty<ClipMask>();
-            if (masks.Length > 1 || masks.Any(m =>
-                m.Application != MaskApplication.Clip ||
-                !ClipMask.IsValid(m, clip.Duration + clip.MaskLocalStart)))
+            if (activeMasks.Length > ClipMask.MaxPerClip || activeMasks.Any(m =>
+                m.LegacyFeather ||
+                !ClipMask.IsValid(m, clip.FullMaskDuration) ||
+                m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height)).Sum() > GpuLayerConstants.MaskVertexBudget))
                 throw new NotSupportedException(
-                    "A Phase 5 shader supports one tracked clip-alpha mask, " +
-                    "including a polygon of up to 16 vertices. Effects-only " +
-                    "or multiple masks retain FFmpeg.");
+                    "Native mask bank exceeds its validated four-mask/128 vertices per mask budget.");
+            var pins=activeMasks.Where(m=>m.Application==MaskApplication.CornerPin).ToArray();
+            var masks=activeMasks.Where(m=>m.Application!=MaskApplication.CornerPin).ToArray();
+            var pin=pins.FirstOrDefault();
             var grade = fx.Grade is { Enabled: true } g ? g : new ColorGrade();
+            // The first native projective path is deliberately restricted
+            // to canvas-stretched, neutral overlays. The software pipeline
+            // evaluates masks/effects before the warp, then transforms it;
+            // applying those operations after a single GPU sampling pass
+            // would silently change filtering and edge alpha.
+            if(pin is not null && (pins.Length!=1 || adjustment || clip.Fit!=CanvasFit.Stretch ||
+                masks.Length!=0 || stack.Length!=0 || fx.EffectPreset!=ClipEffectPreset.None ||
+                !grade.IsNeutral || Math.Abs(fx.Zoom-1)>1e-6 ||
+                Math.Abs(fx.RotationDegrees)>1e-6 || Math.Abs(fx.PositionX)>1e-6 ||
+                Math.Abs(fx.PositionY)>1e-6 ||
+                clip.Keyframes.Any(k=>k.Property is ClipKeyframeProperty.Zoom or
+                    ClipKeyframeProperty.Rotation or ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY) ||
+                clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve)))
+                throw new NotSupportedException("Native corner pin requires a neutral Stretch overlay without other video masks/effects or motion transitions.");
             // The new shader equations only have one sampling stage and
             // cannot reproduce intermediate clipping after arbitrary colour
             // filters or a second spatial pass. Fail closed for those stacks.
@@ -220,13 +246,22 @@ internal sealed class GpuCompositePlan
                         Math.Abs(still.Width / (double)still.Height - 16d / 9d) > .005)
                         throw new NotSupportedException("Canvas-relative effects need a fitted 16:9 native source.");
                 }
+                if (clip.IsStillImage && masks.Length > 0)
+                {
+                    var stillMaskAsset = media.FirstOrDefault(m => string.Equals(m.FilePath,
+                        clip.SourcePath, StringComparison.OrdinalIgnoreCase));
+                    if (stillMaskAsset is not null && (stillMaskAsset.Height <= 0 ||
+                        Math.Abs(stillMaskAsset.Width/(double)stillMaskAsset.Height - 16d/9d) > .005 ||
+                        stillMaskAsset.RotationDegrees != 0))
+                        throw new NotSupportedException("Non-canvas still masks require fitted-raster software rendering.");
+                }
                 if (!File.Exists(clip.SourcePath) ||
                     clip.IsStillImage && !clip.SourcePath.EndsWith(
                         ".png", StringComparison.OrdinalIgnoreCase))
                     throw new NotSupportedException(
                         "Native motion graphics require a generated PNG still or " +
                         "an available GPU-decodable video.");
-                if (clip.Fit != CanvasFit.Fit)
+                if (clip.Fit != CanvasFit.Fit && !(pin is not null && clip.Fit==CanvasFit.Stretch))
                     throw new NotSupportedException(
                         "Canvas fill/stretch and unusual pixel aspect ratios " +
                         "require FFmpeg preparation.");
@@ -247,8 +282,9 @@ internal sealed class GpuCompositePlan
             }
 
             list.Add(new GpuCompositeLayer(clip, track?.Opacity ?? 1,
-                masks.FirstOrDefault(), grade,
-                fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment));
+                masks, grade,
+                fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment,
+                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin));
         }
 
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
@@ -270,7 +306,7 @@ internal sealed class GpuCompositePlan
             Math.Abs(grade.Highlights) < 1e-6);
 
     /// <summary>
-    /// Exactly 22 float4 registers per HLSL operation, including animated
+    /// Fixed-size ABI 10 uniforms per HLSL operation, including animated
     /// masks, shader effects and transitions. The native side receives no
     /// mutable project state or backend filter strings.
     /// </summary>
@@ -316,7 +352,7 @@ internal sealed class GpuCompositePlan
 
             float Key(ClipKeyframeProperty p) =>
                 (float)ClipKeyframeMath.Evaluate(fx, clip.Keyframes, p, local);
-            var mask = l.VisibilityMask;
+            var mask = l.Masks.FirstOrDefault();
             var maskTime = local + clip.MaskLocalStart;
             var center = mask?.CenterAt(maskTime);
             var incoming = clip.VideoFadeIn > 0
@@ -393,9 +429,9 @@ internal sealed class GpuCompositePlan
                     fx.EffectPreset == ClipEffectPreset.Sepia ? 1 : 0),
                 Operation = new Vector4(l.IsAdjustment ? 1 : 0, 0, 0, 0)
             };
-            if (mask is { Shape: ClipMaskShape.Polygon })
+            if (mask is { Shape: ClipMaskShape.Polygon, RingCount:1 } && (l.MaskPlans?[0].Sum() ?? mask.OutlineVertexCount) <= 16)
             {
-                var vertices = mask.VerticesAt(maskTime);
+                var vertices = mask.OutlineAt(maskTime,l.MaskPlans?[0]);
                 if (vertices.Count is < 3 or > 16)
                     throw new InvalidOperationException(
                         "Animated polygon left the bounded HLSL vertex budget.");
@@ -426,6 +462,56 @@ internal sealed class GpuCompositePlan
                 param.Polygon7 = values[7];
             }
 
+            if(l.CornerPin is { } cornerPin)
+            {
+                // Operation.Y=-1 selects the inverse projective path.
+                // Legacy polygon diagnostic slots are unused in this mode.
+                var h=CornerPinFilter.MapAt(cornerPin,maskTime);
+                param.Operation.Y=-1;
+                param.Polygon0=new Vector4((float)h.A,(float)h.B,(float)h.C,(float)h.D);
+                param.Polygon1=new Vector4((float)h.E,(float)h.F,(float)h.G,(float)h.H);
+            }
+            param.Operation.Z = l.Masks.Count;
+            for (var maskIndex = 0; maskIndex < l.Masks.Count; maskIndex++)
+            {
+                var item = l.Masks[maskIndex];
+                for (var sample=0; sample<item.ShutterSampleCount; sample++)
+                {
+                var offset = sample*520;
+                var sampleTime = item.SampleTime(maskTime,sample);
+                var position = item.CenterAt(sampleTime);
+                var plan=item.Shape==ClipMaskShape.Polygon ? l.MaskPlans?[maskIndex]??item.TessellationPlan() : Array.Empty<int>();
+                var outline = item.Shape == ClipMaskShape.Polygon
+                    ? item.OutlineAt(sampleTime,plan) : Array.Empty<MaskVertex>();
+                var nextIndices=item.Shape==ClipMaskShape.Polygon?item.OutlineNextIndices(plan):Array.Empty<int>();
+                // Header: shape, combine, application, signed vertex count
+                // (negative = inverted; primitive count is +/-1).
+                var count = item.Shape == ClipMaskShape.Polygon ? outline.Count : 1;
+                param.MaskBank[offset+maskIndex] = new Vector4((int)item.Shape+1,
+                    (int)item.CombineMode,(int)item.Application,item.Inverted ? -count : count);
+                // Primitives store center and dimensions; polygon uses vertex
+                // entries. Feather lives in the first entry for primitives.
+                param.MaskBank[offset+4+maskIndex] = new Vector4((float)position.X,(float)position.Y,
+                    (float)item.Width,(float)item.Height);
+                var first = offset+8+maskIndex*GpuLayerConstants.MaskVertexBudget;
+                if (item.Shape == ClipMaskShape.Polygon)
+                {
+                    // Conservative feather-expanded bounds reject pixels
+                    // that cannot contribute without evaluating every edge.
+                    var padding = outline.Max(v=>v.EdgeFeather ?? item.Feather);
+                    param.MaskBank[offset+4+maskIndex] = new Vector4(
+                        (float)(outline.Min(v=>v.X)-padding-.00001),
+                        (float)(outline.Min(v=>v.Y)-padding-.00001),
+                        (float)(outline.Max(v=>v.X)+padding+.00001),
+                        (float)(outline.Max(v=>v.Y)+padding+.00001));
+                    for (var j=0; j<outline.Count; j++)
+                        param.MaskBank[first+j] = new Vector4((float)outline[j].X,
+                            (float)outline[j].Y,(float)(outline[j].EdgeFeather ?? item.Feather),nextIndices[j]+1);
+                }
+                else param.MaskBank[first] = new Vector4(0,0,(float)item.Feather,0);
+                }
+            }
+
             var enabled = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??
                 Array.Empty<StackEffect>();
             for (var j = 0; j < enabled.Length; j++)
@@ -451,7 +537,7 @@ internal sealed class GpuCompositePlan
                     StackEffectKind.Displacement => 15,
                     _ => 0
                 };
-                // Both additional controls fit the existing 352-byte shader ABI.
+                // Both additional controls fit the existing effect slots.
                 var effectValue = kind is >= 10 and <= 15
                     ? new Vector4(kind, amount,
                         StackEffectRules.Parameter(effect.Kind, 1) is null ? 0 :

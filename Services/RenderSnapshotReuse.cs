@@ -35,11 +35,13 @@ internal static class RenderSnapshotReuse
         Same(a.AmountKeys, b.AmountKeys);
 
     private static bool MaskEqual(ClipMask a, ClipMask b) =>
-        (a with { Track = null, PolygonVertices = null, PolygonKeys = null }) ==
-        (b with { Track = null, PolygonVertices = null, PolygonKeys = null }) &&
+        (a with { Track = null, PolygonVertices = null, PolygonKeys = null, PolygonRingCounts = null }) ==
+        (b with { Track = null, PolygonVertices = null, PolygonKeys = null, PolygonRingCounts = null }) &&
         Same(a.Track, b.Track) && Same(a.PolygonVertices, b.PolygonVertices) &&
+        Same(a.PolygonRingCounts,b.PolygonRingCounts) &&
         Same(a.PolygonKeys, b.PolygonKeys, (x,y) =>
-            x.Time == y.Time && Same(x.Vertices, y.Vertices));
+            x.Time == y.Time && x.Generated == y.Generated && x.PinTransform == y.PinTransform &&
+            Same(x.Vertices, y.Vertices));
 
     private static bool VstEqual(Vst3EffectInstance a, Vst3EffectInstance b) =>
         (a with { Parameters = null }) == (b with { Parameters = null }) &&
@@ -136,7 +138,8 @@ internal static class RenderSnapshotReuse
                 Masks: fx.Masks?.Where(m => m.Application == MaskApplication.Clip).ToArray()),
             RenderStage.VideoTransform or RenderStage.VideoComposite =>
                 new ClipEffects(RotationDegrees: fx.RotationDegrees, Zoom: fx.Zoom,
-                    PositionX: fx.PositionX, PositionY: fx.PositionY, Opacity: fx.Opacity),
+                    PositionX: fx.PositionX, PositionY: fx.PositionY, Opacity: fx.Opacity,
+                     Masks: fx.Masks?.Where(m=>m.Application==MaskApplication.CornerPin).ToArray()),
             RenderStage.AudioEffects => new ClipEffects(VolumeDb: fx.VolumeDb,
                 EffectStack: fx.EffectStack?.Where(e => StackEffectRules.IsAudio(e.Kind)).ToArray(),
                 DialogueCleanup: fx.DialogueCleanup),

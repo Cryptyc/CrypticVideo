@@ -32,6 +32,7 @@
     <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.22" />
     <PackageReference Include="Avalonia.Fonts.Inter" Version="11.3.22" />
     <PackageReference Include="NAudio" Version="2.2.1" />
+    <PackageReference Include="Microsoft.ML.OnnxRuntime" Version="1.20.1" />
     <!-- Uses the same SkiaSharp version as Avalonia.Skia 11.3.22. -->
     <PackageReference Include="SkiaSharp" Version="2.88.9" />
     <!-- Avalonia 11.3.22's own D3D11 GPU-interop sample uses SharpDX.

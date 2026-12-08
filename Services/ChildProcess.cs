@@ -102,7 +102,7 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
             execution.CancelAfter(timeout);
             if (factory is null)
             {
-                process = StartUntracked(info!, description);
+                process = StartUntracked(info!, description,execution.Token);
                 Track(process);
             }
             else process = factory();
@@ -155,12 +155,28 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
         }
     }
 
-    private static Process StartUntracked(ProcessStartInfo info, string description)
+    private static Process StartUntracked(ProcessStartInfo info, string description,
+        CancellationToken token=default)
     {
         info.UseShellExecute = false;
         info.CreateNoWindow = true;
-        return Process.Start(info) ??
-            throw new InvalidOperationException($"Could not start {description}.");
+        var masks=SoftwareMaskStreams.Prepare(info,token,out var argument,out var original);
+        Process? process=null;
+        try
+        {
+            process=Process.Start(info) ??
+                throw new InvalidOperationException($"Could not start {description}.");
+            masks?.Attach(process);
+            return process;
+        }
+        catch
+        {
+            Kill(process);process?.Dispose();masks?.Dispose();throw;
+        }
+        finally
+        {
+            if(argument>=0)info.ArgumentList[argument]=original!;
+        }
     }
 
     private static void Track(Process process)

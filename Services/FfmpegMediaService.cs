@@ -305,6 +305,24 @@ internal static class FfmpegMediaService
         RedirectStandardInput = false
     };
 
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Process,string> PreviewFilterFiles = new();
+
+    private static void DeletePreviewFilter(string path)
+    {
+        try { File.Delete(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
+    }
+
+    private static void CleanupPreviewFilter(Process process)
+    {
+        if (PreviewFilterFiles.TryGetValue(process,out var path))
+        {
+            DeletePreviewFilter(path);
+            PreviewFilterFiles.Remove(process);
+        }
+    }
+
     public static Process StartVideo(string path, double seekSeconds, double durationSeconds,
         bool singleFrame, ClipEffects? effects = null,
         VideoDecodeBackend backend = VideoDecodeBackend.Software,
@@ -315,6 +333,7 @@ internal static class FfmpegMediaService
             throw new PlatformNotSupportedException("D3D11 video decoding requires Windows.");
 
         var info = NewProcess(FindTool("ffmpeg"));
+        string? filterGraph = null;
         foreach (var arg in new[] { "-hide_banner", "-loglevel",
             verifiedSourceFrames.HasValue ? "info" : "error", "-nostdin" })
             info.ArgumentList.Add(arg);
@@ -350,8 +369,8 @@ internal static class FfmpegMediaService
         // P010 cover ordinary 8-bit and 10-bit Windows hardware-decoded video.
         var download = backend == VideoDecodeBackend.Direct3D11 ?
             "hwdownload,format=nv12|p010le," : "";
-        var normalise = $"{download}{(exactSource || verifiedSourceFrames.HasValue ? "" : $"fps={PreviewFps},")}scale={PreviewWidth}:{PreviewHeight}:force_original_aspect_ratio=decrease," +
-                        $"pad={PreviewWidth}:{PreviewHeight}:(ow-iw)/2:(oh-ih)/2";
+        var fitted = $"{download}{(exactSource || verifiedSourceFrames.HasValue ? "" : $"fps={PreviewFps},")}scale={PreviewWidth}:{PreviewHeight}:force_original_aspect_ratio=decrease";
+        var normalise = fitted + $",pad={PreviewWidth}:{PreviewHeight}:(ow-iw)/2:(oh-ih)/2";
         if (verifiedSourceFrames.HasValue) normalise += ",showinfo";
         var animatedVideo = animation is not null && animation.VideoKeyframes.Any(
             k => k.Property != ClipKeyframeProperty.VolumeDb);
@@ -374,12 +393,15 @@ internal static class FfmpegMediaService
             var y = ClipEffectFilterBuilder.Curve(source, frames,
                 ClipKeyframeProperty.PositionY, clock);
             var preset = ClipEffectFilterBuilder.Preset(current.EffectPreset);
-            var maskFilter = ClipMaskFilterBuilder.Video(current.Masks?.Where(mask =>
-                mask.Application == MaskApplication.Clip), animation?.LocalStart ?? 0);
+            var rasterTiming=new MaskRasterTiming(PreviewWidth,PreviewHeight,SequenceFrameRate.Fps30,
+                singleFrame?1d/PreviewFps:Math.Max(1d/PreviewFps,durationSeconds));
+            var maskFilter = ClipMaskFilterBuilder.VideoRaster(current.Masks?.Where(mask =>
+                mask.Application == MaskApplication.Clip), animation?.LocalStart ?? 0,8,"maskrasterdirect_",timing:rasterTiming);
+            var cornerPin = CornerPinFilter.Video(current.Masks,animation?.LocalStart ?? 0);
             var effectsMasks = current.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
-            var effectMaskFilter = ClipMaskFilterBuilder.Video(effectsMasks,
-                animation?.LocalStart ?? 0);
+            var effectMaskFilter = ClipMaskFilterBuilder.CoverageRaster(effectsMasks,
+                animation?.LocalStart ?? 0,8,"maskrasterdirectfx_",timing:rasterTiming);
             var stackFilters = StackEffectFilterBuilder.Video(current.EffectStack,
                 timeOffset: animation?.LocalStart ?? 0);
             var colourFilters = ClipEffectFilterBuilder.ColourGrade(current.Grade);
@@ -416,17 +438,28 @@ internal static class FfmpegMediaService
                     fades += $",fade=t=out:st={Signed(animation.Duration - outgoing)}:d={Signed(outgoing)}{alpha}";
             }
             var maskInput = effectsMasks.Length > 0
-                ? ",split=2[directoriginal][directfiltered];[directfiltered]null" : "";
+                ? ",split=3[directoriginal][directcoverage][directfiltered];[directfiltered]null" : "";
             var maskMerge = effectsMasks.Length > 0
-                ? effectMaskFilter + "[directmasked];[directoriginal][directmasked]" +
-                    "overlay=x=0:y=0:shortest=1:format=auto[directmerged];[directmerged]null"
+                ? ",format=gbrap[directmasked];[directcoverage]null" + effectMaskFilter +
+                    "[directweight];[directoriginal]format=gbrap[directbase];" +
+                    "[directbase][directmasked][directweight]maskedmerge=planes=7[directmerged];[directmerged]null"
                 : "";
+            // Mask coordinates match the fitted raster used by timeline
+            // rendering. Composite on the black preview canvas only afterwards.
+            var maskRaster = current.Masks?.Any(m=>m.Enabled) == true;
+            var pinRaster = current.Masks?.Any(m=>m.Enabled && m.Application==MaskApplication.CornerPin) == true;
+            var input = pinRaster
+                ? $"{download}{(exactSource || verifiedSourceFrames.HasValue ? "" : $"fps={PreviewFps},")}scale={PreviewWidth}:{PreviewHeight}"
+                : maskRaster ? fitted : normalise;
+            if (maskRaster && verifiedSourceFrames.HasValue) input += ",showinfo";
             var graph =
-                $"[0:v]{normalise},setsar=1,format=rgba{sourceFilters}{maskInput}{preset}{colourFilters}{stackFilters}{maskMerge}{maskFilter}{rotation}{scaling}{opacity}{fades}[fg];" +
+                $"[0:v]{input},setsar=1,format=rgba{sourceFilters}{maskInput}{preset}{colourFilters}{stackFilters}{maskMerge}{maskFilter}{cornerPin}{rotation}{scaling}{opacity}{fades}[fg];" +
                 $"color=c=black:s={PreviewWidth}x{PreviewHeight}:r={PreviewFps}[bg];" +
                 $"[bg][fg]overlay=x=(W-w)/2+({x}):y=(H-h)/2+({y}):eval=frame:shortest=1,format=bgra[v]";
-            info.ArgumentList.Add("-filter_complex");
-            info.ArgumentList.Add(graph);
+            filterGraph = graph;
+            // A filter file is added before the output arguments below.
+            info.ArgumentList.Add("-/filter_complex");
+            info.ArgumentList.Add(""); // placeholder replaced immediately before launch
             info.ArgumentList.Add("-map");
             info.ArgumentList.Add("[v]");
         }
@@ -455,7 +488,32 @@ internal static class FfmpegMediaService
             info.ArgumentList.Add(Format(durationSeconds));
         }
         info.ArgumentList.Add("pipe:1");
-        return ChildProcess.StartTracked(info, "FFmpeg video decoder");
+        if (filterGraph is null)
+            return ChildProcess.StartTracked(info, "FFmpeg video decoder");
+        var filterPath = Path.Combine(Path.GetTempPath(), "CrypticVideo-mask-" + Guid.NewGuid().ToString("N") + ".ffgraph");
+        Process? decoder = null;
+        try
+        {
+            File.WriteAllText(filterPath, filterGraph, new System.Text.UTF8Encoding(false));
+            var argumentIndex = info.ArgumentList.IndexOf("-/filter_complex");
+            info.ArgumentList[argumentIndex + 1] = filterPath;
+            decoder = ChildProcess.StartTracked(info, "FFmpeg video decoder");
+            PreviewFilterFiles.Add(decoder,filterPath);
+            decoder.Exited += (sender, _) =>
+            {
+                if(sender is Process exited) CleanupPreviewFilter(exited);
+            };
+            decoder.EnableRaisingEvents = true;
+            if (decoder.HasExited) CleanupPreviewFilter(decoder);
+            return decoder;
+        }
+        catch
+        {
+            ChildProcess.Kill(decoder);
+            decoder?.Dispose();
+            DeletePreviewFilter(filterPath);
+            throw;
+        }
     }
 
     public static Process StartAudio(string path, double seekSeconds, double durationSeconds,
@@ -610,7 +668,11 @@ internal static class FfmpegMediaService
         }
     }
 
-    public static void Kill(Process? process) => ChildProcess.Kill(process);
+    public static void Kill(Process? process)
+    {
+        ChildProcess.Kill(process);
+        if(process is not null) CleanupPreviewFilter(process);
+    }
 
     private static string Signed(double value) => value.ToString("0.######", CultureInfo.InvariantCulture);
     private static string Format(double value) => Math.Max(0, value).ToString("0.######", CultureInfo.InvariantCulture);

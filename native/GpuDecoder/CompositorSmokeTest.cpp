@@ -28,8 +28,9 @@ struct alignas(16) LayerConstants {
     Float4 transform, colour, colour2, mask, transition, maskControl;
     Float4 advancedColour, spatialEffects, additional, operation;
     Float4 polygon[8], effects[4];
+    Float4 maskBank[3640];
 };
-static_assert(sizeof(LayerConstants)==352, "HLSL parameter layout must be stable");
+static_assert(sizeof(LayerConstants)==58592, "HLSL parameter layout must be stable");
 struct FrameMetrics {
     double gpuMs, decodeMs;
     uint64_t usageBytes, budgetBytes;
@@ -39,7 +40,11 @@ struct PoolStats {
     uint64_t hits, misses, returns, evictions, idle, estimatedBytes;
 };
 static_assert(sizeof(PoolStats)==48,"Decoder pool telemetry ABI mismatch");
+struct MaskCacheStats {
+    uint64_t hits,misses,geometryBytes,headerBytes,rasterBytes,directDraws;
+};
 extern "C" {
+__declspec(dllimport) int __cdecl cv_composite_mask_cache_stats(void*,MaskCacheStats*) noexcept;
 __declspec(dllimport) void __cdecl cv_composite_enable_decoder_pool() noexcept;
 __declspec(dllimport) void __cdecl cv_composite_trim_decoder_pool(int) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_decoder_pool_stats(PoolStats*) noexcept;
@@ -221,7 +226,7 @@ int wmain(int argc, wchar_t** argv) {
         std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4]\n",stderr);
         return 2;
     }
-    if(cv_composite_abi()!=8) {
+    if(cv_composite_abi()!=14) {
         std::fputs("Phase 7 fidelity capture compositor ABI mismatch.\n",stderr);
         return 3;
     }
@@ -488,6 +493,106 @@ int wmain(int argc, wchar_t** argv) {
                             result=34;
                         }
                     }
+                    if(result==0) {
+                        // Known PNG and a hard polygon: exercise cache hit,
+                        // unrelated colour edit, geometry invalidation, and
+                        // the same worker's pause-memory trim.
+                        MaskCacheStats before{},first{},repeat{},changed{},trimmed{};
+                        cv_composite_mask_cache_stats(known,&before);
+                        LayerConstants masked=neutral;
+                        masked.additional={};
+                        masked.operation.z=1;
+                        masked.maskBank[0]={3,0,0,4};
+                        masked.maskBank[4]={.19f,.19f,.81f,.81f};
+                        masked.maskBank[8]={.2f,.2f,0,0};
+                        masked.maskBank[9]={.8f,.2f,0,0};
+                        masked.maskBank[10]={.8f,.8f,0,0};
+                        masked.maskBank[11]={.2f,.8f,0,0};
+                        auto render=[&](std::vector<unsigned char>& pixels) {
+                            int active=0;
+                            return cv_composite_render(known,sourceTime,&masked,0,&active)==0 &&
+                                active==1 && cv_composite_capture(known,0,pixels.data(),
+                                    static_cast<int>(pixels.size()))==0;
+                        };
+                        std::vector<unsigned char> cached(bgra.size()),modified(bgra.size());
+                        if(before.geometryBytes!=0 || !render(bgra) ||
+                            cv_composite_mask_cache_stats(known,&first)!=0 ||
+                            !render(cached) || bgra!=cached ||
+                            cv_composite_mask_cache_stats(known,&repeat)!=0) {
+                            std::fputs("GPU mask raster repeat/geometry upload regression.\n",stderr);
+                            result=36;
+                        } else if(first.misses>before.misses &&
+                            (repeat.hits!=first.hits+1 || repeat.geometryBytes!=first.geometryBytes)) {
+                            std::fputs("GPU mask cache did not reuse identical geometry.\n",stderr);
+                            result=37;
+                        }
+                        if(result==0) {
+                            masked.colour.y=.15f;
+                            if(!render(modified) || cv_composite_mask_cache_stats(known,&changed)!=0 ||
+                                (repeat.misses>before.misses && changed.hits!=repeat.hits+1))result=38;
+                            masked.colour.y=0;
+                            masked.maskBank[0].w=-4;
+                            if(result==0 && (!render(modified) || modified==cached ||
+                                cv_composite_mask_cache_stats(known,&changed)!=0 ||
+                                (repeat.misses>before.misses && changed.misses<=repeat.misses)))result=39;
+                            uint64_t evictions=0;
+                            if(result==0 && (cv_composite_trim_paused(known,&evictions)!=0 ||
+                                cv_composite_mask_cache_stats(known,&trimmed)!=0 ||
+                                trimmed.rasterBytes!=0 || !render(modified)))result=40;
+                        }
+                    }
+                    if(result==0) {
+                        LayerConstants rings=neutral;
+                        rings.additional={};
+                        rings.operation.z=1;
+                        rings.maskBank[0]={3,0,0,12};
+                        rings.maskBank[4]={.05f,.1f,.95f,.9f};
+                        const Float4 points[]={
+                            {.05f,.1f,0,2},{.55f,.1f,0,3},{.55f,.9f,0,4},{.05f,.9f,0,1},
+                            {.2f,.3f,0,6},{.4f,.3f,0,7},{.4f,.7f,0,8},{.2f,.7f,0,5},
+                            {.7f,.3f,0,10},{.95f,.3f,0,11},{.95f,.7f,0,12},{.7f,.7f,0,9}};
+                        std::copy(std::begin(points),std::end(points),rings.maskBank+8);
+                        int active=0;
+                        auto lit=[&](unsigned x,unsigned y) {
+                            auto i=(y*960u+x)*4u;
+                            return bgra[i]+bgra[i+1]+bgra[i+2]>50;
+                        };
+                        if(cv_composite_render(known,sourceTime,&rings,0,&active)!=0 ||
+                            cv_composite_capture(known,0,bgra.data(),static_cast<int>(bgra.size()))!=0 ||
+                            !lit(120,270) || lit(288,270) || !lit(800,270) || lit(600,270)) {
+                            std::fputs("Compound GPU contour filled a hole or lost a region.\n",stderr);
+                            result=41;
+                        }
+                    }
+                    if(result==0) {
+                        // Inverse projective path: exercise perspective,
+                        // source sampling, transparent outside, repeated
+                        // animated updates and seek back to identical pixels.
+                        LayerConstants pin=neutral;
+                        pin.additional={};
+                        pin.operation={0,-1,0,0};
+                        auto renderPin=[&](float g,std::vector<unsigned char>& pixels) {
+                            pin.polygon[0]={2,0,-.5f,0};
+                            pin.polygon[1]={2,-.5f,g,0};
+                            int active=0;
+                            return cv_composite_render(known,sourceTime,&pin,0,&active)==0 &&
+                                active==1 && cv_composite_capture(known,0,pixels.data(),
+                                    static_cast<int>(pixels.size()))==0;
+                        };
+                        auto pixel=[&](int x,int y,int b,int g,int r) {
+                            auto i=(static_cast<size_t>(y)*960+x)*4;
+                            return std::abs(static_cast<int>(bgra[i])-b)<=4 &&
+                                std::abs(static_cast<int>(bgra[i+1])-g)<=4 &&
+                                std::abs(static_cast<int>(bgra[i+2])-r)<=4;
+                        };
+                        if(!renderPin(0,bgra) || !pixel(360,202,0,0,255) ||
+                            !pixel(600,202,0,255,0) || !pixel(360,337,255,0,0) ||
+                            !pixel(600,337,0,255,255) || !pixel(40,40,0,0,0))result=42;
+                        auto originalPin=bgra;
+                        for(int frame=0;result==0 && frame<32;++frame)
+                            if(!renderPin(.25f*frame/31,bgra))result=43;
+                        if(result==0 && (!renderPin(0,bgra) || originalPin!=bgra))result=44;
+                    }
                     cv_composite_close(known);
                 }
             }
@@ -519,6 +624,34 @@ int wmain(int argc, wchar_t** argv) {
             params[1].colour2.z=3; // polygon mask
             params[1].polygon[0]={.2f,.2f,.8f,.2f};
             params[1].polygon[1]={.8f,.8f,.2f,.8f};
+            // Native bank: four-edge polygon, subtract a rectangle, and
+            // independently limit the filtered adjustment to an ellipse.
+            params[1].operation.z=3;
+            params[1].maskBank[0]={3,0,0,4};
+            params[1].maskBank[1]={1,1,0,1};
+            params[1].maskBank[2]={2,0,1,1};
+            params[1].maskBank[8]={.2f,.2f,.01f,0};
+            params[1].maskBank[9]={.8f,.2f,.05f,0};
+            params[1].maskBank[10]={.8f,.8f,.02f,0};
+            params[1].maskBank[11]={.2f,.8f,0,0};
+            params[1].maskBank[4]={.15f,.15f,.85f,.85f};
+            params[1].maskBank[5]={.5f,.5f,.15f,.15f};
+            params[1].maskBank[6]={.5f,.5f,.8f,.8f};
+            params[1].maskBank[136]={0,0,.01f,0};
+            params[1].maskBank[264]={0,0,.02f,0};
+            // Opening/closing shutter samples for the subtracting rectangle.
+            params[1].maskBank[521]={1,1,0,1};
+            params[1].maskBank[1041]={1,1,0,1};
+            params[1].maskBank[525]={.47f,.5f,.15f,.15f};
+            params[1].maskBank[1045]={.53f,.5f,.15f,.15f};
+            params[1].maskBank[656]={0,0,.01f,0};
+            params[1].maskBank[1176]={0,0,.01f,0};
+            for(int sample=3;sample<7;sample++) {
+                int offset=sample*520;
+                params[1].maskBank[offset+1]={1,1,0,1};
+                params[1].maskBank[offset+5]={.5f+(sample%2?-1:1)*.01f,.5f,.15f,.15f};
+                params[1].maskBank[offset+136]={0,0,.01f,0};
+            }
             params[1].effects[0]={1,.75f,0,0}; // greyscale
             params[1].effects[1]={2,.25f,0,0}; // sepia
             double timeline[2]{.2,0};

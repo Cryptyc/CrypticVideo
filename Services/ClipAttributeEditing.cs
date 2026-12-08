@@ -37,7 +37,20 @@ internal sealed record ClipAttributeSnapshot(string SourceName, TimelineClip Val
         var copy = Values.Copy(Values.Start, Values.Duration, Values.SourceIn);
         copy.DialogueCleanup = SourceProcessingService.ClearSampledAnalysis(copy.DialogueCleanup);
         for (var i = 0; i < copy.Masks.Count; i++)
-            copy.Masks[i] = copy.Masks[i] with { Track = null, PolygonKeys = null };
+        {
+            var mask=copy.Masks[i];
+            var manual=mask.PolygonKeys?.Where(k=>!k.Generated).ToList();
+            // Preserve authored poses and a stable starting pose. Do not
+            // copy source-analysis keys to unrelated media.
+            if(manual is {Count:>0} && manual[0].Time>.0005)
+                manual.Insert(0,new MaskPolygonKey(0,mask.PolygonVertices!.ToArray(),Generated:true));
+            var retained=mask with {Track=null,PolygonKeys=manual is {Count:>0}?manual.ToArray():null};
+            // A manual correction to a baked pin can be incompatible with
+            // its source-independent baseline. Refuse rather than drop keys.
+            if(!ClipMask.IsValid(retained,copy.Duration))
+                throw new InvalidOperationException("Manual mask animation cannot be detached from its source safely.");
+            copy.Masks[i]=retained;
+        }
         return this with { Values = copy, SourceGeneration = null };
     }
 
@@ -157,7 +170,9 @@ internal static class ClipAttributeEditing
                     Vertices = key.Vertices.ToArray()
                 }).ToArray()
             }).ToArray();
-            if (masks.Any(mask => !ClipMask.IsValid(mask, target.Duration)))
+            if (masks.Any(mask => !ClipMask.IsValid(mask, target.Duration)) ||
+                masks.Count(mask=>mask.Application==MaskApplication.CornerPin)>1 ||
+                (target.IsAdjustmentLayer && masks.Any(mask=>mask.Application==MaskApplication.CornerPin)))
                 throw new InvalidOperationException(
                     "Mask tracking or rotoscope keys are incompatible with the destination duration.");
         }

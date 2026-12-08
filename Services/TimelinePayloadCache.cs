@@ -17,10 +17,11 @@ internal sealed class TimelinePayloadCache
         private T _copy = default!;
         private string? _json;
         public string Empty() { _copy = default!; _json = null; return "[]"; }
-        public string Capture(T value, Func<T,T,bool> equal, Func<T,T> copy)
+        public string Capture(T value, Func<T,T,bool> equal, Func<T,T> copy,
+            JsonSerializerOptions? options=null)
         {
             if (_json is not null && equal(value, _copy)) return _json;
-            var json = JsonSerializer.Serialize(value);
+            var json = JsonSerializer.Serialize(value,options);
             _copy = copy(value);
             _json = json;
             return json;
@@ -65,11 +66,13 @@ internal sealed class TimelinePayloadCache
             a => a.Select(x => x with { AmountKeys = x.AmountKeys?.ToArray() }).ToArray());
     public string Masks(TimelineClip c) => c.Masks.Count == 0 ? _masks.Empty() :
         _masks.Capture(c.Masks.ToArray(), (a,b) => Same(a,b, (x,y) =>
-            (x with { Track = null, PolygonVertices = null, PolygonKeys = null }) ==
-            (y with { Track = null, PolygonVertices = null, PolygonKeys = null }) &&
+            (x with { Track = null, PolygonVertices = null, PolygonKeys = null,PolygonRingCounts=null }) ==
+            (y with { Track = null, PolygonVertices = null, PolygonKeys = null,PolygonRingCounts=null }) &&
             Same(x.Track,y.Track) && Same(x.PolygonVertices,y.PolygonVertices) &&
-            Same(x.PolygonKeys,y.PolygonKeys, (p,q) => p.Time == q.Time && Same(p.Vertices,q.Vertices))),
-            a => a.Select(x => x.DeepCopy()).ToArray());
+            Same(x.PolygonRingCounts,y.PolygonRingCounts) &&
+            Same(x.PolygonKeys,y.PolygonKeys, (p,q) => p.Time == q.Time &&
+                p.Generated==q.Generated && p.PinTransform==q.PinTransform && Same(p.Vertices,q.Vertices))),
+            a => a.Select(x => x.DeepCopy()).ToArray(),CompactProjectMaskConverter.DocumentOptions);
     public string Remap(TimelineClip c) => _remap.Capture(c.TimeRemap,
         (x,y) => (x with { Points = null }) == (y with { Points = null }) && Same(x.Points,y.Points),
         x => x with { Points = x.Points?.ToArray() });

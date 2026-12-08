@@ -403,7 +403,7 @@ internal sealed record TimelineClipState(
     string CaptionWordsJson, string CaptionSpeaker, string CaptionGroupId,
     int CaptionPreset,
     bool IsAdjustmentLayer, double AdjustmentStrength, CanvasFit Fit,
-    ClipBlendMode BlendMode, string Vst3EffectsJson)
+    ClipBlendMode BlendMode, string Vst3EffectsJson, long MaskStorageBytes = 0)
 {
     public static TimelineClipState Capture(TimelineClip c)
     {
@@ -425,7 +425,7 @@ internal sealed record TimelineClipState(
         payload.Cleanup(c),
         payload.Captions(c), c.CaptionSpeaker, c.CaptionGroupId,
         c.CaptionPreset, c.IsAdjustmentLayer, c.AdjustmentStrength, c.Fit,
-        c.BlendMode, payload.Vst(c));
+        c.BlendMode, payload.Vst(c), ProjectMaskStorageBudget.Bytes(c.Masks));
     }
 
     internal long EstimatedBytes => 1024L + 2L * (Id.Length + Name.Length + MediaId.Length +
@@ -469,7 +469,7 @@ internal sealed record TimelineClipState(
             CaptionWordsJson) ?? Array.Empty<CaptionWordTiming>());
         clip.Keyframes.AddRange(JsonSerializer.Deserialize<ClipKeyframe[]>(KeyframesJson) ??
             Array.Empty<ClipKeyframe>());
-        clip.Masks.AddRange(JsonSerializer.Deserialize<ClipMask[]>(MasksJson) ??
+        clip.Masks.AddRange(JsonSerializer.Deserialize<ClipMask[]>(MasksJson,CompactProjectMaskConverter.DocumentOptions) ??
             Array.Empty<ClipMask>());
         clip.EffectStack.AddRange(JsonSerializer.Deserialize<StackEffect[]>(EffectStackJson) ??
             Array.Empty<StackEffect>());

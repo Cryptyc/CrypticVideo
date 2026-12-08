@@ -58,8 +58,8 @@ internal static class GpuAdvancedContractTests
     public static string Run()
     {
         _cases = 0;
-        Require(Marshal.SizeOf<GpuLayerConstants>() == 352,
-            "Managed native/HLSL shader uniform ABI must be 352 bytes.");
+        Require(Marshal.SizeOf<GpuLayerConstants>() == GpuLayerConstants.AbiBytes,
+            "Managed native/HLSL shader uniform ABI must be 58592 bytes.");
 
         var adjustment = Adjustment();
         var graph = GpuCompositePlan.Build(Sequence(adjustment),
@@ -81,6 +81,20 @@ internal static class GpuAdvancedContractTests
             frame.Layers[0].Effect1.X == 2 &&
             frame.Layers[0].Effect1.Y > 0,
             "Up to four ordered effect-stack entries must retain automation.");
+        // A sliced preview keeps full mask curves and uses MaskLocalStart
+        // to evaluate the original clock. Future keys must not force CPU fallback.
+        var animatedMask=adjustment with {
+            VideoTransition=VideoTransitionKind.None,VideoFadeIn=0,VideoFadeOut=0,
+            Effects=adjustment.Effects with { Masks=new[]{
+                new ClipMask("window",Track:new[]{
+                    new MaskTrackPoint(0,.2,.5),new MaskTrackPoint(4,.8,.5) })
+            }}
+        };
+        var window=TimelinePreviewGraph.Slice(Sequence(animatedMask),1,1);
+        var windowBank=GpuCompositePlan.Build(window,Array.Empty<MediaAsset>()).Evaluate(.5).Layers[0];
+        Require(window.Clips[0].FullMaskDuration==4 &&
+            Math.Abs(windowBank.MaskBank[4].X-.425f)<1e-5,
+            "sliced native preview rejected future mask keys or evaluated the wrong clock");
         var analytic = adjustment with
         {
             Effects = adjustment.Effects with { Grade = new ColorGrade(), EffectStack = new[] {
@@ -111,7 +125,7 @@ internal static class GpuAdvancedContractTests
                 Array.Empty<MediaAsset>()).Evaluate(2).Layers[0].Effect0;
             Require(constants.X is >= 12 and <= 15 && constants.Y > 0,
                 "Expanded native spatial opcode or amount missing: " + kind);
-            bool rejected = false;
+            bool spatialRejected = false;
             try
             {
                 GpuCompositePlan.Build(Sequence(spatial with { Effects = spatial.Effects with
@@ -121,8 +135,8 @@ internal static class GpuAdvancedContractTests
                         new StackAmountKeyframe(4, StackEffectRules.Range(kind).Default) } } }
                 } }), Array.Empty<MediaAsset>());
             }
-            catch (NotSupportedException) { rejected = true; }
-            Require(rejected, "Nonlinear animated spatial endpoints need software parity.");
+            catch (NotSupportedException) { spatialRejected = true; }
+            Require(spatialRejected, "Nonlinear animated spatial endpoints need software parity.");
         }
         var temporalRejected = false;
         try
@@ -145,17 +159,73 @@ internal static class GpuAdvancedContractTests
             {
                 Masks = new[]
                 {
-                    new ClipMask("mask1"),
-                    new ClipMask("mask2")
+                    ClipMask.CreatePolygon("curve").EditVertexAt(0,0,v=>v with { OutY=-.2, EdgeFeather=.04 }),
+                    new ClipMask("cut", CombineMode:MaskCombineMode.Subtract, MotionBlurSeconds:.08, MotionBlurSamples:7,
+                        Track:new[]{new MaskTrackPoint(0,.2,.5),new MaskTrackPoint(4,.8,.5)}),
+                    new ClipMask("effect", Application:MaskApplication.Effects),
+                    new ClipMask("intersect", CombineMode:MaskCombineMode.Intersect, Inverted:true)
                 }
             }
         };
+        var bank = GpuCompositePlan.Build(Sequence(tooMany),
+            Array.Empty<MediaAsset>()).Evaluate(2).Layers[0];
+        Require(bank.Operation.Z==4 && bank.MaskBank[0].W==
+            tooMany.Effects.Masks![0].TessellationPlan(1920).Sum() &&
+            bank.MaskBank[1].Y==1 && bank.MaskBank[2].Z==1 &&
+            bank.MaskBank[3].Y==2 && bank.MaskBank[3].W==-1 &&
+            Math.Abs(bank.MaskBank[8].Z-.025f)<1e-6 &&
+            bank.MaskBank[4].X<.22f && bank.MaskBank[4].Z>.78f &&
+            bank.MaskBank[521].X==1 && bank.MaskBank[1041].X==1 &&
+            bank.MaskBank[525].X<bank.MaskBank[5].X &&
+            bank.MaskBank[1045].X>bank.MaskBank[5].X &&
+            bank.MaskBank[520].X==0 && bank.MaskBank[3121].X==1 &&
+            bank.MaskBank[3125].X>bank.MaskBank[5].X,
+            "Native ordered mask bank, curved contour and variable feather.");
+        var pinPath=Path.Combine(Path.GetTempPath(),"cv-pin-"+Guid.NewGuid().ToString("N")+".png");
+        try
+        {
+            // Planning only; native capture exercises the actual PNG decode.
+            File.WriteAllBytes(pinPath,new byte[]{0});
+            var pin=CornerPinFilter.EditCorner(CornerPinFilter.Create(),2,0,.2,.15,4);
+            var pinned=adjustment with {IsAdjustmentLayer=false,IsStillImage=true,
+                SourcePath=pinPath,Fit=CanvasFit.Stretch,VideoTransition=VideoTransitionKind.None,
+                VideoFadeIn=0,VideoFadeOut=0,Effects=new ClipEffects(Masks:new[]{pin})};
+            var plan=GpuCompositePlan.Build(Sequence(pinned),Array.Empty<MediaAsset>());
+            var slice=TimelinePreviewGraph.Slice(Sequence(pinned),1,1);
+            var slicedPlan=GpuCompositePlan.Build(slice,Array.Empty<MediaAsset>());
+            var constants=plan.Evaluate(1.5).Layers[0];
+            var sliceConstants=slicedPlan.Evaluate(.5).Layers[0];
+            var h=CornerPinFilter.MapAt(pin,1.5);
+            Require(constants.Operation.Y==-1 && constants.Operation.Z==0 &&
+                constants.Polygon0==sliceConstants.Polygon0 && constants.Polygon1==sliceConstants.Polygon1 &&
+                Math.Abs(constants.Polygon0.X-h.A)<1e-5 &&
+                Math.Abs(constants.Polygon1.Z-h.G)<1e-5,"native pin packing or sliced clock mismatch");
+            var softwareOnly=pinned with {Effects=pinned.Effects with {Masks=new[]{pin,new ClipMask("visibility")}}};
+            bool refused=false;
+            try{GpuCompositePlan.Build(Sequence(softwareOnly),Array.Empty<MediaAsset>());}
+            catch(NotSupportedException){refused=true;}
+            Require(refused,"unsupported pre-warp mask order silently admitted");
+            var disabled=pinned with {Fit=CanvasFit.Fit,Effects=new ClipEffects(Masks:new[]{pin with {Enabled=false}})};
+            Require(GpuCompositePlan.Build(Sequence(disabled),Array.Empty<MediaAsset>()).Evaluate(1).Layers[0].Operation.Y==0,
+                "disabled pin still warped the source");
+        }
+        finally{File.Delete(pinPath);}
+        var compound=ClipMask.CreatePolygon("compound") with {Feather=0,
+            PolygonVertices=new[]{new MaskVertex(.1,.1),new MaskVertex(.5,.1),new MaskVertex(.5,.9),new MaskVertex(.1,.9),
+                new MaskVertex(.2,.2),new MaskVertex(.4,.2),new MaskVertex(.4,.8),new MaskVertex(.2,.8)},
+            PolygonRingCounts=new[]{4,4}};
+        var compoundBank=GpuCompositePlan.Build(Sequence(adjustment with {Effects=adjustment.Effects with {
+            Masks=new[]{compound}}}),Array.Empty<MediaAsset>()).Evaluate(2).Layers[0];
+        Require(compoundBank.MaskBank[0].W==8 && compoundBank.MaskBank[11].W==1 &&
+            compoundBank.MaskBank[15].W==5 && compoundBank.MaskBank[12].W==6,
+            "GPU compound ring successor indices were not packed correctly.");
         var rejected = false;
-        try { GpuCompositePlan.Build(Sequence(tooMany),
-            Array.Empty<MediaAsset>()); }
-        catch (NotSupportedException) { rejected = true; }
-        Require(rejected,
-            "Multiple native masks must fail closed to FFmpeg.");
+        try {
+            GpuCompositePlan.Build(Sequence(tooMany with { Effects=tooMany.Effects with {
+                Masks=tooMany.Effects.Masks!.Append(new ClipMask("overflow")).ToArray()
+            } }),Array.Empty<MediaAsset>());
+        } catch(NotSupportedException) { rejected=true; }
+        Require(rejected,"Mask bank must reject more than four masks.");
 
         rejected = false;
         try

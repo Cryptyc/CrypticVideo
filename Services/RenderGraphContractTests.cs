@@ -288,6 +288,24 @@ internal static class RenderGraphContractTests
         Parity("two references to same child", Sequence(nested,
             nested with { Name = "nested-again", TrackIndex = 1 }), Settings());
 
+        // Mask pads are private to each nested sequence, including the
+        // source-effect coverage stream introduced by the raster path.
+        var maskedChild=Sequence(Clip("masked",0,false,false) with {
+            Effects=new ClipEffects(Masks:new[]{
+                ClipMask.CreatePolygon("vis"),
+                new ClipMask("fx",Application:MaskApplication.Effects)}) });
+        var maskedNested=nested with {NestedSequence=maskedChild,HasAudio=false,
+            Effects=new ClipEffects(Masks:new[]{new ClipMask("parent")})};
+        var maskGraph=TimelineRenderService.BuildFilterGraph(Sequence(maskedNested,
+            maskedNested with {TrackIndex=1}),Settings(),includeAudio:false);
+        Require(maskGraph.Contains("[n0_maskrasterclip0_") &&
+            maskGraph.Contains("[n1_maskrasterclip0_") &&
+            maskGraph.Contains("[maskrasterclip0_") &&
+            maskGraph.Contains("[n0_maskcoverage0]") && maskGraph.Contains("[n1_maskcoverage0]"),
+            "nested mask raster labels were not isolated");
+        Parity("nested masked sequences",Sequence(maskedNested,
+            maskedNested with {TrackIndex=1}),Settings(),audio:false);
+
         var muted = Sequence(top, linked, plain) with
         {
             AudioTracks = new[]

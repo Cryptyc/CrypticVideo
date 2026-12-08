@@ -537,8 +537,11 @@ internal static partial class ProjectFileService
         {
             var before = clip.Masks.Count;
             var ids = new HashSet<string>(StringComparer.Ordinal);
+            var pinSeen=false;
             clip.Masks = clip.IsAudio ? new List<ClipMask>() : clip.Masks
                 .Where(mask => ClipMask.IsValid(mask, clip.Duration) && ids.Add(mask.Id))
+                .Where(mask=>mask.Application!=MaskApplication.CornerPin ||
+                    (!clip.IsAdjustmentLayer && !pinSeen && (pinSeen=true)))
                 .Take(ClipMask.MaxPerClip).ToList();
             Removed(before - clip.Masks.Count, "mask");
         }
