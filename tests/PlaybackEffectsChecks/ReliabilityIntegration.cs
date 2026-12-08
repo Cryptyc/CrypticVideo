@@ -55,6 +55,7 @@ internal static class ReliabilityIntegration
             for (int round = 0; round < rounds; round++)
             {
                 Console.WriteLine("integration round=" + round);
+                ReliabilityCoverage.Measure(round, cache.EstimatedBytes);
                 using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
                 var token = deadline.Token;
                 int which = round % 2;
@@ -77,8 +78,8 @@ internal static class ReliabilityIntegration
                 Require(direct is not null && direct.Length == FfmpegMediaService.FrameByteCount,
                     "Real decoder returned incomplete image.");
                 var digest = SHA256.HashData(direct!);
-                if (referenceHashes.TryGetValue((1 - which, frame), out var other))
-                    Require(!other.SequenceEqual(digest), "Distinct project sources returned identical pixels.");
+                if (referenceHashes.TryGetValue((1 - which, frame), out var otherDigest))
+                    Require(!otherDigest.SequenceEqual(digest), "Distinct project sources returned identical pixels.");
                 if (referenceHashes.TryGetValue((which, frame), out var reference))
                     Require(reference.SequenceEqual(digest), "Repeated seek returned different pixels.");
                 else referenceHashes[(which, frame)] = digest;
@@ -260,6 +261,7 @@ internal static class ReliabilityIntegration
                     AudioGraphAdmission.Shared.Snapshot == (0, 0, 0), "Session left resource leases outstanding.");
             }
 
+            ReliabilityCoverage.Measure(rounds, cache.EstimatedBytes);
             // Corrupt the latest disposable project and use actual recovery
             // candidate selection. Existing good recovery copies must survive.
             using var recoveryDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(30));
