@@ -307,6 +307,13 @@ internal static class NativeGpuExportService
                 throw new InvalidOperationException($"{name} failed: {errors}");
             return result;
         }
+        catch (Exception) when (token.IsCancellationRequested || child.JobCancelled)
+        {
+            // A killed FFmpeg pipe can surface EOF or IOException rather
+            // than OperationCanceledException. Never retry a canceled job.
+            token.ThrowIfCancellationRequested();
+            throw new OperationCanceledException("Native export resource job canceled.");
+        }
         catch (OperationCanceledException) when (!token.IsCancellationRequested && !child.JobCancelled)
         {
             throw new TimeoutException($"{name} exceeded its execution budget.");
@@ -445,6 +452,13 @@ internal static class NativeGpuExportService
             child.ThrowIfStopped();
             if (child.Process.ExitCode != 0)
                 throw new InvalidOperationException($"{name} failed: {errors}");
+        }
+        catch (Exception) when (token.IsCancellationRequested || child.JobCancelled)
+        {
+            // A killed FFmpeg pipe can surface EOF or IOException rather
+            // than OperationCanceledException. Never retry a canceled job.
+            token.ThrowIfCancellationRequested();
+            throw new OperationCanceledException("Native export resource job canceled.");
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested && !child.JobCancelled)
         {
