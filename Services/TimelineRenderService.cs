@@ -32,7 +32,7 @@ internal sealed record RenderClip(
     SourceAudioMapping SourceAudioMapping = SourceAudioMapping.Original,
     IReadOnlyList<StackEffect>? SourceEffects = null,
     string ClipId = "", string SourceGeneration = "", bool StableVideoClock = false,
-    double MaskTimelineDuration = 0)
+    double MaskTimelineDuration = 0, double MaskSourceAspect = 0)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
     public double FullMaskDuration => MaskTimelineDuration>0 ? MaskTimelineDuration : MaskLocalStart+Duration;
@@ -291,6 +291,7 @@ internal static class TimelineRenderService
                     SourceAudioMapping: asset?.SourceSettings.AudioMapping ?? SourceAudioMapping.Original,
                     SourceEffects: RenderSnapshotReuse.DetachStack(asset?.SourceSettings.Effects),
                     ClipId: clip.Id, SourceGeneration: asset?.SourceGeneration ?? "",
+                     MaskSourceAspect: nested?.Settings.AspectRatio??MaskGeometry.SourceAspect(asset,sequence.Settings.AspectRatio),
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(
                             Detected: project.ColourSettings.WorkingSpace switch
@@ -593,7 +594,9 @@ internal static class TimelineRenderService
                 output.Append(AdjustmentLayerFilterBuilder.Build(
                     clip, layer, trackOpacityForLayer,
                     VideoColourManagement.Hdr(working) ? 10 : 8, pixelScale,
-                    Math.Max(sequence.Settings.Width,sequence.Settings.Height)));
+                    Math.Max(sequence.Settings.Width,sequence.Settings.Height),
+                    new MaskRasterTiming(canvasWidth,canvasHeight,sequence.FrameRate,
+                        sequence.DurationSeconds+sequence.VideoPrerollFrames/sequence.FramesPerSecond,-clip.Start)));
                 continue;
             }
             var frames = clip.Keyframes;
@@ -620,6 +623,8 @@ internal static class TimelineRenderService
             // Source correction is inherited before any clip-local effect or effects mask.
             output.Append(SourceProcessingService.Video(clip.SourceCorrection, clip.SourceEffects, layer,
                 VideoColourManagement.Hdr(working) ? 10 : 8, pixelScale));
+            var rasterTiming=new MaskRasterTiming(canvasWidth,canvasHeight,sequence.FrameRate,clip.Duration)
+                .Fit(clip.Fit,clip.MaskSourceAspect>0?clip.MaskSourceAspect:(double)canvasWidth/canvasHeight);
             var effectsMasks = clip.Effects.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
             if (effectsMasks.Length > 0)
@@ -639,7 +644,7 @@ internal static class TimelineRenderService
                 var maskFormat = hdrMask ? "yuva444p10le" : "gbrap";
                 output.Append($",format={maskFormat}[maskfiltered{layer}];[maskcoverage{layer}]null");
                 output.Append(ClipMaskFilterBuilder.CoverageRaster(effectsMasks, clip.MaskLocalStart, hdrMask ? 10 : 8,
-                    $"maskrasterfx{layer}_",Math.Max(sequence.Settings.Width,sequence.Settings.Height)));
+                    $"maskrasterfx{layer}_",Math.Max(sequence.Settings.Width,sequence.Settings.Height),rasterTiming));
                 output.Append($"[maskweight{layer}];[maskoriginal{layer}]format={maskFormat}[maskbase{layer}];" +
                     $"[maskbase{layer}][maskfiltered{layer}][maskweight{layer}]maskedmerge=planes=7[maskresult{layer}];[maskresult{layer}]null");
             }
@@ -649,7 +654,7 @@ internal static class TimelineRenderService
             output.Append(ClipMaskFilterBuilder.VideoRaster(clip.Effects.Masks?.Where(mask =>
                 mask.Application == MaskApplication.Clip), clip.MaskLocalStart,
                 VideoColourManagement.Hdr(working) ? 10 : 8,$"maskrasterclip{layer}_",
-                referencePixels:Math.Max(sequence.Settings.Width,sequence.Settings.Height)));
+                referencePixels:Math.Max(sequence.Settings.Width,sequence.Settings.Height),timing:rasterTiming));
             output.Append(CornerPinFilter.Video(clip.Effects.Masks,clip.MaskLocalStart,
                 VideoColourManagement.Hdr(working) ? 10 : 8));
 

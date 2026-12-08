@@ -393,13 +393,15 @@ internal static class FfmpegMediaService
             var y = ClipEffectFilterBuilder.Curve(source, frames,
                 ClipKeyframeProperty.PositionY, clock);
             var preset = ClipEffectFilterBuilder.Preset(current.EffectPreset);
+            var rasterTiming=new MaskRasterTiming(PreviewWidth,PreviewHeight,SequenceFrameRate.Fps30,
+                singleFrame?1d/PreviewFps:Math.Max(1d/PreviewFps,durationSeconds));
             var maskFilter = ClipMaskFilterBuilder.VideoRaster(current.Masks?.Where(mask =>
-                mask.Application == MaskApplication.Clip), animation?.LocalStart ?? 0,8,"maskrasterdirect_");
+                mask.Application == MaskApplication.Clip), animation?.LocalStart ?? 0,8,"maskrasterdirect_",timing:rasterTiming);
             var cornerPin = CornerPinFilter.Video(current.Masks,animation?.LocalStart ?? 0);
             var effectsMasks = current.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
             var effectMaskFilter = ClipMaskFilterBuilder.CoverageRaster(effectsMasks,
-                animation?.LocalStart ?? 0,8,"maskrasterdirectfx_");
+                animation?.LocalStart ?? 0,8,"maskrasterdirectfx_",timing:rasterTiming);
             var stackFilters = StackEffectFilterBuilder.Video(current.EffectStack,
                 timeOffset: animation?.LocalStart ?? 0);
             var colourFilters = ClipEffectFilterBuilder.ColourGrade(current.Grade);
