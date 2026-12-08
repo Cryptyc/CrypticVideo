@@ -102,22 +102,29 @@ internal static class ClipMaskFilterBuilder
         var points = mask.Track;
         if (points is null || points.Count == 0)
             return N(x ? mask.CenterX : mask.CenterY);
-        var expression = N(x ? points[^1].X : points[^1].Y);
-        for (int i = points.Count - 2; i >= 0; i--)
+        return KeyCurve(points.Select(k=>(k.Time,x?k.X:k.Y)).ToArray(),clock);
+    }
+
+    // Balanced time selection bounds parser/evaluation recursion even with
+    // hundreds of generated tracking keys. Constant tracks stay constant.
+    internal static string KeyCurve(IReadOnlyList<(double Time,double Value)> keys,string clock)
+    {
+        if(keys.Count==0)throw new ArgumentException("Missing mask keys.");
+        if(keys.Count==1 || keys.All(k=>k.Value==keys[0].Value))return N(keys[0].Value);
+        string Build(int left,int right)
         {
-            var a = points[i];
-            var b = points[i + 1];
-            var v0 = x ? a.X : a.Y;
-            var v1 = x ? b.X : b.Y;
-            var span = b.Time - a.Time;
-            if (span <= 0) continue;
-            var interpolated = N(v0) + "+(" + N(v1 - v0) + ")*(" +
-                clock + "-" + N(a.Time) + ")/" + N(span);
-            expression = "if(lt(" + clock + "," + N(b.Time) + ")," +
-                interpolated + "," + expression + ")";
+            if(left==right)
+            {
+                var a=keys[left];var b=keys[left+1];
+                if(a.Value==b.Value)return N(a.Value);
+                return N(a.Value)+"+("+N(b.Value-a.Value)+")*("+clock+"-"+N(a.Time)+")/"+
+                    N(Math.Max(1e-8,b.Time-a.Time));
+            }
+            var mid=left+(right-left)/2;
+            return "if(lt("+clock+","+N(keys[mid+1].Time)+"),"+Build(left,mid)+","+Build(mid+1,right)+")";
         }
-        return "if(lt(" + clock + "," + N(points[0].Time) + ")," +
-            N(x ? points[0].X : points[0].Y) + "," + expression + ")";
+        return "if(lt("+clock+","+N(keys[0].Time)+"),"+N(keys[0].Value)+
+            ",if(gte("+clock+","+N(keys[^1].Time)+"),"+N(keys[^1].Value)+","+Build(0,keys.Count-2)+"))";
     }
 
     // Even-odd fill and nearest segment distance, evaluated independently
@@ -171,16 +178,6 @@ internal static class ClipMaskFilterBuilder
     {
         var keys = mask.PolygonKeys;
         if (keys is not { Count: > 0 }) return N(value(mask.PolygonVertices!));
-        var expression = N(value(keys[^1].Vertices));
-        for (var i = keys.Count-2; i >= 0; i--)
-        {
-            var a = keys[i]; var b = keys[i+1];
-            var before = value(a.Vertices); var after = value(b.Vertices);
-            expression = "if(lt(" + clock + "," + N(b.Time) + ")," + N(before) + "+(" +
-                N(after-before) + ")*(" + clock + "-" + N(a.Time) + ")/" +
-                N(Math.Max(1e-8,b.Time-a.Time)) + "," + expression + ")";
-        }
-        return "if(lt(" + clock + "," + N(keys[0].Time) + ")," +
-            N(value(keys[0].Vertices)) + "," + expression + ")";
+        return KeyCurve(keys.Select(k=>(k.Time,value(k.Vertices))).ToArray(),clock);
     }
 }

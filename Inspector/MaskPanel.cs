@@ -389,7 +389,8 @@ internal sealed class MaskPanel : UserControl
         var shapeKeys = chosen.PolygonKeys ?? Array.Empty<MaskPolygonKey>();
         _settings.Children.Add(new TextBlock
         {
-            Text = $"Shape keyframes: {shapeKeys.Count} / " + ClipMask.MaxPolygonKeys,
+            Text = $"Manual keys: {shapeKeys.Count(k=>!k.Generated)} / {ClipMask.MaxPolygonKeys} · " +
+                $"Tracking keys: {shapeKeys.Count(k=>k.Generated)} / {ClipMask.MaxGeneratedPolygonKeys}",
             FontSize = 11, Foreground = Brush.Parse("#D9E6F7")
         });
         var keyButtons = new StackPanel
@@ -400,25 +401,10 @@ internal sealed class MaskPanel : UserControl
         {
             Content = "+ Key at playhead",
             IsEnabled = editable &&
-                (shapeKeys.Count < ClipMask.MaxPolygonKeys ||
-                 shapeKeys.Any(k => Math.Abs(k.Time - time) < .0005))
+                (shapeKeys.Count(k=>!k.Generated) < ClipMask.MaxPolygonKeys ||
+                 shapeKeys.Any(k => !k.Generated && Math.Abs(k.Time - time) < .0005))
         };
-        setKey.Click += (_, _) => Mutate(m =>
-        {
-            var key = new MaskPolygonKey(time, m.UntrackedVerticesAt(time).ToArray());
-            var existingKeys = m.PolygonKeys ?? Array.Empty<MaskPolygonKey>();
-            // The first key away from the start also keys the original
-            // contour at 0, so the shape before it does not change.
-            var baseline = existingKeys.Count == 0 && time > .0005
-                ? new[] { new MaskPolygonKey(0, m.PolygonVertices!.ToArray()) }
-                : Array.Empty<MaskPolygonKey>();
-            return m with
-            {
-                PolygonKeys = existingKeys.Concat(baseline)
-                    .Where(k => Math.Abs(k.Time - time) > .0005)
-                    .Append(key).OrderBy(k => k.Time).ToArray()
-            };
-        });
+        setKey.Click += (_, _) => Mutate(m => m.EditVertexAt(time,0,v=>v));
         var removeKey = new Button
         {
             Content = "Remove key",
@@ -607,7 +593,33 @@ internal sealed class MaskPanel : UserControl
                     ClipKeyframeProperty.Zoom or ClipKeyframeProperty.Rotation or
                     ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY))
                 throw new InvalidOperationException("Set the overlay to Stretch fit and neutral position/zoom/rotation before corner pinning.");
-            var pin=CornerPinFilter.Bake(mask,source.Start,source.Duration,target.Start,target.Duration);
+            if(source.Stabilization.Enabled || source.TimeRemap.Enabled ||
+                source.Masks.Any(m=>m.Enabled && m.Application==MaskApplication.CornerPin) ||
+                ProfessionalTransitionLibrary.IsProfessional(source.VideoTransition))
+                throw new InvalidOperationException("Corner pinning requires a source without stabilization, time remapping, projective warp or a professional transition.");
+            var asset=project.Media.FirstOrDefault(a=>a.Id==source.MediaId);
+            var (w,h)=project.SequenceSettings.FitWithin(FfmpegMediaService.PreviewWidth,FfmpegMediaService.PreviewHeight);
+            var raster=MaskGeometry.RasterSize(source.Fit,MaskGeometry.SourceAspect(asset,(double)w/h),w,h);
+            IReadOnlyList<MaskVertex> ToCanvas(double time,IReadOnlyList<MaskVertex> points)
+            {
+                var zoom=source.EffectValue(ClipKeyframeProperty.Zoom,time);
+                var rotation=source.EffectValue(ClipKeyframeProperty.Rotation,time);
+                var x=source.EffectValue(ClipKeyframeProperty.PositionX,time);
+                var y=source.EffectValue(ClipKeyframeProperty.PositionY,time);
+                return points.Select(v=>{
+                    var point=MaskGeometry.CanvasPoint(v.X,v.Y,raster.Width,raster.Height,w,h,zoom,rotation,x,y);
+                    return new MaskVertex(point.X,point.Y);
+                }).ToArray();
+            }
+            var affineKeys=source.Keyframes.Where(k=>k.Property is ClipKeyframeProperty.Zoom or
+                ClipKeyframeProperty.Rotation or ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY)
+                .Select(k=>k.Time).ToArray();
+            var overlapStart=Math.Max(source.Start,target.Start)-source.Start;
+            var overlapEnd=Math.Min(source.Start+source.Duration,target.Start+target.Duration)-source.Start;
+            var count=affineKeys.Length==0?0:(int)Math.Min(1024,Math.Ceiling(Math.Max(0,overlapEnd-overlapStart)*project.FrameRate));
+            var times=affineKeys.Concat(Enumerable.Range(0,count).Select(i=>
+                overlapStart+(overlapEnd-overlapStart)*i/Math.Max(1,count)));
+            var pin=CornerPinFilter.Bake(mask,source.Start,source.Duration,target.Start,target.Duration,ToCanvas,times);
             _host.BeginEdit();
             target.Masks.RemoveAll(m=>m.Application==MaskApplication.CornerPin);
             target.Masks.Add(pin);

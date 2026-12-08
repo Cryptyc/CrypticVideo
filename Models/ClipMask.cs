@@ -24,7 +24,16 @@ public sealed record MaskVertex(double X, double Y,
 }
 /// <summary>All roto contour vertices at one clip-local time sample. Vertex
 /// count and order are constant across shape keys for stable interpolation.</summary>
-public sealed record MaskPolygonKey(double Time, IReadOnlyList<MaskVertex> Vertices);
+public sealed record MaskPolygonKey(double Time, IReadOnlyList<MaskVertex> Vertices,
+    bool Generated = false, MaskPinTransform? PinTransform = null);
+
+// Optional exact inverse coefficients for a cropped projective boundary.
+// Old projects and authored quadrilaterals still derive their map from vertices.
+public sealed record MaskPinTransform(double A,double B,double C,double D,double E,double F,double G,double H)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsFinite => new[]{A,B,C,D,E,F,G,H}.All(v=>double.IsFinite(v) && Math.Abs(v)<=1e9);
+}
 
 /// <summary>
 /// A non-destructive alpha mask. Tracking points are in clip-local seconds
@@ -46,7 +55,9 @@ public sealed record ClipMask(
     public const int MaxPerClip = 4;
     public const int MaxTrackingPoints = 256;
     public const int MaxPolygonVertices = 16;
-    public const int MaxPolygonKeys = 48;
+    public const int MaxPolygonKeys = 48; // manually authored keys
+    public const int MaxGeneratedPolygonKeys = 512;
+    public const int MaxTotalPolygonKeys = MaxPolygonKeys + MaxGeneratedPolygonKeys;
 
     public static ClipMask CreatePolygon(string name) => new(
         Guid.NewGuid().ToString("N"), ClipMaskShape.Polygon, name,
@@ -92,6 +103,8 @@ public sealed record ClipMask(
             if (time > next.Time) continue;
             var blend = Math.Clamp((time - previous.Time) /
                 Math.Max(1e-9, next.Time - previous.Time), 0, 1);
+            if (Application == MaskApplication.CornerPin)
+                return CrypticVideo.Services.CornerPinFilter.InterpolatedVertices(previous,next,blend);
             return previous.Vertices.Zip(next.Vertices,
                 (a, b) => InterpolateVertex(a, b, blend)).ToArray();
         }
@@ -194,9 +207,9 @@ public sealed record ClipMask(
             .Where(key => Math.Abs(key.Time - time) > .0005)
             .Append(new MaskPolygonKey(time, vertices))
             .OrderBy(key => key.Time).ToArray();
-        if (frames.Length > MaxPolygonKeys)
+        if (frames.Count(k=>!k.Generated) > MaxPolygonKeys)
             throw new InvalidOperationException(
-                $"Rotoscope contour supports at most {MaxPolygonKeys} shape keys.");
+                $"Rotoscope contour supports at most {MaxPolygonKeys} manual shape keys.");
         return this with { PolygonKeys = frames };
     }
 
@@ -324,23 +337,20 @@ public sealed record ClipMask(
             // require moving the entire animated contour, including anchors
             // that may now lie outside the frame; clamping would deform it.
             static MaskVertex[] Shift(IReadOnlyList<MaskVertex> vertices) => vertices.ToArray();
-            var frames = new[] { new MaskPolygonKey(0, Shift(UntrackedVerticesAt(from))) }
-                .Concat((PolygonKeys ?? Array.Empty<MaskPolygonKey>())
-                    .Where(k => k.Time > from && k.Time < to)
-                    .Select(k => new MaskPolygonKey(k.Time - from, Shift(k.Vertices))))
-                .Append(new MaskPolygonKey(to - from,
-                    Shift(UntrackedVerticesAt(to)))).ToArray();
-            if (frames.Length > MaxPolygonKeys)
+            MaskPolygonKey Boundary(double time,double localTime)
             {
-                // Splitting a contour with the maximum number of shape
-                // anchors can add two boundary keys. Keep both boundaries
-                // and uniformly sample the interior to remain loadable.
-                var original = frames;
-                frames = Enumerable.Range(0, MaxPolygonKeys)
-                    .Select(i => original[(int)Math.Round(i *
-                        (original.Length - 1.0) / (MaxPolygonKeys - 1))])
-                    .ToArray();
+                var exact = PolygonKeys?.FirstOrDefault(k=>Math.Abs(k.Time-time)<1e-9);
+                if (exact is not null) return exact with { Time=localTime, Vertices=Shift(exact.Vertices) };
+                return Application == MaskApplication.CornerPin
+                    ? CrypticVideo.Services.CornerPinFilter.BoundaryKey(this,time,localTime)
+                    : new MaskPolygonKey(localTime,Shift(UntrackedVerticesAt(time)),Generated:true);
             }
+            var frames = new[] { Boundary(from,0) }
+                .Concat((PolygonKeys ?? Array.Empty<MaskPolygonKey>())
+                    .Where(k => k.Time > from+1e-9 && k.Time < to-1e-9)
+                    .Select(k => k with { Time=k.Time-from, Vertices=Shift(k.Vertices) }))
+                .Append(Boundary(to,to-from)).ToArray();
+            frames = SimplifyGeneratedKeys(frames,Feather);
             result = result with
             {
                 PolygonVertices = frames[0].Vertices.ToArray(),
@@ -376,16 +386,20 @@ public sealed record ClipMask(
             var vertices = mask.PolygonVertices;
             if (vertices is null || vertices.Count is < 3 or > MaxPolygonVertices ||
                 vertices.Any(v => !ValidVertex(v)) ||
-                mask.PolygonKeys?.Count > MaxPolygonKeys)
+                mask.PolygonKeys?.Count > MaxTotalPolygonKeys)
                 return false;
             var lastShape = -1.0;
+            var manualCount=0; var generatedCount=0;
             foreach (var key in mask.PolygonKeys ?? Array.Empty<MaskPolygonKey>())
             {
                 if (key is null || !Between(key.Time, 0, duration + 1e-6) ||
                     key.Time <= lastShape || key.Vertices is null ||
                     key.Vertices.Count != vertices.Count ||
-                    key.Vertices.Any(v => !ValidVertex(v)))
+                    key.Vertices.Any(v => !ValidVertex(v)) ||
+                    (key.PinTransform is not null && (mask.Application!=MaskApplication.CornerPin || !key.PinTransform.IsFinite)))
                     return false;
+                if(key.Generated) generatedCount++; else manualCount++;
+                if(manualCount>MaxPolygonKeys || generatedCount>MaxGeneratedPolygonKeys) return false;
                 lastShape = key.Time;
             }
         }
@@ -426,17 +440,58 @@ public sealed record ClipMask(
         var samples = tracked.OrderBy(k => k.Time).ToArray();
         if (samples.Length < 2) return this;
         var existing = PolygonKeys ?? Array.Empty<MaskPolygonKey>();
-        var outside = existing.Where(k => k.Time < samples[0].Time-.0005 ||
+        // Manual corrections are never overwritten by an automatic pass.
+        // Retain generated samples outside the new analysis interval.
+        var retained = existing.Where(k => !k.Generated || k.Time < samples[0].Time-.0005 ||
             k.Time > samples[^1].Time+.0005).ToList();
         if (existing.Count == 0 && samples[0].Time > .0005)
-            outside.Add(new MaskPolygonKey(0, PolygonVertices!.ToArray()));
-        var available = MaxPolygonKeys-outside.Count;
-        if (available < 2)
-            throw new InvalidOperationException("Not enough free shape keys; remove some existing keys first.");
-        if (samples.Length > available)
-            samples = Enumerable.Range(0,available).Select(i =>
-                samples[(int)Math.Round(i*(samples.Length-1.0)/(available-1))]).ToArray();
-        return this with { PolygonKeys = outside.Concat(samples).OrderBy(k => k.Time).ToArray() };
+            retained.Add(new MaskPolygonKey(0, PolygonVertices!.ToArray(), Generated:true));
+        var manual = retained.Where(k=>!k.Generated).ToArray();
+        var merged = retained.Concat(samples.Where(k=>!manual.Any(m=>Math.Abs(m.Time-k.Time)<=.0005))
+            .Select(k=>k with { Generated=true })).OrderBy(k=>k.Time).ToArray();
+        return this with { PolygonKeys = SimplifyGeneratedKeys(merged,Feather) };
+    }
+
+    // Keep manual keys and exact interval endpoints, then retain generated
+    // samples with the greatest geometric interpolation error. Unlike uniform
+    // decimation this protects acceleration, abrupt changes and tangent motion.
+    internal static MaskPolygonKey[] SimplifyGeneratedKeys(MaskPolygonKey[] keys,double feather)
+    {
+        if(keys.Count(k=>k.Generated)<=MaxGeneratedPolygonKeys) return keys;
+        var keep=new SortedSet<int>{0,keys.Length-1};
+        for(var i=0;i<keys.Length;i++) if(!keys[i].Generated) keep.Add(i);
+        var queue=new PriorityQueue<(int Left,int Right,int Index),double>();
+        void Enqueue(int left,int right)
+        {
+            if(right-left<2) return;
+            var a=keys[left];var b=keys[right];var best=-1;var error=-1d;
+            for(var i=left+1;i<right;i++)
+            {
+                var t=(keys[i].Time-a.Time)/Math.Max(1e-9,b.Time-a.Time);
+                var e=0d;
+                static double Delta(double x,double y,double actual,double t)=>Math.Abs(x+(y-x)*t-actual);
+                for(var j=0;j<a.Vertices.Count;j++)
+                {
+                    var x=a.Vertices[j];var y=b.Vertices[j];var v=keys[i].Vertices[j];
+                    e=Math.Max(e,Delta(x.X,y.X,v.X,t)); e=Math.Max(e,Delta(x.Y,y.Y,v.Y,t));
+                    e=Math.Max(e,Delta(x.InX,y.InX,v.InX,t)); e=Math.Max(e,Delta(x.InY,y.InY,v.InY,t));
+                    e=Math.Max(e,Delta(x.OutX,y.OutX,v.OutX,t)); e=Math.Max(e,Delta(x.OutY,y.OutY,v.OutY,t));
+                    e=Math.Max(e,Delta(x.EdgeFeather??feather,y.EdgeFeather??feather,v.EdgeFeather??feather,t));
+                }
+                if(e>error){error=e;best=i;}
+            }
+            if(best>=0)queue.Enqueue((left,right,best),-error);
+        }
+        var initial=keep.ToArray();
+        for(var i=1;i<initial.Length;i++)Enqueue(initial[i-1],initial[i]);
+        var generated=keep.Count(i=>keys[i].Generated);
+        while(generated<MaxGeneratedPolygonKeys && queue.TryDequeue(out var interval,out _))
+        {
+            if(!keep.Add(interval.Index))continue;
+            if(keys[interval.Index].Generated)generated++;
+            Enqueue(interval.Left,interval.Index);Enqueue(interval.Index,interval.Right);
+        }
+        return keep.Select(i=>keys[i]).ToArray();
     }
 
     /// <summary>Replace tracking in the analysed interval, retaining anchors elsewhere.</summary>

@@ -39,7 +39,8 @@ internal static class RenderSnapshotReuse
         (b with { Track = null, PolygonVertices = null, PolygonKeys = null }) &&
         Same(a.Track, b.Track) && Same(a.PolygonVertices, b.PolygonVertices) &&
         Same(a.PolygonKeys, b.PolygonKeys, (x,y) =>
-            x.Time == y.Time && Same(x.Vertices, y.Vertices));
+            x.Time == y.Time && x.Generated == y.Generated && x.PinTransform == y.PinTransform &&
+            Same(x.Vertices, y.Vertices));
 
     private static bool VstEqual(Vst3EffectInstance a, Vst3EffectInstance b) =>
         (a with { Parameters = null }) == (b with { Parameters = null }) &&
