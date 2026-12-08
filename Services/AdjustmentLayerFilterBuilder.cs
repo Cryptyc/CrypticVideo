@@ -14,7 +14,7 @@ internal static class AdjustmentLayerFilterBuilder
 {
     private static string N(double n) => ClipEffectFilterBuilder.Number(n);
 
-    public static string Build(RenderClip clip, int layer, double trackOpacity, int bitDepth = 8)
+    public static string Build(RenderClip clip, int layer, double trackOpacity, int bitDepth = 8, double pixelScale = 1)
     {
         if (!clip.IsAdjustmentLayer || clip.IsAudio || clip.NestedSequence is not null ||
             clip.SourcePath.Length != 0 || clip.HasAudio)
@@ -26,7 +26,7 @@ internal static class AdjustmentLayerFilterBuilder
         var chain = ClipEffectFilterBuilder.Preset(clip.Effects.EffectPreset) +
             ClipEffectFilterBuilder.ColourGrade(clip.Effects.Grade) +
             StackEffectFilterBuilder.Video(clip.SoftwareEffectStack ?? clip.Effects.EffectStack,
-                layer, clip.SoftwareEffectTimeOffset, bitDepth: bitDepth);
+                layer, clip.SoftwareEffectTimeOffset, bitDepth: bitDepth, pixelScale: pixelScale);
         // Avoid conversion of neutral layers; no visual effect is produced.
         if (chain.Length == 0)
             return $"[base{layer}]null[base{layer + 1}];";
