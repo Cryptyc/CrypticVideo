@@ -75,16 +75,23 @@ public partial class MainWindow
             if (_playingRequested)
             {
                 var playing = _activePlaybackSequence!;
-                if (Vst3AudioPreparation.HasEffects(playing) ||
-                    Vst3AudioPreparation.HasEffects(fresh))
-                    return false;
-
-                _activePlaybackAudioIdentity ??= PlaybackAudioIdentity.Of(playing);
-                soundIdentity = PlaybackAudioIdentity.Of(fresh);
-                if (!string.Equals(_activePlaybackAudioIdentity,
-                    soundIdentity, StringComparison.Ordinal) &&
-                    !_compositePlayer.TryUpdateRealtimeAudio(fresh, _activePlaybackGeneration))
-                    return false;
+                if (Vst3AudioPreparation.HasEffects(playing) || Vst3AudioPreparation.HasEffects(fresh))
+                {
+                    if (!CanStreamVst3Preview(playing) || !CanStreamVst3Preview(fresh)) return false;
+                    _activePlaybackAudioIdentity ??= Vst3RealtimePreview.Identity(playing);
+                    soundIdentity = Vst3RealtimePreview.Identity(fresh);
+                    if (!string.Equals(_activePlaybackAudioIdentity, soundIdentity,
+                            StringComparison.Ordinal)) return false;
+                }
+                else
+                {
+                    _activePlaybackAudioIdentity ??= PlaybackAudioIdentity.Of(playing);
+                    soundIdentity = PlaybackAudioIdentity.Of(fresh);
+                    if (!string.Equals(_activePlaybackAudioIdentity,
+                        soundIdentity, StringComparison.Ordinal) &&
+                        !_compositePlayer.TryUpdateRealtimeAudio(fresh, _activePlaybackGeneration))
+                        return false;
+                }
             }
 
             var next = GpuCompositePlan.Build(fresh, _project.Media.ToArray(), previous: previous);

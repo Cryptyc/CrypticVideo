@@ -34,6 +34,57 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("VST3 streaming delay compensation: serial and parallel chains", () =>
+{
+    var prefix = Vst3StreamingProtocol.PrefixLatencies(new long[] { 333, 700 });
+    Expect(prefix.SequenceEqual(new[] { 0, 333, 1033 }), "incorrect serial latency");
+    Near(Vst3StreamingProtocol.AutomationTime(12, 48000, 4800), 12.9,
+        "downstream automation clock ignored upstream delay");
+    foreach (var delay in new[] { 0, 1, 511, 512, 1033, 4800 })
+    foreach (var length in new[] { 1, 17, 511, 512, 513, 1200 })
+    {
+        var plan = new Vst3DelayCompensation(length, delay);
+        var result = new List<int>();
+        var consumed = 0;
+        void Process(int count)
+        {
+            var keep = plan.Take(count);
+            for (var i = 0; i < keep.Count; i++)
+                result.Add(consumed + keep.Offset + i - delay);
+            consumed += count;
+        }
+        while (consumed < length) Process(Math.Min(512, length - consumed));
+        while (plan.FlushFrames > 0) Process(plan.FlushFrames);
+        Expect(result.SequenceEqual(Enumerable.Range(0, length)),
+            $"compensation shifted or lost frames: {length}/{delay}");
+        Expect(consumed == length + delay, "unnecessary/missing latency flush");
+    }
+    var invalid = false;
+    try { Vst3StreamingProtocol.PrefixLatencies(new long[] { 480000, 1 }); }
+    catch (InvalidDataException) { invalid = true; }
+    Expect(invalid, "unbounded chain latency accepted");
+
+    var effect = new Vst3EffectInstance("id", "fixture.vst3",
+        new string('0', 32), "Test");
+    var clip = new RenderClip("audio", "fixture.wav", 3, 0, 10, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0,
+        Vst3Effects: new[] { effect });
+    var strips = Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToArray();
+    var sequence = new RenderSequence(new[] { clip }, 10, SequenceSettings.Default,
+        strips, new MasterAudioSettings());
+    Expect(Vst3RealtimePreview.CanStream(sequence), "clip chain rejected with default limiter");
+    var changed = sequence with { Clips = new[] { clip with
+        { Vst3Effects = new[] { effect with { StateBase64 = "AA==" } } } } };
+    Expect(Vst3RealtimePreview.Identity(sequence) != Vst3RealtimePreview.Identity(changed),
+        "plugin state missing from live identity");
+    strips[3] = strips[3] with { DuckingEnabled = true };
+    Expect(!Vst3RealtimePreview.CanStream(sequence), "unsupported staged ducking accepted");
+    var masterOnly = sequence with { Clips = new[] { clip with { Vst3Effects = null } },
+        MasterAudio = new MasterAudioSettings(Vst3Effects: new[] { effect }) };
+    Expect(Vst3RealtimePreview.CanStream(masterOnly), "master-only streaming should preserve ducking");
+});
+
 Check("persistent realtime audio: stem eligibility, controls and bounded windows", () =>
 {
     var clip = new RenderClip("audio", "fixture.wav", 3, 0, 300, 0,

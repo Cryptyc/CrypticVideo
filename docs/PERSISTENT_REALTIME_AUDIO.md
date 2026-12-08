@@ -14,8 +14,8 @@ control-change ramp. Decoder graph identity is checked before publishing a
 new immutable control snapshot. Unsupported edits restart through the existing
 pipeline. Clip and track processing remains FFmpeg-backed; export is unchanged.
 The default master limiter is intentionally not approximated: disable it only
-if the project calls for an unmastered preview. Prepared VST3 stems retain
-their existing workflow; live plug-in processing is not implemented here.
+if the project calls for an unmastered preview. VST3 playback uses the separate streaming stage graph described below; the
+managed fader-only path above is not used for VST3 snapshots.
 
 Clip and fade-lead delays use 48 kHz sample units instead of rounded
 milliseconds in the shared preview/export graph. Bounded trim playback retains
@@ -34,7 +34,35 @@ compatibility, device unplug, seeks, trim loops, and GPU-first playback. Compare
 preview and exported audio, and monitor resource usage and WASAPI fallback.
 
 ## Outstanding PR 10 scope
-Persistent native VST3 DSP/state, automatic plug-in latency compensation,
-general live DSP parameter changes, real-time master limiting/normalization,
-sidechain/nested mixing, seamless transport loops, and measured endpoint
-latency still require work. The current trim loop restarts at its boundary.
+General live DSP parameter changes, real-time master limiting/normalization
+for the managed fader-only mixer, sidechain/nested mixing in staged VST3 graphs,
+seamless transport loops, dynamic plug-in latency renegotiation and measured
+endpoint latency still require work. The current trim loop restarts at its boundary.
+
+## Persistent VST3 preview and delay compensation
+
+A versioned binary PCM protocol keeps each isolated worker's effect chain
+loaded across 512-frame processing blocks and FFmpeg window changes.
+Clip effects run after clip processing and before track summing; track effects
+run after built-in strip processing and before master summing; master effects
+run after built-in master processing. Each chain drops its reported initial
+latency and flushes the delayed final samples with silence, yielding exactly
+its original timeline range. Downstream automation accounts for upstream
+plug-in latency. The audio device starts only after compensated PCM is primed.
+No IPC, native plug-in work, or waits occur on the audio-device callback.
+
+Master-only chains run after the existing complete graph (including ducking).
+Flat clip/track chains support the default master limiter and normalization;
+cross-track ducking, nested clip/track graphs, nested VST3, bounded trim
+playback, and staged graphs above eight tracks or twelve clip chains still
+use prepared stems. Playback seeks/restarts reset native state; parameter,
+preset, and topology edits restart the graph. A latency change during a block
+fails explicitly rather than corrupting A/V sync. No full-history seek
+preroll, seamless state migration, or real-time performance guarantee is
+claimed. Export keeps the existing offline path.
+
+Rebuild the optional worker with scripts/Build-Vst3Worker.ps1. Test parallel
+dry/latent impulses, chains with latency exceeding a block and clip duration,
+seek/trim boundaries, long playback across decoder windows, plug-in crash or
+hang, latency-changing preset, and master limiter/automation parity on Windows.
+

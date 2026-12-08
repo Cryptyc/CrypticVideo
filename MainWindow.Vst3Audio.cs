@@ -47,10 +47,19 @@ public partial class MainWindow
     /// pause/resume and used unchanged for video/audio preview; it is keyed
     /// by the content of the captured sequence.
     /// </summary>
-    private bool ResolveVst3PreviewAudio(ref RenderSequence sequence)
+    private bool CanStreamVst3Preview(RenderSequence sequence) =>
+        !_professionalTrimPlaybackEnd.HasValue && Vst3RealtimePreview.CanStream(sequence);
+
+    private bool ResolveVst3PreviewAudio(ref RenderSequence sequence, bool streaming)
     {
-        if (!Vst3AudioPreparation.HasEffects(sequence))
+        if (!Vst3AudioPreparation.HasEffects(sequence)) return true;
+        if (streaming)
+        {
+            CancelVstAudioPreparation();
+            if (!Vst3HostClient.Available)
+                throw new InvalidOperationException("Install the updated VST3 worker before starting playback.");
             return true;
+        }
         var key = VstPreviewKey(sequence);
         if (_vstPreparedAudio is { } prepared && _vstPreparedKey == key)
         {

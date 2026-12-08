@@ -27,7 +27,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
 
     private async Task PlayContinuouslyAsync(RenderSequence sequence, double start,
         PreviewDecodeMode mode, int generation, bool gpuFirst, CancellationToken token,
-        double? endAt, RealtimeAudioMix? realtimeMix)
+        double? endAt, RealtimeAudioMix? realtimeMix, bool streamVst3)
     {
         var playbackEnd = endAt ?? sequence.DurationSeconds;
         var strictAudio = endAt.HasValue;
@@ -81,12 +81,13 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 c.Start < playbackEnd && c.Start + c.Duration > origin));
         if (!hasAudibleAudio)
             foreach (var ready in audioPrimed) ready.TrySetResult(false);
-        var audioWorker = hasAudibleAudio
-            ? Task.WhenAll(audioSequences.Select((stem, index) =>
+        var audioWorker = !hasAudibleAudio ? Task.CompletedTask :
+            streamVst3 ? Task.Run(() => ProduceVst3AudioAsync(sequence, origin,
+                buffers[0], audioPrimed[0], generation, audioCancel.Token, playbackEnd)) :
+            Task.WhenAll(audioSequences.Select((stem, index) =>
                 Task.Run(() => ProduceAudioAsync(stem, origin,
                     buffers[index], audioPrimed[index], generation,
-                    audioCancel.Token, playbackEnd, realtimeMix is not null))))
-            : Task.CompletedTask;
+                    audioCancel.Token, playbackEnd, realtimeMix is not null))));
 
         IWavePlayer? output = null;
         DeviceAudioClock? audioClock = null;
@@ -122,7 +123,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         try
                         {
                             var results = await Task.WhenAll(audioPrimed.Select(p => p.Task)).WaitAsync(
-                                TimeSpan.FromMilliseconds(strictAudio || realtimeMix is not null ? 8000 : 1800), token);
+                                TimeSpan.FromMilliseconds(streamVst3 ? 30000 :
+                                    strictAudio || realtimeMix is not null ? 8000 : 1800), token);
                             ready = results.All(result => result);
                         }
                         catch (TimeoutException)
@@ -583,6 +585,23 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             // reader to complete without cancelling the audio clock.
             writer.TryComplete();
         }
+    }
+
+    private async Task ProduceVst3AudioAsync(RenderSequence sequence, double start,
+        BufferedWaveProvider pcm, TaskCompletionSource<bool> primed,
+        int generation, CancellationToken token, double playbackEnd)
+    {
+        try
+        {
+            await Vst3RealtimePreview.ProduceAsync(sequence, start, playbackEnd, pcm, primed, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested && generation == Generation)
+                PlaybackFailed?.Invoke(generation, "VST3 realtime preview: " + ex.Message);
+        }
+        finally { primed.TrySetResult(false); }
     }
 
     private async Task ProduceAudioAsync(RenderSequence sequence, double start,

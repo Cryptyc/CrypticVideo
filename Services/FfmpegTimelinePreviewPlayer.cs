@@ -90,7 +90,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     private bool _boundedPlayback;
 
     public int Play(RenderSequence sequence, double start,
-        PreviewDecodeMode mode, bool gpuFirst = false, double? endAt = null)
+        PreviewDecodeMode mode, bool gpuFirst = false, double? endAt = null,
+        bool streamVst3 = false)
     {
         Stop();
         // Keep all original clip geometry for source mapping, transitions
@@ -101,7 +102,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 throw new ArgumentOutOfRangeException(nameof(endAt));
             endAt = Math.Min(end, sequence.DurationSeconds);
         }
-        var realtimeMix = endAt.HasValue ? null : RealtimeAudioMix.TryCreate(sequence);
+        if (streamVst3 && !Vst3RealtimePreview.CanStream(sequence))
+            throw new ArgumentException("Unsupported realtime VST3 graph.", nameof(sequence));
+        var realtimeMix = endAt.HasValue || streamVst3 ? null : RealtimeAudioMix.TryCreate(sequence);
         Interlocked.Exchange(ref _slowPreviewWindows, 0);
         var cancellation = new CancellationTokenSource();
         int generation;
@@ -120,7 +123,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             try
             {
                 await PlayContinuouslyAsync(sequence, start, mode,
-                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix);
+                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3);
             }
             finally
             {

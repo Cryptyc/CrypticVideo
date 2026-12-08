@@ -66,17 +66,19 @@ ducking/mixing/master controls → master chain**
 An isolated FFmpeg pass renders the relevant source to 48kHz stereo
 **32-bit float WAV**. The separate VST3 worker processes the source in
 512-frame blocks, compensates the latency reported by its effects and
-writes a temporary processed stem. CrypticVideo uses these same stems
-for live playback and final export. Audio-only clips and soundtrack
-embedded in a video are both supported; source-video frames are untouched
-during plug-in preparation. Persistent worker processes are not required.
+writes a temporary processed stem. Export and unsupported preview graphs use these stems. Audio-only clips
+and soundtrack embedded in a video are both supported; source-video frames
+are untouched during preparation.
 
-**Important performance limitation:** preparation is an **offline bounce**,
-not true realtime VST processing on the audio callback. On initial playback
-or after changing a plug-in/preset/automation, audio preparation runs first,
-then the ordinary audio-synchronised video player starts. Large projects
-or slow effects can take substantial time before playback starts. Prepared
-stems are cached for pause/resume while the project revision is unchanged.
+**Streaming preview (PR 10):** supported clip, track and master chains use
+persistent isolated workers, binary float PCM blocks and per-chain automatic
+delay compensation. Preview primes compensated lookahead instead of bouncing
+the entire timeline. Master-only chains preserve the existing FFmpeg mix;
+flat staged graphs retain built-in track/master filters. Complex/nested
+VST3 graphs, staged ducking, bounded trim playback and graphs beyond the
+staged resource limits still use cached prepared stems. Rebuild the optional
+worker for the new protocol. See [persistent audio](PERSISTENT_REALTIME_AUDIO.md)
+for eligibility, failure handling and validation.
 
 **Project fidelity and errors:** plug-in IDs, module paths, state blobs,
 parameter values and automation keys participate in project save/load,
@@ -121,9 +123,9 @@ load vendor code. Windows runtime validation should include:
 
 ## Current known limitations
 
-The initial integration uses block-rate automation, stereo-only
-processing, no native vendor UI, and offline preparation instead of
-low-latency interactive VST processing. The latter would require an
-IPC/shared-memory realtime engine and explicit transport/tempo events,
-along with measured dropout budgets and a host-side plug-in watchdog.
-Those are **not** claimed in this PR.
+Automation remains block-rate and stereo-only; native vendor UI, explicit
+transport/tempo events, live preset/state migration, full-history seek
+preroll, dynamic latency renegotiation and measured dropout budgets are not
+implemented. Streaming workers have a startup/block watchdog; a crash, hang
+or changed latency stops preview explicitly. Unsupported graphs retain
+offline preparation. Windows/vendor testing is required.

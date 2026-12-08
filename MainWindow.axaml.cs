@@ -1726,13 +1726,18 @@ public partial class MainWindow : Window
     {
         // GPU-first audio continuity is managed by TryApplyGpuLiveEdit.
         // VST3 stems remain snapshot-scoped and cannot use this fast path.
-        if (_activeGpuFirstPlayback || _activePlaybackSequence is not { } playing ||
-            Vst3AudioPreparation.HasEffects(playing))
+        if (_activeGpuFirstPlayback || _activePlaybackSequence is not { } playing)
             return false;
         try
         {
             var current = CapturePreviewSequence();
-            if (Vst3AudioPreparation.HasEffects(current)) return false;
+            if (Vst3AudioPreparation.HasEffects(playing) || Vst3AudioPreparation.HasEffects(current))
+            {
+                if (!CanStreamVst3Preview(playing) || !CanStreamVst3Preview(current)) return false;
+                _activePlaybackAudioIdentity ??= Vst3RealtimePreview.Identity(playing);
+                return string.Equals(_activePlaybackAudioIdentity,
+                    Vst3RealtimePreview.Identity(current), StringComparison.Ordinal);
+            }
             if (_compositePlayer.TryUpdateRealtimeAudio(current, _activePlaybackGeneration))
             {
                 _activePlaybackSequence = current;
@@ -2320,7 +2325,8 @@ public partial class MainWindow : Window
             // Keep the snapshot from BEFORE VST3 stems replace its audio, so
             // CanKeepPlaybackAudio still sees that plug-ins are involved.
             var captured = sequence;
-            if (!ResolveVst3PreviewAudio(ref sequence)) return;
+            var streamVst3 = CanStreamVst3Preview(sequence);
+            if (!ResolveVst3PreviewAudio(ref sequence, streamVst3)) return;
             if (_project.PlayheadSeconds >= sequence.DurationSeconds - .001)
             {
                 PausePlayback();
@@ -2366,7 +2372,7 @@ public partial class MainWindow : Window
 
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
                 _project.PlayheadSeconds, _decodeMode, gpuFirst: _activeGpuFirstPlayback,
-                endAt: _professionalTrimPlaybackEnd);
+                endAt: _professionalTrimPlaybackEnd, streamVst3: streamVst3);
             if (_professionalTrimPlaybackEnd.HasValue)
                 _professionalTrimLoopStarted?.Invoke(_activePlaybackGeneration, qualityStart);
             _activePlaybackRevision = graphRevision;
