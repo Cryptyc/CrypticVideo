@@ -207,12 +207,29 @@ internal static class TimelinePreviewGraph
                     c.LinkGroupId == original.LinkGroupId));
             // Seek each nested sequence to its visible source window rather
             // than compositing the entire child timeline for one preview.
-            var nested = original.NestedSequence is null ? null :
-                Slice(original.NestedSequence, original.SourceIn + skipped, length);
+            RenderSequence? nested = null;
+            var nestedSourceIn = 0d;
+            if (original.NestedSequence is { } child)
+            {
+                var desired = original.SourceIn + skipped;
+                if (original.StableVideoClock && !original.IsAudio)
+                {
+                    // Preserve the child's frame phase across a parent
+                    // rate conversion. Retain two neighbouring child
+                    // frames on either side, snapped to the child's grid.
+                    var childFps = child.FramesPerSecond;
+                    var firstFrame = Math.Max(0, Math.Floor(desired * childFps + 1e-7) - 2);
+                    var lead = firstFrame / childFps;
+                    nested = Slice(child, lead,
+                        Math.Min(child.DurationSeconds - lead, desired - lead + length + 2 / childFps));
+                    nestedSourceIn = desired - lead;
+                }
+                else nested = Slice(child, desired, length);
+            }
             clips.Add(original with
             {
                 Start = begin - start,
-                SourceIn = nested is not null || original.IsStillImage
+                SourceIn = nested is not null ? nestedSourceIn : original.IsStillImage
                     ? 0 : original.TimeRemap.SourceAt(original.SourceIn, skipped),
                 Remap = original.TimeRemap.Slice(skipped).DeepCopy(),
                 Effects = original.Effects with
