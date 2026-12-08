@@ -228,7 +228,17 @@ internal sealed class GpuCompositePlan
     /// masks, shader effects and transitions. The native side receives no
     /// mutable project state or backend filter strings.
     /// </summary>
-    public (double[] Times, GpuLayerConstants[] Layers) Evaluate(double timelineTime)
+    public (double[] Times, GpuLayerConstants[] Layers) Evaluate(double timelineTime) =>
+        EvaluateCore(timelineTime, null, null);
+
+    // Export has already rejected unaligned clip edits. Use integer frame
+    // boundaries rather than comparing two independently rounded doubles.
+    internal (double[] Times, GpuLayerConstants[] Layers) EvaluateExport(
+        long index, SequenceFrameRate rate) =>
+        EvaluateCore(SequenceTimecode.SecondsAt(index, rate), index, rate);
+
+    private (double[] Times, GpuLayerConstants[] Layers) EvaluateCore(
+        double timelineTime, long? exportIndex, SequenceFrameRate? exportRate)
     {
         var times = new double[Layers.Count];
         var output = new GpuLayerConstants[Layers.Count];
@@ -239,9 +249,22 @@ internal sealed class GpuCompositePlan
             var fx = clip.Effects;
             var local = timelineTime - clip.Start;
             var active = local >= 0 && local < clip.Duration;
+            var sourceTime = clip.SourceIn + local;
+            if (exportIndex is { } frame && exportRate is { } rate)
+            {
+                var localFrame = frame - (long)Math.Round(clip.Start * rate.Value);
+                var length = (long)Math.Round(clip.Duration * rate.Value);
+                active = localFrame >= 0 && localFrame < length;
+                if (active)
+                {
+                    local = SequenceTimecode.SecondsAt(localFrame, rate);
+                    if (!l.IsAdjustment && !clip.IsStillImage)
+                        sourceTime = SequenceTimecode.SecondsAt(
+                            (long)Math.Round(clip.SourceIn * rate.Value) + localFrame, rate);
+                }
+            }
             times[i] = active
-                ? l.IsAdjustment ? 0 : clip.IsStillImage
-                    ? 0 : clip.SourceIn + local
+                ? l.IsAdjustment || clip.IsStillImage ? 0 : sourceTime
                 : -1;
             if (!active) continue;
 
