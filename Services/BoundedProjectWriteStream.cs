@@ -3,9 +3,11 @@ namespace CrypticVideo.Services;
 /// <summary>Write-only wrapper which refuses a byte before exceeding the
 /// readable project limit. Ownership of the underlying stream stays with
 /// the atomic-save caller.</summary>
-internal sealed class BoundedProjectWriteStream(Stream destination, long maximumBytes) : Stream
+internal sealed class BoundedProjectWriteStream(Stream destination, long maximumBytes, Action? firstWrite = null) : Stream
 {
     private long _written;
+    private Action? _firstWrite = firstWrite;
+    private void Written() => Interlocked.Exchange(ref _firstWrite, null)?.Invoke();
     public override bool CanRead => false;
     public override bool CanSeek => false;
     public override bool CanWrite => true;
@@ -23,6 +25,7 @@ internal sealed class BoundedProjectWriteStream(Stream destination, long maximum
     {
         Reserve(buffer.Length);
         destination.Write(buffer);
+        Written();
     }
     public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken token) =>
         WriteAsync(buffer.AsMemory(offset, count), token).AsTask();
@@ -31,6 +34,7 @@ internal sealed class BoundedProjectWriteStream(Stream destination, long maximum
         token.ThrowIfCancellationRequested();
         Reserve(buffer.Length);
         await destination.WriteAsync(buffer, token).ConfigureAwait(false);
+        Written();
     }
     public override void Flush() => destination.Flush();
     public override Task FlushAsync(CancellationToken token) => destination.FlushAsync(token);
