@@ -25,7 +25,8 @@ internal static class NativeExportWorker
         {
             FileName = host, UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardInput = true, RedirectStandardOutput = true,
-            RedirectStandardError = true
+            RedirectStandardError = true,
+            StandardInputEncoding = new System.Text.UTF8Encoding(false)
         };
         // Both the editor and the opt-in test executable dispatch this mode.
         // Framework-dependent 'dotnet app.dll' launches need the entry DLL.
@@ -82,14 +83,14 @@ internal static class NativeExportWorker
             await ExchangeAsync(Header(plan.SourcePaths, settings.Width, settings.Height, path,
                 settings.Codec == ExportVideoCodec.Hevc, sequence.FrameRate.Numerator,
                 sequence.FrameRate.Denominator, settings.VideoBitrateKbps, count),
-                input, output, child.ExecutionToken).ConfigureAwait(false);
+                input, output, process, child.ExecutionToken).ConfigureAwait(false);
             var report = Stopwatch.StartNew();
             for (long index = 0; index < count; index++)
             {
                 child.ThrowIfStopped();
                 var (times, layers) = plan.Evaluate(
                     Models.SequenceTimecode.SecondsAt(index, sequence.FrameRate));
-                await ExchangeAsync(Frame(times, layers), input, output,
+                await ExchangeAsync(Frame(times, layers), input, output, process,
                     child.ExecutionToken).ConfigureAwait(false);
                 if (report.ElapsedMilliseconds >= 250 || index + 1 == count)
                 {
@@ -104,12 +105,14 @@ internal static class NativeExportWorker
             process.StandardInput.Close();
             using var finish = CancellationTokenSource.CreateLinkedTokenSource(child.ExecutionToken);
             finish.CancelAfter(OperationLimit);
+            using var killOnFinishTimeout = finish.Token.Register(() => ChildProcess.Kill(process));
             try
             {
                 await ReadAckAsync(output, finish.Token).ConfigureAwait(false);
                 await process.WaitForExitAsync(finish.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (!child.ExecutionToken.IsCancellationRequested)
+            catch (Exception ex) when ((ex is IOException or OperationCanceledException) &&
+                finish.IsCancellationRequested && !child.ExecutionToken.IsCancellationRequested)
             {
                 throw new TimeoutException("Native GPU worker did not finish and exit.");
             }
@@ -138,17 +141,21 @@ internal static class NativeExportWorker
     }
 
     private static async Task ExchangeAsync(byte[] request, Stream input,
-        Stream output, CancellationToken token)
+        Stream output, Process process, CancellationToken token)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(OperationLimit);
+        // Redirected anonymous pipes can perform synchronous OS reads even
+        // through ReadAsync. Kill the worker on deadline to unblock them.
+        using var killOnTimeout = deadline.Token.Register(() => ChildProcess.Kill(process));
         try
         {
             await input.WriteAsync(request, deadline.Token).ConfigureAwait(false);
             await input.FlushAsync(deadline.Token).ConfigureAwait(false);
             await ReadAckAsync(output, deadline.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        catch (Exception ex) when ((ex is IOException or OperationCanceledException) &&
+            deadline.IsCancellationRequested && !token.IsCancellationRequested)
         {
             throw new TimeoutException("Native GPU worker stalled on a frame or initialisation.");
         }
