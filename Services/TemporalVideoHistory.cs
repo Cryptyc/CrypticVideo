@@ -106,6 +106,9 @@ internal static class TemporalVideoHistory
                 "Reduce the number of active temporal filters or render at a lower resolution.");
     }
 
+    internal static bool HasClockEffects(RenderSequence sequence) => NeedsClock(sequence) ||
+        sequence.Clips.Any(c => c.StableVideoClock);
+
     internal static bool HasEffects(RenderSequence sequence) =>
         sequence.Clips.Any(c => Visible(sequence, c) &&
             Frames(c.SoftwareEffectStack ?? c.Effects.EffectStack) > 0);
