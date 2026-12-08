@@ -84,6 +84,17 @@ internal static class ExpandedVideoEffectsChecks
                 StackEffectRules.IsValid(roundTrip, false) && roundTrip.AmountKeys?.Count == 2,
                 "effect serialization failed " + kind);
         }
+        var shadow = TimelineEffectsCatalog.All.Single(x => x.Value == (int)StackEffectKind.DropShadow &&
+            x.Kind == TimelineEffectKind.VideoAdjustment);
+        var title = new TimelineClip { Title = new TitleGraphic(), Duration = 2 };
+        Require(shadow.CanApply(title) && shadow.Apply(title) &&
+            ClipAttributeEditing.CanBatch(title, StackEffectKind.DropShadow), "title shadow workflow blocked");
+        var spatial = StackEffectRules.Create(StackEffectKind.DirectionalMotionBlur);
+        Require(StackEffectFilterBuilder.Video(new[] { spatial }, pixelScale: 2) !=
+            StackEffectFilterBuilder.Video(new[] { spatial }, pixelScale: 1), "preview/export radius not scaled");
+        var hdr = StackEffectFilterBuilder.Video(new[] { StackEffectRules.Create(StackEffectKind.LensFlare) }, bitDepth: 10);
+        Require(hdr.Contains("in_color_matrix=bt2020") && hdr.Contains("out_color_matrix=bt2020") &&
+            hdr.Contains("format=yuva444p10le"), "HDR matrix not explicit");
         var glow = StackEffectRules.Create(StackEffectKind.Glow);
         var repeated = StackEffectFilterBuilder.Video(new[] { glow, glow }, 9);
         Require(repeated.Contains("expanded9_0original") &&
@@ -115,7 +126,9 @@ internal static class ExpandedVideoEffectsChecks
         Require(TimelinePreviewGraph.VideoFilter(window).Contains("trim=start_frame=6,setpts=PTS-STARTPTS"),
             "preroll leaked into visible output");
         var audio = TimelinePreviewGraph.ForAudio(sliced);
-        Require(audio.VideoPrerollFrames == 0 && audio.VideoHistoryOrigin is null &&
+        Require(window.Clips[0].StableVideoClock && !audio.Clips[0].StableVideoClock &&
+            TimeRemapFilterBuilder.Video(window.Clips[0], scene.FrameRate).Contains("settb=AVTB") &&
+            audio.VideoPrerollFrames == 0 && audio.VideoHistoryOrigin is null &&
             Math.Abs(audio.Clips[0].SourceIn - position) < 1e-6,
             "video history changed audio seek");
         var initialWindow = TimelinePreviewGraph.ForVideo(
@@ -269,7 +282,7 @@ internal static class ExpandedVideoEffectsChecks
                 UseShellExecute = false, RedirectStandardError = true, CreateNoWindow = true
             };
             foreach (var arg in new[] { "-v", "error", "-nostdin", "-f", "lavfi",
-                "-i", "testsrc2=s=320x180:r=25:d=2", "-an", "-c:v", "ffv1", fixture })
+                "-i", "testsrc2=s=320x180:r=24:d=3", "-an", "-c:v", "ffv1", fixture })
                 make.ArgumentList.Add(arg);
             using (var process = System.Diagnostics.Process.Start(make) ??
                 throw new InvalidOperationException("Could not generate temporal fixture"))
@@ -287,12 +300,12 @@ internal static class ExpandedVideoEffectsChecks
             var effect = new[] { StackEffectRules.Create(StackEffectKind.MotionTrails),
                 StackEffectRules.Create(StackEffectKind.TemporalShutterBlur),
                 StackEffectRules.Create(StackEffectKind.AnimatedFilmGrain) };
-            var clip = new RenderClip("fixture", fixture, 0, 0, 2, 0,
+            var clip = new RenderClip("fixture", fixture, 0, 0, 2, 1d / 30,
                 new ClipEffects(EffectStack: effect), false, false, "",
                 Array.Empty<ClipKeyframe>(), VideoTransitionKind.None, 0, 0,
                 AudioTransitionKind.None, 0, 0);
             var scene = new RenderSequence(new[] { clip }, 2,
-                SequenceSettings.Default with { Width = 320, Height = 180, FrameRate = SequenceFrameRate.Fps25 });
+                SequenceSettings.Default with { Width = 320, Height = 180, FrameRate = SequenceFrameRate.Fps30 });
             async Task<string[]> Render(RenderSequence input, bool preview, int count)
             {
                 var settings = new ExportSettings("fixture.mp4", "mpeg4", 320, 180, 1000);
@@ -310,16 +323,19 @@ internal static class ExpandedVideoEffectsChecks
                 foreach (var arg in new[] { "-v", "error", "-nostdin", "-filter_complex_threads", "1" })
                     info.ArgumentList.Add(arg);
                 TimelineRenderService.AppendExportInputs(info, input);
-                foreach (var arg in new[] { "-filter_complex_script", script, "-map", "[vout]",
+                foreach (var arg in new[] { "-/filter_complex", script, "-map", "[vout]",
                     "-frames:v", count.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     "-f", "framehash", "-" }) info.ArgumentList.Add(arg);
                 return await RunHashProcessAsync(info, count);
             }
-            var full = await Render(scene, false, 50);
-            var window = TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(scene, 1, .4));
-            var preview = await Render(window, true, 10);
-            if (!full.Skip(25).Take(10).SequenceEqual(preview))
-                throw new InvalidOperationException("Production export/preview temporal graph parity failed.");
+            var full = await Render(scene, false, 60);
+            foreach (var at in new[] { 25, 31, 32, 41 })
+            {
+                var window = TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(scene, at / 30d, 10 / 30d));
+                var preview = await Render(window, true, 10);
+                if (!full.Skip(at).Take(10).SequenceEqual(preview))
+                    throw new InvalidOperationException("Production mixed-rate export/preview temporal graph parity failed at " + at);
+            }
             Console.WriteLine("PASS production export/preview temporal graph parity");
         }
         finally
