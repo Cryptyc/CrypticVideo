@@ -52,14 +52,19 @@ internal sealed class NativeGpuCompositor : IDisposable
     }
 
     public static NativeGpuCompositor Open(GpuCompositePlan plan, int width,
-        int height)
+        int height) => OpenPaths(plan.SourcePaths, width, height);
+
+    // The isolated export worker receives only source paths and evaluated
+    // frame uniforms, not a live project or serialized render graph.
+    internal static NativeGpuCompositor OpenPaths(IReadOnlyList<string> paths,
+        int width, int height)
     {
         if (!NativeGpuDecoder.IsInstalled)
             throw new NotSupportedException(
                 "The optional native FFmpeg 9 D3D11VA library is not installed. " +
                 "Build with -p:BuildNativeGpuDecoder=true on Windows.");
-        if (plan.Layers.Count is < 1 or > GpuCompositePlan.MaximumStages)
-            throw new ArgumentOutOfRangeException(nameof(plan));
+        if (paths.Count is < 1 or > GpuCompositePlan.MaximumStages)
+            throw new ArgumentOutOfRangeException(nameof(paths));
         if (!OperatingSystem.IsWindows() || width < 2 || height < 2 ||
             width > HighFidelityPreviewPolicy.MaximumWidth ||
             height > HighFidelityPreviewPolicy.MaximumHeight || (width & 1) != 0 ||
@@ -75,11 +80,11 @@ internal sealed class NativeGpuCompositor : IDisposable
 
         // Explicit UTF-16 argv array. The native API copies no pointer after
         // return; allocate/unwind every string even when an opener fails.
-        var strings = new List<IntPtr>(plan.SourcePaths.Count);
+        var strings = new List<IntPtr>(paths.Count);
         IntPtr pointerArray = IntPtr.Zero;
         try
         {
-            foreach (var path in plan.SourcePaths)
+            foreach (var path in paths)
                 strings.Add(Marshal.StringToHGlobalUni(path));
             pointerArray = Marshal.AllocHGlobal(IntPtr.Size * strings.Count);
             Marshal.Copy(strings.ToArray(), 0, pointerArray, strings.Count);
@@ -334,7 +339,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             _error = Get<ErrorDelegate>("cv_composite_error");
             _close = Get<CloseDelegate>("cv_composite_close");
             if (NativeLibrary.TryGetExport(dll, "cv_composite_export_abi", out var exportAbi) &&
-                Marshal.GetDelegateForFunctionPointer<AbiDelegate>(exportAbi)() == 1 &&
+                Marshal.GetDelegateForFunctionPointer<AbiDelegate>(exportAbi)() == 2 &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_open", out var exportOpen) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_frame", out var exportFrame) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_finish", out var exportFinish))
