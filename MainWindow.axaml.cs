@@ -625,6 +625,7 @@ public partial class MainWindow : Window
     // rather than acquiring a fresh project token at process launch.
     private void CancelProjectResourceJobs()
     {
+        _matchFrameCancel?.Cancel();
         _captionTranscription?.Cancel();
         _dialogueAnalysisCancellation?.Cancel();
         _maskTrackingCancellation?.Cancel();
