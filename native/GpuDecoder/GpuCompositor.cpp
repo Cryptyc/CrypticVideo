@@ -93,7 +93,7 @@ cbuffer Params : register(b0) {
     float4 Additional;      // viewer-only monitor mode, SDR threshold; final active stage
     float4 Operation;       // 0 media / 1 adjustment, polygon count
     float4 Polygon[8];     // 16 vertices (x,y pairs)
-    float4 Effects[4];     // kind, animated amount, reserved
+    float4 Effects[4];     // kind, animated amount, optional parameter 1 and 2
 };
 struct VSOut { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
 VSOut VSMain(uint vertex : SV_VertexID) {
@@ -209,7 +209,7 @@ float3 Sepia(float3 rgb) {
         dot(rgb,float3(.349,.686,.168)),
         dot(rgb,float3(.272,.534,.131))));
 }
-float3 SimpleColour(float3 rgb) {
+float3 SimpleColour(float3 rgb,float2 uv) {
     float3 over=rgb*exp2(Grade.y);
     over=(over-.5)*Grade.z+.5;
     float lum=dot(over,float3(.2126,.7152,.0722));
@@ -244,6 +244,17 @@ float3 SimpleColour(float3 rgb) {
         if(kind==7) {
             float y=dot(over,float3(.2126,.7152,.0722));
             over=lerp(float3(y,y,y),over,1+n*.4);
+        }
+        if(kind==10) {
+            float2 d=uv-Effects[i].zw;
+            over*=1-n*min(1,2*dot(d,d));
+        }
+        if(kind==11) {
+            float2 d=uv-Effects[i].zw;
+            float2 ghost=uv-(1-Effects[i].zw);
+            float intensity=n*(.65*exp(-180*dot(d,d))+
+                .25*exp(-14*dot(d,d))+.10*exp(-100*dot(ghost,ghost)));
+            over=lerp(over,float3(1,.85,.55),intensity);
         }
     }
     return saturate(over);
@@ -324,7 +335,13 @@ float4 PSMain(VSOut i) : SV_TARGET {
         if((int)Effects[k].x==9)sharp=max(sharp,Effects[k].y);
     }
     float3 rgb=SpatialSample(adjust?uv:sourceUV,blur,sharp,adjust);
-    rgb=SimpleColour(rgb);
+    // FFmpeg geq evaluates the integer canvas pixel, whereas UV addresses
+    // pixel centres. Match its normalised coordinate convention.
+    uint canvasWidth,canvasHeight;
+    BaseImage.GetDimensions(canvasWidth,canvasHeight);
+    float2 effectUV=(adjust?uv:sourceUV)-
+        .5/float2(max(1,canvasWidth),max(1,canvasHeight));
+    rgb=SimpleColour(rgb,effectUV);
     float weight=saturate(Grade.x)*MaskCoverage(adjust?uv:sourceUV)
         *TransitionCoverage(uv);
     if(adjust)
