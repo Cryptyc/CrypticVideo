@@ -45,6 +45,7 @@ using Microsoft::WRL::ComPtr;
 extern "C" {
 int __cdecl cv_gpu_open_compositor(const wchar_t*, int, int, void**) noexcept;
 int __cdecl cv_gpu_decode(void*, double, int, double*, int*) noexcept;
+int __cdecl cv_gpu_decode_export(void*, double, int, double*, int*) noexcept;
 void* __cdecl cv_gpu_shared_handle(void*, int) noexcept;
 const wchar_t* __cdecl cv_gpu_error(void*) noexcept;
 void __cdecl cv_gpu_close(void*) noexcept;
@@ -1231,8 +1232,9 @@ public:
                 double pts{};
                 int bits{};
                 if(!_sources[i]->decoder) OpenDecoder(*_sources[i]);
-                const int decoded=cv_gpu_decode(_sources[i]->decoder,
-                    times[i],0,&pts,&bits);
+                const int decoded=_exportEncoder ?
+                    cv_gpu_decode_export(_sources[i]->decoder,times[i],0,&pts,&bits) :
+                    cv_gpu_decode(_sources[i]->decoder,times[i],0,&pts,&bits);
                 _inputWaitMs+=cv_gpu_input_wait_ms(_sources[i]->decoder);
                 if(decoded==1) {
                     ReleaseSources();
@@ -1253,6 +1255,8 @@ public:
                 if(acquire!=S_OK)
                     throw std::runtime_error("D3D11VA source mutex was abandoned or unavailable.");
                 source.acquired=true;
+                if(_exportEncoder && bits!=8)
+                    throw std::runtime_error("Native export source changed from 8-bit precision.");
                 active[i]=true;
                 count++;
             }
@@ -1443,7 +1447,7 @@ __declspec(dllexport) int __cdecl cv_composite_surface_count(
     return handle?kPoolSize:0;
 }
 // Additive export ABI; preview does not require any of these entry points.
-__declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 1; }
+__declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 2; }
 __declspec(dllexport) int __cdecl cv_composite_export_open(
     void* handle,const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps) noexcept {
     if(!handle) return -1;
