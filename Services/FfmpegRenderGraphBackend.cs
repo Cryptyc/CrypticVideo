@@ -45,6 +45,8 @@ internal sealed class FfmpegRenderGraphBackend : IRenderGraphBackend<string>
         // filter builder byte-for-byte. The typed graph's physical inputs
         // are separately checked against the nested-source planner.
         var sequence = graph.Snapshot;
+        if (graph.Request.IncludeVideo)
+            TemporalVideoHistory.ValidateBufferBudget(sequence, settings.Width, settings.Height);
         if (sequence.Clips.Any(c => c.NestedSequence is not null))
             return TimelineNestedGraph.Build(sequence, settings,
                 graph.Request.IncludeVideo, graph.Request.IncludeAudio,
