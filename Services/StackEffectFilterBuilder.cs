@@ -20,7 +20,7 @@ internal static class StackEffectFilterBuilder
     /// (not always mathematically equal to an intermediate kernel radius).
     /// </summary>
     public static string Video(IEnumerable<StackEffect>? effects, int layer = 0,
-        double timeOffset = 0)
+        double timeOffset = 0, string labelPrefix = "")
     {
         var filters = "";
         var index = 0;
@@ -29,9 +29,10 @@ internal static class StackEffectFilterBuilder
             if (!StackEffectRules.IsValid(effect, isAudio: false))
                 throw new ArgumentException("Invalid video effect stack.");
             if (!effect.Enabled) { index++; continue; }
+            var name = labelPrefix + layer + "_" + index;
             if (effect.AmountKeys is not { Count: > 0 } keys)
             {
-                filters += StaticVideo(effect, effect.Amount);
+                filters += StaticVideo(effect, effect.Amount, name);
                 index++;
                 continue;
             }
@@ -39,13 +40,12 @@ internal static class StackEffectFilterBuilder
             var maximum = keys.Max(k => k.Amount);
             if (maximum - minimum < 1e-6)
             {
-                filters += StaticVideo(effect, minimum);
+                filters += StaticVideo(effect, minimum, name);
                 index++;
                 continue;
             }
-            var name = layer + "_" + index;
-            var low = StaticVideo(effect, minimum);
-            var high = StaticVideo(effect, maximum);
+            var low = StaticVideo(effect, minimum, name + "lo");
+            var high = StaticVideo(effect, maximum, name + "hi");
             var clock = timeOffset == 0 ? "T" : $"(T+{N(timeOffset)})";
             var position = StackEffectAutomation.Curve(effect, clock);
             var fraction = $"(({position}-{N(minimum)})/{N(maximum - minimum)})";
@@ -60,7 +60,7 @@ internal static class StackEffectFilterBuilder
         return filters;
     }
 
-    private static string StaticVideo(StackEffect effect, double a) => effect.Kind switch
+    private static string StaticVideo(StackEffect effect, double a, string name) => effect.Kind switch
     {
         StackEffectKind.Grayscale => ",hue=s=" + N(1 - a),
         StackEffectKind.Sepia => Sepia(a),
@@ -74,7 +74,7 @@ internal static class StackEffectFilterBuilder
         StackEffectKind.Vibrance => Math.Abs(a) < 1e-6 ? "" :
             ",vibrance=intensity=" + N(a),
         StackEffectKind.ColourLook => Look(effect.Grade!, a),
-        _ => ""
+        _ => ExpandedVideoEffectFilters.Build(effect.Kind, a, name)
     };
 
     private static string Sepia(double strength)
