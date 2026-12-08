@@ -153,11 +153,13 @@ static bool TestDecoderPool(const wchar_t* path) {
     };
     std::vector<uint8_t> expected(960*540*4), rewound(expected.size());
     if(cv_composite_open(paths,1,960,540,&handles.cold)!=0 ||
-        !capture(handles.cold,.04,expected)) return false;
+        !capture(handles.cold,.04,expected) ||
+        !capture(handles.cold,.04,rewound) || expected!=rewound) return false;
     double later=.28;
     int active=0;
     if(cv_composite_render(handles.cold,&later,&params,0,&active)!=0 ||
-        cv_composite_discard(handles.cold,0)!=0) return false;
+        cv_composite_discard(handles.cold,0)!=0 ||
+        !capture(handles.cold,.04,rewound) || expected!=rewound) return false;
     cv_composite_close(handles.cold);
     handles.cold=nullptr;
     PoolStats before{};

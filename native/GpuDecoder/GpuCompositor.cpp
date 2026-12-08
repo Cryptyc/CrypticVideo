@@ -547,6 +547,7 @@ DecoderPool gDecoderPool;
 struct Source {
     void* decoder{};
     DecoderKey decoderKey{};
+    FileIdentity expectedFile{};
     bool adjustment{};
     bool still{};
     ComPtr<ID3D11Texture2D> texture;
@@ -699,7 +700,14 @@ class Compositor {
             nullptr,&source.view),"Decoder source texture cannot be shader sampled");
     }
 
+    void VerifySource(const Source& source) {
+        if(source.expectedFile.valid &&
+            !source.expectedFile.Matches(Identify(source.path)))
+            throw std::runtime_error("GPU source changed; rebuild the render plan.");
+    }
+
     void OpenDecoder(Source& source) {
+        VerifySource(source);
         const DecoderKey key{Identify(source.path),_adapterId,_width,_height};
         if(_hasAdapterId && _poolHealthy && !MemoryPressured()) {
             source.decoder=gDecoderPool.Take(key,_poolEpoch);
@@ -721,6 +729,7 @@ class Compositor {
             throw std::runtime_error(
                 "Cannot create persistent D3D11VA decoder for GPU layer.");
         BindDecoder(source);
+        VerifySource(source);
         if(_hasAdapterId && key.file.Matches(Identify(source.path)))
             source.decoderKey=key;
     }
@@ -946,12 +955,15 @@ public:
                 _wcsicmp(path.c_str()+path.size()-4,L".png")==0) {
                 source->still=true;
                 source->path=path;
+                source->expectedFile=Identify(path);
                 LoadPng(*source,path.c_str());
+                VerifySource(*source);
             } else {
                 if(++hardwareDecoders>kMaxDecoders)
                     throw std::runtime_error(
                         "GPU plan exceeds four persistent hardware decoders.");
                 source->path=path;
+                source->expectedFile=Identify(path);
                 OpenDecoder(*source);
             }
             _sources.push_back(std::move(source));
@@ -1060,16 +1072,20 @@ public:
     // Diagnostic-only: copy the completed output into CPU BGRA without
     // modifying the real-time Avalonia presentation path. Each call consumes
     // key 1 and restores key 0 exactly once. One diagnostic staging surface may be reused until memory pressure.
+    bool ValidCapture(int slot,const uint8_t* pixels,int capacity) const noexcept {
+        return slot>=0 && slot<kPoolSize && pixels &&
+            static_cast<int64_t>(capacity)>=static_cast<int64_t>(_width)*_height*4;
+    }
     void Capture(int slot,uint8_t* pixels,int capacity) {
-        if(slot<0 ||slot>=kPoolSize ||!pixels ||
-            static_cast<int64_t>(capacity) <
-                static_cast<int64_t>(_width)*_height*4)
+        if(!ValidCapture(slot,pixels,capacity))
             throw std::runtime_error("Invalid GPU parity capture buffer.");
+        if(!_poolHealthy) throw std::runtime_error("GPU compositor is no longer reusable.");
         auto& dest=_outputs[slot];
         const HRESULT acquired=dest.mutex->AcquireSync(1,kGpuTimeoutMs);
         if(acquired!=S_OK)
             throw std::runtime_error("Parity capture keyed mutex unavailable.");
         bool owned=true;
+        bool copySubmitted=false, fenceComplete=false;
         try {
             D3D11_TEXTURE2D_DESC desc{};
             dest.texture->GetDesc(&desc);
@@ -1080,8 +1096,10 @@ public:
             if(!_staging)
                 Check(_device->CreateTexture2D(&desc,nullptr,&_staging),
                     "Cannot allocate diagnostic GPU staging texture");
+            copySubmitted=true;
             _context->CopyResource(_staging.Get(),dest.texture.Get());
             WaitFence();
+            fenceComplete=true;
             D3D11_MAPPED_SUBRESOURCE mapped{};
             Check(_context->Map(_staging.Get(),0,D3D11_MAP_READ,0,&mapped),
                 "Cannot map GPU parity staging frame");
@@ -1099,7 +1117,9 @@ public:
                 "Cannot recycle captured GPU parity texture");
             owned=false;
         } catch(...) {
-            if(owned)dest.mutex->ReleaseSync(0);
+            // Never publish an output key while the diagnostic GPU copy
+            // might still read it. The failed compositor is torn down.
+            if(owned && (!copySubmitted || fenceComplete)) dest.mutex->ReleaseSync(0);
             throw;
         }
     }
@@ -1141,6 +1161,7 @@ public:
         int slot,int* convertedCount) {
         _metrics=FrameMetrics{};
         _inputWaitMs=-1;
+        if(!_poolHealthy) throw std::runtime_error("GPU compositor is no longer reusable.");
         SampleMemory();
         if(!times ||!layers ||slot<0 ||slot>=kPoolSize)
             throw std::runtime_error("Invalid native compositing frame request");
@@ -1152,7 +1173,7 @@ public:
         if(acquire!=S_OK)
             throw std::runtime_error("Avalonia GPU output mutex was abandoned or unavailable.");
         bool outputOwned=true;
-        bool timing=false;
+        bool timing=false, submitted=false, fenceAttempted=false, fenceComplete=false;
         try {
             const auto decodeStart=std::chrono::steady_clock::now();
             int current=0;
@@ -1167,8 +1188,11 @@ public:
                     throw std::runtime_error("Nonfinite source PTS");
                 if(times[i]<0)continue;
                 if(_sources[i]->still ||_sources[i]->adjustment) {
-                    if(_sources[i]->still && !_sources[i]->texture)
+                    if(_sources[i]->still && !_sources[i]->texture) {
+                        VerifySource(*_sources[i]);
                         LoadPng(*_sources[i],_sources[i]->path.c_str());
+                        VerifySource(*_sources[i]);
+                    }
                     active[i]=true;
                     count++;
                     continue;
@@ -1208,6 +1232,7 @@ public:
                 if(!_pingpong[i].texture) InitTarget(_pingpong[i],false);
             BeginTiming();
             timing=true;
+            submitted=true;
             const FLOAT clear[]={0,0,0,1};
             if(count==0) {
                 const FLOAT darkBand[]={.28f,.06f,.46f,1};
@@ -1231,7 +1256,9 @@ public:
             }
             EndTiming();
             timing=false;
+            fenceAttempted=true;
             WaitFence();
+            fenceComplete=true;
             ResolveTiming();
             ReleaseSources(); // protects D3D11VA source array slices
             if(!_poolHealthy)
@@ -1250,9 +1277,20 @@ public:
             // fence or a device-removal failure. The caller disposes this
             // compositor and activates FFmpeg on any error.
             if(timing) EndTiming();
-            try {WaitFence();} catch(...) {}
-            ReleaseSources();
-            if(outputOwned)dest.mutex->ReleaseSync(0);
+            // Never re-End the same pending event query after a timeout.
+            // If submission failed before the fence was issued, try once.
+            if(submitted && !fenceAttempted) {
+                try {WaitFence();fenceComplete=true;} catch(...) {}
+            }
+            if(!submitted || fenceComplete) {
+                ReleaseSources();
+                if(outputOwned)dest.mutex->ReleaseSync(0);
+            } else {
+                // Completion is unknown. Retire this graph and its decoder
+                // devices without releasing keys to another consumer.
+                _poolHealthy=false;
+                for(auto& source:_sources) source->acquired=false;
+            }
             throw;
         }
     }
@@ -1344,6 +1382,13 @@ __declspec(dllexport) int __cdecl cv_composite_capture(
     void* handle,int slot,uint8_t* pixels,int capacity) noexcept {
     if(!handle)return -1;
     auto* compositor=reinterpret_cast<Compositor*>(handle);
+    // Argument rejection is not a device failure and must not poison a
+    // valid pending output (the caller may retry with the right buffer).
+    if(!compositor->ValidCapture(slot,pixels,capacity)) {
+        try {throw std::invalid_argument("Invalid GPU parity capture buffer.");}
+        catch(const std::exception& ex) {compositor->SetError(ex);}
+        return -1;
+    }
     try {compositor->Capture(slot,pixels,capacity);return 0;}
     catch(const std::exception& ex) {
         compositor->InvalidatePool();

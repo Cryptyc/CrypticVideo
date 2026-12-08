@@ -229,6 +229,9 @@ struct Decoder {
     bool reachedEof{false};
     bool forceSeek{false};
     double inputWaitMs{};
+    double lastRequest{-1}, convertedPts{-1};
+    int convertedDepth{};
+    bool convertedValid{};
     bool hwFormatChosen{false};
     std::wstring error;
     int width{}, height{};
@@ -444,6 +447,8 @@ struct Decoder {
         packet = api.av_packet_alloc();
         frame = api.av_frame_alloc();
         if (!packet || !frame) Fail("Cannot allocate FFmpeg packet/frame.");
+        if(outputCount==1 && input->pb &&
+            (input->pb->seekable & AVIO_SEEKABLE_NORMAL)) forceSeek=true;
     }
 
     int ConvertFrame(unsigned int slot) {
@@ -492,6 +497,7 @@ struct Decoder {
             Fail("D3D11 frame pool keyed mutex acquisition failed or was abandoned.");
 
         bool owned = true;
+        bool submitted=false, fenceComplete=false;
         try {
             D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inputViewDesc{};
             inputViewDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
@@ -527,6 +533,7 @@ struct Decoder {
             D3D11_VIDEO_PROCESSOR_STREAM processorStream{};
             processorStream.Enable = TRUE;
             processorStream.pInputSurface = inputView.Get();
+            submitted=true;
             CheckHr(videoContext->VideoProcessorBlt(
                 processor.Get(), s.view.Get(), 0, 1, &processorStream),
                 "NV12/P010 GPU video processor conversion failed");
@@ -549,13 +556,16 @@ struct Decoder {
                     nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
             }
             CheckHr(queryStatus, "D3D11 conversion fence query failed");
+            fenceComplete=true;
             CheckHr(device->GetDeviceRemovedReason(),
                 "D3D11 GPU was removed during colour conversion");
             CheckHr(s.mutex->ReleaseSync(1),
                 "D3D11 GPU texture release to Avalonia failed");
             owned = false;
         } catch (...) {
-            if (owned) s.mutex->ReleaseSync(0);
+            // Do not release a possibly in-flight conversion to another
+            // owner. The fatal error causes this decoder to be discarded.
+            if (owned && (!submitted || fenceComplete)) s.mutex->ReleaseSync(0);
             throw;
         }
         return description.Format == DXGI_FORMAT_P010 ? 10 : 8;
@@ -564,7 +574,9 @@ struct Decoder {
     // No graphics commands or decoder operations are allowed while idle.
     // Query device health and the actual adapter's process-local budget.
     bool PoolInfo(LUID expected, uint64_t* estimate) noexcept {
-        if (!device || device->GetDeviceRemovedReason()!=S_OK) return false;
+        if (!device || device->GetDeviceRemovedReason()!=S_OK ||
+            !input || !input->pb || !(input->pb->seekable & AVIO_SEEKABLE_NORMAL))
+            return false;
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> adapter;
         ComPtr<IDXGIAdapter3> budgetAdapter;
@@ -607,6 +619,8 @@ struct Decoder {
         if(packet) api.av_packet_unref(packet);
         api.avcodec_flush_buffers(codec);
         forceSeek=true;
+        convertedValid=false;
+        lastRequest=-1;
         lastDecodedTime=-1;
         reachedEof=false;
         error.clear();
@@ -620,7 +634,22 @@ struct Decoder {
         inputWaitMs=0;
         if (!std::isfinite(seconds) || seconds < 0 || slot >= outputCount)
             Fail("Invalid native hardware decode request.");
-        if (forceSeek || (lastDecodedTime < 0 && seconds > 0.05) ||
+        // The compositor consumes exactly one output synchronously. Repeat
+        // requests (live parameter changes, scrubs, or a busy later layer)
+        // may hand off the previous converted texture without advancing PTS.
+        if(outputCount==1 && convertedValid && !forceSeek &&
+            std::abs(seconds-lastRequest)<1e-9) {
+            auto& previous=output[0];
+            const auto key=previous.mutex->AcquireSync(0,50);
+            if(key==WAIT_TIMEOUT) return 1;
+            if(key!=S_OK || previous.mutex->ReleaseSync(1)!=S_OK)
+                Fail("Cannot recycle the converted compositor frame.");
+            if(actualSeconds) *actualSeconds=convertedPts;
+            if(bits) *bits=convertedDepth;
+            return 0;
+        }
+        if (forceSeek || (outputCount==1 && lastRequest>=0 && seconds<lastRequest) ||
+            (lastDecodedTime < 0 && seconds > 0.05) ||
             (lastDecodedTime >= 0 &&
                 (seconds < lastDecodedTime - 0.035 ||
                  seconds > lastDecodedTime + kSeekingThresholdSeconds))) {
@@ -640,6 +669,7 @@ struct Decoder {
             api.avcodec_flush_buffers(codec);
             reachedEof = false;
             forceSeek = false;
+            convertedValid=false;
             lastDecodedTime = -1;
         }
         for (int packetCount = 0; packetCount < kMaximumPacketsPerRequest;
@@ -659,7 +689,18 @@ struct Decoder {
                 }
                 const int depth = ConvertFrame(slot);
                 api.av_frame_unref(frame);
-                if (depth == 1) return 1;
+                if (depth == 1) {
+                    // The selected frame has already been consumed from
+                    // libavcodec. Re-seek on retry instead of skipping it.
+                    if(outputCount==1) {forceSeek=true;convertedValid=false;}
+                    return 1;
+                }
+                if(outputCount==1) {
+                    lastRequest=seconds;
+                    convertedPts=pts;
+                    convertedDepth=depth;
+                    convertedValid=true;
+                }
                 if (actualSeconds) *actualSeconds = pts;
                 if (bits) *bits = depth;
                 return 0;
