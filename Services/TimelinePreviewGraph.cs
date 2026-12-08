@@ -62,7 +62,6 @@ internal static class TimelinePreviewGraph
 
     public static RenderSequence ForAudio(RenderSequence sequence)
     {
-        sequence = TemporalVideoHistory.PrepareClock(sequence);
         if (sequence.VideoPrerollFrames > 0 && sequence.VideoHistoryOrigin is { } origin)
             sequence = Slice(origin, sequence.VideoHistoryOffset, sequence.DurationSeconds);
         AudioTrackSettings Strip(int index) =>
@@ -84,8 +83,9 @@ internal static class TimelinePreviewGraph
         return sequence with
         {
             VideoHistoryOrigin = null, VideoHistoryOffset = 0, VideoPrerollFrames = 0,
-            Clips = audible.Select(clip => clip.NestedSequence is null ? clip :
-                clip with { NestedSequence = ForAudio(clip.NestedSequence) })
+            Clips = audible.Select(clip => clip with
+                { StableVideoClock = false, NestedSequence = clip.NestedSequence is { } child
+                    ? ForAudio(child) : null })
                 .ToArray()
         };
     }
