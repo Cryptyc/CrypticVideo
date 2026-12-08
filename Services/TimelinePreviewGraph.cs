@@ -22,6 +22,7 @@ internal static class TimelinePreviewGraph
     /// </summary>
     public static RenderSequence ForVideo(RenderSequence sequence)
     {
+        sequence = TemporalVideoHistory.PrepareClock(sequence);
         // Slice retains the immutable pre-slice source only for timelines
         // with finite-history filters. Expand video inputs, but keep the
         // requested output duration so frame-pipe and cache contracts hold.
@@ -61,6 +62,7 @@ internal static class TimelinePreviewGraph
 
     public static RenderSequence ForAudio(RenderSequence sequence)
     {
+        sequence = TemporalVideoHistory.PrepareClock(sequence);
         if (sequence.VideoPrerollFrames > 0 && sequence.VideoHistoryOrigin is { } origin)
             sequence = Slice(origin, sequence.VideoHistoryOffset, sequence.DurationSeconds);
         AudioTrackSettings Strip(int index) =>
@@ -163,6 +165,7 @@ internal static class TimelinePreviewGraph
     public static RenderSequence Slice(RenderSequence sequence, double position,
         double windowSeconds = WindowSeconds)
     {
+        sequence = TemporalVideoHistory.PrepareClock(sequence);
         var frame = 1.0 / sequence.FramesPerSecond;
         if (!double.IsFinite(position) || position < 0 ||
             !double.IsFinite(windowSeconds) || windowSeconds <= 0)
