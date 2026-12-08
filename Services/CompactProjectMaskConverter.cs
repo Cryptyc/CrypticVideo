@@ -78,8 +78,20 @@ internal static class ProjectMaskStorageBudget
             .SelectMany(s=>s.Clips).Sum(c=>Bytes(c.Masks));
         var old=other+before.Clips.Sum(c=>c.MaskStorageBytes);
         var next=other+after.Clips.Sum(c=>c.MaskStorageBytes);
-        if(next>Limit && next>old)
+        if(next<=old)return;
+        if(next>Limit)
             throw new InvalidOperationException(
                 $"Project mask storage would exceed {Limit/(1024*1024)} MiB. Reduce generated tracking keys, contour detail or mask count before adding more animation.");
+        try
+        {
+            const long reserve=1024L*1024;
+            var nonMask=ProjectFileService.MeasureWithoutMasks(project);
+            if(nonMask+next+reserve>ProjectFileService.MaximumProjectBytes)
+                throw new InvalidOperationException("The new mask data would leave insufficient room in the project file. Reduce tracking data or split the project.");
+        }
+        catch(InvalidDataException ex)
+        {
+            throw new InvalidOperationException("The project has no remaining storage for new mask data.",ex);
+        }
     }
 }

@@ -13,7 +13,7 @@ internal sealed record MaskRasterTiming(int Width,int Height,SequenceFrameRate R
         var (w,h)=MaskGeometry.RasterSize(fit,aspect,Width,Height);
         // Bound unusual Fill aspect ratios; the graph matches the actual
         // source dimensions after decoding. Ordinary Fit/Stretch is exact.
-        var scale=Math.Min(1,Math.Min(4096/Math.Max(1,w),4096/Math.Max(1,h)));
+        var scale=Math.Min(1,Math.Min(8192/Math.Max(1,w),8192/Math.Max(1,h)));
         return this with {Width=Math.Max(2,(int)Math.Round(w*scale)),
             Height=Math.Max(2,(int)Math.Round(h*scale))};
     }
@@ -29,7 +29,7 @@ internal sealed record MaskRasterRequest(ClipMask[] Masks,double Offset,int BitD
         if(Masks.Length is <1 or >ClipMask.MaxPerClip ||
             Masks.Any(m=>!m.Enabled || m.Application==MaskApplication.CornerPin ||
                 !ClipMask.IsValid(m,double.MaxValue)) || BitDepth is not (8 or 10) ||
-            Timing.Width is <2 or >4096 || Timing.Height is <2 or >4096 ||
+            Timing.Width is <2 or >8192 || Timing.Height is <2 or >8192 ||
             !Timing.Rate.IsValid || !double.IsFinite(Timing.Duration) ||
             Timing.Duration<=0 || Timing.Duration>86400 ||
             !double.IsFinite(Timing.FirstTime+Offset))

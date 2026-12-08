@@ -31,7 +31,7 @@ internal static partial class ProjectFileService
         projectPath is null ? UntitledAutosavePath : projectPath + ".autosave";
 
     public static ProjectFile Capture(EditorProject project, string outputPath, bool swapped,
-        double leftWidth, double rightWidth)
+        double leftWidth, double rightWidth,bool includeMasks=true)
     {
         var directory = Path.GetDirectoryName(Path.GetFullPath(outputPath))!;
         return new ProjectFile
@@ -98,9 +98,20 @@ internal static partial class ProjectFileService
                 ReviewSignoffs = seq.ReviewSignoffs.ToList(),
                 PrerenderRegions = ManualPrerenderRange.Normalize(seq.PrerenderRegions,
                     seq.DurationSeconds, seq.Settings.FrameRate).ToList(),
-                Clips = seq.Clips.Select(clip => CaptureClip(clip, directory)).ToList()
+                Clips = seq.Clips.Select(clip => CaptureClip(clip, directory,includeMasks)).ToList()
             }).ToList()
         };
+    }
+
+    // Exact serialized size of the rest of the document (no large
+    // contour copies or full JSON buffer). A conservative mask admission
+    // leaves room for paths/dock values that can differ at the next save.
+    internal static long MeasureWithoutMasks(EditorProject project)
+    {
+        var document=Capture(project,UntitledAutosavePath,false,250,250,includeMasks:false);
+        using var counter=new BoundedProjectWriteStream(Stream.Null,MaximumProjectBytes);
+        JsonSerializer.Serialize(counter,document,JsonOptions);
+        return counter.Length;
     }
 
     private static ColorGrade? PortableGrade(ColorGrade? grade, string directory)
@@ -116,7 +127,7 @@ internal static partial class ProjectFileService
             Path.IsPathFullyQualified(path) ? path : Path.Combine(directory, path)) };
     }
 
-    private static ClipEntry CaptureClip(TimelineClip c, string directory) => new()
+    private static ClipEntry CaptureClip(TimelineClip c, string directory,bool includeMasks) => new()
     {
         Id = c.Id, Name = c.Name, MediaId = c.MediaId,
         SourceSequenceId = c.SourceSequenceId,
@@ -137,7 +148,7 @@ internal static partial class ProjectFileService
         Stabilization = c.Stabilization, VideoKey = c.VideoKey,
         TimeRemap = c.TimeRemap.DeepCopy(),
         Opacity = c.Opacity, BlendMode = c.BlendMode, Grade = PortableGrade(c.Grade, directory),
-        Masks = c.Masks.Select(mask => mask.DeepCopy()).ToList(),
+        Masks = includeMasks?c.Masks.Select(mask => mask.DeepCopy()).ToList():new List<ClipMask>(),
         EffectStack = c.EffectStack.Select(effect => effect with
         {
             Grade = PortableGrade(effect.Grade, directory)
