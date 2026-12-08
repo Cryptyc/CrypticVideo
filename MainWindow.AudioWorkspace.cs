@@ -57,6 +57,13 @@ public partial class MainWindow
         for (var track = 0; track < _project.Tracks.Count; track++)
             channels.Children.Add(BuildAudioChannelStrip(track));
 
+        foreach (var destination in Enum.GetValues<MixerDestination>().Where(d => d != MixerDestination.Master))
+        {
+            var bus = new StackPanel { Width = 230, Spacing = 6 };
+            bus.Children.Add(new TextBlock { Text = destination + " • BUS", FontWeight = FontWeight.SemiBold });
+            bus.Children.Add(WorkspaceMix.BusPanel(destination));
+            channels.Children.Add(bus);
+        }
         channels.Children.Add(BuildAudioMasterStrip());
         stack.Children.Add(new ScrollViewer
         {
@@ -83,6 +90,12 @@ public partial class MainWindow
                 "remain in the Clip Properties mixer.");
         };
         stack.Children.Add(details);
+        var saveMix = new Button { Content = "Save mixer configuration…" };
+        saveMix.Click += SaveMixerConfiguration_Click;
+        stack.Children.Add(saveMix);
+        var loadMix = new Button { Content = "Load mixer configuration…" };
+        loadMix.Click += LoadMixerConfiguration_Click;
+        stack.Children.Add(loadMix);
         var cleanup = new Button { Content = "Open Dialogue Cleanup for selected clips…" };
         cleanup.Click += DialogueCleanup_Click;
         stack.Children.Add(cleanup);
@@ -129,6 +142,7 @@ public partial class MainWindow
             }
         };
         body.Children.Add(switches);
+        body.Children.Add(WorkspaceMix.RoutingPanel(track, compact: true));
         var fader = new Slider
         {
             Minimum = -60, Maximum = 12, Value = 0,

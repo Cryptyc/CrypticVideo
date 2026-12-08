@@ -123,6 +123,122 @@ internal sealed class MixerControls
         return grid;
     }
 
+    private TrackAudioRouting Route(int track) => Track(track)?.Routing ?? new();
+
+    private void SetRoute(int track, Func<TrackAudioRouting, TrackAudioRouting> edit) =>
+        _host.ChangeTrackMix(track, s => s with { Routing = edit(s.Routing ?? new()) });
+
+    private Control Choice<T>(string label, Func<T[]> values, Func<T, string> display,
+        Func<T> read, Action<T> write)
+    {
+        var box = new ComboBox { FontSize = 11, HorizontalAlignment = HorizontalAlignment.Stretch };
+        T[] current = Array.Empty<T>();
+        string[] captions = Array.Empty<string>();
+        bool syncing = false;
+        box.SelectionChanged += (_, _) =>
+        {
+            if (syncing || _host.IsSyncing || box.SelectedIndex < 0 ||
+                box.SelectedIndex >= current.Length) return;
+            write(current[box.SelectedIndex]);
+        };
+        void SyncChoice()
+        {
+            syncing = true;
+            try
+            {
+                var next = values();
+                var names = next.Select(display).ToArray();
+                if (!current.SequenceEqual(next) || !captions.SequenceEqual(names))
+                {
+                    current = next; captions = names;
+                    box.ItemsSource = captions;
+                }
+                box.SelectedIndex = Array.IndexOf(current, read());
+            }
+            finally { syncing = false; }
+        }
+        _sync.Add(SyncChoice);
+        SyncChoice();
+        return new StackPanel
+        {
+            Spacing = 2,
+            Children = { new TextBlock { Text = label, FontSize = 10 }, box }
+        };
+    }
+
+    public Control RoutingPanel(int track, bool compact = false)
+    {
+        var panel = new StackPanel { Spacing = 5 };
+        panel.Children.Add(Choice("Output", Enum.GetValues<MixerDestination>,
+            d => d.ToString(), () => Route(track).Output,
+            d => SetRoute(track, r => r with { Output = d })));
+        panel.Children.Add(TrackSwitch(track, "Aux send", s => s.Routing?.SendEnabled == true,
+            (s, v) => s with { Routing = (s.Routing ?? new()) with { SendEnabled = v } }));
+        if (compact) return panel;
+        panel.Children.Add(Choice("Send destination",
+            () => Enum.GetValues<MixerDestination>().Where(d => d != MixerDestination.Master).ToArray(),
+            d => d.ToString(), () => Route(track).Send,
+            d => SetRoute(track, r => r with { Send = d })));
+        panel.Children.Add(TrackSlider(track, "Send gain", -60, 12, "dB",
+            s => s.Routing?.SendGainDb ?? -12,
+            (s, v) => s with { Routing = (s.Routing ?? new()) with { SendGainDb = v } }));
+        panel.Children.Add(TrackSwitch(track, "Pre-fader send", s => s.Routing?.PreFader == true,
+            (s, v) => s with { Routing = (s.Routing ?? new()) with { PreFader = v } }));
+        panel.Children.Add(Choice("Channel mapping", Enum.GetValues<MixerChannelMapping>,
+            d => d.ToString(), () => Route(track).ChannelMapping,
+            d => SetRoute(track, r => r with { ChannelMapping = d })));
+        if (_host.Project.Tracks[track].Kind == TimelineTrackKind.Audio)
+        {
+            string[] DetectorIds()
+            {
+                var ids = _host.Project.Tracks.Where((t, i) => i != track &&
+                    t.Kind == TimelineTrackKind.Audio).Select(t => t.Id).Prepend("").ToList();
+                var selected = Route(track).DetectorTrackId;
+                if (!ids.Contains(selected)) ids.Add(selected);
+                return ids.ToArray();
+            }
+            string DetectorName(string id) => id.Length == 0 ? "Automatic (legacy)" :
+                _host.Project.Tracks.FirstOrDefault(t => t.Id == id)?.Name ?? "Unavailable track";
+            panel.Children.Add(Choice("Sidechain detector", DetectorIds, DetectorName,
+                () => Route(track).DetectorTrackId,
+                id => SetRoute(track, r => r with { DetectorTrackId = id })));
+        }
+        return panel;
+    }
+
+    public Control BusPanel(MixerDestination destination, bool compact = false)
+    {
+        var panel = new StackPanel { Spacing = 6 };
+        MixerBusSettings Bus(MasterAudioSettings master) =>
+            (master.Buses ?? new()).Get(destination);
+        MasterAudioSettings Edit(MasterAudioSettings master,
+            Func<MixerBusSettings, MixerBusSettings> change) => master with
+        {
+            Buses = (master.Buses ?? new()).Set(destination, change(Bus(master)))
+        };
+        panel.Children.Add(MasterSwitch("Mute bus", m => Bus(m).Mute,
+            (m, v) => Edit(m, b => b with { Mute = v })));
+        panel.Children.Add(MasterSlider("Bus gain", -60, 12, "dB", m => Bus(m).GainDb,
+            (m, v) => Edit(m, b => b with { GainDb = v })));
+        if (compact) return panel;
+        panel.Children.Add(MasterSlider("Low EQ", -15, 15, "dB", m => Bus(m).EqLowDb,
+            (m, v) => Edit(m, b => b with { EqLowDb = v })));
+        panel.Children.Add(MasterSlider("Mid EQ", -15, 15, "dB", m => Bus(m).EqMidDb,
+            (m, v) => Edit(m, b => b with { EqMidDb = v })));
+        panel.Children.Add(MasterSlider("High EQ", -15, 15, "dB", m => Bus(m).EqHighDb,
+            (m, v) => Edit(m, b => b with { EqHighDb = v })));
+        panel.Children.Add(MasterSwitch("Compressor", m => Bus(m).CompressorEnabled,
+            (m, v) => Edit(m, b => b with { CompressorEnabled = v })));
+        panel.Children.Add(MasterSlider("Threshold", -48, 0, "dB", m => Bus(m).ThresholdDb,
+            (m, v) => Edit(m, b => b with { ThresholdDb = v })));
+        panel.Children.Add(MasterSlider("Ratio", 1, 10, ":1", m => Bus(m).Ratio,
+            (m, v) => Edit(m, b => b with { Ratio = v })));
+        var reset = new Button { Content = "Reset bus", FontSize = 11 };
+        reset.Click += (_, _) => _host.ChangeMasterMix(m => Edit(m, _ => new()));
+        panel.Children.Add(reset);
+        return panel;
+    }
+
     /// <summary>A labelled peak meter row: channel name, bar (0–60 dB) and peak readout.</summary>
     public static Control MeterRow(string channel, out ProgressBar meter, out TextBlock peak)
     {

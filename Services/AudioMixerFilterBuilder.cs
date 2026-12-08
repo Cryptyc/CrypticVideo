@@ -50,8 +50,9 @@ internal static class AudioMixerFilterBuilder
         ",atrim=start_sample=1200,asetpts=PTS-STARTPTS";
 
     public static string TrackFilters(AudioTrackSettings strip, double sequenceOffset = 0) =>
-        string.Join(",", new[] { TrackInserts(strip), TrackFader(strip, sequenceOffset) }
-            .Where(f => f != "anull").DefaultIfEmpty("anull"));
+        TrackInserts(strip) is var inserts && inserts != "anull"
+            ? inserts + "," + TrackFader(strip, sequenceOffset)
+            : TrackFader(strip, sequenceOffset);
 
     internal static string TrackInserts(AudioTrackSettings strip)
     {

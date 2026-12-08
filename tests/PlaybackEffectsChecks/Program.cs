@@ -81,6 +81,54 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("professional routing taps, buses, mapping and presets", () =>
+{
+    var project = new EditorProject();
+    var track = project.Tracks.Count - 1;
+    var detector = track - 1;
+    var route = new TrackAudioRouting(MixerDestination.Dialogue,
+        MixerDestination.Auxiliary, true, -6, true,
+        MixerChannelMapping.LeftMono, project.Tracks[detector].Id);
+    project.AudioTracks[track] = new AudioTrackSettings(GainDb: -12,
+        DuckingEnabled: true, Routing: route);
+    project.MasterAudio = new MasterAudioSettings(Buses: new MixerBusBank(
+        Dialogue: new MixerBusSettings(GainDb: -6)));
+    var sequence = new RenderSequence(Array.Empty<RenderClip>(), 1,
+        SequenceSettings.Default, project.AudioTracks, project.MasterAudio, Tracks: project.Tracks);
+    var graph = new System.Text.StringBuilder();
+    var raw = new Dictionary<int, string> { [track] = "[sourceA]", [detector] = "[sourceB]" };
+    var outputs = AudioRoutingGraph.Append(graph, sequence, raw, "1");
+    var text = graph.ToString();
+    Expect(AudioRoutingGraph.Active(sequence), "routing not active");
+    Expect(text.Contains("c0=c0|c1=c0") && text.Contains("routePreSend"), "mapping/pre tap missing");
+    Expect(text.IndexOf("routePreSend", StringComparison.Ordinal) <
+        text.IndexOf("routePost" + track, StringComparison.Ordinal), "pre send after fader");
+    Expect(text.Contains("sidechaincompress") && text.Contains("routeDetector" + detector), "explicit detector missing");
+    Expect(outputs.Contains("[routeBus1]") && outputs.Contains("[routeBus4]"), "submix not routed");
+    Expect(RealtimeAudioMix.TryCreate(sequence) is null, "managed mixer ignored routing");
+    Expect(!Vst3RealtimePreview.CanStageReference(sequence), "legacy staged graph ignored routing");
+    project.AudioTracks[track] = project.AudioTracks[track] with { Routing = route with { PreFader = false } };
+    project.MasterAudio = project.MasterAudio with { Buses = new MixerBusBank(
+        Auxiliary: new MixerBusSettings(Mute: true)) };
+    sequence = sequence with { MasterAudio = project.MasterAudio };
+    graph.Clear();
+    outputs = AudioRoutingGraph.Append(graph, sequence, raw, "1");
+    Expect(graph.ToString().Contains("routePostSend") && graph.ToString().Contains("anullsink"),
+        "post-fader/muted bus graph incorrect");
+    Expect(!outputs.Contains("[routeBus4]"), "muted bus reached master");
+    var preset = MixerConfiguration.Capture(project);
+    var roundTrip = JsonSerializer.Deserialize<MixerConfiguration>(JsonSerializer.Serialize(preset))!;
+    var destination = new EditorProject();
+    var applied = roundTrip.Resolve(destination);
+    Expect(applied.Tracks[track].Routing!.DetectorTrackId == destination.Tracks[detector].Id,
+        "preset retained source project track id");
+    Expect(!TrackAudioRouting.Valid(route with { Send = MixerDestination.Master }), "invalid send accepted");
+    Expect(!TrackAudioRouting.Valid(route with { SendGainDb = double.NaN }), "nonfinite send accepted");
+    Expect(!MixerBusBank.Valid(new MixerBusBank(Music: new MixerBusSettings(Ratio: 0))), "invalid bus accepted");
+    Expect(!AudioRoutingGraph.Active(sequence with { AudioTracks = null, MasterAudio = null }),
+        "legacy default routed unexpectedly");
+});
+
 Check("expanded video effects use persisted ordered stack and bounded filter graphs", () =>
 {
     ExpandedVideoEffectsChecks.Run();

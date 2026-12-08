@@ -42,6 +42,9 @@ internal sealed class AudioMixerPanel : UserControl
             });
         }
 
+        foreach (var destination in Enum.GetValues<MixerDestination>().Where(d => d != MixerDestination.Master))
+            body.Children.Add(new Expander { Header = destination + " • Submix", Content = _controls.BusPanel(destination) });
+
         var master = new StackPanel { Spacing = 9, Margin = new Thickness(6, 8) };
         master.Children.Add(_controls.MasterSlider("Master gain", -24, 12, "dB",
             s => s.GainDb, (s, v) => s with { GainDb = v }));
@@ -79,6 +82,8 @@ internal sealed class AudioMixerPanel : UserControl
         toggles.Children.Add(_controls.TrackSwitch(track, "Solo", s => s.Solo,
             (s, v) => s with { Solo = v }));
         content.Children.Add(toggles);
+        content.Children.Add(InspectorUi.SectionTitle("ROUTING & SENDS"));
+        content.Children.Add(_controls.RoutingPanel(track));
         content.Children.Add(_controls.TrackSlider(track, "Track gain", -60, 12, "dB",
             s => s.GainDb, (s, v) => s with { GainDb = v }));
         content.Children.Add(_controls.TrackSlider(track, "Stereo balance", -1, 1, "",

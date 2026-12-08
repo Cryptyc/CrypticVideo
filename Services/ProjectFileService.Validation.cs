@@ -515,7 +515,7 @@ internal static partial class ProjectFileService
         return null;
     }
 
-    private static bool ValidAudioStrip(AudioTrackSettings? strip) =>
+    internal static bool ValidAudioStrip(AudioTrackSettings? strip) =>
         strip is not null &&
         InRange(strip.GainDb, -60, 12) &&
         InRange(strip.Pan, -1, 1) &&
@@ -533,7 +533,7 @@ internal static partial class ProjectFileService
         InRange(strip.DuckReleaseMs, 20, 3000) &&
         Vst3EffectRules.Valid(strip.Vst3Effects) && TrackAudioRouting.Valid(strip.Routing);
 
-    private static bool ValidMasterBus(MasterAudioSettings? master) =>
+    internal static bool ValidMasterBus(MasterAudioSettings? master) =>
         master is not null &&
         InRange(master.GainDb, -24, 12) &&
         InRange(master.LimiterCeilingDb, -12, 0) &&
