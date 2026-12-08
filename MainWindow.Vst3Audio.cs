@@ -80,6 +80,10 @@ public partial class MainWindow
         var key = VstPreviewKey(sequence);
         if (_vstPreparedAudio is { } prepared && _vstPreparedKey == key)
         {
+            // Undo may restore the cached graph while a different bounce
+            // is still preparing. Do not let that stale bounce replace and
+            // delete the cached media now being played.
+            CancelVstAudioPreparation();
             sequence = prepared.Sequence;
             return true;
         }
@@ -124,7 +128,12 @@ public partial class MainWindow
                 prepared = null;
                 _vstPreparedKey = key;
                 _vstPreparingKey = null;
-                if (old is not null) _ = old.DisposeAsync();
+                if (old is not null)
+                {
+                    // The old graph may still be draining after Stop.
+                    // Snapshot its owners before a new generation starts.
+                    _ = RetirePreparedAudioAsync(old, _compositePlayer.DrainPlaybackAsync());
+                }
                 if (_playingRequested && sequenceId == _project.ActiveSequenceId)
                     PlayCurrentSegment();
             });
@@ -163,12 +172,20 @@ public partial class MainWindow
         _vstPreparingKey = null;
     }
 
+    private static async Task RetirePreparedAudioAsync(Vst3PreparedAudio prepared, Task drained)
+    {
+        try { await drained.ConfigureAwait(false); }
+        catch (Exception ex) { DiagnosticsLog.LogIgnored("Retired VST3 playback generation", ex); }
+        await prepared.DisposeAsync();
+    }
+
     private async Task CleanupVstAudioPreviewAsync()
     {
         CancelVstAudioPreparation();
         var used = _vstPreparedAudio;
         _vstPreparedAudio = null;
         _vstPreparedKey = null;
-        if (used is not null) await used.DisposeAsync();
+        if (used is not null)
+            await RetirePreparedAudioAsync(used, _compositePlayer.DrainPlaybackAsync());
     }
 }

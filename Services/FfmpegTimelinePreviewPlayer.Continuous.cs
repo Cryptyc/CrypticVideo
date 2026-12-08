@@ -148,6 +148,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
 
         void CheckAudioHealth()
         {
+            AudioGraphAdmission.ObservePlayback();
             if (Volatile.Read(ref workerFailure) is { } failure)
                 throw new InvalidOperationException(failure);
             if (handoff?.Failure is { } handoffError)

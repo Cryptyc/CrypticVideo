@@ -26,6 +26,15 @@ internal static class Vst3StreamingProtocol
         return true;
     }
 
+    public static bool SameChainParameters(IReadOnlyList<Vst3EffectInstance> previous,
+        IReadOnlyList<Vst3EffectInstance> next)
+    {
+        if (previous.Count != next.Count) return false;
+        for (var i = 0; i < next.Count; i++)
+            if (!SameParameters(previous[i].Parameters, next[i].Parameters)) return false;
+        return true;
+    }
+
     public static ParameterDelta[] Deltas(IReadOnlyList<Vst3EffectInstance> previous,
         IReadOnlyList<Vst3EffectInstance> next)
     {

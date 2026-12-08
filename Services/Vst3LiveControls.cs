@@ -85,7 +85,7 @@ internal sealed class Vst3LiveControls
             var old = previous[pair.Key];
             // Retain identical arrays: unrelated chain workers do not
             // serialize or send parameters when only one effect changes.
-            merged.Add(pair.Key, Vst3StreamingProtocol.Deltas(old, pair.Value).Length == 0
+            merged.Add(pair.Key, Vst3StreamingProtocol.SameChainParameters(old, pair.Value)
                 ? old : pair.Value);
         }
         Volatile.Write(ref _snapshot, new Snapshot(merged));

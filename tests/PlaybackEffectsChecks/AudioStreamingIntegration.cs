@@ -143,7 +143,7 @@ internal static class AudioStreamingIntegration
         try
         {
             var sequence = Sequence(new[] { Clip(path, 0, "endpoint") }, 1);
-            var player = new FfmpegTimelinePreviewPlayer();
+            using var player = new FfmpegTimelinePreviewPlayer();
             var done = Ready(); var frames = 0;
             player.GpuFrameDue += (_, _) =>
             {
@@ -159,7 +159,11 @@ internal static class AudioStreamingIntegration
                 Check(await done.Task.WaitAsync(TimeSpan.FromSeconds(30)), "Endpoint playback failed");
                 Check(frames > 0 && watch.Elapsed.TotalSeconds >= .9, "Endpoint clock completed early");
             }
-            finally { player.Stop(); }
+            finally
+            {
+                player.Stop();
+                await player.DrainPlaybackAsync().WaitAsync(TimeSpan.FromSeconds(10));
+            }
         }
         finally { File.Delete(path); }
     }
@@ -178,9 +182,9 @@ internal static class AudioStreamingIntegration
             var output = new byte[input.Length];
             for (var i = 0; i < input.Length / 8; i++, _processed++)
             {
-                Buffer.BlockCopy(input, i * 8, _history, (int)(_processed % 512) * 8, 8);
+                System.Buffer.BlockCopy(input, i * 8, _history, (int)(_processed % 512) * 8, 8);
                 if (_processed >= Latency)
-                    Buffer.BlockCopy(_history, (int)((_processed - Latency) % 512) * 8, output, i * 8, 8);
+                    System.Buffer.BlockCopy(_history, (int)((_processed - Latency) % 512) * 8, output, i * 8, 8);
             }
             return Task.FromResult(output);
         }

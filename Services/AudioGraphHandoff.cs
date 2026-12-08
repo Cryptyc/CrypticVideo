@@ -301,7 +301,7 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
                     var cost = AudioGraphAdmission.Estimate(next,
                         hasPlugins ? null : RealtimeAudioMix.TryCreate(next), hasPlugins, !hasPlugins);
                     var admission = AudioGraphAdmission.Shared.TryAcquireReplacement(cost,
-                        AdaptivePreviewPolicy.HighMemoryPressure());
+                        AudioGraphAdmission.SpeculativePressure());
                     if (admission is null)
                         throw new InvalidOperationException("Replacement audio graph exceeds concurrent resource budget.");
                     (AudioGraphLease Lease, Task<bool[]> Primed) candidate;

@@ -51,9 +51,11 @@ Application-wide audio admission reserves whole graphs (not individual
 nested stages), allows at most two concurrent graphs and rejects speculative
 replacement under memory pressure or estimated cost pressure. Initial graph
 admission is cancellable; resources are released after producer teardown.
-PR #126's separate finite-helper manager is not on this PR's base; a later
-integration should consume the audio admission snapshot rather than queue
-individual latency-critical children in that scheduler.
+PR #126's separate finite-helper manager is not on this PR's base. A
+conditional compile-time bridge activates when its source is present: playback
+refreshes interactive pressure (rate-limited), and speculative graph admission
+checks the scheduler's CPU/disk capacity. Neither path takes a finite-job
+lease or waits on that scheduler. Combined-branch validation is required.
 
 The output never intentionally drops queued samples: incomplete PCM frames
 are accumulated, and underruns stop playback instead of silently shifting

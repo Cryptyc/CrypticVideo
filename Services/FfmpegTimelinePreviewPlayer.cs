@@ -25,6 +25,14 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     private CancellationTokenSource? _cancel;
     private Process? _video;
     private readonly HashSet<Process> _audioProcesses = new();
+    private readonly HashSet<Task> _playbackWorkers = new();
+
+    // Capture all extant generations, including superseded ones, before
+    // deleting any prepared media that their decoders may still have open.
+    internal Task DrainPlaybackAsync()
+    {
+        lock (_gate) return Task.WhenAll(_playbackWorkers.ToArray());
+    }
     private IWavePlayer? _output;
     private RealtimeAudioMix? _realtimeAudioMix;
     private Vst3LiveControls? _vst3LiveControls;
@@ -128,7 +136,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             _realtimeAudioMix = realtimeMix;
             _vst3LiveControls = vstControls;
         }
-        _ = Task.Run(async () =>
+        var playbackWorker = Task.Run(async () =>
         {
             try
             {
@@ -141,6 +149,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 limit.CancelAfter(TimeSpan.FromSeconds(8));
                 using var admission = await AudioGraphAdmission.Shared.AcquirePrimaryAsync(
                     AudioGraphAdmission.Estimate(sequence, realtimeMix, streamVst3, reference), limit.Token);
+                limit.CancelAfter(Timeout.InfiniteTimeSpan);
+                AudioGraphAdmission.ObservePlayback();
                 await PlayContinuouslyAsync(sequence, start, mode,
                     generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3, loop, vstControls, admission);
             }
@@ -165,6 +175,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 cancellation.Dispose();
             }
         });
+        lock (_gate) _playbackWorkers.Add(playbackWorker);
+        _ = playbackWorker.ContinueWith(completed =>
+        {
+            lock (_gate) _playbackWorkers.Remove(completed);
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         return generation;
     }
 
