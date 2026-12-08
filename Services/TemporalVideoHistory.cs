@@ -50,12 +50,60 @@ internal static class TemporalVideoHistory
         {
             var nested = c.NestedSequence is { } child ? PrepareClock(child, true, depth + 1) : null;
             var stable = c.StableVideoClock || (!c.IsAudio && !c.IsStillImage &&
-                !c.IsAdjustmentLayer && nested is null && !c.TimeRemap.Enabled);
+                !c.IsAdjustmentLayer && !c.TimeRemap.Enabled);
             if (ReferenceEquals(nested, c.NestedSequence) && stable == c.StableVideoClock) return c;
             changed = true;
             return c with { NestedSequence = nested, StableVideoClock = stable };
         }).ToArray();
         return changed ? sequence with { Clips = clips } : sequence;
+    }
+
+    // Estimate retained tmix history plus its split/framesync buffers.
+    // Distinct nonzero animation endpoints each instantiate their own
+    // temporal filter; count those separately. FFmpeg constructs the
+    // entire filter graph before rendering, including sequential clips.
+    internal static long EstimateBufferBytes(RenderSequence sequence, int width, int height)
+    {
+        var (w, h) = sequence.Settings.FitWithin(width, height);
+        var bytesPerPixel = VideoColourManagement.Hdr(sequence.ColourSettings?.WorkingSpace ??
+            VideoColourSpace.Rec709) ? 8L : 4L;
+        long total = 0;
+        foreach (var clip in sequence.Clips.Where(c => Visible(sequence, c)))
+        {
+            if (clip.NestedSequence is { } child)
+                total = checked(total + EstimateBufferBytes(child, width, height));
+            foreach (var effect in (clip.SoftwareEffectStack ?? clip.Effects.EffectStack) ??
+                Array.Empty<StackEffect>())
+            {
+                if (!effect.Enabled || !StackEffectRules.IsTemporal(effect.Kind)) continue;
+                var slots = effect.Kind == StackEffectKind.MotionTrails ? 7 : 5;
+                var branches = 0;
+                if (effect.AmountKeys is { Count: > 0 } keys)
+                {
+                    var low = keys.Min(k => k.Amount);
+                    var high = keys.Max(k => k.Amount);
+                    if (high > 1e-6) branches++;
+                    if (low > 1e-6 && high - low >= 1e-6) branches++;
+                }
+                else if (effect.Amount > 1e-6) branches++;
+                total = checked(total + (long)w * h * bytesPerPixel * slots * branches);
+            }
+        }
+        return total;
+    }
+
+    internal static void ValidateBufferBudget(RenderSequence sequence, int width, int height)
+    {
+        var available = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes;
+        var budget = available > 0
+            ? Math.Clamp(available / 3, 256L * 1024 * 1024, 2L * 1024 * 1024 * 1024)
+            : 1024L * 1024 * 1024;
+        var estimate = EstimateBufferBytes(sequence, width, height);
+        if (estimate > budget)
+            throw new InvalidOperationException(
+                $"Temporal effects need approximately {estimate / (1024 * 1024)} MiB of frame history. " +
+                $"The safe per-render budget is {budget / (1024 * 1024)} MiB. " +
+                "Reduce the number of active temporal filters or render at a lower resolution.");
     }
 
     internal static bool HasEffects(RenderSequence sequence) =>
