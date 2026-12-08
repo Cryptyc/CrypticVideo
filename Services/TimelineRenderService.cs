@@ -31,7 +31,7 @@ internal sealed record RenderClip(
     SourceCorrection? SourceCorrection = null,
     SourceAudioMapping SourceAudioMapping = SourceAudioMapping.Original,
     IReadOnlyList<StackEffect>? SourceEffects = null,
-    string ClipId = "", string SourceGeneration = "")
+    string ClipId = "", string SourceGeneration = "", bool StableVideoClock = false)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
 }
@@ -125,8 +125,8 @@ internal static class TimelineRenderService
         bool requirePreparedStabilization = false)
     {
         using var profiling = RendererProfiler.Measure("Render snapshot capture");
-        return CaptureSequence(project, project.ActiveSequence,
-            new HashSet<string>(StringComparer.Ordinal), requirePreparedStabilization);
+        return TemporalVideoHistory.PrepareClock(CaptureSequence(project, project.ActiveSequence,
+            new HashSet<string>(StringComparer.Ordinal), requirePreparedStabilization));
     }
 
     private static RenderSequence CaptureSequence(EditorProject project,
@@ -474,6 +474,7 @@ internal static class TimelineRenderService
         // FFmpeg remains the production backend for Phase 2: it serialises
         // the same established filters, preserving existing image/audio
         // output, while the typed DAG is available to future native engines.
+        sequence = TemporalVideoHistory.PrepareClock(sequence);
         var request = RenderGraphRequest.From(settings,
             includeVideo, includeAudio, padAudio);
         var plan = RenderExecutionGraphBuilder.Build(sequence, request);
@@ -491,6 +492,7 @@ internal static class TimelineRenderService
         bool includeAudio = true, bool padAudio = false,
         bool hardwareVideo = false, bool cudaCompositing = false)
     {
+        sequence = TemporalVideoHistory.PrepareClock(sequence);
         if (sequence.Clips.Any(c => c.NestedSequence is not null))
             return TimelineNestedGraph.Build(sequence, settings, includeVideo,
                 includeAudio, padAudio, hardwareVideo, cudaCompositing);
@@ -1142,6 +1144,7 @@ internal static class TimelineRenderService
     {
         // Each clip is its own input. Pre-input seek/limit prevents reading
         // the full source for a trim late in a long recording.
+        sequence = TemporalVideoHistory.PrepareClock(sequence);
         var inputs = TimelineNestedGraph.LeafInputs(sequence);
         foreach (var clip in inputs)
         {
