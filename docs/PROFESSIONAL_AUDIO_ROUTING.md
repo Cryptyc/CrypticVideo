@@ -4,7 +4,7 @@ Each sequence has four built-in buses (Dialogue, Music, Effects and Auxiliary), 
 
 ## Signal order
 
-Track mapping → built-in inserts → optional VST3 track chain → gain/pan → sidechain ducking → output and post-fader sends. Pre-fader sends are tapped after inserts, before gain/pan and ducking. Track mute/solo gates both. Bus input sum → EQ/compressor → optional VST3 chain → gain/mute → downstream bus. Master processing follows the sum. Native plug-ins remain isolated from the editor.
+Track mapping → built-in inserts → gain/pan → optional legacy VST3 track chain → sidechain ducking → output and post-fader sends. If that track has an enabled pre-fader send, its native chain runs before gain/pan so the pre-fader tap includes all inserts. Pre-fader sends occur before gain/pan and ducking. Track mute/solo gates both. Bus input sum → EQ/compressor → optional VST3 chain → gain/mute → downstream bus. Master processing follows the sum. Native plug-ins remain isolated from the editor.
 
 ## Playback
 
