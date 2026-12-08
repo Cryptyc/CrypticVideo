@@ -88,8 +88,7 @@ internal static class NativeExportWorker
             for (long index = 0; index < count; index++)
             {
                 child.ThrowIfStopped();
-                var (times, layers) = plan.Evaluate(
-                    Models.SequenceTimecode.SecondsAt(index, sequence.FrameRate));
+                var (times, layers) = plan.EvaluateExport(index, sequence.FrameRate);
                 await ExchangeAsync(Frame(times, layers), input, output, process,
                     child.ExecutionToken).ConfigureAwait(false);
                 if (report.ElapsedMilliseconds >= 250 || index + 1 == count)
