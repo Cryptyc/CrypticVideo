@@ -118,7 +118,7 @@ internal static class RecoveryJournal
     /// documents beside the original. Keeping siblings preserves relative
     /// media references during restore without rewriting project JSON.</summary>
     internal static async Task SnapshotPreviousAsync(string path,
-        CancellationToken token = default)
+        CancellationToken token = default, Action? copied = null)
     {
         if (!File.Exists(path)) return;
         try
@@ -137,9 +137,23 @@ internal static class RecoveryJournal
         {
             var older = path + ".recovery" + (n - 1);
             var newer = path + ".recovery" + n;
-            if (File.Exists(older)) File.Copy(older, newer, true);
+            if (File.Exists(older)) CopySnapshot(older, newer);
         }
-        File.Copy(path, path + ".recovery1", true);
+        CopySnapshot(path, path + ".recovery1");
+
+        void CopySnapshot(string source, string destination)
+        {
+            token.ThrowIfCancellationRequested();
+            var staging = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.Copy(source, staging);
+                token.ThrowIfCancellationRequested();
+                File.Move(staging, destination, overwrite: true);
+                copied?.Invoke();
+            }
+            finally { if (File.Exists(staging)) File.Delete(staging); }
+        }
     }
 
     internal static IEnumerable<string> CandidatePaths(string? projectPath)
