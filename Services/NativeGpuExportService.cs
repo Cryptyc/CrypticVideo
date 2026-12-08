@@ -38,9 +38,10 @@ internal static class NativeGpuExportService
             Math.Abs(sequence.Settings.AspectRatio - 16d / 9d) > .001 ||
             !sequence.FrameRate.IsValid ||
             sequence.Clips.Any(c => c.NestedSequence is not null || c.PreviewVideoPath is not null ||
-                (!c.IsAudio && !c.IsAdjustmentLayer && !c.IsStillImage &&
+                (!c.IsAudio && !c.IsAdjustmentLayer &&
                     c.ColourInfo is { } colour && (colour.BitDepth != 8 ||
-                        colour.Profile != VideoColourSpace.Rec709 || colour.FullRange || colour.Rgb))))
+                        colour.Profile != VideoColourSpace.Rec709 ||
+                        (!c.IsStillImage && (colour.FullRange || colour.Rgb))))))
             return false;
 
         var frames = sequence.DurationSeconds * sequence.FramesPerSecond;
@@ -87,6 +88,7 @@ internal static class NativeGpuExportService
                 var asset = await FfmpegMediaService.ProbeAsync(source, token).ConfigureAwait(false);
                 if (!asset.HasVideo || asset.ColourInfo is not
                     { BitDepth: 8, Profile: VideoColourSpace.Rec709, FullRange: false, Rgb: false } ||
+                    asset.PixelFormat is not ("yuv420p" or "nv12") ||
                     asset.RotationDegrees != 0 ||
                     !double.IsFinite(asset.FramesPerSecond) ||
                     !double.IsFinite(asset.NominalFramesPerSecond) ||
@@ -95,6 +97,22 @@ internal static class NativeGpuExportService
                     throw new NotSupportedException("Native export requires 8-bit, unrotated, " +
                         "sequence-rate SDR video. FFmpeg handles high precision and other cadences.");
                 media.Add(asset);
+            }
+            // WIC converts PNGs to BGRA8. Reject high-precision originals
+            // even when a still's captured colour metadata was absent.
+            foreach (var still in sequence.Clips.Where(c => !c.IsAudio &&
+                         c.IsStillImage && !c.IsAdjustmentLayer)
+                     .Select(c => c.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                token.ThrowIfCancellationRequested();
+                using var input = File.OpenRead(still);
+                var header = new byte[25];
+                input.ReadExactly(header);
+                if (!header.AsSpan(0, 8).SequenceEqual(
+                    new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }) ||
+                    !header.AsSpan(12, 4).SequenceEqual("IHDR"u8) ||
+                    header[24] is not (1 or 2 or 4 or 8))
+                    throw new NotSupportedException("Native export only supports PNG stills of up to 8-bit precision.");
             }
             if (media.Count == 0)
                 throw new NotSupportedException("Native export requires at least one video source.");
