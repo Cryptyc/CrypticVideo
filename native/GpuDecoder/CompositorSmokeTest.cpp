@@ -541,6 +541,29 @@ int wmain(int argc, wchar_t** argv) {
                                 trimmed.rasterBytes!=0 || !render(modified)))result=40;
                         }
                     }
+                    if(result==0) {
+                        LayerConstants rings=neutral;
+                        rings.additional={};
+                        rings.operation.z=1;
+                        rings.maskBank[0]={3,0,0,12};
+                        rings.maskBank[4]={.05f,.1f,.95f,.9f};
+                        const Float4 points[]={
+                            {.05f,.1f,0,2},{.55f,.1f,0,3},{.55f,.9f,0,4},{.05f,.9f,0,1},
+                            {.2f,.3f,0,6},{.4f,.3f,0,7},{.4f,.7f,0,8},{.2f,.7f,0,5},
+                            {.7f,.3f,0,10},{.95f,.3f,0,11},{.95f,.7f,0,12},{.7f,.7f,0,9}};
+                        std::copy(std::begin(points),std::end(points),rings.maskBank+8);
+                        int active=0;
+                        auto lit=[&](unsigned x,unsigned y) {
+                            auto i=(y*960u+x)*4u;
+                            return bgra[i]+bgra[i+1]+bgra[i+2]>50;
+                        };
+                        if(cv_composite_render(known,sourceTime,&rings,0,&active)!=0 ||
+                            cv_composite_capture(known,0,bgra.data(),static_cast<int>(bgra.size()))!=0 ||
+                            !lit(120,270) || lit(288,270) || !lit(800,270) || lit(600,270)) {
+                            std::fputs("Compound GPU contour filled a hole or lost a region.\n",stderr);
+                            result=41;
+                        }
+                    }
                     cv_composite_close(known);
                 }
             }

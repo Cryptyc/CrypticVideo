@@ -170,7 +170,7 @@ float MaskCoverage(float2 uv) {
 }
 // Same normalized coverage equations as ClipMaskFilterBuilder.
 // Keep the old single-mask slots only for native diagnostic clients using
-// ABI 11; managed rendering always sends the bank count for active masks.
+// ABI 12; managed rendering always sends the bank count for active masks.
 float BankMaskCoverage(float2 uv,int index,int offset) {
     float4 header=MaskBank[offset+index];
     int kind=(int)header.x;
@@ -1652,7 +1652,7 @@ public:
 
 extern "C" {
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
-    // ABI 11 adds temporal mask samples.
+    // ABI 12 adds explicit ring successor indices to mask vertices.
     return 12;
 }
 __declspec(dllexport) int __cdecl cv_composite_open(

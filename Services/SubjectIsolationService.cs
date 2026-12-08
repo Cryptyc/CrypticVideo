@@ -60,7 +60,7 @@ internal static class SubjectIsolationService
                 new[]{output.Key},options);
             token.ThrowIfCancellationRequested();
             var prediction=results.First().AsTensor<float>();
-            if(!prediction.Dimensions.SequenceEqual(new[]{1,1,Side,Side}))
+            if(!prediction.Dimensions.ToArray().SequenceEqual(new[]{1,1,Side,Side}))
                 throw new InvalidOperationException("Unexpected model output dimensions.");
             return ExtractContours(prediction.ToArray(),token);
         }

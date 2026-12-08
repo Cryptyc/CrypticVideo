@@ -181,6 +181,15 @@ internal static class GpuAdvancedContractTests
             bank.MaskBank[520].X==0 && bank.MaskBank[3121].X==1 &&
             bank.MaskBank[3125].X>bank.MaskBank[5].X,
             "Native ordered mask bank, curved contour and variable feather.");
+        var compound=ClipMask.CreatePolygon("compound") with {Feather=0,
+            PolygonVertices=new[]{new MaskVertex(.1,.1),new MaskVertex(.5,.1),new MaskVertex(.5,.9),new MaskVertex(.1,.9),
+                new MaskVertex(.2,.2),new MaskVertex(.4,.2),new MaskVertex(.4,.8),new MaskVertex(.2,.8)},
+            PolygonRingCounts=new[]{4,4}};
+        var compoundBank=GpuCompositePlan.Build(Sequence(adjustment with {Effects=adjustment.Effects with {
+            Masks=new[]{compound}}}),Array.Empty<MediaAsset>()).Evaluate(2).Layers[0];
+        Require(compoundBank.MaskBank[0].W==8 && compoundBank.MaskBank[11].W==1 &&
+            compoundBank.MaskBank[15].W==5 && compoundBank.MaskBank[12].W==6,
+            "GPU compound ring successor indices were not packed correctly.");
         var rejected = false;
         try {
             GpuCompositePlan.Build(Sequence(tooMany with { Effects=tooMany.Effects with {

@@ -164,8 +164,14 @@ public sealed record ClipMask(
     public int PreviousVertex(int index) => RingNeighbour(index,-1);
     private int RingNeighbour(int index,int delta)
     {
+        if(PolygonRingCounts is null)
+        {
+            var count=PolygonVertices?.Count??0;
+            if(index<0 || index>=count)throw new ArgumentOutOfRangeException(nameof(index));
+            return (index+delta+count)%count;
+        }
         var first=0;
-        foreach(var count in PolygonRingCounts??new[]{PolygonVertices?.Count??0})
+        foreach(var count in PolygonRingCounts)
         {
             if(index>=first && index<first+count)return first+(index-first+delta+count)%count;
             first+=count;
@@ -174,8 +180,9 @@ public sealed record ClipMask(
     }
     public int RingSizeAt(int index)
     {
+        if(PolygonRingCounts is null)return PolygonVertices?.Count??0;
         var first=0;
-        foreach(var count in PolygonRingCounts??new[]{PolygonVertices?.Count??0})
+        foreach(var count in PolygonRingCounts)
         {
             if(index>=first && index<first+count)return count;
             first+=count;

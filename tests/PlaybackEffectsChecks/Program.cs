@@ -34,6 +34,31 @@ if (args.Length > 0 && args[0] == "--native-export-smoke")
     return;
 }
 
+if (args.Length > 0 && args[0] == "--subject-model-smoke")
+{
+    try
+    {
+        if(args.Length!=3)throw new ArgumentException("Usage: --subject-model-smoke <trusted self-contained model.onnx> <video with subject>");
+        var before=SubjectModelCache.Stats;
+        var model=await SubjectModelCache.ValidateAsync(Path.GetFullPath(args[1]),CancellationToken.None);
+        var first=await SubjectIsolationService.IsolateAsync(args[2],0,model,CancellationToken.None);
+        var second=await SubjectIsolationService.IsolateAsync(args[2],0,model,CancellationToken.None);
+        var after=SubjectModelCache.Stats;
+        if(after.Loads!=before.Loads+1 || after.Hits<before.Hits+2 ||
+            !first.Vertices.SequenceEqual(second.Vertices) || !first.RingCounts.SequenceEqual(second.RingCounts))
+            throw new InvalidOperationException("Subject session was not reused or inference was nondeterministic.");
+        var rejected=false;
+        try {SubjectModelCache.Use(model with {Sha256=new string('0',64)},CancellationToken.None,_=>true);}
+        catch(InvalidOperationException){rejected=true;}
+        if(!rejected || SubjectModelCache.Stats.Resident)
+            throw new InvalidOperationException("Changed model fingerprint did not retire the cached session.");
+        Console.WriteLine("PASS local model validation, repeat inference, cache reuse and fingerprint invalidation");
+    }
+    catch(Exception ex){Console.Error.WriteLine("FAIL subject model acceptance: "+ex);Environment.ExitCode=1;}
+    finally {SubjectModelCache.Clear();}
+    return;
+}
+
 if (args.Length > 0 && args[0] == "--expanded-effects-smoke")
 {
     try
@@ -469,6 +494,75 @@ Check("AI subject contour retains concavity and rejects empty predictions", () =
     try {SubjectIsolationService.Contour(new float[side*side],CancellationToken.None);}
     catch(InvalidOperationException){rejected=true;}
     Expect(rejected,"empty segmentation accepted");
+});
+
+Check("compound AI subject keeps disconnected regions and holes in one editable mask", () =>
+{
+    var side=SubjectIsolationService.Side;
+    var values=new float[side*side];
+    for(var y=25;y<295;y++)
+    for(var x=15;x<300;x++)
+    {
+        var ring=x>=20 && x<180 && y>=40 && y<280 &&
+            !(x>=65 && x<135 && y>=105 && y<210);
+        var island=Math.Pow((x-240)/44d,2)+Math.Pow((y-155)/64d,2)<1;
+        if(ring||island)values[y*side+x]=1;
+    }
+    values[1]=1;
+    var contour=SubjectIsolationService.ExtractContours(values,CancellationToken.None);
+    Expect(contour.RingCounts.Length==3 && contour.Vertices.Length>16 &&
+        contour.Vertices.Length<=ClipMask.MaxPolygonVertices,"lost region, hole or increased detail");
+    var mask=ClipMask.CreatePolygon("compound") with {PolygonVertices=contour.Vertices,
+        PolygonRingCounts=contour.RingCounts,Feather=0};
+    Expect(ClipMask.IsValid(mask,2),"compound contour invalid");
+    bool Contains(ClipMask m,double x,double y)
+    {
+        var plan=m.TessellationPlan();var outline=m.OutlineAt(0,plan);var next=m.OutlineNextIndices(plan);
+        var inside=false;
+        for(var i=0;i<outline.Count;i++)
+        {
+            var a=outline[i];var b=outline[next[i]];
+            if((a.Y>y)!=(b.Y>y) && x<a.X+(y-a.Y)*(b.X-a.X)/(b.Y-a.Y))inside=!inside;
+        }
+        return inside;
+    }
+    Expect(Contains(mask,40d/side,150d/side) && !Contains(mask,100d/side,150d/side) &&
+        Contains(mask,240d/side,155d/side) && !Contains(mask,195d/side,155d/side),
+        "compound fill erased hole or bridged disconnected regions");
+    var first=mask.PolygonRingCounts![0];
+    Expect(mask.NextVertex(first-1)==0 && mask.NextVertex(first)==first+1,"ring closure crossed contours");
+    var reduced=mask.RemovePolygonVertex(first-1);
+    Expect(ClipMask.IsValid(reduced,2) && reduced.PolygonRingCounts![0]==first-1 &&
+        reduced.PolygonRingCounts[1]==mask.PolygonRingCounts[1],"vertex deletion corrupted ring offsets");
+    var restored=reduced.InsertPolygonVertex(first-2);
+    Expect(ClipMask.IsValid(restored,2) && restored.PolygonRingCounts![0]==first,"vertex insertion corrupted topology");
+    var loaded=JsonSerializer.Deserialize<ClipMask>(JsonSerializer.Serialize(mask));
+    Expect(loaded is not null && ClipMask.IsValid(loaded,2) && Contains(loaded,240d/side,155d/side),
+        "compound contour serialization failed");
+    Expect(!ClipMask.IsValid(mask with {PolygonRingCounts=new[]{2,contour.Vertices.Length-2}},2),
+        "invalid ring topology accepted");
+    var copy=mask.DeepCopy();
+    Expect(!ReferenceEquals(copy.PolygonRingCounts,mask.PolygonRingCounts),"ring topology aliased in deep copy");
+});
+
+Check("local AI model preferences round trip and reject malformed settings", () =>
+{
+    var file=Path.Combine(Path.GetTempPath(),"cv-model-settings-"+Guid.NewGuid().ToString("N")+".json");
+    try
+    {
+        var model=new SubjectModelSettings(Path.GetFullPath("fixture.onnx"),new string('A',64));
+        SubjectModelPreferences.Write(file,model);
+        Expect(SubjectModelPreferences.Read(file)==model,"model selection did not persist");
+        SubjectModelPreferences.Write(file,model with {Sha256="invalid"});
+        Expect(SubjectModelPreferences.Read(file) is null,"invalid fingerprint accepted");
+        SubjectModelPreferences.Write(file,null);
+        Expect(SubjectModelPreferences.Read(file) is null,"forgotten model selection restored");
+        File.WriteAllText(file,"broken");
+        Expect(SubjectModelPreferences.Read(file) is null,"corrupt preference accepted");
+        Expect(SubjectModelCache.Estimate(SubjectModelCache.MaxModelBytes)==SubjectModelCache.MaxSessionEstimate,
+            "model admission estimate is inconsistent");
+    }
+    finally{File.Delete(file);}
 });
 
 Check("professional routing taps, buses, mapping and presets", () =>

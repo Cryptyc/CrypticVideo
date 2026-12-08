@@ -353,6 +353,17 @@ internal static class ExpandedVideoEffectsChecks
             for(var frame=0;frame<frameCount;frame++)
                 if(Enumerable.Range(0,pixels).Any(i=>Math.Abs(At(oldLegacy,3,i,frame)-At(newLegacy,3,i,frame))>1))
                     throw new InvalidOperationException("Legacy visibility blur changed.");
+            var compound=ClipMask.CreatePolygon("compound") with {Feather=0,
+                PolygonVertices=new[]{
+                    new MaskVertex(.05,.1),new MaskVertex(.55,.1),new MaskVertex(.55,.9),new MaskVertex(.05,.9),
+                    new MaskVertex(.2,.3),new MaskVertex(.4,.3),new MaskVertex(.4,.7),new MaskVertex(.2,.7),
+                    new MaskVertex(.7,.3),new MaskVertex(.95,.3),new MaskVertex(.95,.7),new MaskVertex(.7,.7)},
+                PolygonRingCounts=new[]{4,4,4}};
+            var compoundFrame=await Render(ClipMaskFilterBuilder.VideoRaster(new[]{compound},0,depth,"rings_"));
+            int Alpha(int x,int y)=>At(compoundFrame,3,y*width+x);
+            if(Alpha(4,8)<At(original,3,8*width+4)-1 || Alpha(10,8)!=0 ||
+                Alpha(26,8)<At(original,3,8*width+26)-1 || Alpha(20,8)!=0)
+                throw new InvalidOperationException("Compound mask lost a region or filled a hole at "+depth+" bits.");
             Console.WriteLine("PASS mask alpha preservation, cached/static and animated raster parity "+depth);
         }
     }

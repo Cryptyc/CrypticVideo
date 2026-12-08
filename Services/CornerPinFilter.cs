@@ -14,7 +14,7 @@ internal static class CornerPinFilter
         Func<double,IReadOnlyList<MaskVertex>,IReadOnlyList<MaskVertex>>? mapToCanvas=null,
         IEnumerable<double>? additionalSourceTimes=null)
     {
-        if(mask.Shape!=ClipMaskShape.Polygon || mask.PolygonVertices?.Count!=4 ||
+        if(mask.Shape!=ClipMaskShape.Polygon || mask.RingCount!=1 || mask.PolygonVertices?.Count!=4 ||
             mask.Application==MaskApplication.CornerPin ||
             mask.PolygonKeys is not { Count:>1 })
             throw new InvalidOperationException("Track a four-corner planar polygon first (top-left, top-right, bottom-right, bottom-left).");
