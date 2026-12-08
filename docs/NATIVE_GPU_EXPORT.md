@@ -1,0 +1,64 @@
+# PR 9 — Native GPU export (experimental Windows path)
+
+## What this changes
+
+The existing FFmpeg exporter is still the production default. An explicitly opted-in foreground export may execute the same immutable typed video plan used by the native HLSL viewer, without downloading decoded or composited video frames to system memory:
+
+1. Original-media D3D11VA decoders and the HLSL compositor execute each exact rational timeline frame in order at **delivery resolution** (not the 960x540 preview).
+2. A D3D11 video processor converts the keyed BGRA8 texture to limited-range Rec.709 NV12 on the **same D3D11 device**. The compositor fences the conversion before recycling its output key. Encoder-owned NV12 textures remain independent of the three viewer-compatible output slots.
+3. The pinned FFmpeg 9 shared runtime feeds D3D11 hardware frames directly to **NVIDIA NVENC** (H.264 or HEVC). Lookahead and B-frames are disabled; the encoder surface count is bounded. The native MP4 muxer writes a temporary video-only file. Every frame index is submitted exactly once; busy frames are retried, not dropped. Packet timestamps are rescaled from the exact rational timebase.
+4. The existing FFmpeg audio-only graph mixes the same prepared VST3 clips, track buses, automation and master effects as production export, encodes AAC and stream-copies the native video into a second temporary MP4 with faststart. It never re-encodes native video.
+5. An independent FFprobe check requires the requested codec, one video stream, expected audio presence, dimensions, YUV420p, exact rational rate/count, duration/start and limited-range Rec.709 metadata. Up to 32 decoded delivery frames at actual output resolution are compared with the production FFmpeg graph, covering the beginning, middle, end, edit boundaries, fade midpoints and clip keyframes. Plans exceeding this budget fall back before encoding. Reference frames are staged in an automatically deleted scratch file; only two full-resolution pixel buffers are retained. Only after both gates pass is the destination replaced.
+
+If a capability, render, encoder, mux, metadata or sampled parity check fails, delete temporary files and retry the existing FFmpeg hardware/software policy. Cancellation propagates rather than retrying; it must leave an existing destination intact. The UI reports native D3D11/HLSL separately from CUDA-assisted and CPU compositing.
+
+The export-only native entry points now require additive ABI 2 (strict source timestamps). Existing compositor ABI-7 DLLs still support preview, but older export ABI-1 DLLs cannot enter native export. The editor launches a headless copy of itself using a bounded request/acknowledgement pipe; only paths, exact source timestamps and HLSL uniforms cross the process boundary. Open, frame, finish and disposal are supervised, with 45-second operation deadlines and process termination on cancellation or timeout. No default build dependency, workflow or CI change.
+
+## Scope and known limitations
+
+- Windows, rebuilt optional native GPU DLL and its pinned FFmpeg shared runtime; same-device NVENC support required. AMD/Intel and incompatible multi-adapter configurations use the existing exporter (which may still use hardware encoding). This is **not** a claim of cross-vendor zero-copy encoding.
+- Foreground Automatic / Hardware only MP4, H.264 or HEVC, 8-bit Rec.709 SDR, frame-aligned standard frame rates, even 16:9 output up to 3840x2160. Source video must be unrotated, original-media, SDR, at sequence cadence. All video edits, source in-points and durations must be frame-aligned. Every requested source frame must have a real PTS matching its rational request within stream timebase quantization (capped at 2 ms); missing, early/late, ambiguous-stream or mismatched-origin frames reject native export. Non-square pixels and non-8-bit frames reject the path. Windows read-sharing leases prevent source edits/replacement during native encoding, audio mux and validation.
+- Existing native plan limits and unsupported effects still apply. Nested, proxy, remapped, high-bit-depth/HDR, incompatible effects and other professional deliveries retain FFmpeg. Manual/Software only encoding choices, background jobs, two-pass and subtitle delivery are untouched.
+- Native encoding avoids CPU video frame transfers in its main loop; audio, encoded packets, metadata and **bounded decoded parity samples** still use CPU memory. No performance numbers have been measured.
+- A passing runtime gate samples the whole delivery and important edit points, **not** every frame, preview/display, chroma precision, full A/V sync or codec quality certification. The reference pass must traverse the full software video graph to reach the final sample, so it can dominate export time; no speedup is promised. A hung or crashing driver is isolated in the worker, which is killed and joined before fallback or staging cleanup. Do not enable by default before the hardware acceptance matrix passes.
+
+## Local validation
+
+On Windows 10/11 with Visual Studio C++ workload, optional native SDK and NVIDIA GPU:
+
+```powershell
+dotnet build CrypticVideo.csproj -c Debug -p:BuildNativeGpuDecoder=true
+dotnet run -c Debug --project tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj
+```
+
+Headless checks cover eligibility, fractional-frame edit fallback, exact 59.94 frame counts, whole-delivery sample coverage and budget rejection, shared input numbering, audio timing and malformed metadata, and worker protocol serialization and malformed-handshake termination. These do not execute native GPU code.
+
+To opt in for the app session, set:
+
+```powershell
+$env:CRYPTICVIDEO_EXPERIMENTAL_NATIVE_GPU_EXPORT = "1"
+dotnet run --project CrypticVideo.csproj -c Debug --no-build
+```
+
+Unset the variable to return to the unchanged production default. Choose Automatic or Hardware only for an eligible MP4. A successful native export reports **native D3D11/HLSL GPU compositing (NV12/NVENC)**. A successful ordinary export after rejection is a fallback, not evidence that native worked.
+
+The strict opt-in hardware smoke mode accepts a moving 1080p30 H.264 Rec.709 SDR clip with audio (at least three seconds). Make the optional gpu-native folder available beside the test executable and configure CRYPTICVIDEO_FFMPEG_DIR to the app's FFmpeg executable folder if needed. For example, generate a fixture with:
+
+```powershell
+ffmpeg -f lavfi -i "testsrc2=size=1920x1080:rate=30" -f lavfi -i "sine=frequency=997:sample_rate=48000" -t 4 -c:v libx264 -pix_fmt yuv420p -color_range tv -colorspace bt709 -color_primaries bt709 -color_trc bt709 -c:a aac native-fixture.mp4
+dotnet run -c Debug --project tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj -- --native-export-smoke native-fixture.mp4
+```
+
+The smoke requires actual native H.264 and HEVC success (fallback fails the test), tests software-only bypass, and cancels a real native session against an existing destination sentinel. It checks temporary MP4 cleanup. Neither the native build nor hardware smoke has been run in the implementation environment.
+
+### Before enabling by default
+
+- Test 1080p and 4K at 23.976, 25, 29.97, 30, 50, 59.94 and 60 fps, including cuts, source-in offsets, frame-aligned last frames, gaps, multi-layer opacity, titles, transforms, masks, transitions and supported keyframes. Compare decoded full-resolution frames at start, middle, end and every edit boundary to the authoritative FFmpeg path, and compare to preview.
+- Test known Rec.709 limited-range colour bars, gradients, chroma patterns and shadow/highlight ramps. Check both codecs and low/high bitrate. Measure A/V sync and audio waveform against FFmpeg for linked and unlinked tracks, mute/solo and VST3.
+- Test missing/older DLLs, unsupported NVIDIA encoders, Intel/AMD systems, hybrid adapters, device loss, busy texture pool, canceled mux/validation and destination overwrite failures; ensure no partial file, leaked resource leases or fallback after cancellation.
+- Confirm HDR PQ/HLG, 10-bit SDR, non-native effects, nested clips, explicit software/manual choices and professional masters all retain the previous backend.
+- Benchmark identical 4K60 two/four-source timelines with the opt-in off/on: wall time including mux/validation, CPU load, GPU copy/decode/3D/encode engines, VRAM peak, and no per-frame CPU video readbacks. Repeat long exports and repeated cancellation; do not report a speedup until measured.
+
+## Implementation boundaries
+
+`NativeGpuExportService` owns eligibility, source leases, staging, audio stream-copy mux and independent validation. `NativeExportWorker` owns the isolated encoder lifetime and bounded frame protocol. `GpuCompositePlan.EvaluateExport` evaluates integer frame boundaries separately from interactive preview. `NativeGpuCompositor` owns the optional managed ABI. `GpuExportEncoder.h` owns D3D11 video processor and pinned FFmpeg encoding/mux resources. `TimelineRenderService` remains the sole export coordinator, retaining its existing candidate list, VST3 preparation, resource admission and FFmpeg fallback.

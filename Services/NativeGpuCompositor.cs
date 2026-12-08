@@ -52,14 +52,19 @@ internal sealed class NativeGpuCompositor : IDisposable
     }
 
     public static NativeGpuCompositor Open(GpuCompositePlan plan, int width,
-        int height)
+        int height) => OpenPaths(plan.SourcePaths, width, height);
+
+    // The isolated export worker receives only source paths and evaluated
+    // frame uniforms, not a live project or serialized render graph.
+    internal static NativeGpuCompositor OpenPaths(IReadOnlyList<string> paths,
+        int width, int height)
     {
         if (!NativeGpuDecoder.IsInstalled)
             throw new NotSupportedException(
                 "The optional native FFmpeg 9 D3D11VA library is not installed. " +
                 "Build with -p:BuildNativeGpuDecoder=true on Windows.");
-        if (plan.Layers.Count is < 1 or > GpuCompositePlan.MaximumStages)
-            throw new ArgumentOutOfRangeException(nameof(plan));
+        if (paths.Count is < 1 or > GpuCompositePlan.MaximumStages)
+            throw new ArgumentOutOfRangeException(nameof(paths));
         if (!OperatingSystem.IsWindows() || width < 2 || height < 2 ||
             width > HighFidelityPreviewPolicy.MaximumWidth ||
             height > HighFidelityPreviewPolicy.MaximumHeight || (width & 1) != 0 ||
@@ -75,11 +80,11 @@ internal sealed class NativeGpuCompositor : IDisposable
 
         // Explicit UTF-16 argv array. The native API copies no pointer after
         // return; allocate/unwind every string even when an opener fails.
-        var strings = new List<IntPtr>(plan.SourcePaths.Count);
+        var strings = new List<IntPtr>(paths.Count);
         IntPtr pointerArray = IntPtr.Zero;
         try
         {
-            foreach (var path in plan.SourcePaths)
+            foreach (var path in paths)
                 strings.Add(Marshal.StringToHGlobalUni(path));
             pointerArray = Marshal.AllocHGlobal(IntPtr.Size * strings.Count);
             Marshal.Copy(strings.ToArray(), 0, pointerArray, strings.Count);
@@ -166,6 +171,30 @@ internal sealed class NativeGpuCompositor : IDisposable
         return pixels;
     }
 
+    // Additive export binding. Older ABI-7 preview DLLs stay usable and
+    // simply cannot enter the opt-in native export path.
+    internal void BeginExport(string path, bool hevc, int rateNumerator,
+        int rateDenominator, int bitrateKbps)
+    {
+        if (_handle == IntPtr.Zero)
+            throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        _api.BeginExport(_handle, path, hevc, rateNumerator, rateDenominator, bitrateKbps);
+    }
+
+    internal void EncodeExportFrame(int slot, long index)
+    {
+        if (_handle == IntPtr.Zero)
+            throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        _api.EncodeExportFrame(_handle, slot, index);
+    }
+
+    internal void FinishExport(long count)
+    {
+        if (_handle == IntPtr.Zero)
+            throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        _api.FinishExport(_handle, count);
+    }
+
     public IntPtr SharedHandle(int slot)
     {
         if (_handle == IntPtr.Zero)
@@ -231,6 +260,17 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly ErrorDelegate _error;
         private readonly CloseDelegate _close;
         private readonly CloseDelegate? _closeUnpooled;
+        private readonly ExportOpenDelegate? _exportOpen;
+        private readonly ExportFrameDelegate? _exportFrame;
+        private readonly ExportFinishDelegate? _exportFinish;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
+        private delegate int ExportOpenDelegate(IntPtr handle,
+            [MarshalAs(UnmanagedType.LPWStr)] string path, int hevc,
+            int rateNumerator, int rateDenominator, int bitrateKbps);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int ExportFrameDelegate(IntPtr handle, int slot, long index);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int ExportFinishDelegate(IntPtr handle, long count);
         private readonly MetricsDelegate? _metrics;
         private readonly InputWaitDelegate? _inputWait;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -298,6 +338,16 @@ internal sealed class NativeGpuCompositor : IDisposable
             _count = Get<CountDelegate>("cv_composite_surface_count");
             _error = Get<ErrorDelegate>("cv_composite_error");
             _close = Get<CloseDelegate>("cv_composite_close");
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_export_abi", out var exportAbi) &&
+                Marshal.GetDelegateForFunctionPointer<AbiDelegate>(exportAbi)() == 2 &&
+                NativeLibrary.TryGetExport(dll, "cv_composite_export_open", out var exportOpen) &&
+                NativeLibrary.TryGetExport(dll, "cv_composite_export_frame", out var exportFrame) &&
+                NativeLibrary.TryGetExport(dll, "cv_composite_export_finish", out var exportFinish))
+            {
+                _exportOpen = Marshal.GetDelegateForFunctionPointer<ExportOpenDelegate>(exportOpen);
+                _exportFrame = Marshal.GetDelegateForFunctionPointer<ExportFrameDelegate>(exportFrame);
+                _exportFinish = Marshal.GetDelegateForFunctionPointer<ExportFinishDelegate>(exportFinish);
+            }
             if (NativeLibrary.TryGetExport(dll, "cv_composite_close_unpooled", out var unpooled))
                 _closeUnpooled = Marshal.GetDelegateForFunctionPointer<CloseDelegate>(unpooled);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_metrics", out var metrics))
@@ -364,6 +414,27 @@ internal sealed class NativeGpuCompositor : IDisposable
                 $" · lifetime hits/misses {stats.Hits}/{stats.Misses}" +
                 $" · returns/evictions {stats.Returns}/{stats.Evictions}";
         }
+        public void BeginExport(IntPtr handle, string path, bool hevc,
+            int numerator, int denominator, int bitrate)
+        {
+            if (_exportOpen is null)
+                throw new NotSupportedException("Native export ABI unavailable; rebuild the optional GPU DLL.");
+            if (_exportOpen(handle, path, hevc ? 1 : 0, numerator, denominator, bitrate) != 0)
+                throw new InvalidOperationException("Native GPU encoder open failed: " + Error(handle));
+        }
+
+        public void EncodeExportFrame(IntPtr handle, int slot, long index)
+        {
+            if (_exportFrame is null || _exportFrame(handle, slot, index) != 0)
+                throw new InvalidOperationException("Native GPU encoder frame failed: " + Error(handle));
+        }
+
+        public void FinishExport(IntPtr handle, long count)
+        {
+            if (_exportFinish is null || _exportFinish(handle, count) != 0)
+                throw new InvalidOperationException("Native GPU encoder finish failed: " + Error(handle));
+        }
+
         public uint Abi() => _abi();
         public int Open(IntPtr paths, int count, int width, int height,
             out IntPtr handle)

@@ -4,10 +4,33 @@ using System.Text.Json;
 using CrypticVideo.Models;
 using CrypticVideo.Services;
 
+if (NativeExportWorker.IsMode(args))
+{
+    Environment.ExitCode = NativeExportWorker.Run();
+    return;
+}
+
 // Dispatch isolated stress workers before running the ordinary regression suite.
 if (ReliabilityStress.IsMode(args))
 {
     Environment.ExitCode = await ReliabilityStress.RunAsync(args);
+    return;
+}
+
+if (args.Length > 0 && args[0] == "--native-export-smoke")
+{
+    try
+    {
+        if (args.Length != 2)
+            throw new ArgumentException("Usage: --native-export-smoke <1080p30-SDR-with-audio.mp4>");
+        await CrypticVideo.Tests.NativeExportSmoke.RunAsync(args[1]);
+        Console.WriteLine("PASS native GPU export hardware acceptance");
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine("FAIL native GPU export hardware acceptance: " + ex);
+        Environment.ExitCode = 1;
+    }
     return;
 }
 
@@ -40,6 +63,145 @@ void Expect(bool condition, string message)
 void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
+
+Check("native GPU export admission preserves software, HDR, professional and fractional-frame delivery", () =>
+{
+    var rate = SequenceFrameRate.Fps59_94;
+    var clip = new RenderClip("fixture", "fixture.mp4", 0, 0,
+        SequenceTimecode.SecondsAt(120, rate), 0,
+        new ClipEffects(), false, false, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0,
+        ColourInfo: new MediaColourInfo());
+    var sequence = new RenderSequence(new[] { clip }, clip.Duration,
+        SequenceSettings.Default with { FrameRate = rate });
+    var settings = new ExportSettings("fixture.mp4", "auto", 1920, 1080,
+        8000, Mode: ExportEncoderMode.Automatic);
+    bool Eligible(ExportSettings candidate) =>
+        NativeGpuExportService.SupportsSettings(sequence, candidate, background: false);
+    Expect(Eligible(settings), "compatible SDR export rejected");
+    Expect(Eligible(settings with { Codec = ExportVideoCodec.Hevc }), "HEVC rejected");
+    Expect(!Eligible(settings with { Mode = ExportEncoderMode.SoftwareOnly }), "software overridden");
+    Expect(!Eligible(settings with { Mode = ExportEncoderMode.Manual }), "manual encoder overridden");
+    Expect(!Eligible(settings with { TwoPass = true }), "two-pass overridden");
+    Expect(!Eligible(settings with { OutputColour = VideoColourSpace.Rec2020Pq }), "HDR quantized");
+    Expect(!Eligible(settings with { Format = ProfessionalExportFormat.MovProRes }), "master overridden");
+    Expect(!Eligible(settings with { Width = 1080, Height = 1920 }), "portrait distorted");
+    Expect(!NativeGpuExportService.SupportsSettings(sequence, settings, background: true),
+        "background export unexpectedly opted in");
+    Expect(!NativeGpuExportService.SupportsSettings(sequence with {
+        DurationSeconds = sequence.DurationSeconds + .003 }, settings, false),
+        "partial frame silently rounded");
+    Expect(!NativeGpuExportService.SupportsSettings(sequence with {
+        Clips = new[] { clip with { ColourInfo = new MediaColourInfo(BitDepth: 10) } }
+    }, settings, false), "10-bit source quantized");
+    Expect(NativeGpuExportService.FrameCount(sequence) == 120, "rational frame count wrong");
+    Expect(NativeGpuExportService.ParityFrames(sequence).SequenceEqual(
+        new long[] { 0, 1, 30, 60, 89, 118, 119 }),
+        "native parity samples do not cover the complete timeline");
+    Expect(NativeGpuExportService.ParityFrames(sequence with {
+        DurationSeconds = SequenceTimecode.SecondsAt(1, rate),
+        Clips = new[] { clip with { Duration = SequenceTimecode.SecondsAt(1, rate) } }
+    }).SequenceEqual(new long[] { 0 }), "one-frame sample duplicated");
+    foreach (var bad in new[] {
+        clip with { Start = .003 },
+        clip with { SourceIn = .003 },
+        clip with { Duration = clip.Duration - .003 },
+        clip with { VideoFadeIn = .25 },
+        clip with { SoftwareEffectStack = Array.Empty<StackEffect>() },
+        clip with { SoftwareEffectTimeOffset = .25 } })
+        Expect(!NativeGpuExportService.SupportsSettings(
+            sequence with { Clips = new[] { bad } }, settings, false),
+            "unsupported timing or software override was accepted");
+    var late = clip with {
+        Start = SequenceTimecode.SecondsAt(300, rate),
+        Duration = SequenceTimecode.SecondsAt(60, rate),
+        Keyframes = new[] { new ClipKeyframe(ClipKeyframeProperty.Zoom,
+            SequenceTimecode.SecondsAt(20, rate), 1.2) }
+    };
+    var lateScene = sequence with {
+        DurationSeconds = SequenceTimecode.SecondsAt(400, rate),
+        Clips = new[] { clip, late }
+    };
+    var lateSamples = NativeGpuExportService.ParityFrames(lateScene);
+    Expect(new long[] { 299, 300, 301, 319, 320, 321, 359, 360, 361, 399 }
+        .All(lateSamples.Contains), "late cuts/keyframes/final frame were not validated");
+    try
+    {
+        NativeGpuExportService.ParityFrames(lateScene with {
+            Clips = Enumerable.Range(0, 12).Select(i => clip with {
+                Start = SequenceTimecode.SecondsAt(i * 30, rate),
+                Duration = SequenceTimecode.SecondsAt(10, rate)
+            }).ToArray()
+        });
+        throw new InvalidOperationException("Over-budget parity plan was accepted.");
+    }
+    catch (NotSupportedException) { }
+    var inputs = new ProcessStartInfo();
+    Expect(TimelineRenderService.AppendExportInputs(inputs, sequence) == 1 &&
+        inputs.ArgumentList.Contains("fixture.mp4"), "production input numbering changed");
+});
+
+Check("native delivery validator fails closed on wrong timing, colour, streams or frame count", () =>
+{
+    var rate = SequenceFrameRate.Fps29_97;
+    var settings = new ExportSettings("fixture.mp4", "auto", 1920, 1080, 8000,
+        Mode: ExportEncoderMode.Automatic);
+    const string valid = """
+        {"streams":[{"codec_type":"video","codec_name":"h264","width":1920,"height":1080,
+        "pix_fmt":"yuv420p","avg_frame_rate":"30000/1001","nb_frames":"300","start_time":"0.000000",
+        "duration":"10.010000","color_range":"tv","color_space":"bt709","color_transfer":"bt709",
+        "color_primaries":"bt709"},{"codec_type":"audio","codec_name":"aac","sample_rate":"48000","channels":2,"start_time":"0.000000","duration":"10.010000"}]}
+        """;
+    NativeGpuExportService.ValidateMetadata(valid, settings, rate, 300, true);
+    void Reject(string bad, bool audio = true)
+    {
+        try { NativeGpuExportService.ValidateMetadata(bad, settings, rate, 300, audio); }
+        catch (InvalidOperationException) { return; }
+        throw new InvalidOperationException("Invalid native delivery metadata was accepted.");
+    }
+    Reject(valid.Replace("\"300\"", "\"299\""));
+    Reject(valid.Replace("30000/1001", "30/1"));
+    Reject(valid.Replace("10.010000", "10.000000"));
+    Reject(valid.Replace("yuv420p", "yuv420p10le"));
+    Reject(valid.Replace("bt709", "bt2020"));
+    Reject(valid.Replace("\"tv\"", "\"pc\""));
+    Reject(valid.Replace("\"48000\"", "\"44100\""));
+    Reject(valid.Replace("\"channels\":2,\"start_time\":\"0.000000\"", "\"channels\":2,\"start_time\":\"0.200000\""));
+    Reject(valid.Replace("\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"10.010000\"", "\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"11.010000\""));
+    Reject(valid, audio: false);
+});
+
+Check("isolated native worker protocol is bounded, preserves uniforms and rejects bad handshakes", () =>
+{
+    var times = new[] { -1d, 1.25d };
+    var uniforms = new[] {
+        new GpuLayerConstants { Transform = new System.Numerics.Vector4(1, 2, 3, 4) },
+        new GpuLayerConstants { Operation = new System.Numerics.Vector4(5, 6, 7, 8) }
+    };
+    var packet = NativeExportWorker.Frame(times, uniforms);
+    Expect(packet.Length == 2 * (sizeof(double) + 352), "worker frame protocol size changed");
+    var decodedTimes = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, double>(
+        packet.AsSpan(0, 2 * sizeof(double)));
+    var decodedLayers = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, GpuLayerConstants>(
+        packet.AsSpan(2 * sizeof(double)));
+    Expect(decodedTimes[0] == -1 && decodedTimes[1] == 1.25 &&
+        decodedLayers[0].Transform.W == 4 && decodedLayers[1].Operation.X == 5,
+        "worker frame serialization changed");
+    var info = NativeExportWorker.CreateStartInfo();
+    Expect(info.RedirectStandardInput && info.RedirectStandardOutput &&
+        info.RedirectStandardError && info.ArgumentList.Last() == NativeExportWorker.Argument,
+        "worker not launched with isolated redirected handles");
+    using var child = Process.Start(info) ?? throw new InvalidOperationException("Worker could not start.");
+    try
+    {
+        child.StandardInput.BaseStream.Write(new byte[] { 0, 0, 0, 0 });
+        child.StandardInput.Close();
+        if (!child.WaitForExit(10000))
+            throw new TimeoutException("Malformed native worker handshake hung.");
+        Expect(child.ExitCode != 0, "worker accepted an invalid handshake");
+    }
+    finally { if (!child.HasExited) child.Kill(entireProcessTree: true); }
+});
 
 Check("global resource admission prioritises visible work, cancels waiters and returns leases", () =>
 {
@@ -2682,6 +2844,50 @@ Check("content fingerprints catch same-size same-timestamp media replacements", 
             "source audit accepted externally rewritten media");
     }
     finally { File.Delete(source); }
+});
+
+Check("native export frame-index evaluation snaps fractional roundoff at edit boundaries", () =>
+{
+    var file = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".mp4");
+    File.WriteAllBytes(file, new byte[] { 1, 2, 3, 4 });
+    try
+    {
+        var rate = SequenceFrameRate.Fps59_94;
+        var clip = new RenderClip("source", file, 0,
+            SequenceTimecode.SecondsAt(10, rate) + 1e-9,
+            SequenceTimecode.SecondsAt(5, rate) + 1e-9,
+            SequenceTimecode.SecondsAt(30, rate) + 1e-9,
+            new ClipEffects(), false, false, "", Array.Empty<ClipKeyframe>(),
+            VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+        var sequence = new RenderSequence(new[] { clip },
+            SequenceTimecode.SecondsAt(30, rate),
+            SequenceSettings.Default with { FrameRate = rate });
+        var plan = GpuCompositePlan.Build(sequence, new[] { new MediaAsset {
+            FilePath = file, Width = 1920, Height = 1080, HasVideo = true,
+            DurationSeconds = 5, FramesPerSecond = rate.Value
+        } });
+        Expect(plan.EvaluateExport(9, rate).Times[0] < 0, "early activation");
+        Near(plan.EvaluateExport(10, rate).Times[0],
+            SequenceTimecode.SecondsAt(30, rate), "first source frame");
+        Near(plan.EvaluateExport(14, rate).Times[0],
+            SequenceTimecode.SecondsAt(34, rate), "last source frame");
+        Expect(plan.EvaluateExport(15, rate).Times[0] < 0, "end boundary leaked a frame");
+
+        if (OperatingSystem.IsWindows())
+        {
+            using (new NativeGpuExportService.SourceReadLease(sequence, CancellationToken.None))
+            {
+                try
+                {
+                    using var writer = File.Open(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                    throw new InvalidOperationException("Source mutation was allowed during export.");
+                }
+                catch (IOException) { }
+            }
+            using var released = File.Open(file, FileMode.Open, FileAccess.Write);
+        }
+    }
+    finally { File.Delete(file); }
 });
 
 Check("GPU live plan changes transform/keyframe uniforms without replacing image source", () =>

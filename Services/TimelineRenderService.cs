@@ -85,7 +85,10 @@ internal sealed record ExportSettings(
     string? CaptionSidecarText = null);
 
 internal sealed record ExportResult(string Encoder, bool UsedGpu, bool FellBack,
-    bool CompatibilityCodec, bool UsedGpuCompositing = false);
+    bool CompatibilityCodec, bool UsedGpuCompositing = false)
+{
+    public bool UsedNativeGpuCompositing { get; init; }
+}
 
 internal sealed record RenderProgress(double Fraction, string Detail);
 
@@ -846,6 +849,27 @@ internal static class TimelineRenderService
             settings.SubtitleSrtText is not null)
             return await ProfessionalRenderService.RenderAsync(
                 sequence, settings, progress, token, background);
+        // Try the optional native video backend independently of the CLI
+        // encoder list. A rejected/failed native session cannot overwrite
+        // the existing delivery and retries the unchanged encoder pipeline.
+        var nativeFellBack = false;
+        if (NativeGpuExportService.ShouldTry(sequence, settings, background))
+        {
+            try
+            {
+                return await NativeGpuExportService.RenderAsync(
+                    sequence, settings, progress, token);
+            }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) when (!token.IsCancellationRequested)
+            {
+                nativeFellBack = true;
+                progress?.Report(new RenderProgress(0,
+                    "Native GPU export unavailable (" + ex.Message +
+                    "). Retrying the established FFmpeg exporter…"));
+            }
+        }
+        token.ThrowIfCancellationRequested();
         var available = await DetectEncodersAsync(token);
         var candidates = ExportProfiles.Candidates(settings, available);
         if (candidates.Count == 0)
@@ -925,7 +949,7 @@ internal static class TimelineRenderService
                         background: background);
                 return new ExportResult(candidate.Name,
                     ExportProfiles.IsGpu(candidate.Name),
-                    index != 0 || compositorFellBack,
+                    nativeFellBack || index != 0 || compositorFellBack,
                     ExportProfiles.IsCompatibilityFallback(candidate.Name),
                     compositedOnCuda);
             }
@@ -990,26 +1014,7 @@ internal static class TimelineRenderService
                     info.ArgumentList.Add(arg);
             }
 
-            // Each clip is its own input. Pre-input seek/limit prevents reading
-            // the full source for a trim late in a long recording.
-            foreach (var clip in TimelineNestedGraph.LeafInputs(sequence))
-            {
-                if (clip.IsStillImage)
-                {
-                    foreach (var arg in new[] { "-loop", "1", "-framerate",
-                        sequence.FrameRate.Ffmpeg,
-                        "-t", Number(clip.Duration), "-i", clip.SourcePath })
-                        info.ArgumentList.Add(arg);
-                }
-                else
-                {
-                    var (seek, span) = TimeRemapFilterBuilder.InputSpan(
-                        clip, sequence.FramesPerSecond);
-                    foreach (var arg in new[] { "-ss", Number(seek),
-                        "-t", Number(span), "-i", clip.SourcePath })
-                        info.ArgumentList.Add(arg);
-                }
-            }
+            AppendExportInputs(info, sequence);
 
             foreach (var arg in new[] {
                 "-/filter_complex", filterScript,
@@ -1120,6 +1125,33 @@ internal static class TimelineRenderService
         }
     }
 
+
+    internal static int AppendExportInputs(ProcessStartInfo info, RenderSequence sequence)
+    {
+        // Each clip is its own input. Pre-input seek/limit prevents reading
+        // the full source for a trim late in a long recording.
+        var inputs = TimelineNestedGraph.LeafInputs(sequence);
+        foreach (var clip in inputs)
+        {
+            if (clip.IsStillImage)
+            {
+                foreach (var arg in new[] { "-loop", "1", "-framerate",
+                    sequence.FrameRate.Ffmpeg,
+                    "-t", Number(clip.Duration), "-i", clip.SourcePath })
+                    info.ArgumentList.Add(arg);
+            }
+            else
+            {
+                var (seek, span) = TimeRemapFilterBuilder.InputSpan(
+                    clip, sequence.FramesPerSecond);
+                foreach (var arg in new[] { "-ss", Number(seek),
+                    "-t", Number(span), "-i", clip.SourcePath })
+                    info.ArgumentList.Add(arg);
+            }
+        }
+
+        return inputs.Count;
+    }
 
     private static async Task ReadProgressAsync(StreamReader stdout,
         double duration, IProgress<RenderProgress>? progress, CancellationToken token)
