@@ -127,6 +127,38 @@ internal static class Vst3StreamingSmoke
             catch (InvalidOperationException) { failed = true; }
             if (!failed || failureTimeout.IsCancellationRequested)
                 throw new InvalidOperationException("Parallel route fault was swallowed or stalled.");
+
+            // A downstream process that exits without consuming stdin must
+            // release a producer whose token was captured before the filter.
+            // The local feed token alone cannot release that producer.
+            using var external = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            using var graph = CancellationTokenSource.CreateLinkedTokenSource(external.Token);
+            using var filter = CancellationTokenSource.CreateLinkedTokenSource(graph.Token);
+            var entered = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var exited = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            async IAsyncEnumerable<byte[]> Blocked()
+            {
+                entered.TrySetResult(true);
+                try { await Task.Delay(Timeout.InfiniteTimeSpan, graph.Token); }
+                finally { exited.TrySetResult(true); }
+                yield break;
+            }
+            var info = new System.Diagnostics.ProcessStartInfo(FfmpegMediaService.FindTool("ffmpeg"))
+            {
+                RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true
+            };
+            info.ArgumentList.Add("-version");
+            failed = false;
+            try
+            {
+                await foreach (var _ in Vst3RealtimePreview.RunFilter(Blocked(), info, rate,
+                    filter, graph.Token, graph)) { }
+            }
+            catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException or OperationCanceledException)
+            { failed = true; }
+            if (!failed || !entered.Task.IsCompletedSuccessfully || !exited.Task.IsCompletedSuccessfully ||
+                !graph.IsCancellationRequested || external.IsCancellationRequested)
+                throw new InvalidOperationException("Downstream failure did not cancel captured upstream token before teardown.");
         }
         finally { File.Delete(path); }
     }

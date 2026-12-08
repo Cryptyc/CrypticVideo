@@ -128,9 +128,8 @@ internal static partial class Vst3RealtimePreview
     private static async IAsyncEnumerable<byte[]> RouteStreams(RenderSequence sequence,
         List<(int Index, AudioTrackSettings Strip, IAsyncEnumerable<byte[]> Source)> tracks,
         double clock, long frames, Func<string, SessionFactory> forStage,
-        [EnumeratorCancellation] CancellationToken token, StreamBusMeters? meters)
+        [EnumeratorCancellation] CancellationToken token, CancellationTokenSource cancel, StreamBusMeters? meters)
     {
-        using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
         var ct = cancel.Token;
         var bank = sequence.MasterAudio?.Buses ?? new MixerBusBank();
         var order = bank.Ordered() ?? throw new InvalidOperationException("Invalid bus routing.");
@@ -149,7 +148,7 @@ internal static partial class Vst3RealtimePreview
             return Enumerable.Range(0, count).Select(i => fork.Read(i, ct)).ToArray();
         }
         IAsyncEnumerable<byte[]> Apply(IAsyncEnumerable<byte[]> source, string filters) =>
-            filters == "anull" ? source : Filter(source, filters, frames, ct);
+            filters == "anull" ? source : Filter(source, filters, frames, ct, owner: cancel);
         IAsyncEnumerable<byte[]> Gain(IAsyncEnumerable<byte[]> source, double db) =>
             db == 0 ? source : Scale(source, Math.Pow(10, db / 20), ct);
 
@@ -164,6 +163,7 @@ internal static partial class Vst3RealtimePreview
             .Select(t => t.Index).DefaultIfEmpty(-1).Min();
         var detector = target >= 0 && HasPost(target)
             ? AudioRoutingGraph.Detector(sequence, target, strips.Keys) : -1;
+        var completed = false;
         try
         {
             foreach (var track in tracks)
@@ -194,7 +194,7 @@ internal static partial class Vst3RealtimePreview
                     "[bb]pan=stereo|c0=c2|c1=c3[detector];[target][detector]" +
                     AudioMixerFilterBuilder.DuckingFilter(strips[target]) + "[aout]";
                 post[target] = Filter(Pair(post[target], detectorInput, frames, ct, cancel),
-                    graph, frames, ct, complex: true, inputChannels: 4);
+                    graph, frames, ct, complex: true, inputChannels: 4, owner: cancel);
             }
             foreach (var (index, source) in post)
             {
@@ -222,10 +222,11 @@ internal static partial class Vst3RealtimePreview
                 destinations[bus.OutputBusId].Add(input);
             }
             await foreach (var block in Mix(destinations["Master"], frames, ct, cancel)) yield return block;
+            completed = true;
         }
         finally
         {
-            cancel.Cancel();
+            if (!completed) cancel.Cancel();
             for (int i = forks.Count - 1; i >= 0; i--)
                 try { await forks[i].DisposeAsync(); }
                 catch (Exception ex) { DiagnosticsLog.LogIgnored("Audio routing fork cleanup", ex); }

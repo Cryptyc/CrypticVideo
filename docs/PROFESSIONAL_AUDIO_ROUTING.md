@@ -25,3 +25,9 @@ Static .cvmix files retain routing, bus definitions and speaker assignment but e
 Run PlaybackEffectsChecks on .NET 10 and the optional audio/VST3 integration modes on Windows. Regression assertions cover topology, send taps, speaker routing, isolated bus/track stem taps, plug-in discovery, mixer presets, managed sample summation and meter reset. Actual Windows compilation, vendor plug-in behavior, large routing graphs and output-device testing require acceptance testing. 
 
 Standalone FFmpeg 7.1.5 equivalent-filter verification: six checks passed for multi-send sum, discrete front/center/rear/LFE routing, and stereo/5.1 PCM WAV metadata. Each emitted exactly 48,001 frames; ffprobe confirmed both WAV files were 48 kHz/24-bit. This is not a compiled C# application test. Opt-in VST3 synthetic-delay and stem integration checks were added but not executed here.
+
+## P1 follow-up: compatibility and graph lifetime
+
+For legacy track VST3 chains, native inserts remain after gain/pan unless that track has an enabled pre-fader send. Such a send explicitly requires the native inserts before gain/pan; unrelated custom buses, post sends and speaker metadata never change a track's insert placement. Both streaming and offline preparation use the same per-track policy. Speculative handoff rejection or missed priming triggers a primary playback restart at the current presented playhead rather than pausing the transport. Primary failures still report normally.
+
+VST3 intermediate audio now uses shared RIFF/RF64 float PCM headers and 64-bit sample counts; both editor and worker verify exact length. Rebuild the optional isolated worker for RF64 support. All decoder/filter/native chains in a producer share a cancellation lifetime; downstream failure cancels captured upstream tokens before awaiting feeder cleanup. Added regression checks for the policy, RF64 sizes and blocked upstream teardown. The compiled checks remain unexecuted in the review environment.

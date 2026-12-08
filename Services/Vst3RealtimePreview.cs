@@ -102,9 +102,10 @@ internal static partial class Vst3RealtimePreview
                 live is null ? null : () => live.Chain(key)));
         if (!CanStream(sequence)) throw new InvalidOperationException("Unsupported streaming VST3 graph.");
         var warmStart = WarmStart(sequence, origin);
-        var source = Build(sequence, warmStart, end, Samples(end) - Samples(warmStart), ForStage, token, meters);
-        await PublishPcm(source, Samples(origin) - Samples(warmStart), Samples(end) - Samples(origin),
-            pcm, primed, wholeLoop, live is not null ? LiveLookaheadSeconds : 2.5, token);
+        using var owner = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var source = Build(sequence, warmStart, end, Samples(end) - Samples(warmStart), ForStage, owner.Token, owner, meters);
+        await PublishOwned(source, Samples(origin) - Samples(warmStart), Samples(end) - Samples(origin),
+            pcm, primed, wholeLoop, live is not null ? LiveLookaheadSeconds : 2.5, owner, token);
     }
 
     // A bounded warm-up supplies preceding programme to stateful effects
@@ -136,10 +137,11 @@ internal static partial class Vst3RealtimePreview
             throw new InvalidOperationException("Unprepared VST3 graph cannot use dry reference playback.");
         var warmStart = warmup ? WarmStart(sequence, origin) : origin;
         var frames = Samples(end) - Samples(warmStart);
+        using var owner = CancellationTokenSource.CreateLinkedTokenSource(token);
         var source = Build(sequence, warmStart, end, frames,
-            _ => (_, _, _) => throw new InvalidOperationException("Unexpected reference plugin."), token, meters);
-        await PublishPcm(source, Samples(origin) - Samples(warmStart), Samples(end) - Samples(origin),
-            pcm, primed, wholeLoop, 2.5, token);
+            _ => (_, _, _) => throw new InvalidOperationException("Unexpected reference plugin."), owner.Token, owner, meters);
+        await PublishOwned(source, Samples(origin) - Samples(warmStart), Samples(end) - Samples(origin),
+            pcm, primed, wholeLoop, 2.5, owner, token);
     }
 
     // Managed faders/EQ/compression operate on a dry float stem. Spectral
@@ -154,12 +156,28 @@ internal static partial class Vst3RealtimePreview
         var strips = stem.AudioTracks.Select(s => s with { NoiseReductionEnabled = false }).ToArray();
         var start = strip.NoiseReductionEnabled ? WarmStart(stem, origin) : origin;
         var frames = Samples(end) - Samples(start);
-        var source = Dry(stem with { AudioTracks = strips }, start, end, token);
+        using var owner = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var source = Dry(stem with { AudioTracks = strips }, start, end, owner.Token);
         if (strip.NoiseReductionEnabled)
             source = Filter(source, AudioMixerFilterBuilder.TrackFilters(new AudioTrackSettings(
-                NoiseReductionEnabled: true, NoiseReductionDb: strip.NoiseReductionDb)), frames, token);
-        await PublishPcm(source, Samples(origin) - Samples(start), Samples(end) - Samples(origin),
-            pcm, primed, false, 2.5, token);
+                NoiseReductionEnabled: true, NoiseReductionDb: strip.NoiseReductionDb)), frames, owner.Token, owner: owner);
+        await PublishOwned(source, Samples(origin) - Samples(start), Samples(end) - Samples(origin),
+            pcm, primed, false, 2.5, owner, token);
+    }
+
+    // Every producer and filter, including nested sequences, uses the same
+    // graph lifetime. A local FFmpeg cancellation must reach an upstream
+    // enumerator even if that enumerator captured its token at construction.
+    private static async Task PublishOwned(IAsyncEnumerable<byte[]> source, long discard,
+        long frames, BufferedWaveProvider pcm, TaskCompletionSource<bool> primed,
+        bool wholeLoop, double lookahead, CancellationTokenSource owner, CancellationToken caller)
+    {
+        try { await PublishPcm(source, discard, frames, pcm, primed, wholeLoop, lookahead, owner.Token); }
+        catch (OperationCanceledException ex) when (!caller.IsCancellationRequested && owner.IsCancellationRequested)
+        {
+            throw new IOException("Audio graph cancelled after an upstream or downstream stage failed.", ex);
+        }
+        finally { owner.Cancel(); }
     }
 
     private static async Task PublishPcm(IAsyncEnumerable<byte[]> source, long discard,
@@ -209,7 +227,7 @@ internal static partial class Vst3RealtimePreview
 
     private static IAsyncEnumerable<byte[]> Build(RenderSequence sequence, double origin,
         double end, long frames, Func<string, SessionFactory> forStage, CancellationToken token,
-        StreamBusMeters? meters = null)
+        CancellationTokenSource owner, StreamBusMeters? meters = null)
     {
         var master = sequence.MasterAudio ?? new MasterAudioSettings();
         var clock = sequence.AudioAutomationStart + origin;
@@ -239,14 +257,14 @@ internal static partial class Vst3RealtimePreview
                     {
                         var isolated = Isolate(audible, new[] { clip }, index, new());
                         var input = NestedEffects(clip)
-                            ? NestedInput(isolated, clip, origin, end, frames, forStage, token)
+                            ? NestedInput(isolated, clip, origin, end, frames, forStage, token, owner)
                             : Dry(isolated, origin, end, token);
                         if (Active(clip.Vst3Effects))
                             input = ClipChain(input, clip, origin, frames,
                                 forStage(Vst3LiveControls.ClipKey(clip)), token);
                         sources.Add(input);
                     }
-                    track = Mix(sources, frames, token);
+                    track = Mix(sources, frames, token, owner);
                 }
                 else
                     track = Dry(Isolate(audible, group.ToArray(), index, new()), origin, end, token);
@@ -255,13 +273,13 @@ internal static partial class Vst3RealtimePreview
                 var filters = routed
                     ? AudioRoutingGraph.ChannelFilter(cleanStrip.Routing?.ChannelMapping ?? MixerChannelMapping.Stereo) + "," + AudioMixerFilterBuilder.TrackInserts(cleanStrip)
                     : AudioMixerFilterBuilder.TrackFilters(cleanStrip, clock);
-                if (filters != "anull") track = Filter(track, filters, frames, token);
+                if (filters != "anull") track = Filter(track, filters, frames, token, owner: owner);
                 if (Active(strip.Vst3Effects) && (!routed || AudioRoutingGraph.NativeBeforeFader(strip)))
                     track = Chain(track, Vst3EffectRules.Active(strip.Vst3Effects), clock, frames, forStage(Vst3LiveControls.TrackKey(index)), token);
                 tracks.Add((index, strip, track));
             }
             if (routed)
-                mixed = RouteStreams(sequence, tracks, clock, frames, forStage, token, meters);
+                mixed = RouteStreams(sequence, tracks, clock, frames, forStage, token, owner, meters);
             else
             {
             // Use the same detector selection and exact FFmpeg sidechain
@@ -274,17 +292,17 @@ internal static partial class Vst3RealtimePreview
             {
                 var targetBus = tracks[target];
                 var detectorBus = tracks[detector];
-                var combined = Filter(Pair(targetBus.Source, detectorBus.Source, frames, token),
-                    DuckGraph(targetBus.Strip), frames, token, complex: true, inputChannels: 4);
+                var combined = Filter(Pair(targetBus.Source, detectorBus.Source, frames, token, owner),
+                    DuckGraph(targetBus.Strip), frames, token, complex: true, inputChannels: 4, owner: owner);
                 var buses = tracks.Where((_, i) => i != target && i != detector)
                     .Select(t => t.Source).Append(combined).ToArray();
-                mixed = Mix(buses, frames, token);
+                mixed = Mix(buses, frames, token, owner);
             }
             else
-                mixed = Mix(tracks.Select(t => t.Source).ToArray(), frames, token);
+                mixed = Mix(tracks.Select(t => t.Source).ToArray(), frames, token, owner);
             }
             var masterFilters = AudioMixerFilterBuilder.MasterFilters(master).TrimEnd(',');
-            if (masterFilters != "anull") mixed = Filter(mixed, masterFilters, frames, token);
+            if (masterFilters != "anull") mixed = Filter(mixed, masterFilters, frames, token, owner: owner);
         }
         return Active(master.Vst3Effects)
             ? Chain(mixed, Vst3EffectRules.Active(master.Vst3Effects), clock, frames, forStage(Vst3LiveControls.MasterKey), token)
@@ -369,7 +387,7 @@ internal static partial class Vst3RealtimePreview
     // on the parent sample clock. No child wet file or entire-sequence buffer.
     private static async IAsyncEnumerable<byte[]> NestedInput(RenderSequence isolated,
         RenderClip clip, double origin, double end, long total, Func<string, SessionFactory> forStage,
-        [EnumeratorCancellation] CancellationToken token)
+        [EnumeratorCancellation] CancellationToken token, CancellationTokenSource owner)
     {
         var first = Math.Clamp(Samples(clip.Start) - Samples(origin), 0, total);
         var last = Math.Clamp(Samples(clip.Start + clip.Duration) - Samples(origin), first, total);
@@ -387,7 +405,7 @@ internal static partial class Vst3RealtimePreview
         if (childFrames <= 0 || Math.Abs(childFrames - (last - first)) > 1)
             throw new InvalidDataException("Nested VST3 sample range is not aligned.");
         var childSource = Build(child, start, stop, childFrames,
-            key => forStage(Vst3LiveControls.NestedPrefix(clip) + key), token);
+            key => forStage(Vst3LiveControls.NestedPrefix(clip) + key), token, owner);
         var parent = visible with
         {
             Start = 0, Duration = (last - first) / (double)Rate,
@@ -400,7 +418,7 @@ internal static partial class Vst3RealtimePreview
             Clips = new[] { parent }, DurationSeconds = parent.Duration,
             AudioAutomationStart = 0
         });
-        var input = Filter(childSource, parentGraph, last - first, token, complex: true);
+        var input = Filter(childSource, parentGraph, last - first, token, complex: true, owner: owner);
         await using var cursor = new Cursor(input, token);
         // Prime the nested worker before the parent begins its leading gap.
         var n = (int)Math.Min(Block, last - first);
@@ -490,6 +508,7 @@ internal static partial class Vst3RealtimePreview
     {
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
         var cursors = sources.Select(s => new Cursor(s, cancel.Token)).ToArray();
+        var completed = false;
         try
         {
             while (frames > 0)
@@ -515,12 +534,15 @@ internal static partial class Vst3RealtimePreview
             }
             await ReadTogether(cursors.Select(c => (Func<CancellationToken, Task<bool>>)(async _ =>
             { await c.CompleteAsync(); return true; })), cancel, owner);
+            completed = true;
         }
         finally
         {
+            if (!completed) owner?.Cancel();
             cancel.Cancel();
             foreach (var cursor in cursors)
-                await cursor.DisposeAsync();
+                try { await cursor.DisposeAsync(); }
+                catch (Exception ex) when (!completed) { DiagnosticsLog.LogIgnored("Audio mixer cursor cleanup", ex); }
         }
     }
 
@@ -573,7 +595,7 @@ internal static partial class Vst3RealtimePreview
 
     private static async IAsyncEnumerable<byte[]> Filter(IAsyncEnumerable<byte[]> source,
         string filters, long frames, [EnumeratorCancellation] CancellationToken token,
-        bool complex = false, int inputChannels = 2)
+        bool complex = false, int inputChannels = 2, CancellationTokenSource? owner = null)
     {
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(token);
         var info = new ProcessStartInfo(FfmpegMediaService.FindTool("ffmpeg"))
@@ -602,22 +624,28 @@ internal static partial class Vst3RealtimePreview
         info.ArgumentList.Add("[vstout]");
         foreach (var arg in new[] { "-f", "f32le", "-acodec", "pcm_f32le", "-ar", "48000",
             "-ac", "2", "pipe:1" }) info.ArgumentList.Add(arg);
+        var completed = false;
         try
         {
             await File.WriteAllTextAsync(script, graph, cancel.Token);
-            await foreach (var block in RunFilter(source, info, frames, cancel, token))
+            await foreach (var block in RunFilter(source, info, frames, cancel, token, owner))
                 yield return block;
+            completed = true;
         }
-        finally { Vst3HostClient.SafeDelete(script); }
+        finally
+        {
+            if (!completed) owner?.Cancel();
+            Vst3HostClient.SafeDelete(script);
+        }
     }
 
     internal static string StageFilterGraph(string filters, string tail, bool complex) =>
         complex ? filters + ";[aout]" + tail + "[vstout]" :
             "[0:a]" + filters + "," + tail + "[vstout]";
 
-    private static async IAsyncEnumerable<byte[]> RunFilter(IAsyncEnumerable<byte[]> source,
+    internal static async IAsyncEnumerable<byte[]> RunFilter(IAsyncEnumerable<byte[]> source,
         ProcessStartInfo info, long frames, CancellationTokenSource cancel,
-        [EnumeratorCancellation] CancellationToken token)
+        [EnumeratorCancellation] CancellationToken token, CancellationTokenSource? owner = null)
     {
         using var child = ChildProcess.Start(info, "VST3 streaming mixer filters", cancel.Token);
         // Drain and feed concurrently: both anonymous pipes are bounded and
@@ -635,11 +663,13 @@ internal static partial class Vst3RealtimePreview
             {
                 // Otherwise apad could conceal a crashed upstream plug-in
                 // by synthesizing silence for the rest of the timeline.
+                owner?.Cancel();
                 ChildProcess.Kill(child.Process);
                 throw;
             }
         }
         var feed = Feed();
+        var completed = false;
         try
         {
             await foreach (var block in ReadPcm(child.Process.StandardOutput.BaseStream, frames, false, cancel.Token, feed))
@@ -647,9 +677,14 @@ internal static partial class Vst3RealtimePreview
             await child.Process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, cancel.Token);
             await feed;
             await child.WaitForSuccessAsync("VST3 streaming filter failed", cancel.Token);
+            completed = true;
         }
         finally
         {
+            // Critical: cancel captured upstream tokens before awaiting the
+            // feeding task. Local cancellation alone cannot interrupt a
+            // fanout's upstream MoveNextAsync or a native chain's pipe read.
+            if (!completed) owner?.Cancel();
             cancel.Cancel();
             ChildProcess.Kill(child.Process);
             try { await feed; }
