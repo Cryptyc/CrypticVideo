@@ -106,6 +106,31 @@ Check("visible work does not consume the non-visible budget and normal jobs cann
         "aged queue leaked");
 });
 
+Check("resource manager dispatches and cancels named jobs without polling waiters", () =>
+{
+    var manager = new GlobalResourceManager(6, 3);
+    manager.ApplyPressure(true, true, true);
+    using var normal = manager.AcquireAsync(GlobalResourceManager.Priority.Normal, 2, 2,
+        CancellationToken.None, "normal").GetAwaiter().GetResult();
+    var low = manager.AcquireAsync(GlobalResourceManager.Priority.Low, 1, 1,
+        CancellationToken.None, "low");
+    var jobs = manager.GetJobs();
+    Expect(jobs.Count == 2 && jobs.Any(j => j.Name == "normal" && j.Active),
+        "job registry missing active job");
+    Expect(manager.GetSnapshot().CpuLimit == 3 && !low.IsCompleted, "pressure not applied");
+    Expect(manager.Cancel(jobs.Single(j => j.Name == "low").Id), "queued cancel failed");
+    try { low.GetAwaiter().GetResult(); throw new Exception("cancel ignored"); }
+    catch (OperationCanceledException) { }
+    Expect(manager.Cancel(jobs.Single(j => j.Name == "normal").Id) &&
+        normal.Token.IsCancellationRequested, "active cancellation not propagated");
+    Expect(manager.GetSnapshot().Active == 1, "cancel released live work too soon");
+    normal.Dispose();
+    manager.ApplyPressure(false, false, false);
+    using var resumed = manager.AcquireAsync(GlobalResourceManager.Priority.Low, 2, 2,
+        CancellationToken.None).GetAwaiter().GetResult();
+    Expect(manager.GetSnapshot().CpuLimit == 6, "capacity did not recover");
+});
+
 Check("scheduled helper launch failure and awaited disposal release admission", () =>
 {
     var manager = new GlobalResourceManager(3, 3);
