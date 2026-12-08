@@ -62,11 +62,11 @@ internal sealed record RenderOutputOperation(
 /// uses the owning sequence's rational FPS and absolute automation origin.</summary>
 internal sealed record RenderNodeContext(SequenceSettings Settings,
     double DurationSeconds, double AudioAutomationStart,
-    ColourManagementSettings? ColourSettings)
+    ColourManagementSettings? ColourSettings, int VideoPrerollFrames = 0)
 {
     public static RenderNodeContext From(RenderSequence sequence) =>
         new(sequence.Settings, sequence.DurationSeconds,
-            sequence.AudioAutomationStart, sequence.ColourSettings);
+            sequence.AudioAutomationStart, sequence.ColourSettings, sequence.VideoPrerollFrames);
 }
 
 internal sealed record RenderGraphNode(string Id, RenderStage Stage,
