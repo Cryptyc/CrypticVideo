@@ -23,6 +23,12 @@ public sealed class MaskOverlay : Control
     public ClipMask? Mask { get; private set; }
     /// <summary>Width/height of the active sequence canvas.</summary>
     public double CanvasAspect { get; set; } = ViewerCanvas.FrameAspect;
+    public double RasterWidth { get; set; } = 1;
+    public double RasterHeight { get; set; } = 1;
+    public double Zoom { get; set; } = 1;
+    public double Rotation { get; set; }
+    public double OffsetX { get; set; }
+    public double OffsetY { get; set; }
     public double ClipTime { get; private set; }
     public bool Editable { get; private set; }
     public event Action? EditStarted;
@@ -41,7 +47,31 @@ public sealed class MaskOverlay : Control
         InvalidateVisual();
     }
 
-    private Rect ImageArea() => ViewerCanvas.Area(Bounds.Size, CanvasAspect);
+    private Rect ImageArea()
+    {
+        var canvas = ViewerCanvas.Area(Bounds.Size, CanvasAspect);
+        var width = canvas.Width * RasterWidth * Zoom;
+        var height = canvas.Height * RasterHeight * Zoom;
+        var x = canvas.Center.X + canvas.Width * OffsetX;
+        var y = canvas.Center.Y + canvas.Height * OffsetY;
+        return new Rect(x-width/2,y-height/2,width,height);
+    }
+
+    private Matrix RotationMatrix(Rect frame)
+    {
+        var radians = Rotation * Math.PI / 180;
+        var c=Math.Cos(radians);var s=Math.Sin(radians);
+        var x=frame.Center.X;var y=frame.Center.Y;
+        return new Matrix(c,s,-s,c,x-c*x+s*y,y-s*x-c*y);
+    }
+
+    private Point Unrotate(Point point, Rect frame)
+    {
+        var radians = -Rotation * Math.PI / 180;
+        var c=Math.Cos(radians);var s=Math.Sin(radians);
+        var x=point.X-frame.Center.X;var y=point.Y-frame.Center.Y;
+        return new Point(frame.Center.X+c*x-s*y,frame.Center.Y+s*x+c*y);
+    }
 
     private Rect MaskArea(Rect frame, double x, double y, double width, double height) =>
         new(frame.X + (x - width / 2) * frame.Width,
@@ -54,6 +84,7 @@ public sealed class MaskOverlay : Control
         if (Mask is not { } mask) return;
         var frame = ImageArea();
         if (frame.Width <= 0 || frame.Height <= 0) return;
+        using var rotation = context.PushTransform(RotationMatrix(frame));
         if (mask.Shape == ClipMaskShape.Polygon)
         {
             var points = mask.VerticesAt(ClipTime)
@@ -118,8 +149,9 @@ public sealed class MaskOverlay : Control
         base.OnPointerPressed(e);
         if (!Editable || Mask is not { } mask ||
             !e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
-        var pos = e.GetPosition(this);
         var frame = ImageArea();
+        if (frame.Width <= 0 || frame.Height <= 0) return;
+        var pos = Unrotate(e.GetPosition(this),frame);
         if (mask.Shape == ClipMaskShape.Polygon)
         {
             var vertices = mask.VerticesAt(ClipTime);
@@ -187,7 +219,7 @@ public sealed class MaskOverlay : Control
         if (!_dragging || Mask is null) return;
         var frame = ImageArea();
         if (frame.Width <= 0 || frame.Height <= 0) return;
-        var pos = e.GetPosition(this);
+        var pos = Unrotate(e.GetPosition(this),frame);
         if (_vertexIndex >= 0)
         {
             if (_tangent != 0)

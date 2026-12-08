@@ -26,9 +26,9 @@ internal static class MaskMotionTracker
 
     public static Task<MaskPolygonKey[]> TrackContourAsync(
         string path, double sourceIn, double duration, double playhead,
-        ClipMask mask, bool backwards, CancellationToken cancellationToken) =>
+        ClipMask mask, bool backwards, CancellationToken cancellationToken, double rasterAspect = 16.0/9) =>
         TrackCoreAsync(path,sourceIn,duration,playhead,backwards,cancellationToken,
-            (frames,from,anchorTime,token) => AnalyzeContour(frames,from,anchorTime,mask,backwards,token));
+            (frames,from,anchorTime,token) => AnalyzeContour(frames,from,anchorTime,mask,backwards,token,rasterAspect));
 
     private static async Task<T> TrackCoreAsync<T>(
         string path, double sourceIn, double duration, double playhead,
@@ -96,7 +96,7 @@ internal static class MaskMotionTracker
     }
 
     private static MaskPolygonKey[] AnalyzeContour(IReadOnlyList<byte[]> frames,
-        double from, double playhead, ClipMask mask, bool backwards, CancellationToken token)
+        double from, double playhead, ClipMask mask, bool backwards, CancellationToken token, double rasterAspect)
     {
         var outline = mask.OutlineAt(playhead);
         if (outline.Count < 3) throw new InvalidOperationException("Draw a polygon first.");
@@ -143,7 +143,9 @@ internal static class MaskMotionTracker
             new(playhead,mask.UntrackedVerticesAt(playhead).ToArray()) };
         var times=trajectories.SelectMany(p=>p.Select(k=>k.Time))
             .Where(t=>Math.Abs(t-playhead)>.0005).Distinct().OrderBy(t=>Math.Abs(t-playhead));
-        var ratio=FrameWidth/(double)FrameHeight;
+        // Coordinates are source-normalized; fit rotation and scale in
+        // fitted-raster pixel geometry rather than the stretched analysis grid.
+        var ratio = rasterAspect;
         foreach(var time in times)
         {
             token.ThrowIfCancellationRequested();

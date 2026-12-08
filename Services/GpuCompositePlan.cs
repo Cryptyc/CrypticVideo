@@ -228,6 +228,15 @@ internal sealed class GpuCompositePlan
                         Math.Abs(still.Width / (double)still.Height - 16d / 9d) > .005)
                         throw new NotSupportedException("Canvas-relative effects need a fitted 16:9 native source.");
                 }
+                if (clip.IsStillImage && masks.Length > 0)
+                {
+                    var stillMaskAsset = media.FirstOrDefault(m => string.Equals(m.FilePath,
+                        clip.SourcePath, StringComparison.OrdinalIgnoreCase));
+                    if (stillMaskAsset is not null && (stillMaskAsset.Height <= 0 ||
+                        Math.Abs(stillMaskAsset.Width/(double)stillMaskAsset.Height - 16d/9d) > .005 ||
+                        stillMaskAsset.RotationDegrees != 0))
+                        throw new NotSupportedException("Non-canvas still masks require fitted-raster software rendering.");
+                }
                 if (!File.Exists(clip.SourcePath) ||
                     clip.IsStillImage && !clip.SourcePath.EndsWith(
                         ".png", StringComparison.OrdinalIgnoreCase))

@@ -181,6 +181,7 @@ internal sealed class MaskPanel : UserControl
                 AddSettings(clip, chosen, editable);
             }
             var canTrack = chosen is not null && chosen.Application != MaskApplication.CornerPin && editable &&
+                !clip.TimeRemap.Enabled && !clip.Stabilization.Enabled &&
                 clip.Title is null && string.IsNullOrEmpty(clip.SourceSequenceId) &&
                 project.Media.Any(a => a.Id == clip.MediaId && !a.IsStillImage && a.HasVideo);
             SyncTargets(clip, chosen, editable);

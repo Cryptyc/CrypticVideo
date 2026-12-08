@@ -351,8 +351,8 @@ internal static class FfmpegMediaService
         // P010 cover ordinary 8-bit and 10-bit Windows hardware-decoded video.
         var download = backend == VideoDecodeBackend.Direct3D11 ?
             "hwdownload,format=nv12|p010le," : "";
-        var normalise = $"{download}{(exactSource || verifiedSourceFrames.HasValue ? "" : $"fps={PreviewFps},")}scale={PreviewWidth}:{PreviewHeight}:force_original_aspect_ratio=decrease," +
-                        $"pad={PreviewWidth}:{PreviewHeight}:(ow-iw)/2:(oh-ih)/2";
+        var fitted = $"{download}{(exactSource || verifiedSourceFrames.HasValue ? "" : $"fps={PreviewFps},")}scale={PreviewWidth}:{PreviewHeight}:force_original_aspect_ratio=decrease";
+        var normalise = fitted + $",pad={PreviewWidth}:{PreviewHeight}:(ow-iw)/2:(oh-ih)/2";
         if (verifiedSourceFrames.HasValue) normalise += ",showinfo";
         var animatedVideo = animation is not null && animation.VideoKeyframes.Any(
             k => k.Property != ClipKeyframeProperty.VolumeDb);
@@ -424,8 +424,16 @@ internal static class FfmpegMediaService
                     "[directweight];[directoriginal]format=gbrap[directbase];" +
                     "[directbase][directmasked][directweight]maskedmerge=planes=7[directmerged];[directmerged]null"
                 : "";
+            // Mask coordinates match the fitted raster used by timeline
+            // rendering. Composite on the black preview canvas only afterwards.
+            var maskRaster = current.Masks?.Any(m=>m.Enabled) == true;
+            var pinRaster = current.Masks?.Any(m=>m.Enabled && m.Application==MaskApplication.CornerPin) == true;
+            var input = pinRaster
+                ? $"{download}{(exactSource || verifiedSourceFrames.HasValue ? "" : $"fps={PreviewFps},")}scale={PreviewWidth}:{PreviewHeight}"
+                : maskRaster ? fitted : normalise;
+            if (maskRaster && verifiedSourceFrames.HasValue) input += ",showinfo";
             var graph =
-                $"[0:v]{normalise},setsar=1,format=rgba{sourceFilters}{maskInput}{preset}{colourFilters}{stackFilters}{maskMerge}{maskFilter}{cornerPin}{rotation}{scaling}{opacity}{fades}[fg];" +
+                $"[0:v]{input},setsar=1,format=rgba{sourceFilters}{maskInput}{preset}{colourFilters}{stackFilters}{maskMerge}{maskFilter}{cornerPin}{rotation}{scaling}{opacity}{fades}[fg];" +
                 $"color=c=black:s={PreviewWidth}x{PreviewHeight}:r={PreviewFps}[bg];" +
                 $"[bg][fg]overlay=x=(W-w)/2+({x}):y=(H-h)/2+({y}):eval=frame:shortest=1,format=bgra[v]";
             filterGraph = graph;

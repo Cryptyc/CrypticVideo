@@ -38,7 +38,18 @@ public partial class MainWindow
             return;
         }
         var mask = SelectedMask(clip);
-        _maskOverlay.Show(mask, ClipRelativeTime(clip),
+        var local = ClipRelativeTime(clip);
+        var asset = _project.Media.FirstOrDefault(a => a.Id == clip.MediaId);
+        var (w,h) = _project.SequenceSettings.FitWithin(FfmpegMediaService.PreviewWidth,FfmpegMediaService.PreviewHeight);
+        var raster = MaskGeometry.RasterSize(clip.Fit,MaskGeometry.SourceAspect(asset,(double)w/h),w,h);
+        var canvasMask = clip.IsAdjustmentLayer || mask?.Application == MaskApplication.CornerPin;
+        _maskOverlay.RasterWidth = canvasMask ? 1 : raster.Width/w;
+        _maskOverlay.RasterHeight = canvasMask ? 1 : raster.Height/h;
+        _maskOverlay.Zoom = canvasMask ? 1 : clip.EffectValue(ClipKeyframeProperty.Zoom,local);
+        _maskOverlay.Rotation = canvasMask ? 0 : clip.EffectValue(ClipKeyframeProperty.Rotation,local);
+        _maskOverlay.OffsetX = canvasMask ? 0 : clip.EffectValue(ClipKeyframeProperty.PositionX,local)/w;
+        _maskOverlay.OffsetY = canvasMask ? 0 : clip.EffectValue(ClipKeyframeProperty.PositionY,local)/h;
+        _maskOverlay.Show(mask, local,
             !_project.LockedTracks[clip.TrackIndex] &&
             _maskTrackingCancellation is null && mask is not null &&
             mask.Application != MaskApplication.CornerPin);
@@ -127,19 +138,19 @@ public partial class MainWindow
     private async Task IsolateSubjectAsync()
     {
         var project=_project;
-        var sequence=project.ActiveSequence.Id;
         var clip=SelectedClip();
         if(clip is null || clip.IsAudio || clip.IsAdjustmentLayer ||
             clip.Title is not null || !string.IsNullOrEmpty(clip.SourceSequenceId) ||
-            clip.TimeRemap.Enabled || project.LockedTracks[clip.TrackIndex] ||
+            clip.TimeRemap.Enabled || clip.Stabilization.Enabled || project.LockedTracks[clip.TrackIndex] ||
             clip.Masks.Count>=ClipMask.MaxPerClip || _maskTrackingCancellation is not null)
         {
-            SetStatus("Select an unlocked source clip with a free mask slot and no time remapping.");
+            SetStatus("Select an unlocked source clip with a free mask slot and no time remapping or stabilization.");
             return;
         }
         var asset=project.Media.FirstOrDefault(a=>a.Id==clip.MediaId && a.HasVideo);
         if(asset is null) { SetStatus("No video source to isolate.");return; }
         var sourceIn=clip.SourceIn;var duration=clip.Duration;
+        var request = new MaskGeometry.AnalysisRequest(project,clip,asset);
         var time=asset.IsStillImage?0:sourceIn+Math.Min(ClipRelativeTime(clip),
             Math.Max(0,duration-1.0/project.FrameRate));
         try
@@ -150,11 +161,7 @@ public partial class MainWindow
             });
             var model=picked.FirstOrDefault()?.TryGetLocalPath();
             if(string.IsNullOrWhiteSpace(model)) return;
-            bool Current()=>ReferenceEquals(project,_project) && project.ActiveSequence.Id==sequence &&
-                project.Clips.Contains(clip) && clip.MediaId==asset.Id &&
-                clip.SourceIn==sourceIn && clip.Duration==duration && !clip.TimeRemap.Enabled &&
-                !project.LockedTracks[clip.TrackIndex] && clip.Masks.Count<ClipMask.MaxPerClip &&
-                project.Media.Any(a=>a.Id==asset.Id && a.FilePath==asset.FilePath);
+            bool Current()=>request.Current(_project) && clip.Masks.Count<ClipMask.MaxPerClip;
             if(!Current() || _maskTrackingCancellation is not null) return;
             PausePlayback();
             using var cancellation=new CancellationTokenSource();
@@ -195,8 +202,14 @@ public partial class MainWindow
             _maskTrackingCancellation is not null) return;
         var asset = _project.Media.FirstOrDefault(a => a.Id == clip.MediaId);
         if (asset is null || asset.IsStillImage || !asset.HasVideo) return;
+        if (clip.TimeRemap.Enabled || clip.Stabilization.Enabled)
+        {
+            SetStatus("Mask tracking currently requires unremapped, unstabilized source footage.");
+            return;
+        }
+        var request = new MaskGeometry.AnalysisRequest(_project,clip,asset);
+        var rasterAspect = MaskGeometry.RasterAspect(clip,asset,_project.SequenceSettings);
         PausePlayback();
-        var clipId = clip.Id;
         var sourceIn = clip.SourceIn;
         var duration = clip.Duration;
         var start = ClipRelativeTime(clip);
@@ -210,11 +223,10 @@ public partial class MainWindow
             if (mask.Shape == ClipMaskShape.Polygon && mask.TrackingMode != MaskTrackingMode.Translation)
             {
                 var keys = await MaskMotionTracker.TrackContourAsync(asset.FilePath,
-                    sourceIn,duration,start,mask,backwards,cancellation.Token);
+                    sourceIn,duration,start,mask,backwards,cancellation.Token,rasterAspect);
                 var contourIndex = clip.Masks.FindIndex(m => m.Id == mask.Id);
-                if (cancellation.IsCancellationRequested || !_project.Clips.Contains(clip) ||
-                    clip.Id != clipId || clip.SourceIn != sourceIn || clip.Duration != duration ||
-                    _project.LockedTracks[clip.TrackIndex] || contourIndex < 0 ||
+                if (cancellation.IsCancellationRequested || !request.Current(_project) ||
+                    contourIndex < 0 ||
                     clip.Masks[contourIndex] != mask)
                 {
                     SetStatus("Contour tracking discarded: clip or mask changed.");
@@ -256,9 +268,7 @@ public partial class MainWindow
             var points = rawPoints.Select(p => new MaskTrackPoint(p.Time,
                 Math.Clamp(p.X + deltaX, 0, 1),
                 Math.Clamp(p.Y + deltaY, 0, 1))).ToArray();
-            if (!_project.Clips.Contains(clip) || clip.Id != clipId ||
-                clip.SourceIn != sourceIn || clip.Duration != duration ||
-                _project.LockedTracks[clip.TrackIndex])
+            if (!request.Current(_project))
             {
                 SetStatus("Tracking result discarded: the clip changed during analysis.");
                 return;
