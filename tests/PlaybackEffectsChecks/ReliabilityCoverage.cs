@@ -17,6 +17,12 @@ internal static class ReliabilityCoverage
         long WorkingSet, int Handles, int Threads, long? CacheBytes, long? HistoryBytes);
     internal static void Measure(int completed, long? cacheBytes = null, long? historyBytes = null, bool final = false)
     {
+        // Publish last confirmed completed cycle separately from the bounded log.
+        if (Environment.GetEnvironmentVariable("CRYPTICVIDEO_STRESS_PROGRESS") is { } progress)
+        {
+            File.WriteAllText(progress + ".tmp", completed.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            File.Move(progress + ".tmp", progress, overwrite: true);
+        }
         if (!final && completed != 0 && completed != 5 && completed % 25 != 0) return;
         GC.Collect(2, GCCollectionMode.Forced, blocking: true);
         GC.WaitForPendingFinalizers();
@@ -58,6 +64,7 @@ internal static class ReliabilityCoverage
             project.Clips[0].Start = i + 1;
             Require(history.Record(before, Capture()), "Deep history edit missing.");
             Require(history.EstimatedBytes <= BoundedEditStack<TimelineState>.DefaultBudget, "History exceeds budget.");
+            Measure(i + 1, historyBytes: history.EstimatedBytes);
         }
         Require(history.TakeEviction(false) > 0, "History failed to expose eviction boundary.");
         int retained = 0;
@@ -131,6 +138,8 @@ internal static class ReliabilityCoverage
     {
         var clip = project.Clips[0];
         clip.Grade = new ColorGrade(Exposure: -.5);
+        clip.VideoTransition = VideoTransitionKind.Dissolve;
+        clip.VideoFadeIn = .25;
         clip.EffectStack.Add(new StackEffect("stress-blur", StackEffectKind.Blur, 2));
         clip.Keyframes.Add(new ClipKeyframe(ClipKeyframeProperty.Zoom, 0, 1.1));
         clip.Masks.Add(new ClipMask("stress-mask"));
@@ -140,7 +149,7 @@ internal static class ReliabilityCoverage
         project.AudioTracks[3] = project.AudioTracks[3] with { Vst3Effects = new[] { effect } };
         project.MasterAudio = project.MasterAudio with { Vst3Effects = new[] { effect with { Id = "stress-master" } } };
         var nested = project.CreateSequence("Nested stress");
-        nested.Clips.Add(new TimelineClip { MediaId = clip.MediaId, TrackIndex = 2, Duration = 2 });
+        nested.Clips.Add(new TimelineClip { Name = "nested source", MediaId = clip.MediaId, TrackIndex = 2, Duration = 2 });
         project.Clips.Add(new TimelineClip { Name = "nested", SourceSequenceId = nested.Id,
             TrackIndex = 2, Start = 520, Duration = 2 });
         // Keep this fixture compatible with random duration changes below:
@@ -185,6 +194,7 @@ internal static class ReliabilityCoverage
                 Require(cache.TryGet(revision, key, proxy, out var pixels) &&
                     pixels[0] == expected[key] && pixels[^1] == expected[key], "Retained buffer identity diverged.");
         }
+        Measure(0, cache.EstimatedBytes);
         for (int round = 0; round < rounds; round++)
         {
             capacity = random.Next(6, 13);
