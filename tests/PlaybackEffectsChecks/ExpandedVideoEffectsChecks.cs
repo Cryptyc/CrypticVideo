@@ -310,7 +310,7 @@ internal static class ExpandedVideoEffectsChecks
                 foreach (var arg in new[] { "-v", "error", "-nostdin", "-filter_complex_threads", "1" })
                     info.ArgumentList.Add(arg);
                 TimelineRenderService.AppendExportInputs(info, input);
-                foreach (var arg in new[] { "-filter_complex_script", script, "-map", "[v]",
+                foreach (var arg in new[] { "-filter_complex_script", script, "-map", "[vout]",
                     "-frames:v", count.ToString(System.Globalization.CultureInfo.InvariantCulture),
                     "-f", "framehash", "-" }) info.ArgumentList.Add(arg);
                 return await RunHashProcessAsync(info, count);
