@@ -10,7 +10,9 @@ namespace CrypticVideo.Services;
 /// <summary>Presentation-clock observations, not decoded input FPS. Values
 /// reset for each Play generation and never count invalidated angle frames.</summary>
 internal sealed record PreviewPlaybackTelemetry(
-    int Presented, int Dropped, double MaximumLatenessMs, double ElapsedSeconds);
+    int Presented, int Dropped, double MaximumLatenessMs, double ElapsedSeconds,
+    double AudioQueueMs = 0, double EndpointLeadMs = 0, long AudioUnderrunFrames = 0,
+    string? AudioBackend = null);
 
 /// <summary>
 /// Continuous sequence playback with bounded lookahead. FFmpeg subprocesses
@@ -87,13 +89,19 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         var audioWorker = !hasAudibleAudio ? Task.CompletedTask :
             streamVst3 ? Task.Run(() => ProduceVst3AudioAsync(sequence, origin,
                 buffers[0], audioPrimed[0], generation, audioCancel.Token, playbackEnd, loop, vstControls)) :
-            Task.WhenAll(audioSequences.Select((stem, index) =>
-                Task.Run(() => ProduceAudioAsync(stem, origin,
-                    buffers[index], audioPrimed[index], generation,
-                    audioCancel.Token, playbackEnd, realtimeMix is not null, loop))));
+            realtimeMix is not null
+                ? Task.WhenAll(audioSequences.Select((stem, index) =>
+                    Task.Run(() => ProducePersistentStemAsync(stem, origin, playbackEnd,
+                        buffers[index], audioPrimed[index], generation, audioCancel.Token))))
+                : Vst3AudioPreparation.HasEffects(sequence) || !Vst3RealtimePreview.CanStageReference(sequence)
+                    ? Task.Run(() => ProduceAudioAsync(sequence, origin, buffers[0], audioPrimed[0],
+                        generation, audioCancel.Token, playbackEnd, false, loop))
+                    : Task.Run(() => ProduceReferenceAudioAsync(sequence, origin, playbackEnd,
+                        buffers[0], audioPrimed[0], generation, audioCancel.Token, loop));
 
         IWavePlayer? output = null;
         DeviceAudioClock? audioClock = null;
+        AudioDeliveryCounter? delivery = null;
         var fallbackClock = new Stopwatch();
         var clockStarted = false;
         var shownFrames = 0;
@@ -170,7 +178,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                         if (generation == Generation)
                                             AudioTelemetry?.Invoke(generation, snapshot);
                                     });
-                                output = OpenAudioDevice(metered);
+                                delivery = new AudioDeliveryCounter(metered);
+                                output = OpenAudioDevice(delivery);
                                 audioClock = new DeviceAudioClock((IWavePosition)output);
                                 if (!StartOutput(output, generation)) return;
                                 RendererProfiler.Observe("Audio device startup (ms)",
@@ -261,17 +270,23 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                             droppedFrames - reportedDropped);
                         reportedPresented = shownFrames;
                         reportedDropped = droppedFrames;
+                        var queueMs = 0d;
+                        var endpointMs = 0d;
                         if (audioClock is not null)
                         {
-                            RendererProfiler.Observe("Audio PCM lookahead (ms)", loop ? loopSeconds * 1000 :
-                                buffers.Min(b => b.BufferedBytes * 1000d / b.WaveFormat.AverageBytesPerSecond));
+                            queueMs = loop ? loopSeconds * 1000 :
+                                buffers.Min(b => b.BufferedBytes * 1000d / b.WaveFormat.AverageBytesPerSecond);
+                            endpointMs = Math.Max(0, ((delivery?.SubmittedSeconds ?? 0) - audioClock.Seconds) * 1000);
+                            RendererProfiler.Observe("Audio PCM lookahead (ms)", queueMs);
+                            RendererProfiler.Observe("Audio estimated endpoint lead (ms)", endpointMs);
                             RendererProfiler.Observe("Audio underrun frames", renderAudio.UnderrunFrames);
                             RendererProfiler.Observe("Audio device clock vs wall (ms)",
                                 (fallbackClock.Elapsed.TotalSeconds - audioClock.Seconds) * 1000);
                         }
                         PlaybackTelemetry?.Invoke(generation, new PreviewPlaybackTelemetry(
-                            shownFrames, droppedFrames, maxLatenessMs,
-                            Math.Max(0, Elapsed())));
+                            shownFrames, droppedFrames, maxLatenessMs, Math.Max(0, Elapsed()),
+                            queueMs, endpointMs, renderAudio.UnderrunFrames,
+                            output is WasapiOut ? "WASAPI" : output is WaveOutEvent ? "WaveOut" : null));
                         telemetryWatch.Restart();
                         maxLatenessMs = 0;
                     }
@@ -692,6 +707,40 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         finally { primed.TrySetResult(false); }
     }
 
+    private async Task ProducePersistentStemAsync(RenderSequence sequence, double start, double end,
+        BufferedWaveProvider pcm, TaskCompletionSource<bool> primed, int generation, CancellationToken token)
+    {
+        try { await Vst3RealtimePreview.ProduceFloatStemAsync(sequence, start, end, pcm, primed, token); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested && generation == Generation)
+                PlaybackFailed?.Invoke(generation, "Audio preview: " + ex.Message);
+        }
+        finally { primed.TrySetResult(false); }
+    }
+
+    private async Task ProduceReferenceAudioAsync(RenderSequence sequence, double start, double end,
+        BufferedWaveProvider pcm, TaskCompletionSource<bool> primed, int generation,
+        CancellationToken token, bool loop)
+    {
+        // Prepared stems can retain harmless bypassed descriptors, but any
+        // still-active effects must not be silently omitted. The legacy
+        // producer is reserved for explicitly prepared VST3 audio.
+        try
+        {
+            await Vst3RealtimePreview.ProduceReferenceAsync(sequence, start, end, pcm, primed, loop, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested && generation == Generation)
+                PlaybackFailed?.Invoke(generation, "Audio preview: " + ex.Message);
+            if (loop) throw;
+        }
+        finally { primed.TrySetResult(false); }
+    }
+
     private async Task ProduceAudioAsync(RenderSequence sequence, double start,
         BufferedWaveProvider pcm, TaskCompletionSource<bool> primed,
         int generation, CancellationToken token, double playbackEnd, bool floatAudio, bool wholeLoop)
@@ -834,6 +883,22 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         var legacy = new WaveOutEvent { DesiredLatency = 90, NumberOfBuffers = 3 };
         try { legacy.Init(provider); return legacy; }
         catch { legacy.Dispose(); throw; }
+    }
+
+    private sealed class AudioDeliveryCounter : IWaveProvider
+    {
+        private readonly IWaveProvider _source;
+        private long _bytes;
+        public AudioDeliveryCounter(IWaveProvider source) => _source = source;
+        public WaveFormat WaveFormat => _source.WaveFormat;
+        public double SubmittedSeconds => Interlocked.Read(ref _bytes) /
+            (double)WaveFormat.AverageBytesPerSecond;
+        public int Read(byte[] buffer, int offset, int count)
+        {
+            var read = _source.Read(buffer, offset, count);
+            Interlocked.Add(ref _bytes, read);
+            return read;
+        }
     }
 
     private sealed class DeviceAudioClock

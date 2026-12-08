@@ -88,6 +88,8 @@ Check("VST3 streaming delay compensation: serial and parallel chains", () =>
     var sequence = new RenderSequence(new[] { clip }, 10, SequenceSettings.Default,
         strips, new MasterAudioSettings());
     Expect(Vst3RealtimePreview.CanStream(sequence), "clip chain rejected with default limiter");
+    Near(Vst3RealtimePreview.WarmStart(sequence, 3), 2, "seek warmup not bounded");
+    Near(Vst3RealtimePreview.WarmStart(sequence, .2), 0, "warmup crossed timeline start");
     var changed = sequence with { Clips = new[] { clip with
         { Vst3Effects = new[] { effect with { StateBase64 = "AA==" } } } } };
     Expect(Vst3RealtimePreview.Identity(sequence) != Vst3RealtimePreview.Identity(changed),

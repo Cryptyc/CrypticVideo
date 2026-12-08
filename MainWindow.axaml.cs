@@ -2532,14 +2532,16 @@ public partial class MainWindow : Window
         var nativeWorkload = _gpuCompositeSurface?.EstimatedNativeRenderWallMs ?? 0;
         var nativeWorkloadLabel = nativeWorkload > 0
             ? $" • native wall {nativeWorkload:0.0} ms" : "";
+        var audioLabel = sample.AudioBackend is null ? "" :
+            $" • {sample.AudioBackend} {sample.EndpointLeadMs:0} ms endpoint lead / {sample.AudioQueueMs:0} ms PCM";
         _viewerDetail.Text = _activeGpuFirstPlayback
             ? $"{_previewBackendLabel} • {_gpuCompositeSurface?.OutputSize.Width}×" +
               $"{_gpuCompositeSurface?.OutputSize.Height} • dropped {sample.Dropped}/{observed} " +
               $"({percentage:0.0}%) • late {sample.MaximumLatenessMs:0} ms" +
-              nativeWorkloadLabel 
+              nativeWorkloadLabel + audioLabel
             : $"{_previewBackendLabel} • {quality} • dropped " +
               $"{sample.Dropped}/{observed} ({percentage:0.0}%) • " +
-              $"late {sample.MaximumLatenessMs:0} ms • stills {cacheMiB:0} MiB";
+              $"late {sample.MaximumLatenessMs:0} ms • stills {cacheMiB:0} MiB" + audioLabel;
     }
 
     private void OnPlaybackFailure(int generation, string error)

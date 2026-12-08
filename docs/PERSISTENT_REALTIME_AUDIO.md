@@ -11,14 +11,17 @@ or integrated loudness normalization, each track has a bounded float PCM stem.
 The managed mixer applies live three-band EQ, linked compression, gain/pan,
 mute/solo, sample-time automation, RMS sidechain ducking, master gain and a
 linked sample-peak limiter. EQ changes crossfade for 5 ms; fader changes ramp.
-Spectral noise reduction remains FFmpeg-backed and is part of stem identity.
+Spectral noise reduction remains FFmpeg-backed and is part of stem identity;
+a persistent strip filter now runs across dry decoder windows.
 The default limiter now uses a zero-lookahead managed peak limiter during
 eligible preview; its dynamics and the managed EQ/compressor/ducking are not
 claimed to be bit-identical to the FFmpeg export reference. EBU normalization
 uses the reference FFmpeg path. VST3 snapshots use the separate stage graph.
 Decoder identity protects live parameter updates; unsupported edits restart.
-Diagnostics record startup, queue lead, underruns and clock-versus-wall offset;
-the latter is not a calibrated endpoint latency measurement.
+Diagnostics and the viewer record startup, PCM queue lead, estimated endpoint
+lead (submitted programme minus hardware-played time), underruns and
+clock-versus-wall offset. Endpoint lead is a queue estimate, not calibrated
+round-trip or acoustic latency.
 
 Clip and fade-lead delays use 48 kHz sample units instead of rounded
 milliseconds in the shared preview/export graph. Bounded trim playback uses
@@ -69,9 +72,12 @@ parent's clip graph for forward, same-rate, frame-aligned source ranges.
 Child chains are scoped by nested clip ID. Remapped/mixed-rate nested VST3,
 depth above four, more than 24 total chains or staged graphs above eight
 tracks or twelve special clip sources still use prepared stems. Persistent
-track filters now span decoder windows. Live VST3 wet lookahead is bounded
-to 600 ms (plus filter/endpoint buffering), with a 200 ms priming target. Playback seeks/restarts reset native state; preset and topology edits restart
-the graph. Parameter/automation edits publish immutable per-chain updates at
+track and master filters now span decoder windows for staged reference
+audio, including non-VST3 EBU normalization; very large graphs retain the
+bounded compatibility path. Live VST3 wet lookahead is bounded
+to 600 ms (plus filter/endpoint buffering), with a 200 ms priming target. Playback seeks/restarts reset native state and process up to one second of
+preceding programme before discarding its sample-exact output. Preset and
+topology edits restart the graph. Parameter/automation edits publish immutable per-chain updates at
 the next unprocessed block without restarting the native processor. Existing
 buffered PCM may delay audibility. A changed reported latency rejects that block
 and requests one automatic re-prime at the current playhead per edit revision;

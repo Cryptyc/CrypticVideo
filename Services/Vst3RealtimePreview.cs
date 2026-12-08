@@ -97,33 +97,104 @@ internal static class Vst3RealtimePreview
             (async (chain, clock, ct) => await Vst3StreamSession.OpenAsync(chain, clock, ct,
                 live is null ? null : () => live.Chain(key)));
         if (!CanStream(sequence)) throw new InvalidOperationException("Unsupported streaming VST3 graph.");
-        var frames = Samples(end) - Samples(origin);
+        var warmStart = WarmStart(sequence, origin);
+        var source = Build(sequence, warmStart, end, Samples(end) - Samples(warmStart), ForStage, token);
+        await PublishPcm(source, Samples(origin) - Samples(warmStart), Samples(end) - Samples(origin),
+            pcm, primed, wholeLoop, live is not null ? LiveLookaheadSeconds : 2.5, token);
+    }
+
+    // A bounded warm-up supplies preceding programme to stateful effects
+    // after a seek. Its output is discarded on the sample clock; it never
+    // changes the requested video/audio origin. Not full-history restoration.
+    internal static double WarmStart(RenderSequence sequence, double origin)
+    {
+        var fps = sequence.FramesPerSecond;
+        var frame = Math.Round(origin * fps);
+        return Math.Max(0, frame - Math.Ceiling(fps * 1.0)) / fps;
+    }
+
+    internal static bool CanStageReference(RenderSequence sequence)
+    {
+        var clips = TimelinePreviewGraph.ForAudio(sequence).Clips;
+        return clips.All(c => c.TrackIndex >= 0) &&
+            clips.Select(c => c.TrackIndex).Distinct().Count() <= 8;
+    }
+
+    // Reuse the persistent strip/master graph for FFmpeg-only reference
+    // preview, not just VST3. No plug-in worker is started for these graphs.
+    internal static async Task ProduceReferenceAsync(RenderSequence sequence, double origin,
+        double end, BufferedWaveProvider pcm, TaskCompletionSource<bool> primed,
+        bool wholeLoop, CancellationToken token, bool warmup = true)
+    {
+        if (Vst3AudioPreparation.HasEffects(sequence))
+            throw new InvalidOperationException("Unprepared VST3 graph cannot use dry reference playback.");
+        var warmStart = warmup ? WarmStart(sequence, origin) : origin;
+        var frames = Samples(end) - Samples(warmStart);
+        var source = Build(sequence, warmStart, end, frames,
+            _ => (_, _, _) => throw new InvalidOperationException("Unexpected reference plugin."), token);
+        await PublishPcm(source, Samples(origin) - Samples(warmStart), Samples(end) - Samples(origin),
+            pcm, primed, wholeLoop, 2.5, token);
+    }
+
+    // Managed faders/EQ/compression operate on a dry float stem. Spectral
+    // denoise, if present, is a separate persistent FFmpeg filter after the
+    // window decoder rather than being reset every decoder window.
+    internal static async Task ProduceFloatStemAsync(RenderSequence stem, double origin,
+        double end, BufferedWaveProvider pcm, TaskCompletionSource<bool> primed,
+        CancellationToken token)
+    {
+        var track = stem.Clips.First().TrackIndex;
+        var strip = stem.AudioTracks![track];
+        var strips = stem.AudioTracks.Select(s => s with { NoiseReductionEnabled = false }).ToArray();
+        var start = strip.NoiseReductionEnabled ? WarmStart(stem, origin) : origin;
+        var frames = Samples(end) - Samples(start);
+        var source = Dry(stem with { AudioTracks = strips }, start, end, token);
+        if (strip.NoiseReductionEnabled)
+            source = Filter(source, AudioMixerFilterBuilder.TrackFilters(new AudioTrackSettings(
+                NoiseReductionEnabled: true, NoiseReductionDb: strip.NoiseReductionDb)), frames, token);
+        await PublishPcm(source, Samples(origin) - Samples(start), Samples(end) - Samples(origin),
+            pcm, primed, false, 2.5, token);
+    }
+
+    private static async Task PublishPcm(IAsyncEnumerable<byte[]> source, long discard,
+        long frames, BufferedWaveProvider pcm, TaskCompletionSource<bool> primed,
+        bool wholeLoop, double lookahead, CancellationToken token)
+    {
         if (frames <= 0) { primed.TrySetResult(false); return; }
-        var source = Build(sequence, origin, end, frames, ForStage, token);
         await using var cursor = new Cursor(source, token);
+        while (discard > 0)
+        {
+            var n = (int)Math.Min(Block, discard);
+            await cursor.ReadAsync(n);
+            discard -= n;
+        }
         var output = new byte[Block * 4];
+        var floatOutput = pcm.WaveFormat.Encoding == WaveFormatEncoding.IeeeFloat &&
+            pcm.WaveFormat.BitsPerSample == 32;
         var primeBytes = (int)(pcm.WaveFormat.AverageBytesPerSecond * LivePrimeSeconds);
-        var maxBytes = (int)(pcm.WaveFormat.AverageBytesPerSecond *
-            (wholeLoop ? 3.5 : live is not null ? LiveLookaheadSeconds : 2.5));
+        var maxBytes = (int)(pcm.WaveFormat.AverageBytesPerSecond * (wholeLoop ? 3.5 : lookahead));
         for (long at = 0; at < frames;)
         {
             while (pcm.BufferedBytes > maxBytes) await Task.Delay(5, token);
             var n = (int)Math.Min(Block, frames - at);
             var block = await cursor.ReadAsync(n);
-            for (var i = 0; i < n * 2; i++)
+            if (floatOutput)
+                pcm.AddSamples(block, 0, block.Length);
+            else
             {
-                var sample = BinaryPrimitives.ReadSingleLittleEndian(block.AsSpan(i * 4, 4));
-                if (!float.IsFinite(sample)) sample = 0;
-                var value = (short)Math.Clamp(Math.Round(Math.Clamp(sample, -1, 1) * 32768d),
-                    short.MinValue, short.MaxValue);
-                BinaryPrimitives.WriteInt16LittleEndian(output.AsSpan(i * 2, 2), value);
+                for (var i = 0; i < n * 2; i++)
+                {
+                    var sample = BinaryPrimitives.ReadSingleLittleEndian(block.AsSpan(i * 4, 4));
+                    if (!float.IsFinite(sample)) sample = 0;
+                    var value = (short)Math.Clamp(Math.Round(Math.Clamp(sample, -1, 1) * 32768d),
+                        short.MinValue, short.MaxValue);
+                    BinaryPrimitives.WriteInt16LittleEndian(output.AsSpan(i * 2, 2), value);
+                }
+                pcm.AddSamples(output, 0, n * 4);
             }
-            pcm.AddSamples(output, 0, n * 4);
             at += n;
             if (!wholeLoop && pcm.BufferedBytes >= primeBytes) primed.TrySetResult(true);
         }
-        // Advance the iterator once more to check FFmpeg exit, worker flush,
-        // exact output size and upstream cleanup before reporting success.
         await cursor.CompleteAsync();
         primed.TrySetResult(pcm.BufferedBytes > 0);
     }
@@ -136,7 +207,7 @@ internal static class Vst3RealtimePreview
         var master = sequence.MasterAudio ?? new MasterAudioSettings();
         var clock = sequence.AudioAutomationStart + origin;
         IAsyncEnumerable<byte[]> mixed;
-        if (!HasClipOrTrackEffects(sequence))
+        if (!HasClipOrTrackEffects(sequence) && !CanStageReference(sequence))
             mixed = Dry(sequence, origin, end, token);
         else
         {
@@ -172,7 +243,8 @@ internal static class Vst3RealtimePreview
                     track = Dry(Isolate(audible, group.ToArray(), index, new()), origin, end, token);
                 // Keep stateful strip filters alive across all dry decoder
                 // windows, whether or not this track has clip plug-ins.
-                track = Filter(track, AudioMixerFilterBuilder.TrackFilters(cleanStrip, clock), frames, token);
+                var filters = AudioMixerFilterBuilder.TrackFilters(cleanStrip, clock);
+                if (filters != "anull") track = Filter(track, filters, frames, token);
                 if (Active(strip.Vst3Effects))
                     track = Chain(track, Vst3EffectRules.Active(strip.Vst3Effects), clock, frames, forStage(Vst3LiveControls.TrackKey(index)), token);
                 tracks.Add((index, strip, track));
@@ -195,7 +267,8 @@ internal static class Vst3RealtimePreview
             }
             else
                 mixed = Mix(tracks.Select(t => t.Source).ToArray(), frames, token);
-            mixed = Filter(mixed, AudioMixerFilterBuilder.MasterFilters(master).TrimEnd(','), frames, token);
+            var masterFilters = AudioMixerFilterBuilder.MasterFilters(master).TrimEnd(',');
+            if (masterFilters != "anull") mixed = Filter(mixed, masterFilters, frames, token);
         }
         return Active(master.Vst3Effects)
             ? Chain(mixed, Vst3EffectRules.Active(master.Vst3Effects), clock, frames, forStage(Vst3LiveControls.MasterKey), token)
