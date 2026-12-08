@@ -47,6 +47,16 @@ internal static class ClipMaskFilterBuilder
 
     private static string ShapeAlpha(ClipMask mask, string clock)
     {
+        if (!mask.HasMotionBlur) return InstantAlpha(mask,clock);
+        // Three equally weighted shutter samples. Average coverage, not
+        // filtered RGB or incoming alpha, before ordered mask combination.
+        var half=N(mask.MotionBlurSeconds*.5);
+        return "(("+InstantAlpha(mask,clock)+")+("+InstantAlpha(mask,"("+clock+"-"+half+")")+
+            ")+("+InstantAlpha(mask,"("+clock+"+"+half+")")+"))/3";
+    }
+
+    private static string InstantAlpha(ClipMask mask, string clock)
+    {
         var cx = Coordinate(mask, clock, x: true);
         var cy = Coordinate(mask, clock, x: false);
         var dx = "abs(X/W-(" + cx + "))";

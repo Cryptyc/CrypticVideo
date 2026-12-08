@@ -142,6 +142,18 @@ Check("planar perspective fits homography and rejects outlier or degenerate trac
         TrackingMode:MaskTrackingMode.PlanarPerspective),2),"nonpolygon planar mode accepted");
 });
 
+Check("mask temporal shutter samples preserve static coverage and animate motion", () =>
+{
+    var mask=new ClipMask("blur",MotionBlurSeconds:.04,Track:new[] {
+        new MaskTrackPoint(0,.2,.5),new MaskTrackPoint(1,.8,.5) });
+    Expect(ClipMask.IsValid(mask,1) && mask.HasMotionBlur,"animated blur rejected");
+    Near(mask.CenterAt(mask.SampleTime(.5,1)).X,.488,"opening shutter");
+    Near(mask.CenterAt(mask.SampleTime(.5,2)).X,.512,"closing shutter");
+    Expect(ClipMaskFilterBuilder.Video(new[]{mask}).Contains("/3"),"temporal alpha averaging missing");
+    Expect(!((mask with { Track=null }).HasMotionBlur),"static mask needs no sampling");
+    Expect(!ClipMask.IsValid(mask with { MotionBlurSeconds=.2 },1),"invalid shutter accepted");
+});
+
 Check("professional routing taps, buses, mapping and presets", () =>
 {
     var project = new EditorProject();

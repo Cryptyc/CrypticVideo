@@ -40,7 +40,8 @@ public sealed record ClipMask(
     IReadOnlyList<MaskVertex>? PolygonVertices = null,
     IReadOnlyList<MaskPolygonKey>? PolygonKeys = null,
     MaskCombineMode CombineMode = MaskCombineMode.Add,
-    MaskTrackingMode TrackingMode = MaskTrackingMode.Translation)
+    MaskTrackingMode TrackingMode = MaskTrackingMode.Translation,
+    double MotionBlurSeconds = 0)
 {
     public const int MaxPerClip = 4;
     public const int MaxTrackingPoints = 256;
@@ -56,6 +57,17 @@ public sealed record ClipMask(
             new MaskVertex(.78, .52), new MaskVertex(.65, .76),
             new MaskVertex(.35, .76), new MaskVertex(.22, .52)
         });
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasMotionBlur => MotionBlurSeconds > 1e-7 &&
+        (Track is { Count: > 1 } || PolygonKeys is { Count: > 1 });
+
+    public double SampleTime(double time,int sample) => sample switch
+    {
+        1 => time-MotionBlurSeconds*.5,
+        2 => time+MotionBlurSeconds*.5,
+        _ => time
+    };
 
     public ClipMask DeepCopy() => this with
     {
@@ -357,7 +369,7 @@ public sealed record ClipMask(
             (v.EdgeFeather is null || Between(v.EdgeFeather.Value, 0, .25));
         if (!Between(mask.CenterX, 0, 1) || !Between(mask.CenterY, 0, 1) ||
             !Between(mask.Width, .02, 1.5) || !Between(mask.Height, .02, 1.5) ||
-            !Between(mask.Feather, 0, .25))
+            !Between(mask.Feather, 0, .25) || !Between(mask.MotionBlurSeconds, 0, .1))
             return false;
         if (mask.Shape == ClipMaskShape.Polygon)
         {

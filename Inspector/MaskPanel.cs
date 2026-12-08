@@ -257,6 +257,8 @@ internal sealed class MaskPanel : UserControl
         }
         AddSlider(id, "Feather", 0, .25, chosen.Feather,
             (m, v) => m with { Feather = v }, editable);
+        AddSlider(id, "Motion blur shutter (seconds)",0,.1,chosen.MotionBlurSeconds,
+            (m,v)=>m with { MotionBlurSeconds=v },editable);
         if (chosen.Track is { Count: > 0 } track)
         {
             var clear = new Button

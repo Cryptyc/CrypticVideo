@@ -15,10 +15,10 @@ internal sealed record GpuCompositeLayer(RenderClip Clip,
     ColorGrade BasicGrade, bool Grayscale, bool IsAdjustment = false);
 
 /// <summary>
-/// Explicit blittable native ABI: 542 float4 slots = 8672 bytes. Keep the
+/// Explicit blittable native ABI: 1582 float4 slots = 25312 bytes. Keep the
 /// HLSL constant buffer and C++ LayerConstants in exactly this order.
 /// </summary>
-[System.Runtime.CompilerServices.InlineArray(520)]
+[System.Runtime.CompilerServices.InlineArray(1560)]
 internal struct GpuMaskBank
 {
     private Vector4 _element0;
@@ -33,7 +33,7 @@ internal struct GpuLayerConstants
     public Vector4 Polygon4, Polygon5, Polygon6, Polygon7;
     public Vector4 Effect0, Effect1, Effect2, Effect3;
     public GpuMaskBank MaskBank;
-    public const int AbiBytes = 8672;
+    public const int AbiBytes = 25312;
     public const int MaskVertexBudget = 128;
 }
 
@@ -277,7 +277,7 @@ internal sealed class GpuCompositePlan
             Math.Abs(grade.Highlights) < 1e-6);
 
     /// <summary>
-    /// Fixed-size ABI 9 uniforms per HLSL operation, including animated
+    /// Fixed-size ABI 10 uniforms per HLSL operation, including animated
     /// masks, shader effects and transitions. The native side receives no
     /// mutable project state or backend filter strings.
     /// </summary>
@@ -437,25 +437,29 @@ internal sealed class GpuCompositePlan
             for (var maskIndex = 0; maskIndex < l.Masks.Count; maskIndex++)
             {
                 var item = l.Masks[maskIndex];
-                var position = item.CenterAt(maskTime);
+                for (var sample=0; sample<(item.HasMotionBlur?3:1); sample++)
+                {
+                var offset = sample*520;
+                var sampleTime = item.SampleTime(maskTime,sample);
+                var position = item.CenterAt(sampleTime);
                 var outline = item.Shape == ClipMaskShape.Polygon
-                    ? item.OutlineAt(maskTime) : Array.Empty<MaskVertex>();
+                    ? item.OutlineAt(sampleTime) : Array.Empty<MaskVertex>();
                 // Header: shape, combine, application, signed vertex count
                 // (negative = inverted; primitive count is +/-1).
                 var count = item.Shape == ClipMaskShape.Polygon ? outline.Count : 1;
-                param.MaskBank[maskIndex] = new Vector4((int)item.Shape+1,
+                param.MaskBank[offset+maskIndex] = new Vector4((int)item.Shape+1,
                     (int)item.CombineMode,(int)item.Application,item.Inverted ? -count : count);
                 // Primitives store center and dimensions; polygon uses vertex
                 // entries. Feather lives in the first entry for primitives.
-                param.MaskBank[4+maskIndex] = new Vector4((float)position.X,(float)position.Y,
+                param.MaskBank[offset+4+maskIndex] = new Vector4((float)position.X,(float)position.Y,
                     (float)item.Width,(float)item.Height);
-                var first = 8+maskIndex*GpuLayerConstants.MaskVertexBudget;
+                var first = offset+8+maskIndex*GpuLayerConstants.MaskVertexBudget;
                 if (item.Shape == ClipMaskShape.Polygon)
                 {
                     // Conservative feather-expanded bounds reject pixels
                     // that cannot contribute without evaluating every edge.
                     var padding = outline.Max(v=>v.EdgeFeather ?? item.Feather);
-                    param.MaskBank[4+maskIndex] = new Vector4(
+                    param.MaskBank[offset+4+maskIndex] = new Vector4(
                         (float)(outline.Min(v=>v.X)-padding-.00001),
                         (float)(outline.Min(v=>v.Y)-padding-.00001),
                         (float)(outline.Max(v=>v.X)+padding+.00001),
@@ -465,6 +469,7 @@ internal sealed class GpuCompositePlan
                             (float)outline[j].Y,(float)(outline[j].EdgeFeather ?? item.Feather),0);
                 }
                 else param.MaskBank[first] = new Vector4(0,0,(float)item.Feather,0);
+                }
             }
 
             var enabled = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??

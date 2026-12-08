@@ -71,10 +71,10 @@ struct alignas(16) LayerConstants {
     Float4 advancedColour,spatialEffects,additional,operation;
     Float4 polygon[8];
     Float4 effects[4];
-    Float4 maskBank[520];
+    Float4 maskBank[1560];
 };
-static_assert(sizeof(LayerConstants) == 8672,
-    "Managed GpuLayerConstants / HLSL constant buffer must both be 8672 bytes");
+static_assert(sizeof(LayerConstants) == 25312,
+    "Managed GpuLayerConstants / HLSL constant buffer must both be 25312 bytes");
 
 // All shaders are assembled from literals, never user-controlled filter text.
 // Source images and output textures are GPU-resident throughout this path.
@@ -95,7 +95,7 @@ cbuffer Params : register(b0) {
     float4 Operation;       // 0 media / 1 adjustment, polygon count
     float4 Polygon[8];     // 16 vertices (x,y pairs)
     float4 Effects[4];     // kind, animated amount, optional parameter 1 and 2
-    float4 MaskBank[520]; // 4 headers, 4 bounds, 4 x 128 (xy, feather, reserved)
+    float4 MaskBank[1560]; // 4 headers, 4 bounds, 4 x 128 (xy, feather, reserved)
 };
 struct VSOut { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
 VSOut VSMain(uint vertex : SV_VertexID) {
@@ -168,14 +168,14 @@ float MaskCoverage(float2 uv) {
 }
 // Same normalized coverage equations as ClipMaskFilterBuilder.
 // Keep the old single-mask slots only for native diagnostic clients using
-// ABI 9; managed rendering always sends the bank count for active masks.
-float BankMaskCoverage(float2 uv,int index) {
-    float4 header=MaskBank[index];
+// ABI 10; managed rendering always sends the bank count for active masks.
+float BankMaskCoverage(float2 uv,int index,int offset) {
+    float4 header=MaskBank[offset+index];
     int kind=(int)header.x;
-    int first=8+index*128;
+    int first=offset+8+index*128;
     float alpha=0;
     if(kind==3) {
-        float4 bounds=MaskBank[4+index];
+        float4 bounds=MaskBank[offset+4+index];
         if(any(uv<bounds.xy)||any(uv>bounds.zw)) return header.w<0?1:0;
         int count=clamp((int)abs(header.w),3,128);
         bool inside=false;
@@ -196,7 +196,7 @@ float BankMaskCoverage(float2 uv,int index) {
         float signedDistance=inside?nearest:-nearest;
         alpha=feather<=1e-7?(inside?1:0):smoothstep(-feather,feather,signedDistance);
     } else {
-        float4 bounds=MaskBank[4+index];
+        float4 bounds=MaskBank[offset+4+index];
         float2 halfSize=max(bounds.zw*.5,.0001);
         float2 v=abs(uv-bounds.xy);
         float signedDistance=kind==2?1-length(v/halfSize):
@@ -215,7 +215,9 @@ float MaskGroup(float2 uv,int application) {
         if(j>=count) break;
         float4 header=MaskBank[j];
         if((int)header.z!=application) continue;
-        float next=BankMaskCoverage(uv,j);
+        float next=BankMaskCoverage(uv,j,0);
+        if(MaskBank[520+j].x>0)
+            next=(next+BankMaskCoverage(uv,j,520)+BankMaskCoverage(uv,j,1040))/3;
         int combine=(int)header.y;
         if(!found) {coverage=combine==1?1-next:next;found=true;}
         else if(combine==1) coverage=min(coverage,1-next);
@@ -1461,8 +1463,8 @@ public:
 
 extern "C" {
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
-    // ABI 9 appends a four-mask bank to the constant buffer.
-    return 9;
+    // ABI 10 adds temporal mask samples.
+    return 10;
 }
 __declspec(dllexport) int __cdecl cv_composite_open(
     const wchar_t* const* paths,int count,int width,int height,
