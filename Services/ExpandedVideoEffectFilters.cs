@@ -38,7 +38,7 @@ internal static class ExpandedVideoEffectFilters
             StackEffectKind.Vignette => Rgb(depth, c =>
                 c + "(X,Y)*(1-" + amount + "*min(1,2*((X/W-" + N(P(1)) +
                 ")*(X/W-" + N(P(1)) + ")+(Y/H-" + N(P(2)) +
-                ")*(Y/H-" + N(P(2)) + "))))"),
+                ")*(Y/H-" + N(P(2)) + "))))", nearest: true),
             StackEffectKind.LensDistortion =>
                 ",lenscorrection=k1=" + amount + ":k2=" + N(P(1)) + ":i=bilinear:fc=black@0",
             StackEffectKind.NoiseReduction =>
@@ -127,7 +127,7 @@ internal static class ExpandedVideoEffectFilters
         {
             var target = max * (c == "r" ? 1 : c == "g" ? .85 : .55);
             return c + "(X,Y)+(" + N(target) + "-" + c + "(X,Y))*(" + intensity + ")";
-        });
+        }, nearest: true);
     }
 
     private static string Shadow(double strength, double distance, double angle, int depth, int max)
