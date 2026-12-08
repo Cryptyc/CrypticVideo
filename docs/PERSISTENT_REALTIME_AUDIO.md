@@ -6,16 +6,19 @@ format, including endpoint sample-rate conversion. A small remaining audio
 graph keeps one FFmpeg process for its full duration rather than rebuilding every
 60 seconds; complex/distant/nested graphs retain bounded, frame-aligned windows.
 
-For flat sequences with at most four audio-bearing tracks, no active VST3,
-no sidechain ducking and no master limiter/loudness normalization, each track
-has a bounded float PCM stem. A persistent managed mixer applies master gain,
-track gain/pan, mute/solo and sample-time automation at output, with a 5 ms
-control-change ramp. Decoder graph identity is checked before publishing a
-new immutable control snapshot. Unsupported edits restart through the existing
-pipeline. Clip and track processing remains FFmpeg-backed; export is unchanged.
-The default master limiter is intentionally not approximated: disable it only
-if the project calls for an unmastered preview. VST3 playback uses the separate streaming stage graph described below; the
-managed fader-only path above is not used for VST3 snapshots.
+For flat sequences with at most eight audio-bearing tracks, no active VST3
+or integrated loudness normalization, each track has a bounded float PCM stem.
+The managed mixer applies live three-band EQ, linked compression, gain/pan,
+mute/solo, sample-time automation, RMS sidechain ducking, master gain and a
+linked sample-peak limiter. EQ changes crossfade for 5 ms; fader changes ramp.
+Spectral noise reduction remains FFmpeg-backed and is part of stem identity.
+The default limiter now uses a zero-lookahead managed peak limiter during
+eligible preview; its dynamics and the managed EQ/compressor/ducking are not
+claimed to be bit-identical to the FFmpeg export reference. EBU normalization
+uses the reference FFmpeg path. VST3 snapshots use the separate stage graph.
+Decoder identity protects live parameter updates; unsupported edits restart.
+Diagnostics record startup, queue lead, underruns and clock-versus-wall offset;
+the latter is not a calibrated endpoint latency measurement.
 
 Clip and fade-lead delays use 48 kHz sample units instead of rounded
 milliseconds in the shared preview/export graph. Bounded trim playback retains
@@ -34,10 +37,10 @@ compatibility, device unplug, seeks, trim loops, and GPU-first playback. Compare
 preview and exported audio, and monitor resource usage and WASAPI fallback.
 
 ## Outstanding PR 10 scope
-General live DSP parameter changes, real-time master limiting/normalization
-for the managed fader-only mixer, sidechain/nested mixing in staged VST3 graphs,
-seamless transport loops, dynamic plug-in latency renegotiation and measured
-endpoint latency still require work. The current trim loop restarts at its boundary.
+Spectral NR/EBU normalization parameter updates, arbitrary clip DSP and VST3
+live parameter updates, staged VST3 sidechain/nested processing, seamless
+transport loops, dynamic plug-in latency renegotiation and measured endpoint
+latency remain outstanding.
 
 ## Persistent VST3 preview and delay compensation
 

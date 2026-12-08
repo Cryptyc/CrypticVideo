@@ -101,6 +101,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         var reportedPresented = 0;
         var reportedDropped = 0;
         var telemetryWatch = Stopwatch.StartNew();
+        var audioStartup = Stopwatch.StartNew();
         try
         {
             while (!token.IsCancellationRequested)
@@ -153,6 +154,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                 output = OpenAudioDevice(metered);
                                 audioClock = new DeviceAudioClock((IWavePosition)output);
                                 if (!StartOutput(output, generation)) return;
+                                RendererProfiler.Observe("Audio device startup (ms)",
+                                    audioStartup.Elapsed.TotalMilliseconds);
                             }
                             catch (Exception ex)
                             {
@@ -238,6 +241,14 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                             droppedFrames - reportedDropped);
                         reportedPresented = shownFrames;
                         reportedDropped = droppedFrames;
+                        if (audioClock is not null)
+                        {
+                            RendererProfiler.Observe("Audio PCM lookahead (ms)", buffers.Min(b =>
+                                b.BufferedBytes * 1000d / b.WaveFormat.AverageBytesPerSecond));
+                            RendererProfiler.Observe("Audio underrun frames", renderAudio.UnderrunFrames);
+                            RendererProfiler.Observe("Audio device clock vs wall (ms)",
+                                (fallbackClock.Elapsed.TotalSeconds - audioClock.Seconds) * 1000);
+                        }
                         PlaybackTelemetry?.Invoke(generation, new PreviewPlaybackTelemetry(
                             shownFrames, droppedFrames, maxLatenessMs,
                             Math.Max(0, Elapsed())));

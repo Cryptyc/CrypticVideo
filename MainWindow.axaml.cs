@@ -2546,12 +2546,7 @@ public partial class MainWindow : Window
             SetStatus(error);
             return;
         }
-        if (error.StartsWith("Audio preview:", StringComparison.Ordinal))
-        {
-            SetStatus(error);
-            return;
-        }
-        PausePlayback();
+         PausePlayback();
         SetViewerPreviewFeedback("Playback failed · see status bar");
         DiagnosticsLog.Write("Preview playback failure: " + error);
         SetStatus($"Preview error: {error}");

@@ -100,10 +100,27 @@ Check("persistent realtime audio: stem eligibility, controls and bounded windows
     var next = RealtimeAudioMix.TryCreate(sequence with { AudioTracks = changed })!;
     Expect(plan.CompatibleWith(next), "fader/mute edit changed stem graph");
     changed[3] = changed[3] with { EqLowDb = 3 };
-    Expect(!plan.CompatibleWith(RealtimeAudioMix.TryCreate(sequence with { AudioTracks = changed })!),
-        "EQ edit incorrectly kept old stem");
-    Expect(RealtimeAudioMix.TryCreate(sequence with { MasterAudio = new MasterAudioSettings() }) is null,
-        "master limiter must retain compatibility processing");
+    Expect(plan.CompatibleWith(RealtimeAudioMix.TryCreate(sequence with { AudioTracks = changed })!),
+        "EQ edit rebuilt the dry stem");
+    Expect(RealtimeAudioMix.TryCreate(sequence with { MasterAudio = new MasterAudioSettings() }) is not null,
+        "default master limiter prevented live processing");
+    Expect(RealtimeAudioMix.TryCreate(sequence with { MasterAudio = new MasterAudioSettings(
+        LoudnessNormalizeEnabled: true) }) is null, "EBU normalization lost its reference path");
+    var limiter = new RealtimeAudioDsp.Limiter();
+    double left = 2, right = -.5;
+    limiter.Process(true, .8, ref left, ref right);
+    Near(left, .8, "linked limiter exceeded ceiling");
+    Near(right, -.2, "limiter changed stereo balance");
+    var channel = new RealtimeAudioDsp.Channel();
+    channel.Set(RealtimeAudioDsp.Strip.From(new AudioTrackSettings(EqLowDb: 6,
+        CompressorEnabled: true, CompressorThresholdDb: -18, CompressorRatio: 4)));
+    for (var i = 0; i < 48000; i++)
+    {
+        left = right = .5;
+        channel.Process(ref left, ref right);
+        Expect(double.IsFinite(left) && double.IsFinite(right), "unstable EQ/compressor");
+    }
+    Expect(Math.Abs(left) < .5, "compressor did not reduce steady level");
     Near(RealtimeAudioMix.WindowSeconds(sequence, 0, 300), 300, "simple graph restarted");
     var distant = sequence with { Clips = new[] { clip with { Start = 100, Duration = 10 } } };
     Expect(RealtimeAudioMix.WindowSeconds(distant, 0, 300) <= 60, "distant delay not bounded");
