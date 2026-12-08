@@ -10,50 +10,62 @@ internal static class ExpandedVideoEffectFilters
     private static string N(double value) => ClipEffectFilterBuilder.Number(value);
     private static int Pixels(double value, int min = 1) =>
         Math.Max(min, (int)Math.Round(value, MidpointRounding.AwayFromZero));
-    private static string Format(int depth) => depth == 10 ? ",format=gbrap10le" : ",format=gbrap";
+    private static string Planar(int depth) => depth == 10 ? ",format=yuva444p10le" : ",format=gbrap";
+    // HDR working YUV is explicitly BT.2020 non-constant-luminance, even
+    // when the underlying adjustment canvas was generated without tags.
+    private static string Format(int depth) => depth == 10
+        ? ",scale=in_color_matrix=bt2020:out_range=pc,format=gbrap10le" : ",format=gbrap";
+    private static string Restore(int depth) => depth == 10
+        ? ",scale=out_color_matrix=bt2020:in_range=pc:out_range=tv,format=yuva444p10le,setparams=range=limited:colorspace=bt2020nc"
+        : "";
+    private static string Precise(double value) =>
+        value.ToString("0.###############", System.Globalization.CultureInfo.InvariantCulture);
     private static string Rgb(int depth, Func<string, string> expression,
         string alpha = "alpha(X,Y)", bool nearest = false) =>
         Format(depth) + ",geq=r='" + expression("r") + "':g='" + expression("g") +
         "':b='" + expression("b") + "':a='" + alpha + "':interpolation=" +
-        (nearest ? "nearest" : "bilinear");
+        (nearest ? "nearest" : "bilinear") + Restore(depth);
     private static string At(string c, string x, string y) => c + "(" + x + "," + y + ")";
 
     public static string Build(StackEffect effect, double a, string name,
-        double timeOffset, int depth)
+        double timeOffset, int depth, double pixelScale = 1)
     {
         if (Math.Abs(a) < 1e-6) return "";
+        if (!double.IsFinite(pixelScale) || pixelScale <= 0)
+            throw new ArgumentOutOfRangeException(nameof(pixelScale));
         var amount = N(a);
         double P(int slot) => StackEffectRules.ParameterValue(effect, slot);
         var max = depth == 10 ? 1023 : 255;
         return effect.Kind switch
         {
             StackEffectKind.DirectionalMotionBlur =>
-                Rgb(depth, c => Directional(c, a, P(1))),
-            StackEffectKind.Glow => Diffusion(a, P(1), name, depth, false),
-            StackEffectKind.FilmGrain => Grain(a, P(1), "0", depth),
-            StackEffectKind.AnimatedFilmGrain => Grain(a, P(1),
-                "floor((T+" + N(timeOffset) + ")*" + N(P(2)) + "+0.00001)", depth),
-            StackEffectKind.ChromaticAberration => Chromatic(a, P(1), depth),
+                Rgb(depth, c => Directional(c, a * pixelScale, P(1))),
+            StackEffectKind.Glow => Diffusion(a, P(1) * pixelScale, name, depth, false),
+            StackEffectKind.FilmGrain => Grain(a, Math.Max(1, P(1) * pixelScale), "0", depth),
+            StackEffectKind.AnimatedFilmGrain => Grain(a, Math.Max(1, P(1) * pixelScale),
+                "floor((T+" + Precise(timeOffset) + ")*" + N(P(2)) + "+0.00001)", depth),
+            StackEffectKind.ChromaticAberration => Chromatic(a * pixelScale, P(1), depth),
             StackEffectKind.RadialBlur => Rgb(depth, c => Radial(c, a, P(1), P(2))),
             StackEffectKind.Vignette => Rgb(depth, c =>
                 c + "(X,Y)*(1-" + amount + "*min(1,2*((X/W-" + N(P(1)) +
                 ")*(X/W-" + N(P(1)) + ")+(Y/H-" + N(P(2)) +
                 ")*(Y/H-" + N(P(2)) + "))))", nearest: true),
             StackEffectKind.LensDistortion =>
-                ",lenscorrection=k1=" + amount + ":k2=" + N(P(1)) + ":i=bilinear:fc=black@0",
+                Planar(depth) + ",lenscorrection=k1=" + amount + ":k2=" + N(P(1)) + ":i=bilinear:fc=black@0",
             StackEffectKind.NoiseReduction =>
-                ",median=radius=" + Pixels(a) + ":planes=7",
+                Planar(depth) + ",median=radius=" + Math.Min(127, Pixels(a * pixelScale)) + ":planes=7",
             StackEffectKind.Pixelation =>
-                ",pixelize=w=" + Pixels(a) + ":h=" + Pixels(a) + ":planes=7",
+                Planar(depth) + ",pixelize=w=" + Math.Min(1024, Pixels(a * pixelScale)) +
+                ":h=" + Math.Min(1024, Pixels(a * pixelScale)) + ":planes=7",
             StackEffectKind.EdgeDetection =>
-                Format(depth) + ",sobel=planes=7:scale=" + amount,
-            StackEffectKind.Displacement => Displacement(a, P(1), P(2), depth),
-            StackEffectKind.TiltShift => TiltShift(a, P(1), P(2), name, depth),
-            StackEffectKind.Halation => Diffusion(a, P(1), name, depth, true),
+                Format(depth) + ",sobel=planes=7:scale=" + amount + Restore(depth),
+            StackEffectKind.Displacement => Displacement(a * pixelScale, P(1), P(2), depth),
+            StackEffectKind.TiltShift => TiltShift(a, P(1), P(2), name, depth, pixelScale),
+            StackEffectKind.Halation => Diffusion(a, P(1) * pixelScale, name, depth, true),
             StackEffectKind.AdaptiveSharpen =>
-                ",cas=strength=" + amount + ":planes=7",
+                Planar(depth) + ",cas=strength=" + amount + ":planes=7",
             StackEffectKind.LensFlare => Flare(a, P(1), P(2), depth, max),
-            StackEffectKind.DropShadow => Shadow(a, P(1), P(2), depth, max),
+            StackEffectKind.DropShadow => Shadow(a, P(1) * pixelScale, P(2), depth, max, pixelScale),
             StackEffectKind.MotionTrails => Temporal(a, name, depth, 5, "1 1 2 3 5"),
             StackEffectKind.TemporalShutterBlur => Temporal(a, name, depth, 3, "1 1 1"),
             _ => throw new ArgumentOutOfRangeException(nameof(effect))
@@ -130,7 +142,7 @@ internal static class ExpandedVideoEffectFilters
         }, nearest: true);
     }
 
-    private static string Shadow(double strength, double distance, double angle, int depth, int max)
+    private static string Shadow(double strength, double distance, double angle, int depth, int max, double pixelScale)
     {
         var (x, y) = Vector(distance, angle);
         // Sample zero beyond the canvas rather than extending the edge matte.
@@ -141,8 +153,8 @@ internal static class ExpandedVideoEffectFilters
             return "if(between(" + sx + ",0,W-1)*between(" + sy +
                 ",0,H-1)," + At("alpha", sx, sy) + ",0)";
         }
-        var soft = "(" + string.Join("+", new[] { Alpha(0, 0), Alpha(-3, 0),
-            Alpha(3, 0), Alpha(0, -3), Alpha(0, 3) }) + ")/5";
+        var soft = "(" + string.Join("+", new[] { Alpha(0, 0), Alpha(-3 * pixelScale, 0),
+            Alpha(3 * pixelScale, 0), Alpha(0, -3 * pixelScale), Alpha(0, 3 * pixelScale) }) + ")/5";
         var alpha = "alpha(X,Y)";
         var combined = "(" + alpha + "+" + N(strength) + "*(" + soft +
             ")*(1-" + alpha + "/" + N(max) + "))";
@@ -168,14 +180,14 @@ internal static class ExpandedVideoEffectFilters
                 "c0_mode=screen:c0_opacity=" + opacity +
                 ":c1_mode=screen:c1_opacity=" + opacity + ":") +
             "c2_mode=screen:c2_opacity=" + opacity + ":c3_expr='A':shortest=1";
-        return Format(depth) + Branch(name, ",gblur=sigma=" + N(radius) + ":planes=7", blend);
+        return Format(depth) + Branch(name, ",gblur=sigma=" + N(radius) + ":planes=7", blend) + Restore(depth);
     }
 
-    private static string TiltShift(double strength, double centre, double width, string name, int depth)
+    private static string TiltShift(double strength, double centre, double width, string name, int depth, double pixelScale)
     {
         var weight = N(strength) + "*min(1,max(0,(abs(Y/H-" + N(centre) +
             ")-" + N(width / 2) + ")/" + N(Math.Max(.05, .5 - width / 2)) + "))";
-        return Format(depth) + Branch(name, ",gblur=sigma=10:planes=7", Blend(weight));
+        return Planar(depth) + Branch(name, ",gblur=sigma=" + N(10 * pixelScale) + ":planes=7", Blend(weight));
     }
 
     private static string Blend(string weight)
@@ -186,6 +198,6 @@ internal static class ExpandedVideoEffectFilters
     }
 
     private static string Temporal(double amount, string name, int depth, int frames, string weights) =>
-        Format(depth) + Branch(name, ",tmix=frames=" + frames + ":weights='" + weights +
+        Planar(depth) + Branch(name, ",tmix=frames=" + frames + ":weights='" + weights +
             "':planes=7", Blend(N(amount)));
 }
