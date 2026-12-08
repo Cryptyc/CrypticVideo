@@ -41,6 +41,8 @@ internal static class Vst3AudioPreparation
         sequence.AudioTracks?.Any(s => Vst3EffectRules.Active(
             s.Vst3Effects).Count > 0) == true ||
         Vst3EffectRules.Active(sequence.MasterAudio?.Vst3Effects).Count > 0 ||
+        (sequence.MasterAudio?.Buses is { } bank && bank.Ids().Any(id =>
+            Vst3EffectRules.Active(bank.Get(id).Vst3Effects).Count > 0)) ||
         sequence.Clips.Any(c => c.NestedSequence is { } child && HasEffects(child));
 
     internal static async Task<Vst3PreparedAudio> PrepareAsync(
@@ -227,6 +229,45 @@ internal static class Vst3AudioPreparation
             hidden.Add(Stem(wet, track, 0, source.DurationSeconds));
             source = source with { Clips = hidden.ToArray(),
                 AudioTracks = strips.ToArray() };
+        }
+
+        // Bounce bus inserts in dependency order. The dry branch is consumed
+        // by a muted original bus; a neutral synthetic track carries the
+        // time-aligned wet signal through its bus fader to the next bus.
+        if (source.MasterAudio?.Buses is { } bank && TimelineRenderService.HasAudio(source))
+        {
+            var order = bank.Ordered() ?? throw new InvalidOperationException("Invalid mixer bus graph.");
+            foreach (var id in order)
+            {
+                token.ThrowIfCancellationRequested();
+                var settings = bank.Get(id);
+                var chain = Vst3EffectRules.Active(settings.Vst3Effects);
+                if (settings.Mute || chain.Count == 0) continue;
+                progress?.Report(new RenderProgress(0, "Preparing submix VST3 effects: " + bank.Name(id)));
+                var dry = Temp("submix-dry");
+                var wet = Temp("submix-wet");
+                await MixToWavAsync(source with
+                {
+                    RoutingTap = id,
+                    MasterAudio = NeutralMaster with { Buses = bank }
+                }, dry, token);
+                await Vst3HostClient.ProcessWavAsync(dry, wet, chain, workspace,
+                    automationOrigin: source.AudioAutomationStart, source.DurationSeconds, token);
+                Vst3HostClient.SafeDelete(dry);
+                var index = strips.Length;
+                var solo = strips.Any(s => s.Solo);
+                strips = strips.Append(new AudioTrackSettings(Solo: solo, GainDb: settings.GainDb,
+                    Routing: new TrackAudioRouting(OutputBusId: settings.OutputBusId))).ToArray();
+                bank = bank.Set(id, settings with { Mute = true, Vst3Effects = null });
+                source = source with
+                {
+                    Clips = source.Clips.Append(Stem(wet, index, 0, source.DurationSeconds)).ToArray(),
+                    AudioTracks = strips,
+                    MasterAudio = source.MasterAudio! with { Buses = bank }
+                };
+            }
+            // No enabled insert may survive preparation, including muted buses.
+            source = source with { MasterAudio = source.MasterAudio! with { Buses = bank.WithoutPlugins() } };
         }
 
         var master = Vst3EffectRules.Active(source.MasterAudio?.Vst3Effects);

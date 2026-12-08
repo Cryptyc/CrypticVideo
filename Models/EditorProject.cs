@@ -309,6 +309,15 @@ public sealed record AudioAutomationPoint(double Time, double Value);
 public enum MixerDestination { Master, Dialogue, Music, Effects, Auxiliary }
 public enum MixerChannelMapping { Stereo, MonoSum, LeftMono, RightMono, Swap }
 
+public sealed record MixerSend(string DestinationId = "Auxiliary",
+    double GainDb = -12, bool PreFader = false, bool Enabled = false)
+{
+    public static bool Valid(MixerSend? send) => send is not null &&
+        send.DestinationId is { Length: > 0 and <= 128 } &&
+        send.DestinationId != "Master" &&
+        double.IsFinite(send.GainDb) && send.GainDb is >= -60 and <= 12;
+}
+
 public sealed record TrackAudioRouting(
     MixerDestination Output = MixerDestination.Master,
     MixerDestination Send = MixerDestination.Auxiliary,
@@ -316,19 +325,46 @@ public sealed record TrackAudioRouting(
     double SendGainDb = -12,
     bool PreFader = false,
     MixerChannelMapping ChannelMapping = MixerChannelMapping.Stereo,
-    string DetectorTrackId = "")
+    string DetectorTrackId = "",
+    string? OutputBusId = null,
+    IReadOnlyList<MixerSend>? AdditionalSends = null)
 {
+    public const int MaxAdditionalSends = 4;
+    public string OutputId => OutputBusId ?? Output.ToString();
+
+    public IEnumerable<MixerSend> Sends()
+    {
+        if (SendEnabled) yield return new(Send.ToString(), SendGainDb, PreFader, true);
+        foreach (var send in AdditionalSends ?? Array.Empty<MixerSend>())
+            if (send.Enabled) yield return send;
+    }
+
+    public MixerSend Additional(int slot) =>
+        AdditionalSends is { } sends && slot < sends.Count ? sends[slot] : new();
+
+    public TrackAudioRouting SetAdditional(int slot, Func<MixerSend, MixerSend> change)
+    {
+        if (slot < 0 || slot >= MaxAdditionalSends) throw new ArgumentOutOfRangeException(nameof(slot));
+        var sends = Enumerable.Range(0, MaxAdditionalSends).Select(Additional).ToArray();
+        sends[slot] = change(sends[slot]);
+        return this with { AdditionalSends = sends };
+    }
+
     public static bool Valid(TrackAudioRouting? route) => route is null ||
         (Enum.IsDefined(route.Output) && Enum.IsDefined(route.Send) &&
          route.Send != MixerDestination.Master && Enum.IsDefined(route.ChannelMapping) &&
          double.IsFinite(route.SendGainDb) && route.SendGainDb is >= -60 and <= 12 &&
-         route.DetectorTrackId is { Length: <= 128 });
+         route.DetectorTrackId is { Length: <= 128 } &&
+         (route.OutputBusId is null || route.OutputBusId.Length is > 0 and <= 128) &&
+         (route.AdditionalSends is null || route.AdditionalSends.Count <= MaxAdditionalSends &&
+          route.AdditionalSends.All(MixerSend.Valid)));
 }
 
 public sealed record MixerBusSettings(
     double GainDb = 0, bool Mute = false,
     double EqLowDb = 0, double EqMidDb = 0, double EqHighDb = 0,
-    bool CompressorEnabled = false, double ThresholdDb = -18, double Ratio = 3)
+    bool CompressorEnabled = false, double ThresholdDb = -18, double Ratio = 3,
+    string OutputBusId = "Master", IReadOnlyList<Vst3EffectInstance>? Vst3Effects = null)
 {
     public static bool Valid(MixerBusSettings? bus) => bus is null ||
         (double.IsFinite(bus.GainDb) && bus.GainDb is >= -60 and <= 12 &&
@@ -336,14 +372,17 @@ public sealed record MixerBusSettings(
          double.IsFinite(bus.EqMidDb) && bus.EqMidDb is >= -15 and <= 15 &&
          double.IsFinite(bus.EqHighDb) && bus.EqHighDb is >= -15 and <= 15 &&
          double.IsFinite(bus.ThresholdDb) && bus.ThresholdDb is >= -48 and <= 0 &&
-         double.IsFinite(bus.Ratio) && bus.Ratio is >= 1 and <= 10);
+         double.IsFinite(bus.Ratio) && bus.Ratio is >= 1 and <= 10 &&
+         bus.OutputBusId is { Length: > 0 and <= 128 } && Vst3EffectRules.Valid(bus.Vst3Effects));
 }
 
-// Value-only records: snapshots, undo and serialization need no mutable
-// routing collections or separate track-index bookkeeping.
+public sealed record CustomMixerBus(string Id, string Name, MixerBusSettings Settings);
+
+// Replace collections rather than mutating them; render snapshots detach chains.
 public sealed record MixerBusBank(
     MixerBusSettings? Dialogue = null, MixerBusSettings? Music = null,
-    MixerBusSettings? Effects = null, MixerBusSettings? Auxiliary = null)
+    MixerBusSettings? Effects = null, MixerBusSettings? Auxiliary = null,
+    IReadOnlyList<CustomMixerBus>? Custom = null)
 {
     public MixerBusSettings Get(MixerDestination destination) =>
         (destination switch
@@ -365,9 +404,66 @@ public sealed record MixerBusBank(
             _ => throw new ArgumentOutOfRangeException(nameof(destination))
         };
 
+    public const int MaxCustomBuses = 12;
+    public static readonly string[] BuiltInIds = { "Dialogue", "Music", "Effects", "Auxiliary" };
+
+    public IEnumerable<string> Ids() => BuiltInIds.Concat(
+        (Custom ?? Array.Empty<CustomMixerBus>()).Select(b => b.Id));
+    public string Name(string id) => Custom?.FirstOrDefault(b => b.Id == id)?.Name ?? id;
+    public MixerBusSettings Get(string id) => BuiltInIds.Contains(id)
+        ? Get(Enum.Parse<MixerDestination>(id))
+        : Custom?.FirstOrDefault(b => b.Id == id)?.Settings ?? new();
+
+    public MixerBusBank Set(string id, MixerBusSettings settings) => BuiltInIds.Contains(id)
+        ? Set(Enum.Parse<MixerDestination>(id), settings)
+        : this with { Custom = (Custom ?? Array.Empty<CustomMixerBus>())
+            .Select(b => b.Id == id ? b with { Settings = settings } : b).ToArray() };
+
+    public bool Contains(string id) => id == "Master" || Ids().Contains(id);
+    public bool Accepts(TrackAudioRouting? route) => TrackAudioRouting.Valid(route) &&
+        (route is null || Contains(route.OutputId) &&
+         (route.AdditionalSends?.All(s => Contains(s.DestinationId)) ?? true));
+
+    // Source before destination, deterministic even for disconnected buses.
+    // Null means a missing target, duplicate ID or feedback cycle.
+    public string[]? Ordered()
+    {
+        var ids = Ids().ToArray();
+        if (ids.Distinct(StringComparer.Ordinal).Count() != ids.Length ||
+            ids.Contains("Master")) return null;
+        var known = ids.ToHashSet(StringComparer.Ordinal);
+        var remaining = ids.ToList();
+        var ordered = new List<string>();
+        if (ids.Any(id => Get(id).OutputBusId != "Master" &&
+            !known.Contains(Get(id).OutputBusId))) return null;
+        while (remaining.Count > 0)
+        {
+            var next = remaining.FirstOrDefault(id =>
+                !remaining.Any(other => Get(other).OutputBusId == id));
+            if (next is null) return null;
+            ordered.Add(next);
+            remaining.Remove(next);
+        }
+        return ordered.ToArray();
+    }
+
     public static bool Valid(MixerBusBank? bank) => bank is null ||
         (MixerBusSettings.Valid(bank.Dialogue) && MixerBusSettings.Valid(bank.Music) &&
-         MixerBusSettings.Valid(bank.Effects) && MixerBusSettings.Valid(bank.Auxiliary));
+         MixerBusSettings.Valid(bank.Effects) && MixerBusSettings.Valid(bank.Auxiliary) &&
+         (bank.Custom is null || bank.Custom.Count <= MaxCustomBuses &&
+          bank.Custom.All(b => b is not null && b.Id is { Length: > 0 and <= 128 } &&
+              b.Name is { Length: > 0 and <= 80 } && !string.IsNullOrWhiteSpace(b.Name) &&
+              b.Settings is not null && MixerBusSettings.Valid(b.Settings))) &&
+         bank.Ordered() is not null);
+
+    public MixerBusBank WithoutPlugins() => Transform(s => s with { Vst3Effects = null });
+
+    public MixerBusBank Transform(Func<MixerBusSettings, MixerBusSettings> change)
+    {
+        var bank = this;
+        foreach (var id in Ids()) bank = bank.Set(id, change(Get(id)));
+        return bank;
+    }
 }
 
 /// <summary>Immutable, non-destructive channel strip for a timeline track.</summary>

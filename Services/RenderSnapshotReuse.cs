@@ -48,15 +48,29 @@ internal static class RenderSnapshotReuse
 
     internal static bool TrackEqual(AudioTrackSettings? a, AudioTrackSettings? b) =>
         a is null ? b is null : b is not null &&
-        (a with { GainAutomation = null, PanAutomation = null, Vst3Effects = null }) ==
-        (b with { GainAutomation = null, PanAutomation = null, Vst3Effects = null }) &&
+        (a with { GainAutomation = null, PanAutomation = null, Vst3Effects = null, Routing = null }) ==
+        (b with { GainAutomation = null, PanAutomation = null, Vst3Effects = null, Routing = null }) &&
+        RouteEqual(a.Routing, b.Routing) &&
         Same(a.GainAutomation,b.GainAutomation) && Same(a.PanAutomation,b.PanAutomation) &&
         Same(a.Vst3Effects,b.Vst3Effects,VstEqual);
 
+    private static bool RouteEqual(TrackAudioRouting? a, TrackAudioRouting? b) =>
+        a is null ? b is null : b is not null &&
+        (a with { AdditionalSends = null }) == (b with { AdditionalSends = null }) &&
+        Same(a.AdditionalSends, b.AdditionalSends);
+
+    private static bool BusEqual(MixerBusSettings a, MixerBusSettings b) =>
+        (a with { Vst3Effects = null }) == (b with { Vst3Effects = null }) &&
+        Same(a.Vst3Effects, b.Vst3Effects, VstEqual);
+
+    private static bool BankEqual(MixerBusBank? a, MixerBusBank? b) =>
+        a is null ? b is null : b is not null && a.Ids().SequenceEqual(b.Ids()) &&
+        a.Ids().All(id => a.Name(id) == b.Name(id) && BusEqual(a.Get(id), b.Get(id)));
+
     private static bool MasterEqual(MasterAudioSettings? a, MasterAudioSettings? b) =>
         a is null ? b is null : b is not null &&
-        (a with { Vst3Effects = null }) == (b with { Vst3Effects = null }) &&
-        Same(a.Vst3Effects,b.Vst3Effects,VstEqual);
+        (a with { Vst3Effects = null, Buses = null }) == (b with { Vst3Effects = null, Buses = null }) &&
+        BankEqual(a.Buses, b.Buses) && Same(a.Vst3Effects,b.Vst3Effects,VstEqual);
 
     // Capture detaches nested collection payloads before sharing them with
     // a later snapshot. Record equality alone cannot prove array contents.
@@ -71,11 +85,13 @@ internal static class RenderSnapshotReuse
     {
         GainAutomation = track.GainAutomation?.ToArray(),
         PanAutomation = track.PanAutomation?.ToArray(),
+        Routing = track.Routing is { } route ? route with { AdditionalSends = route.AdditionalSends?.ToArray() } : null,
         Vst3Effects = DetachVst(track.Vst3Effects)
     };
 
     internal static MasterAudioSettings DetachMaster(MasterAudioSettings master) =>
-        master with { Vst3Effects = DetachVst(master.Vst3Effects) };
+        master with { Vst3Effects = DetachVst(master.Vst3Effects),
+            Buses = master.Buses?.Transform(b => b with { Vst3Effects = DetachVst(b.Vst3Effects) }) };
 
     private static bool EffectsEqual(ClipEffects a, ClipEffects b) =>
         (a with { EffectStack = null, Masks = null, DialogueCleanup = null }) ==

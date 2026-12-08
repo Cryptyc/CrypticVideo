@@ -213,7 +213,8 @@ internal static partial class ProjectFileService
         if (strips is null || strips.Count != count) return "its mixer strips do not match its tracks";
         for (var i = 0; i < strips.Count; i++)
             if (!ValidAudioStrip(strips[i])) return $"the mixer strip for track {i + 1} has a value out of range";
-        if (!ValidMasterBus(master)) return "its master bus has a value out of range";
+        if (!ValidMasterBus(master)) return "its master bus has a value out of range or invalid routing graph";
+        if (strips.Any(s => !(master!.Buses ?? new()).Accepts(s.Routing))) return "a mixer route points to a missing bus";
         return null;
     }
 

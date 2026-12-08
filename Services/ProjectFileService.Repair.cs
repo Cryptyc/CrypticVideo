@@ -184,6 +184,13 @@ internal static partial class ProjectFileService
             master = RepairMaster(master);
             note?.Invoke("its master bus settings were out of range and were corrected");
         }
+        for (var i = 0; i < strips.Count; i++)
+        {
+            var bank = master!.Buses ?? new MixerBusBank();
+            if (bank.Accepts(strips[i].Routing)) continue;
+            strips[i] = strips[i] with { Routing = null };
+            note?.Invoke("Reset a mixer route pointing to a missing bus.");
+        }
         return (locked, strips, master!);
     }
 

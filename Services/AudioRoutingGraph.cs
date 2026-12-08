@@ -3,9 +3,7 @@ using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
-/// <summary>Bounded stereo routing DAG. Tracks feed a master or fixed submix,
-/// with one optional pre/post-fader auxiliary send. Buses feed master only,
-/// so feedback cycles cannot be constructed by edited or loaded projects.</summary>
+/// <summary>Bounded stereo routing DAG with independent sends and topologically ordered submixes.</summary>
 internal static class AudioRoutingGraph
 {
     internal static bool ActiveHere(RenderSequence sequence) =>
@@ -31,7 +29,8 @@ internal static class AudioRoutingGraph
     {
         var route = sequence.AudioTracks?[target].Routing;
         var start = sequence.Tracks?.Count(t => t.Kind == TimelineTrackKind.Video) ?? 3;
-        var candidates = available.Where(i => i != target && i >= start).ToArray();
+        var candidates = available.Where(i => i != target && i >= start &&
+            (sequence.Tracks is null || i < sequence.Tracks.Count)).ToArray();
         if (!string.IsNullOrEmpty(route?.DetectorTrackId))
             return sequence.Tracks is { } tracks
                 ? candidates.FirstOrDefault(i => i < tracks.Count &&
@@ -46,15 +45,25 @@ internal static class AudioRoutingGraph
             i >= 0 && i < strips.Count ? strips[i] : new();
         TrackAudioRouting Route(int i) => Strip(i).Routing ?? new();
         var bank = sequence.MasterAudio?.Buses ?? new();
-        var destinations = Enum.GetValues<MixerDestination>()
-            .ToDictionary(d => d, _ => new List<string>());
+        var order = bank.Ordered() ?? throw new InvalidOperationException("Invalid audio bus routing graph.");
+        var destinations = bank.Ids().Prepend("Master").ToDictionary(d => d, _ => new List<string>());
         var programme = new Dictionary<int, string>();
-        void Send(int track, string input)
+        string SplitSends(int track, string signal, bool pre)
         {
-            var route = Route(track);
-            var label = $"[routeSend{track}]";
-            output.Append(input + Gain(route.SendGainDb) + label + ";");
-            destinations[route.Send].Add(label);
+            var sends = Route(track).Sends().Where(s => s.PreFader == pre).ToArray();
+            if (sends.Length == 0) return signal;
+            var main = pre ? $"[routeFaderIn{track}]" : $"[routeMain{track}]";
+            var prefix = pre ? "routePreSend" : "routePostSend";
+            output.Append(signal + $"asplit={sends.Length + 1}" + main);
+            for (var i = 0; i < sends.Length; i++) output.Append($"[{prefix}{track}_{i}]");
+            output.Append(';');
+            for (var i = 0; i < sends.Length; i++)
+            {
+                var label = $"[routeSend{track}_{(pre ? 0 : 1)}_{i}]";
+                output.Append($"[{prefix}{track}_{i}]" + Gain(sends[i].GainDb) + label + ";");
+                destinations[sends[i].DestinationId].Add(label);
+            }
+            return main;
         }
 
         foreach (var (track, raw) in rawTracks.OrderBy(x => x.Key))
@@ -63,12 +72,7 @@ internal static class AudioRoutingGraph
             var pre = $"[routePre{track}]";
             output.Append(raw + ChannelFilter(route.ChannelMapping) + "," +
                 AudioMixerFilterBuilder.TrackInserts(Strip(track)) + pre + ";");
-            if (route.SendEnabled && route.PreFader)
-            {
-                output.Append(pre + $"asplit=2[routeFaderIn{track}][routePreSend{track}];");
-                pre = $"[routeFaderIn{track}]";
-                Send(track, $"[routePreSend{track}]");
-            }
+            pre = SplitSends(track, pre, true);
             var post = $"[routePost{track}]";
             output.Append(pre + AudioMixerFilterBuilder.TrackFader(Strip(track),
                 sequence.AudioAutomationStart) + post + ";");
@@ -98,17 +102,13 @@ internal static class AudioRoutingGraph
         foreach (var (track, original) in programme)
         {
             var route = Route(track);
-            var signal = original;
-            if (route.SendEnabled && !route.PreFader)
-            {
-                output.Append(signal + $"asplit=2[routeMain{track}][routePostSend{track}];");
-                signal = $"[routeMain{track}]";
-                Send(track, $"[routePostSend{track}]");
-            }
-            destinations[route.Output].Add(signal);
+            destinations[route.OutputId].Add(SplitSends(track, original, false));
         }
-        var master = destinations[MixerDestination.Master];
-        foreach (var destination in Enum.GetValues<MixerDestination>().Where(d => d != MixerDestination.Master))
+
+        var master = destinations["Master"];
+        var tap = new List<string>();
+        var busIds = bank.Ids().ToArray();
+        foreach (var destination in order)
         {
             var inputs = destinations[destination];
             if (inputs.Count == 0) continue;
@@ -125,10 +125,23 @@ internal static class AudioRoutingGraph
                 EqLowDb: bus.EqLowDb, EqMidDb: bus.EqMidDb, EqHighDb: bus.EqHighDb,
                 CompressorEnabled: bus.CompressorEnabled, CompressorThresholdDb: bus.ThresholdDb,
                 CompressorRatio: bus.Ratio);
-            var label = $"[routeBus{(int)destination}]";
-            output.Append(AudioMixerFilterBuilder.TrackFilters(strip) + label + ";");
-            master.Add(label);
+            var index = Array.IndexOf(busIds, destination) + 1;
+            var label = $"[routeBus{index}]";
+            // An offline VST insert tap is before the bus fader. The wet
+            // replacement is injected downstream, not fed back into this bus.
+            if (sequence.RoutingTap == destination)
+            {
+                output.Append(AudioMixerFilterBuilder.TrackInserts(strip) + label + ";");
+                tap.Add(label);
+            }
+            else
+            {
+                output.Append(AudioMixerFilterBuilder.TrackFilters(strip) + label + ";");
+                destinations[bus.OutputBusId].Add(label);
+            }
         }
-        return master;
+        if (sequence.RoutingTap is null) return master;
+        foreach (var input in master) output.Append(input + "anullsink;");
+        return tap;
     }
 }

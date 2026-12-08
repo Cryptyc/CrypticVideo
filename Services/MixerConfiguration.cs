@@ -20,7 +20,7 @@ internal sealed record MixerConfiguration(int Version,
             if (strips[i].Routing is { } route)
                 strips[i] = strips[i] with { Routing = route with { DetectorTrackId = "" } };
         return new(1, project.Tracks.Select(t => t.Kind).ToArray(), strips,
-            project.MasterAudio with { Vst3Effects = null }, ids);
+            project.MasterAudio with { Vst3Effects = null, Buses = project.MasterAudio.Buses?.WithoutPlugins() }, ids);
     }
 
     internal bool ValidFor(EditorProject project) =>
@@ -32,6 +32,8 @@ internal sealed record MixerConfiguration(int Version,
             s.PanAutomation is null && s.Vst3Effects is null &&
             ProjectFileService.ValidAudioStrip(s)) &&
         Master.Vst3Effects is null && ProjectFileService.ValidMasterBus(Master) &&
+        Strips.All(s => (Master.Buses ?? new()).Accepts(s.Routing)) &&
+        (Master.Buses is null || Master.Buses.Ids().All(id => Master.Buses.Get(id).Vst3Effects is null)) &&
         DetectorIndices.Select((source, target) => source == -1 ||
             (source >= 0 && source < TrackKinds.Length && source != target &&
              TrackKinds[source] == TimelineTrackKind.Audio &&
@@ -55,6 +57,16 @@ internal sealed record MixerConfiguration(int Version,
                 Routing = route with { DetectorTrackId = detector < 0 ? "" : project.Tracks[detector].Id }
             };
         }).ToArray();
-        return (strips, Master with { Vst3Effects = project.MasterAudio.Vst3Effects });
+        // Preserve existing insert chains for stable bus IDs. Refuse a
+        // configuration that would remove a bus containing plug-ins.
+        var oldBank = project.MasterAudio.Buses ?? new MixerBusBank();
+        var newBank = Master.Buses ?? new MixerBusBank();
+        if (oldBank.Ids().Any(id => !newBank.Contains(id) &&
+            (oldBank.Get(id).Vst3Effects?.Count ?? 0) > 0))
+            throw new InvalidDataException("Configuration would remove a bus with VST3 inserts.");
+        foreach (var id in newBank.Ids())
+            if (oldBank.Contains(id) && oldBank.Get(id).Vst3Effects is { Count: > 0 } chain)
+                newBank = newBank.Set(id, newBank.Get(id) with { Vst3Effects = chain });
+        return (strips, Master with { Vst3Effects = project.MasterAudio.Vst3Effects, Buses = newBank });
     }
 }
