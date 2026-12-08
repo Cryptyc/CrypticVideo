@@ -42,9 +42,12 @@ internal sealed record TimelineEffectDefinition(
             return false;
         return Kind switch
         {
-            TimelineEffectKind.VideoStyle or TimelineEffectKind.ColourLook or
-                TimelineEffectKind.VideoAdjustment =>
+            TimelineEffectKind.VideoStyle or TimelineEffectKind.ColourLook =>
                 !clip.IsAudio && clip.Title is null,
+            TimelineEffectKind.VideoAdjustment =>
+                !clip.IsAudio && (clip.Title is null ||
+                    (StackEffectKind)Value == StackEffectKind.DropShadow) &&
+                (!clip.IsAdjustmentLayer || (StackEffectKind)Value != StackEffectKind.DropShadow),
             TimelineEffectKind.VideoRoto =>
                 !clip.IsAudio && clip.Masks.Count < ClipMask.MaxPerClip,
             TimelineEffectKind.VideoKey =>
