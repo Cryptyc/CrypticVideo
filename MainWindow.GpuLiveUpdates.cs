@@ -81,7 +81,8 @@ public partial class MainWindow
                     _activePlaybackAudioIdentity ??= Vst3RealtimePreview.Identity(playing);
                     soundIdentity = Vst3RealtimePreview.Identity(fresh);
                     if (!string.Equals(_activePlaybackAudioIdentity, soundIdentity,
-                            StringComparison.Ordinal)) return false;
+                            StringComparison.Ordinal) &&
+                        !_compositePlayer.TryUpdateVst3Audio(fresh, _activePlaybackGeneration)) return false;
                 }
                 else
                 {

@@ -20,17 +20,24 @@ internal sealed class Vst3StreamSession : IVst3StreamingSession
 {
     private readonly ChildProcess _child;
     private readonly byte[] _header = new byte[4];
+    private readonly Func<Vst3EffectInstance[]?>? _live;
+    private IReadOnlyList<Vst3EffectInstance> _last;
     public int Latency { get; }
 
-    private Vst3StreamSession(ChildProcess child, int latency)
+    private Vst3StreamSession(ChildProcess child, int latency,
+        IReadOnlyList<Vst3EffectInstance> initial, Func<Vst3EffectInstance[]?>? live)
     {
         _child = child;
         Latency = latency;
+        _last = initial;
+        _live = live;
     }
 
     internal static async Task<Vst3StreamSession> OpenAsync(
-        IReadOnlyList<Vst3EffectInstance> chain, double origin, CancellationToken token)
+        IReadOnlyList<Vst3EffectInstance> chain, double origin, CancellationToken token,
+        Func<Vst3EffectInstance[]?>? live = null)
     {
+        chain = live?.Invoke() ?? chain;
         if (!Vst3HostClient.Available)
             throw new InvalidOperationException("Install the updated isolated VST3 worker to preview this effect.");
         if (!Vst3EffectRules.Valid(chain) || !chain.Any(e => e.Active))
@@ -67,7 +74,7 @@ internal sealed class Vst3StreamSession : IVst3StreamingSession
             if (BinaryPrimitives.ReadInt32LittleEndian(handshake) != Vst3StreamingProtocol.Magic ||
                 latency < 0 || latency > Vst3StreamingProtocol.MaxLatency)
                 throw new InvalidDataException("Unsupported VST3 streaming worker protocol or invalid latency.");
-            return new Vst3StreamSession(child, latency);
+            return new Vst3StreamSession(child, latency, chain, live);
         }
         catch
         {
@@ -90,12 +97,32 @@ internal sealed class Vst3StreamSession : IVst3StreamingSession
         {
             var stdin = _child.Process.StandardInput.BaseStream;
             var stdout = _child.Process.StandardOutput.BaseStream;
+            if (_live?.Invoke() is { } next && !ReferenceEquals(next, _last))
+            {
+                var payload = JsonSerializer.SerializeToUtf8Bytes(next.Select(e =>
+                    e.Parameters?.ToArray() ?? Array.Empty<Vst3ParameterSetting>()).ToArray());
+                if (payload.Length > Vst3StreamingProtocol.MaxParameterBytes)
+                    throw new InvalidDataException("VST3 live parameter payload exceeds limit.");
+                BinaryPrimitives.WriteInt32LittleEndian(_header, Vst3StreamingProtocol.ParametersCommand);
+                await stdin.WriteAsync(_header, limit.Token);
+                BinaryPrimitives.WriteInt32LittleEndian(_header, payload.Length);
+                await stdin.WriteAsync(_header, limit.Token);
+                await stdin.WriteAsync(payload, limit.Token);
+                _last = next;
+            }
             BinaryPrimitives.WriteInt32LittleEndian(_header, frames);
             await stdin.WriteAsync(_header, limit.Token);
             await stdin.WriteAsync(input, limit.Token);
             await stdin.FlushAsync(limit.Token);
             await stdout.ReadExactlyAsync(_header, limit.Token);
-            if (BinaryPrimitives.ReadInt32LittleEndian(_header) != frames)
+            var response = BinaryPrimitives.ReadInt32LittleEndian(_header);
+            if (response == Vst3StreamingProtocol.LatencyChangedResponse)
+            {
+                await stdout.ReadExactlyAsync(_header, limit.Token);
+                var changed = BinaryPrimitives.ReadInt32LittleEndian(_header);
+                throw new Vst3LatencyChangedException(Latency, changed);
+            }
+            if (response != frames)
                 throw new IOException("Invalid VST3 block response.");
             var result = new byte[input.Length];
             await stdout.ReadExactlyAsync(result, limit.Token);
@@ -137,4 +164,10 @@ internal sealed class Vst3StreamSession : IVst3StreamingSession
     }
 
     public void Dispose() => _child.Dispose();
+}
+
+internal sealed class Vst3LatencyChangedException : InvalidOperationException
+{
+    public Vst3LatencyChangedException(int before, int after)
+        : base($"VST3 latency changed ({before} → {after} samples); preview must re-prime.") { }
 }

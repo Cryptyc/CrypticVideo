@@ -1735,8 +1735,13 @@ public partial class MainWindow : Window
             {
                 if (!CanStreamVst3Preview(playing) || !CanStreamVst3Preview(current)) return false;
                 _activePlaybackAudioIdentity ??= Vst3RealtimePreview.Identity(playing);
-                return string.Equals(_activePlaybackAudioIdentity,
-                    Vst3RealtimePreview.Identity(current), StringComparison.Ordinal);
+                var identity = Vst3RealtimePreview.Identity(current);
+                if (string.Equals(_activePlaybackAudioIdentity, identity, StringComparison.Ordinal))
+                    return true;
+                if (!_compositePlayer.TryUpdateVst3Audio(current, _activePlaybackGeneration)) return false;
+                _activePlaybackSequence = current;
+                _activePlaybackAudioIdentity = identity;
+                return true;
             }
             if (_compositePlayer.TryUpdateRealtimeAudio(current, _activePlaybackGeneration))
             {
@@ -2540,6 +2545,7 @@ public partial class MainWindow : Window
     private void OnPlaybackFailure(int generation, string error)
     {
         if (_closing || generation != _activePlaybackGeneration) return;
+        if (TryRecoverVstLatency(error)) return;
         if (_professionalTrimPlaybackEnd.HasValue && _professionalTrimLoopFailed is { } loopFailed)
         {
             loopFailed(error);

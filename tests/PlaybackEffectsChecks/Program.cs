@@ -92,6 +92,15 @@ Check("VST3 streaming delay compensation: serial and parallel chains", () =>
         { Vst3Effects = new[] { effect with { StateBase64 = "AA==" } } } } };
     Expect(Vst3RealtimePreview.Identity(sequence) != Vst3RealtimePreview.Identity(changed),
         "plugin state missing from live identity");
+    var live = Vst3LiveControls.TryCreate(sequence)!;
+    var parameters = sequence with { Clips = new[] { clip with
+        { Vst3Effects = new[] { effect with { Parameters = new[] { new Vst3ParameterSetting(3, .7) } } } } } };
+    var update = Vst3LiveControls.TryCreate(parameters)!;
+    Expect(live.CompatibleWith(update), "parameter edit rebuilt plugin chain");
+    Expect(!live.CompatibleWith(Vst3LiveControls.TryCreate(changed)!), "preset edit retained native chain");
+    live.Publish(update);
+    Near(live.Chain(Vst3LiveControls.ClipKey(clip))![0].Parameters![0].Value, .7,
+        "parameter update did not reach retained chain");
     strips[3] = strips[3] with { DuckingEnabled = true };
     Expect(!Vst3RealtimePreview.CanStream(sequence), "unsupported staged ducking accepted");
     var masterOnly = sequence with { Clips = new[] { clip with { Vst3Effects = null } },

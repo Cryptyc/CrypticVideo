@@ -5,7 +5,10 @@ namespace CrypticVideo.Services;
 // session, no vendor code or pipe waits on the device callback.
 internal static class Vst3StreamingProtocol
 {
-    public const int Magic = 0x43563331; // CV31
+    public const int Magic = 0x43563332; // CV32
+    public const int ParametersCommand = -1;
+    public const int LatencyChangedResponse = -2;
+    public const int MaxParameterBytes = 16 * 1024 * 1024;
     public const int Rate = 48000;
     public const int BlockFrames = 512;
     public const int FrameBytes = 8;

@@ -13,6 +13,22 @@ public partial class MainWindow
     private Vst3PreparedAudio? _vstPreparedAudio;
     private string? _vstPreparedKey;
     private string? _vstPreparingKey;
+    private long _vstLatencyRecoveryRevision = -1;
+
+    private bool TryRecoverVstLatency(string error)
+    {
+        if (!_playingRequested || _professionalTrimPlaybackEnd.HasValue ||
+            !error.Contains("VST3 latency changed", StringComparison.Ordinal) ||
+            _vstLatencyRecoveryRevision == _revision) return false;
+        // One automatic recovery per edit revision. Repeated autonomous
+        // latency changes must stop explicitly rather than loop forever.
+        _vstLatencyRecoveryRevision = _revision;
+        _activePlaybackGeneration = -1;
+        _compositePlayer.Stop();
+        SetStatus("VST3 latency changed; re-priming compensated audio at the playhead.");
+        PlayCurrentSegment();
+        return true;
+    }
 
     private static readonly JsonSerializerOptions VstPreviewKeyJson = new()
     {

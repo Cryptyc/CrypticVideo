@@ -263,6 +263,7 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
     using var reader = new BinaryReader(input);
     using var writer = new BinaryWriter(output);
     var opened = new List<(Vst3Module Module, Vst3Plugin Plugin, Vst3EffectInstance Config)>();
+    var defaults = new List<Dictionary<uint, double>>();
     try
     {
         foreach (var effect in chain.Where(e => e.Active))
@@ -274,6 +275,8 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
                 plugin = Open(module, effect.ClassId);
                 if (effect.StateBase64.Length > 0)
                     plugin.LoadState(Convert.FromBase64String(effect.StateBase64));
+                defaults.Add(plugin.Parameters.Where(p => !p.IsReadOnly)
+                    .ToDictionary(p => p.Id, p => p.NormalizedValue));
                 foreach (var setting in effect.Parameters ?? Array.Empty<Vst3ParameterSetting>())
                     if (plugin.Parameters.TryGetById(setting.ParameterId, out var parameter) &&
                         !parameter.IsReadOnly)
@@ -287,8 +290,20 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
             }
         }
 
-        var prefix = Vst3StreamingProtocol.PrefixLatencies(
+        var settings = opened.Select(item => item.Config.Parameters?.ToArray() ??
+            Array.Empty<Vst3ParameterSetting>()).ToArray();
+         var prefix = Vst3StreamingProtocol.PrefixLatencies(
             opened.Select(item => (long)item.Plugin.LatencySamples));
+        bool Changed()
+        {
+            var actual = Vst3StreamingProtocol.PrefixLatencies(
+                opened.Select(item => (long)item.Plugin.LatencySamples));
+            if (actual.SequenceEqual(prefix)) return false;
+            writer.Write(Vst3StreamingProtocol.LatencyChangedResponse);
+            writer.Write(actual[^1]);
+            writer.Flush();
+            return true;
+        }
         writer.Write(Vst3StreamingProtocol.Magic);
         writer.Write(prefix[^1]);
         writer.Flush();
@@ -303,6 +318,28 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
             try { frames = reader.ReadInt32(); }
             catch (EndOfStreamException) { break; }
             if (frames == 0) break;
+            if (frames == Vst3StreamingProtocol.ParametersCommand)
+            {
+                var size = reader.ReadInt32();
+                if (size <= 0 || size > Vst3StreamingProtocol.MaxParameterBytes)
+                    throw new InvalidDataException("Invalid live parameter payload length.");
+                var payload = reader.ReadBytes(size);
+                if (payload.Length != size) throw new EndOfStreamException("Truncated live parameters.");
+                var next = JsonSerializer.Deserialize<Vst3ParameterSetting[][]>(payload);
+                if (next is null || next.Length != opened.Count || next.Any(values =>
+                    values is null || values.Length > 256 || !values.All(Vst3ParameterSetting.IsValid) ||
+                    values.Select(p => p.ParameterId).Distinct().Count() != values.Length))
+                    throw new InvalidDataException("Invalid live VST3 parameters.");
+                for (var i = 0; i < next.Length; i++)
+                    foreach (var old in settings[i])
+                        if (!next[i].Any(p => p.ParameterId == old.ParameterId) &&
+                            defaults[i].TryGetValue(old.ParameterId, out var value) &&
+                            opened[i].Plugin.Parameters.TryGetById(old.ParameterId, out var parameter) &&
+                            !parameter.IsReadOnly)
+                            parameter.NormalizedValue = value;
+                settings = next;
+                continue;
+            }
             if (frames < 0 || frames > Vst3StreamingProtocol.BlockFrames)
                 throw new InvalidDataException("Invalid VST3 streaming block length");
             var length = frames * Vst3StreamingProtocol.FrameBytes;
@@ -310,20 +347,20 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
             MemoryMarshal.Cast<byte, float>(bytes.AsSpan(0, length)).CopyTo(a);
             for (var i = 0; i < opened.Count; i++)
             {
-                var (_, plugin, effect) = opened[i];
+                var (_, plugin, _) = opened[i];
                 var clock = Vst3StreamingProtocol.AutomationTime(origin, processed, prefix[i]);
-                foreach (var setting in effect.Parameters ?? Array.Empty<Vst3ParameterSetting>())
-                    if (setting.Keys is { Count: > 0 } &&
-                        plugin.Parameters.TryGetById(setting.ParameterId, out var parameter) &&
+                foreach (var setting in settings[i])
+                    if (plugin.Parameters.TryGetById(setting.ParameterId, out var parameter) &&
                         !parameter.IsReadOnly)
-                        parameter.NormalizedValue = setting.At(clock);
-                var expected = prefix[i + 1] - prefix[i];
-                if ((long)plugin.LatencySamples != expected)
-                    throw new InvalidOperationException("VST3 latency changed during playback; restart required.");
+                    {
+                        var value = setting.At(clock);
+                        if (Math.Abs(parameter.NormalizedValue - value) > 1e-9)
+                            parameter.NormalizedValue = value;
+                    }
+                if (Changed()) return;
                 Array.Clear(b, 0, frames * 2);
                 plugin.Process(a.AsSpan(0, frames * 2), b.AsSpan(0, frames * 2), frames);
-                if ((long)plugin.LatencySamples != expected)
-                    throw new InvalidOperationException("VST3 latency changed during playback; restart required.");
+                if (Changed()) return;
                 (a, b) = (b, a);
             }
             writer.Write(frames);

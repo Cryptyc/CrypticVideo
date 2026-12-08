@@ -27,6 +27,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     private readonly HashSet<Process> _audioProcesses = new();
     private IWavePlayer? _output;
     private RealtimeAudioMix? _realtimeAudioMix;
+    private Vst3LiveControls? _vst3LiveControls;
     private CancellationTokenSource? _videoCancellation;
     private VideoSwitchRequest? _videoSwitch;
     private sealed record VideoSwitchRequest(RenderSequence Sequence, double Time, int Graph);
@@ -108,6 +109,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         if (streamVst3 && !Vst3RealtimePreview.CanStream(sequence))
             throw new ArgumentException("Unsupported realtime VST3 graph.", nameof(sequence));
         var realtimeMix = endAt.HasValue || streamVst3 ? null : RealtimeAudioMix.TryCreate(sequence);
+        var vstControls = streamVst3 && !endAt.HasValue ? Vst3LiveControls.TryCreate(sequence) : null;
         Interlocked.Exchange(ref _slowPreviewWindows, 0);
         var cancellation = new CancellationTokenSource();
         int generation;
@@ -120,13 +122,14 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             _gpuFirst = gpuFirst;
             _boundedPlayback = endAt.HasValue;
             _realtimeAudioMix = realtimeMix;
+            _vst3LiveControls = vstControls;
         }
         _ = Task.Run(async () =>
         {
             try
             {
                 await PlayContinuouslyAsync(sequence, start, mode,
-                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3, loop);
+                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3, loop, vstControls);
             }
             finally
             {
@@ -183,6 +186,26 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         }
     }
 
+    internal bool TryUpdateVst3Audio(RenderSequence sequence, int generation)
+    {
+        Vst3LiveControls? current;
+        lock (_gate)
+        {
+            if (!_playing || generation != _generation || _boundedPlayback) return false;
+            current = _vst3LiveControls;
+        }
+        if (current is null) return false;
+        var next = Vst3LiveControls.TryCreate(sequence);
+        if (next is null || !current.CompatibleWith(next)) return false;
+        lock (_gate)
+        {
+            if (!_playing || generation != _generation || !ReferenceEquals(current, _vst3LiveControls))
+                return false;
+            current.Publish(next);
+            return true;
+        }
+    }
+
     private VideoSwitchRequest? ConsumeVideoSwitch(int generation)
     {
         lock (_gate)
@@ -218,6 +241,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             output = _output;
             _output = null;
             _realtimeAudioMix = null;
+            _vst3LiveControls = null;
         }
         try { cancellation?.Cancel(); }
         catch (ObjectDisposedException) { }

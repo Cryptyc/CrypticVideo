@@ -59,13 +59,15 @@ internal static class Vst3RealtimePreview
 
     public static async Task ProduceAsync(RenderSequence sequence, double origin, double end,
         BufferedWaveProvider pcm, TaskCompletionSource<bool> primed, CancellationToken token,
-        SessionFactory? factory = null, bool wholeLoop = false)
+        SessionFactory? factory = null, bool wholeLoop = false, Vst3LiveControls? live = null)
     {
-        factory ??= async (chain, clock, ct) => await Vst3StreamSession.OpenAsync(chain, clock, ct);
+        SessionFactory ForStage(string key) => factory ??
+            (async (chain, clock, ct) => await Vst3StreamSession.OpenAsync(chain, clock, ct,
+                live is null ? null : () => live.Chain(key)));
         if (!CanStream(sequence)) throw new InvalidOperationException("Unsupported streaming VST3 graph.");
         var frames = Samples(end) - Samples(origin);
         if (frames <= 0) { primed.TrySetResult(false); return; }
-        var source = Build(sequence, origin, end, frames, factory, token);
+        var source = Build(sequence, origin, end, frames, ForStage, token);
         await using var cursor = new Cursor(source, token);
         var output = new byte[Block * 4];
         var primeBytes = (int)(pcm.WaveFormat.AverageBytesPerSecond * .35);
@@ -96,7 +98,7 @@ internal static class Vst3RealtimePreview
     private static long Samples(double time) => (long)Math.Round(time * Rate);
 
     private static IAsyncEnumerable<byte[]> Build(RenderSequence sequence, double origin,
-        double end, long frames, SessionFactory factory, CancellationToken token)
+        double end, long frames, Func<string, SessionFactory> forStage, CancellationToken token)
     {
         var master = sequence.MasterAudio ?? new MasterAudioSettings();
         var clock = sequence.AudioAutomationStart + origin;
@@ -124,7 +126,7 @@ internal static class Vst3RealtimePreview
                     {
                         var isolated = Isolate(audible, new[] { clip }, index, new());
                         sources.Add(ClipChain(Dry(isolated, origin, end, token), clip,
-                            origin, frames, factory, token));
+                            origin, frames, forStage(Vst3LiveControls.ClipKey(clip)), token));
                     }
                     track = Mix(sources, frames, token);
                     track = Filter(track, AudioMixerFilterBuilder.TrackFilters(cleanStrip, clock), frames, token);
@@ -132,14 +134,14 @@ internal static class Vst3RealtimePreview
                 else
                     track = Dry(Isolate(audible, group.ToArray(), index, cleanStrip), origin, end, token);
                 if (Active(strip.Vst3Effects))
-                    track = Chain(track, Vst3EffectRules.Active(strip.Vst3Effects), clock, frames, factory, token);
+                    track = Chain(track, Vst3EffectRules.Active(strip.Vst3Effects), clock, frames, forStage(Vst3LiveControls.TrackKey(index)), token);
                 tracks.Add(track);
             }
             mixed = Mix(tracks, frames, token);
             mixed = Filter(mixed, AudioMixerFilterBuilder.MasterFilters(master).TrimEnd(','), frames, token);
         }
         return Active(master.Vst3Effects)
-            ? Chain(mixed, Vst3EffectRules.Active(master.Vst3Effects), clock, frames, factory, token)
+            ? Chain(mixed, Vst3EffectRules.Active(master.Vst3Effects), clock, frames, forStage(Vst3LiveControls.MasterKey), token)
             : mixed;
     }
 

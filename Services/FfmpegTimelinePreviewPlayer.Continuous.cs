@@ -27,7 +27,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
 
     private async Task PlayContinuouslyAsync(RenderSequence sequence, double start,
         PreviewDecodeMode mode, int generation, bool gpuFirst, CancellationToken token,
-        double? endAt, RealtimeAudioMix? realtimeMix, bool streamVst3, bool loop)
+        double? endAt, RealtimeAudioMix? realtimeMix, bool streamVst3, bool loop, Vst3LiveControls? vstControls)
     {
         var playbackEnd = endAt ?? sequence.DurationSeconds;
         var strictAudio = endAt.HasValue;
@@ -86,7 +86,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             foreach (var ready in audioPrimed) ready.TrySetResult(false);
         var audioWorker = !hasAudibleAudio ? Task.CompletedTask :
             streamVst3 ? Task.Run(() => ProduceVst3AudioAsync(sequence, origin,
-                buffers[0], audioPrimed[0], generation, audioCancel.Token, playbackEnd, loop)) :
+                buffers[0], audioPrimed[0], generation, audioCancel.Token, playbackEnd, loop, vstControls)) :
             Task.WhenAll(audioSequences.Select((stem, index) =>
                 Task.Run(() => ProduceAudioAsync(stem, origin,
                     buffers[index], audioPrimed[index], generation,
@@ -373,6 +373,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     _video = null;
                     _audioProcesses.Clear();
                     _realtimeAudioMix = null;
+                    _vst3LiveControls = null;
                     _output = null;
                     _videoCancellation = null;
                     _videoSwitch = null;
@@ -674,12 +675,12 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
 
     private async Task ProduceVst3AudioAsync(RenderSequence sequence, double start,
         BufferedWaveProvider pcm, TaskCompletionSource<bool> primed,
-        int generation, CancellationToken token, double playbackEnd, bool wholeLoop)
+        int generation, CancellationToken token, double playbackEnd, bool wholeLoop, Vst3LiveControls? controls)
     {
         try
         {
             await Vst3RealtimePreview.ProduceAsync(sequence, start, playbackEnd, pcm, primed, token,
-                wholeLoop: wholeLoop);
+                wholeLoop: wholeLoop, live: controls);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex)

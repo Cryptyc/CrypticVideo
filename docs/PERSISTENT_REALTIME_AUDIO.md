@@ -43,9 +43,10 @@ compatibility, device unplug, seeks, trim loops, and GPU-first playback. Compare
 preview and exported audio, and monitor resource usage and WASAPI fallback.
 
 ## Outstanding PR 10 scope
-Spectral NR/EBU normalization parameter updates, arbitrary clip DSP and VST3
-live parameter updates, staged VST3 sidechain/nested processing, dynamic plug-in latency renegotiation and measured endpoint
-latency remain outstanding.
+Spectral NR/EBU normalization parameter updates, arbitrary clip DSP,
+staged VST3 sidechain/nested processing, seamless dynamic latency renegotiation
+and measured endpoint latency remain outstanding. Live VST3 parameter/automation
+updates use protocol CV32; preset/topology edits still rebuild.
 
 ## Persistent VST3 preview and delay compensation
 
@@ -63,9 +64,12 @@ Master-only chains run after the existing complete graph (including ducking).
 Flat clip/track chains support the default master limiter and normalization;
 cross-track ducking, nested clip/track graphs, nested VST3,
 and staged graphs above eight tracks or twelve clip chains still
-use prepared stems. Playback seeks/restarts reset native state; parameter,
-preset, and topology edits restart the graph. A latency change during a block
-fails explicitly rather than corrupting A/V sync. No full-history seek
+use prepared stems. Playback seeks/restarts reset native state; preset and topology edits restart
+the graph. Parameter/automation edits publish immutable per-chain updates at
+the next unprocessed block without restarting the native processor. Existing
+buffered PCM may delay audibility. A changed reported latency rejects that block
+and requests one automatic re-prime at the current playhead per edit revision;
+repeated changes stop explicitly. This is not a seamless latency migration. No full-history seek
 preroll, seamless state migration, or real-time performance guarantee is
 claimed. Export keeps the existing offline path.
 
