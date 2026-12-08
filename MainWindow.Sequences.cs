@@ -97,7 +97,10 @@ public partial class MainWindow
         RefreshCaptionWorkspace();
         RefreshReviewWorkspace();
         _sourceWindow?.Refresh();
-        MarkDirty(); // Invalidate the previous sequence's cached still FIRST.
+        // Navigation is not a content edit. It still changes the render graph.
+        _projectEditState.InvalidateRender();
+        RefreshRenderAfterEdit();
+        UpdateProjectTitle();
         QueueStillPreview();
         SetStatus($"Editing sequence: {_project.ActiveSequence.Name}. " +
             "Double-click a nested clip to open its source timeline.");
@@ -213,7 +216,7 @@ public partial class MainWindow
         }
         catch (Exception ex) when (ex is InvalidOperationException or ArgumentException)
         {
-            CommitEdit();
+            RollbackPendingTimelineEdit();
             SetStatus($"Cannot nest sequence: {ex.Message}");
         }
     }

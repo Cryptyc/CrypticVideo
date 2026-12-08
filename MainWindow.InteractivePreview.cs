@@ -208,7 +208,7 @@ public partial class MainWindow
                     Apply(ClipKeyframeProperty.Rotation, values.Rotation);
                     break;
             }
-            MarkDirty();
+            MarkLiveTimelineDirty();
             _inspector?.Keyframes.InvalidateCurve();
             QueueEffectRefresh(clip);
             UpdateInspector();

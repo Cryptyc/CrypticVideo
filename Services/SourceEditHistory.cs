@@ -19,41 +19,47 @@ internal sealed record SourceEdit(MediaAsset BeforeAsset, MediaAsset AfterAsset,
 /// entries. Failed replays leave both stacks unchanged.</summary>
 internal sealed class SourceEditHistory
 {
-    private readonly List<SourceEdit> _undo = new();
-    private readonly List<SourceEdit> _redo = new();
-    private const int MaxSteps = 100;
-
-    public void Record(SourceEdit edit)
+    private readonly BoundedEditStack<SourceEdit> _undo = new(32L*1024*1024);
+    private readonly BoundedEditStack<SourceEdit> _redo = new(32L*1024*1024);
+    public long Order(bool redo) => (redo ? _redo : _undo).Order;
+    public long OldestOrder(bool redo) => (redo ? _redo : _undo).OldestOrder;
+    public long TakeEviction(bool redo) => (redo ? _redo : _undo).TakeEviction();
+    public void DiscardBeyond(bool redo,long order) => (redo ? _redo : _undo).DiscardBeyond(redo,order);
+    public long EstimatedBytes => _undo.Bytes + _redo.Bytes;
+    public void ClearRedo() => _redo.Clear();
+    public void EvictOldest(bool redo)
     {
-        _undo.Add(edit);
-        if (_undo.Count > MaxSteps) _undo.RemoveAt(0);
-        _redo.Clear();
+        var stack = redo ? _redo : _undo;
+        if (stack.Count > 0) stack.RemovePrefix(1);
     }
 
-    public SourceEdit? Peek(bool redo) => (redo ? _redo : _undo).LastOrDefault();
-
+    private static long Bytes(SourceEdit edit)
+    {
+        try { return 4096L + 2L *
+            System.Text.Json.JsonSerializer.Serialize(new { edit.BeforeSettings, edit.AfterSettings, edit.Cleanup }).Length; }
+        catch (Exception ex) when (!UiErrorGuard.IsFatal(ex)) { return 64L*1024*1024+1; }
+    }
+    public void Record(SourceEdit edit)
+    {
+        _undo.Push(edit, EditHistoryOrder.Next(), Bytes(edit));
+        _redo.Clear();
+    }
+    public SourceEdit? Peek(bool redo) => (redo ? _redo : _undo).Peek;
     public void Complete(bool redo, SourceEdit edit)
     {
         var from = redo ? _redo : _undo;
         var to = redo ? _undo : _redo;
-        if (!ReferenceEquals(from.LastOrDefault(), edit))
-            throw new InvalidOperationException("Source edit history changed.");
-        from.RemoveAt(from.Count - 1);
-        to.Add(edit);
-        if (to.Count > MaxSteps) to.RemoveAt(0);
+        if (!ReferenceEquals(from.Peek,edit)) throw new InvalidOperationException("Source edit history changed.");
+        var bytes = Bytes(edit);
+        var order = from.Order;
+        from.Pop();
+        to.Push(edit,order,bytes);
     }
-
     public void ForgetAsset(string id) => DiscardAsset(id);
-
     private int DiscardAsset(string id) =>
-        _undo.RemoveAll(e => e.AssetId == id) + _redo.RemoveAll(e => e.AssetId == id);
-
-    // A blocked edit may be the dependency of other edits to this asset.
-    // Remove its complete chain, not unrelated source edits. The caller
-    // confirms the action and supplies the exact entry it showed the user.
+        _undo.RemoveWhere(e => e.AssetId == id) + _redo.RemoveWhere(e => e.AssetId == id);
     public int DiscardChain(bool redo, SourceEdit expected) =>
-        ReferenceEquals(Peek(redo), expected) ? DiscardAsset(expected.AssetId) : 0;
-
+        ReferenceEquals(Peek(redo),expected) ? DiscardAsset(expected.AssetId) : 0;
     public void Clear() { _undo.Clear(); _redo.Clear(); }
 
     public static bool SameSettings(SourceMediaSettings a, SourceMediaSettings b) =>

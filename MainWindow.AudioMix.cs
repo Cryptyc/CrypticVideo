@@ -80,7 +80,7 @@ public partial class MainWindow
                         _project.AudioTracks[i] with { DuckingEnabled = false };
         }
         _project.AudioTracks[track] = after;
-        MarkDirty();
+        MarkLiveTimelineDirty();
         Timeline.InvalidateVisual();
         SynchronizeMixerPanels();
         QueueMixerRefresh();
@@ -94,7 +94,7 @@ public partial class MainWindow
         if (after == before) return;
         BeginEffectEdit();
         _project.MasterAudio = after;
-        MarkDirty();
+        MarkLiveTimelineDirty();
         SynchronizeMixerPanels();
         QueueMixerRefresh();
     }

@@ -712,6 +712,220 @@ Check("shared timeline transaction restores failed mutation and leaves no histor
     Near(project.PlayheadSeconds, 1, "rollback did not restore playhead");
 });
 
+Check("editing transaction rejects invalid timing and does not replace unaffected clips", () =>
+{
+    var project = new EditorProject();
+    var first = new TimelineClip { TrackIndex = 2, Duration = 4 };
+    var second = new TimelineClip { TrackIndex = 1, Start = 8, Duration = 3 };
+    project.Clips.Add(first); project.Clips.Add(second);
+    var before = TimelineState.Capture(project, new[] { first.Id });
+    var ok = TimelineEditTransaction.TryApply(project, before, () => before.Selection, () =>
+    {
+        first.Duration = -1;
+        return true;
+    }, out var after, out var error, out var restored);
+    Expect(!ok && restored && after is null && error is InvalidOperationException,
+        "invalid edit was committed");
+    Expect(ReferenceEquals(project.Clips[1], second), "rollback replaced unrelated clip");
+    Expect(before.SameClips(TimelineState.Capture(project, before.Selection)), "rollback lost state");
+    var noOp = TimelineEditTransaction.TryApply(project, before, () => before.Selection,
+        () => true, out _, out _, out _);
+    Expect(!noOp, "successful no-op published an edit");
+});
+
+Check("rollback recovers a clip whose keyframes cannot be serialized", () =>
+{
+    var project = new EditorProject();
+    var clip = new TimelineClip { TrackIndex = 2, Duration = 4 };
+    project.Clips.Add(clip);
+    var before = TimelineState.Capture(project, Array.Empty<string>());
+    var ok = TimelineEditTransaction.TryApply(project, before, () => before.Selection, () =>
+    {
+        // A malformed nested payload is rejected by System.Text.Json.
+        clip.Keyframes.Add(new ClipKeyframe(ClipKeyframeProperty.Zoom, 0, double.NaN));
+        return true;
+    }, out var after, out var error, out var restored);
+    Expect(!ok && restored && after is null && error is not null, "serialization failure escaped rollback");
+    Expect(before.SameClips(TimelineState.Capture(project, before.Selection)), "rollback lost original clip");
+});
+
+Check("history rejection leaves cursor intact and render-only rollback stays clean", () =>
+{
+    var project = new EditorProject();
+    var asset = new MediaAsset { FilePath = "deleted.mov", HasVideo = true, DurationSeconds = 5 };
+    project.Media.Add(asset);
+    var clip = project.AddToTimeline(asset, 2, 0);
+    var before = TimelineState.Capture(project, Array.Empty<string>());
+    project.Clips.Remove(clip);
+    var after = TimelineState.Capture(project, Array.Empty<string>());
+    var history = new TimelineEditHistory();
+    history.Record(before, after);
+    project.Media.Remove(asset);
+    var target = history.Peek(false)!;
+    bool rejected = false;
+    try { TimelineEditValidation.Validate(project, after, target); }
+    catch (InvalidOperationException) { rejected = true; }
+    Expect(rejected && history.CanUndo && !history.CanRedo && ReferenceEquals(target, history.Peek(false)),
+        "rejected undo moved history or accepted missing source");
+    var state = new ProjectEditState();
+    state.InvalidateRender();
+    Expect(state.RenderRevision == 1 && state.DocumentRevision == 0 && !state.IsDirty,
+        "rollback dirtied document");
+});
+
+Check("snapshot cache detects in-place nested edits and preserves prior payload", () =>
+{
+    var clip = new TimelineClip { TrackIndex = 2, Duration = 4 };
+    var bands = new double[15];
+    clip.DialogueCleanup = new DialogueCleanupSettings(NoiseBands: bands);
+    var before = TimelineClipState.Capture(clip);
+    var unchanged = TimelineClipState.Capture(clip);
+    Expect(ReferenceEquals(before.DialogueCleanupJson, unchanged.DialogueCleanupJson), "unchanged payload serialized");
+    bands[0] = -17;
+    var after = TimelineClipState.Capture(clip);
+    Expect(before.DialogueCleanupJson != after.DialogueCleanupJson &&
+        before.Restore().DialogueCleanup.NoiseBands![0] == 0, "nested edit missed or history aliased");
+});
+
+Check("bounded history keeps contiguous ordered entries", () =>
+{
+    var stack = new BoundedEditStack<object>(10);
+    var first = new object(); var second = new object(); var third = new object();
+    stack.Push(first,1,4); stack.Push(second,2,4); stack.Push(third,3,4);
+    Expect(stack.Count == 2 && stack.Bytes == 8 && stack.OldestOrder == 2 && ReferenceEquals(stack.Peek,third),
+        "history did not evict the far end");
+    Expect(EditHistoryOrder.Prefer(3,2,false) && EditHistoryOrder.Prefer(2,3,true),
+        "mixed undo/redo ordering incorrect");
+});
+
+Check("history eviction exposes a global contiguous boundary", () =>
+{
+    var stack = new BoundedEditStack<object>(8);
+    stack.Push(new object(),1,4); stack.Push(new object(),3,4); stack.Push(new object(),5,4);
+    Expect(stack.TakeEviction()==1,"missing eviction boundary");
+    var other = new BoundedEditStack<object>(32);
+    other.Push(new object(),1,4); other.Push(new object(),2,4);
+    other.DiscardBeyond(false,1);
+    Expect(other.Count==1 && other.Order==2,"global prefix not trimmed");
+});
+
+Check("title snapshot detaches mutable shape lists", () =>
+{
+    var shapes = new List<MotionShape> { new(X:10) };
+    var clip = new TimelineClip { TrackIndex=2,Duration=4,Title=new TitleGraphic(Shapes:shapes) };
+    var before=TimelineClipState.Capture(clip);
+    shapes[0]=shapes[0] with { X=20 };
+    var after=TimelineClipState.Capture(clip);
+    Expect(before.Title!.Shapes![0].X==10 && after.Title!.Shapes![0].X==20 &&
+        before==TimelineClipState.Capture(before.Restore()),"title shape history aliased");
+});
+
+Check("selective still cache promotes only unaffected current-proxy frames", () =>
+{
+    var project = new EditorProject();
+    var clip = new TimelineClip { TrackIndex=2, Start=1, Duration=2 };
+    project.Clips.Add(clip);
+    var before = TimelineState.Capture(project,Array.Empty<string>());
+    clip.Start=2;
+    var after=TimelineState.Capture(project,Array.Empty<string>());
+    var impact=TimelineEditImpact.Between(before,after);
+    Expect(impact.CanReuseStills,"plain local edit not eligible");
+    var stills=new CompositeStillCache();
+    var rate=project.SequenceSettings.FrameRate;
+    var affected=PreviewFrameConsistency.FrameAt(2,rate);
+    var outside=PreviewFrameConsistency.FrameAt(8,rate);
+    stills.Store(10,affected,4,new byte[FfmpegMediaService.FrameByteCount]);
+    stills.Store(10,outside,4,new byte[FfmpegMediaService.FrameByteCount]);
+    stills.Store(10,outside,3,new byte[FfmpegMediaService.FrameByteCount]);
+    stills.AdvanceRevision(10,11,4,rate,impact);
+    Expect(stills.Count==1 && stills.TryGet(11,outside,4,out _) &&
+        !stills.TryGet(11,affected,4,out _) && !stills.TryGet(11,outside,3,out _),
+        "stale/affected still promoted or unaffected still lost");
+});
+
+Check("timeline and source histories preserve one chronological replay order", () =>
+{
+    var project = new EditorProject();
+    var before=TimelineState.Capture(project,Array.Empty<string>());
+    project.Markers.Add(new TimelineMarker("ordered",1,"marker"));
+    var after=TimelineState.Capture(project,Array.Empty<string>());
+    var timeline=new TimelineEditHistory();
+    timeline.Record(before,after);
+    var asset=new MediaAsset { FilePath="ordered.mov", HasVideo=true, DurationSeconds=5 };
+    var sources=new SourceEditHistory();
+    var entry=new SourceEdit(asset,asset,new SourceMediaSettings(),new SourceMediaSettings(),
+        "source",Array.Empty<SourceCleanupChange>());
+    sources.Record(entry);
+    Expect(EditHistoryOrder.Prefer(sources.Order(false),timeline.Order(false),false),
+        "newest source edit not preferred");
+    sources.Complete(false,entry);
+    timeline.Complete(false,after,before);
+    Expect(EditHistoryOrder.Prefer(timeline.Order(true),sources.Order(true),true),
+        "oldest timeline redo not preferred");
+});
+
+Check("save point equality includes project edits but excludes navigation", () =>
+{
+    var project = new EditorProject();
+    var path = Path.Combine(Path.GetTempPath(),"savepoint.crypticvideo");
+    string Fingerprint() => ProjectSaveFingerprint.Of(ProjectFileService.Capture(project,path,false,310,290));
+    var original = Fingerprint();
+    project.PlayheadSeconds = 2;
+    Expect(Fingerprint() == original,"navigation changed save point");
+    project.Markers.Add(new TimelineMarker("save-marker",1,"marker"));
+    var state = new ProjectEditState();
+    state.SetSavedFingerprint(original);
+    state.Changed(false);
+    Expect(!state.ReconcileSavedFingerprint(Fingerprint()) && state.IsDirty,"modified project marked clean");
+    project.Markers.Clear();
+    Expect(state.ReconcileSavedFingerprint(Fingerprint()) && !state.IsDirty,"undo to save point still dirty");
+});
+
+Check("timeline history shares unchanged payloads and preserves unrelated clip identity", () =>
+{
+    var project = new EditorProject();
+    var first = new TimelineClip { TrackIndex = 2, Duration = 4 };
+    var second = new TimelineClip { TrackIndex = 1, Start = 8, Duration = 3 };
+    project.Clips.Add(first); project.Clips.Add(second);
+    var before = TimelineState.Capture(project, new[] { first.Id });
+    first.Start = 5; first.TrackIndex = 0;
+    var after = TimelineState.Capture(project, new[] { first.Id });
+    var impact = TimelineEditImpact.Between(before, after);
+    Expect(impact.RenderChanged && !impact.FullSequence && impact.Ranges.Count == 2 &&
+        impact.Ranges.Any(r => r.Track == 2 && r.Start == 0 && r.End == 4) &&
+        impact.Ranges.Any(r => r.Track == 0 && r.Start == 5 && r.End == 9), "old/new range lost");
+    var history = new TimelineEditHistory();
+    Expect(history.Record(before, after), "edit not recorded");
+    Expect(ReferenceEquals(before.Clips[1], after.Clips[1]), "unchanged payload duplicated");
+    history.Undo(after)!.Restore(project);
+    Expect(ReferenceEquals(project.Clips[1], second), "undo replaced unrelated clip");
+    history.Redo(before)!.Restore(project);
+    Expect(ReferenceEquals(project.Clips[1], second), "redo replaced unrelated clip");
+    Expect(after.SameClips(TimelineState.Capture(project, after.Selection)), "redo lost state");
+});
+
+Check("document revisions distinguish metadata, renders and stale save completion", () =>
+{
+    var state = new ProjectEditState();
+    state.Changed(render: false);
+    var saved = state.DocumentRevision;
+    Expect(state.RenderRevision == 0 && state.IsDirty, "metadata invalidated render revision");
+    state.Changed(render: true);
+    state.Saved(saved);
+    Expect(state.IsDirty && state.RenderRevision == 1, "stale save cleared a later edit");
+    state.Saved(state.DocumentRevision);
+    Expect(!state.IsDirty, "current save did not clear dirty state");
+    var project = new EditorProject();
+    var before = TimelineState.Capture(project, Array.Empty<string>());
+    project.Markers.Add(new TimelineMarker("m", 1, "Marker"));
+    var after = TimelineState.Capture(project, Array.Empty<string>());
+    var impact = TimelineEditImpact.Between(before, after);
+    Expect(!before.SameClips(after) && !impact.RenderChanged, "marker edit invalidated render");
+    state.Replace(recovered: true);
+    Expect(state.IsDirty && state.LastAutosavedRevision == state.DocumentRevision,
+        "recovery revision not initialized");
+});
+
 Check("bounded native-deadline playback completes at Out without truncating snapshot", () =>
 {
     var sequence = new RenderSequence(Array.Empty<RenderClip>(), 4, SequenceSettings.Default);

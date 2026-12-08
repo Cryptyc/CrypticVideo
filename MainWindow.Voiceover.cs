@@ -541,12 +541,7 @@ public partial class MainWindow
             catch
             {
                 _project.Media.Remove(asset);
-                if (_pendingEdit is { } old)
-                {
-                    _pendingEdit = null;
-                    RestoreTimelineState(old, restoreSelection: true);
-                    RefreshClipViews();
-                }
+                RollbackPendingTimelineEdit();
                 throw;
             }
         }

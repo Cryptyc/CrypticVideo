@@ -332,17 +332,29 @@ internal sealed class BackgroundPreviewCache : IDisposable
 
     // An edit withdraws outdated manual status immediately. The existing
     // debounced planner will rebuild only the current content identities.
-    internal void InvalidateManualPlan()
+    internal void InvalidateManualPlan(TimelineEditImpact? impact = null, SequenceFrameRate? rate = null)
     {
         lock (_gate)
         {
             if (_manualRanges.Length == 0 || _disposed) return;
             ++_manualGeneration;
-            ClearManualPlanningLocked();
-            if (_activeManual) _activeCancellation?.Cancel();
-            _pending.RemoveAll(s => s.Manual);
-            foreach (var index in _known.Where(p => p.Value.Manual)
+            bool Affected(int tile)
+            {
+                if (impact is not { CanReuseStills: true } || rate is null) return true;
+                var start = (double)tile * SegmentFrames / rate.Value;
+                var end = ((double)tile + 1) * SegmentFrames / rate.Value;
+                var margin = 1d / rate.Value;
+                return impact.Ranges.Any(r => start-margin <= r.End && end+margin >= r.Start);
+            }
+            // Ready tiles are still checked against the fresh graph identity
+            // at lookup. This only preserves unaffected ownership/planning.
+            _captureFailure = null;
+            if (_activeManual && Affected(_activeTileIndex)) _activeCancellation?.Cancel();
+            _pending.RemoveAll(s => s.Manual && Affected(s.StartFrame / SegmentFrames));
+            foreach (var index in _known.Where(p => p.Value.Manual && Affected(p.Key))
                 .Select(p => p.Key).ToArray()) _known.Remove(index);
+            foreach (var index in _inspection.Keys.Where(Affected).ToArray()) _inspection.Remove(index);
+            foreach (var index in _planningFailures.Keys.Where(Affected).ToArray()) _planningFailures.Remove(index);
         }
         NotifyChanged();
     }

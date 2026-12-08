@@ -108,7 +108,7 @@ public partial class MainWindow
         Timeline.Refresh();
         UpdateTimecode();
         UpdateInspector();
-        MarkDirty();
+        // The transaction already published the content/render revision.
         QueueStillPreview();
     }
 

@@ -1,3 +1,5 @@
+using CrypticVideo.Models;
+
 namespace CrypticVideo.Services;
 
 /// <summary>
@@ -76,6 +78,27 @@ internal sealed class CompositeStillCache
             Recycle(replaced.Pixels);
         _frames[key] = (pixels, ++_access);
         Trim();
+    }
+
+    // Only promote stills from the immediately preceding committed graph.
+    // Never promote speculative frames or entries from a different proxy.
+    public void AdvanceRevision(long previous, long next, int proxyRevision,
+        SequenceFrameRate rate, TimelineEditImpact impact)
+    {
+        foreach (var pair in _frames.ToArray())
+        {
+            _frames.Remove(pair.Key);
+            var time = SequenceTimecode.SecondsAt(pair.Key.Frame, rate);
+            var frame = 1d / rate.Value;
+            if (pair.Key.ProjectRevision != previous || pair.Key.ProxyRevision != proxyRevision ||
+                !impact.CanReuseStills || impact.Ranges.Any(r => time + frame >= r.Start &&
+                    time - frame <= r.End))
+            {
+                Recycle(pair.Value.Pixels);
+                continue;
+            }
+            _frames[new Key(next,pair.Key.Frame,proxyRevision)] = pair.Value;
+        }
     }
 
     public void Clear()

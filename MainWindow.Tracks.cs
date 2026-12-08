@@ -39,21 +39,15 @@ public partial class MainWindow
     private void EditTracks(Action edit, string message, bool rebuild = true)
     {
         PausePlayback();
-        BeginEdit();
-        try
+        if (!TryTimelineEdit(() => { edit(); return true; }, out var error))
         {
-            edit();
-            if (rebuild) RebuildTrackDependentPanels();
-            CommitEdit();
-            Timeline.Refresh();
-            QueueStillPreview();
-            SetStatus(message);
+            SetStatus(error is null ? "No track change." : "Track edit rejected: " + error);
+            return;
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
-        {
-            CommitEdit();
-            SetStatus("Track edit rejected: " + ex.Message);
-        }
+        if (rebuild) RebuildTrackDependentPanels();
+        Timeline.Refresh();
+        QueueStillPreview();
+        SetStatus(message);
     }
 
     private void AddVideoTrack_Click(object? sender, RoutedEventArgs e) =>
