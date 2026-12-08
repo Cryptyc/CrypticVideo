@@ -171,7 +171,7 @@ internal sealed class NativeGpuCompositor : IDisposable
         return pixels;
     }
 
-    // Additive export binding. Older ABI-7 preview DLLs stay usable and
+    // Additive export binding. ABI-8 preview DLLs without export stay usable and
     // simply cannot enter the opt-in native export path.
     internal void BeginExport(string path, bool hevc, int rateNumerator,
         int rateDenominator, int bitrateKbps)
@@ -247,7 +247,7 @@ internal sealed class NativeGpuCompositor : IDisposable
 
     private sealed class Api
     {
-        private const uint ExpectedAbi = 7;
+        private const uint ExpectedAbi = 8;
         private static readonly Lazy<Api> Loader =
             new(OpenExports, LazyThreadSafetyMode.ExecutionAndPublication);
         private readonly AbiDelegate _abi;
@@ -328,7 +328,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             // the real cause.
             if (_abi() != ExpectedAbi)
                 throw new NotSupportedException(
-                    "GPU compositor ABI mismatch. Rebuild the native Phase 7 " +
+                    "GPU compositor ABI mismatch. Rebuild the expanded-effects " +
                     "live-update DLL with -p:BuildNativeGpuDecoder=true.");
             _open = Get<OpenDelegate>("cv_composite_open");
             _frame = Get<FrameDelegate>("cv_composite_render");
