@@ -188,10 +188,10 @@ internal static class Vst3HostClient
                     (detail.Length > 1500 ? detail[..1500] : detail));
             return output;
         }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        catch (OperationCanceledException) when (!token.IsCancellationRequested && !child.JobCancelled)
         {
-            throw new OperationCanceledException(
-                "The VST3 worker was cancelled or exceeded its execution limit.", execution);
+            throw new TimeoutException(
+                "The VST3 worker exceeded its execution limit. Try bypassing the plug-in.");
         }
     }
 

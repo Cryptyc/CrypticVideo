@@ -56,6 +56,7 @@ internal static class TimelineMediaDecoder
 
         await using var child = await ChildProcess.StartScheduledAsync(info, "the FFmpeg thumbnail decoder", token,
             GlobalResourceManager.Priority.Visible);
+        token = child.ExecutionToken;
         var process = child.Process;
         var errors = child.Errors;
         var frame = new byte[ThumbnailFrameBytes];
@@ -98,6 +99,7 @@ internal static class TimelineMediaDecoder
 
         await using var child = await ChildProcess.StartScheduledAsync(info, "the FFmpeg thumbnail decoder", token,
             GlobalResourceManager.Priority.Visible);
+        token = child.ExecutionToken;
         var process = child.Process;
         var errors = child.Errors;
         var frames = new List<byte[]>(ThumbnailsPerChunk);
@@ -136,6 +138,7 @@ internal static class TimelineMediaDecoder
 
         await using var child = await ChildProcess.StartScheduledAsync(info, "the FFmpeg waveform decoder", token,
             GlobalResourceManager.Priority.Visible);
+        token = child.ExecutionToken;
         var process = child.Process;
         var errors = child.Errors;
         var peaks = new float[PeaksPerChunk];

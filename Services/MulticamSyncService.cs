@@ -111,6 +111,7 @@ internal static class MulticamSyncService
         }) info.ArgumentList.Add(arg);
         await using var child = await ChildProcess.StartScheduledAsync(info, "ffprobe to read media timecodes", token,
             GlobalResourceManager.Priority.Normal);
+        token = child.ExecutionToken;
         var process = child.Process;
         try
         {
@@ -194,6 +195,7 @@ internal static class MulticamSyncService
         }) info.ArgumentList.Add(arg);
         await using var child = await ChildProcess.StartScheduledAsync(info, "FFmpeg to decode synchronisation audio",
             token, GlobalResourceManager.Priority.Normal);
+        token = child.ExecutionToken;
         var process = child.Process;
         try
         {

@@ -1231,6 +1231,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             child = await ChildProcess.StartScheduledAsync(info, "preview cache FFmpeg", token,
                 segment.Manual ? GlobalResourceManager.Priority.Normal : GlobalResourceManager.Priority.Low,
                 cpu: 2, disk: 2);
+            token = child.ExecutionToken;
             var process = child.Process;
             try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
             catch (Exception ex) when (ex is InvalidOperationException or
@@ -1238,8 +1239,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
             var progress = progressDrain = segment.Manual
                 ? ChildProcess.ReadTailAsync(process.StandardOutput, 8192) : Task.FromResult("");
             await process.WaitForExitAsync(token);
-            var message = await child.Errors;
-            var report = await progress;
+            var message = await child.Errors.WaitAsync(token);
+            var report = await progress.WaitAsync(token);
             token.ThrowIfCancellationRequested();
             if (process.ExitCode != 0 || !File.Exists(temp) ||
                 new FileInfo(temp).Length <= 1024)
@@ -1304,10 +1305,14 @@ internal sealed class BackgroundPreviewCache : IDisposable
             {
                 if (child is not null)
                 {
-                    ChildProcess.Kill(child.Process);
-                    await child.Process.WaitForExitAsync(CancellationToken.None);
-                    await child.Errors;
-                    if (progressDrain is not null) await progressDrain;
+                    await ChildProcess.StopAndWaitAsync(child.Process);
+                    try
+                    {
+                        await child.Errors.WaitAsync(TimeSpan.FromSeconds(5));
+                        if (progressDrain is not null)
+                            await progressDrain.WaitAsync(TimeSpan.FromSeconds(5));
+                    }
+                    catch (TimeoutException ex) { DiagnosticsLog.LogIgnored("Cache pipe cleanup", ex); }
                 }
             }
             finally

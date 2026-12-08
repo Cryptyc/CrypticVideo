@@ -281,8 +281,9 @@ internal static class MediaIngestService
             {
                 await using var child=await ChildProcess.StartScheduledAsync(psi,"FFmpeg for conforming",token,
                     GlobalResourceManager.Priority.Normal, cpu: 2, disk: 2);
+                var execution = child.ExecutionToken;
                 var process=child.Process;
-                while(await process.StandardOutput.ReadLineAsync(token) is { } line)
+                while(await process.StandardOutput.ReadLineAsync(execution) is { } line)
                 {
                     if(!line.StartsWith("out_time_us=",StringComparison.Ordinal))continue;
                     if(!long.TryParse(line.AsSpan(12),NumberStyles.Integer,
@@ -291,9 +292,9 @@ internal static class MediaIngestService
                         Math.Clamp(micros/1_000_000d/Math.Max(1,original.DurationSeconds),0,.99),
                         "Conforming "+original.Name));
                 }
-                await process.WaitForExitAsync(token);
-                var error=await child.Errors;
-                token.ThrowIfCancellationRequested();
+                await process.WaitForExitAsync(execution);
+                var error=await child.Errors.WaitAsync(execution);
+                execution.ThrowIfCancellationRequested();
                 if(process.ExitCode!=0)
                     throw new InvalidDataException("FFmpeg conform failed: "+
                         error[^Math.Min(1000,error.Length)..]);
@@ -405,6 +406,7 @@ internal static class MediaIngestService
         foreach(var arg in args)psi.ArgumentList.Add(arg);
         await using var child=await ChildProcess.StartScheduledAsync(psi,"ffprobe",token,
             GlobalResourceManager.Priority.Visible);
+        token = child.ExecutionToken;
         var process=child.Process;
         var stdout=process.StandardOutput.ReadToEndAsync(token);
         await process.WaitForExitAsync(token);

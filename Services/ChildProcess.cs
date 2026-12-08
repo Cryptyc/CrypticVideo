@@ -31,6 +31,7 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
     private CancellationTokenSource? _execution;
     private HelperWatchdog? _watchdog;
     internal CancellationToken ExecutionToken => _execution?.Token ?? CancellationToken.None;
+    internal bool JobCancelled => _resourceLease?.Token.IsCancellationRequested == true;
     internal void ThrowIfStopped() => ExecutionToken.ThrowIfCancellationRequested();
 
     public Process Process { get; }
@@ -240,11 +241,11 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
             Kill(process);
             try
             {
-                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5))
-                    .ConfigureAwait(false);
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await process.WaitForExitAsync(deadline.Token).ConfigureAwait(false);
                 return;
             }
-            catch (TimeoutException) { }
+            catch (OperationCanceledException) { }
         }
         throw new TimeoutException("Helper did not terminate after three attempts.");
     }

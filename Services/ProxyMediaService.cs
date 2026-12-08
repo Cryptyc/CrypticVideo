@@ -247,7 +247,11 @@ internal sealed class ProxyMediaService : IDisposable
                     }
                     finally { _encoder.Release(); }
                 }
-                catch (OperationCanceledException) { }
+                catch (OperationCanceledException) when (batchToken.IsCancellationRequested) { }
+                catch (OperationCanceledException)
+                {
+                    Notify(new ProxyUpdate(job.Name, ProxyState.Failed, Error: "Proxy job cancelled."));
+                }
                 catch (Exception ex)
                 {
                     if (!batchToken.IsCancellationRequested && !_closing.IsCancellationRequested)
@@ -367,7 +371,7 @@ internal sealed class ProxyMediaService : IDisposable
             var progress = progressDrain = ReadProgressAsync(process.StandardOutput, job, execution);
 
             await process.WaitForExitAsync(execution);
-            await Task.WhenAll(errors, progress);
+            await Task.WhenAll(errors, progress).WaitAsync(execution);
             execution.ThrowIfCancellationRequested();
             token.ThrowIfCancellationRequested();
             if (process.ExitCode != 0)
@@ -394,11 +398,11 @@ internal sealed class ProxyMediaService : IDisposable
                     // exited and both pipes are drained. No overlapping
                     // attempts and no deletion of an open temporary file.
                     await ChildProcess.StopAndWaitAsync(child.Process);
-                    try { await child.Errors; }
+                    try { await child.Errors.WaitAsync(TimeSpan.FromSeconds(5)); }
                     catch (Exception ex) { DiagnosticsLog.LogIgnored("Proxy stderr drain", ex); }
                     if (progressDrain is not null)
                     {
-                        try { await progressDrain; }
+                        try { await progressDrain.WaitAsync(TimeSpan.FromSeconds(5)); }
                         catch (OperationCanceledException) { }
                         catch (Exception ex) { DiagnosticsLog.LogIgnored("Proxy progress drain", ex); }
                     }

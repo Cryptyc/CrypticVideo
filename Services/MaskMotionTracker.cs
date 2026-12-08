@@ -49,6 +49,7 @@ internal static class MaskMotionTracker
 
         await using var child = await ChildProcess.StartScheduledAsync(info, "FFmpeg for motion tracking",
             cancellationToken, GlobalResourceManager.Priority.Normal, cpu: 2);
+        cancellationToken = child.ExecutionToken;
         var process = child.Process;
         var frames = new List<byte[]>();
         while (frames.Count < (int)Math.Ceiling((to - from) * SamplesPerSecond) + 1)
@@ -70,7 +71,7 @@ internal static class MaskMotionTracker
         await process.WaitForExitAsync(cancellationToken);
         if (process.ExitCode != 0)
             throw new InvalidOperationException(ChildProcess.Failure(
-                "FFmpeg tracking decode failed", await child.Errors));
+                "FFmpeg tracking decode failed", await child.Errors.WaitAsync(cancellationToken)));
         cancellationToken.ThrowIfCancellationRequested();
         if (frames.Count < 2)
             throw new InvalidOperationException("There are not enough video frames to track.");
