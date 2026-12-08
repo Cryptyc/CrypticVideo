@@ -174,7 +174,13 @@ internal static partial class Vst3RealtimePreview
                 for (var i = 0; i < pre.Length; i++)
                     destinations[pre[i].DestinationId].Add(Gain(split[i], pre[i].GainDb));
                 if (postNeeded)
-                    post.Add(track.Index, Apply(split[^1], AudioMixerFilterBuilder.TrackFader(track.Strip, clock)));
+                {
+                    var signal = Apply(split[^1], AudioMixerFilterBuilder.TrackFader(track.Strip, clock));
+                    if (Active(track.Strip.Vst3Effects) && !AudioRoutingGraph.NativeBeforeFader(track.Strip))
+                        signal = Chain(signal, Vst3EffectRules.Active(track.Strip.Vst3Effects), clock, frames,
+                            forStage(Vst3LiveControls.TrackKey(track.Index)), ct);
+                    post.Add(track.Index, signal);
+                }
             }
             if (detector >= 0)
             {

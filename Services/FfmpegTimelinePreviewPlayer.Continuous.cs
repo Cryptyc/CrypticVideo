@@ -154,7 +154,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
             if (Volatile.Read(ref workerFailure) is { } failure)
                 throw new InvalidOperationException(failure);
             if (handoff?.Failure is { } handoffError)
-                throw new InvalidOperationException("Audio graph handoff: " + handoffError);
+                throw new InvalidOperationException(handoffError);
             if (audioClock is null) return;
             _ = audioClock.Seconds;
             if (audioClock.DeviceUnavailable)

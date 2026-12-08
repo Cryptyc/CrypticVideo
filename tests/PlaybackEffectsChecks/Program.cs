@@ -133,6 +133,38 @@ Check("professional routing taps, buses, mapping and presets", () =>
         "legacy default routed unexpectedly");
 });
 
+Check("speculative handoff recovery is distinct from primary failure", () =>
+{
+    Expect(AudioGraphHandoff.RequiresRestart(AudioGraphHandoff.RestartPrefix + "resource budget"),
+        "handoff rejection cannot recover");
+    Expect(!AudioGraphHandoff.RequiresRestart("Audio preview: native worker failed"),
+        "primary worker failure would restart indefinitely");
+});
+
+Check("native insert placement preserves legacy faders and speaker routing", () =>
+{
+    var strip = new AudioTrackSettings(GainDb: -12, Pan: .4,
+        Routing: new TrackAudioRouting(DetectorTrackId: "detector",
+            MasterSpeaker: MixerSpeakerPosition.Center));
+    var seq = new RenderSequence(Array.Empty<RenderClip>(), 1, SequenceSettings.Default,
+        new[] { strip });
+    Expect(!AudioRoutingGraph.ActiveHere(seq), "speaker metadata activated stereo routing");
+    Expect(!AudioRoutingGraph.NativeBeforeFader(strip), "legacy insert moved");
+    var baked = Vst3AudioPreparation.RestorePreparedStrip(strip);
+    Expect(baked.GainDb == 0 && baked.Pan == 0 &&
+        baked.Routing!.MasterSpeaker == MixerSpeakerPosition.Center &&
+        baked.Routing.DetectorTrackId == "detector", "legacy bake lost routing or reapplied fader");
+    var post = strip with { Routing = strip.Routing! with { OutputBusId = "Dialogue", SendEnabled = true } };
+    Expect(!AudioRoutingGraph.NativeBeforeFader(post), "post send moved native insert");
+    Expect(Vst3AudioPreparation.RestorePreparedStrip(post).Routing!.OutputId == "Dialogue",
+        "post insert bake lost destination");
+    var pre = post with { Routing = post.Routing! with { PreFader = true } };
+    Expect(AudioRoutingGraph.NativeBeforeFader(pre), "pre tap omits native insert");
+    baked = Vst3AudioPreparation.RestorePreparedStrip(pre);
+    Expect(baked.GainDb == -12 && baked.Pan == .4 && baked.Routing!.PreFader,
+        "pre-fader bake did not retain fader/send");
+});
+
 Check("prepared VST audio cannot resurrect linked embedded audio", () =>
 {
     var video = new RenderClip("linked video", "fixture.mp4", 0, 0, 1, 0,

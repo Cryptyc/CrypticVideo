@@ -231,7 +231,10 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
     internal BusPeak[]? ReadBusPeaks() => _switch.Active.Output.ReadBusPeaks();
     public double QueueMs => _switch.QueueMs;
     public long UnderrunFrames => _switch.UnderrunFrames;
-    public string? Failure => Volatile.Read(ref _failure) ?? _switch.Failure;
+    internal const string RestartPrefix = "Audio graph restart required: ";
+    internal static bool RequiresRestart(string message) => message.StartsWith(RestartPrefix, StringComparison.Ordinal);
+    public string? Failure => Volatile.Read(ref _failure) ??
+        (_switch.Failure is { } error ? RestartPrefix + error : null);
 
     public bool TryUpdateManaged(RenderSequence sequence)
     {
@@ -350,8 +353,11 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            Volatile.Write(ref _failure, ex.Message);
-            if (!token.IsCancellationRequested) _failed("Audio graph handoff: " + ex.Message);
+            // Speculative graph rejection is not an active playback fault.
+            // The UI restarts the latest snapshot at its presented playhead.
+            var message = RestartPrefix + ex.Message;
+            Volatile.Write(ref _failure, message);
+            if (!token.IsCancellationRequested) _failed(message);
         }
         finally
         {

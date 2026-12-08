@@ -10,8 +10,15 @@ internal static class AudioRoutingGraph
         sequence.MasterAudio?.Buses is not null ||
         sequence.AudioTracks?.Any(s => s.Routing is { } r &&
             (r.OutputId != "Master" || r.Sends().Any() ||
-             r.ChannelMapping != MixerChannelMapping.Stereo || r.MasterSpeaker != MixerSpeakerPosition.FrontStereo ||
+             r.ChannelMapping != MixerChannelMapping.Stereo ||
              s.DuckingEnabled && !string.IsNullOrEmpty(r.DetectorTrackId))) == true;
+
+    // Compatibility policy is per track, not per sequence. Legacy native
+    // chains follow the fader. Only an enabled pre-fader send requires the
+    // native chain ahead of that fader, so its tap includes the inserts.
+    // Speaker assignments, post sends and unrelated buses never move a chain.
+    internal static bool NativeBeforeFader(AudioTrackSettings strip) =>
+        strip.Routing?.Sends().Any(s => s.PreFader) == true;
 
     internal static bool Active(RenderSequence sequence) => ActiveHere(sequence) ||
         sequence.Clips.Any(c => c.NestedSequence is { } child && Active(child));

@@ -256,7 +256,7 @@ internal static partial class Vst3RealtimePreview
                     ? AudioRoutingGraph.ChannelFilter(cleanStrip.Routing?.ChannelMapping ?? MixerChannelMapping.Stereo) + "," + AudioMixerFilterBuilder.TrackInserts(cleanStrip)
                     : AudioMixerFilterBuilder.TrackFilters(cleanStrip, clock);
                 if (filters != "anull") track = Filter(track, filters, frames, token);
-                if (Active(strip.Vst3Effects))
+                if (Active(strip.Vst3Effects) && (!routed || AudioRoutingGraph.NativeBeforeFader(strip)))
                     track = Chain(track, Vst3EffectRules.Active(strip.Vst3Effects), clock, frames, forStage(Vst3LiveControls.TrackKey(index)), token);
                 tracks.Add((index, strip, track));
             }

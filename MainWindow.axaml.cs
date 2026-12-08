@@ -2604,6 +2604,17 @@ public partial class MainWindow : Window
     private void OnPlaybackFailure(int generation, string error)
     {
         if (_closing || generation != _activePlaybackGeneration) return;
+        if (_playingRequested && !_professionalTrimPlaybackEnd.HasValue && AudioGraphHandoff.RequiresRestart(error))
+        {
+            // Only speculative handoff errors take this path. The replacement
+            // primary graph has no pending handoff, so a genuine start/worker
+            // failure follows the ordinary error path rather than looping.
+            DiagnosticsLog.Write(error);
+            StopOutdatedPlayback();
+            SetStatus("Restarting audio preview with updated routing…");
+            PlayCurrentSegment();
+            return;
+        }
         if (TryRecoverVstLatency(error)) return;
         if (_professionalTrimPlaybackEnd.HasValue && _professionalTrimLoopFailed is { } loopFailed)
         {

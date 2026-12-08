@@ -84,6 +84,20 @@ internal static class Vst3AudioPreparation
             DuckAttackMs: original.DuckAttackMs,
             DuckReleaseMs: original.DuckReleaseMs);
 
+    internal static AudioTrackSettings RestorePreparedStrip(AudioTrackSettings original)
+    {
+        var beforeFader = AudioRoutingGraph.NativeBeforeFader(original);
+        return NeutralStrip(original) with
+        {
+            GainDb = beforeFader ? original.GainDb : 0,
+            Pan = beforeFader ? original.Pan : 0,
+            GainAutomation = beforeFader ? original.GainAutomation : null,
+            PanAutomation = beforeFader ? original.PanAutomation : null,
+            Routing = original.Routing is { } route
+                ? route with { ChannelMapping = MixerChannelMapping.Stereo } : null
+        };
+    }
+
     internal static bool Heard(RenderClip clip, RenderSequence sequence) =>
         clip.HasAudio &&
         (clip.IsAudio || string.IsNullOrEmpty(clip.LinkGroupId) ||
@@ -173,10 +187,6 @@ internal static class Vst3AudioPreparation
         }
         clips.AddRange(extra);
         source = original with { Clips = clips.ToArray() };
-        // Keep the insert ordering fixed for the entire preparation pass.
-        // Baking the only non-default mapping must not change subsequent
-        // tracks from routed pre-fader inserts to legacy post-fader inserts.
-        var routed = AudioRoutingGraph.ActiveHere(source);
         var strips = (source.AudioTracks ??
             Enumerable.Range(0, source.Tracks?.Count ?? 5)
                 .Select(_ => new AudioTrackSettings()).ToArray()).ToArray();
@@ -203,17 +213,18 @@ internal static class Vst3AudioPreparation
             // and therefore still reacts to the prepared track's samples.
             var dry = Temp("track-dry");
             var wet = Temp("track-wet");
-            // A routed strip must leave fader, pan and sends for the parent
-            // graph. Bake channel mapping and inserts before the native VST.
-            var routing = routed;
+            // Preserve legacy post-fader native chains unless this track
+            // actually has a pre-fader send. Speaker-only routing cannot
+            // change the processing order or drop the explicit destination.
             var originalStrip = strips[track];
+            var beforeFader = AudioRoutingGraph.NativeBeforeFader(originalStrip);
             var stageStrip = originalStrip with
             {
                 Mute = false, Solo = false, DuckingEnabled = false,
-                Routing = routing ? new TrackAudioRouting(ChannelMapping:
-                    originalStrip.Routing?.ChannelMapping ?? MixerChannelMapping.Stereo) : null
+                Routing = new TrackAudioRouting(ChannelMapping:
+                    originalStrip.Routing?.ChannelMapping ?? MixerChannelMapping.Stereo)
             };
-            if (routing) stageStrip = stageStrip with
+            if (beforeFader) stageStrip = stageStrip with
             {
                 GainDb = 0, Pan = 0, GainAutomation = null, PanAutomation = null
             };
@@ -226,16 +237,7 @@ internal static class Vst3AudioPreparation
                 workspace, automationOrigin: source.AudioAutomationStart, source.DurationSeconds, token);
             Vst3HostClient.SafeDelete(dry);
             // A baked bus has already applied its own built-in strip controls.
-            strips[track] = routing
-                ? NeutralStrip(originalStrip) with
-                {
-                    GainDb = originalStrip.GainDb, Pan = originalStrip.Pan,
-                    GainAutomation = originalStrip.GainAutomation,
-                    PanAutomation = originalStrip.PanAutomation,
-                    Routing = originalStrip.Routing is { } route
-                        ? route with { ChannelMapping = MixerChannelMapping.Stereo } : null
-                }
-                : NeutralStrip(originalStrip);
+            strips[track] = RestorePreparedStrip(originalStrip);
             var hidden = source.Clips.Where(c => c.TrackIndex == track).Select(c =>
                 c.IsAudio && c.HasAudio
                     ? null
