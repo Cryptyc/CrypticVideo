@@ -1228,7 +1228,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 info.ArgumentList.Add(arg);
 
             token.ThrowIfCancellationRequested();
-            child = ChildProcess.Start(info, "preview cache FFmpeg", token);
+            child = await ChildProcess.StartScheduledAsync(info, "preview cache FFmpeg", token,
+                segment.Manual ? GlobalResourceManager.Priority.Normal : GlobalResourceManager.Priority.Low,
+                cpu: 2, disk: 2);
             var process = child.Process;
             try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
             catch (Exception ex) when (ex is InvalidOperationException or

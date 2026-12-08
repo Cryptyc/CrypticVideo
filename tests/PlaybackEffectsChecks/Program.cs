@@ -34,6 +34,48 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("global resource admission prioritises visible work, cancels waiters and returns leases", () =>
+{
+    var manager = new GlobalResourceManager(2, 2);
+    using var first = manager.AcquireAsync(GlobalResourceManager.Priority.Normal, 2, 2,
+        CancellationToken.None).GetAwaiter().GetResult();
+    using var cancellation = new CancellationTokenSource();
+    var cancelled = manager.AcquireAsync(GlobalResourceManager.Priority.Idle, 1, 1,
+        cancellation.Token);
+    var low = manager.AcquireAsync(GlobalResourceManager.Priority.Low, 1, 1,
+        CancellationToken.None);
+    var visible = manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 2, 2,
+        CancellationToken.None);
+    Expect(!low.IsCompleted && !visible.IsCompleted, "budget exceeded");
+    cancellation.Cancel();
+    try { cancelled.GetAwaiter().GetResult(); throw new Exception("cancel ignored"); }
+    catch (OperationCanceledException) { }
+    first.Dispose();
+    using (visible.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(!low.IsCompleted, "lower priority bypassed visible request");
+    using (low.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(manager.GetSnapshot().Active == 1, "incorrect lease count");
+    Expect(manager.GetSnapshot().CpuInUse == 0 && manager.GetSnapshot().DiskInUse == 0 &&
+        manager.GetSnapshot().Waiting == 0, "resource leak");
+});
+
+Check("global resource admission reserves interactive headroom", () =>
+{
+    var manager = new GlobalResourceManager(4, 3);
+    manager.ObserveInteractive();
+    using var cancellation = new CancellationTokenSource();
+    var low = manager.AcquireAsync(GlobalResourceManager.Priority.Low, 2, 2,
+        cancellation.Token);
+    Expect(!low.IsCompleted, "speculative work started during interaction");
+    using (manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 1, 1,
+        CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(!low.IsCompleted, "background bypassed interactive window");
+    cancellation.Cancel();
+    try { low.GetAwaiter().GetResult(); throw new Exception("cancel ignored"); }
+    catch (OperationCanceledException) { }
+    Expect(manager.GetSnapshot().Waiting == 0, "cancelled request leaked");
+});
+
 Check("timeline interval index agrees with linear queries on 10,000 clips and live edits", () =>
 {
     var project = new EditorProject();

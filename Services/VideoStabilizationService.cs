@@ -190,7 +190,8 @@ internal static class VideoStabilizationService
         };
         foreach (var argument in arguments)
             info.ArgumentList.Add(argument);
-        using var child = ChildProcess.Start(info, "FFmpeg for stabilisation", token);
+        using var child = await ChildProcess.StartScheduledAsync(info, "FFmpeg for stabilisation", token,
+            GlobalResourceManager.Priority.Normal, cpu: 2, disk: 2);
         var process = child.Process;
         try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
         catch (Exception ex) when (ex is InvalidOperationException

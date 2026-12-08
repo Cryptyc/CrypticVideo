@@ -102,6 +102,14 @@ internal sealed class ProxyMediaService : IDisposable
         }
     }
 
+    internal void ResetProject()
+    {
+        lock (_gate)
+        {
+            if (!_disposed) CancelPendingLocked();
+        }
+    }
+
     public string? GetReadyProxy(MediaAsset media)
     {
         if (!Enabled || !IsEligible(media)) return null;
@@ -328,7 +336,8 @@ internal sealed class ProxyMediaService : IDisposable
             })
                 start.ArgumentList.Add(arg);
 
-            child = ChildProcess.Start(start, "the FFmpeg proxy encoder", token);
+            child = await ChildProcess.StartScheduledAsync(start, "the FFmpeg proxy encoder", token,
+                GlobalResourceManager.Priority.Low, cpu: 2, disk: 2);
             var process = child.Process;
             try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
             catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)

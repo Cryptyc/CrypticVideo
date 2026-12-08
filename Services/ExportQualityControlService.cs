@@ -270,7 +270,8 @@ internal static class ExportQualityControlService
         };
         foreach(var a in args) info.ArgumentList.Add(a);
         // Standard error carries the detector output; it is read line by line below.
-        using var child=ChildProcess.Start(info,"FFmpeg verification",token,drainErrors:false);
+        using var child=await ChildProcess.StartScheduledAsync(info,"FFmpeg verification",token,
+            GlobalResourceManager.Priority.Normal, cpu: 2, drainErrors:false);
         var process=child.Process;
         var lines=new List<string>();
         var tail=new Queue<string>();
@@ -305,7 +306,8 @@ internal static class ExportQualityControlService
             "format=duration,size,format_name:stream=index,codec_type,codec_name,width,height,start_time,duration",
             "-show_format","-show_streams","-of","json",path})
             psi.ArgumentList.Add(a);
-        using var child=ChildProcess.Start(psi,"ffprobe verification",token);
+        using var child=await ChildProcess.StartScheduledAsync(psi,"ffprobe verification",token,
+            GlobalResourceManager.Priority.Normal);
         var process=child.Process;
         var stdout=process.StandardOutput.ReadToEndAsync(token);
         await process.WaitForExitAsync(token);

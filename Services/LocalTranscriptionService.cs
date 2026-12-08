@@ -78,7 +78,8 @@ internal static class LocalTranscriptionService
             RedirectStandardOutput = true
         };
         foreach (var arg in args) info.ArgumentList.Add(arg);
-        using var child = ChildProcess.Start(info, Path.GetFileName(executable), token);
+        using var child = await ChildProcess.StartScheduledAsync(info, Path.GetFileName(executable), token,
+            GlobalResourceManager.Priority.Normal, cpu: 2);
         var process = child.Process;
         // Keep stdout drained to prevent a full pipe blocking the process.
         var outputTask = process.StandardOutput.ReadToEndAsync();

@@ -26,6 +26,7 @@ internal sealed class ChildProcess : IDisposable
 
     private readonly CancellationTokenRegistration _registration;
     private int _disposed;
+    private GlobalResourceManager.Lease? _resourceLease;
 
     public Process Process { get; }
 
@@ -59,6 +60,36 @@ internal sealed class ChildProcess : IDisposable
         token.ThrowIfCancellationRequested();
         var process = StartTracked(info, description);
         return new ChildProcess(process, token, drainErrors, errorLimit);
+    }
+
+    /// <summary>Start a finite helper after application-wide admission.
+    /// Never use for latency-critical audio or interactive preview.</summary>
+    internal static async Task<ChildProcess> StartScheduledAsync(ProcessStartInfo info,
+        string description, CancellationToken token, GlobalResourceManager.Priority priority,
+        int cpu = 1, int disk = 1, bool drainErrors = true, int errorLimit = ErrorTailChars)
+    {
+        var lease = await GlobalResourceManager.Shared.AcquireAsync(priority, cpu, disk, token)
+            .ConfigureAwait(false);
+        ChildProcess? child = null;
+        try
+        {
+            token.ThrowIfCancellationRequested();
+            child = Start(info, description, token, drainErrors, errorLimit);
+            child._resourceLease = lease;
+            if (priority >= GlobalResourceManager.Priority.Low)
+            {
+                try { child.Process.PriorityClass = ProcessPriorityClass.BelowNormal; }
+                catch (Exception ex) when (ex is InvalidOperationException or Win32Exception
+                    or PlatformNotSupportedException) { }
+            }
+            return child;
+        }
+        catch
+        {
+            if (child is null) lease.Dispose();
+            else child.Dispose();
+            throw;
+        }
     }
 
     /// <summary>
@@ -118,7 +149,27 @@ internal sealed class ChildProcess : IDisposable
         _registration.Dispose();
         Kill(Process);
         RendererProfiler.Finished(Process);
-        Process.Dispose();
+        var lease = Interlocked.Exchange(ref _resourceLease, null);
+        if (lease is null)
+        {
+            Process.Dispose();
+            return;
+        }
+        // Keep admission charged until the killed process has actually exited.
+        // Do not block a UI caller or release a permit while FFmpeg still runs.
+        _ = ReleaseAfterExitAsync(Process, lease);
+    }
+
+    private static async Task ReleaseAfterExitAsync(Process process,
+        GlobalResourceManager.Lease lease)
+    {
+        try { await process.WaitForExitAsync().ConfigureAwait(false); }
+        catch (Exception ex) { DiagnosticsLog.LogIgnored("Scheduled process cleanup", ex); }
+        finally
+        {
+            try { process.Dispose(); }
+            finally { lease.Dispose(); }
+        }
     }
 
     /// <summary>Drain a stream completely, keeping only its last <paramref name="limit"/> characters.</summary>

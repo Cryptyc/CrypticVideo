@@ -278,7 +278,8 @@ internal static class MediaIngestService
                 RedirectStandardOutput=true,RedirectStandardError=true
             };
             foreach(var arg in args)psi.ArgumentList.Add(arg);
-            using var child=ChildProcess.Start(psi,"FFmpeg for conforming",token);
+            using var child=await ChildProcess.StartScheduledAsync(psi,"FFmpeg for conforming",token,
+                GlobalResourceManager.Priority.Normal, cpu: 2, disk: 2);
             var process=child.Process;
             while(await process.StandardOutput.ReadLineAsync(token) is { } line)
             {
@@ -400,7 +401,8 @@ internal static class MediaIngestService
             RedirectStandardOutput=true,RedirectStandardError=true
         };
         foreach(var arg in args)psi.ArgumentList.Add(arg);
-        using var child=ChildProcess.Start(psi,"ffprobe",token);
+        using var child=await ChildProcess.StartScheduledAsync(psi,"ffprobe",token,
+            GlobalResourceManager.Priority.Visible);
         var process=child.Process;
         var stdout=process.StandardOutput.ReadToEndAsync(token);
         await process.WaitForExitAsync(token);
