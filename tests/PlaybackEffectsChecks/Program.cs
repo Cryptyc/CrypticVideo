@@ -2846,6 +2846,50 @@ Check("content fingerprints catch same-size same-timestamp media replacements", 
     finally { File.Delete(source); }
 });
 
+Check("native export frame-index evaluation snaps fractional roundoff at edit boundaries", () =>
+{
+    var file = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".mp4");
+    File.WriteAllBytes(file, new byte[] { 1, 2, 3, 4 });
+    try
+    {
+        var rate = SequenceFrameRate.Fps59_94;
+        var clip = new RenderClip("source", file, 0,
+            SequenceTimecode.SecondsAt(10, rate) + 1e-9,
+            SequenceTimecode.SecondsAt(5, rate) + 1e-9,
+            SequenceTimecode.SecondsAt(30, rate) + 1e-9,
+            new ClipEffects(), false, false, "", Array.Empty<ClipKeyframe>(),
+            VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+        var sequence = new RenderSequence(new[] { clip },
+            SequenceTimecode.SecondsAt(30, rate),
+            SequenceSettings.Default with { FrameRate = rate });
+        var plan = GpuCompositePlan.Build(sequence, new[] { new MediaAsset {
+            FilePath = file, Width = 1920, Height = 1080, HasVideo = true,
+            DurationSeconds = 5, FramesPerSecond = rate.Value
+        } });
+        Expect(plan.EvaluateExport(9, rate).Times[0] < 0, "early activation");
+        Near(plan.EvaluateExport(10, rate).Times[0],
+            SequenceTimecode.SecondsAt(30, rate), "first source frame");
+        Near(plan.EvaluateExport(14, rate).Times[0],
+            SequenceTimecode.SecondsAt(34, rate), "last source frame");
+        Expect(plan.EvaluateExport(15, rate).Times[0] < 0, "end boundary leaked a frame");
+
+        if (OperatingSystem.IsWindows())
+        {
+            using (new NativeGpuExportService.SourceReadLease(sequence, CancellationToken.None))
+            {
+                try
+                {
+                    using var writer = File.Open(file, FileMode.Open, FileAccess.Write, FileShare.ReadWrite);
+                    throw new InvalidOperationException("Source mutation was allowed during export.");
+                }
+                catch (IOException) { }
+            }
+            using var released = File.Open(file, FileMode.Open, FileAccess.Write);
+        }
+    }
+    finally { File.Delete(file); }
+});
+
 Check("GPU live plan changes transform/keyframe uniforms without replacing image source", () =>
 {
     // Build-only: this test does not decode the file, open a graphics
