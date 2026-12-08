@@ -11,6 +11,23 @@ if (ReliabilityStress.IsMode(args))
     return;
 }
 
+if (args.Length > 0 && args[0] == "--native-export-smoke")
+{
+    try
+    {
+        if (args.Length != 2)
+            throw new ArgumentException("Usage: --native-export-smoke <1080p30-SDR-with-audio.mp4>");
+        await CrypticVideo.Tests.NativeExportSmoke.RunAsync(args[1]);
+        Console.WriteLine("PASS native GPU export hardware acceptance");
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine("FAIL native GPU export hardware acceptance: " + ex);
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
 // This headless console harness is intentionally opt-in. It exercises the
 // same production frame-identity, keyframe and undo paths used by the GUI,
 // without Avalonia windows, FFmpeg launches or an automated CI workflow.
