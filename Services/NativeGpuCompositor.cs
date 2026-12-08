@@ -14,6 +14,16 @@ internal sealed class NativeGpuCompositor : IDisposable
     public const int MaximumSurfaces = 3;
 
     public enum FrameStatus { Presented, Busy }
+
+    internal static string InspectDisplay(IntPtr window)
+    {
+        if (!OperatingSystem.IsWindows() || window == IntPtr.Zero ||
+            !NativeGpuDecoder.IsInstalled) return "DXGI display information unavailable.";
+        try { return Api.Current.InspectDisplay(window); }
+        catch (Exception ex) when (ex is NotSupportedException or
+            DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        { return "DXGI display information unavailable; rebuild the optional native DLL."; }
+    }
     internal void RequestScopes(bool enabled) => _api.RequestScopes(_handle, enabled);
     internal ColorScopeSample? ReadScopes()
     {
@@ -301,6 +311,24 @@ internal sealed class NativeGpuCompositor : IDisposable
         private delegate void ScopeRequestDelegate(IntPtr handle, int enabled);
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int ScopeReadDelegate(IntPtr handle, IntPtr output, int capacity);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int InspectDisplayDelegate(IntPtr window, out int bits, out int space,
+            out float minNits, out float maxNits, out float fullNits);
+        private readonly InspectDisplayDelegate? _inspectDisplay;
+        public string InspectDisplay(IntPtr window)
+        {
+            if (_inspectDisplay is null || _inspectDisplay(window, out var bits,
+                out var space, out var min, out var max, out var full) != 0)
+                return "DXGI output information unavailable (legacy driver or native DLL).";
+            // DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 == 12.
+            var signal = space == 12 ? "HDR PQ output active" :
+                space == 0 ? "SDR Rec.709 output" : $"DXGI colour space {space}";
+            var luminance = float.IsFinite(max) && max > 0
+                ? $" · reported peak {max:0} nits" : "";
+            if (float.IsFinite(full) && full > 0) luminance += $" · full-field {full:0} nits";
+            if (float.IsFinite(min) && min > 0) luminance += $" · minimum {min:0.####} nits";
+            return $"{signal} · {bits} bits/channel{luminance}. Editor presentation remains SDR BGRA8.";
+        }
         private readonly ScopeRequestDelegate? _scopeRequest;
         private readonly ScopeReadDelegate? _scopeRead;
         public bool HasScopes => _scopeRequest is not null && _scopeRead is not null;
@@ -382,6 +410,8 @@ internal sealed class NativeGpuCompositor : IDisposable
             _count = Get<CountDelegate>("cv_composite_surface_count");
             _error = Get<ErrorDelegate>("cv_composite_error");
             _close = Get<CloseDelegate>("cv_composite_close");
+            if (NativeLibrary.TryGetExport(dll, "cv_query_hdr_output", out var inspectDisplay))
+                _inspectDisplay = Marshal.GetDelegateForFunctionPointer<InspectDisplayDelegate>(inspectDisplay);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_request_scopes", out var scopeRequest) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_read_scopes", out var scopeRead))
             {

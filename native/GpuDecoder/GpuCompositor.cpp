@@ -25,7 +25,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <chrono>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -1621,7 +1621,19 @@ public:
                     _pingpong[i].texture->GetDesc(&desc);
                     if(desc.Format!=_scratchFormat) DropScratch(i);
                 }
-                if(!_pingpong[i].texture) InitTarget(_pingpong[i],false,_scratchFormat);
+                if(!_pingpong[i].texture) {
+                    try {InitTarget(_pingpong[i],false,_scratchFormat);}
+                    catch(...) {
+                        if(_scratchFormat==DXGI_FORMAT_B8G8R8A8_UNORM) throw;
+                        // No draw has been issued yet. Roll back all scratch
+                        // allocations together rather than mixing precision.
+                        for(size_t k=0;k<_pingpong.size();++k) DropScratch(k);
+                        _scratchFormat=DXGI_FORMAT_B8G8R8A8_UNORM;
+                        for(int k=0;k<std::min(count,2);++k)
+                            InitTarget(_pingpong[k],false,_scratchFormat);
+                        break;
+                    }
+                }
             }
             ++_maskClock;
             BeginTiming();
@@ -1694,6 +1706,36 @@ public:
 } // namespace
 
 extern "C" {
+// Query the output containing the largest part of this window. This is
+// diagnostics only: output colour space is NOT the app's swapchain space.
+__declspec(dllexport) int __cdecl cv_query_hdr_output(
+    HWND window,int* bits,int* space,float* minNits,float* maxNits,float* fullNits) noexcept {
+    if(!window || !bits || !space || !minNits || !maxNits || !fullNits) return -1;
+    HMONITOR monitor=MonitorFromWindow(window,MONITOR_DEFAULTTONULL);
+    if(!monitor) return 1;
+    ComPtr<IDXGIFactory1> factory;
+    if(FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return 1;
+    for(UINT i=0;;++i) {
+        ComPtr<IDXGIAdapter1> adapter;
+        if(factory->EnumAdapters1(i,&adapter)!=S_OK) break;
+        for(UINT j=0;;++j) {
+            ComPtr<IDXGIOutput> output;
+            if(adapter->EnumOutputs(j,&output)!=S_OK) break;
+            DXGI_OUTPUT_DESC desc{};
+            if(FAILED(output->GetDesc(&desc)) || desc.Monitor!=monitor) continue;
+            ComPtr<IDXGIOutput6> modern;
+            DXGI_OUTPUT_DESC1 advanced{};
+            if(FAILED(output.As(&modern)) || FAILED(modern->GetDesc1(&advanced))) return 1;
+            *bits=static_cast<int>(advanced.BitsPerColor);
+            *space=static_cast<int>(advanced.ColorSpace);
+            *minNits=advanced.MinLuminance;
+            *maxNits=advanced.MaxLuminance;
+            *fullNits=advanced.MaxFullFrameLuminance;
+            return 0;
+        }
+    }
+    return 1;
+}
 // Optional additive ABI: legacy preview/export clients remain compatible.
 __declspec(dllexport) void __cdecl cv_composite_request_scopes(void* handle,int enabled) noexcept {
     if(handle) reinterpret_cast<Compositor*>(handle)->RequestScopes(enabled!=0);

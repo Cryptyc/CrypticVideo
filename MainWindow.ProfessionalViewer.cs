@@ -133,6 +133,33 @@ public partial class MainWindow
             "The source HDR working space and final HDR export remain intact. " +
             "Requires an eligible 16:9 sequence no longer than five minutes.");
         tools.Children.Add(_professionalHdrButton);
+        var inspectDisplay = new Button
+        {
+            Content = "Inspect display", Classes = { "ghost" }, FontSize = 11,
+            Padding = new Avalonia.Thickness(9, 5)
+        };
+        ToolTip.SetTip(inspectDisplay,
+            "Query the current Windows DXGI output; this does not enable HDR presentation.");
+        inspectDisplay.Click += async (_, _) =>
+        {
+            var window = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+            inspectDisplay.IsEnabled = false;
+            try
+            {
+                var description = await Task.Run(() => NativeGpuCompositor.InspectDisplay(window));
+                if (!_closing)
+                {
+                    SetStatus(description);
+                    ToolTip.SetTip(inspectDisplay, description);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!_closing) SetStatus("DXGI display inspection failed: " + ex.Message);
+            }
+            finally { if (!_closing) inspectDisplay.IsEnabled = true; }
+        };
+        tools.Children.Add(inspectDisplay);
         _professionalMonitorStatus = new TextBlock
         {
             Text = "Rec.709 monitor", FontSize = 10,

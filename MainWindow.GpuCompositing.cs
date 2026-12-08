@@ -41,6 +41,7 @@ public partial class MainWindow
         {
             if (_closing || !_colourWorkspaceVisible || !ProfessionalGpuDisplayActive() ||
                 _professionalSignal != ViewerSignalMode.Clean) return;
+            RefreshProfessionalScopesStatus();
             _videoScopes?.Update(sample);
             _nativeScopeSampleAvailable = true;
             RefreshProfessionalScopesStatus();
@@ -51,6 +52,8 @@ public partial class MainWindow
         control.Ready += device =>
         {
             if (_closing) return;
+            _nativeScopeSampleAvailable = false;
+            _videoScopes?.Reset();
             if (_gpuCompositeNotice is { } notice)
             {
                 notice.IsVisible = true;

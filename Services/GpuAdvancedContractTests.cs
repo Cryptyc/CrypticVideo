@@ -61,6 +61,32 @@ internal static class GpuAdvancedContractTests
         Require(Marshal.SizeOf<GpuLayerConstants>() == GpuLayerConstants.AbiBytes,
             "Managed native/HLSL shader uniform ABI must be 58592 bytes.");
 
+        // Same compact ABI layout as the native compute shader. Validate
+        // each plane, reject incomplete or invalid samples, and check RGB
+        // parade orientation against the CPU reference for a red pixel.
+        var redPixel = ColorScopeAnalyzer.Analyze(new byte[] { 0, 0, 255, 255 }, 1, 1);
+        Require(redPixel.Red[255] == 1 && redPixel.Green[0] == 1 &&
+            redPixel.Blue[0] == 1 && redPixel.ParadeRed![0] == 1 &&
+            redPixel.ParadeGreen![95 * 96] == 1 &&
+            redPixel.ParadeBlue![95 * 96] == 1, "RGB parade orientation");
+        var packed = redPixel.Red.Concat(redPixel.Green).Concat(redPixel.Blue)
+            .Concat(redPixel.Luma).Concat(redPixel.Waveform).Concat(redPixel.Vectorscope)
+            .Concat(redPixel.ParadeRed!).Concat(redPixel.ParadeGreen!)
+            .Concat(redPixel.ParadeBlue!).Append(redPixel.SampleCount).ToArray();
+        var decodedScopes = ColorScopeAnalyzer.FromNativeBins(packed);
+        Require(decodedScopes is not null && decodedScopes.SampleCount == 1 &&
+            decodedScopes.ParadeRed!.SequenceEqual(redPixel.ParadeRed!),
+            "native scope buffer layout");
+        Require(ColorScopeAnalyzer.FromNativeBins(packed[..^1]) is null,
+            "reject truncated native scope buffer");
+        packed[255] = 0;
+        Require(ColorScopeAnalyzer.FromNativeBins(packed) is null,
+            "reject partial native scope plane");
+        packed[255] = 1;
+        packed[0] = -1;
+        Require(ColorScopeAnalyzer.FromNativeBins(packed) is null,
+            "reject negative native scope count");
+
         var adjustment = Adjustment();
         var graph = GpuCompositePlan.Build(Sequence(adjustment),
             Array.Empty<MediaAsset>());
