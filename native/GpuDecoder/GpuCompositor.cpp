@@ -295,13 +295,15 @@ float4 SampleEffectSource(float2 uv,bool adjustment) {
         LayerImage.Sample(LinearSampler,uv);
 }
 float4 ExpandedSpatialSample(float2 uv,float2 texel,bool adjustment,float4 effect) {
+    // Amounts are reference-canvas pixels, independent of output resolution.
+    float2 referenceTexel=float2(1.0/960.0,1.0/540.0);
     float4 original=SampleEffectSource(uv,adjustment);
     int kind=(int)effect.x;
     float amount=effect.y;
     if(amount<=.000001)return original;
     if(kind==12 || kind==13) {
         float angle=effect.z*3.141592653589793/180;
-        float2 direction=amount*float2(cos(angle),sin(angle))*texel;
+        float2 direction=amount*float2(cos(angle),sin(angle))*referenceTexel;
         if(kind==13) {
             original.r=SampleEffectSource(uv+direction,adjustment).r;
             original.b=SampleEffectSource(uv-direction,adjustment).b;
@@ -322,7 +324,7 @@ float4 ExpandedSpatialSample(float2 uv,float2 texel,bool adjustment,float4 effec
     if(kind==15) {
         float phase=effect.w*3.141592653589793/180;
         float x=amount*sin(2*3.141592653589793*(uv.y-.5*texel.y)*effect.z+phase);
-        original=SampleEffectSource(uv+float2(x*texel.x,0),adjustment);
+        original=SampleEffectSource(uv+float2(x*referenceTexel.x,0),adjustment);
     }
     return original;
 }
