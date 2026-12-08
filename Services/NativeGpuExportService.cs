@@ -14,6 +14,7 @@ namespace CrypticVideo.Services;
 internal static class NativeGpuExportService
 {
     internal const string OptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_GPU_EXPORT";
+    internal const int MaximumParitySamples = 32;
     private static readonly SemaphoreSlim NativeSession = new(1, 1);
 
     internal static bool Enabled => string.Equals(
@@ -48,7 +49,25 @@ internal static class NativeGpuExportService
         // Match the normal export's duration exactly. Partial final frames
         // are left to FFmpeg until the two backends' rounding is certified.
         return double.IsFinite(frames) && frames >= 1 && frames <= int.MaxValue &&
-            Math.Abs(frames - Math.Round(frames)) <= 1e-5;
+            Math.Abs(frames - Math.Round(frames)) <= 1e-5 &&
+            sequence.Clips.Where(c => !c.IsAudio).All(c =>
+                IsFrameAligned(c.Start, sequence.FrameRate) &&
+                IsFrameAligned(c.Duration, sequence.FrameRate) &&
+                (c.IsStillImage || c.IsAdjustmentLayer ||
+                    IsFrameAligned(c.SourceIn, sequence.FrameRate)) &&
+                c.SoftwareEffectStack is null &&
+                Math.Abs(c.SoftwareEffectTimeOffset) <= 1e-8 &&
+                // The HLSL evaluator applies fade constants even for
+                // None, whereas the production graph ignores them.
+                (c.VideoTransition != VideoTransitionKind.None ||
+                    (c.VideoFadeIn == 0 && c.VideoFadeOut == 0)));
+    }
+
+    internal static bool IsFrameAligned(double seconds, SequenceFrameRate rate)
+    {
+        var frames = seconds * rate.Value;
+        return double.IsFinite(frames) && frames >= 0 &&
+            frames <= int.MaxValue && Math.Abs(frames - Math.Round(frames)) <= 1e-5;
     }
 
     internal static bool ShouldTry(RenderSequence sequence, ExportSettings settings, bool background) =>
@@ -57,15 +76,76 @@ internal static class NativeGpuExportService
     internal static long FrameCount(RenderSequence sequence) =>
         checked((long)Math.Round(sequence.DurationSeconds * sequence.FramesPerSecond));
 
-    // Sample early delivery frames at actual output dimensions. This is a
-    // conservative runtime smoke gate, not all-frame parity certification.
-    // No GPU capture/readback is performed in the encoding loop.
-    internal static long[] ParityFrames(long frameCount, SequenceFrameRate rate)
+    // Cover the entire timeline, both sides of each edit boundary and
+    // animated effect/transition points. Never silently truncate coverage
+    // when the bounded validation budget cannot represent the timeline.
+    internal static long[] ParityFrames(RenderSequence sequence)
     {
-        if (frameCount <= 0 || !rate.IsValid) throw new ArgumentOutOfRangeException(nameof(frameCount));
-        return new[] { 0L, Math.Min(1L, frameCount - 1),
-            Math.Min(frameCount - 1, (long)Math.Round(rate.Value * 2)) }
-            .Distinct().OrderBy(n => n).ToArray();
+        var count = FrameCount(sequence);
+        var rate = sequence.FrameRate;
+        if (count <= 0 || !rate.IsValid) throw new ArgumentOutOfRangeException(nameof(sequence));
+        var samples = new SortedSet<long>();
+        void Add(long frame)
+        {
+            if (frame >= 0 && frame < count)
+                samples.Add(frame);
+        }
+        long Frame(double time) => checked((long)Math.Round(time * rate.Value));
+        void Around(double time)
+        {
+            if (!double.IsFinite(time) || time < 0 || time > sequence.DurationSeconds) return;
+            var frame = Frame(time);
+            Add(frame - 1); Add(frame); Add(frame + 1);
+        }
+        Add(0); Add(1); Add(count / 4); Add(count / 2);
+        Add(count - 1 - count / 4); Add(count - 2); Add(count - 1);
+        foreach (var clip in sequence.Clips.Where(c => !c.IsAudio &&
+                     (sequence.Tracks is null || c.TrackIndex < 0 ||
+                      c.TrackIndex >= sequence.Tracks.Count ||
+                      sequence.Tracks[c.TrackIndex].Visible)))
+        {
+            Around(clip.Start); Around(clip.Start + clip.Duration);
+            Add(Frame(clip.Start + clip.Duration / 2));
+            if (clip.VideoFadeIn > 0)
+                Around(clip.Start + clip.VideoFadeIn / 2);
+            if (clip.VideoFadeOut > 0)
+                Around(clip.Start + (clip.VideoFadeOutAt ??
+                    (clip.Duration - clip.VideoFadeOut)) + clip.VideoFadeOut / 2);
+            foreach (var key in clip.Keyframes.Where(k => k.Property != ClipKeyframeProperty.VolumeDb))
+                Around(clip.Start + key.Time);
+        }
+        if (samples.Count > MaximumParitySamples)
+            throw new NotSupportedException("Native export cannot cover all edit boundaries within its bounded parity budget.");
+        return samples.ToArray();
+    }
+
+    // Hold read-only Windows sharing leases until publication so a source
+    // cannot be edited, replaced or deleted between the native render and
+    // FFmpeg audio/reference passes. The existing exporter remains fallback
+    // for media which cannot be held stable.
+    internal sealed class SourceReadLease : IDisposable
+    {
+        private readonly List<FileStream> _files = new();
+        internal SourceReadLease(RenderSequence sequence, CancellationToken token)
+        {
+            try
+            {
+                foreach (var path in TimelineNestedGraph.LeafInputs(sequence)
+                    .Select(c => Path.GetFullPath(c.SourcePath))
+                    .Distinct(StringComparer.OrdinalIgnoreCase))
+                {
+                    token.ThrowIfCancellationRequested();
+                    _files.Add(new FileStream(path, FileMode.Open, FileAccess.Read,
+                        FileShare.Read, bufferSize: 1));
+                }
+            }
+            catch { Dispose(); throw; }
+        }
+        public void Dispose()
+        {
+            foreach (var file in _files) file.Dispose();
+            _files.Clear();
+        }
     }
 
     internal static async Task<ExportResult> RenderAsync(RenderSequence sequence,
@@ -77,6 +157,8 @@ internal static class NativeGpuExportService
         try
         {
             progress?.Report(new RenderProgress(0, "Checking native GPU export sources…"));
+            var samples = ParityFrames(sequence);
+            using var sourceLease = new SourceReadLease(sequence, token);
             // Probe originals rather than using UI media/proxy metadata or
             // inventing dimensions from the sequence canvas.
             var media = new List<MediaAsset>();
@@ -142,7 +224,7 @@ internal static class NativeGpuExportService
                 await ValidateContainerAsync(sequence, settings, output, count, token).ConfigureAwait(false);
                 progress?.Report(new RenderProgress(.97, "Comparing decoded delivery against FFmpeg reference…"));
                 await ValidateParityAsync(sequence, settings, output, script,
-                    ParityFrames(count, sequence.FrameRate), token).ConfigureAwait(false);
+                    samples, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (new FileInfo(output).Length <= 0)
                     throw new InvalidOperationException("Native GPU export produced an empty file.");
@@ -202,7 +284,8 @@ internal static class NativeGpuExportService
         else Add(info, "-map", "0:v:0", "-an");
         Add(info, "-c:v", "copy");
         if (settings.Codec == ExportVideoCodec.Hevc) Add(info, "-tag:v", "hvc1");
-        Add(info, "-movflags", "+faststart", "-y", output);
+        Add(info, "-t", sequence.DurationSeconds.ToString("0.######", CultureInfo.InvariantCulture),
+            "-movflags", "+faststart", "-y", output);
         await RunTextAsync(info, "Native export audio mux", token, executionLimit: null)
             .ConfigureAwait(false);
     }
@@ -278,7 +361,12 @@ internal static class NativeGpuExportService
             Value(v, "color_transfer") != "bt709" || Value(v, "color_primaries") != "bt709")
             throw new InvalidOperationException("Native delivery failed frame/timebase/Rec.709 validation.");
         if (hasAudio && (Value(audios[0], "codec_name") != "aac" ||
-            Integer(audios[0], "sample_rate") != 48000 || Integer(audios[0], "channels") != 2))
+            Integer(audios[0], "sample_rate") != 48000 || Integer(audios[0], "channels") != 2 ||
+            !double.IsFinite(Real(audios[0], "start_time")) ||
+            Math.Abs(Real(audios[0], "start_time")) > .001 ||
+            !double.IsFinite(Real(audios[0], "duration")) ||
+            Real(audios[0], "duration") <= 0 ||
+            Real(audios[0], "duration") > duration + 1024d / 48000 + .001))
             throw new InvalidOperationException("Native delivery failed audio stream validation.");
     }
 
@@ -309,12 +397,20 @@ internal static class NativeGpuExportService
                 "-fps_mode", "passthrough", "-c:v", "rawvideo", "-threads:v", "1",
                 "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1");
         var bytes = checked(settings.Width * settings.Height * 4);
-        var expected = new List<byte[]>(frames.Count);
+        // Keep only two full-resolution frames in memory, even at 4K.
+        // Serialize reference samples on disk; don't hold competing global
+        // resource leases for two simultaneous FFmpeg processes.
+        using var expected = new FileStream(output + ".samples", FileMode.CreateNew,
+            FileAccess.ReadWrite, FileShare.None, 1024 * 1024,
+            FileOptions.DeleteOnClose | FileOptions.SequentialScan);
         await ReadSamplesAsync(reference, "Native export reference", frames.Count, bytes,
-            (_, pixels) => expected.Add(pixels), token).ConfigureAwait(false);
+            (_, pixels) => expected.Write(pixels), token).ConfigureAwait(false);
+        expected.Position = 0;
+        var referencePixels = new byte[bytes];
         await ReadSamplesAsync(actual, "Native encoded samples", frames.Count, bytes, (index, pixels) =>
         {
-            var difference = RenderingFidelityService.Compare(expected[index], pixels,
+            expected.ReadExactly(referencePixels);
+            var difference = RenderingFidelityService.Compare(referencePixels, pixels,
                 RenderingFidelityService.Limits.Native);
             if (!difference.Passed)
                 throw new InvalidOperationException(
@@ -329,12 +425,12 @@ internal static class NativeGpuExportService
     {
         await using var child = await ChildProcess.StartScheduledAsync(info, name, token,
             GlobalResourceManager.Priority.Normal, cpu: 2, disk: 2,
-            executionLimit: TimeSpan.FromMinutes(3)).ConfigureAwait(false);
+            executionLimit: TimeSpan.FromHours(24)).ConfigureAwait(false);
         try
         {
+            var pixels = new byte[frameBytes];
             for (var i = 0; i < count; i++)
             {
-                var pixels = new byte[frameBytes];
                 await child.Process.StandardOutput.BaseStream.ReadExactlyAsync(pixels,
                     child.ExecutionToken).ConfigureAwait(false);
                 child.ThrowIfStopped();
