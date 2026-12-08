@@ -49,9 +49,10 @@ internal static class SourceProcessingService
         return Math.Clamp(frame, 0, Math.Max(0, (int)Math.Floor(window.DurationSeconds * rate + 1e-7) - 1));
     }
 
-    public static string Video(SourceCorrection? correction, IEnumerable<StackEffect>? effects) =>
+    public static string Video(SourceCorrection? correction, IEnumerable<StackEffect>? effects, int layer = 0) =>
         ClipEffectFilterBuilder.ColourGrade(correction?.ToGrade()) +
-        StackEffectFilterBuilder.Video(effects?.Where(e => !StackEffectRules.IsAudio(e.Kind)));
+        StackEffectFilterBuilder.Video(effects?.Where(e => !StackEffectRules.IsAudio(e.Kind)),
+            layer, labelPrefix: "source");
 
     public static string AudioMapping(SourceAudioMapping mapping) =>
         SourceMediaSettings.AudioFilter(mapping);
