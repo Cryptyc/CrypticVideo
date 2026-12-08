@@ -218,7 +218,7 @@ public partial class MainWindow
             var switches = new WrapPanel { Children = { compare, bypass } };
             preview.Children.Add(switches);
             preview.Children.Add(previewStatus);
-            DockPanel.SetDock(preview, Dock.Top);
+            Avalonia.Controls.DockPanel.SetDock(preview, Dock.Top);
             root.Children.Add(preview);
             CancellationTokenSource? pending = null;
             var gate = new SemaphoreSlim(1, 1);
