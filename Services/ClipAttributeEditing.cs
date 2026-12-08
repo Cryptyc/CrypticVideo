@@ -252,7 +252,8 @@ internal static class ClipAttributeEditing
 
     public static bool CanBatch(TimelineClip clip, StackEffectKind kind) =>
         clip.IsAudio == StackEffectRules.IsAudio(kind) &&
-        (clip.IsAudio || clip.Title is null);
+        (clip.IsAudio || clip.Title is null || kind == StackEffectKind.DropShadow) &&
+        (!clip.IsAdjustmentLayer || kind != StackEffectKind.DropShadow);
 
     /// <summary>Changes every matching instance for Set/Toggle/Remove.
     /// ReplaceKind removes all instances of that kind and creates one new
