@@ -69,7 +69,7 @@ public partial class MainWindow
         var feedback = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = Brush.Parse("#FFBB99") };
         content.Children.Add(new TextBlock { Text = "Source effect stack (static, ordered)", FontWeight = FontWeight.Bold });
         var effects = settings.EffectList.ToList();
-        var kinds = Enum.GetValues<StackEffectKind>().Where(k => k != StackEffectKind.ColourLook &&
+        var kinds = Enum.GetValues<StackEffectKind>().Where(k => StackEffectRules.CanApplyToSource(k) &&
             (StackEffectRules.IsAudio(k) ? asset.HasAudio : asset.HasVideo)).ToArray();
         var kind = new ComboBox { ItemsSource = kinds, SelectedIndex = kinds.Length > 0 ? 0 : -1 };
         var amount = new TextBox { Watermark = "Effect amount" };
@@ -121,7 +121,9 @@ public partial class MainWindow
             if (kind.SelectedItem is not StackEffectKind k ||
                 (update && (index < 0 || index >= effects.Count))) return;
             var e = new StackEffect(update ? effects[index].Id : Guid.NewGuid().ToString("N"),
-                k, Read(amount), effectEnabled.IsChecked == true);
+                k, Read(amount), effectEnabled.IsChecked == true,
+                Parameter1: update && effects[index].Kind == k ? effects[index].Parameter1 : null,
+                Parameter2: update && effects[index].Kind == k ? effects[index].Parameter2 : null);
             if (!StackEffectRules.IsValid(e, StackEffectRules.IsAudio(k)) ||
                 (!update && effects.Count >= StackEffectRules.MaxPerClip))
             { feedback.Text = "Invalid amount or effect limit reached."; return; }
