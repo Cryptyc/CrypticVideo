@@ -65,7 +65,7 @@ internal static class ReliabilityIntegration
                 var project = ProjectFileService.ToModel(await ProjectFileService.ReadAsync(path, token), path);
                 Require(project.ProjectName == "Stress project " + which, "Project switch loaded wrong document.");
                 var sequence = TimelineRenderService.Capture(project);
-                int frame = random.Next(5, 100);
+                int frame = round % 10 is 0 or 1 ? 25 : random.Next(5, 100);
                 var position = SequenceTimecode.SecondsAt(frame, sequence.FrameRate);
                 byte[]? direct = null;
                 await FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(sequence, position, 1,
@@ -144,6 +144,44 @@ internal static class ReliabilityIntegration
                     player.FrameReady -= onFrame;
                     player.SegmentFinished -= onFinish;
                     player.PlaybackFailed -= onFailure;
+                }
+
+                // Interrupt active playback and switch documents while its
+                // producer is still retiring. The next generation must not
+                // inherit its frame queue or its admission lease.
+                var firstFrame = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+                Func<PreviewFrame, Task> onFirst = f =>
+                {
+                    firstFrame.TrySetResult(f.Generation);
+                    return Task.CompletedTask;
+                };
+                Action<int, string> onRetiringFailure = (_, message) =>
+                    firstFrame.TrySetException(new InvalidOperationException(message));
+                player.FrameReady += onFirst;
+                player.PlaybackFailed += onRetiringFailure;
+                try
+                {
+                    var retiring = player.Play(sequence, 0, PreviewDecodeMode.Software);
+                    Require(await firstFrame.Task.WaitAsync(token) == retiring, "Wrong retiring generation.");
+                    player.Stop();
+                    var otherPath = projects[1 - which];
+                    var other = ProjectFileService.ToModel(
+                        await ProjectFileService.ReadAsync(otherPath, token), otherPath);
+                    var nextSequence = TimelineRenderService.Capture(other);
+                    await player.DrainPlaybackAsync().WaitAsync(token);
+                    Require(!player.IsPlaying && !PreviewFrameConsistency.AcceptPlayback(
+                        retiring, false, player.Generation, 0, 0), "Retired playback generation remained acceptable.");
+                    var replacement = await FfmpegTimelinePreviewPlayer.DecodeStillAsync(
+                        nextSequence, 0, PreviewDecodeMode.Software, token);
+                    Require(replacement is not null && replacement.Length == FfmpegMediaService.FrameByteCount,
+                        "Replacement project could not decode after retirement.");
+                }
+                finally
+                {
+                    player.Stop();
+                    await player.DrainPlaybackAsync().WaitAsync(token);
+                    player.FrameReady -= onFirst;
+                    player.PlaybackFailed -= onRetiringFailure;
                 }
 
                 // Edit/undo/redo, then save the result through the same project
