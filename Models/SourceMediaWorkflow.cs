@@ -127,7 +127,7 @@ public sealed record SourceMediaSettings(SourceCorrection? Correction = null,
         if (effects.Count > StackEffectRules.MaxPerClip) return false;
         var ids = new HashSet<string>(StringComparer.Ordinal);
         return effects.All(e => e is not null &&
-            e.Kind != StackEffectKind.ColourLook &&
+            StackEffectRules.CanApplyToSource(e.Kind) &&
             (StackEffectRules.IsAudio(e.Kind) ? audio : video) &&
             StackEffectRules.IsValid(e, StackEffectRules.IsAudio(e.Kind)) &&
             e.AmountKeys is not { Count: > 0 } &&
