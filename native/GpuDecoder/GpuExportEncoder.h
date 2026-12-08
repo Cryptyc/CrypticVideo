@@ -149,6 +149,15 @@ class Encoder {
                 return;
             }
             Av(status, "Receive NVENC packet");
+            // With B-frames disabled, every submitted frame must produce
+            // exactly one packet at the requested integer PTS. Merely
+            // counting packets cannot detect duplicate or missing timestamps.
+            if (packet->pts != written || packet->dts != written ||
+                written >= submitted) {
+                api.av_packet_unref(packet);
+                throw std::runtime_error("Native NVENC packet timestamps are not contiguous.");
+            }
+            packet->duration = 1;
             api.av_packet_rescale_ts(packet, codec->time_base, stream->time_base);
             packet->stream_index = stream->index;
             const int result = api.av_interleaved_write_frame(mux, packet);
