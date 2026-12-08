@@ -64,6 +64,11 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("expanded video effects use persisted ordered stack and bounded filter graphs", () =>
+{
+    ExpandedVideoEffectsChecks.Run();
+});
+
 Check("native GPU export admission preserves software, HDR, professional and fractional-frame delivery", () =>
 {
     var rate = SequenceFrameRate.Fps59_94;
