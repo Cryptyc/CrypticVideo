@@ -13,6 +13,7 @@ public enum MaskCombineMode { Add, Subtract, Intersect }
 
 public enum MaskTrackingMode { Translation, Similarity, PlanarPerspective }
 public enum MaskFeatherMode { Smooth, LegacyBox }
+public enum MaskTrackingSampling { EveryFrame, Fast }
 
 public sealed record MaskTrackPoint(double Time, double X, double Y);
 /// <summary>Normalized contour vertex, independent of output resolution.</summary>
@@ -52,10 +53,10 @@ public sealed record ClipMask(
     MaskCombineMode CombineMode = MaskCombineMode.Add,
     MaskTrackingMode TrackingMode = MaskTrackingMode.Translation,
     double MotionBlurSeconds = 0, MaskFeatherMode FeatherMode = MaskFeatherMode.Smooth,
-    int MotionBlurSamples = 3)
+    int MotionBlurSamples = 3, MaskTrackingSampling TrackingSampling = MaskTrackingSampling.EveryFrame)
 {
     public const int MaxPerClip = 4;
-    public const int MaxTrackingPoints = 256;
+    public const int MaxTrackingPoints = 512;
     public const int MaxPolygonVertices = 16;
     public const int MaxPolygonKeys = 48; // manually authored keys
     public const int MaxGeneratedPolygonKeys = 512;
@@ -432,7 +433,7 @@ public sealed record ClipMask(
             mask.Name.Length > 80 ||
             !Enum.IsDefined(mask.Shape) || !Enum.IsDefined(mask.Application) ||
             !Enum.IsDefined(mask.CombineMode) || !Enum.IsDefined(mask.TrackingMode) ||
-            !Enum.IsDefined(mask.FeatherMode) || mask.MotionBlurSamples is not (3 or 5 or 7) ||
+            !Enum.IsDefined(mask.FeatherMode) || !Enum.IsDefined(mask.TrackingSampling) || mask.MotionBlurSamples is not (3 or 5 or 7) ||
             (mask.Shape != ClipMaskShape.Polygon && mask.TrackingMode != MaskTrackingMode.Translation) ||
             mask.Track?.Count > MaxTrackingPoints)
             return false;

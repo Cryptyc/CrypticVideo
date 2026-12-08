@@ -12,91 +12,125 @@ namespace CrypticVideo.Services;
 /// </summary>
 internal static class MaskMotionTracker
 {
-    private const int FrameWidth = 256;
-    private const int FrameHeight = 144;
-    private const int SamplesPerSecond = 8;
+    internal const int FrameWidth = 512;
+    internal const int FrameHeight = 288;
     public const double MaxPassSeconds = 20;
+    internal const int MaxAnalysisFrames = 512;
+
+    // A bounded 512 x 288 frame bank plus two downsampled levels occupies
+    // under 100 MiB even at 60 fps. Long shots can continue from the last key.
+    internal sealed record TrackingWindow(long FirstFrame,int Stride,int Count,SequenceFrameRate Rate)
+    {
+        public double TimeAt(int i)=>(FirstFrame+(long)i*Stride)*Rate.Denominator/(double)Rate.Numerator;
+        public double Start=>TimeAt(0);
+    }
+
+    internal static TrackingWindow Window(double duration,double playhead,bool backwards,
+        SequenceFrameRate rate,MaskTrackingSampling sampling)
+    {
+        if(!rate.IsValid || !double.IsFinite(duration) || duration<=0 || !double.IsFinite(playhead))
+            throw new ArgumentException("Invalid tracking timeline clock.");
+        var last=Math.Max(0L,(long)Math.Ceiling(duration*rate.Value-1e-7)-1);
+        var anchor=Math.Clamp((long)Math.Round(Math.Clamp(playhead,0,duration)*rate.Value),0,last);
+        var stride=sampling==MaskTrackingSampling.EveryFrame?1:Math.Max(1,(int)Math.Round(rate.Value/8));
+        var limit=Math.Min(MaxAnalysisFrames-1,(int)Math.Floor(MaxPassSeconds*rate.Value/stride));
+        var intervals=(int)Math.Min(limit,backwards?anchor/stride:(last-anchor)/stride);
+        return new TrackingWindow(backwards?anchor-(long)intervals*stride:anchor,stride,intervals+1,rate);
+    }
+
+    internal sealed class FramePyramid
+    {
+        internal readonly byte[][] Levels;
+        internal FramePyramid(byte[] full)
+        {
+            if(full.Length!=FrameWidth*FrameHeight)throw new ArgumentException("Invalid tracking raster.");
+            Levels=new byte[3][];
+            Levels[2]=full;
+            for(var level=1;level>=0;level--)
+            {
+                var width=FrameWidth>>(2-level);var height=FrameHeight>>(2-level);
+                var source=Levels[level+1];var target=new byte[width*height];
+                for(var y=0;y<height;y++)
+                for(var x=0;x<width;x++)
+                {
+                    var i=(2*y)*(2*width)+2*x;
+                    target[y*width+x]=(byte)((source[i]+source[i+1]+source[i+2*width]+source[i+2*width+1]+2)/4);
+                }
+                Levels[level]=target;
+            }
+        }
+    }
 
     public static Task<MaskTrackPoint[]> TrackAsync(
-        string path, double sourceIn, double duration, double playhead,
-        ClipMask mask, bool backwards, CancellationToken cancellationToken) =>
+        string path,double sourceIn,double duration,double playhead,
+        ClipMask mask,bool backwards,CancellationToken cancellationToken,
+        SequenceFrameRate? frameRate=null) =>
         TrackCoreAsync(path,sourceIn,duration,playhead,backwards,cancellationToken,
-            (frames,from,anchorTime,token) => Analyze(frames,from,anchorTime,
+            frameRate??SequenceFrameRate.Fps30,mask.TrackingSampling,
+            (frames,window,anchorTime,token)=>Analyze(frames,window,anchorTime,
                 mask.CenterAt(anchorTime),backwards,token));
 
     public static Task<MaskPolygonKey[]> TrackContourAsync(
-        string path, double sourceIn, double duration, double playhead,
-        ClipMask mask, bool backwards, CancellationToken cancellationToken, double rasterAspect = 16.0/9) =>
+        string path,double sourceIn,double duration,double playhead,
+        ClipMask mask,bool backwards,CancellationToken cancellationToken,double rasterAspect=16.0/9,
+        SequenceFrameRate? frameRate=null) =>
         TrackCoreAsync(path,sourceIn,duration,playhead,backwards,cancellationToken,
-            (frames,from,anchorTime,token) => AnalyzeContour(frames,from,anchorTime,mask,backwards,token,rasterAspect));
+            frameRate??SequenceFrameRate.Fps30,mask.TrackingSampling,
+            (frames,window,anchorTime,token)=>AnalyzeContour(frames,window,anchorTime,mask,backwards,token,rasterAspect));
 
     private static async Task<T> TrackCoreAsync<T>(
-        string path, double sourceIn, double duration, double playhead,
-        bool backwards, CancellationToken cancellationToken,
-        Func<IReadOnlyList<byte[]>,double,double,CancellationToken,T> analyze)
+        string path,double sourceIn,double duration,double playhead,
+        bool backwards,CancellationToken cancellationToken,SequenceFrameRate rate,MaskTrackingSampling sampling,
+        Func<IReadOnlyList<FramePyramid>,TrackingWindow,double,CancellationToken,T> analyze)
     {
-        if (!File.Exists(path)) throw new FileNotFoundException("Tracking source is missing.", path);
-        if (duration <= 0 || !double.IsFinite(duration) ||
-            !double.IsFinite(sourceIn) || sourceIn < 0)
-            throw new ArgumentException("Invalid clip timing.");
-        playhead = Math.Clamp(playhead, 0, duration);
-        var backSamples = Math.Floor(Math.Min(playhead,MaxPassSeconds)*SamplesPerSecond);
-        var from = backwards ? playhead-backSamples/SamplesPerSecond : playhead;
-        var to = backwards ? Math.Min(duration, playhead + 1.0 / SamplesPerSecond) :
-            Math.Min(duration, playhead + MaxPassSeconds);
-        if (to - from < 1.0 / SamplesPerSecond)
-            throw new InvalidOperationException("Move the playhead further inside the clip.");
-
-        var info = new ProcessStartInfo
-        {
-            FileName = FfmpegMediaService.FindTool("ffmpeg"),
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true
-        };
-        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error",
-            "-nostdin", "-ss", F(sourceIn + from), "-i", path, "-t", F(to - from),
-            "-an", "-sn", "-dn", "-vf",
-            $"fps={SamplesPerSecond},scale={FrameWidth}:{FrameHeight},format=gray",
-            "-f", "rawvideo", "-pix_fmt", "gray", "pipe:1" })
-            info.ArgumentList.Add(arg);
-
-        await using var child = await ChildProcess.StartScheduledAsync(info, "FFmpeg for motion tracking",
-            cancellationToken, GlobalResourceManager.Priority.Normal, cpu: 2);
-        cancellationToken = child.ExecutionToken;
-        var process = child.Process;
-        var frames = new List<byte[]>();
-        while (frames.Count < (int)Math.Ceiling((to - from) * SamplesPerSecond) + 1)
+        if(!File.Exists(path))throw new FileNotFoundException("Tracking source is missing.",path);
+        if(!double.IsFinite(sourceIn)||sourceIn<0)throw new ArgumentException("Invalid source timing.");
+        var window=Window(duration,playhead,backwards,rate,sampling);
+        if(window.Count<2)throw new InvalidOperationException("Move the playhead further inside the clip.");
+        // Use the same timestamp lattice as stable timeline preview/export.
+        // Seek before the window, keep the original clip-local phase, then
+        // sample CFR frames at the exact sequence rate (including NTSC).
+        var seek=Math.Max(0,Math.Floor(sourceIn+window.Start)-1);
+        var origin=sourceIn;
+        var filter=$"trim=start={F(Math.Max(0,origin-seek))},settb=AVTB,"+
+            $"setpts=PTS+round(({F(seek-origin)})/TB),fps={rate.Ffmpeg}:start_time={F(window.Start)}";
+        if(window.Stride>1)filter+=$",select=not(mod(n\\,{window.Stride}))";
+        filter+=$",scale={FrameWidth}:{FrameHeight}:flags=area,format=gray";
+        var info=new ProcessStartInfo {
+            FileName=FfmpegMediaService.FindTool("ffmpeg"),UseShellExecute=false,CreateNoWindow=true,
+            RedirectStandardOutput=true,RedirectStandardError=true };
+        foreach(var arg in new[]{"-hide_banner","-loglevel","error","-nostdin","-ss",F(seek),"-i",path,
+            "-an","-sn","-dn","-vf",filter,"-fps_mode","passthrough",
+            "-frames:v",window.Count.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "-f","rawvideo","-pix_fmt","gray","pipe:1"})info.ArgumentList.Add(arg);
+        await using var child=await ChildProcess.StartScheduledAsync(info,"FFmpeg for multiresolution tracking",
+            cancellationToken,GlobalResourceManager.Priority.Normal,cpu:2,executionLimit:TimeSpan.FromMinutes(5));
+        cancellationToken=child.ExecutionToken;
+        var process=child.Process;
+        var frames=new List<FramePyramid>(window.Count);
+        for(var i=0;i<window.Count;i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var frame = new byte[FrameWidth * FrameHeight];
-            var read = 0;
-            while (read < frame.Length)
+            var frame=new byte[FrameWidth*FrameHeight];
+            var read=0;
+            while(read<frame.Length)
             {
-                var count = await process.StandardOutput.BaseStream.ReadAsync(
-                    frame.AsMemory(read), cancellationToken);
-                if (count == 0) break;
-                read += count;
+                var count=await process.StandardOutput.BaseStream.ReadAsync(frame.AsMemory(read),cancellationToken);
+                if(count==0)break;
+                read+=count;
             }
-            if (read < frame.Length) break;
-            frames.Add(frame);
+            if(read<frame.Length)break;
+            frames.Add(new FramePyramid(frame));
         }
-        // A short read can precede a normal end of process.
-        await process.WaitForExitAsync(cancellationToken);
-        if (process.ExitCode != 0)
-            throw new InvalidOperationException(ChildProcess.Failure(
-                "FFmpeg tracking decode failed", await child.Errors.WaitAsync(cancellationToken)));
-        cancellationToken.ThrowIfCancellationRequested();
-        if (frames.Count < 2)
-            throw new InvalidOperationException("There are not enough video frames to track.");
-
-        return await Task.Run(() => analyze(frames,from,playhead,cancellationToken),
-            cancellationToken);
+        await child.WaitForSuccessAsync("FFmpeg tracking decode failed",cancellationToken);
+        if(frames.Count<2 || (backwards && frames.Count!=window.Count))
+            throw new InvalidOperationException("Tracking source ended before the requested anchor frame.");
+        var anchorTime=window.TimeAt(backwards?window.Count-1:0);
+        return await Task.Run(()=>analyze(frames,window,anchorTime,cancellationToken),cancellationToken);
     }
 
-    private static MaskPolygonKey[] AnalyzeContour(IReadOnlyList<byte[]> frames,
-        double from, double playhead, ClipMask mask, bool backwards, CancellationToken token, double rasterAspect)
+    private static MaskPolygonKey[] AnalyzeContour(IReadOnlyList<FramePyramid> frames,
+        TrackingWindow window,double playhead,ClipMask mask,bool backwards,CancellationToken token,double rasterAspect)
     {
         var outline = mask.OutlineAt(playhead);
         if (outline.Count < 3) throw new InvalidOperationException("Draw a polygon first.");
@@ -124,11 +158,10 @@ internal static class MaskMotionTracker
             var x=left+(right-left)*fx; var y=top+(bottom-top)*fy;
             if (x<.07 || x>.93 || y<.09 || y>.91 || !Inside(x,y)) continue;
             if (anchors.Any(a=>Math.Pow((x-a.X)*FrameWidth,2)+
-                Math.Pow((y-a.Y)*FrameHeight,2)<144)) continue;
+                Math.Pow((y-a.Y)*FrameHeight,2)<576)) continue;
             try
             {
-                trajectories.Add(Analyze(frames,from,playhead,(x,y),backwards,token,
-                    simplify:false));
+                trajectories.Add(Analyze(frames,window,playhead,(x,y),backwards,token));
                 anchors.Add((x,y));
             }
             catch (InvalidOperationException) { /* Insufficient texture at this anchor. */ }
@@ -234,115 +267,95 @@ internal static class MaskMotionTracker
         return true;
     }
 
-    private static MaskTrackPoint[] Analyze(IReadOnlyList<byte[]> frames,
-        double from, double playhead, (double X, double Y) anchor,
-        bool backwards, CancellationToken token, bool simplify = true)
+    // Coarse search covers large displacements, then progressively smaller
+    // windows refine the same feature at half and full resolution.
+    internal static bool TryMatch(FramePyramid previous,FramePyramid next,double x,double y,
+        CancellationToken token,out (double X,double Y) match)
     {
-        // Anchor the exact playhead; seeked/fps-converted frames may be
-        // displaced by up to one sample, but coordinates must not jump.
-        var currentX = Math.Clamp((int)Math.Round(anchor.X * FrameWidth), 15, FrameWidth - 16);
-        var currentY = Math.Clamp((int)Math.Round(anchor.Y * FrameHeight), 12, FrameHeight - 13);
-        // Sub-pixel position. The template is cut at the rounded position,
-        // but motion accumulates fractionally; otherwise slow movement
-        // (around a pixel per sample) is systematically under-tracked.
-        double startX = currentX, startY = currentY;
-        double positionX = currentX, positionY = currentY;
-        var points = new List<MaskTrackPoint> {
-            new(playhead, anchor.X, anchor.Y)
-        };
-        var index = backwards ? frames.Count - 1 : 0;
-        var delta = backwards ? -1 : 1;
-        var previous = frames[index];
-        var min = 255;
-        var max = 0;
-        for (var sy = -10; sy <= 10; sy += 2)
-        for (var sx = -14; sx <= 14; sx += 2)
-        {
-            var v = previous[(currentY + sy) * FrameWidth + currentX + sx];
-            min = Math.Min(min, v);
-            max = Math.Max(max, v);
-        }
-        if (max - min < 18)
-            throw new InvalidOperationException(
-                "The mask centre is too featureless to track. Place it on a textured edge.");
-        while (index + delta >= 0 && index + delta < frames.Count)
+        match=default;
+        int bestX=0,bestY=0;
+        for(var level=0;level<3;level++)
         {
             token.ThrowIfCancellationRequested();
-            var nextIndex = index + delta;
-            var next = frames[nextIndex];
-            var template = previous;
-            var originX = currentX;
-            var originY = currentY;
-            int Difference(int nx, int ny)
+            var scale=1<<(2-level);
+            var width=FrameWidth/scale;var height=FrameHeight/scale;
+            var radiusX=level==0?7:level==1?11:22;
+            var radiusY=level==0?5:level==1?8:16;
+            var step=level==2?3:2;
+            var source=previous.Levels[level];var target=next.Levels[level];
+            var originX=(int)Math.Round(x/scale);var originY=(int)Math.Round(y/scale);
+            bool Inside(int px,int py)=>px>=radiusX && py>=radiusY &&
+                px<width-radiusX && py<height-radiusY;
+            if(!Inside(originX,originY))return false;
+            if(level==0)
             {
-                if (nx < 15 || nx >= FrameWidth - 15 || ny < 12 || ny >= FrameHeight - 12)
-                    return int.MaxValue;
-                var sum = 0;
-                for (var sy = -10; sy <= 10; sy += 2)
-                for (var sx = -14; sx <= 14; sx += 2)
-                    sum += Math.Abs(template[(originY + sy) * FrameWidth + originX + sx] -
-                        next[(ny + sy) * FrameWidth + nx + sx]);
+                var min=255;var max=0;
+                for(var sy=-radiusY;sy<=radiusY;sy+=step)
+                for(var sx=-radiusX;sx<=radiusX;sx+=step)
+                {
+                    var v=source[(originY+sy)*width+originX+sx];
+                    min=Math.Min(min,v);max=Math.Max(max,v);
+                }
+                if(max-min<12)return false;
+            }
+            int Difference(int px,int py)
+            {
+                if(!Inside(px,py))return int.MaxValue;
+                var sum=0;
+                for(var sy=-radiusY;sy<=radiusY;sy+=step)
+                for(var sx=-radiusX;sx<=radiusX;sx+=step)
+                    sum+=Math.Abs(source[(originY+sy)*width+originX+sx]-
+                        target[(py+sy)*width+px+sx]);
                 return sum;
             }
-            var best = double.PositiveInfinity;
-            var bx = currentX;
-            var by = currentY;
-            // Sample 17x13 texture points, two pixels apart. A moving
-            // template adapts from frame to frame to follow gradual changes.
-            for (var dy = -11; dy <= 11; dy++)
-            for (var dx = -11; dx <= 11; dx++)
+            var predictedX=level==0?originX:bestX*2;
+            var predictedY=level==0?originY:bestY*2;
+            var search=level==0?12:3;
+            var best=int.MaxValue;var bestDistance=int.MaxValue;
+            for(var dy=-search;dy<=search;dy++)
+            for(var dx=-search;dx<=search;dx++)
             {
-                var nx = currentX + dx;
-                var ny = currentY + dy;
-                var difference = Difference(nx, ny);
-                if (difference == int.MaxValue || difference >= best) continue;
-                best = difference;
-                bx = nx; by = ny;
+                var nx=predictedX+dx;var ny=predictedY+dy;
+                var cost=Difference(nx,ny);var distance=dx*dx+dy*dy;
+                if(cost==int.MaxValue || cost>best || (cost==best && distance>=bestDistance))continue;
+                best=cost;bestDistance=distance;bestX=nx;bestY=ny;
             }
-            // Strong cuts and occlusion should terminate the pass instead of
-            // generating wildly incorrect tracking coordinates.
-            if (best / 165.0 > 43)
-                break;
-            // Forward/backward consistency rejects ambiguous matches and occlusion.
-            var reverseBest = double.PositiveInfinity;
-            var reverseX = bx; var reverseY = by;
-            for (var ry = -11; ry <= 11; ry++)
-            for (var rx = -11; rx <= 11; rx++)
+            var samples=(2*radiusX/step+1)*(2*radiusY/step+1);
+            if(best==int.MaxValue || best/(double)samples>43)return false;
+            if(level==2)
             {
-                var nx = bx + rx; var ny = by + ry;
-                if (nx < 15 || nx >= FrameWidth-15 || ny < 12 || ny >= FrameHeight-12)
-                    continue;
-                var error = 0;
-                for (var sy = -10; sy <= 10; sy += 2)
-                for (var sx = -14; sx <= 14; sx += 2)
-                    error += Math.Abs(next[(by+sy)*FrameWidth+bx+sx] -
-                        template[(ny+sy)*FrameWidth+nx+sx]);
-                if (error < reverseBest)
-                {
-                    reverseBest = error; reverseX = nx; reverseY = ny;
-                }
+                match=(x+bestX-originX+SubPixel(Difference(bestX-1,bestY),best,Difference(bestX+1,bestY)),
+                    y+bestY-originY+SubPixel(Difference(bestX,bestY-1),best,Difference(bestX,bestY+1)));
             }
-            if (Math.Abs(reverseX-originX)>2 || Math.Abs(reverseY-originY)>2)
-                break;
-            positionX += bx - currentX + SubPixel(Difference(bx - 1, by), best, Difference(bx + 1, by));
-            positionY += by - currentY + SubPixel(Difference(bx, by - 1), best, Difference(bx, by + 1));
-            currentX = Math.Clamp((int)Math.Round(positionX), 15, FrameWidth - 16);
-            currentY = Math.Clamp((int)Math.Round(positionY), 12, FrameHeight - 13);
-            index = nextIndex;
-            var t = backwards
-                ? playhead-(frames.Count-1-index)/(double)SamplesPerSecond
-                : playhead+index/(double)SamplesPerSecond;
-            if(t<from-1e-7) break;
-            t=Math.Max(from,t);
-            points.Add(new MaskTrackPoint(t,
-                Math.Clamp(anchor.X + (positionX - startX) / FrameWidth, 0, 1),
-                Math.Clamp(anchor.Y + (positionY - startY) / FrameHeight, 0, 1)));
-            previous = next;
         }
-        if (points.Count < 2)
-            throw new InvalidOperationException(
-                "Tracking lost the selected detail immediately. Move the mask over a textured subject.");
-        return simplify ? Simplify(points,120) : points.OrderBy(p=>p.Time).ToArray();
+        return true;
+    }
+
+    private static MaskTrackPoint[] Analyze(IReadOnlyList<FramePyramid> frames,
+        TrackingWindow window,double playhead,(double X,double Y) anchor,
+        bool backwards,CancellationToken token)
+    {
+        double x=Math.Clamp(anchor.X*FrameWidth,32,FrameWidth-33);
+        double y=Math.Clamp(anchor.Y*FrameHeight,24,FrameHeight-25);
+        var startX=x;var startY=y;
+        var points=new List<MaskTrackPoint>{new(playhead,anchor.X,anchor.Y)};
+        var index=backwards?frames.Count-1:0;var delta=backwards?-1:1;
+        while(index+delta>=0&&index+delta<frames.Count)
+        {
+            token.ThrowIfCancellationRequested();
+            var next=index+delta;
+            if(!TryMatch(frames[index],frames[next],x,y,token,out var forward) ||
+                !TryMatch(frames[next],frames[index],forward.X,forward.Y,token,out var reverse) ||
+                Math.Abs(reverse.X-x)>3 || Math.Abs(reverse.Y-y)>3)break;
+            x=forward.X;y=forward.Y;index=next;
+            var nx=anchor.X+(x-startX)/FrameWidth;
+            var ny=anchor.Y+(y-startY)/FrameHeight;
+            if(nx<0||nx>1||ny<0||ny>1)break;
+            points.Add(new MaskTrackPoint(window.TimeAt(index),nx,ny));
+        }
+        if(points.Count<2)throw new InvalidOperationException(
+            "Tracking lost the selected detail immediately. Move the mask over a textured subject.");
+        return points.OrderBy(p=>p.Time).ToArray();
     }
 
     /// <summary>
@@ -399,5 +412,5 @@ internal static class MaskMotionTracker
     }
 
     private static string F(double seconds) =>
-        seconds.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture);
+        seconds.ToString("0.###############", System.Globalization.CultureInfo.InvariantCulture);
 }

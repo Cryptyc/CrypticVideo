@@ -284,6 +284,15 @@ internal sealed class MaskPanel : UserControl
                 Mutate(m=>m with { MotionBlurSamples=3+2*shutterSamples.SelectedIndex });
         };
         _settings.Children.Add(shutterSamples);
+        var trackingSampling=new ComboBox {
+            ItemsSource=new[]{"Track every sequence frame","Fast tracking (~8 samples/s)"},
+            SelectedIndex=(int)chosen.TrackingSampling,IsEnabled=editable,
+            HorizontalAlignment=HorizontalAlignment.Stretch };
+        trackingSampling.SelectionChanged+=(_,_)=>{
+            if(!_syncing && trackingSampling.SelectedIndex>=0)
+                Mutate(m=>m with { TrackingSampling=(MaskTrackingSampling)trackingSampling.SelectedIndex });
+        };
+        _settings.Children.Add(trackingSampling);
         if(chosen.Shape==ClipMaskShape.Polygon)
         {
             var featherMode=new ComboBox { ItemsSource=new[]{"Smooth per-edge feather","Legacy combined alpha blur (software)"},
@@ -578,7 +587,7 @@ internal sealed class MaskPanel : UserControl
         catch (InvalidOperationException ex) { _host.SetStatus(ex.Message); return; }
         if (next == clip.Masks[index]) return;
         if (next.Track is { Count: > ClipMask.MaxTrackingPoints })
-            next = next with { Track = MaskMotionTracker.Simplify(next.Track, 200) };
+            next = next with { Track = MaskMotionTracker.Simplify(next.Track, ClipMask.MaxTrackingPoints) };
         _host.BeginEffectEdit();
         clip.Masks[index] = next;
         _host.MarkDirty();

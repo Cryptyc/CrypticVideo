@@ -224,7 +224,7 @@ public partial class MainWindow
             if (mask.Shape == ClipMaskShape.Polygon && mask.TrackingMode != MaskTrackingMode.Translation)
             {
                 var keys = await MaskMotionTracker.TrackContourAsync(asset.FilePath,
-                    sourceIn,duration,start,mask,backwards,cancellation.Token,rasterAspect);
+                    sourceIn,duration,start,mask,backwards,cancellation.Token,rasterAspect,_project.SequenceSettings.FrameRate);
                 var contourIndex = clip.Masks.FindIndex(m => m.Id == mask.Id);
                 if (cancellation.IsCancellationRequested || !request.Current(_project) ||
                     contourIndex < 0 ||
@@ -265,7 +265,7 @@ public partial class MainWindow
                 };
             }
             var rawPoints = await MaskMotionTracker.TrackAsync(asset.FilePath,
-                sourceIn, duration, start, trackingMask, backwards, cancellation.Token);
+                sourceIn, duration, start, trackingMask, backwards, cancellation.Token,_project.SequenceSettings.FrameRate);
             var points = rawPoints.Select(p => new MaskTrackPoint(p.Time,
                 Math.Clamp(p.X + deltaX, 0, 1),
                 Math.Clamp(p.Y + deltaY, 0, 1))).ToArray();
@@ -281,7 +281,8 @@ public partial class MainWindow
                 return;
             }
             var updated = clip.Masks[index].WithTracking(points);
-            updated = updated with { Track = MaskMotionTracker.Simplify(updated.Track!, 200) };
+            if(updated.Track!.Count>ClipMask.MaxTrackingPoints)
+                updated = updated with { Track = MaskMotionTracker.Simplify(updated.Track,ClipMask.MaxTrackingPoints) };
             BeginEdit();
             clip.Masks[index] = updated;
             CommitEdit();
