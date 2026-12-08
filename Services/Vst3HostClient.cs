@@ -167,16 +167,19 @@ internal static class Vst3HostClient
             RedirectStandardOutput = true, RedirectStandardError = true
         };
         foreach (var arg in args) info.ArgumentList.Add(arg);
-        using var process = new Process { StartInfo = info };
-        if (!process.Start())
-            throw new InvalidOperationException("Unable to start VST3 worker.");
-        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
-        limit.CancelAfter(timeout);
+        // Audio stem preparation is finite, unlike realtime playback. Queue
+        // before starting the execution clock so admission delay is not a hang.
+        await using var child = await ChildProcess.StartScheduledAsync(info, "VST3 " + args[0],
+            token, GlobalResourceManager.Priority.Visible, drainErrors: false,
+            executionLimit: timeout);
+        var process = child.Process;
+        var execution = child.ExecutionToken;
         try
         {
-            var result = process.StandardOutput.ReadToEndAsync(limit.Token);
-            var errors = process.StandardError.ReadToEndAsync(limit.Token);
-            await process.WaitForExitAsync(limit.Token);
+            var result = process.StandardOutput.ReadToEndAsync(execution);
+            var errors = process.StandardError.ReadToEndAsync(execution);
+            await process.WaitForExitAsync(execution);
+            child.ThrowIfStopped();
             var output = await result;
             var detail = await errors;
             if (process.ExitCode != 0)
@@ -187,21 +190,8 @@ internal static class Vst3HostClient
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
         {
-            TryKill(process);
-            throw new TimeoutException(
-                "The VST3 worker exceeded its time limit. The plug-in has " +
-                "been stopped; try bypassing it or changing its preset.");
-        }
-        catch
-        {
-            TryKill(process);
-            throw;
-        }
-        static void TryKill(Process process)
-        {
-            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) { }
-            catch (System.ComponentModel.Win32Exception) { }
+            throw new OperationCanceledException(
+                "The VST3 worker was cancelled or exceeded its execution limit.", execution);
         }
     }
 

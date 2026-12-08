@@ -28,6 +28,10 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
     private readonly object _disposeGate = new();
     private Task? _disposeTask;
     private GlobalResourceManager.Lease? _resourceLease;
+    private CancellationTokenSource? _execution;
+    private HelperWatchdog? _watchdog;
+    internal CancellationToken ExecutionToken => _execution?.Token ?? CancellationToken.None;
+    internal void ThrowIfStopped() => ExecutionToken.ThrowIfCancellationRequested();
 
     public Process Process { get; }
 
@@ -68,19 +72,26 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
     internal static async Task<ChildProcess> StartScheduledAsync(ProcessStartInfo info,
         string description, CancellationToken token, GlobalResourceManager.Priority priority,
         int cpu = 1, int disk = 1, bool drainErrors = true, int errorLimit = ErrorTailChars,
-        GlobalResourceManager? manager = null)
+        GlobalResourceManager? manager = null, TimeSpan? executionLimit = null)
     {
-        var lease = await (manager ?? GlobalResourceManager.Shared).AcquireAsync(priority, cpu, disk, token)
+        var lease = await (manager ?? GlobalResourceManager.Shared).AcquireAsync(priority, cpu, disk, token, description)
             .ConfigureAwait(false);
         ChildProcess? child = null;
         Process? process = null;
+        CancellationTokenSource? execution = null;
         try
         {
-            token.ThrowIfCancellationRequested();
+            lease.Token.ThrowIfCancellationRequested();
+            execution = CancellationTokenSource.CreateLinkedTokenSource(lease.Token);
+            var timeout = executionLimit ?? (priority == GlobalResourceManager.Priority.Visible
+                ? TimeSpan.FromMinutes(5) : TimeSpan.FromHours(24));
+            execution.CancelAfter(timeout);
             process = StartUntracked(info, description);
             Track(process);
-            child = new ChildProcess(process, token, drainErrors, errorLimit);
+            child = new ChildProcess(process, execution.Token, drainErrors, errorLimit);
             child._resourceLease = lease;
+            child._execution = execution;
+            child._watchdog = new HelperWatchdog(process, execution, description);
             if (priority >= GlobalResourceManager.Priority.Low)
             {
                 try { child.Process.PriorityClass = ProcessPriorityClass.BelowNormal; }
@@ -92,12 +103,16 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
         catch
         {
             if (child is not null) await child.DisposeAsync().ConfigureAwait(false);
-            else if (process is not null)
+            else
             {
-                Kill(process);
-                await ReleaseAfterExitAsync(process, lease).ConfigureAwait(false);
+                execution?.Dispose();
+                if (process is not null)
+                {
+                    Kill(process);
+                    await ReleaseAfterExitAsync(process, lease).ConfigureAwait(false);
+                }
+                else lease.Dispose();
             }
-            else lease.Dispose();
             throw;
         }
     }
@@ -139,8 +154,10 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
     /// <summary>Exit code, after waiting for the process and its error stream.</summary>
     public async Task<int> WaitAsync(CancellationToken token = default)
     {
-        await Process.WaitForExitAsync(token);
-        await Errors.WaitAsync(token);
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(token, ExecutionToken);
+        await Process.WaitForExitAsync(linked.Token);
+        await Errors.WaitAsync(linked.Token);
+        ThrowIfStopped();
         return Process.ExitCode;
     }
 
@@ -183,7 +200,9 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
         lock (_disposeGate)
         {
             if (_disposeTask is not null) return _disposeTask;
+            _watchdog?.Dispose();
             _registration.Dispose();
+            _execution?.Dispose();
             Kill(Process);
             var lease = Interlocked.Exchange(ref _resourceLease, null);
             if (lease is null)
@@ -199,17 +218,114 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
     private static async Task ReleaseAfterExitAsync(Process process,
         GlobalResourceManager.Lease lease)
     {
-        try { await process.WaitForExitAsync().ConfigureAwait(false); }
-        catch (Exception ex) { DiagnosticsLog.LogIgnored("Scheduled process cleanup", ex); }
+        try
+        {
+            await StopAndWaitAsync(process).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // Fail closed: retain admission while an unkillable helper is
+            // alive. Retry independently; never reuse its charged capacity.
+            DiagnosticsLog.LogIgnored("Scheduled helper quarantined", ex);
+            _ = ReapAsync(process, lease);
+            throw;
+        }
+        FinishProcess(process, lease);
+    }
+
+    internal static async Task StopAndWaitAsync(Process process)
+    {
+        for (var attempt = 0; attempt < 3; attempt++)
+        {
+            Kill(process);
+            try
+            {
+                await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5))
+                    .ConfigureAwait(false);
+                return;
+            }
+            catch (TimeoutException) { }
+        }
+        throw new TimeoutException("Helper did not terminate after three attempts.");
+    }
+
+    private static async Task ReapAsync(Process process, GlobalResourceManager.Lease lease)
+    {
+        while (true)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+            try { await StopAndWaitAsync(process).ConfigureAwait(false); break; }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Retry helper termination", ex); }
+        }
+        FinishProcess(process, lease);
+    }
+
+    private static void FinishProcess(Process process, GlobalResourceManager.Lease lease)
+    {
+        try { RendererProfiler.Finished(process); }
         finally
         {
-            try { RendererProfiler.Finished(process); }
-            finally
+            try { process.Dispose(); }
+            finally { lease.Dispose(); }
+        }
+    }
+
+    // Long renders may legitimately run for hours. Detect an inactive helper
+    // by CPU AND Windows I/O counters, not by silence on stderr or stdout.
+    // If sampling is unavailable the absolute execution deadline still applies.
+    private sealed class HelperWatchdog : IDisposable
+    {
+        private readonly Process _process;
+        private readonly CancellationTokenSource _execution;
+        private readonly string _description;
+        private readonly Timer _timer;
+        private readonly object _gate = new();
+        private bool _disposed;
+        private (long Cpu, ulong Read, ulong Write, ulong Other)? _last;
+        private long _lastProgress = Stopwatch.GetTimestamp();
+
+        internal HelperWatchdog(Process process, CancellationTokenSource execution, string description)
+        {
+            _process = process; _execution = execution; _description = description;
+            _timer = new Timer(static state => ((HelperWatchdog)state!).Check(), this,
+                TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
+        }
+
+        private void Check()
+        {
+            lock (_gate)
             {
-                try { process.Dispose(); }
-                finally { lease.Dispose(); }
+                if (_disposed || _execution.IsCancellationRequested) return;
+                try
+                {
+                    if (_process.HasExited || !OperatingSystem.IsWindows() ||
+                        !GetProcessIoCounters(_process.Handle, out var io)) return;
+                    var sample = (_process.TotalProcessorTime.Ticks, io.Read, io.Write, io.Other);
+                    if (_last != sample)
+                    { _last = sample; _lastProgress = Stopwatch.GetTimestamp(); return; }
+                    if (Stopwatch.GetElapsedTime(_lastProgress) < TimeSpan.FromMinutes(10)) return;
+                    DiagnosticsLog.LogIgnored("Helper inactivity watchdog: " + _description,
+                        new TimeoutException("No CPU or I/O progress for ten minutes."));
+                    _execution.Cancel();
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or Win32Exception
+                    or NotSupportedException) { }
             }
         }
+
+        public void Dispose()
+        {
+            lock (_gate) { _disposed = true; _timer.Dispose(); }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct IoCounters
+        {
+            public ulong ReadOperations, WriteOperations, OtherOperations, Read, Write, Other;
+        }
+        [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern bool GetProcessIoCounters(IntPtr process, out IoCounters counters); 
+    }
     }
 
     /// <summary>Drain a stream completely, keeping only its last <paramref name="limit"/> characters.</summary>

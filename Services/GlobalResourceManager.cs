@@ -27,6 +27,7 @@ internal sealed class GlobalResourceManager
     private readonly Timer _wake;
     private long? _lastInteractive;
     private bool _pressure;
+    private long? _lastHostSample;
 
     internal GlobalResourceManager(int cpuLimit, int diskLimit, Func<long>? timestamp = null,
         bool sampleHost = false)
@@ -122,7 +123,7 @@ internal sealed class GlobalResourceManager
     {
         _pressure = cpu || memory || disk;
         _effectiveCpu = cpu || memory ? 3 : _cpuLimit;
-        _effectiveDisk = disk || memory ? 3 : _diskLimit;
+        _effectiveDisk = disk || memory ? 2 : _diskLimit;
     }
 
     private void OnWake()
@@ -132,8 +133,12 @@ internal sealed class GlobalResourceManager
         var memory = _sampleHost && AdaptivePreviewPolicy.HighMemoryPressure();
         lock (_gate)
         {
-            if (_sampleHost) UpdatePressureLocked(host.CpuPercent >= 85, memory,
-                host.DiskBusyPercent >= 85 && host.DiskLatencyMs >= 15);
+            if (_sampleHost)
+            {
+                _lastHostSample = _timestamp();
+                UpdatePressureLocked(host.CpuPercent >= 85, memory,
+                    host.DiskBusyPercent >= 85 && host.DiskLatencyMs >= 15);
+            }
             DispatchLocked();
         }
     }
@@ -147,8 +152,8 @@ internal sealed class GlobalResourceManager
         if (r.Priority == Priority.Idle && _running.Count != 0) return false;
         // Allow a previously valid larger normal request to run alone even
         // during pressure; otherwise a shrink could permanently strand it.
-        var cpuCap = Math.Max(_effectiveCpu, r.Cpu + (r.Priority == Priority.Visible ? 0 : 1));
-        var diskCap = Math.Max(_effectiveDisk, r.Disk + (r.Priority == Priority.Visible ? 0 : 1));
+        var cpuCap = r.Priority == Priority.Visible ? _cpuLimit : Math.Max(_effectiveCpu, r.Cpu + 1);
+        var diskCap = r.Priority == Priority.Visible ? _diskLimit : Math.Max(_effectiveDisk, r.Disk + 1);
         if (_cpu + r.Cpu > cpuCap || _disk + r.Disk > diskCap) return false;
         return r.Priority == Priority.Visible ||
             (_nonVisibleCpu + r.Cpu <= cpuCap - 1 && _nonVisibleDisk + r.Disk <= diskCap - 1);
@@ -215,7 +220,9 @@ internal sealed class GlobalResourceManager
     {
         if (_queue.Count == 0 && (!_sampleHost || _running.Count == 0))
         { _wake.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan); return; }
-        double ms = _sampleHost ? 2000 : double.PositiveInfinity;
+        double ms = _sampleHost ? (_lastHostSample is long sampled ?
+            Math.Max(1, 2000 - Stopwatch.GetElapsedTime(sampled, _timestamp()).TotalMilliseconds) : 250)
+            : double.PositiveInfinity;
         if (_lastInteractive is long stamp && _queue.Any(r => r.Priority >= Priority.Low))
         {
             var remaining = 750 - Stopwatch.GetElapsedTime(stamp, _timestamp()).TotalMilliseconds;
