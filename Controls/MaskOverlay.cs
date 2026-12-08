@@ -100,10 +100,12 @@ public sealed class MaskOverlay : Control
                     frame.Y + v.Y * frame.Height)).ToArray();
             if (points.Length < 3) return;
             var pen = new Pen(Brush.Parse(colour), 2);
-            var outlinePoints = mask.OutlineAt(ClipTime,mask.TessellationPlan(TessellationPixels)).Select(v =>
+            var plan=mask.TessellationPlan(TessellationPixels);
+            var nextIndices=mask.OutlineNextIndices(plan);
+            var outlinePoints = mask.OutlineAt(ClipTime,plan).Select(v =>
                 new Point(frame.X+v.X*frame.Width, frame.Y+v.Y*frame.Height)).ToArray();
             for (var i = 0; i < outlinePoints.Length; i++)
-                context.DrawLine(pen,outlinePoints[i],outlinePoints[(i+1)%outlinePoints.Length]);
+                context.DrawLine(pen,outlinePoints[i],outlinePoints[nextIndices[i]]);
             if (Editable)
             {
                 var tangents = new Pen(Brush.Parse("#B9CDE4"),1);

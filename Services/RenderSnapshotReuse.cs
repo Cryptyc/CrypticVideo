@@ -35,9 +35,10 @@ internal static class RenderSnapshotReuse
         Same(a.AmountKeys, b.AmountKeys);
 
     private static bool MaskEqual(ClipMask a, ClipMask b) =>
-        (a with { Track = null, PolygonVertices = null, PolygonKeys = null }) ==
-        (b with { Track = null, PolygonVertices = null, PolygonKeys = null }) &&
+        (a with { Track = null, PolygonVertices = null, PolygonKeys = null, PolygonRingCounts = null }) ==
+        (b with { Track = null, PolygonVertices = null, PolygonKeys = null, PolygonRingCounts = null }) &&
         Same(a.Track, b.Track) && Same(a.PolygonVertices, b.PolygonVertices) &&
+        Same(a.PolygonRingCounts,b.PolygonRingCounts) &&
         Same(a.PolygonKeys, b.PolygonKeys, (x,y) =>
             x.Time == y.Time && x.Generated == y.Generated && x.PinTransform == y.PinTransform &&
             Same(x.Vertices, y.Vertices));

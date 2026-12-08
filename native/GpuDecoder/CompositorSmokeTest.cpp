@@ -226,7 +226,7 @@ int wmain(int argc, wchar_t** argv) {
         std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4]\n",stderr);
         return 2;
     }
-    if(cv_composite_abi()!=11) {
+    if(cv_composite_abi()!=12) {
         std::fputs("Phase 7 fidelity capture compositor ABI mismatch.\n",stderr);
         return 3;
     }

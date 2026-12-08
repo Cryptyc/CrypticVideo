@@ -412,7 +412,7 @@ internal sealed class GpuCompositePlan
                     fx.EffectPreset == ClipEffectPreset.Sepia ? 1 : 0),
                 Operation = new Vector4(l.IsAdjustment ? 1 : 0, 0, 0, 0)
             };
-            if (mask is { Shape: ClipMaskShape.Polygon } && (l.MaskPlans?[0].Sum() ?? mask.OutlineVertexCount) <= 16)
+            if (mask is { Shape: ClipMaskShape.Polygon, RingCount:1 } && (l.MaskPlans?[0].Sum() ?? mask.OutlineVertexCount) <= 16)
             {
                 var vertices = mask.OutlineAt(maskTime,l.MaskPlans?[0]);
                 if (vertices.Count is < 3 or > 16)
@@ -454,8 +454,10 @@ internal sealed class GpuCompositePlan
                 var offset = sample*520;
                 var sampleTime = item.SampleTime(maskTime,sample);
                 var position = item.CenterAt(sampleTime);
+                var plan=item.Shape==ClipMaskShape.Polygon ? l.MaskPlans?[maskIndex]??item.TessellationPlan() : Array.Empty<int>();
                 var outline = item.Shape == ClipMaskShape.Polygon
-                    ? item.OutlineAt(sampleTime,l.MaskPlans?[maskIndex]) : Array.Empty<MaskVertex>();
+                    ? item.OutlineAt(sampleTime,plan) : Array.Empty<MaskVertex>();
+                var nextIndices=item.Shape==ClipMaskShape.Polygon?item.OutlineNextIndices(plan):Array.Empty<int>();
                 // Header: shape, combine, application, signed vertex count
                 // (negative = inverted; primitive count is +/-1).
                 var count = item.Shape == ClipMaskShape.Polygon ? outline.Count : 1;
@@ -478,7 +480,7 @@ internal sealed class GpuCompositePlan
                         (float)(outline.Max(v=>v.Y)+padding+.00001));
                     for (var j=0; j<outline.Count; j++)
                         param.MaskBank[first+j] = new Vector4((float)outline[j].X,
-                            (float)outline[j].Y,(float)(outline[j].EdgeFeather ?? item.Feather),0);
+                            (float)outline[j].Y,(float)(outline[j].EdgeFeather ?? item.Feather),nextIndices[j]+1);
                 }
                 else param.MaskBank[first] = new Vector4(0,0,(float)item.Feather,0);
                 }

@@ -53,11 +53,13 @@ public sealed record ClipMask(
     MaskCombineMode CombineMode = MaskCombineMode.Add,
     MaskTrackingMode TrackingMode = MaskTrackingMode.Translation,
     double MotionBlurSeconds = 0, MaskFeatherMode FeatherMode = MaskFeatherMode.Smooth,
-    int MotionBlurSamples = 3, MaskTrackingSampling TrackingSampling = MaskTrackingSampling.EveryFrame)
+    int MotionBlurSamples = 3, MaskTrackingSampling TrackingSampling = MaskTrackingSampling.EveryFrame,
+    IReadOnlyList<int>? PolygonRingCounts = null)
 {
     public const int MaxPerClip = 4;
     public const int MaxTrackingPoints = 512;
-    public const int MaxPolygonVertices = 16;
+    public const int MaxPolygonVertices = 64;
+    public const int MaxPolygonRings = 12;
     // Off-image contours are legal, but bound coordinates to avoid runaway
     // projective fits and pathological renderer inputs. Corner pins remain
     // separately constrained to the canvas.
@@ -103,6 +105,7 @@ public sealed record ClipMask(
     {
         Track = Track?.ToArray(),
         PolygonVertices = PolygonVertices?.ToArray(),
+        PolygonRingCounts = PolygonRingCounts?.ToArray(),
         PolygonKeys = PolygonKeys?.Select(key =>
             key with { Vertices = key.Vertices.ToArray() }).ToArray()
     };
@@ -155,6 +158,52 @@ public sealed record ClipMask(
         (PolygonKeys?.Any(k => k.Vertices.Any(v => v.EdgeFeather.HasValue)) ?? false);
 
     public const int MaxOutlineVertices = 128;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int RingCount => PolygonRingCounts?.Count ?? 1;
+    public int NextVertex(int index) => RingNeighbour(index,1);
+    public int PreviousVertex(int index) => RingNeighbour(index,-1);
+    private int RingNeighbour(int index,int delta)
+    {
+        var first=0;
+        foreach(var count in PolygonRingCounts??new[]{PolygonVertices?.Count??0})
+        {
+            if(index>=first && index<first+count)return first+(index-first+delta+count)%count;
+            first+=count;
+        }
+        throw new ArgumentOutOfRangeException(nameof(index));
+    }
+    public int RingSizeAt(int index)
+    {
+        var first=0;
+        foreach(var count in PolygonRingCounts??new[]{PolygonVertices?.Count??0})
+        {
+            if(index>=first && index<first+count)return count;
+            first+=count;
+        }
+        return 0;
+    }
+    public int[] OutlineNextIndices(IReadOnlyList<int> plan)
+    {
+        var next=new int[plan.Sum()];var offset=0;var edge=0;
+        foreach(var count in PolygonRingCounts??new[]{plan.Count})
+        {
+            var length=plan.Skip(edge).Take(count).Sum();
+            for(var i=0;i<length;i++)next[offset+i]=offset+(i+1)%length;
+            offset+=length;edge+=count;
+        }
+        return next;
+    }
+    private IReadOnlyList<int>? ResizeRing(int index,int delta)
+    {
+        if(PolygonRingCounts is null)return null;
+        var counts=PolygonRingCounts.ToArray();var first=0;
+        for(var i=0;i<counts.Length;i++)
+        {
+            if(index<first+counts[i]){counts[i]+=delta;return counts;}
+            first+=counts[i];
+        }
+        throw new ArgumentOutOfRangeException(nameof(index));
+    }
     // Stable topology across animated poses. Cubic second differences
     // bound linear interpolation error; allocate samples by projected error.
     public int[] TessellationPlan(int referencePixels=3840)
@@ -168,7 +217,7 @@ public sealed record ClipMask(
         {
             for(var i=0;i<n;i++)
             {
-                var a=vs[i];var b=vs[(i+1)%n];
+                var a=vs[i];var b=vs[NextVertex(i)];
                 if(a.OutX==0 && a.OutY==0 && b.InX==0 && b.InY==0)continue;
                 var bx=a.X+a.OutX;var by=a.Y+a.OutY;
                 var cx=b.X+b.InX;var cy=b.Y+b.InY;
@@ -199,9 +248,9 @@ public sealed record ClipMask(
 
     public int SegmentSteps(int index)=>TessellationPlan()[index];
 
-    public static MaskVertex SampleEdge(IReadOnlyList<MaskVertex> points, int edge, double t)
+    public static MaskVertex SampleEdge(IReadOnlyList<MaskVertex> points, int edge, double t,int? next=null)
     {
-        var a = points[edge]; var b = points[(edge+1)%points.Count];
+        var a = points[edge]; var b = points[next??(edge+1)%points.Count];
         var u = 1-t;
         return new MaskVertex(
             u*u*u*a.X + 3*u*u*t*(a.X+a.OutX) + 3*u*t*t*(b.X+b.InX) + t*t*t*b.X,
@@ -215,8 +264,8 @@ public sealed record ClipMask(
     {
         var n=points.Count;
         var current=points[edge].EdgeFeather??Feather;
-        var previous=points[(edge+n-1)%n].EdgeFeather??Feather;
-        var next=points[(edge+1)%n].EdgeFeather??Feather;
+        var previous=points[PreviousVertex(edge)].EdgeFeather??Feather;
+        var next=points[NextVertex(edge)].EdgeFeather??Feather;
         return t<=.5 ? current+(previous-current)*(.5-t) :
             current+(next-current)*(t-.5);
     }
@@ -231,7 +280,7 @@ public sealed record ClipMask(
             return Enumerable.Range(0, steps).Select(i =>
             {
                 var t=(double)i/steps;
-                var v=SampleEdge(points,edge,t);
+                var v=SampleEdge(points,edge,t,NextVertex(edge));
                 return v with { EdgeFeather=FeatherAtEdge(points,edge,t) };
             });
         }).ToArray();
@@ -289,7 +338,8 @@ public sealed record ClipMask(
             afterIndex < 0 || afterIndex >= points.Count) return this;
         MaskVertex[] Insert(IReadOnlyList<MaskVertex> vertices)
         {
-            var next = vertices[(afterIndex + 1) % vertices.Count];
+            var nextIndex=NextVertex(afterIndex);
+            var next = vertices[nextIndex];
             var current = vertices[afterIndex];
             // De Casteljau subdivision preserves the cubic at insertion.
             var a = (X: current.X, Y: current.Y);
@@ -302,14 +352,14 @@ public sealed record ClipMask(
             var abc = Mid(ab,bc); var bcd = Mid(bc,cd); var centre = Mid(abc,bcd);
             var result = vertices.ToArray();
             result[afterIndex] = current with { OutX = ab.X-a.X, OutY = ab.Y-a.Y };
-            result[(afterIndex+1)%vertices.Count] = next with { InX = cd.X-d.X, InY = cd.Y-d.Y };
+            result[nextIndex] = next with { InX = cd.X-d.X, InY = cd.Y-d.Y };
             var mid = new MaskVertex(centre.X, centre.Y, abc.X-centre.X, abc.Y-centre.Y,
                 bcd.X-centre.X, bcd.Y-centre.Y, current.EdgeFeather);
             // Straight legacy segments need no handles or cubic subdivision.
             if (!current.HasHandles && !next.HasHandles)
             {
                 result[afterIndex] = current;
-                result[(afterIndex+1)%vertices.Count] = next;
+                result[nextIndex] = next;
                 mid = new MaskVertex(centre.X, centre.Y, EdgeFeather: current.EdgeFeather);
             }
             if (!IsContourCoordinate(mid.X) || !IsContourCoordinate(mid.Y))
@@ -320,6 +370,7 @@ public sealed record ClipMask(
         return this with
         {
             PolygonVertices = Insert(points),
+            PolygonRingCounts = ResizeRing(afterIndex,1),
             PolygonKeys = PolygonKeys?.Select(key =>
                 key with { Vertices = Insert(key.Vertices) }).ToArray()
         };
@@ -329,9 +380,10 @@ public sealed record ClipMask(
     {
         if (Shape != ClipMaskShape.Polygon ||
             PolygonVertices is not { Count: > 3 } points ||
-            index < 0 || index >= points.Count) return this;
+            index < 0 || index >= points.Count || RingSizeAt(index)<=3) return this;
         return this with
         {
+            PolygonRingCounts = ResizeRing(index,-1),
             PolygonVertices = points.Where((_, i) => i != index).ToArray(),
             PolygonKeys = PolygonKeys?.Select(key =>
                 key with { Vertices = key.Vertices.Where((_, i) => i != index).ToArray() })
@@ -462,6 +514,8 @@ public sealed record ClipMask(
                 vertices.Any(v => !ValidVertex(v)) ||
                 mask.PolygonKeys?.Count > MaxTotalPolygonKeys)
                 return false;
+            if(mask.PolygonRingCounts is { } rings && (rings.Count is <1 or >MaxPolygonRings ||
+                rings.Any(c=>c<3 || c>MaxPolygonVertices) || rings.Sum()!=vertices.Count))return false;
             var lastShape = -1.0;
             var manualCount=0; var generatedCount=0;
             foreach (var key in mask.PolygonKeys ?? Array.Empty<MaskPolygonKey>())
@@ -478,9 +532,9 @@ public sealed record ClipMask(
             }
         }
         else if ((mask.PolygonVertices?.Count ?? 0) != 0 ||
-                 (mask.PolygonKeys?.Count ?? 0) != 0) return false;
+                 (mask.PolygonKeys?.Count ?? 0) != 0 || mask.PolygonRingCounts is not null) return false;
         if (mask.Application == MaskApplication.CornerPin &&
-            (mask.Shape != ClipMaskShape.Polygon || mask.Inverted ||
+            (mask.Shape != ClipMaskShape.Polygon || mask.RingCount!=1 || mask.Inverted ||
              mask.TrackingMode != MaskTrackingMode.Translation ||
              mask.Track is { Count: > 0 } || mask.MotionBlurSeconds != 0 ||
              !IsPinQuad(mask.PolygonVertices!) ||

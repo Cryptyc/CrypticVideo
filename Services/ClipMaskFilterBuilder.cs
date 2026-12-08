@@ -277,6 +277,7 @@ internal static class ClipMaskFilterBuilder
             var steps = plan[edge];
             return Enumerable.Range(0,steps).Select(i => (Edge:edge, T:(double)i/steps));
         }).ToArray();
+        var nextIndices=mask.OutlineNextIndices(plan);
         // A hard polygon needs only the even-odd fill. For soft masks,
         // reject pixels outside the conservative animation/control-point
         // hull before evaluating the expensive contour expressions.
@@ -288,7 +289,7 @@ internal static class ClipMaskFilterBuilder
         var expression = new System.Text.StringBuilder(soft?"st(4,0);st(5,1000);st(6,0)":"st(4,0)");
         for (var i = 0; i < samples.Length; i++)
         {
-            var a = samples[i]; var b = samples[(i+1)%samples.Length];
+            var a = samples[i]; var b = samples[nextIndices[i]];
             expression.Append(";st(0,").Append(VertexCoordinate(mask,clock,a.Edge,a.T,true))
                 .Append(");st(1,").Append(VertexCoordinate(mask,clock,a.Edge,a.T,false))
                 .Append(");st(2,").Append(VertexCoordinate(mask,clock,b.Edge,b.T,true))
@@ -329,7 +330,7 @@ internal static class ClipMaskFilterBuilder
     {
         var expression = VertexExpression(mask, clock, vs =>
         {
-            var v = ClipMask.SampleEdge(vs,edge,t);
+            var v = ClipMask.SampleEdge(vs,edge,t,mask.NextVertex(edge));
             return x ? v.X : v.Y;
         });
         if (mask.Track is { Count: > 0 })

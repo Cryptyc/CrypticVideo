@@ -185,7 +185,8 @@ float BankMaskCoverage(float2 uv,int index,int offset) {
         [loop] for(int j=0;j<128;j++) {
             if(j>=count) break;
             float4 point=MaskBank[first+j];
-            float2 a=point.xy,b=MaskBank[first+((j+1)%count)].xy;
+            int next=point.w>0?clamp((int)point.w-1,0,count-1):(j+1)%count;
+            float2 a=point.xy,b=MaskBank[first+next].xy;
             if((a.y>uv.y)!=(b.y>uv.y)) {
                 float cross=a.x+(uv.y-a.y)*(b.x-a.x)/(b.y-a.y);
                 if(uv.x<cross) inside=!inside;
@@ -193,7 +194,7 @@ float BankMaskCoverage(float2 uv,int index,int offset) {
             float2 edge=b-a;
             float projection=saturate(dot(uv-a,edge)/max(1e-12,dot(edge,edge)));
             float distance=length(uv-a-projection*edge);
-            if(distance<nearest) {nearest=distance;feather=lerp(point.z,MaskBank[first+((j+1)%count)].z,projection);}
+            if(distance<nearest) {nearest=distance;feather=lerp(point.z,MaskBank[first+next].z,projection);}
         }
         float signedDistance=inside?nearest:-nearest;
         alpha=feather<=1e-7?(inside?1:0):smoothstep(-feather,feather,signedDistance);
@@ -1652,7 +1653,7 @@ public:
 extern "C" {
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 11 adds temporal mask samples.
-    return 11;
+    return 12;
 }
 __declspec(dllexport) int __cdecl cv_composite_open(
     const wchar_t* const* paths,int count,int width,int height,

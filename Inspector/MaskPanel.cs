@@ -420,7 +420,7 @@ internal sealed class MaskPanel : UserControl
         };
         var vertex = new TextBlock
         {
-            Text = $"Vertex {Selection.Vertex + 1} / {vertices.Count}",
+            Text = $"Vertex {Selection.Vertex + 1} / {vertices.Count} · {chosen.RingCount} contour(s)",
             VerticalAlignment = VerticalAlignment.Center,
             FontSize = 11
         };
@@ -474,7 +474,7 @@ internal sealed class MaskPanel : UserControl
         var delete = new Button
         {
             Content = "− Vertex",
-            IsEnabled = editable && vertices.Count > 3
+            IsEnabled = editable && chosen.RingSizeAt(Selection.Vertex)>3
         };
         delete.Click += (_, _) => Mutate(m => m.RemovePolygonVertex(Selection.Vertex));
         edit.Children.Add(insert);

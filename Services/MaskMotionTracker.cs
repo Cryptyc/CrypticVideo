@@ -203,7 +203,9 @@ internal static class MaskMotionTracker
     internal static TrackingResult<MaskPolygonKey> AnalyzeContour(IReadOnlyList<FramePyramid> frames,
         TrackingWindow window,double playhead,ClipMask mask,bool backwards,CancellationToken token,double rasterAspect)
     {
-        var outline=mask.OutlineAt(playhead);
+        var plan=mask.TessellationPlan();
+        var outline=mask.OutlineAt(playhead,plan);
+        var nextIndices=mask.OutlineNextIndices(plan);
         if(outline.Count<3)throw new InvalidOperationException("Draw a polygon first.");
         // Sample the visible intersection of the contour, not its entire
         // off-image bounding box. This permits restarting a partial track.
@@ -214,7 +216,7 @@ internal static class MaskMotionTracker
             var inside=false;
             for(var i=0;i<outline.Count;i++)
             {
-                var a=outline[i];var b=outline[(i+1)%outline.Count];
+                var a=outline[i];var b=outline[nextIndices[i]];
                 if((a.Y>y)!=(b.Y>y) && x<a.X+(y-a.Y)*(b.X-a.X)/(b.Y-a.Y))inside=!inside;
             }
             return inside;
