@@ -521,6 +521,7 @@ internal sealed class EffectStackPanel : UserControl
         var controls = new StackPanel { Spacing = 8 };
         controls.Children.Add(InspectorUi.SectionTitle("AMOUNT"));
         controls.Children.Add(sliderRow);
+        AddExpandedParameters(controls, effect, editable && effect.GroupEnabledBeforeBypass is null);
 
         // Each video stack filter can have its own amount envelope. The
         // inspector's keyframe section still edits clip transform/strength
@@ -645,6 +646,46 @@ internal sealed class EffectStackPanel : UserControl
             Header = "Adjust colour parameters", Content = details,
             IsExpanded = false
         };
+    }
+
+    private void AddExpandedParameters(StackPanel controls, StackEffect effect, bool editable)
+    {
+        for (var i = 1; i <= 2; i++)
+        {
+            var slot = i;
+            if (StackEffectRules.Parameter(effect.Kind, slot) is not { } range) continue;
+            var slider = new Slider
+            {
+                Minimum = range.Min, Maximum = range.Max,
+                Value = StackEffectRules.ParameterValue(effect, slot),
+                TickFrequency = range.Max - range.Min > 20 ? 1 : .01,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                IsEnabled = editable
+            };
+            var value = new TextBlock
+            {
+                Text = DisplayValue(slider.Value, range.Unit), Width = 78,
+                TextAlignment = TextAlignment.Right,
+                Foreground = EditorTheme.Text, VerticalAlignment = VerticalAlignment.Center
+            };
+            var row = new Grid
+            {
+                ColumnDefinitions = new ColumnDefinitions("*,Auto"),
+                ColumnSpacing = 9
+            };
+            row.Children.Add(slider);
+            Grid.SetColumn(value, 1);
+            row.Children.Add(value);
+            controls.Children.Add(InspectorUi.SectionTitle(range.Label.ToUpperInvariant()));
+            controls.Children.Add(row);
+            slider.ValueChanged += (_, _) =>
+            {
+                value.Text = DisplayValue(slider.Value, range.Unit);
+                ChangeBySlider(effect.Id, item => slot == 1
+                    ? item with { Parameter1 = slider.Value }
+                    : item with { Parameter2 = slider.Value });
+            };
+        }
     }
 
     private static string DisplayValue(double amount, string unit) =>
