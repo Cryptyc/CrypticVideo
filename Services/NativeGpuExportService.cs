@@ -54,7 +54,7 @@ internal static class NativeGpuExportService
         Enabled && NativeGpuDecoder.IsInstalled && SupportsSettings(sequence, settings, background);
 
     internal static long FrameCount(RenderSequence sequence) =>
-        GpuFirstFrameSchedule.LastExclusive(sequence.DurationSeconds, sequence.FrameRate);
+        checked((long)Math.Round(sequence.DurationSeconds * sequence.FramesPerSecond));
 
     // Sample early delivery frames at actual output dimensions. This is a
     // conservative runtime smoke gate, not all-frame parity certification.
@@ -88,6 +88,8 @@ internal static class NativeGpuExportService
                 if (!asset.HasVideo || asset.ColourInfo is not
                     { BitDepth: 8, Profile: VideoColourSpace.Rec709, FullRange: false, Rgb: false } ||
                     asset.RotationDegrees != 0 ||
+                    !double.IsFinite(asset.FramesPerSecond) ||
+                    !double.IsFinite(asset.NominalFramesPerSecond) ||
                     Math.Abs(asset.FramesPerSecond - sequence.FramesPerSecond) > .001 ||
                     Math.Abs(asset.NominalFramesPerSecond - sequence.FramesPerSecond) > .001)
                     throw new NotSupportedException("Native export requires 8-bit, unrotated, " +
