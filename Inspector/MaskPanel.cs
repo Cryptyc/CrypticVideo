@@ -52,9 +52,11 @@ internal sealed class MaskPanel : UserControl
         polygon.Click += (_, _) => AddMask(ClipMaskShape.Polygon);
         var quad = new Button { Content = "+ Planar quad" };
         quad.Click += (_,_) => AddMask(ClipMaskShape.Polygon,quad:true);
+        var pin=new Button {Content="+ Corner pin"};
+        pin.Click+=(_,_)=>AddCornerPin();
         var remove = new Button { Content = "Remove" };
         remove.Click += (_, _) => Mutate(_ => null);
-        foreach (var control in new[] { rectangle, ellipse, polygon, quad, remove })
+        foreach (var control in new[] { rectangle, ellipse, polygon, quad, pin, remove })
         {
             control.Margin = new Thickness(0, 0, 5, 5);
             addRow.Children.Add(control);
@@ -232,7 +234,47 @@ internal sealed class MaskPanel : UserControl
             var enable=new CheckBox { Content="Enable corner pin",IsChecked=chosen.Enabled,IsEnabled=editable };
             enable.IsCheckedChanged += (_,_) => Mutate(m=>m with { Enabled=enable.IsChecked==true });
             _settings.Children.Add(enable);
-            _settings.Children.Add(new TextBlock { Text="Baked projective attachment. Remove or disable to restore the unwarped overlay.",TextWrapping=TextWrapping.Wrap });
+            var pinTime=ClipTime(clip);
+            var canEdit=editable && CornerPinFilter.NeutralTarget(clip);
+            _settings.Children.Add(new TextBlock {
+                Text=canEdit?"Drag the four square monitor handles (TL, TR, BR, BL), or adjust the selected corner. Edits key the current playhead.":"Set Stretch fit and neutral position, zoom and rotation before editing the pin.",
+                TextWrapping=TextWrapping.Wrap,FontSize=11 });
+            Selection.Vertex=Math.Clamp(Selection.Vertex,0,3);
+            var corners=new ComboBox {ItemsSource=new[]{"Top left","Top right","Bottom right","Bottom left"},
+                SelectedIndex=Selection.Vertex,IsEnabled=canEdit,HorizontalAlignment=HorizontalAlignment.Stretch};
+            corners.SelectionChanged+=(_,_)=>{
+                if(_syncing || corners.SelectedIndex<0)return;
+                Selection.Vertex=corners.SelectedIndex;
+                Sync(_host.SelectedClip);
+            };
+            _settings.Children.Add(corners);
+            var index=Selection.Vertex;
+            var point=chosen.UntrackedVerticesAt(pinTime)[index];
+            AddSlider(chosen.Id,"Corner X",0,1,point.X,(m,v)=>
+                CornerPinFilter.EditCorner(m,pinTime,index,v,m.UntrackedVerticesAt(pinTime)[index].Y,clip.Duration),canEdit);
+            AddSlider(chosen.Id,"Corner Y",0,1,point.Y,(m,v)=>
+                CornerPinFilter.EditCorner(m,pinTime,index,m.UntrackedVerticesAt(pinTime)[index].X,v,clip.Duration),canEdit);
+            var buttons=new WrapPanel {Orientation=Orientation.Horizontal};
+            var set=new Button {Content="+ Key",IsEnabled=canEdit};
+            set.Click+=(_,_)=>Mutate(m=>CornerPinFilter.SetKey(m,pinTime,clip.Duration));
+            var reset=new Button {Content="Reset pose",IsEnabled=canEdit};
+            reset.Click+=(_,_)=>Mutate(m=>CornerPinFilter.ResetPose(m,pinTime,clip.Duration));
+            var removeKey=new Button {Content="Remove key",IsEnabled=canEdit &&
+                (chosen.PolygonKeys?.Any(k=>Math.Abs(k.Time-pinTime)<.0005)??false)};
+            removeKey.Click+=(_,_)=>Mutate(m=>CornerPinFilter.RemoveKey(m,pinTime,clip.Duration));
+            buttons.Children.Add(set);buttons.Children.Add(reset);buttons.Children.Add(removeKey);
+            _settings.Children.Add(buttons);
+            var keys=chosen.PolygonKeys??Array.Empty<MaskPolygonKey>();
+            _settings.Children.Add(new TextBlock {Text=$"{keys.Count(k=>!k.Generated)} manual · {keys.Count(k=>k.Generated)} baked keys",FontSize=11});
+            var navigation=new WrapPanel {Orientation=Orientation.Horizontal};
+            var previous=keys.LastOrDefault(k=>k.Time<pinTime-.0005);
+            var next=keys.FirstOrDefault(k=>k.Time>pinTime+.0005);
+            var prevButton=new Button {Content="◀ Key",IsEnabled=previous is not null};
+            prevButton.Click+=(_,_)=>{if(previous is not null)_host.SeekTo(clip.Start+previous.Time);};
+            var nextButton=new Button {Content="Key ▶",IsEnabled=next is not null};
+            nextButton.Click+=(_,_)=>{if(next is not null)_host.SeekTo(clip.Start+next.Time);};
+            navigation.Children.Add(prevButton);navigation.Children.Add(nextButton);
+            _settings.Children.Add(navigation);
             return;
         }
         AddTrackingReport(clip,chosen);
@@ -611,6 +653,29 @@ internal sealed class MaskPanel : UserControl
         };
         _settings.Children.Add(header);
         _settings.Children.Add(slider);
+    }
+
+    private void AddCornerPin()
+    {
+        var clip=_host.SelectedClip;
+        if(clip is null || _host.IsTrackingMask || _host.Project.LockedTracks[clip.TrackIndex])return;
+        if(!CornerPinFilter.NeutralTarget(clip))
+        {
+            _host.SetStatus("Set the target to Stretch fit and neutral position, zoom and rotation before adding a corner pin.");
+            return;
+        }
+        if(clip.Masks.Any(m=>m.Application==MaskApplication.CornerPin) || clip.Masks.Count>=ClipMask.MaxPerClip)
+        {
+            _host.SetStatus("The clip already has a corner pin or no free mask slot.");
+            return;
+        }
+        var pin=CornerPinFilter.Create();
+        _host.BeginEdit();
+        clip.Masks.Add(pin);
+        Selection.MaskId=pin.Id;Selection.Vertex=0;
+        _host.CommitEdit();
+        _host.RefreshInspector();
+        _host.ClipChanged(clip);
     }
 
     private void AddMask(ClipMaskShape shape, bool quad=false)

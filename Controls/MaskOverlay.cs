@@ -99,7 +99,8 @@ public sealed class MaskOverlay : Control
                 .Select(v => new Point(frame.X + v.X * frame.Width,
                     frame.Y + v.Y * frame.Height)).ToArray();
             if (points.Length < 3) return;
-            var pen = new Pen(Brush.Parse(colour), 2);
+            var pin=mask.Application==MaskApplication.CornerPin;
+            var pen = new Pen(Brush.Parse(pin?"#FF80D7F2":colour), 2);
             var plan=mask.TessellationPlan(TessellationPixels);
             var nextIndices=mask.OutlineNextIndices(plan);
             var outlinePoints = mask.OutlineAt(ClipTime,plan).Select(v =>
@@ -121,7 +122,10 @@ public sealed class MaskOverlay : Control
                         context.DrawLine(tangents,points[i],handle);
                         context.DrawEllipse(Brush.Parse("#B9CDE4"),tangents,handle,3,3);
                     }
-                    context.DrawEllipse(Brush.Parse("#FFE9D59D"),pen,points[i],4.5,4.5);
+                    if(pin)
+                        context.DrawRectangle(Brush.Parse("#FF80D7F2"),pen,
+                            new Rect(points[i].X-5,points[i].Y-5,10,10));
+                    else context.DrawEllipse(Brush.Parse("#FFE9D59D"),pen,points[i],4.5,4.5);
                 }
             }
             return;
@@ -168,9 +172,10 @@ public sealed class MaskOverlay : Control
             var nearest = -1;
             _tangent = 0;
             var best = 15.0 * 15.0;
+            var pin=mask.Application==MaskApplication.CornerPin;
             // Existing handles are independently draggable. Alt/Shift on
             // an anchor creates an incoming/outgoing handle from zero.
-            for (var i = 0; i < vertices.Count; i++)
+            for (var i = 0; !pin && i < vertices.Count; i++)
             {
                 var v = vertices[i];
                 foreach (var direction in new[] { -1, 1 })
@@ -193,7 +198,7 @@ public sealed class MaskOverlay : Control
                 if (sq >= best) continue;
                 best = sq;
                 nearest = i;
-                _tangent = e.KeyModifiers.HasFlag(KeyModifiers.Alt) ? -1 :
+                _tangent = pin?0:e.KeyModifiers.HasFlag(KeyModifiers.Alt) ? -1 :
                     e.KeyModifiers.HasFlag(KeyModifiers.Shift) ? 1 : 0;
             }
             if (nearest < 0) return;

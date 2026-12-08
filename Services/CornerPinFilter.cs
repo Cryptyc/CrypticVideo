@@ -41,11 +41,8 @@ internal static class CornerPinFilter
             return key with { PinTransform=new MaskPinTransform(h.A,h.B,h.C,h.D,h.E,h.F,h.G,h.H) };
         }).ToArray();
         keys=ClipMask.SimplifyGeneratedKeys(keys,0);
-        // Reject a pole/collapsed quad between keys as well as at endpoints.
-        for(var i=1;i<keys.Length;i++)
-            foreach(var t in new[]{.25,.5,.75})
-                if(!TryQuad(Blend(Map(keys[i-1]),Map(keys[i]),t),out _))
-                    throw new InvalidOperationException("The interpolated perspective attachment leaves the frame or collapses.");
+        // IsValid below checks the entire interpolated interval, not
+        // just a few sampled poses.
         var pin=new ClipMask(Guid.NewGuid().ToString("N"),ClipMaskShape.Polygon,"Perspective corner pin",
             Feather:0,Application:MaskApplication.CornerPin,PolygonVertices:keys[0].Vertices,PolygonKeys:keys);
         if(!ClipMask.IsValid(pin,targetDuration))
@@ -63,7 +60,7 @@ internal static class CornerPinFilter
         return map;
     }
 
-    private static PlanarHomography Map(MaskPolygonKey key) =>
+    internal static PlanarHomography Map(MaskPolygonKey key) =>
         key.PinTransform is { } h ? new(h.A,h.B,h.C,h.D,h.E,h.F,h.G,h.H) : Inverse(key.Vertices);
 
     private static PlanarHomography Blend(PlanarHomography a,PlanarHomography b,double t)
@@ -99,19 +96,159 @@ internal static class CornerPinFilter
         return a.Vertices.Zip(b.Vertices,(x,y)=>new MaskVertex(x.X+(y.X-x.X)*t,x.Y+(y.Y-x.Y)*t)).ToArray();
     }
 
-    internal static MaskPolygonKey BoundaryKey(ClipMask pin,double time,double localTime)
+    internal static PlanarHomography MapAt(ClipMask pin,double time)
     {
         var keys=pin.PolygonKeys;
-        PlanarHomography h;
-        if(keys is not {Count:>0})h=Inverse(pin.PolygonVertices!);
-        else if(time<=keys[0].Time)h=Map(keys[0]);
-        else if(time>=keys[^1].Time)h=Map(keys[^1]);
-        else
+        if(keys is not {Count:>0})return Inverse(pin.PolygonVertices!);
+        if(time<=keys[0].Time)return Map(keys[0]);
+        if(time>=keys[^1].Time)return Map(keys[^1]);
+        var lo=0;var hi=keys.Count-1;
+        while(hi-lo>1)
         {
-            var i=1;while(time>keys[i].Time)i++;
-            var a=keys[i-1];var b=keys[i];
-            h=Blend(Map(a),Map(b),(time-a.Time)/(b.Time-a.Time));
+            var mid=(lo+hi)/2;
+            if(time<keys[mid].Time)hi=mid;else lo=mid;
         }
+        var a=keys[lo];var b=keys[hi];
+        return Blend(Map(a),Map(b),(time-a.Time)/(b.Time-a.Time));
+    }
+
+    internal static ClipMask Create()
+    {
+        var quad=IdentityQuad();
+        return new ClipMask(Guid.NewGuid().ToString("N"),ClipMaskShape.Polygon,"Perspective corner pin",
+            Feather:0,Application:MaskApplication.CornerPin,PolygonVertices:quad);
+    }
+
+    private static MaskVertex[] IdentityQuad()=>new[]{
+        new MaskVertex(0,0),new MaskVertex(1,0),new MaskVertex(1,1),new MaskVertex(0,1)};
+
+    internal static bool NeutralTarget(TimelineClip clip) =>
+        !clip.IsAudio && !clip.IsAdjustmentLayer && clip.Fit==CanvasFit.Stretch &&
+        Math.Abs(clip.Zoom-1)<1e-6 && Math.Abs(clip.RotationDegrees)<1e-6 &&
+        Math.Abs(clip.PositionX)<1e-6 && Math.Abs(clip.PositionY)<1e-6 &&
+        !clip.Keyframes.Any(k=>k.Property is ClipKeyframeProperty.Zoom or
+            ClipKeyframeProperty.Rotation or ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY);
+
+    internal static ClipMask EditCorner(ClipMask pin,double time,int index,double x,double y,double duration)
+    {
+        if(index is <0 or >3 || !double.IsFinite(x+y))return pin;
+        var quad=pin.UntrackedVerticesAt(time).ToArray();
+        quad[index]=new MaskVertex(Math.Clamp(x,0,1),Math.Clamp(y,0,1));
+        return EditPose(pin,time,quad,duration);
+    }
+
+    internal static ClipMask ResetPose(ClipMask pin,double time,double duration) =>
+        EditPose(pin,time,IdentityQuad(),duration);
+    internal static ClipMask SetKey(ClipMask pin,double time,double duration) =>
+        SetPose(pin,time,pin.UntrackedVerticesAt(time).ToArray(),MapAt(pin,time),duration);
+
+    private static ClipMask EditPose(ClipMask pin,double time,MaskVertex[] quad,double duration)
+    {
+        if(!ClipMask.IsPinQuad(quad))
+            throw new InvalidOperationException("Keep the four corners clockwise, convex and inside the canvas.");
+        return SetPose(pin,time,quad,Inverse(quad),duration);
+    }
+
+    private static ClipMask SetPose(ClipMask pin,double time,MaskVertex[] quad,PlanarHomography h,double duration)
+    {
+        if(pin.Application!=MaskApplication.CornerPin || !double.IsFinite(time) || time<0 || time>duration+1e-6)
+            throw new InvalidOperationException("Invalid corner-pin edit time.");
+        var existing=pin.PolygonKeys??Array.Empty<MaskPolygonKey>();
+        // A first manual edit after t=0 must preserve the initial pose.
+        var baseline=existing.Count==0 && time>.0005?new[]{BoundaryKey(pin,0,0)}:Array.Empty<MaskPolygonKey>();
+        var key=new MaskPolygonKey(time,quad,Generated:false,
+            PinTransform:new(h.A,h.B,h.C,h.D,h.E,h.F,h.G,h.H));
+        var keys=existing.Concat(baseline).Where(k=>Math.Abs(k.Time-time)>.0005)
+            .Append(key).OrderBy(k=>k.Time).ToArray();
+        var next=pin with {PolygonKeys=keys};
+        if(!ClipMask.IsValid(next,duration))
+            throw new InvalidOperationException("Corner-pin edit exceeds the key budget or creates an invalid interpolated pose.");
+        return next;
+    }
+
+    internal static ClipMask RemoveKey(ClipMask pin,double time,double duration)
+    {
+        var next=pin.RemovePolygonKey(time);
+        if(!ClipMask.IsValid(next,duration))
+            throw new InvalidOperationException("Removing this key would create an invalid corner-pin interval.");
+        return next;
+    }
+
+    // Validate stored inverse coefficients as well as the actual corner
+    // geometry. Between keys each homogeneous corner is quadratic in t
+    // and the determinant is cubic; check their extrema over [0,1].
+    internal static bool ValidAnimation(ClipMask pin)
+    {
+        try
+        {
+            var keys=pin.PolygonKeys is {Count:>0} k?k:
+                new[]{new MaskPolygonKey(0,pin.PolygonVertices!)};
+            PlanarHomography? previous=null;
+            foreach(var key in keys)
+            {
+                var h=Map(key);
+                if(!TryQuad(h,out var quad) ||
+                    quad.Zip(key.Vertices,(a,b)=>Math.Abs(a.X-b.X)+Math.Abs(a.Y-b.Y)).Any(e=>e>1e-6))
+                    return false;
+                if(previous is { } p && !ValidInterval(p,h))return false;
+                if(previous is null && !ValidInterval(h,h))return false;
+                previous=h;
+            }
+            return true;
+        }
+        catch(InvalidOperationException){return false;}
+    }
+
+    private static double Determinant(PlanarHomography h)=>
+        h.A*(h.E-h.F*h.H)-h.B*(h.D-h.F*h.G)+h.C*(h.D*h.H-h.E*h.G);
+
+    private static bool ValidInterval(PlanarHomography a,PlanarHomography b)
+    {
+        // Reconstruct exact polynomial coefficients from equally spaced
+        // samples. Evaluate endpoints and all interior stationary points.
+        static bool Positive(Func<double,double> f,bool cubic,double epsilon)
+        {
+            var v0=f(0);var v1=f(1);var vh=f(.5);
+            if(!double.IsFinite(v0+v1+vh) || Math.Min(v0,v1)<epsilon)return false;
+            var c3=0d;var c2=2*(v1+v0-2*vh);var c1=v1-v0-c2;
+            if(cubic)
+            {
+                var q=f(.25);
+                c3=(q-v0-c1*.25-c2*.0625)/(.25*(.25-.5)*(.25-1));
+                c2-=1.5*c3;c1+=.5*c3;
+            }
+            bool At(double t)=>t<=0||t>=1||double.IsFinite(f(t))&&f(t)>=epsilon;
+            if(Math.Abs(c3)<1e-12*Math.Max(1,Math.Abs(c2)+Math.Abs(c1)))
+                return Math.Abs(c2)<1e-15 || At(-c1/(2*c2));
+            var discriminant=4*c2*c2-12*c3*c1;
+            if(discriminant<0)return true;
+            var root=Math.Sqrt(discriminant);
+            return At((-2*c2-root)/(6*c3))&&At((-2*c2+root)/(6*c3));
+        }
+        if(!Positive(t=>Determinant(Blend(a,b,t)),true,1e-10))return false;
+        foreach(var (u,v) in new[]{(0d,0d),(1d,0d),(1d,1d),(0d,1d)})
+        {
+            (double X,double Y,double W) Point(double t)
+            {
+                var h=Blend(a,b,t);
+                var m=h.A-u*h.G;var n=h.B-u*h.H;
+                var p=h.D-v*h.G;var q=h.E-v*h.H;
+                var e=u-h.C;var f=v-h.F;
+                return (e*q-n*f,m*f-e*p,m*q-n*p);
+            }
+            if(!Positive(t=>Point(t).W,false,1e-10) ||
+                !Positive(t=>Point(t).X+1e-8*Point(t).W,false,-1e-10) ||
+                !Positive(t=>Point(t).Y+1e-8*Point(t).W,false,-1e-10) ||
+                !Positive(t=>(1+1e-8)*Point(t).W-Point(t).X,false,-1e-10) ||
+                !Positive(t=>(1+1e-8)*Point(t).W-Point(t).Y,false,-1e-10))
+                return false;
+        }
+        return true;
+    }
+
+    internal static MaskPolygonKey BoundaryKey(ClipMask pin,double time,double localTime)
+    {
+        var h=MapAt(pin,time);
         var vertices=TryQuad(h,out var quad)?quad:pin.UntrackedVerticesAt(time);
         if(!ClipMask.IsPinQuad(vertices)) vertices=pin.PolygonVertices!;
         return new MaskPolygonKey(localTime,vertices.ToArray(),Generated:true,
@@ -136,7 +273,7 @@ internal static class CornerPinFilter
             "st(1,("+Row(h=>h.A,h=>h.B,h=>h.C)+")/if(lt(abs(ld(0)),0.000001),0.000001,ld(0)));"+
             "st(2,("+Row(h=>h.D,h=>h.E,h=>h.F)+")/if(lt(abs(ld(0)),0.000001),0.000001,ld(0)));";
         string Channel(string name,string outside) => setup+
-            "if(gte(abs(ld(0)),0.000001)*between(ld(1),0,1)*between(ld(2),0,1),"+
+            "if(gte(ld(0),0.000001)*between(ld(1),0,1)*between(ld(2),0,1),"+
             name+"(ld(1)*(W-1),ld(2)*(H-1)),"+outside+")";
         return (bitDepth==10
             ? ",format=yuva444p10le,geq=lum='"+Channel("lum","64")+"':cb='"+Channel("cb","512")+"':cr='"+Channel("cr","512")+"'"

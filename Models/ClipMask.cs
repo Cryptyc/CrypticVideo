@@ -545,7 +545,8 @@ public sealed record ClipMask(
              mask.TrackingMode != MaskTrackingMode.Translation ||
              mask.Track is { Count: > 0 } || mask.MotionBlurSeconds != 0 ||
              !IsPinQuad(mask.PolygonVertices!) ||
-             (mask.PolygonKeys?.Any(k=>!IsPinQuad(k.Vertices)) ?? false))) return false;
+             (mask.PolygonKeys?.Any(k=>!IsPinQuad(k.Vertices)) ?? false) ||
+             !CrypticVideo.Services.CornerPinFilter.ValidAnimation(mask))) return false;
         var last = -1.0;
         foreach (var point in mask.Track ?? Array.Empty<MaskTrackPoint>())
         {

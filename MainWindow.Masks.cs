@@ -55,7 +55,7 @@ public partial class MainWindow
         _maskOverlay.Show(mask, local,
             !_project.LockedTracks[clip.TrackIndex] &&
             _maskTrackingCancellation is null && mask is not null &&
-            mask.Application != MaskApplication.CornerPin);
+            (mask.Application != MaskApplication.CornerPin || CornerPinFilter.NeutralTarget(clip)));
         // Transform mode and key-colour sampling own the viewer pointer.
         _maskOverlay.IsHitTestVisible =
             _maskOverlay.Editable && !_viewerTransformEnabled &&
@@ -101,8 +101,13 @@ public partial class MainWindow
             if (index < 0 || clip.Masks[index].Shape != ClipMaskShape.Polygon) return;
             try
             {
-                clip.Masks[index] = clip.Masks[index].PlaceVertexAt(
-                    ClipRelativeTime(clip), vertex, x, y);
+                var current=clip.Masks[index];
+                if(current.Application==MaskApplication.CornerPin && !CornerPinFilter.NeutralTarget(clip))return;
+                var next=current.Application==MaskApplication.CornerPin
+                    ? CornerPinFilter.EditCorner(current,ClipRelativeTime(clip),vertex,x,y,clip.Duration)
+                    : current.PlaceVertexAt(ClipRelativeTime(clip),vertex,x,y);
+                if(!ClipMask.IsValid(next,clip.Duration))throw new InvalidOperationException("Invalid mask edit.");
+                clip.Masks[index]=next;
                 _maskSelection.Vertex = vertex;
                 MarkDirty();
                 _stillCache.Clear();
@@ -119,7 +124,8 @@ public partial class MainWindow
             var clip = SelectedClip();
             if (clip is null || _project.LockedTracks[clip.TrackIndex]) return;
             var index = clip.Masks.FindIndex(m => m.Id == _maskSelection.MaskId);
-            if (index < 0 || clip.Masks[index].Shape != ClipMaskShape.Polygon) return;
+            if (index < 0 || clip.Masks[index].Shape != ClipMaskShape.Polygon ||
+                clip.Masks[index].Application==MaskApplication.CornerPin) return;
             try
             {
                 clip.Masks[index] = clip.Masks[index].EditVertexAt(ClipRelativeTime(clip),vertex,v =>
