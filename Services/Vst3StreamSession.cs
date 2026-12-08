@@ -22,7 +22,8 @@ internal sealed class Vst3StreamSession : IVst3StreamingSession
     private readonly byte[] _header = new byte[4];
     private readonly Func<Vst3EffectInstance[]?>? _live;
     private IReadOnlyList<Vst3EffectInstance> _last;
-    public int Latency { get; }
+    private byte[] _result = Array.Empty<byte>();
+    public int Latency { get; private set; }
 
     private Vst3StreamSession(ChildProcess child, int latency,
         IReadOnlyList<Vst3EffectInstance> initial, Func<Vst3EffectInstance[]?>? live)
@@ -99,15 +100,18 @@ internal sealed class Vst3StreamSession : IVst3StreamingSession
             var stdout = _child.Process.StandardOutput.BaseStream;
             if (_live?.Invoke() is { } next && !ReferenceEquals(next, _last))
             {
-                var payload = JsonSerializer.SerializeToUtf8Bytes(next.Select(e =>
-                    e.Parameters?.ToArray() ?? Array.Empty<Vst3ParameterSetting>()).ToArray());
-                if (payload.Length > Vst3StreamingProtocol.MaxParameterBytes)
-                    throw new InvalidDataException("VST3 live parameter payload exceeds limit.");
-                BinaryPrimitives.WriteInt32LittleEndian(_header, Vst3StreamingProtocol.ParametersCommand);
-                await stdin.WriteAsync(_header, limit.Token);
-                BinaryPrimitives.WriteInt32LittleEndian(_header, payload.Length);
-                await stdin.WriteAsync(_header, limit.Token);
-                await stdin.WriteAsync(payload, limit.Token);
+                var deltas = Vst3StreamingProtocol.Deltas(_last, next);
+                if (deltas.Length > 0)
+                {
+                    var payload = JsonSerializer.SerializeToUtf8Bytes(deltas);
+                    if (payload.Length > Vst3StreamingProtocol.MaxParameterBytes)
+                        throw new InvalidDataException("VST3 live parameter payload exceeds limit.");
+                    BinaryPrimitives.WriteInt32LittleEndian(_header, Vst3StreamingProtocol.ParametersCommand);
+                    await stdin.WriteAsync(_header, limit.Token);
+                    BinaryPrimitives.WriteInt32LittleEndian(_header, payload.Length);
+                    await stdin.WriteAsync(_header, limit.Token);
+                    await stdin.WriteAsync(payload, limit.Token);
+                }
                 _last = next;
             }
             BinaryPrimitives.WriteInt32LittleEndian(_header, frames);
@@ -116,17 +120,18 @@ internal sealed class Vst3StreamSession : IVst3StreamingSession
             await stdin.FlushAsync(limit.Token);
             await stdout.ReadExactlyAsync(_header, limit.Token);
             var response = BinaryPrimitives.ReadInt32LittleEndian(_header);
-            if (response == Vst3StreamingProtocol.LatencyChangedResponse)
-            {
-                await stdout.ReadExactlyAsync(_header, limit.Token);
-                var changed = BinaryPrimitives.ReadInt32LittleEndian(_header);
-                throw new Vst3LatencyChangedException(Latency, changed);
-            }
             if (response != frames)
                 throw new IOException("Invalid VST3 block response.");
-            var result = new byte[input.Length];
-            await stdout.ReadExactlyAsync(result, limit.Token);
-            return result;
+            await stdout.ReadExactlyAsync(_header, limit.Token);
+            var latency = BinaryPrimitives.ReadInt32LittleEndian(_header);
+            if (latency < 0 || latency > Vst3StreamingProtocol.MaxLatency)
+                throw new InvalidDataException("Invalid VST3 block latency.");
+            Latency = latency;
+            // Single outstanding producer request; the consumer maps/copies
+            // this block before the next request may overwrite the buffer.
+            if (_result.Length != input.Length) _result = new byte[input.Length];
+            await stdout.ReadExactlyAsync(_result, limit.Token);
+            return _result;
         }
         catch (Exception ex) when (ex is IOException or OperationCanceledException)
         {
@@ -166,8 +171,3 @@ internal sealed class Vst3StreamSession : IVst3StreamingSession
     public void Dispose() => _child.Dispose();
 }
 
-internal sealed class Vst3LatencyChangedException : InvalidOperationException
-{
-    public Vst3LatencyChangedException(int before, int after)
-        : base($"VST3 latency changed ({before} → {after} samples); preview must re-prime.") { }
-}

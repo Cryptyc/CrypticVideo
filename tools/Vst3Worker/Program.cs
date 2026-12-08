@@ -309,16 +309,7 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
             }
         });
         var prefix = ReadLatencies();
-        bool Changed()
-        {
-            var actual = ReadLatencies();
-            if (actual.SequenceEqual(prefix)) return false;
-            writer.Write(Vst3StreamingProtocol.LatencyChangedResponse);
-            writer.Write(actual[^1]);
-            writer.Flush();
-            return true;
-        }
-        writer.Write(Vst3StreamingProtocol.Magic);
+         writer.Write(Vst3StreamingProtocol.Magic);
         writer.Write(prefix[^1]);
         writer.Flush();
 
@@ -339,19 +330,25 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
                     throw new InvalidDataException("Invalid live parameter payload length.");
                 var payload = reader.ReadBytes(size);
                 if (payload.Length != size) throw new EndOfStreamException("Truncated live parameters.");
-                var next = JsonSerializer.Deserialize<Vst3ParameterSetting[][]>(payload);
-                if (next is null || next.Length != opened.Count || next.Any(values =>
-                    values is null || values.Length > 256 || !values.All(Vst3ParameterSetting.IsValid) ||
-                    values.Select(p => p.ParameterId).Distinct().Count() != values.Length))
-                    throw new InvalidDataException("Invalid live VST3 parameters.");
-                for (var i = 0; i < next.Length; i++)
+                var deltas = JsonSerializer.Deserialize<Vst3StreamingProtocol.ParameterDelta[]>(payload);
+                if (deltas is null || deltas.Length > opened.Count || deltas.Any(d =>
+                    d is null || d.Index < 0 || d.Index >= opened.Count ||
+                    d.Settings is null || d.Settings.Length > 256 ||
+                    !d.Settings.All(Vst3ParameterSetting.IsValid) ||
+                    d.Settings.Select(p => p.ParameterId).Distinct().Count() != d.Settings.Length) ||
+                    deltas.Select(d => d.Index).Distinct().Count() != deltas.Length)
+                    throw new InvalidDataException("Invalid live VST3 parameter delta.");
+                foreach (var delta in deltas)
+                {
+                    var i = delta.Index;
                     foreach (var old in settings[i])
-                        if (!next[i].Any(p => p.ParameterId == old.ParameterId) &&
+                        if (!delta.Settings.Any(p => p.ParameterId == old.ParameterId) &&
                             defaults[i].TryGetValue(old.ParameterId, out var value) &&
                             opened[i].Plugin.Parameters.TryGetById(old.ParameterId, out var parameter) &&
                             !parameter.IsReadOnly)
                             parameter.NormalizedValue = value;
-                settings = next;
+                    settings[i] = delta.Settings;
+                }
                 continue;
             }
             if (frames < 0 || frames > Vst3StreamingProtocol.BlockFrames)
@@ -359,6 +356,9 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
             var length = frames * Vst3StreamingProtocol.FrameBytes;
             input.ReadExactly(bytes.AsSpan(0, length));
             MemoryMarshal.Cast<byte, float>(bytes.AsSpan(0, length)).CopyTo(a);
+            // Refresh the prefix as each upstream processor completes:
+            // later automation uses the latency of the actual input block.
+            prefix[0] = 0;
             for (var i = 0; i < opened.Count; i++)
             {
                 var (_, plugin, _) = opened[i];
@@ -371,13 +371,16 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
                         if (Math.Abs(parameter.NormalizedValue - value) > 1e-9)
                             parameter.NormalizedValue = value;
                     }
-                if (Changed()) return;
                 Array.Clear(b, 0, frames * 2);
                 plugin.Process(a.AsSpan(0, frames * 2), b.AsSpan(0, frames * 2), frames);
-                if (Changed()) return;
+                var latency = (long)plugin.LatencySamples;
+                if (latency < 0 || latency > Vst3StreamingProtocol.MaxLatency - prefix[i])
+                    throw new InvalidDataException("VST3 chain latency exceeds limit.");
+                prefix[i + 1] = prefix[i] + (int)latency;
                 (a, b) = (b, a);
             }
             writer.Write(frames);
+            writer.Write(prefix[^1]);
             output.Write(MemoryMarshal.AsBytes(a.AsSpan(0, frames * 2)));
             output.Flush();
             processed += frames;

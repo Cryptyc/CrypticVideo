@@ -57,15 +57,18 @@ public sealed record Vst3ParameterSetting(uint ParameterId, double Value = 0,
         if (points is not { Count: > 0 }) return Value;
         if (seconds <= points[0].Time) return points[0].Value;
         if (seconds >= points[^1].Time) return points[^1].Value;
-        for (var i = 1; i < points.Count; i++)
+        var low = 0;
+        var high = points.Count - 1;
+        while (high - low > 1)
         {
-            if (seconds > points[i].Time) continue;
-            var left = points[i - 1];
-            var right = points[i];
-            return left.Value + (right.Value - left.Value) *
-                ((seconds - left.Time) / (right.Time - left.Time));
+            var mid = low + (high - low) / 2;
+            if (seconds < points[mid].Time) high = mid;
+            else low = mid;
         }
-        return Value;
+        var left = points[low];
+        var right = points[high];
+        return left.Value + (right.Value - left.Value) *
+            ((seconds - left.Time) / (right.Time - left.Time));
     }
 }
 

@@ -421,24 +421,25 @@ internal static class Vst3RealtimePreview
     private static async IAsyncEnumerable<byte[]> ProcessSession(IAsyncEnumerable<byte[]> source,
         IVst3StreamingSession session, long frames, [EnumeratorCancellation] CancellationToken token)
     {
-        var compensation = new Vst3DelayCompensation(frames, session.Latency);
+        var compensation = new Vst3AdaptiveDelay(frames, session.Latency);
         await using var cursor = new Cursor(source, token);
         for (long remaining = frames; remaining > 0;)
         {
             var count = (int)Math.Min(Block, remaining);
             var result = await session.ProcessAsync(await cursor.ReadAsync(count), token);
-            var keep = compensation.Take(count);
-            if (keep.Count > 0)
-                yield return result.AsSpan(keep.Offset * Bytes, keep.Count * Bytes).ToArray();
+            var wet = compensation.Map(result, session.Latency);
+            if (wet.Length > 0) yield return wet;
             remaining -= count;
         }
         await cursor.CompleteAsync();
+        var silence = new byte[Block * Bytes];
         while (compensation.FlushFrames is var count && count > 0)
         {
-            var result = await session.ProcessAsync(new byte[count * Bytes], token);
-            var keep = compensation.Take(count);
-            if (keep.Count > 0)
-                yield return result.AsSpan(keep.Offset * Bytes, keep.Count * Bytes).ToArray();
+            if (compensation.Processed >= frames + Vst3StreamingProtocol.MaxLatency)
+                throw new InvalidDataException("VST3 latency flush exceeded bounded history.");
+            var result = await session.ProcessAsync(count == Block ? silence : new byte[count * Bytes], token);
+            var wet = compensation.Map(result, session.Latency);
+            if (wet.Length > 0) yield return wet;
         }
         await session.CompleteAsync(token);
     }

@@ -77,7 +77,18 @@ internal sealed class Vst3LiveControls
     public void Publish(Vst3LiveControls other)
     {
         if (!CompatibleWith(other)) throw new InvalidOperationException("VST3 topology changed.");
-        Volatile.Write(ref _snapshot, Volatile.Read(ref other._snapshot));
+        var previous = Volatile.Read(ref _snapshot).Chains;
+        var next = Volatile.Read(ref other._snapshot).Chains;
+        var merged = new Dictionary<string, Vst3EffectInstance[]>(StringComparer.Ordinal);
+        foreach (var pair in next)
+        {
+            var old = previous[pair.Key];
+            // Retain identical arrays: unrelated chain workers do not
+            // serialize or send parameters when only one effect changes.
+            merged.Add(pair.Key, Vst3StreamingProtocol.Deltas(old, pair.Value).Length == 0
+                ? old : pair.Value);
+        }
+        Volatile.Write(ref _snapshot, new Snapshot(merged));
     }
 
     public Vst3EffectInstance[]? Chain(string key) =>

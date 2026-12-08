@@ -111,6 +111,36 @@ Check("bounded trim loop repeats PCM without gaps or resetting sample phase", ()
     Expect(LoopPcmProvider.Frames(1.001, 2.002) == 48048, "fractional-frame loop length drift");
 });
 
+Check("VST3 live latency mapping retains sample count and rejects unrecoverable gaps", () =>
+{
+    var map = new Vst3AdaptiveDelay(1024, 128);
+    var block = new byte[512 * 8];
+    var first = map.Map(block, 128);
+    Expect(first.Length == 384 * 8, "initial compensation differs");
+    var second = map.Map(block, 192);
+    Expect(second.Length == 448 * 8, "overlapping wet history duplicated");
+    var final = map.Map(new byte[192 * 8], 128);
+    Expect(final.Length == 192 * 8 && map.Remaining == 0, "short gap shifted programme length");
+    var bad = new Vst3AdaptiveDelay(2048, 512);
+    bad.Map(block, 512);
+    var rejected = false;
+    try { bad.Map(block, 0); }
+    catch (Vst3LatencyChangedException) { rejected = true; }
+    Expect(rejected, "unrecoverable wet history accepted");
+});
+
+Check("VST3 parameter deltas ignore unchanged lanes and include removal", () =>
+{
+    var effect = new Vst3EffectInstance("a", "fake.vst3", new string('0', 32), "fake",
+        Parameters: new[] { new Vst3ParameterSetting(1, .5) });
+    var old = new[] { effect, effect with { Id = "b" } };
+    var next = new[] { effect with { Parameters = effect.Parameters!.ToArray() },
+        old[1] with { Parameters = null } };
+    var changes = Vst3StreamingProtocol.Deltas(old, next);
+    Expect(changes.Length == 1 && changes[0].Index == 1 && changes[0].Settings.Length == 0,
+        "unrelated settings resent or removal ignored");
+});
+
 Check("VST3 startup latency is negotiated after queued controller changes", () =>
 {
     var blocks = 0;
