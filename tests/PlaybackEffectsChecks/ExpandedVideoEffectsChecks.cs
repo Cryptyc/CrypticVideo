@@ -252,6 +252,10 @@ internal static class ExpandedVideoEffectsChecks
         var pin=new ClipMask("pin",ClipMaskShape.Polygon,Application:MaskApplication.CornerPin,
             PolygonVertices:corners);
         var warp=CornerPinFilter.Video(new[]{pin});
+        var identity=CornerPinFilter.Video(new[]{CornerPinFilter.Create()});
+        if(! (await HashFrames(ffmpeg,"rgba",identity,alpha:true)).SequenceEqual(
+            await HashFrames(ffmpeg,"rgba","",alpha:true)))
+            throw new InvalidOperationException("Identity pin changed patterned pixels.");
         var warped=await HashFrames(ffmpeg,"rgba",warp,alpha:true);
         if(warped.SequenceEqual(await HashFrames(ffmpeg,"rgba","",alpha:true)) ||
             !warped.SequenceEqual(await HashFrames(ffmpeg,"rgba",warp,alpha:true)))
@@ -267,6 +271,7 @@ internal static class ExpandedVideoEffectsChecks
         {
             var format=depth==10?"yuva444p10le":"gbrap";
             var bytes=depth==10?2:1;
+            var timing=new MaskRasterTiming(width,height,new SequenceFrameRate(10,1),.6);
             async Task<byte[]> Render(string chain,int frames=1)
             {
                 var script=Path.Combine(Path.GetTempPath(),"cv-mask-test-"+Guid.NewGuid().ToString("N")+".ffgraph");
@@ -278,7 +283,7 @@ internal static class ExpandedVideoEffectsChecks
                     foreach(var arg in new[]{"-v","error","-nostdin","-filter_complex_threads","1","-f","lavfi","-i",
                         "color=red@0.5:s=32x16:r=10:d=0.6,format=rgba","-/filter_complex",script,
                         "-map","[v]","-frames:v",frames.ToString(System.Globalization.CultureInfo.InvariantCulture),"-f","rawvideo","-"})info.ArgumentList.Add(arg);
-                    using var process=System.Diagnostics.Process.Start(info)??throw new InvalidOperationException("FFmpeg start failed");
+                    using var process=ChildProcess.StartTracked(info,"FFmpeg mask regression");
                     using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(30));
                     var errors=process.StandardError.ReadToEndAsync();
                     using var result=new MemoryStream();
@@ -306,7 +311,7 @@ internal static class ExpandedVideoEffectsChecks
             var effect=new ClipMask("coverage",Width:.5,Height:.5,Feather:0,Application:MaskApplication.Effects);
             var original=await Render("");
             var mixed=await Render(",split=3[o][f][m];[f]negate[fx];[m]null"+
-                ClipMaskFilterBuilder.CoverageRaster(new[]{effect},0,depth,"testcov_")+
+                ClipMaskFilterBuilder.CoverageRaster(new[]{effect},0,depth,"testcov_",timing:timing)+
                 "[cov];[o][fx][cov]maskedmerge=planes=7");
             if(!Enumerable.Range(0,pixels).All(i=>At(original,3,i)==At(mixed,3,i)))
                 throw new InvalidOperationException("Effects mask changed source alpha at "+depth+" bits");
@@ -315,7 +320,7 @@ internal static class ExpandedVideoEffectsChecks
                 throw new InvalidOperationException("Effects mask colour coverage failed at "+depth+" bits");
             var left=new ClipMask("left",CenterX:.25,Width:.25,Height:.5,Feather:0);
             var right=effect with { CenterX=.75,Width=.25 };
-            var intersection=await Render(ClipMaskFilterBuilder.VideoRaster(new[]{left,right},0,depth,"testadj_",separateApplications:true));
+            var intersection=await Render(ClipMaskFilterBuilder.VideoRaster(new[]{left,right},0,depth,"testadj_",separateApplications:true,timing:timing));
             if(Enumerable.Range(0,pixels).Any(i=>At(intersection,3,i)!=0))
                 throw new InvalidOperationException("Disjoint adjustment mask groups did not intersect at "+depth+" bits");
             // Rasterize each mask once per frame, hold the static branch
@@ -328,7 +333,7 @@ internal static class ExpandedVideoEffectsChecks
             var group=new[]{polygon,moving};
             const int frameCount=5;
             var reference=await Render(ClipMaskFilterBuilder.Video(group,0,depth),frameCount);
-            var optimized=await Render(ClipMaskFilterBuilder.VideoRaster(group,0,depth,"testclip_"),frameCount);
+            var optimized=await Render(ClipMaskFilterBuilder.VideoRaster(group,0,depth,"testclip_",timing:timing),frameCount);
             var baseline=await Render("",frameCount);
             var alphaChanged=false;
             for(var frame=0;frame<frameCount;frame++)
@@ -343,13 +348,13 @@ internal static class ExpandedVideoEffectsChecks
             if(!alphaChanged)throw new InvalidOperationException("Animated coverage was incorrectly cached as static.");
             // Static masks must retain the full primary stream duration.
             var statics=new[]{polygon,left with {CombineMode=MaskCombineMode.Intersect}};
-            var staticRaster=await Render(ClipMaskFilterBuilder.VideoRaster(statics,0,depth,"teststatic_"),frameCount);
+            var staticRaster=await Render(ClipMaskFilterBuilder.VideoRaster(statics,0,depth,"teststatic_",timing:timing),frameCount);
             if(Enumerable.Range(1,frameCount-1).Any(frame=>
                 Enumerable.Range(0,pixels).Any(i=>At(staticRaster,3,i,frame)!=At(staticRaster,3,i))))
                 throw new InvalidOperationException("Static mask raster changed between frames.");
             var legacy=polygon with {FeatherMode=MaskFeatherMode.LegacyBox};
             var oldLegacy=await Render(ClipMaskFilterBuilder.Video(new[]{legacy},0,depth),frameCount);
-            var newLegacy=await Render(ClipMaskFilterBuilder.VideoRaster(new[]{legacy},0,depth,"testlegacy_"),frameCount);
+            var newLegacy=await Render(ClipMaskFilterBuilder.VideoRaster(new[]{legacy},0,depth,"testlegacy_",timing:timing),frameCount);
             for(var frame=0;frame<frameCount;frame++)
                 if(Enumerable.Range(0,pixels).Any(i=>Math.Abs(At(oldLegacy,3,i,frame)-At(newLegacy,3,i,frame))>1))
                     throw new InvalidOperationException("Legacy visibility blur changed.");
@@ -359,11 +364,36 @@ internal static class ExpandedVideoEffectsChecks
                     new MaskVertex(.2,.3),new MaskVertex(.4,.3),new MaskVertex(.4,.7),new MaskVertex(.2,.7),
                     new MaskVertex(.7,.3),new MaskVertex(.95,.3),new MaskVertex(.95,.7),new MaskVertex(.7,.7)},
                 PolygonRingCounts=new[]{4,4,4}};
-            var compoundFrame=await Render(ClipMaskFilterBuilder.VideoRaster(new[]{compound},0,depth,"rings_"));
+            var compoundFrame=await Render(ClipMaskFilterBuilder.VideoRaster(new[]{compound},0,depth,"rings_",timing:timing));
             int Alpha(int x,int y)=>At(compoundFrame,3,y*width+x);
             if(Alpha(4,8)<At(original,3,8*width+4)-1 || Alpha(10,8)!=0 ||
                 Alpha(26,8)<At(original,3,8*width+26)-1 || Alpha(20,8)!=0)
                 throw new InvalidOperationException("Compound mask lost a region or filled a hole at "+depth+" bits.");
+            // Exercise the actual production stream with the maximum
+            // contour/key/shutter bank; a 128-edge static analytical
+            // reference also guards the FFmpeg expression depth fix.
+            var anchors=Enumerable.Range(0,64).Select(i=>{
+                var a=i*2*Math.PI/64;return new MaskVertex(.45+.28*Math.Cos(a),.5+.35*Math.Sin(a),
+                    EdgeFeather:.025);
+            }).ToArray();
+            var dense=ClipMask.CreatePolygon("dense") with {PolygonVertices=anchors,Feather=.025};
+            var analyticDense=await Render(ClipMaskFilterBuilder.Video(new[]{dense},0,depth));
+            var staticDense=await Render(ClipMaskFilterBuilder.VideoRaster(new[]{dense},0,depth,"dense_",timing:timing));
+            if(Enumerable.Range(0,pixels).Any(i=>Math.Abs(At(analyticDense,3,i)-At(staticDense,3,i))>2))
+                throw new InvalidOperationException("128-edge feathered raster differs from balanced analytical reference.");
+            var animatedDense=dense with {MotionBlurSeconds=.08,MotionBlurSamples=7,
+                PolygonKeys=Enumerable.Range(0,512).Select(i=>new MaskPolygonKey(i*.5/511,
+                    anchors.Select(v=>v with {X=v.X+.15*i/511}).ToArray(),Generated:true)).ToArray()};
+            var denseGraph=ClipMaskFilterBuilder.VideoRaster(new[]{animatedDense},0,depth,"maxdense_",timing:timing);
+            if(denseGraph.Contains("geq=") || !denseGraph.Contains("cv-mask-stream-"))
+                throw new InvalidOperationException("Animated dense mask fell back to unbounded expressions.");
+            var denseFrames=await Render(denseGraph,frameCount);
+            if(!Enumerable.Range(0,pixels).Any(i=>At(denseFrames,3,i,0)!=At(denseFrames,3,i,4)))
+                throw new InvalidOperationException("Dense animated coverage did not move.");
+            for(var frame=0;frame<frameCount;frame++)
+            for(var i=0;i<pixels;i++)
+                if(Enumerable.Range(0,3).Any(c=>At(denseFrames,c,i,frame)!=At(baseline,c,i,frame)))
+                    throw new InvalidOperationException("Dense coverage modified source colour.");
             // Pixel-level projective acceptance (not just graph hashes).
             // A constant partially transparent source remains unchanged
             // inside, with transparent outside and moving keyed boundaries.
@@ -416,8 +446,7 @@ internal static class ExpandedVideoEffectsChecks
 
     private static async Task<string[]> RunHashProcessAsync(System.Diagnostics.ProcessStartInfo info, int count)
     {
-        using var process = System.Diagnostics.Process.Start(info) ??
-            throw new InvalidOperationException("Could not start FFmpeg");
+        using var process = ChildProcess.StartTracked(info,"FFmpeg graph hash regression");
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));

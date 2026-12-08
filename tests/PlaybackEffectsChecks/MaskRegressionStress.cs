@@ -74,7 +74,7 @@ internal static class MaskRegressionStress
             var cropped=CornerPinFilter.MapAt(crop,1.25);
             Require(ClipMask.IsValid(crop,3.5) && Math.Abs(cropped.C-expected.C)<1e-7,
                 "Repeated pin trim changed geometry.");
-            Require(CornerPinFilter.Video(new[]{pin},.25).Contains("alpha(ld(1)"),"Pin graph lost alpha sampling.");
+            Require(CornerPinFilter.Video(new[]{pin},.25).Contains("alpha(clip(ld(1)*W-0.5"),"Pin graph lost alpha sampling.");
             history.Undo(Capture())!.Restore(project);
             Require(project.Clips[0].Masks[0].Id==original.Id,"Undo lost pin identity.");
             history.Redo(Capture())!.Restore(project);

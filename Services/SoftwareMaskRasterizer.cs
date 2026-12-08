@@ -30,7 +30,8 @@ internal sealed record MaskRasterRequest(ClipMask[] Masks,double Offset,int BitD
             Masks.Any(m=>!m.Enabled || m.Application==MaskApplication.CornerPin ||
                 !ClipMask.IsValid(m,double.MaxValue)) || BitDepth is not (8 or 10) ||
             Timing.Width is <2 or >8192 || Timing.Height is <2 or >8192 ||
-            !Timing.Rate.IsValid || !double.IsFinite(Timing.Duration) ||
+            Timing.Rate.Numerator<=0 || Timing.Rate.Denominator<=0 || Timing.Rate.Value>240 ||
+            !double.IsFinite(Timing.Duration) ||
             Timing.Duration<=0 || Timing.Duration>86400 ||
             !double.IsFinite(Timing.FirstTime+Offset))
             throw new InvalidOperationException("Invalid software mask raster request.");

@@ -328,7 +328,7 @@ Check("perspective corner pin is baked, validated and rendered with transparent 
     var pin=CornerPinFilter.Bake(src,1,2,0,4);
     Expect(ClipMask.IsValid(pin,4) && pin.PolygonKeys![0].Time==1,"pin local timing");
     Expect(ClipMaskFilterBuilder.Video(new[]{pin})=="","pin is not an alpha mask");
-    Expect(CornerPinFilter.Video(new[]{pin}).Contains("alpha(ld(1)"),"inverse alpha sample missing");
+    Expect(CornerPinFilter.Video(new[]{pin}).Contains("alpha(clip(ld(1)*W-0.5"),"inverse alpha sample missing");
     Expect(!ClipMask.IsPinQuad(quad.Reverse().ToArray()),"reversed corner pin accepted");
 });
 
@@ -365,6 +365,65 @@ Check("interactive pin edits retain valid exact coefficients and manual key boun
     var actual=CornerPinFilter.MapAt(trimmed,.53);
     Near(actual.A,expected.A,"trim pin inverse");
     Near(actual.H,expected.H,"trim pin projective coefficient");
+});
+
+Check("compact masks preserve every vertex, manual pin keys and history metadata", () =>
+{
+    var quad=CornerPinFilter.Create();
+    var pin=CornerPinFilter.ResetPose(CornerPinFilter.EditCorner(quad,1,0,.12,.15,3),2,3);
+    var source=new TimelineClip {Duration=3,TrackIndex=2,Fit=CanvasFit.Stretch};
+    source.Masks.Add(pin);
+    var detached=ClipAttributeSnapshot.Capture(source).WithoutSourceAnalysis().Values.Masks[0];
+    Expect(detached.PolygonKeys!.Count(k=>!k.Generated)==2 &&
+        CornerPinFilter.MapAt(detached,1)==CornerPinFilter.MapAt(pin,1),
+        "manual pin animation lost on unrelated-media copy");
+    Expect(CornerPinFilter.Video(new[]{quad})=="","static identity pin unnecessarily resamples");
+    var mask=ClipMask.CreatePolygon("compact").EditVertexAt(1,0,
+        v=>v with {InX=.01345678912345,OutY=-.2,EdgeFeather=.017});
+    var options=CompactProjectMaskConverter.DocumentOptions;
+    var json=JsonSerializer.Serialize(mask,options);
+    var legacy=JsonSerializer.Serialize(mask);
+    var read=JsonSerializer.Deserialize<ClipMask>(json,options)!;
+    var old=JsonSerializer.Deserialize<ClipMask>(legacy,options)!;
+    Expect(read.PolygonKeys![1].Vertices.SequenceEqual(mask.PolygonKeys![1].Vertices) &&
+        old.PolygonKeys![1].Vertices.SequenceEqual(mask.PolygonKeys[1].Vertices),
+        "compact or legacy mask vertex changed during load");
+    Expect(json.Length<legacy.Length,"compact serialization did not reduce size");
+    var project=new EditorProject();
+    project.Clips.Add(source);
+    var before=TimelineState.Capture(project,Array.Empty<string>());
+    source.Masks[0]=pin with {PolygonKeys=pin.PolygonKeys!.Select(k=>k with {Generated=false}).ToArray()};
+    var after=TimelineState.Capture(project,Array.Empty<string>());
+    Expect(before.Clips[0].MasksJson!=after.Clips[0].MasksJson,"generated-key history metadata was stale");
+    before.Restore(project);
+    Expect(project.Clips[0].Masks[0].PolygonKeys![0].Generated,"compact history restore lost provenance");
+});
+
+Check("project-wide mask budget includes other sequences and refuses growth", () =>
+{
+    var project=new EditorProject();
+    var vertices=Enumerable.Range(0,64).Select(i=>{
+        var a=2*Math.PI*i/64;return new MaskVertex(.5+.3*Math.Cos(a),.5+.3*Math.Sin(a));
+    }).ToArray();
+    var mask=ClipMask.CreatePolygon("dense") with {PolygonVertices=vertices,
+        PolygonKeys=Enumerable.Range(0,512).Select(i=>new MaskPolygonKey(i/30d,
+            vertices.Select(v=>v with {X=v.X+.01*Math.Sin(i*.1),
+                InX=.01,InY=.02,OutX=.03,OutY=.04,EdgeFeather=.011}).ToArray(),Generated:true)).ToArray()};
+    var size=ProjectMaskStorageBudget.Bytes(new[]{mask});
+    Expect(size>0 && size<ProjectMaskStorageBudget.Limit,"dense mask unexpectedly exceeds entire budget");
+    var other=project.CreateSequence("Other");
+    var count=(int)(ProjectMaskStorageBudget.Limit/size);
+    for(var i=0;i<count;i++)
+    {
+        var c=new TimelineClip {TrackIndex=2,Duration=18};c.Masks.Add(mask with {Id=Guid.NewGuid().ToString("N")});other.Clips.Add(c);
+    }
+    var before=TimelineState.Capture(project,Array.Empty<string>());
+    var added=new TimelineClip {TrackIndex=2,Duration=18};added.Masks.Add(mask);project.Clips.Add(added);
+    var after=TimelineState.Capture(project,Array.Empty<string>());
+    var rejected=false;
+    try{ProjectMaskStorageBudget.Validate(project,before,after);}
+    catch(InvalidOperationException){rejected=true;}
+    Expect(rejected,"project-wide budget ignored another sequence");
 });
 
 Check("software mask raster planning preserves static and animated lifetimes", () =>
