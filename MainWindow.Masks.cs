@@ -1,3 +1,4 @@
+using Avalonia.Platform.Storage;
 using CrypticVideo.Controls;
 using CrypticVideo.Inspector;
 using CrypticVideo.Models;
@@ -20,6 +21,7 @@ public partial class MainWindow
     MaskSelection IClipEditHost.MaskSelection => _maskSelection;
     bool IClipEditHost.IsTrackingMask => _maskTrackingCancellation is not null;
     Task IClipEditHost.TrackMaskAsync(bool backwards) => TrackMaskAsync(backwards);
+    Task IClipEditHost.IsolateSubjectAsync() => IsolateSubjectAsync();
     void IClipEditHost.CancelMaskTracking() => _maskTrackingCancellation?.Cancel();
     void IClipEditHost.RefreshMaskOverlay() => UpdateMaskOverlay();
 
@@ -120,6 +122,68 @@ public partial class MainWindow
             CommitEdit();
             UpdateInspector();
         };
+    }
+
+    private async Task IsolateSubjectAsync()
+    {
+        var project=_project;
+        var sequence=project.ActiveSequence.Id;
+        var clip=SelectedClip();
+        if(clip is null || clip.IsAudio || clip.IsAdjustmentLayer ||
+            clip.Title is not null || !string.IsNullOrEmpty(clip.SourceSequenceId) ||
+            clip.TimeRemap.Enabled || project.LockedTracks[clip.TrackIndex] ||
+            clip.Masks.Count>=ClipMask.MaxPerClip || _maskTrackingCancellation is not null)
+        {
+            SetStatus("Select an unlocked source clip with a free mask slot and no time remapping.");
+            return;
+        }
+        var asset=project.Media.FirstOrDefault(a=>a.Id==clip.MediaId && a.HasVideo);
+        if(asset is null) { SetStatus("No video source to isolate.");return; }
+        var sourceIn=clip.SourceIn;var duration=clip.Duration;
+        var time=asset.IsStillImage?0:sourceIn+Math.Min(ClipRelativeTime(clip),
+            Math.Max(0,duration-1.0/project.FrameRate));
+        try
+        {
+            var picked=await StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions {
+                Title="Choose a trusted local U²-Net ONNX model (320×320 RGB)",AllowMultiple=false,
+                FileTypeFilter=new[]{new FilePickerFileType("ONNX model"){Patterns=new[]{"*.onnx"}}}
+            });
+            var model=picked.FirstOrDefault()?.TryGetLocalPath();
+            if(string.IsNullOrWhiteSpace(model)) return;
+            bool Current()=>ReferenceEquals(project,_project) && project.ActiveSequence.Id==sequence &&
+                project.Clips.Contains(clip) && clip.MediaId==asset.Id &&
+                clip.SourceIn==sourceIn && clip.Duration==duration && !clip.TimeRemap.Enabled &&
+                !project.LockedTracks[clip.TrackIndex] && clip.Masks.Count<ClipMask.MaxPerClip &&
+                project.Media.Any(a=>a.Id==asset.Id && a.FilePath==asset.FilePath);
+            if(!Current() || _maskTrackingCancellation is not null) return;
+            PausePlayback();
+            using var cancellation=new CancellationTokenSource();
+            _maskTrackingCancellation=cancellation;
+            UpdateInspector();
+            SetStatus("Isolating subject on the current source frame (local CPU inference)…");
+            try
+            {
+                var contour=await SubjectIsolationService.IsolateAsync(asset.FilePath,time,model,cancellation.Token);
+                cancellation.Token.ThrowIfCancellationRequested();
+                if(!Current()) {SetStatus("Isolation discarded: clip or source changed.");return;}
+                var mask=ClipMask.CreatePolygon("AI subject") with {
+                    PolygonVertices=contour, TrackingMode=MaskTrackingMode.Similarity };
+                if(!ClipMask.IsValid(mask,duration)) throw new InvalidOperationException("Invalid AI contour.");
+                BeginEdit();
+                clip.Masks.Add(mask);
+                if(ReferenceEquals(SelectedClip(),clip)) _maskSelection.MaskId=mask.Id;
+                CommitEdit();
+                QueueEffectRefresh(clip);
+                SetStatus("Subject contour created. Refine its vertices or track it forward/backward.");
+            }
+            finally
+            {
+                if(ReferenceEquals(_maskTrackingCancellation,cancellation)) _maskTrackingCancellation=null;
+                UpdateInspector();
+            }
+        }
+        catch(OperationCanceledException) {SetStatus("Subject isolation cancelled.");}
+        catch(Exception ex) {SetStatus("Subject isolation failed: "+ex.Message);}
     }
 
     private async Task TrackMaskAsync(bool backwards)

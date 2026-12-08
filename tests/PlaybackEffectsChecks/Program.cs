@@ -170,6 +170,23 @@ Check("perspective corner pin is baked, validated and rendered with transparent 
     Expect(!ClipMask.IsPinQuad(quad.Reverse().ToArray()),"reversed corner pin accepted");
 });
 
+Check("AI subject contour retains concavity and rejects empty predictions", () =>
+{
+    var side=SubjectIsolationService.Side;
+    var values=new float[side*side];
+    for(var y=40;y<240;y++)
+    for(var x=40;x<240;x++)
+        if(x<100 || y>180)values[y*side+x]=1;
+    values[10*side+10]=1;
+    var contour=SubjectIsolationService.Contour(values,CancellationToken.None);
+    Expect(contour.Length>=6 && contour.Length<=ClipMask.MaxPolygonVertices,"concavity or budget lost");
+    Expect(contour.All(v=>v.X>=40.0/side && v.Y>=40.0/side),"isolated speck included");
+    var rejected=false;
+    try {SubjectIsolationService.Contour(new float[side*side],CancellationToken.None);}
+    catch(InvalidOperationException){rejected=true;}
+    Expect(rejected,"empty segmentation accepted");
+});
+
 Check("professional routing taps, buses, mapping and presets", () =>
 {
     var project = new EditorProject();

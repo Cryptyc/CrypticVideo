@@ -58,6 +58,9 @@ internal sealed class MaskPanel : UserControl
             addRow.Children.Add(control);
         }
         root.Children.Add(addRow);
+        var isolate=new Button { Content="AI isolate subject (local ONNX…)" };
+        isolate.Click += async (_,_) => await _host.IsolateSubjectAsync();
+        root.Children.Add(isolate);
         _picker = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
         _picker.SelectionChanged += (_, _) =>
         {

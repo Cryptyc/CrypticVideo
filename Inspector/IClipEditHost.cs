@@ -93,6 +93,7 @@ internal interface IClipEditHost
     /// background. The editor owns the job, so it keeps running if the inspector is rebuilt.
     /// </summary>
     Task TrackMaskAsync(bool backwards);
+    Task IsolateSubjectAsync();
 
     void CancelMaskTracking();
 

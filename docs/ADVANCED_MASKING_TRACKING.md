@@ -1,14 +1,11 @@
 # PR 5 — Advanced masking and tracking
 
-## Implemented
-- Polygon anchors carry independent animated cubic incoming/outgoing offsets and optional per-edge feather. Insert uses De Casteljau subdivision; Alt/Shift-drag an anchor or drag its handles.
-- Ordered Add=max, Subtract=min(previous,1-coverage), Intersect=min; leading subtract starts from full coverage. Reorder with Move earlier/later. Clip-alpha and effect masks have independent groups.
-- Polygon signed-distance feather is evaluated per segment before combining coverage and preserving incoming alpha. This intentionally changes legacy polygon feather appearance.
-- Native D3D11 ABI 9: up to four masks per stage, 128 tessellated vertices per polygon, variable feather, inversion, ordered combinations and effect-only masking. The same managed plan feeds preview and native export. ABI 8 DLLs are rejected; rebuild with BuildNativeGpuDecoder=true. HDR/unsupported graphs retain existing fallbacks.
-- Translation tracking rejects inconsistent and stale/cancelled results. Similarity tracking fits rotation/scale/translation. Planar perspective tracking uses up to 16 well-spaced patch trajectories, four-point consensus with outlier rejection and least-squares homography refinement. It bakes non-destructive polygon shape keys in either direction, retaining keys outside the analysed interval. It rejects degenerate geometry, projective poles and unsupported coordinates. Curve endpoint tangents use the projective Jacobian; the interior of a rational projected curve is approximated with a cubic.
-- Crop retains the original contour tracking reference. Existing overlay attachment still consumes translation tracks, not projective corner-pin transforms.
+- Animated cubic Bézier handles, per-edge feather, ordered add/subtract/intersect and inversion. Alt/Shift-drag anchors or drag handles.
+- Three shutter samples of animated coverage per mask before combination. Shutter is 0–0.1 seconds; static masks skip extra samples.
+- Native D3D11 ABI 10 supports four masks per stage, 128 tessellated vertices each, independent effects and visibility groups, variable feather and temporal sampling. Rebuild the native DLL. HDR/unsupported graph fallback remains.
+- Translation, similarity and planar homography tracking, up to 16 features and bounded clip-local roto keys. Existing 256×144/8 Hz/20-second pass.
+- Corner pin: create Planar quad (clockwise TL/TR/BR/BL), track it, choose higher overlapping overlay with Stretch fit and neutral affine transform, click Corner pin. Bakes removable transform into mask payload. Software preview/export inverse-sample with transparent outside pixels; GPU falls back. Keys hold beyond overlap; inverse coefficients interpolate.
+- AI isolation: choose trusted local U²-Net-compatible ONNX model (float32 1×3×320×320 RGB, first output float32 1×1×320×320 foreground). No bundled weights or downloads. CPU inference on selected frame creates an editable dominant-component polygon with up to 16 anchors; use tracking to animate. Not dense alpha matting or frame-by-frame AI inference.
 
-## Validation / limitations
-- Managed regression tests check bank ABI/packing and homography consensus, and the Windows compositor smoke fixture exercises the new mask groups. Actual Windows compilation, shader execution, real-footage tracking and native export parity are unverified.
-- Feather-expanded contour bounds skip edge evaluation for outside pixels. Native per-pixel cost is bounded but complex curves/multiple masks need GPU benchmarks; large FFmpeg expressions also need stress tests.
-- Tracking retains the existing 256x144, 8 samples/sec and 20 second pass limits. Perspective tracking is polygon-only and assumes a single textured planar surface. It stops on insufficient feature support; it does not perform AI segmentation or motion-blurred edge sampling.
+## Validation
+Managed regression cases cover shutter timing, GPU packing, homography, corner pin and contour extraction. Actual Windows build, HLSL execution, ONNX inference and preview/export parity need testing. High-complexity temporal FFmpeg expressions need stress tests. Legacy polygon feather appearance intentionally differs from the previous blur.
