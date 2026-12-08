@@ -64,6 +64,9 @@ internal sealed class AudioGraphAdmission
             var audible = TimelinePreviewGraph.ForAudio(s);
             var tracks = audible.Clips.Select(x => x.TrackIndex).Distinct().Count();
             var cost = 3 + 3 * tracks;
+            if (AudioRoutingGraph.ActiveHere(s))
+                cost += 2 * (s.MasterAudio?.Buses?.Ids().Count() ?? 4) +
+                    (s.AudioTracks?.Sum(t => t.Routing?.Sends().Count() ?? 0) ?? 0);
             if (!streamPlugins) return cost;
             foreach (var clip in audible.Clips)
             {
@@ -74,6 +77,8 @@ internal sealed class AudioGraphAdmission
             cost += 2 * (s.AudioTracks?.Count(a =>
                 Vst3EffectRules.Active(a.Vst3Effects).Count != 0) ?? 0);
             if (Vst3EffectRules.Active(s.MasterAudio?.Vst3Effects).Count != 0) cost += 2;
+            if (s.MasterAudio?.Buses is { } bank)
+                cost += 3 * bank.Ids().Count(id => Vst3EffectRules.Active(bank.Get(id).Vst3Effects).Count > 0);
             return Math.Min(cost, 256);
         }
         return Visit(sequence, 0);

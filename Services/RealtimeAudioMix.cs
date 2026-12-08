@@ -152,7 +152,8 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
     private readonly double[][] _preSamples;
     private readonly RealtimeBusMixer? _busMixer;
     private readonly double[] _gate, _gateFrom;
-    internal BusPeak[]? ReadBusPeaks() => _busMixer?.ReadPeaks();
+    private readonly StreamBusMeters? _streamMeters;
+    internal BusPeak[]? ReadBusPeaks() => _busMixer?.ReadPeaks() ?? _streamMeters?.Read();
     private readonly RealtimeAudioDsp.Duck _duck = new();
     private readonly RealtimeAudioDsp.LookaheadLimiter _lookahead = new();
     private bool _usingLookahead;
@@ -167,10 +168,11 @@ internal sealed class RealtimeAudioOutputProvider : IWaveProvider
     public long UnderrunFrames => Interlocked.Read(ref _underruns);
 
     public RealtimeAudioOutputProvider(BufferedWaveProvider[] buffers,
-        RealtimeAudioMix? mix, double origin, double end)
+        RealtimeAudioMix? mix, double origin, double end, StreamBusMeters? streamMeters = null)
     {
         _buffers = buffers;
         _mix = mix;
+        _streamMeters = streamMeters;
         _origin = origin + (mix?.AutomationStart ?? 0);
         _length = Math.Max(0, (long)Math.Round(end * RealtimeAudioMix.Rate) -
             (long)Math.Round(origin * RealtimeAudioMix.Rate));

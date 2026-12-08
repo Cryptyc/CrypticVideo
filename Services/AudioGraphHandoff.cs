@@ -63,7 +63,8 @@ internal sealed class AudioGraphLease
         var primed = stems.Select(_ => new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
         var cancel = CancellationTokenSource.CreateLinkedTokenSource(parent);
-        var output = new RealtimeAudioOutputProvider(buffers, mix, start, end);
+        var meters = mix is null && AudioRoutingGraph.ActiveHere(sequence) ? new StreamBusMeters(sequence) : null;
+        var output = new RealtimeAudioOutputProvider(buffers, mix, start, end, meters);
         async Task Produce(int i)
         {
             try
@@ -73,10 +74,10 @@ internal sealed class AudioGraphLease
                         buffers[i], primed[i], cancel.Token);
                 else if (hasPlugins)
                     await Vst3RealtimePreview.ProduceAsync(sequence, start, end, buffers[0],
-                        primed[0], cancel.Token, live: plugins);
+                        primed[0], cancel.Token, live: plugins, meters: meters);
                 else
                     await Vst3RealtimePreview.ProduceReferenceAsync(sequence, start, end,
-                        buffers[0], primed[0], false, cancel.Token);
+                        buffers[0], primed[0], false, cancel.Token, meters: meters);
             }
             catch (OperationCanceledException) when (cancel.IsCancellationRequested) { throw; }
             catch

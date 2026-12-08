@@ -10,7 +10,7 @@ namespace CrypticVideo.Services;
 /// <summary>Bounded streaming VST3 preview. Clip chains are compensated before
 /// summing a track; track chains before summing the master; master chain before
 /// publishing the PCM clock. No wet WAV or native callback IPC is required.</summary>
-internal static class Vst3RealtimePreview
+internal static partial class Vst3RealtimePreview
 {
     private const int Rate = Vst3StreamingProtocol.Rate;
     private const int Block = Vst3StreamingProtocol.BlockFrames;
@@ -34,7 +34,7 @@ internal static class Vst3RealtimePreview
 
     public static bool CanStream(RenderSequence sequence)
     {
-        if (AudioRoutingGraph.Active(sequence) || !Vst3AudioPreparation.HasEffects(sequence)) return false;
+        if (!Vst3AudioPreparation.HasEffects(sequence)) return false;
         var budget = 24;
         return Eligible(sequence, 0, ref budget) &&
             AudioGraphAdmission.Estimate(sequence, null, streamPlugins: true, reference: true) <= 96;
@@ -46,10 +46,11 @@ internal static class Vst3RealtimePreview
         var clips = TimelinePreviewGraph.ForAudio(sequence).Clips;
         var stages = clips.Count(c => Active(c.Vst3Effects)) +
             (sequence.AudioTracks?.Count(s => Active(s.Vst3Effects)) ?? 0) +
-            (Active(sequence.MasterAudio?.Vst3Effects) ? 1 : 0);
+            (Active(sequence.MasterAudio?.Vst3Effects) ? 1 : 0) +
+            (sequence.MasterAudio?.Buses is { } bank ? bank.Ids().Count(id => Active(bank.Get(id).Vst3Effects)) : 0);
         budget -= stages;
         if (budget < 0) return false;
-        if (HasClipOrTrackEffects(sequence) &&
+        if ((HasClipOrTrackEffects(sequence) || AudioRoutingGraph.ActiveHere(sequence)) &&
             (clips.Any(c => c.TrackIndex < 0) ||
              clips.Select(c => c.TrackIndex).Distinct().Count() > 8 ||
              clips.Count(c => Active(c.Vst3Effects) || NestedEffects(c)) > 12))
@@ -87,19 +88,21 @@ internal static class Vst3RealtimePreview
                 Nested = NestedEffects(c) ? PluginIdentity(c.NestedSequence!) : null
             }),
         Tracks = sequence.AudioTracks?.Select(t => t.Vst3Effects),
-        Master = sequence.MasterAudio?.Vst3Effects
+        Master = sequence.MasterAudio?.Vst3Effects,
+        Buses = sequence.MasterAudio?.Buses is { } bank ? bank.Ids().Select(id => new { Id = id, Effects = bank.Get(id).Vst3Effects }) : null
     };
 
     public static async Task ProduceAsync(RenderSequence sequence, double origin, double end,
         BufferedWaveProvider pcm, TaskCompletionSource<bool> primed, CancellationToken token,
-        SessionFactory? factory = null, bool wholeLoop = false, Vst3LiveControls? live = null)
+        SessionFactory? factory = null, bool wholeLoop = false, Vst3LiveControls? live = null,
+        StreamBusMeters? meters = null)
     {
         SessionFactory ForStage(string key) => factory ??
             (async (chain, clock, ct) => await Vst3StreamSession.OpenAsync(chain, clock, ct,
                 live is null ? null : () => live.Chain(key)));
         if (!CanStream(sequence)) throw new InvalidOperationException("Unsupported streaming VST3 graph.");
         var warmStart = WarmStart(sequence, origin);
-        var source = Build(sequence, warmStart, end, Samples(end) - Samples(warmStart), ForStage, token);
+        var source = Build(sequence, warmStart, end, Samples(end) - Samples(warmStart), ForStage, token, meters);
         await PublishPcm(source, Samples(origin) - Samples(warmStart), Samples(end) - Samples(origin),
             pcm, primed, wholeLoop, live is not null ? LiveLookaheadSeconds : 2.5, token);
     }
@@ -116,7 +119,6 @@ internal static class Vst3RealtimePreview
 
     internal static bool CanStageReference(RenderSequence sequence)
     {
-        if (AudioRoutingGraph.Active(sequence)) return false;
         var clips = TimelinePreviewGraph.ForAudio(sequence).Clips;
         return clips.All(c => c.TrackIndex >= 0) &&
             clips.Select(c => c.TrackIndex).Distinct().Count() <= 8;
@@ -126,14 +128,14 @@ internal static class Vst3RealtimePreview
     // preview, not just VST3. No plug-in worker is started for these graphs.
     internal static async Task ProduceReferenceAsync(RenderSequence sequence, double origin,
         double end, BufferedWaveProvider pcm, TaskCompletionSource<bool> primed,
-        bool wholeLoop, CancellationToken token, bool warmup = true)
+        bool wholeLoop, CancellationToken token, bool warmup = true, StreamBusMeters? meters = null)
     {
         if (Vst3AudioPreparation.HasEffects(sequence))
             throw new InvalidOperationException("Unprepared VST3 graph cannot use dry reference playback.");
         var warmStart = warmup ? WarmStart(sequence, origin) : origin;
         var frames = Samples(end) - Samples(warmStart);
         var source = Build(sequence, warmStart, end, frames,
-            _ => (_, _, _) => throw new InvalidOperationException("Unexpected reference plugin."), token);
+            _ => (_, _, _) => throw new InvalidOperationException("Unexpected reference plugin."), token, meters);
         await PublishPcm(source, Samples(origin) - Samples(warmStart), Samples(end) - Samples(origin),
             pcm, primed, wholeLoop, 2.5, token);
     }
@@ -204,12 +206,14 @@ internal static class Vst3RealtimePreview
     private static long Samples(double time) => (long)Math.Round(time * Rate);
 
     private static IAsyncEnumerable<byte[]> Build(RenderSequence sequence, double origin,
-        double end, long frames, Func<string, SessionFactory> forStage, CancellationToken token)
+        double end, long frames, Func<string, SessionFactory> forStage, CancellationToken token,
+        StreamBusMeters? meters = null)
     {
         var master = sequence.MasterAudio ?? new MasterAudioSettings();
         var clock = sequence.AudioAutomationStart + origin;
         IAsyncEnumerable<byte[]> mixed;
-        if (!HasClipOrTrackEffects(sequence) && !CanStageReference(sequence))
+        var routed = AudioRoutingGraph.ActiveHere(sequence);
+        if (!routed && !HasClipOrTrackEffects(sequence) && !CanStageReference(sequence))
             mixed = Dry(sequence, origin, end, token);
         else
         {
@@ -245,12 +249,18 @@ internal static class Vst3RealtimePreview
                     track = Dry(Isolate(audible, group.ToArray(), index, new()), origin, end, token);
                 // Keep stateful strip filters alive across all dry decoder
                 // windows, whether or not this track has clip plug-ins.
-                var filters = AudioMixerFilterBuilder.TrackFilters(cleanStrip, clock);
+                var filters = routed
+                    ? AudioRoutingGraph.ChannelFilter(cleanStrip.Routing?.ChannelMapping ?? MixerChannelMapping.Stereo) + "," + AudioMixerFilterBuilder.TrackInserts(cleanStrip)
+                    : AudioMixerFilterBuilder.TrackFilters(cleanStrip, clock);
                 if (filters != "anull") track = Filter(track, filters, frames, token);
                 if (Active(strip.Vst3Effects))
                     track = Chain(track, Vst3EffectRules.Active(strip.Vst3Effects), clock, frames, forStage(Vst3LiveControls.TrackKey(index)), token);
                 tracks.Add((index, strip, track));
             }
+            if (routed)
+                mixed = RouteStreams(sequence, tracks, clock, frames, forStage, token, meters);
+            else
+            {
             // Use the same detector selection and exact FFmpeg sidechain
             // compressor as the shared render graph, after VST3 track chains.
             var audioStart = sequence.Tracks?.Count(t => t.Kind == TimelineTrackKind.Video) ?? 3;
@@ -269,6 +279,7 @@ internal static class Vst3RealtimePreview
             }
             else
                 mixed = Mix(tracks.Select(t => t.Source).ToArray(), frames, token);
+            }
             var masterFilters = AudioMixerFilterBuilder.MasterFilters(master).TrimEnd(',');
             if (masterFilters != "anull") mixed = Filter(mixed, masterFilters, frames, token);
         }

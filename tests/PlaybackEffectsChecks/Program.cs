@@ -106,7 +106,7 @@ Check("professional routing taps, buses, mapping and presets", () =>
     Expect(text.Contains("sidechaincompress") && text.Contains("routeDetector" + detector), "explicit detector missing");
     Expect(outputs.Contains("[routeBus1]") && outputs.Contains("[routeBus4]"), "submix not routed");
     Expect(RealtimeAudioMix.TryCreate(sequence) is null, "managed mixer ignored routing");
-    Expect(!Vst3RealtimePreview.CanStageReference(sequence), "legacy staged graph ignored routing");
+    Expect(Vst3RealtimePreview.CanStageReference(sequence), "routed reference staging rejected");
     project.AudioTracks[track] = project.AudioTracks[track] with { Routing = route with { PreFader = false } };
     project.MasterAudio = project.MasterAudio with { Buses = new MixerBusBank(
         Auxiliary: new MixerBusSettings(Mute: true)) };
@@ -187,7 +187,7 @@ Check("multiple sends and custom bus DAG with VST3 inserts", () =>
     project.MasterAudio = project.MasterAudio with { Buses = bank.Set(busId,
         new MixerBusSettings(Vst3Effects: new[] { plugin })) };
     seq = seq with { MasterAudio = project.MasterAudio };
-    Expect(Vst3AudioPreparation.HasEffects(seq) && !Vst3RealtimePreview.CanStream(seq), "bus insert silently omitted");
+    Expect(Vst3AudioPreparation.HasEffects(seq) && Vst3RealtimePreview.CanStream(seq), "eligible bus insert not streamed");
     var preset = MixerConfiguration.Capture(project);
     Expect(preset.Master.Buses!.Get(busId).Vst3Effects is null, "static preset leaked plug-in state");
     Expect(preset.Resolve(project).Master.Buses!.Get(busId).Vst3Effects!.Count == 1, "preset lost existing insert");
