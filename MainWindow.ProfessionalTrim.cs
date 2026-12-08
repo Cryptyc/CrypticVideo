@@ -279,19 +279,19 @@ public partial class MainWindow
             if (loopGeneration < 0)
             {
                 var limit = _vstAudioPrepareCancel is { IsCancellationRequested: false }
-                    ? TimeSpan.FromMinutes(2) : TimeSpan.FromSeconds(10);
+                    ? TimeSpan.FromMinutes(2) : TimeSpan.FromSeconds(40);
                 if (progressWatch.Elapsed > limit)
                     StopLoop("Loop stopped: playback did not start.");
                 return;
             }
             if (_gpuQualityStartSerial != loopStartSerial || loopGeneration != _activePlaybackGeneration)
             { StopLoop("Loop stopped: playback generation changed.", pause: false); return; }
-            if (project.PlayheadSeconds > lastProgress + 1e-7)
+            if (Math.Abs(project.PlayheadSeconds - lastProgress) > 1e-7)
             {
                 lastProgress = project.PlayheadSeconds;
                 progressWatch.Restart();
             }
-            else if (progressWatch.Elapsed > TimeSpan.FromSeconds(10))
+            else if (progressWatch.Elapsed > TimeSpan.FromSeconds(40))
                 StopLoop("Loop stopped: playback stopped advancing.");
         };
         void ToggleLoop()

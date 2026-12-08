@@ -2372,7 +2372,8 @@ public partial class MainWindow : Window
 
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
                 _project.PlayheadSeconds, _decodeMode, gpuFirst: _activeGpuFirstPlayback,
-                endAt: _professionalTrimPlaybackEnd, streamVst3: streamVst3);
+                endAt: _professionalTrimPlaybackEnd, streamVst3: streamVst3,
+                loop: _professionalTrimPlaybackEnd.HasValue);
             if (_professionalTrimPlaybackEnd.HasValue)
                 _professionalTrimLoopStarted?.Invoke(_activePlaybackGeneration, qualityStart);
             _activePlaybackRevision = graphRevision;

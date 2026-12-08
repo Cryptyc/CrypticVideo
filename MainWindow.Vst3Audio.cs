@@ -48,7 +48,7 @@ public partial class MainWindow
     /// by the content of the captured sequence.
     /// </summary>
     private bool CanStreamVst3Preview(RenderSequence sequence) =>
-        !_professionalTrimPlaybackEnd.HasValue && Vst3RealtimePreview.CanStream(sequence);
+        Vst3RealtimePreview.CanStream(sequence);
 
     private bool ResolveVst3PreviewAudio(ref RenderSequence sequence, bool streaming)
     {

@@ -59,7 +59,7 @@ internal static class Vst3RealtimePreview
 
     public static async Task ProduceAsync(RenderSequence sequence, double origin, double end,
         BufferedWaveProvider pcm, TaskCompletionSource<bool> primed, CancellationToken token,
-        SessionFactory? factory = null)
+        SessionFactory? factory = null, bool wholeLoop = false)
     {
         factory ??= async (chain, clock, ct) => await Vst3StreamSession.OpenAsync(chain, clock, ct);
         if (!CanStream(sequence)) throw new InvalidOperationException("Unsupported streaming VST3 graph.");
@@ -69,7 +69,7 @@ internal static class Vst3RealtimePreview
         await using var cursor = new Cursor(source, token);
         var output = new byte[Block * 4];
         var primeBytes = (int)(pcm.WaveFormat.AverageBytesPerSecond * .35);
-        var maxBytes = (int)(pcm.WaveFormat.AverageBytesPerSecond * 2.5);
+        var maxBytes = (int)(pcm.WaveFormat.AverageBytesPerSecond * (wholeLoop ? 3.5 : 2.5));
         for (long at = 0; at < frames;)
         {
             while (pcm.BufferedBytes > maxBytes) await Task.Delay(5, token);
@@ -85,7 +85,7 @@ internal static class Vst3RealtimePreview
             }
             pcm.AddSamples(output, 0, n * 4);
             at += n;
-            if (pcm.BufferedBytes >= primeBytes) primed.TrySetResult(true);
+            if (!wholeLoop && pcm.BufferedBytes >= primeBytes) primed.TrySetResult(true);
         }
         // Advance the iterator once more to check FFmpeg exit, worker flush,
         // exact output size and upstream cleanup before reporting success.

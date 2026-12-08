@@ -21,8 +21,14 @@ Diagnostics record startup, queue lead, underruns and clock-versus-wall offset;
 the latter is not a calibrated endpoint latency measurement.
 
 Clip and fade-lead delays use 48 kHz sample units instead of rounded
-milliseconds in the shared preview/export graph. Bounded trim playback retains
-the existing FFmpeg mix, and output-device start is serialized with Stop.
+milliseconds in the shared preview/export graph. Bounded trim playback uses
+an immutable, fully primed PCM loop of at most 3.2 seconds, including supported
+streaming VST3 effects. The sound device and sample clock stay open across
+repetitions; video deadlines advance by the exact PCM loop length. The video
+producer repeats bounded queues rather than keeping hundreds of BGRA frames
+resident. Edits restart the bounded loop; a discontinuity in the selected
+source at the cut is not automatically crossfaded. Output-device start is
+serialized with Stop.
 
 The output never intentionally drops queued samples: incomplete PCM frames
 are accumulated, and underruns stop playback instead of silently shifting
@@ -38,8 +44,7 @@ preview and exported audio, and monitor resource usage and WASAPI fallback.
 
 ## Outstanding PR 10 scope
 Spectral NR/EBU normalization parameter updates, arbitrary clip DSP and VST3
-live parameter updates, staged VST3 sidechain/nested processing, seamless
-transport loops, dynamic plug-in latency renegotiation and measured endpoint
+live parameter updates, staged VST3 sidechain/nested processing, dynamic plug-in latency renegotiation and measured endpoint
 latency remain outstanding.
 
 ## Persistent VST3 preview and delay compensation
@@ -56,8 +61,8 @@ No IPC, native plug-in work, or waits occur on the audio-device callback.
 
 Master-only chains run after the existing complete graph (including ducking).
 Flat clip/track chains support the default master limiter and normalization;
-cross-track ducking, nested clip/track graphs, nested VST3, bounded trim
-playback, and staged graphs above eight tracks or twelve clip chains still
+cross-track ducking, nested clip/track graphs, nested VST3,
+and staged graphs above eight tracks or twelve clip chains still
 use prepared stems. Playback seeks/restarts reset native state; parameter,
 preset, and topology edits restart the graph. A latency change during a block
 fails explicitly rather than corrupting A/V sync. No full-history seek

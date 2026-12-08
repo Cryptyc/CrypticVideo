@@ -9,7 +9,10 @@ namespace CrypticVideo.Services;
 /// produced the frame: 0 for the graph started by Play, then the number
 /// returned by each FfmpegTimelinePreviewPlayer.ReplaceVideoGraph call.</param>
 internal sealed record PreviewFrame(int Generation, byte[] Pixels, double TimelineTime,
-    int VideoGraph = 0);
+    int VideoGraph = 0)
+{
+    public long LoopIteration { get; init; }
+}
 
 /// <summary>
 /// FFmpeg preview frame pump with Windows D3D11VA decode and safe CPU fallback.

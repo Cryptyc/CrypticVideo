@@ -34,6 +34,20 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("bounded trim loop repeats PCM without gaps or resetting sample phase", () =>
+{
+    var pcm = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var source = new LoopPcmProvider(pcm);
+    var first = new byte[17];
+    var next = new byte[51];
+    source.Read(first, 0, first.Length);
+    source.Read(next, 2, 47);
+    var result = first.Concat(next.Skip(2).Take(47)).ToArray();
+    Expect(result.SequenceEqual(Enumerable.Range(0, 64).Select(i => pcm[i % pcm.Length])),
+        "loop lost samples at buffer boundary");
+    Expect(LoopPcmProvider.Frames(1.001, 2.002) == 48048, "fractional-frame loop length drift");
+});
+
 Check("VST3 streaming delay compensation: serial and parallel chains", () =>
 {
     var prefix = Vst3StreamingProtocol.PrefixLatencies(new long[] { 333, 700 });

@@ -91,7 +91,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
 
     public int Play(RenderSequence sequence, double start,
         PreviewDecodeMode mode, bool gpuFirst = false, double? endAt = null,
-        bool streamVst3 = false)
+        bool streamVst3 = false, bool loop = false)
     {
         Stop();
         // Keep all original clip geometry for source mapping, transitions
@@ -102,6 +102,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 throw new ArgumentOutOfRangeException(nameof(endAt));
             endAt = Math.Min(end, sequence.DurationSeconds);
         }
+        if (loop && (!endAt.HasValue || LoopPcmProvider.Frames(start, endAt.Value) <= 0 ||
+            endAt.Value - start > LoopPcmProvider.MaximumSeconds))
+            throw new ArgumentOutOfRangeException(nameof(loop), "Trim loop exceeds bounded PCM storage.");
         if (streamVst3 && !Vst3RealtimePreview.CanStream(sequence))
             throw new ArgumentException("Unsupported realtime VST3 graph.", nameof(sequence));
         var realtimeMix = endAt.HasValue || streamVst3 ? null : RealtimeAudioMix.TryCreate(sequence);
@@ -123,7 +126,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             try
             {
                 await PlayContinuouslyAsync(sequence, start, mode,
-                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3);
+                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3, loop);
             }
             finally
             {
