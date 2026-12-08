@@ -274,6 +274,7 @@ public partial class MainWindow
                     ? MiB(bytes) : "N/A"),
                 "GPU kernel execution time: " + sample.GpuKernelTime,
                 "GPU counters: " + sample.GpuCoverage,
+                "Native decoder pool: " + NativeGpuCompositor.DecoderPoolDiagnostics,
                 "",
                 "STAGE                           total    p50 ms   p95 ms   p99 ms",
                 "---------------------------------------------------------------"

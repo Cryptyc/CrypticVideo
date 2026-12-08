@@ -530,14 +530,15 @@ public:
         CloseRetired(retired);
         if(!stored) cv_gpu_close(handle);
     }
-    PoolStats Stats() noexcept {
-        std::lock_guard lock(_gate);
-        auto stats=_stats;
+    bool Stats(PoolStats& stats) noexcept {
+        std::unique_lock lock(_gate,std::try_to_lock);
+        if(!lock.owns_lock()) return false;
+        stats=_stats;
         for(const auto& entry:_entries) if(entry.handle) {
             ++stats.idle;
             stats.estimatedBytes+=entry.bytes;
         }
-        return stats;
+        return true;
     }
 };
 DecoderPool gDecoderPool;
@@ -1141,7 +1142,9 @@ public:
                     times[i],0,&pts,&bits);
                 if(decoded==1) {
                     ReleaseSources();
-                    dest.mutex->ReleaseSync(0);
+                    if(!_poolHealthy)
+                        throw std::runtime_error("D3D11VA source mutex release failed.");
+                    Check(dest.mutex->ReleaseSync(0),"Cannot release busy output slot");
                     outputOwned=false;
                     return 1;
                 }
@@ -1262,8 +1265,7 @@ __declspec(dllexport) void __cdecl cv_composite_trim_decoder_pool(int clear) noe
 }
 __declspec(dllexport) int __cdecl cv_composite_decoder_pool_stats(PoolStats* stats) noexcept {
     if(!stats) return -1;
-    *stats=gDecoderPool.Stats();
-    return 0;
+    return gDecoderPool.Stats(*stats)?0:1;
 }
 __declspec(dllexport) int __cdecl cv_composite_metrics(
     void* handle,FrameMetrics* metrics) noexcept {

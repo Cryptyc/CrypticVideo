@@ -68,3 +68,10 @@ source identity or dimensions, playing two simultaneous same-file layers,
 seeking to zero after checkout, simulating device loss, and leaving the
 editor paused for more than 12 seconds. Compare GPU pool counters and
 startup timings; no measured speedup is claimed yet.
+
+The native compositor smoke test now verifies reuse at identical dimensions,
+a mismatched-dimension miss, rewind pixel parity, exclusive active leases,
+and reset epoch invalidation. It explicitly reports a skip if the machine's
+file identity or budget policy prevents retaining the fixture. Renderer
+Diagnostics shows live idle sessions, estimated idle cost, and cumulative
+hits/misses/returns/evictions separately from millisecond stages.
