@@ -274,6 +274,7 @@ internal static class MaskMotionTracker
     {
         match=default;
         int bestX=0,bestY=0;
+        var predicted=false;
         for(var level=0;level<3;level++)
         {
             token.ThrowIfCancellationRequested();
@@ -286,8 +287,12 @@ internal static class MaskMotionTracker
             var originX=(int)Math.Round(x/scale);var originY=(int)Math.Round(y/scale);
             bool Inside(int px,int py)=>px>=radiusX && py>=radiusY &&
                 px<width-radiusX && py<height-radiusY;
-            if(!Inside(originX,originY))return false;
-            if(level==0)
+            if(!Inside(originX,originY))
+            {
+                if(level<2 && !predicted)continue;
+                return false;
+            }
+            if(!predicted)
             {
                 var min=255;var max=0;
                 for(var sy=-radiusY;sy<=radiusY;sy+=step)
@@ -296,7 +301,12 @@ internal static class MaskMotionTracker
                     var v=source[(originY+sy)*width+originX+sx];
                     min=Math.Min(min,v);max=Math.Max(max,v);
                 }
-                if(max-min<12)return false;
+                if(max-min<12)
+                {
+                    // Fine texture may disappear entirely at a coarse level.
+                    if(level<2)continue;
+                    return false;
+                }
             }
             int Difference(int px,int py)
             {
@@ -308,9 +318,9 @@ internal static class MaskMotionTracker
                         target[(py+sy)*width+px+sx]);
                 return sum;
             }
-            var predictedX=level==0?originX:bestX*2;
-            var predictedY=level==0?originY:bestY*2;
-            var search=level==0?12:3;
+            var predictedX=predicted?bestX*2:originX;
+            var predictedY=predicted?bestY*2:originY;
+            var search=predicted?3:12;
             var best=int.MaxValue;var bestDistance=int.MaxValue;
             for(var dy=-search;dy<=search;dy++)
             for(var dx=-search;dx<=search;dx++)
@@ -321,7 +331,12 @@ internal static class MaskMotionTracker
                 best=cost;bestDistance=distance;bestX=nx;bestY=ny;
             }
             var samples=(2*radiusX/step+1)*(2*radiusY/step+1);
-            if(best==int.MaxValue || best/(double)samples>43)return false;
+            if(best==int.MaxValue || best/(double)samples>43)
+            {
+                if(level<2 && !predicted)continue;
+                return false;
+            }
+            predicted=true;
             if(level==2)
             {
                 match=(x+bestX-originX+SubPixel(Difference(bestX-1,bestY),best,Difference(bestX+1,bestY)),

@@ -79,7 +79,7 @@ public partial class MainWindow
                 Width = width, Height = height
             };
             if (mask.Track is { Count: > ClipMask.MaxTrackingPoints })
-                mask = mask with { Track = MaskMotionTracker.Simplify(mask.Track, 200) };
+                mask = mask with { Track = MaskMotionTracker.Simplify(mask.Track, ClipMask.MaxTrackingPoints) };
             clip.Masks[index] = mask;
             MarkDirty();
             _stillCache.Clear();
@@ -213,18 +213,25 @@ public partial class MainWindow
         PausePlayback();
         var sourceIn = clip.SourceIn;
         var duration = clip.Duration;
-        var start = ClipRelativeTime(clip);
+        var rate = _project.SequenceSettings.FrameRate;
+        var window = MaskMotionTracker.Window(duration,ClipRelativeTime(clip),backwards,rate,mask.TrackingSampling);
+        if(window.Count<2)
+        {
+            SetStatus("Move the playhead further inside the clip.");
+            return;
+        }
+        var start = window.TimeAt(backwards?window.Count-1:0);
         using var cancellation = new CancellationTokenSource();
         _maskTrackingCancellation = cancellation;
         UpdateInspector();
         SetStatus($"Tracking {mask.Name} {(backwards ? "backward" : "forward")} from " +
-            $"{start:0.00}s (up to 20 seconds)…");
+            $"{start:0.00}s ({window.Count} samples, {window.TimeAt(window.Count-1)-window.Start:0.0}s maximum)…");
         try
         {
             if (mask.Shape == ClipMaskShape.Polygon && mask.TrackingMode != MaskTrackingMode.Translation)
             {
                 var keys = await MaskMotionTracker.TrackContourAsync(asset.FilePath,
-                    sourceIn,duration,start,mask,backwards,cancellation.Token,rasterAspect,_project.SequenceSettings.FrameRate);
+                    sourceIn,duration,start,mask,backwards,cancellation.Token,rasterAspect,rate);
                 var contourIndex = clip.Masks.FindIndex(m => m.Id == mask.Id);
                 if (cancellation.IsCancellationRequested || !request.Current(_project) ||
                     contourIndex < 0 ||
@@ -265,7 +272,7 @@ public partial class MainWindow
                 };
             }
             var rawPoints = await MaskMotionTracker.TrackAsync(asset.FilePath,
-                sourceIn, duration, start, trackingMask, backwards, cancellation.Token,_project.SequenceSettings.FrameRate);
+                sourceIn, duration, start, trackingMask, backwards, cancellation.Token,rate);
             var points = rawPoints.Select(p => new MaskTrackPoint(p.Time,
                 Math.Clamp(p.X + deltaX, 0, 1),
                 Math.Clamp(p.Y + deltaY, 0, 1))).ToArray();

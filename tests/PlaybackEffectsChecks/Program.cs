@@ -260,6 +260,28 @@ Check("perspective trimming preserves exact animated inverse coefficients", () =
         "exact crop boundary not serialized");
 });
 
+Check("pre-v24 polygon feather migration and saved compatibility choices", () =>
+{
+    var legacy=ClipMask.CreatePolygon("legacy");
+    var advanced=ClipMask.CreatePolygon("advanced").EditVertexAt(0,0,v=>v with { OutX=.1 });
+    var entry=new ClipEntry { Masks=new List<ClipMask>{legacy,advanced,new ClipMask("rectangle")} };
+    var project=new ProjectFile { Version=23,Sequences=new List<SequenceEntry>{
+        new SequenceEntry { Clips=new List<ClipEntry>{entry} } } };
+    ProjectFileService.MigrateLegacyMaskFeather(project);
+    Expect(entry.Masks[0].FeatherMode==MaskFeatherMode.LegacyBox &&
+        entry.Masks[1].FeatherMode==MaskFeatherMode.Smooth &&
+        entry.Masks[2].FeatherMode==MaskFeatherMode.Smooth,"legacy migration altered advanced or primitive masks");
+    entry.Masks[0]=entry.Masks[0] with { FeatherMode=MaskFeatherMode.Smooth,MotionBlurSamples=7,
+        TrackingSampling=MaskTrackingSampling.Fast };
+    project.Version=ProjectFileService.CurrentVersion;
+    ProjectFileService.MigrateLegacyMaskFeather(project);
+    var saved=System.Text.Json.JsonSerializer.Deserialize<ClipMask>(
+        System.Text.Json.JsonSerializer.Serialize(entry.Masks[0]));
+    Expect(saved is not null && saved.FeatherMode==MaskFeatherMode.Smooth &&
+        saved.MotionBlurSamples==7 && saved.TrackingSampling==MaskTrackingSampling.Fast,
+        "saved mask quality settings lost");
+});
+
 Check("tracking uses exact frame lattice and bounded multiresolution matching", () =>
 {
     var rate=SequenceFrameRate.Fps29_97;
@@ -271,27 +293,17 @@ Check("tracking uses exact frame lattice and bounded multiresolution matching", 
     var fast=MaskMotionTracker.Window(60,10,false,rate,MaskTrackingSampling.Fast);
     Expect(fast.Stride==4 && fast.Count<forward.Count,"fast mode must sample fewer frames");
     var w=MaskMotionTracker.FrameWidth;var h=MaskMotionTracker.FrameHeight;
-    // Deterministic textured patch translated farther than the old fine search.
-    var random=new Random(12345);
-    var source=new byte[w*h];random.NextBytes(source);
-    for(var y=0;y<h;y++)
-        for(var x=0;x<w;x++)
-            source[y*w+x]=(byte)((source[y*w+x]/4)+((x/8+y/8)%2)*140);
+    // Unique deterministic texture translated beyond the old fine search.
     var shifted=new byte[w*h];
-    for(var y=0;y<h-20;y++)
-        for(var x=0;x<w-32;x++)shifted[(y+20)*w+x+32]=source[y*w+x];
-    var a=new MaskMotionTracker.FramePyramid(source);
-    var b=new MaskMotionTracker.FramePyramid(shifted);
-    // Use a unique, low-frequency texture instead of the repeating grid.
     var texture=new byte[w*h];
     for(var y=0;y<h;y++)
         for(var x=0;x<w;x++)
             texture[y*w+x]=(byte)(120+45*Math.Sin(x*.057+y*.025)+
                 35*Math.Cos(y*.083-x*.039)+25*Math.Sin(x*.14-y*.11));
-    Array.Clear(shifted);
     for(var y=0;y<h-20;y++)
         for(var x=0;x<w-32;x++)shifted[(y+20)*w+x+32]=texture[y*w+x];
-    a=new MaskMotionTracker.FramePyramid(texture);b=new MaskMotionTracker.FramePyramid(shifted);
+    var a=new MaskMotionTracker.FramePyramid(texture);
+    var b=new MaskMotionTracker.FramePyramid(shifted);
     Expect(MaskMotionTracker.TryMatch(a,b,w/2,h/2,CancellationToken.None,out var match),
         "coarse-to-fine match failed");
     Expect(Math.Abs(match.X-w/2-32)<1 && Math.Abs(match.Y-h/2-20)<1,
