@@ -167,7 +167,7 @@ internal static class ProjectSaveFingerprint
                 s.MasterAudio,s.Clips,s.MulticamGroups,s.ReviewComments,s.ReviewVersions,
                 s.ReviewSignoffs,s.PrerenderRegions
             })
-        });
+        },CompactProjectMaskConverter.DocumentOptions);
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
     }
 }

@@ -16,6 +16,8 @@ internal sealed class CompactProjectMaskConverter : JsonConverter<ClipMask>
         PropertyNameCaseInsensitive=true,
         Converters={new VertexConverter()}
     };
+    internal static readonly JsonSerializerOptions DocumentOptions=new()
+    {PropertyNameCaseInsensitive=true,Converters={new CompactProjectMaskConverter()}};
     internal static byte[] Encode(ClipMask mask)=>JsonSerializer.SerializeToUtf8Bytes(mask,Compact);
     public override ClipMask? Read(ref Utf8JsonReader reader,Type type,JsonSerializerOptions options)=>
         JsonSerializer.Deserialize<ClipMask>(ref reader,Compact);

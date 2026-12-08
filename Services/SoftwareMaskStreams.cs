@@ -24,6 +24,7 @@ internal sealed class SoftwareMaskStreams : IDisposable
     private readonly CancellationTokenSource _stop;
     private readonly CancellationToken _token;
     private readonly List<TcpListener> _listeners=new();
+    private readonly List<Task> _workers=new();
     private string? _script;
     private Process? _process;
     private Exception? _failure;
@@ -96,7 +97,7 @@ internal sealed class SoftwareMaskStreams : IDisposable
         var listener=new TcpListener(IPAddress.Loopback,0);
         listener.Start(8);_listeners.Add(listener);
         var port=((IPEndPoint)listener.LocalEndpoint).Port;
-        _=Task.Run(()=>AcceptAsync(listener,request));
+        _workers.Add(Task.Run(()=>AcceptAsync(listener,request)));
         // The movie filename is single-quoted by the graph builder;
         // option separators must still be escaped at filter-option level.
         return "tcp\\://127.0.0.1\\:"+port.ToString(CultureInfo.InvariantCulture);
@@ -104,11 +105,22 @@ internal sealed class SoftwareMaskStreams : IDisposable
 
     internal void Attach(Process process)
     {
-        Volatile.Write(ref _process,process);
-        process.Exited+=(_,_)=>Dispose();
-        process.EnableRaisingEvents=true;
-        if(Volatile.Read(ref _failure) is not null)ChildProcess.Kill(process);
-        if(process.HasExited)Dispose();
+        if(process.HasExited){Dispose();return;}
+        // Own a separate observer handle: streaming preview callers may
+        // dispose their Process wrapper immediately after requesting Kill.
+        Process observer;
+        try{observer=Process.GetProcessById(process.Id);}
+        catch(ArgumentException){Dispose();return;}
+        if(Volatile.Read(ref _disposed)!=0){observer.Dispose();ChildProcess.Kill(process);return;}
+        Volatile.Write(ref _process,observer);
+        try
+        {
+            observer.Exited+=(_,_)=>Dispose();
+            observer.EnableRaisingEvents=true;
+            if(Volatile.Read(ref _failure) is not null)ChildProcess.Kill(observer);
+            if(observer.HasExited)Dispose();
+        }
+        catch(InvalidOperationException) when(Volatile.Read(ref _disposed)!=0) {}
     }
 
     private async Task AcceptAsync(TcpListener listener,MaskRasterRequest request)
@@ -160,7 +172,8 @@ internal sealed class SoftwareMaskStreams : IDisposable
                 const int rowsPerChunk=8;
                 var chunk=new byte[rowBytes*rowsPerChunk];
                 var frameHeader=Encoding.ASCII.GetBytes("FRAME\n");
-                for(long frame=0;frame<request.Frames;frame++)
+                var frames=request.Frames;
+                for(long frame=0;frame<frames;frame++)
                 {
                     _token.ThrowIfCancellationRequested();
                     await stream.WriteAsync(frameHeader,_token).ConfigureAwait(false);
@@ -206,9 +219,9 @@ internal sealed class SoftwareMaskStreams : IDisposable
         foreach(var listener in _listeners)listener.Stop();
         if(_script is not null)
             try{File.Delete(_script);}catch(IOException){}catch(UnauthorizedAccessException){}
-        // The token remains usable by workers unwinding socket cancellation.
-        // Do not dispose the CTS until all accepting/serving tasks have
-        // unwound; token registrations can still be in flight. It has no
-        // wait handle and is collectible with the completed batch.
+        Interlocked.Exchange(ref _process,null)?.Dispose();
+        // Do not dispose the linked source until all registrations unwind.
+        _=Task.WhenAll(_workers.ToArray()).ContinueWith(_=>_stop.Dispose(),
+            CancellationToken.None,TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
     }
 }

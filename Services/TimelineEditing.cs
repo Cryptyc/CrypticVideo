@@ -469,7 +469,7 @@ internal sealed record TimelineClipState(
             CaptionWordsJson) ?? Array.Empty<CaptionWordTiming>());
         clip.Keyframes.AddRange(JsonSerializer.Deserialize<ClipKeyframe[]>(KeyframesJson) ??
             Array.Empty<ClipKeyframe>());
-        clip.Masks.AddRange(JsonSerializer.Deserialize<ClipMask[]>(MasksJson) ??
+        clip.Masks.AddRange(JsonSerializer.Deserialize<ClipMask[]>(MasksJson,CompactProjectMaskConverter.DocumentOptions) ??
             Array.Empty<ClipMask>());
         clip.EffectStack.AddRange(JsonSerializer.Deserialize<StackEffect[]>(EffectStackJson) ??
             Array.Empty<StackEffect>());
