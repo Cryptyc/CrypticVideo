@@ -15,7 +15,7 @@ internal static class ClipMaskFilterBuilder
 
     public static string Video(IEnumerable<ClipMask>? masks, double localStart = 0, int bitDepth = 8)
     {
-        var active = (masks ?? Array.Empty<ClipMask>()).Where(m => m.Enabled).ToArray();
+        var active = (masks ?? Array.Empty<ClipMask>()).Where(m => m.Enabled && m.Application != MaskApplication.CornerPin).ToArray();
         if (active.Length == 0) return "";
         if (active.Length > ClipMask.MaxPerClip || active.Any(m => !ClipMask.IsValid(m, double.MaxValue)))
             throw new ArgumentException("Invalid clip mask.");

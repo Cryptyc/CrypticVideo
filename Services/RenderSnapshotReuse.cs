@@ -136,7 +136,8 @@ internal static class RenderSnapshotReuse
                 Masks: fx.Masks?.Where(m => m.Application == MaskApplication.Clip).ToArray()),
             RenderStage.VideoTransform or RenderStage.VideoComposite =>
                 new ClipEffects(RotationDegrees: fx.RotationDegrees, Zoom: fx.Zoom,
-                    PositionX: fx.PositionX, PositionY: fx.PositionY, Opacity: fx.Opacity),
+                    PositionX: fx.PositionX, PositionY: fx.PositionY, Opacity: fx.Opacity,
+                     Masks: fx.Masks?.Where(m=>m.Application==MaskApplication.CornerPin).ToArray()),
             RenderStage.AudioEffects => new ClipEffects(VolumeDb: fx.VolumeDb,
                 EffectStack: fx.EffectStack?.Where(e => StackEffectRules.IsAudio(e.Kind)).ToArray(),
                 DialogueCleanup: fx.DialogueCleanup),

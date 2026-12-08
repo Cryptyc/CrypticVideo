@@ -643,6 +643,8 @@ internal static class TimelineRenderService
             output.Append(ClipMaskFilterBuilder.Video(clip.Effects.Masks?.Where(mask =>
                 mask.Application == MaskApplication.Clip), clip.MaskLocalStart,
                 VideoColourManagement.Hdr(working) ? 10 : 8));
+            output.Append(CornerPinFilter.Video(clip.Effects.Masks,clip.MaskLocalStart,
+                VideoColourManagement.Hdr(working) ? 10 : 8));
 
             if (Math.Abs(clip.Effects.RotationDegrees) > .0001 ||
                 ClipEffectFilterBuilder.Animated(frames, ClipKeyframeProperty.Rotation))

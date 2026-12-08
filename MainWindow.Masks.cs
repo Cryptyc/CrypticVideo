@@ -38,7 +38,8 @@ public partial class MainWindow
         var mask = SelectedMask(clip);
         _maskOverlay.Show(mask, ClipRelativeTime(clip),
             !_project.LockedTracks[clip.TrackIndex] &&
-            _maskTrackingCancellation is null && mask is not null);
+            _maskTrackingCancellation is null && mask is not null &&
+            mask.Application != MaskApplication.CornerPin);
         // Transform mode and key-colour sampling own the viewer pointer.
         _maskOverlay.IsHitTestVisible =
             _maskOverlay.Editable && !_viewerTransformEnabled &&
@@ -125,7 +126,7 @@ public partial class MainWindow
     {
         var clip = SelectedClip();
         var mask = SelectedMask(clip);
-        if (clip is null || mask is null || clip.IsAudio ||
+        if (clip is null || mask is null || mask.Application==MaskApplication.CornerPin || clip.IsAudio ||
             _project.LockedTracks[clip.TrackIndex] ||
             _maskTrackingCancellation is not null) return;
         var asset = _project.Media.FirstOrDefault(a => a.Id == clip.MediaId);

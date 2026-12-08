@@ -178,6 +178,7 @@ internal sealed class GpuCompositePlan
             var masks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
                 Array.Empty<ClipMask>();
             if (masks.Length > ClipMask.MaxPerClip || masks.Any(m =>
+                m.Application == MaskApplication.CornerPin ||
                 !ClipMask.IsValid(m, clip.Duration + clip.MaskLocalStart) ||
                 m.OutlineVertexCount > GpuLayerConstants.MaskVertexBudget))
                 throw new NotSupportedException(

@@ -6,7 +6,7 @@ namespace CrypticVideo.Models;
 public enum ClipMaskShape { Rectangle, Ellipse, Polygon }
 
 /// <summary>Mask the clip alpha, or blend its filtered image over the original.</summary>
-public enum MaskApplication { Clip, Effects }
+public enum MaskApplication { Clip, Effects, CornerPin }
 
 /// <summary>Ordered coverage operations within each mask application.</summary>
 public enum MaskCombineMode { Add, Subtract, Intersect }
@@ -391,6 +391,12 @@ public sealed record ClipMask(
         }
         else if ((mask.PolygonVertices?.Count ?? 0) != 0 ||
                  (mask.PolygonKeys?.Count ?? 0) != 0) return false;
+        if (mask.Application == MaskApplication.CornerPin &&
+            (mask.Shape != ClipMaskShape.Polygon || mask.Inverted ||
+             mask.TrackingMode != MaskTrackingMode.Translation ||
+             mask.Track is { Count: > 0 } || mask.MotionBlurSeconds != 0 ||
+             !IsPinQuad(mask.PolygonVertices!) ||
+             (mask.PolygonKeys?.Any(k=>!IsPinQuad(k.Vertices)) ?? false))) return false;
         var last = -1.0;
         foreach (var point in mask.Track ?? Array.Empty<MaskTrackPoint>())
         {
@@ -398,6 +404,18 @@ public sealed record ClipMask(
                 point.Time <= last || !Between(point.X, 0, 1) ||
                 !Between(point.Y, 0, 1)) return false;
             last = point.Time;
+        }
+        return true;
+    }
+
+    public static bool IsPinQuad(IReadOnlyList<MaskVertex> points)
+    {
+        if (points.Count!=4 || points.Any(v=>v.HasHandles || v.EdgeFeather.HasValue ||
+            !double.IsFinite(v.X+v.Y) || v.X<0 || v.X>1 || v.Y<0 || v.Y>1)) return false;
+        for(var i=0;i<4;i++)
+        {
+            var a=points[i];var b=points[(i+1)%4];var c=points[(i+2)%4];
+            if((b.X-a.X)*(c.Y-b.Y)-(b.Y-a.Y)*(c.X-b.X)<=.0001) return false;
         }
         return true;
     }

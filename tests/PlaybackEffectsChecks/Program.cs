@@ -154,6 +154,22 @@ Check("mask temporal shutter samples preserve static coverage and animate motion
     Expect(!ClipMask.IsValid(mask with { MotionBlurSeconds=.2 },1),"invalid shutter accepted");
 });
 
+Check("perspective corner pin is baked, validated and rendered with transparent outside", () =>
+{
+    var quad=new[]{new MaskVertex(.2,.2),new MaskVertex(.8,.25),
+        new MaskVertex(.7,.8),new MaskVertex(.25,.75)};
+    var map=CornerPinFilter.Inverse(quad);
+    Near(map.Map(quad[0].X,quad[0].Y).X,0,"top left x");
+    Near(map.Map(quad[2].X,quad[2].Y).Y,1,"bottom right y");
+    var src=ClipMask.CreatePolygon("quad") with { PolygonVertices=quad,
+        PolygonKeys=new[]{new MaskPolygonKey(0,quad),new MaskPolygonKey(2,quad)} };
+    var pin=CornerPinFilter.Bake(src,1,2,0,4);
+    Expect(ClipMask.IsValid(pin,4) && pin.PolygonKeys![0].Time==1,"pin local timing");
+    Expect(ClipMaskFilterBuilder.Video(new[]{pin})=="","pin is not an alpha mask");
+    Expect(CornerPinFilter.Video(new[]{pin}).Contains("alpha(ld(1)"),"inverse alpha sample missing");
+    Expect(!ClipMask.IsPinQuad(quad.Reverse().ToArray()),"reversed corner pin accepted");
+});
+
 Check("professional routing taps, buses, mapping and presets", () =>
 {
     var project = new EditorProject();

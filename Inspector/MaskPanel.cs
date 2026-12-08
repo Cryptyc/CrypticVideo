@@ -48,9 +48,11 @@ internal sealed class MaskPanel : UserControl
         ellipse.Click += (_, _) => AddMask(ClipMaskShape.Ellipse);
         var polygon = new Button { Content = "+ Roto Polygon" };
         polygon.Click += (_, _) => AddMask(ClipMaskShape.Polygon);
+        var quad = new Button { Content = "+ Planar quad" };
+        quad.Click += (_,_) => AddMask(ClipMaskShape.Polygon,quad:true);
         var remove = new Button { Content = "Remove" };
         remove.Click += (_, _) => Mutate(_ => null);
-        foreach (var control in new[] { rectangle, ellipse, polygon, remove })
+        foreach (var control in new[] { rectangle, ellipse, polygon, quad, remove })
         {
             control.Margin = new Thickness(0, 0, 5, 5);
             addRow.Children.Add(control);
@@ -113,6 +115,9 @@ internal sealed class MaskPanel : UserControl
         attach.Children.Add(follow);
         attach.Children.Add(pin);
         root.Children.Add(attach);
+        var corner = new Button { Content="Corner pin to tracked quad" };
+        corner.Click += (_,_) => AttachCornerPin();
+        root.Children.Add(corner);
         root.Children.Add(new TextBlock
         {
             Text = "Choose an overlapping clip on a higher video track. Follow movement " +
@@ -172,7 +177,7 @@ internal sealed class MaskPanel : UserControl
             {
                 AddSettings(clip, chosen, editable);
             }
-            var canTrack = chosen is not null && editable &&
+            var canTrack = chosen is not null && chosen.Application != MaskApplication.CornerPin && editable &&
                 clip.Title is null && string.IsNullOrEmpty(clip.SourceSequenceId) &&
                 project.Media.Any(a => a.Id == clip.MediaId && !a.IsStillImage && a.HasVideo);
             SyncTargets(clip, chosen, editable);
@@ -186,6 +191,14 @@ internal sealed class MaskPanel : UserControl
 
     private void AddSettings(TimelineClip clip, ClipMask chosen, bool editable)
     {
+        if(chosen.Application==MaskApplication.CornerPin)
+        {
+            var enable=new CheckBox { Content="Enable corner pin",IsChecked=chosen.Enabled,IsEnabled=editable };
+            enable.IsCheckedChanged += (_,_) => Mutate(m=>m with { Enabled=enable.IsChecked==true });
+            _settings.Children.Add(enable);
+            _settings.Children.Add(new TextBlock { Text="Baked projective attachment. Remove or disable to restore the unwarped overlay.",TextWrapping=TextWrapping.Wrap });
+            return;
+        }
         var id = chosen.Id;
         var time = ClipTime(clip);
         var centre = chosen.CenterAt(time);
@@ -444,7 +457,8 @@ internal sealed class MaskPanel : UserControl
     private void SyncTargets(TimelineClip clip, ClipMask? chosen, bool editable)
     {
         var project = _host.Project;
-        var targets = clip.Masks.Count > 0 && chosen?.Track is { Count: > 0 }
+        var targets = chosen is not null && chosen.Application!=MaskApplication.CornerPin &&
+            (chosen.Track is { Count: > 0 } || chosen.PolygonKeys is { Count: > 1 })
             ? project.Clips.Where(target => !target.IsAudio && target.Id != clip.Id &&
                 target.TrackIndex < clip.TrackIndex &&
                 target.Start < clip.Start + clip.Duration &&
@@ -482,7 +496,7 @@ internal sealed class MaskPanel : UserControl
         _settings.Children.Add(slider);
     }
 
-    private void AddMask(ClipMaskShape shape)
+    private void AddMask(ClipMaskShape shape, bool quad=false)
     {
         var clip = _host.SelectedClip;
         if (clip is null || clip.IsAudio || _host.IsTrackingMask || _host.Project.LockedTracks[clip.TrackIndex] ||
@@ -491,6 +505,9 @@ internal sealed class MaskPanel : UserControl
             ClipMask.CreatePolygon($"Roto {clip.Masks.Count + 1}") :
             new ClipMask(Guid.NewGuid().ToString("N"), shape,
                 $"{shape} {clip.Masks.Count + 1}");
+        if(quad) mask=mask with { Name="Planar quad", TrackingMode=MaskTrackingMode.PlanarPerspective,
+            PolygonVertices=new[] { new MaskVertex(.25,.25),new MaskVertex(.75,.25),
+                new MaskVertex(.75,.75),new MaskVertex(.25,.75) } };
         Selection.Vertex = 0;
         _host.BeginEdit();
         clip.Masks.Add(mask);
@@ -565,6 +582,38 @@ internal sealed class MaskPanel : UserControl
     /// standard position keyframes. This reuses the existing preview/export
     /// animation and survives project save, trim, copy and undo.
     /// </summary>
+    private void AttachCornerPin()
+    {
+        var project=_host.Project;
+        var source=_host.SelectedClip;
+        var mask=Selection.MaskOf(source);
+        var target=project.Clips.FirstOrDefault(c=>c.Id==Selection.MotionTargetId);
+        if (_host.IsTrackingMask || source is null || mask is null || target is null ||
+            target.IsAudio || target.IsAdjustmentLayer || target.TrackIndex>=source.TrackIndex ||
+            project.LockedTracks[target.TrackIndex] || project.LockedTracks[source.TrackIndex]) return;
+        try
+        {
+            if(target.Masks.Count(m=>m.Application!=MaskApplication.CornerPin)>=ClipMask.MaxPerClip)
+                throw new InvalidOperationException("The overlay has no free mask slot.");
+            // The pin is defined on the full canvas. Do not silently overwrite
+            // existing affine animation or fit settings on the target.
+            if(target.Fit!=CanvasFit.Stretch || Math.Abs(target.Zoom-1)>1e-6 ||
+                Math.Abs(target.RotationDegrees)>1e-6 || Math.Abs(target.PositionX)>1e-6 ||
+                Math.Abs(target.PositionY)>1e-6 || target.Keyframes.Any(k=>k.Property is
+                    ClipKeyframeProperty.Zoom or ClipKeyframeProperty.Rotation or
+                    ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY))
+                throw new InvalidOperationException("Set the overlay to Stretch fit and neutral position/zoom/rotation before corner pinning.");
+            var pin=CornerPinFilter.Bake(mask,source.Start,source.Duration,target.Start,target.Duration);
+            _host.BeginEdit();
+            target.Masks.RemoveAll(m=>m.Application==MaskApplication.CornerPin);
+            target.Masks.Add(pin);
+            _host.CommitEdit();
+            _host.ClipChanged(target);
+            _host.SetStatus($"Corner-pinned {target.Name} using {pin.PolygonKeys!.Count} keys. Ctrl+Z to undo.");
+        }
+        catch(InvalidOperationException ex) { _host.SetStatus(ex.Message); }
+    }
+
     private void AttachMotion(bool pinToSubject)
     {
         var project = _host.Project;

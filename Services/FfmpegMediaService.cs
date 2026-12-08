@@ -376,6 +376,7 @@ internal static class FfmpegMediaService
             var preset = ClipEffectFilterBuilder.Preset(current.EffectPreset);
             var maskFilter = ClipMaskFilterBuilder.Video(current.Masks?.Where(mask =>
                 mask.Application == MaskApplication.Clip), animation?.LocalStart ?? 0);
+            var cornerPin = CornerPinFilter.Video(current.Masks,animation?.LocalStart ?? 0);
             var effectsMasks = current.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
             var effectMaskFilter = ClipMaskFilterBuilder.Video(effectsMasks,
@@ -422,7 +423,7 @@ internal static class FfmpegMediaService
                     "overlay=x=0:y=0:shortest=1:format=auto[directmerged];[directmerged]null"
                 : "";
             var graph =
-                $"[0:v]{normalise},setsar=1,format=rgba{sourceFilters}{maskInput}{preset}{colourFilters}{stackFilters}{maskMerge}{maskFilter}{rotation}{scaling}{opacity}{fades}[fg];" +
+                $"[0:v]{normalise},setsar=1,format=rgba{sourceFilters}{maskInput}{preset}{colourFilters}{stackFilters}{maskMerge}{maskFilter}{cornerPin}{rotation}{scaling}{opacity}{fades}[fg];" +
                 $"color=c=black:s={PreviewWidth}x{PreviewHeight}:r={PreviewFps}[bg];" +
                 $"[bg][fg]overlay=x=(W-w)/2+({x}):y=(H-h)/2+({y}):eval=frame:shortest=1,format=bgra[v]";
             info.ArgumentList.Add("-filter_complex");
