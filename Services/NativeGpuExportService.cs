@@ -113,6 +113,21 @@ internal static class NativeGpuExportService
                     (clip.Duration - clip.VideoFadeOut)) + clip.VideoFadeOut / 2);
             foreach (var key in clip.Keyframes.Where(k => k.Property != ClipKeyframeProperty.VolumeDb))
                 Around(clip.Start + key.Time);
+            // A projective edit can occur far from ordinary affine keys.
+            // Check each authored correction and representative baked poses.
+            foreach(var pin in clip.Effects.Masks??Array.Empty<ClipMask>())
+            {
+                if(!pin.Enabled || pin.Application!=MaskApplication.CornerPin ||
+                    pin.PolygonKeys is not {Count:>0} keys)continue;
+                var visible=keys.Where(k=>k.Time>=clip.MaskLocalStart &&
+                    k.Time<=clip.MaskLocalStart+clip.Duration).ToArray();
+                foreach(var key in visible.Where(k=>!k.Generated))
+                    Around(clip.Start+key.Time-clip.MaskLocalStart);
+                var baked=visible.Where(k=>k.Generated).ToArray();
+                if(baked.Length>0)
+                    foreach(var index in new[]{0,baked.Length/2,baked.Length-1}.Distinct())
+                        Around(clip.Start+baked[index].Time-clip.MaskLocalStart);
+            }
         }
         if (samples.Count > MaximumParitySamples)
             throw new NotSupportedException("Native export cannot cover all edit boundaries within its bounded parity budget.");

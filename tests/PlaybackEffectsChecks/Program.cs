@@ -332,6 +332,41 @@ Check("perspective corner pin is baked, validated and rendered with transparent 
     Expect(!ClipMask.IsPinQuad(quad.Reverse().ToArray()),"reversed corner pin accepted");
 });
 
+Check("interactive pin edits retain valid exact coefficients and manual key boundaries", () =>
+{
+    var identity=CornerPinFilter.Create();
+    var pin=CornerPinFilter.EditCorner(identity,1,0,.2,.15,3);
+    Expect(ClipMask.IsValid(pin,3) && pin.PolygonKeys!.Count==2 &&
+        pin.PolygonKeys[0].Generated && !pin.PolygonKeys[1].Generated,"manual edit did not preserve baseline");
+    var map=CornerPinFilter.MapAt(pin,1);
+    Near(map.Map(.2,.15).X,0,"edited corner x");
+    Near(map.Map(.2,.15).Y,0,"edited corner y");
+    var held=CornerPinFilter.SetKey(pin,1.5,3);
+    Expect(held.PolygonKeys!.Count==3,"set pin key failed");
+    var reset=CornerPinFilter.ResetPose(held,2,3);
+    Near(CornerPinFilter.MapAt(reset,2).A,1,"reset pose inverse");
+    var removed=CornerPinFilter.RemoveKey(reset,1.5,3);
+    Expect(removed.PolygonKeys!.Count==3 && ClipMask.IsValid(removed,3),"remove pin key invalid");
+    var invalid=false;
+    try{CornerPinFilter.EditCorner(pin,1,0,.99,.99,3);}
+    catch(InvalidOperationException){invalid=true;}
+    Expect(invalid,"crossing corner edit accepted");
+    var bad=pin with {PolygonKeys=pin.PolygonKeys!.Select(k=>k with {
+        PinTransform=new MaskPinTransform(1,0,0,0,1,0,0,0)}).ToArray()};
+    Expect(!ClipMask.IsValid(bad,3),"mismatched stored coefficients admitted");
+    var opposite=identity with {PolygonKeys=new[]{
+        new MaskPolygonKey(0,identity.PolygonVertices!),
+        new MaskPolygonKey(1,new[]{new MaskVertex(1,1),new MaskVertex(0,1),
+            new MaskVertex(0,0),new MaskVertex(1,0)})}};
+    Expect(!ClipMask.IsValid(opposite,3),"interpolated singular transform admitted despite valid endpoints");
+    var trimmed=removed.Crop(.37,2.25);
+    Expect(ClipMask.IsValid(trimmed,1.88),"trimmed edited pin invalid");
+    var expected=CornerPinFilter.MapAt(removed,.9);
+    var actual=CornerPinFilter.MapAt(trimmed,.53);
+    Near(actual.A,expected.A,"trim pin inverse");
+    Near(actual.H,expected.H,"trim pin projective coefficient");
+});
+
 Check("software mask raster planning preserves static and animated lifetimes", () =>
 {
     var still=ClipMask.CreatePolygon("still");

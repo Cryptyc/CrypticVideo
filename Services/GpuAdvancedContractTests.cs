@@ -181,6 +181,35 @@ internal static class GpuAdvancedContractTests
             bank.MaskBank[520].X==0 && bank.MaskBank[3121].X==1 &&
             bank.MaskBank[3125].X>bank.MaskBank[5].X,
             "Native ordered mask bank, curved contour and variable feather.");
+        var pinPath=Path.Combine(Path.GetTempPath(),"cv-pin-"+Guid.NewGuid().ToString("N")+".png");
+        try
+        {
+            // Planning only; native capture exercises the actual PNG decode.
+            File.WriteAllBytes(pinPath,new byte[]{0});
+            var pin=CornerPinFilter.EditCorner(CornerPinFilter.Create(),2,0,.2,.15,4);
+            var pinned=adjustment with {IsAdjustmentLayer=false,IsStillImage=true,
+                SourcePath=pinPath,Fit=CanvasFit.Stretch,VideoTransition=VideoTransitionKind.None,
+                VideoFadeIn=0,VideoFadeOut=0,Effects=new ClipEffects(Masks:new[]{pin})};
+            var plan=GpuCompositePlan.Build(Sequence(pinned),Array.Empty<MediaAsset>());
+            var slice=TimelinePreviewGraph.Slice(Sequence(pinned),1,1);
+            var slicedPlan=GpuCompositePlan.Build(slice,Array.Empty<MediaAsset>());
+            var constants=plan.Evaluate(1.5).Layers[0];
+            var sliceConstants=slicedPlan.Evaluate(.5).Layers[0];
+            var h=CornerPinFilter.MapAt(pin,1.5);
+            Require(constants.Operation.Y==-1 && constants.Operation.Z==0 &&
+                constants.Polygon0==sliceConstants.Polygon0 && constants.Polygon1==sliceConstants.Polygon1 &&
+                Math.Abs(constants.Polygon0.X-h.A)<1e-5 &&
+                Math.Abs(constants.Polygon1.Z-h.G)<1e-5,"native pin packing or sliced clock mismatch");
+            var softwareOnly=pinned with {Effects=pinned.Effects with {Masks=new[]{pin,new ClipMask("visibility")}}};
+            bool refused=false;
+            try{GpuCompositePlan.Build(Sequence(softwareOnly),Array.Empty<MediaAsset>());}
+            catch(NotSupportedException){refused=true;}
+            Require(refused,"unsupported pre-warp mask order silently admitted");
+            var disabled=pinned with {Fit=CanvasFit.Fit,Effects=new ClipEffects(Masks:new[]{pin with {Enabled=false}})};
+            Require(GpuCompositePlan.Build(Sequence(disabled),Array.Empty<MediaAsset>()).Evaluate(1).Layers[0].Operation.Y==0,
+                "disabled pin still warped the source");
+        }
+        finally{File.Delete(pinPath);}
         var compound=ClipMask.CreatePolygon("compound") with {Feather=0,
             PolygonVertices=new[]{new MaskVertex(.1,.1),new MaskVertex(.5,.1),new MaskVertex(.5,.9),new MaskVertex(.1,.9),
                 new MaskVertex(.2,.2),new MaskVertex(.4,.2),new MaskVertex(.4,.8),new MaskVertex(.2,.8)},

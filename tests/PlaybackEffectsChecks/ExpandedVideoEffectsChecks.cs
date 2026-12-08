@@ -364,6 +364,25 @@ internal static class ExpandedVideoEffectsChecks
             if(Alpha(4,8)<At(original,3,8*width+4)-1 || Alpha(10,8)!=0 ||
                 Alpha(26,8)<At(original,3,8*width+26)-1 || Alpha(20,8)!=0)
                 throw new InvalidOperationException("Compound mask lost a region or filled a hole at "+depth+" bits.");
+            // Pixel-level projective acceptance (not just graph hashes).
+            // A constant partially transparent source remains unchanged
+            // inside, with transparent outside and moving keyed boundaries.
+            var pin=CornerPinFilter.Create() with {PolygonVertices=new[]{
+                new MaskVertex(.25,.25),new MaskVertex(.75,.25),
+                new MaskVertex(.75,.75),new MaskVertex(.25,.75)}};
+            var pinned=await Render(CornerPinFilter.Video(new[]{pin},0,depth),frameCount);
+            for(var frame=0;frame<frameCount;frame++)
+            {
+                if(At(pinned,3,8*width+16,frame)!=At(original,3,8*width+16) ||
+                    At(pinned,3,1*width+1,frame)!=0 ||
+                    Enumerable.Range(0,3).Any(p=>Math.Abs(At(pinned,p,8*width+16,frame)-
+                        At(original,p,8*width+16))>1))
+                    throw new InvalidOperationException("Pin lost partial alpha, colour or transparent boundary.");
+            }
+            var animatedPin=CornerPinFilter.ResetPose(pin,.4,.6);
+            var animatedFrames=await Render(CornerPinFilter.Video(new[]{animatedPin},0,depth),frameCount);
+            if(At(animatedFrames,3,width+1,0)!=0 || At(animatedFrames,3,width+1,4)==0)
+                throw new InvalidOperationException("Animated pin failed to reveal newly covered pixels.");
             Console.WriteLine("PASS mask alpha preservation, cached/static and animated raster parity "+depth);
         }
     }

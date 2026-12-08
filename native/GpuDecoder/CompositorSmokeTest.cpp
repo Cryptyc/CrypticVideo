@@ -564,6 +564,35 @@ int wmain(int argc, wchar_t** argv) {
                             result=41;
                         }
                     }
+                    if(result==0) {
+                        // Inverse projective path: exercise perspective,
+                        // source sampling, transparent outside, repeated
+                        // animated updates and seek back to identical pixels.
+                        LayerConstants pin=neutral;
+                        pin.additional={};
+                        pin.operation={0,-1,0,0};
+                        auto renderPin=[&](float g,std::vector<unsigned char>& pixels) {
+                            pin.polygon[0]={2,0,-.5f,0};
+                            pin.polygon[1]={2,-.5f,g,0};
+                            int active=0;
+                            return cv_composite_render(known,sourceTime,&pin,0,&active)==0 &&
+                                active==1 && cv_composite_capture(known,0,pixels.data(),
+                                    static_cast<int>(pixels.size()))==0;
+                        };
+                        auto pixel=[&](int x,int y,int b,int g,int r) {
+                            auto i=(static_cast<size_t>(y)*960+x)*4;
+                            return std::abs(static_cast<int>(bgra[i])-b)<=4 &&
+                                std::abs(static_cast<int>(bgra[i+1])-g)<=4 &&
+                                std::abs(static_cast<int>(bgra[i+2])-r)<=4;
+                        };
+                        if(!renderPin(0,bgra) || !pixel(360,202,0,0,255) ||
+                            !pixel(600,202,0,255,0) || !pixel(360,337,255,0,0) ||
+                            !pixel(600,337,0,255,255) || !pixel(40,40,0,0,0))result=42;
+                        auto originalPin=bgra;
+                        for(int frame=0;result==0 && frame<32;++frame)
+                            if(!renderPin(.25f*frame/31,bgra))result=43;
+                        if(result==0 && (!renderPin(0,bgra) || originalPin!=bgra))result=44;
+                    }
                     cv_composite_close(known);
                 }
             }
