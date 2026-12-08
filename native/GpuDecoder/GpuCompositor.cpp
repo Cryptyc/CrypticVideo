@@ -40,6 +40,7 @@
 #include <string>
 #include <vector>
 using Microsoft::WRL::ComPtr;
+#include "GpuExportEncoder.h"
 
 extern "C" {
 int __cdecl cv_gpu_open_compositor(const wchar_t*, int, int, void**) noexcept;
@@ -604,6 +605,7 @@ class Compositor {
     bool _hasAdapterId{};
     bool _poolHealthy{true};
     uint64_t _poolEpoch{};
+    std::unique_ptr<cvexport::Encoder> _exportEncoder;
 
     // Existing Skia title/shape renderer writes a deterministic, transparent
     // PNG. WIC decodes it once into a GPU texture; clip motion, opacity,
@@ -1025,6 +1027,7 @@ public:
     }
 
     ~Compositor() noexcept {
+        _exportEncoder.reset();
         // Managed teardown has joined the render worker and released its
         // imported outputs. Native diagnostic callers follow the same
         // single-owner contract. A failed render/device is never pooled.
@@ -1046,6 +1049,32 @@ public:
             source->decoder=nullptr;
             gDecoderPool.Put(handle,source->decoderKey,_poolEpoch);
         }
+    }
+
+    void StartExport(const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps) {
+        if(!_poolHealthy || _exportEncoder)
+            throw std::runtime_error("Invalid native export session.");
+        _exportEncoder=std::make_unique<cvexport::Encoder>(_device.Get(),
+            _context.Get(),_width,_height,path,hevc,rateNum,rateDen,kbps);
+    }
+    void EncodeExportFrame(int slot,int64_t frameIndex) {
+        if(!_poolHealthy || !_exportEncoder || slot<0 || slot>=kPoolSize)
+            throw std::runtime_error("Invalid native export frame.");
+        auto& dest=_outputs[slot];
+        if(dest.mutex->AcquireSync(1,kGpuTimeoutMs)!=S_OK)
+            throw std::runtime_error("Native export output mutex unavailable.");
+        // Never recycle the source slot until the GPU conversion has
+        // finished. On any uncertain fence/device failure retire the whole
+        // compositor instead of passing a potentially live texture onward.
+        _exportEncoder->Convert(dest.texture.Get());
+        WaitFence();
+        Check(dest.mutex->ReleaseSync(0),"Recycle native export output");
+        _exportEncoder->Submit(frameIndex);
+    }
+    void FinishExport(int64_t expectedFrames) {
+        if(!_exportEncoder) throw std::runtime_error("Native export is not open.");
+        _exportEncoder->Finish(expectedFrames);
+        _exportEncoder.reset();
     }
 
     void DiscardOwnDecoders() noexcept {_poolHealthy=false;}
@@ -1412,6 +1441,33 @@ __declspec(dllexport) void* __cdecl cv_composite_shared_handle(
 __declspec(dllexport) int __cdecl cv_composite_surface_count(
     void* handle) noexcept {
     return handle?kPoolSize:0;
+}
+// Additive export ABI; preview does not require any of these entry points.
+__declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 1; }
+__declspec(dllexport) int __cdecl cv_composite_export_open(
+    void* handle,const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps) noexcept {
+    if(!handle) return -1;
+    auto* compositor=reinterpret_cast<Compositor*>(handle);
+    try {compositor->StartExport(path,hevc,rateNum,rateDen,kbps);return 0;}
+    catch(const std::exception& ex) {compositor->SetError(ex);return -1;}
+    catch(...) {return -1;}
+}
+__declspec(dllexport) int __cdecl cv_composite_export_frame(
+    void* handle,int slot,int64_t frameIndex) noexcept {
+    if(!handle) return -1;
+    auto* compositor=reinterpret_cast<Compositor*>(handle);
+    try {compositor->EncodeExportFrame(slot,frameIndex);return 0;}
+    catch(const std::exception& ex) {
+        compositor->InvalidatePool();compositor->SetError(ex);return -1;
+    } catch(...) {compositor->InvalidatePool();return -1;}
+}
+__declspec(dllexport) int __cdecl cv_composite_export_finish(
+    void* handle,int64_t expectedFrames) noexcept {
+    if(!handle) return -1;
+    auto* compositor=reinterpret_cast<Compositor*>(handle);
+    try {compositor->FinishExport(expectedFrames);return 0;}
+    catch(const std::exception& ex) {compositor->SetError(ex);return -1;}
+    catch(...) {return -1;}
 }
 __declspec(dllexport) void __cdecl cv_composite_close_unpooled(void* handle) noexcept {
     auto* compositor=reinterpret_cast<Compositor*>(handle);
