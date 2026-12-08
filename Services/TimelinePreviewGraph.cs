@@ -62,8 +62,11 @@ internal static class TimelinePreviewGraph
 
     public static RenderSequence ForAudio(RenderSequence sequence)
     {
-        if (sequence.VideoPrerollFrames > 0 && sequence.VideoHistoryOrigin is { } origin)
-            sequence = Slice(origin, sequence.VideoHistoryOffset, sequence.DurationSeconds);
+        // Restore the original audio window, not the padded video child or
+        // its earlier source trim. Video-only edits must not alter audio timing.
+        if (sequence.VideoHistoryOrigin is { } origin)
+            sequence = Slice(origin, sequence.VideoHistoryOffset, sequence.DurationSeconds,
+                videoClock: false);
         AudioTrackSettings Strip(int index) =>
             sequence.AudioTracks is { } tracks && index >= 0 &&
             index < tracks.Count ? tracks[index] : new AudioTrackSettings();
@@ -163,16 +166,16 @@ internal static class TimelinePreviewGraph
     }
 
     public static RenderSequence Slice(RenderSequence sequence, double position,
-        double windowSeconds = WindowSeconds)
+        double windowSeconds = WindowSeconds, bool videoClock = true)
     {
-        sequence = TemporalVideoHistory.PrepareClock(sequence);
+        if (videoClock) sequence = TemporalVideoHistory.PrepareClock(sequence);
         var frame = 1.0 / sequence.FramesPerSecond;
         if (!double.IsFinite(position) || position < 0 ||
             !double.IsFinite(windowSeconds) || windowSeconds <= 0)
             throw new ArgumentOutOfRangeException(nameof(position));
         if (sequence.VideoPrerollFrames > 0 && sequence.VideoHistoryOrigin is { } expandedOrigin)
             return Slice(expandedOrigin, sequence.VideoHistoryOffset + position,
-                Math.Min(windowSeconds, sequence.DurationSeconds - position));
+                Math.Min(windowSeconds, sequence.DurationSeconds - position), videoClock);
 
         var start = Math.Max(0, Math.Round(position * sequence.FramesPerSecond) /
             sequence.FramesPerSecond);
@@ -212,7 +215,7 @@ internal static class TimelinePreviewGraph
             if (original.NestedSequence is { } child)
             {
                 var desired = original.SourceIn + skipped;
-                if (original.StableVideoClock && !original.IsAudio)
+                if (videoClock && original.StableVideoClock && !original.IsAudio)
                 {
                     // Preserve the child's frame phase across a parent
                     // rate conversion. Retain two neighbouring child
@@ -224,11 +227,12 @@ internal static class TimelinePreviewGraph
                         Math.Min(child.DurationSeconds - lead, desired - lead + length + 2 / childFps));
                     nestedSourceIn = desired - lead;
                 }
-                else nested = Slice(child, desired, length);
+                else nested = Slice(child, desired, length, videoClock);
             }
             clips.Add(original with
             {
                 Start = begin - start,
+                StableVideoClock = videoClock && original.StableVideoClock,
                 SourceIn = nested is not null ? nestedSourceIn : original.IsStillImage
                     ? 0 : original.TimeRemap.SourceAt(original.SourceIn, skipped),
                 Remap = original.TimeRemap.Slice(skipped).DeepCopy(),
@@ -258,8 +262,8 @@ internal static class TimelinePreviewGraph
             });
         }
 
-        var historyOrigin = sequence.VideoHistoryOrigin ??
-            (TemporalVideoHistory.HasEffects(sequence) ? sequence : null);
+        var historyOrigin = videoClock ? sequence.VideoHistoryOrigin ??
+            (TemporalVideoHistory.HasClockEffects(sequence) ? sequence : null) : null;
         return new RenderSequence(clips, duration, sequence.Settings,
             sequence.AudioTracks, sequence.MasterAudio,
             sequence.AudioAutomationStart + start, sequence.Tracks,
