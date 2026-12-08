@@ -13,6 +13,23 @@ public partial class MainWindow
     private Vst3PreparedAudio? _vstPreparedAudio;
     private string? _vstPreparedKey;
     private string? _vstPreparingKey;
+    private long _vstLatencyRecoveryRevision = -1;
+
+    private bool TryRecoverVstLatency(string error)
+    {
+        if (!_playingRequested || _professionalTrimPlaybackEnd.HasValue ||
+            (!error.Contains("VST3 latency changed", StringComparison.Ordinal) &&
+             !error.StartsWith("Audio graph handoff:", StringComparison.Ordinal)) ||
+            _vstLatencyRecoveryRevision == _revision) return false;
+        // One automatic recovery per edit revision. Repeated autonomous
+        // latency changes must stop explicitly rather than loop forever.
+        _vstLatencyRecoveryRevision = _revision;
+        _activePlaybackGeneration = -1;
+        _compositePlayer.Stop();
+        SetStatus("Audio graph needs re-priming at the current playhead: " + error);
+        PlayCurrentSegment();
+        return true;
+    }
 
     private static readonly JsonSerializerOptions VstPreviewKeyJson = new()
     {
@@ -47,13 +64,26 @@ public partial class MainWindow
     /// pause/resume and used unchanged for video/audio preview; it is keyed
     /// by the content of the captured sequence.
     /// </summary>
-    private bool ResolveVst3PreviewAudio(ref RenderSequence sequence)
+    private bool CanStreamVst3Preview(RenderSequence sequence) =>
+        Vst3RealtimePreview.CanStream(sequence);
+
+    private bool ResolveVst3PreviewAudio(ref RenderSequence sequence, bool streaming)
     {
-        if (!Vst3AudioPreparation.HasEffects(sequence))
+        if (!Vst3AudioPreparation.HasEffects(sequence)) return true;
+        if (streaming)
+        {
+            CancelVstAudioPreparation();
+            if (!Vst3HostClient.Available)
+                throw new InvalidOperationException("Install the updated VST3 worker before starting playback.");
             return true;
+        }
         var key = VstPreviewKey(sequence);
         if (_vstPreparedAudio is { } prepared && _vstPreparedKey == key)
         {
+            // Undo may restore the cached graph while a different bounce
+            // is still preparing. Do not let that stale bounce replace and
+            // delete the cached media now being played.
+            CancelVstAudioPreparation();
             sequence = prepared.Sequence;
             return true;
         }
@@ -87,7 +117,8 @@ public partial class MainWindow
             prepared = await Vst3AudioPreparation.PrepareAsync(source, token);
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                if (_closing || token.IsCancellationRequested)
+                if (_closing || token.IsCancellationRequested ||
+                    !ReferenceEquals(_vstAudioPrepareCancel, owner))
                     return;
                 // Use a single immutable bounce for all transport windows.
                 // It is valid for its content key even if the project
@@ -97,7 +128,12 @@ public partial class MainWindow
                 prepared = null;
                 _vstPreparedKey = key;
                 _vstPreparingKey = null;
-                if (old is not null) _ = old.DisposeAsync();
+                if (old is not null)
+                {
+                    // The old graph may still be draining after Stop.
+                    // Snapshot its owners before a new generation starts.
+                    _ = RetirePreparedAudioAsync(old, _compositePlayer.DrainPlaybackAsync());
+                }
                 if (_playingRequested && sequenceId == _project.ActiveSequenceId)
                     PlayCurrentSegment();
             });
@@ -108,7 +144,8 @@ public partial class MainWindow
             if (!token.IsCancellationRequested)
                 await Dispatcher.UIThread.InvokeAsync(() =>
                 {
-                    if (revision != _revision || _closing) return;
+                    if (revision != _revision || _closing ||
+                        !ReferenceEquals(_vstAudioPrepareCancel, owner)) return;
                     PausePlayback();
                     SetStatus("VST3 preview could not start: " + ex.Message +
                         " Bypass the failing plug-in or inspect its preset.");
@@ -117,12 +154,15 @@ public partial class MainWindow
         finally
         {
             if (prepared is not null) await prepared.DisposeAsync();
-            if (ReferenceEquals(_vstAudioPrepareCancel, owner))
+            await Dispatcher.UIThread.InvokeAsync(() =>
             {
-                _vstPreparingKey = null;
-                _vstAudioPrepareCancel = null;
-            }
-            owner.Dispose();
+                if (ReferenceEquals(_vstAudioPrepareCancel, owner))
+                {
+                    _vstPreparingKey = null;
+                    _vstAudioPrepareCancel = null;
+                }
+                owner.Dispose();
+            });
         }
     }
 
@@ -132,12 +172,20 @@ public partial class MainWindow
         _vstPreparingKey = null;
     }
 
+    private static async Task RetirePreparedAudioAsync(Vst3PreparedAudio prepared, Task drained)
+    {
+        try { await drained.ConfigureAwait(false); }
+        catch (Exception ex) { DiagnosticsLog.LogIgnored("Retired VST3 playback generation", ex); }
+        await prepared.DisposeAsync();
+    }
+
     private async Task CleanupVstAudioPreviewAsync()
     {
         CancelVstAudioPreparation();
         var used = _vstPreparedAudio;
         _vstPreparedAudio = null;
         _vstPreparedKey = null;
-        if (used is not null) await used.DisposeAsync();
+        if (used is not null)
+            await RetirePreparedAudioAsync(used, _compositePlayer.DrainPlaybackAsync());
     }
 }

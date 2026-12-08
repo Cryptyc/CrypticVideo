@@ -19,25 +19,41 @@ internal static class AudioMixerFilterBuilder
     {
         var time = sequenceOffset == 0 ? "t" :
             "(t+" + N(sequenceOffset) + ")";
-        var tail = N(keys[^1].Value);
-        for (var i = keys.Count - 2; i >= 0; i--)
+        if (keys.Count == 1) return N(keys[0].Value);
+        // FFmpeg has a finite recursive expression parser. A linear
+        // if/else chain fails on roughly a hundred automation knots.
+        // Search the piecewise-linear intervals in a balanced tree.
+        string Branch(int first, int last)
         {
-            var a = keys[i];
-            var b = keys[i + 1];
-            var linear = N(a.Value) + "+(" + N(b.Value - a.Value) +
-                ")*(" + time + "-" + N(a.Time) + ")/" + N(b.Time - a.Time);
-            tail = "if(lt(" + time + "\\," + N(b.Time) + ")\\," + linear +
-                "\\," + tail + ")";
+            if (last == first + 1)
+            {
+                var a = keys[first];
+                var b = keys[last];
+                return N(a.Value) + "+(" + N(b.Value - a.Value) +
+                    ")*(" + time + "-" + N(a.Time) + ")/" + N(b.Time - a.Time);
+            }
+            var middle = first + (last - first) / 2;
+            return "if(lt(" + time + "\\," + N(keys[middle].Time) + ")\\," +
+                Branch(first, middle) + "\\," + Branch(middle, last) + ")";
         }
         return "if(lt(" + time + "\\," + N(keys[0].Time) + ")\\," +
-            N(keys[0].Value) + "\\," + tail + ")";
+            N(keys[0].Value) + "\\,if(lt(" + time + "\\," + N(keys[^1].Time) +
+            ")\\," + Branch(0, keys.Count - 1) + "\\," + N(keys[^1].Value) + "))";
     }
+
+    // afftdn's 25 ms analysis hop at 48 kHz delays the signal by 1,200
+    // samples. Feed the tail with zeros and remove precisely that leading
+    // delay before subsequent automation/summing. Both preview and export
+    // consume the same time-aligned strip, including short clips.
+    internal static string CompensatedDenoise(string filter) =>
+        "aresample=48000,apad=pad_len=1200," + filter +
+        ",atrim=start_sample=1200,asetpts=PTS-STARTPTS";
 
     public static string TrackFilters(AudioTrackSettings strip, double sequenceOffset = 0)
     {
         var filters = new List<string>();
         if (strip.NoiseReductionEnabled)
-            filters.Add($"afftdn=nr={N(Math.Max(.1, strip.NoiseReductionDb))}");
+            filters.Add(CompensatedDenoise($"afftdn=nr={N(Math.Max(.1, strip.NoiseReductionDb))}"));
         if (strip.EqLowDb != 0)
             filters.Add($"bass=g={N(strip.EqLowDb)}:f=120");
         if (strip.EqMidDb != 0)

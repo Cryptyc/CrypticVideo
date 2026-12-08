@@ -126,7 +126,12 @@ public partial class MainWindow
                 Dispatcher.UIThread.Post(() =>
                 {
                     if (_closing || cancellation.IsCancellationRequested) return;
-                    if (_playingRequested) PlayCurrentSegment();
+                    if (!_playingRequested || (_activePlaybackGeneration >= 0 &&
+                        _activePlaybackRevision == _revision && !_playbackVideoStale)) return;
+                    if (_activePlaybackGeneration >= 0 &&
+                        (TryApplyGpuLiveEdit() || TryReplacePlaybackVideo())) return;
+                    if (_activePlaybackGeneration >= 0) StopOutdatedPlayback();
+                    PlayCurrentSegment();
                 });
             }
             catch (OperationCanceledException) { }

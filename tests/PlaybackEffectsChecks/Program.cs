@@ -226,6 +226,341 @@ Check("global resource admission reserves interactive headroom", () =>
     Expect(manager.GetSnapshot().Waiting == 0, "cancelled request leaked");
 });
 
+Check("audio graph admission bounds overlapping work and releases cancellation", () =>
+{
+    var budget = new AudioGraphAdmission(12);
+    using var primary = budget.AcquirePrimaryAsync(8, CancellationToken.None).GetAwaiter().GetResult();
+    Expect(budget.TryAcquireReplacement(5, false) is null, "oversized overlap admitted");
+    Expect(budget.TryAcquireReplacement(4, true) is null, "speculation under pressure admitted");
+    using var replacement = budget.TryAcquireReplacement(4, false)!;
+    Expect(replacement is not null && budget.Snapshot.Graphs == 2, "valid overlap rejected");
+    using var cancel = new CancellationTokenSource();
+    var waiting = budget.AcquirePrimaryAsync(6, cancel.Token);
+    Expect(!waiting.IsCompleted && budget.Snapshot.WaitingPrimary == 1, "primary bypassed capacity");
+    cancel.Cancel();
+    try { waiting.GetAwaiter().GetResult(); } catch (OperationCanceledException) { }
+    Expect(budget.Snapshot.WaitingPrimary == 0, "cancelled admission stranded");
+    replacement!.Dispose();
+    primary.Dispose();
+    Expect(budget.Snapshot.Graphs == 0 && budget.Snapshot.Cost == 0, "resource lease leaked");
+});
+
+Check("managed output limiter prefetches and flushes short graph without moving sample positions", () =>
+{
+    var clip = new RenderClip("audio", "fixture.wav", 3, 0, 1, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+    var seq = new RenderSequence(new[] { clip }, 1, SequenceSettings.Default,
+        Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToArray(),
+        new MasterAudioSettings(LimiterEnabled: true, LimiterCeilingDb: -6));
+    var mix = RealtimeAudioMix.TryCreate(seq)!;
+    var pcm = new NAudio.Wave.BufferedWaveProvider(NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(48000, 2))
+        { ReadFully = false };
+    var input = new byte[160 * 8];
+    System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(input.AsSpan(79 * 8, 4), 2f);
+    pcm.AddSamples(input, 0, input.Length);
+    var provider = new RealtimeAudioOutputProvider(new[] { pcm }, mix, 0, 160 / 48000d);
+    var result = new byte[200 * 4];
+    provider.Read(result, 0, 17 * 4);
+    provider.Read(result, 17 * 4, 183 * 4);
+    Expect(Math.Abs(BitConverter.ToInt16(result, 79 * 4) - 16423) <= 2,
+        "lookahead moved or truncated the impulse");
+    Expect(result.Skip(160 * 4).All(b => b == 0) && provider.UnderrunFrames == 0 &&
+        pcm.BufferedBytes == 0, "limiter tail read beyond available samples");
+});
+
+Check("managed lookahead limiter preserves sample order, peak ceiling and tail", () =>
+{
+    var limiter = new RealtimeAudioDsp.LookaheadLimiter();
+    var samples = new List<double>();
+    for (var i = 0; i < 1000 + RealtimeAudioDsp.LookaheadLimiter.Frames; i++)
+    {
+        var sample = i == 500 ? 2d : i < 1000 ? .2 : 0;
+        if (limiter.Push(sample, sample * .5, true, .8, out var l, out var r))
+        {
+            Expect(Math.Abs(l) <= .800001 && Math.Abs(r - l * .5) < .000001, "ceiling/stereo link violated");
+            samples.Add(l);
+        }
+    }
+    Expect(samples.Count == 1000 && Math.Abs(samples[500] - .8) < .000001,
+        "limiter shifted peak or output length");
+    Expect(samples[499] < .2, "limiter did not anticipate next peak");
+});
+
+Check("managed compressor matches FFmpeg reference stereo RMS step response", () =>
+{
+    var channel = new RealtimeAudioDsp.Channel();
+    channel.Set(RealtimeAudioDsp.Strip.From(new AudioTrackSettings(
+        CompressorEnabled: true, CompressorThresholdDb: -18, CompressorRatio: 4)));
+    for (var i = 0; i < 48000; i++)
+    {
+        double l = i < 12000 ? .03 : .6;
+        double r = i < 12000 ? .03 : .2;
+        channel.Process(ref l, ref r);
+        if (i == 12100) Expect(Math.Abs(l - .37464777) < .00001, "attack response differs");
+        if (i == 24000) Expect(Math.Abs(l - .2521194) < .00001, "steady RMS response differs");
+    }
+});
+
+Check("audio graph handoff is sample exact and retires the old source", () =>
+{
+    AudioGraphLease Lease(short sample, int frames)
+    {
+        var pcm = new NAudio.Wave.BufferedWaveProvider(new NAudio.Wave.WaveFormat(48000, 16, 2))
+            { ReadFully = false };
+        var bytes = new byte[frames * 4];
+        for (var i = 0; i < bytes.Length; i += 2)
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(bytes.AsSpan(i, 2), sample);
+        pcm.AddSamples(bytes, 0, bytes.Length);
+        var output = new RealtimeAudioOutputProvider(new[] { pcm }, null, 0, frames / 48000d);
+        return new AudioGraphLease(output, new[] { pcm }, null, null,
+            new CancellationTokenSource(), Task.CompletedTask, true);
+    }
+    var a = Lease(1000, 1000);
+    var b = Lease(3000, 1000);
+    var source = new AudioSwitchProvider(a);
+    Expect(source.TrySchedule(b, 100, 0), "valid sample boundary rejected");
+    var result = new byte[500 * 4];
+    source.Read(result, 0, result.Length);
+    short Sample(int i) => BitConverter.ToInt16(result, i * 4);
+    Expect(Sample(99) == 1000 && Sample(100) > 1000 && Sample(339) == 3000 &&
+        Sample(340) == 3000 && source.SubmittedFrames == 500,
+        "handoff shifted samples or failed crossfade");
+    Expect(ReferenceEquals(source.Active, b) && ReferenceEquals(source.TakeRetired(), a) &&
+        source.UnderrunFrames == 0, "handoff lease not retired");
+    a.RetireAsync().GetAwaiter().GetResult();
+    b.RetireAsync().GetAwaiter().GetResult();
+});
+
+Check("large track automation envelopes use a bounded expression depth", () =>
+{
+    var points = Enumerable.Range(0, 1024)
+        .Select(i => new AudioAutomationPoint(i * .1, -i % 12)).ToArray();
+    var filters = AudioMixerFilterBuilder.TrackFilters(new AudioTrackSettings(GainAutomation: points));
+    var depth = 0;
+    var maxDepth = 0;
+    foreach (var ch in filters)
+    {
+        if (ch == '(') maxDepth = Math.Max(maxDepth, ++depth);
+        else if (ch == ')') depth--;
+    }
+    Expect(depth == 0 && maxDepth < 20, "automation parser nesting is unbounded");
+});
+
+Check("spectral denoise preserves programme sample range and automation clock", () =>
+{
+    var filter = AudioMixerFilterBuilder.TrackFilters(new AudioTrackSettings(NoiseReductionEnabled: true));
+    Expect(filter.Contains("apad=pad_len=1200,afftdn=") &&
+        filter.Contains("atrim=start_sample=1200,asetpts=PTS-STARTPTS"),
+        "denoise introduces uncorrected sample delay");
+});
+
+Check("persistent reference filter scripts preserve graph labels and avoid command-line limits", () =>
+{
+    var longFilter = string.Join(",", Enumerable.Repeat("volume=1", 5000));
+    var simple = Vst3RealtimePreview.StageFilterGraph(longFilter, "anull", false);
+    Expect(simple.Length > 32767 && simple.StartsWith("[0:a]") && simple.EndsWith("[vstout]"),
+        "long stage graph was truncated or lost its output label");
+    var complex = Vst3RealtimePreview.StageFilterGraph("[0:a]anull[aout]", "anull", true);
+    Expect(complex == "[0:a]anull[aout];[aout]anull[vstout]", "complex stage labels changed");
+});
+
+Check("bounded trim loop repeats PCM without gaps or resetting sample phase", () =>
+{
+    var pcm = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+    var source = new LoopPcmProvider(pcm);
+    var first = new byte[17];
+    var next = new byte[51];
+    source.Read(first, 0, first.Length);
+    source.Read(next, 2, 47);
+    var result = first.Concat(next.Skip(2).Take(47)).ToArray();
+    Expect(result.SequenceEqual(Enumerable.Range(0, 64).Select(i => pcm[i % pcm.Length])),
+        "loop lost samples at buffer boundary");
+    Expect(LoopPcmProvider.Frames(1.001, 2.002) == 48048, "fractional-frame loop length drift");
+});
+
+Check("VST3 live latency mapping retains sample count and rejects unrecoverable gaps", () =>
+{
+    var map = new Vst3AdaptiveDelay(1024, 128);
+    var block = new byte[512 * 8];
+    var first = map.Map(block, 128);
+    Expect(first.Length == 384 * 8, "initial compensation differs");
+    var second = map.Map(block, 192);
+    Expect(second.Length == 448 * 8, "overlapping wet history duplicated");
+    var final = map.Map(new byte[192 * 8], 128);
+    Expect(final.Length == 192 * 8 && map.Remaining == 0, "short gap shifted programme length");
+    var bad = new Vst3AdaptiveDelay(2048, 512);
+    bad.Map(block, 512);
+    var rejected = false;
+    try { bad.Map(block, 0); }
+    catch (Vst3LatencyChangedException) { rejected = true; }
+    Expect(rejected, "unrecoverable wet history accepted");
+});
+
+Check("VST3 parameter deltas ignore unchanged lanes and include removal", () =>
+{
+    var effect = new Vst3EffectInstance("a", "fake.vst3", new string('0', 32), "fake",
+        Parameters: new[] { new Vst3ParameterSetting(1, .5) });
+    var old = new[] { effect, effect with { Id = "b" } };
+    var next = new[] { effect with { Parameters = effect.Parameters!.ToArray() },
+        old[1] with { Parameters = null } };
+    var changes = Vst3StreamingProtocol.Deltas(old, next);
+    Expect(changes.Length == 1 && changes[0].Index == 1 && changes[0].Settings.Length == 0,
+        "unrelated settings resent or removal ignored");
+});
+
+Check("VST3 startup latency is negotiated after queued controller changes", () =>
+{
+    var blocks = 0;
+    Vst3StreamingProtocol.SettleInitialLatency(
+        () => new[] { 0, blocks == 0 ? 0 : 1024 },
+        () => blocks++);
+    Expect(blocks == 3, "latency was negotiated before the processor applied its initial state");
+    var rejected = false;
+    try
+    {
+        Vst3StreamingProtocol.SettleInitialLatency(() => new[] { 0, blocks }, () => blocks++);
+    }
+    catch (InvalidOperationException) { rejected = true; }
+    Expect(rejected, "unstable initial latency accepted");
+});
+
+Check("VST3 streaming delay compensation: serial and parallel chains", () =>
+{
+    var prefix = Vst3StreamingProtocol.PrefixLatencies(new long[] { 333, 700 });
+    Expect(prefix.SequenceEqual(new[] { 0, 333, 1033 }), "incorrect serial latency");
+    Near(Vst3StreamingProtocol.AutomationTime(12, 48000, 4800), 12.9,
+        "downstream automation clock ignored upstream delay");
+    foreach (var delay in new[] { 0, 1, 511, 512, 1033, 4800 })
+    foreach (var length in new[] { 1, 17, 511, 512, 513, 1200 })
+    {
+        var plan = new Vst3DelayCompensation(length, delay);
+        var result = new List<int>();
+        var consumed = 0;
+        void Process(int count)
+        {
+            var keep = plan.Take(count);
+            for (var i = 0; i < keep.Count; i++)
+                result.Add(consumed + keep.Offset + i - delay);
+            consumed += count;
+        }
+        while (consumed < length) Process(Math.Min(512, length - consumed));
+        while (plan.FlushFrames > 0) Process(plan.FlushFrames);
+        Expect(result.SequenceEqual(Enumerable.Range(0, length)),
+            $"compensation shifted or lost frames: {length}/{delay}");
+        Expect(consumed == length + delay, "unnecessary/missing latency flush");
+    }
+    var invalid = false;
+    try { Vst3StreamingProtocol.PrefixLatencies(new long[] { 480000, 1 }); }
+    catch (InvalidDataException) { invalid = true; }
+    Expect(invalid, "unbounded chain latency accepted");
+
+    var effect = new Vst3EffectInstance("id", "fixture.vst3",
+        new string('0', 32), "Test");
+    var clip = new RenderClip("audio", "fixture.wav", 3, 0, 10, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0,
+        Vst3Effects: new[] { effect });
+    var strips = Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToArray();
+    var sequence = new RenderSequence(new[] { clip }, 10, SequenceSettings.Default,
+        strips, new MasterAudioSettings());
+    Expect(Vst3RealtimePreview.CanStream(sequence), "clip chain rejected with default limiter");
+    Near(Vst3RealtimePreview.WarmStart(sequence, 3), 2, "seek warmup not bounded");
+    Near(Vst3RealtimePreview.WarmStart(sequence, .2), 0, "warmup crossed timeline start");
+    var changed = sequence with { Clips = new[] { clip with
+        { Vst3Effects = new[] { effect with { StateBase64 = "AA==" } } } } };
+    Expect(Vst3RealtimePreview.Identity(sequence) != Vst3RealtimePreview.Identity(changed),
+        "plugin state missing from live identity");
+    var live = Vst3LiveControls.TryCreate(sequence)!;
+    var parameters = sequence with { Clips = new[] { clip with
+        { Vst3Effects = new[] { effect with { Parameters = new[] { new Vst3ParameterSetting(3, .7) } } } } } };
+    var update = Vst3LiveControls.TryCreate(parameters)!;
+    Expect(live.CompatibleWith(update), "parameter edit rebuilt plugin chain");
+    Expect(!live.CompatibleWith(Vst3LiveControls.TryCreate(changed)!), "preset edit retained native chain");
+    live.Publish(update);
+    Near(live.Chain(Vst3LiveControls.ClipKey(clip))![0].Parameters![0].Value, .7,
+        "parameter update did not reach retained chain");
+    strips[3] = strips[3] with { DuckingEnabled = true };
+    Expect(Vst3RealtimePreview.CanStream(sequence), "staged ducking rejected");
+    Expect(Vst3RealtimePreview.DuckGraph(strips[3]).Contains("sidechaincompress="),
+        "staged graph lost reference ducking");
+    var nestedClip = clip with { ClipId = "nested", Vst3Effects = null, NestedSequence = sequence };
+    var nested = sequence with { Clips = new[] { nestedClip }, AudioTracks = null };
+    Expect(Vst3RealtimePreview.CanStream(nested), "aligned nested VST chain rejected");
+    Expect(Vst3LiveControls.TryCreate(nested)?.Chain("nested:nested/" +
+        Vst3LiveControls.ClipKey(clip))?.Length == 1, "nested chain scope lost");
+    var masterOnly = sequence with { Clips = new[] { clip with { Vst3Effects = null } },
+        MasterAudio = new MasterAudioSettings(Vst3Effects: new[] { effect }) };
+    Expect(Vst3RealtimePreview.CanStream(masterOnly), "master-only streaming should preserve ducking");
+});
+
+Check("persistent realtime audio: stem eligibility, controls and bounded windows", () =>
+{
+    var clip = new RenderClip("audio", "fixture.wav", 3, 0, 300, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+    var strips = Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToArray();
+    var sequence = new RenderSequence(new[] { clip, clip with { TrackIndex = 4 } },
+        300, SequenceSettings.Default, strips, new MasterAudioSettings(LimiterEnabled: false));
+    var plan = RealtimeAudioMix.TryCreate(sequence) ?? throw new InvalidOperationException("no realtime plan");
+    Expect(plan.Stems.Length == 2, "not one stem per bus");
+    var changed = strips.ToArray();
+    changed[3] = changed[3] with { Mute = true, GainDb = -6, Pan = 1 };
+    var next = RealtimeAudioMix.TryCreate(sequence with { AudioTracks = changed })!;
+    Expect(plan.CompatibleWith(next), "fader/mute edit changed stem graph");
+    changed[3] = changed[3] with { EqLowDb = 3 };
+    Expect(plan.CompatibleWith(RealtimeAudioMix.TryCreate(sequence with { AudioTracks = changed })!),
+        "EQ edit rebuilt the dry stem");
+    Expect(RealtimeAudioMix.TryCreate(sequence with { MasterAudio = new MasterAudioSettings() }) is not null,
+        "default master limiter prevented live processing");
+    Expect(RealtimeAudioMix.TryCreate(sequence with { MasterAudio = new MasterAudioSettings(
+        LoudnessNormalizeEnabled: true) }) is null, "EBU normalization lost its reference path");
+    var limiter = new RealtimeAudioDsp.Limiter();
+    double left = 2, right = -.5;
+    limiter.Process(true, .8, ref left, ref right);
+    Near(left, .8, "linked limiter exceeded ceiling");
+    Near(right, -.2, "limiter changed stereo balance");
+    var channel = new RealtimeAudioDsp.Channel();
+    channel.Set(RealtimeAudioDsp.Strip.From(new AudioTrackSettings(EqLowDb: 6,
+        CompressorEnabled: true, CompressorThresholdDb: -18, CompressorRatio: 4)));
+    for (var i = 0; i < 48000; i++)
+    {
+        left = right = .5;
+        channel.Process(ref left, ref right);
+        Expect(double.IsFinite(left) && double.IsFinite(right), "unstable EQ/compressor");
+    }
+    Expect(Math.Abs(left) < .5, "compressor did not reduce steady level");
+    Near(RealtimeAudioMix.WindowSeconds(sequence, 0, 300), 300, "simple graph restarted");
+    var distant = sequence with { Clips = new[] { clip with { Start = 100, Duration = 10 } } };
+    Expect(RealtimeAudioMix.WindowSeconds(distant, 0, 300) <= 60, "distant delay not bounded");
+    var scheduled = sequence with { Clips = new[] { clip with { Start = 1.0 / 48000 } } };
+    Expect(TimelinePreviewGraph.AudioFilter(scheduled).Contains("adelay=1S:all=1"),
+        "clip start rounded to milliseconds");
+    Near(RealtimeAudioMix.ValueAt(new[] { new AudioAutomationPoint(0, 0),
+        new AudioAutomationPoint(2, -12) }, 1, 0), -6, "automation interpolation");
+
+    var buffers = Enumerable.Range(0, 2).Select(_ => new NAudio.Wave.BufferedWaveProvider(
+        NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(48000, 2)) { ReadFully = false }).ToArray();
+    var input = new byte[480 * 8];
+    for (var i = 0; i < input.Length; i += 4)
+        System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(input.AsSpan(i, 4), .25f);
+    foreach (var pcm in buffers) pcm.AddSamples(input, 0, input.Length);
+    var output = new RealtimeAudioOutputProvider(buffers, plan, 0, .01);
+    var result = new byte[240 * 4];
+    output.Read(result, 0, result.Length);
+    Expect(BitConverter.ToInt16(result, 0) == 16384, "float buses not mixed");
+    plan.Publish(next.Parameters);
+    output.Read(result, 0, result.Length);
+    Expect(BitConverter.ToInt16(result, result.Length - 4) == 8192, "live mute did not ramp");
+    output.Read(result, 0, result.Length);
+    Expect(result.All(b => b == 0) && output.UnderrunFrames == 0, "final device padding counted as underrun");
+    var empty = new NAudio.Wave.BufferedWaveProvider(new NAudio.Wave.WaveFormat(48000, 16, 2))
+        { ReadFully = false };
+    var starved = new RealtimeAudioOutputProvider(new[] { empty }, null, 0, .005);
+    starved.Read(result, 0, result.Length);
+    Expect(starved.UnderrunFrames == 240 && result.All(b => b == 0), "underrun not detected");
+});
+
 Check("timeline interval index agrees with linear queries on 10,000 clips and live edits", () =>
 {
     var project = new EditorProject();
@@ -3306,6 +3641,39 @@ Check("voiceover rejects locked tracks and truncated take ranges", () =>
 
 Console.WriteLine($"Playback/GPU-first/inspector/interchange/voiceover checks: {passed}/{total} passed.");
 if (passed != total) Environment.ExitCode = 1;
+
+// Optional full streaming graph test: FFmpeg + simulated latent VST chains,
+ // no vendor plug-in or sound device required.
+if (args.Length > 0 && args[0] == "--vst3-stream-smoke")
+{
+    try
+    {
+        await CrypticVideo.Tests.Vst3StreamingSmoke.RunAsync();
+        Console.WriteLine("PASS streaming VST3 clip/track/master impulse alignment.");
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine("FAIL VST3 streaming graph: " + ex);
+        Environment.ExitCode = 1;
+    }
+}
+
+if (args.Length > 0 && args[0] is "--audio-stream-integration" or "--audio-device-smoke")
+{
+    try
+    {
+        if (args[0] == "--audio-device-smoke")
+            await CrypticVideo.Tests.AudioStreamingIntegration.RunDeviceAsync();
+        else
+            await CrypticVideo.Tests.AudioStreamingIntegration.RunAsync();
+        Console.WriteLine("PASS persistent audio integration: " + args[0]);
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine("FAIL persistent audio integration: " + ex);
+        Environment.ExitCode = 1;
+    }
+}
 
 // Optional generated-source rendering, audio, colour and nested-sequence parity smoke.
 if (args.Length > 0 && args[0] == "--source-workflow-smoke")

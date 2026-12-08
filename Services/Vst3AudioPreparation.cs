@@ -126,9 +126,10 @@ internal static class Vst3AudioPreparation
         }
 
         var source = original with { Clips = clips };
-        var suffix = 0;
+        // Each recursive sequence needs its own namespace. Sibling and
+        // parent bounces must never overwrite or delete a child wet stem.
         string Temp(string name) => Path.Combine(workspace,
-            (++suffix).ToString("000") + "-" + name + ".wav");
+            Guid.NewGuid().ToString("N") + "-" + name + ".wav");
         var extra = new List<RenderClip>();
         for (var i = 0; i < clips.Count; i++)
         {

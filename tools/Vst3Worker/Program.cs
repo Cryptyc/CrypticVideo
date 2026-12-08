@@ -3,6 +3,7 @@ using System.Text.Json;
 using NAudio.Vst3;
 using NAudio.Wave;
 using CrypticVideo.Models;
+using CrypticVideo.Services;
 
 // This is a separate executable so a native VST 3 exception or access
 // violation cannot crash the Avalonia editor. Every invocation runs with
@@ -75,6 +76,18 @@ try
                 Console.Write("OK");
             }
             break;
+        case "stream":
+            if (args.Length != 3 ||
+                !double.TryParse(args[2], System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var streamStart) ||
+                !double.IsFinite(streamStart) || streamStart < 0)
+                throw new ArgumentException("stream requires chain.json and automation origin");
+            var streamChain = JsonSerializer.Deserialize<Vst3EffectInstance[]>(
+                File.ReadAllText(args[1])) ?? throw new InvalidDataException("Invalid chain JSON");
+            if (!Vst3EffectRules.Valid(streamChain) || !streamChain.Any(e => e.Active))
+                throw new InvalidDataException("Invalid streaming VST3 chain");
+            StreamChain(streamChain, streamStart);
+            break;
         case "process":
             if (args.Length != 5)
                 throw new ArgumentException("process requires input.wav output.wav config.json start");
@@ -87,7 +100,7 @@ try
                 throw new InvalidDataException("Invalid chain JSON");
             if (!Vst3EffectRules.Valid(chain))
                 throw new InvalidDataException("Invalid VST 3 effect chain");
-            await ProcessAsync(args[1], args[2], chain, start);
+            ProcessFile(args[1], args[2], chain, start);
             break;
         default:
             throw new ArgumentException("Unknown VST3 worker command");
@@ -118,7 +131,9 @@ static Vst3Plugin Open(Vst3Module module, string classId)
     return plugin;
 }
 
-static async Task ProcessAsync(string source, string destination,
+// Keep creation, processing and teardown on one native host thread.
+// File I/O is synchronous in this isolated worker, never the editor UI.
+static void ProcessFile(string source, string destination,
     IReadOnlyList<Vst3EffectInstance> chain, double startSeconds)
 {
     var active = chain.Where(effect => effect.Active).ToArray();
@@ -129,7 +144,9 @@ static async Task ProcessAsync(string source, string destination,
         reader.WaveFormat.BitsPerSample != 32)
         throw new InvalidDataException(
             "VST3 input must be 48kHz stereo IEEE float WAV.");
-    var lengthSamples = reader.Length / 8;
+    if (reader.Length % Vst3StreamingProtocol.FrameBytes != 0)
+        throw new InvalidDataException("VST3 source contains a partial stereo frame.");
+    var lengthSamples = reader.Length / Vst3StreamingProtocol.FrameBytes;
     var wave = WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
     var opened = new List<(Vst3Module Module, Vst3Plugin Plugin,
         Vst3EffectInstance Config)>();
@@ -149,7 +166,7 @@ static async Task ProcessAsync(string source, string destination,
                 {
                     if (plugin.Parameters.TryGetById(value.ParameterId, out var parameter) &&
                         !parameter.IsReadOnly)
-                        parameter.NormalizedValue = value.Value;
+                        parameter.NormalizedValue = value.At(startSeconds);
                 }
                 opened.Add((module, plugin, effect));
             }
@@ -159,82 +176,208 @@ static async Task ProcessAsync(string source, string destination,
         var bytes = new byte[512 * 8];
         var a = new float[512 * 2];
         var b = new float[512 * 2];
-        var written = 0L;
-        var consumed = 0L;
-        var latency = opened.Sum(p => (long)p.Plugin.LatencySamples);
-        // Bound pathological latency reports. Length stays sample-exact
-        // regardless of the plug-in's internal block buffering.
-        if (latency > 48000 * 10)
-            throw new InvalidOperationException("VST3 latency exceeds ten seconds");
-        var skipped = 0L;
-        async Task Block(int frames, bool silence)
+        var settings = opened.Select(item => item.Config.Parameters?.ToArray() ??
+            Array.Empty<Vst3ParameterSetting>()).ToArray();
+        var prefix = InitialLatencies(opened);
+        var initialLatency = prefix[^1];
+        var compensation = new Vst3AdaptiveDelay(lengthSamples, initialLatency);
+        long consumed = 0;
+        void Block(int frames, bool silence)
         {
             if (frames == 0) return;
             if (!silence)
             {
-                var remainingBytes = frames * 8;
-                var offset = 0;
-                while (remainingBytes > 0)
-                {
-                    var read = await reader.ReadAsync(
-                        bytes.AsMemory(offset, remainingBytes));
-                    if (read <= 0) throw new EndOfStreamException("Truncated source audio");
-                    offset += read;
-                    remainingBytes -= read;
-                }
-                MemoryMarshal.Cast<byte, float>(bytes.AsSpan(0, frames * 8))
+                reader.ReadExactly(bytes.AsSpan(0, frames * Vst3StreamingProtocol.FrameBytes));
+                MemoryMarshal.Cast<byte, float>(bytes.AsSpan(0, frames * Vst3StreamingProtocol.FrameBytes))
                     .CopyTo(a);
             }
             else Array.Clear(a, 0, frames * 2);
 
-            var clock = startSeconds + consumed / 48000d;
-            foreach (var (module, plugin, effect) in opened)
-            {
-                foreach (var setting in effect.Parameters ??
-                    Array.Empty<Vst3ParameterSetting>())
-                {
-                    if (plugin.Parameters.TryGetById(setting.ParameterId,
-                            out var parameter) && !parameter.IsReadOnly &&
-                        setting.Keys is { Count: > 0 })
-                        parameter.NormalizedValue = setting.At(clock);
-                }
-                plugin.Process(a.AsSpan(0, frames * 2), b.AsSpan(0, frames * 2), frames);
-                (a, b) = (b, a);
-            }
-            var frameOffset = (int)Math.Min(frames, latency - skipped);
-            skipped += frameOffset;
-            var writable = (int)Math.Min(frames - frameOffset,
-                lengthSamples - written);
-            if (writable > 0)
-            {
-                var floats = a.AsSpan(frameOffset * 2, writable * 2);
-                var output = MemoryMarshal.AsBytes(floats);
-                writer.Write(output);
-                written += writable;
-            }
-            consumed += frames;
+            ProcessNativeBlock(opened, settings, ref a, ref b, frames, startSeconds,
+                compensation.Processed, prefix);
+            var wet = compensation.Map(MemoryMarshal.AsBytes(a.AsSpan(0, frames * 2)).ToArray(),
+                prefix[^1]);
+            if (wet.Length > 0) writer.Write(wet, 0, wet.Length);
         }
         while (consumed < lengthSamples)
-            await Block((int)Math.Min(512, lengthSamples - consumed), false);
-        while (written < lengthSamples)
         {
-            if (consumed > lengthSamples + latency + 512)
-                throw new InvalidOperationException("Latency flush did not finish");
-            await Block((int)Math.Min(512, lengthSamples - written), true);
+            var frames = (int)Math.Min(Vst3StreamingProtocol.BlockFrames, lengthSamples - consumed);
+            Block(frames, false);
+            consumed += frames;
+        }
+        while (compensation.FlushFrames is var frames && frames > 0)
+        {
+            if (compensation.Processed >= lengthSamples + Vst3StreamingProtocol.MaxLatency)
+                throw new InvalidOperationException("VST3 latency flush did not finish");
+            Block(frames, true);
         }
         writer.Flush();
         Console.Write(JsonSerializer.Serialize(new
         {
-            Frames = written, SampleRate = 48000,
-            LatencySamples = latency, Effects = opened.Count
+            Frames = lengthSamples, SampleRate = 48000,
+            LatencySamples = initialLatency, Effects = opened.Count
         }));
     }
     finally
     {
         for (var i = opened.Count - 1; i >= 0; i--)
         {
-            opened[i].Plugin.Dispose();
-            opened[i].Module.Dispose();
+            try { opened[i].Plugin.Dispose(); }
+            finally { opened[i].Module.Dispose(); }
         }
+    }
+}
+
+/// <summary>One worker/chain for a playback generation. All vendor calls
+/// (including creation and destruction) run on this same synchronous thread.</summary>
+static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
+{
+    using var input = Console.OpenStandardInput();
+    using var output = Console.OpenStandardOutput();
+    // Managed plug-in logging must not corrupt the binary protocol.
+    Console.SetOut(Console.Error);
+    using var reader = new BinaryReader(input);
+    using var writer = new BinaryWriter(output);
+    var opened = new List<(Vst3Module Module, Vst3Plugin Plugin, Vst3EffectInstance Config)>();
+    var defaults = new List<Dictionary<uint, double>>();
+    try
+    {
+        foreach (var effect in chain.Where(e => e.Active))
+        {
+            var module = Vst3Module.Load(effect.ModulePath);
+            Vst3Plugin? plugin = null;
+            try
+            {
+                plugin = Open(module, effect.ClassId);
+                if (effect.StateBase64.Length > 0)
+                    plugin.LoadState(Convert.FromBase64String(effect.StateBase64));
+                defaults.Add(plugin.Parameters.Where(p => !p.IsReadOnly)
+                    .ToDictionary(p => p.Id, p => p.NormalizedValue));
+                foreach (var setting in effect.Parameters ?? Array.Empty<Vst3ParameterSetting>())
+                    if (plugin.Parameters.TryGetById(setting.ParameterId, out var parameter) &&
+                        !parameter.IsReadOnly)
+                        parameter.NormalizedValue = setting.At(origin);
+                opened.Add((module, plugin, effect));
+            }
+            catch
+            {
+                try { plugin?.Dispose(); } finally { module.Dispose(); }
+                throw;
+            }
+        }
+
+        var settings = opened.Select(item => item.Config.Parameters?.ToArray() ??
+            Array.Empty<Vst3ParameterSetting>()).ToArray();
+        var prefix = InitialLatencies(opened);
+        writer.Write(Vst3StreamingProtocol.Magic);
+        writer.Write(prefix[^1]);
+        writer.Flush();
+
+        var a = new float[Vst3StreamingProtocol.BlockFrames * 2];
+        var b = new float[a.Length];
+        var bytes = new byte[Vst3StreamingProtocol.BlockFrames * Vst3StreamingProtocol.FrameBytes];
+        long processed = 0;
+        while (true)
+        {
+            int frames;
+            try { frames = reader.ReadInt32(); }
+            catch (EndOfStreamException) { break; }
+            if (frames == 0) break;
+            if (frames == Vst3StreamingProtocol.ParametersCommand)
+            {
+                var size = reader.ReadInt32();
+                if (size <= 0 || size > Vst3StreamingProtocol.MaxParameterBytes)
+                    throw new InvalidDataException("Invalid live parameter payload length.");
+                var payload = reader.ReadBytes(size);
+                if (payload.Length != size) throw new EndOfStreamException("Truncated live parameters.");
+                var deltas = JsonSerializer.Deserialize<Vst3StreamingProtocol.ParameterDelta[]>(payload);
+                if (deltas is null || deltas.Length > opened.Count || deltas.Any(d =>
+                    d is null || d.Index < 0 || d.Index >= opened.Count ||
+                    d.Settings is null || d.Settings.Length > 256 ||
+                    !d.Settings.All(Vst3ParameterSetting.IsValid) ||
+                    d.Settings.Select(p => p.ParameterId).Distinct().Count() != d.Settings.Length) ||
+                    deltas.Select(d => d.Index).Distinct().Count() != deltas.Length)
+                    throw new InvalidDataException("Invalid live VST3 parameter delta.");
+                foreach (var delta in deltas)
+                {
+                    var i = delta.Index;
+                    foreach (var old in settings[i])
+                        if (!delta.Settings.Any(p => p.ParameterId == old.ParameterId) &&
+                            defaults[i].TryGetValue(old.ParameterId, out var value) &&
+                            opened[i].Plugin.Parameters.TryGetById(old.ParameterId, out var parameter) &&
+                            !parameter.IsReadOnly)
+                            parameter.NormalizedValue = value;
+                    settings[i] = delta.Settings;
+                }
+                continue;
+            }
+            if (frames < 0 || frames > Vst3StreamingProtocol.BlockFrames)
+                throw new InvalidDataException("Invalid VST3 streaming block length");
+            var length = frames * Vst3StreamingProtocol.FrameBytes;
+            input.ReadExactly(bytes.AsSpan(0, length));
+            MemoryMarshal.Cast<byte, float>(bytes.AsSpan(0, length)).CopyTo(a);
+            ProcessNativeBlock(opened, settings, ref a, ref b, frames, origin, processed, prefix);
+            writer.Write(frames);
+            writer.Write(prefix[^1]);
+            output.Write(MemoryMarshal.AsBytes(a.AsSpan(0, frames * 2)));
+            output.Flush();
+            processed += frames;
+        }
+    }
+    finally
+    {
+        for (var i = opened.Count - 1; i >= 0; i--)
+        {
+            try { opened[i].Plugin.Dispose(); }
+            finally { opened[i].Module.Dispose(); }
+        }
+    }
+}
+
+
+// Shared by offline export/prepared stems and persistent preview. Initial
+// latency negotiation and per-stage automation must follow the same rules.
+static int[] InitialLatencies(List<(Vst3Module Module, Vst3Plugin Plugin, Vst3EffectInstance Config)> opened)
+{
+    int[] ReadLatencies() => Vst3StreamingProtocol.PrefixLatencies(
+        opened.Select(item => (long)item.Plugin.LatencySamples));
+    var silence = new float[Vst3StreamingProtocol.BlockFrames * 2];
+    var discard = new float[silence.Length];
+    Vst3StreamingProtocol.SettleInitialLatency(ReadLatencies, () =>
+    {
+        foreach (var item in opened)
+        {
+            Array.Clear(discard);
+            item.Plugin.Process(silence.AsSpan(), discard.AsSpan(), Vst3StreamingProtocol.BlockFrames);
+        }
+    });
+    return ReadLatencies();
+}
+
+static void ProcessNativeBlock(
+    List<(Vst3Module Module, Vst3Plugin Plugin, Vst3EffectInstance Config)> opened,
+    Vst3ParameterSetting[][] settings, ref float[] a, ref float[] b, int frames,
+    double origin, long processed, int[] prefix)
+{
+    prefix[0] = 0;
+    for (var i = 0; i < opened.Count; i++)
+    {
+        var plugin = opened[i].Plugin;
+        var clock = Vst3StreamingProtocol.AutomationTime(origin, processed, prefix[i]);
+        foreach (var setting in settings[i])
+            if (plugin.Parameters.TryGetById(setting.ParameterId, out var parameter) &&
+                !parameter.IsReadOnly)
+            {
+                var value = setting.At(clock);
+                if (Math.Abs(parameter.NormalizedValue - value) > 1e-9)
+                    parameter.NormalizedValue = value;
+            }
+        Array.Clear(b, 0, frames * 2);
+        plugin.Process(a.AsSpan(0, frames * 2), b.AsSpan(0, frames * 2), frames);
+        var latency = (long)plugin.LatencySamples;
+        if (latency < 0 || latency > Vst3StreamingProtocol.MaxLatency - prefix[i])
+            throw new InvalidDataException("VST3 chain latency exceeds limit.");
+        prefix[i + 1] = prefix[i] + (int)latency;
+        (a, b) = (b, a);
     }
 }

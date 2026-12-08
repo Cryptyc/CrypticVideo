@@ -113,6 +113,7 @@ public partial class MainWindow : Window
     // PlaybackAudioIdentity. Video-only edits keep this audio running.
     private RenderSequence? _activePlaybackSequence;
     private string? _activePlaybackAudioIdentity;
+    private RenderSequence? _activePlaybackVideoSequence;
     // Render Diagnostics timings: edit → first fresh playback frame, and
     // paused seek → displayed still frame.
     private bool _playbackVideoStale;
@@ -1747,16 +1748,29 @@ public partial class MainWindow : Window
     {
         // GPU-first audio continuity is managed by TryApplyGpuLiveEdit.
         // VST3 stems remain snapshot-scoped and cannot use this fast path.
-        if (_activeGpuFirstPlayback || _activePlaybackSequence is not { } playing ||
-            Vst3AudioPreparation.HasEffects(playing))
+        if (_activeGpuFirstPlayback || _professionalTrimPlaybackEnd.HasValue ||
+            !_compositePlayer.IsPlaying || _activePlaybackSequence is not { } playing)
             return false;
         try
         {
             var current = CapturePreviewSequence();
-            if (Vst3AudioPreparation.HasEffects(current)) return false;
-            _activePlaybackAudioIdentity ??= PlaybackAudioIdentity.Of(playing);
-            return string.Equals(PlaybackAudioIdentity.Of(current),
-                _activePlaybackAudioIdentity, StringComparison.Ordinal);
+            var hasPlugins = Vst3AudioPreparation.HasEffects(current);
+            if (hasPlugins && !CanStreamVst3Preview(current)) return false;
+            _activePlaybackAudioIdentity ??= PlaybackSoundIdentity(playing);
+            var identity = PlaybackSoundIdentity(current);
+            if (string.Equals(_activePlaybackAudioIdentity, identity, StringComparison.Ordinal))
+                return true;
+            // A new picture must never be shown against the old audio
+            // during the replacement graph's 1.25–2.5 s preparation lead.
+            if (!CanRetainPictureForAudioEdit(playing, current)) return false;
+            var updated = hasPlugins
+                ? _compositePlayer.TryUpdateVst3Audio(current, _activePlaybackGeneration)
+                : _compositePlayer.TryUpdateRealtimeAudio(current, _activePlaybackGeneration);
+            if (!updated && !_compositePlayer.TryQueueAudioGraphUpdate(current, _activePlaybackGeneration))
+                return false;
+            _activePlaybackSequence = current;
+            _activePlaybackAudioIdentity = identity;
+            return true;
         }
         catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
         {
@@ -1767,21 +1781,44 @@ public partial class MainWindow : Window
         }
     }
 
+    private static bool CanRetainPictureForAudioEdit(RenderSequence previous, RenderSequence next) =>
+        PlaybackVideoIdentity.Of(previous) == PlaybackVideoIdentity.Of(next);
+
+    private static string PlaybackSoundIdentity(RenderSequence sequence) =>
+        Vst3AudioPreparation.HasEffects(sequence) ? Vst3RealtimePreview.Identity(sequence) :
+            PlaybackAudioIdentity.Of(sequence);
+
     /// <summary>Replace only the video compositor of the active generation
     /// with the current project. False when playback must restart.</summary>
     private bool TryReplacePlaybackVideo()
     {
-        if (!_playingRequested || _activePlaybackGeneration < 0) return false;
+        if (!_playingRequested || _activePlaybackGeneration < 0 ||
+            !_compositePlayer.IsPlaying || _professionalTrimPlaybackEnd.HasValue) return false;
         // Already showing this revision (a multicam cut swapped immediately
         // and its debounced refresh arrived afterwards).
         if (!_playbackVideoStale && _activePlaybackRevision == _revision) return true;
         if (!CanKeepPlaybackAudio()) return false;
         var fresh = CapturePreviewSequence();
-        if (!_compositePlayer.ReplaceVideoGraph(fresh, _project.PlayheadSeconds,
-                out var videoGraph))
-            return false;
+        // Audio-only edits do not reopen a software video decoder. Use the
+        // exact video graph and source identity, not the mutable project model.
+        var sameVideo = false;
+        try
+        {
+            sameVideo = _activePlaybackVideoSequence is { } previous &&
+                PlaybackVideoIdentity.Of(previous) == PlaybackVideoIdentity.Of(fresh);
+        }
+        catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
+        {
+            DiagnosticsLog.LogIgnored("Playback video identity", ex);
+        }
+        if (!sameVideo)
+        {
+            if (!_compositePlayer.ReplaceVideoGraph(fresh, _project.PlayheadSeconds,
+                    out var videoGraph)) return false;
+            _activePlaybackVideoGraph = videoGraph;
+        }
+        _activePlaybackVideoSequence = fresh;
         _activePlaybackRevision = _revision;
-        _activePlaybackVideoGraph = videoGraph;
         _playbackVideoStale = false;
         return true;
     }
@@ -2099,6 +2136,11 @@ public partial class MainWindow : Window
         StopVoiceoverForPause();
         StopReverseShuttle();
         CancelVstAudioPreparation();
+        // Explicit pause/seek ends any persistent trim transport. Ordinary
+        // Play must not inherit a stale loop range before the dialog ticks.
+        _professionalTrimPlaybackStart = null;
+        _professionalTrimPlaybackEnd = null;
+        _vstLatencyRecoveryRevision = -1;
         var wasPlaying = _playingRequested;
         ClearHighFidelityStill();
         _playingRequested = false;
@@ -2110,6 +2152,7 @@ public partial class MainWindow : Window
         _activePlaybackRevision = -1;
         _activePlaybackSequence = null;
         _activePlaybackAudioIdentity = null;
+        _activePlaybackVideoSequence = null;
         _playbackVideoStale = false;
         _playbackEditStamp = 0;
         _compositePlayer.Stop();
@@ -2338,8 +2381,10 @@ public partial class MainWindow : Window
             // Keep the snapshot from BEFORE VST3 stems replace its audio, so
             // CanKeepPlaybackAudio still sees that plug-ins are involved.
             var captured = sequence;
-            if (!ResolveVst3PreviewAudio(ref sequence)) return;
-            if (_project.PlayheadSeconds >= sequence.DurationSeconds - .001)
+            var streamVst3 = CanStreamVst3Preview(sequence);
+            if (!ResolveVst3PreviewAudio(ref sequence, streamVst3)) return;
+            var playbackStart = _professionalTrimPlaybackStart ?? _project.PlayheadSeconds;
+            if (playbackStart >= sequence.DurationSeconds - .001)
             {
                 PausePlayback();
                 SetStatus("Playback reached the end of the timeline.");
@@ -2383,13 +2428,15 @@ public partial class MainWindow : Window
                 RequestRenderCacheSchedule();
 
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
-                _project.PlayheadSeconds, _decodeMode, gpuFirst: _activeGpuFirstPlayback,
-                endAt: _professionalTrimPlaybackEnd);
+                playbackStart, _decodeMode, gpuFirst: _activeGpuFirstPlayback,
+                endAt: _professionalTrimPlaybackEnd, streamVst3: streamVst3,
+                loop: _professionalTrimPlaybackEnd.HasValue);
             if (_professionalTrimPlaybackEnd.HasValue)
                 _professionalTrimLoopStarted?.Invoke(_activePlaybackGeneration, qualityStart);
             _activePlaybackRevision = graphRevision;
             _activePlaybackVideoGraph = 0;
             _activePlaybackSequence = captured;
+            _activePlaybackVideoSequence = captured;
             _activePlaybackAudioIdentity = null;
             _playbackVideoStale = false;
             _previewBackendLabel = _activeGpuFirstPlayback
@@ -2539,28 +2586,26 @@ public partial class MainWindow : Window
         var nativeWorkload = _gpuCompositeSurface?.EstimatedNativeRenderWallMs ?? 0;
         var nativeWorkloadLabel = nativeWorkload > 0
             ? $" • native wall {nativeWorkload:0.0} ms" : "";
+        var audioLabel = sample.AudioBackend is null ? "" :
+            $" • {sample.AudioBackend} {sample.EndpointLeadMs:0} ms endpoint lead / {sample.AudioQueueMs:0} ms PCM";
         _viewerDetail.Text = _activeGpuFirstPlayback
             ? $"{_previewBackendLabel} • {_gpuCompositeSurface?.OutputSize.Width}×" +
               $"{_gpuCompositeSurface?.OutputSize.Height} • dropped {sample.Dropped}/{observed} " +
               $"({percentage:0.0}%) • late {sample.MaximumLatenessMs:0} ms" +
-              nativeWorkloadLabel 
+              nativeWorkloadLabel + audioLabel
             : $"{_previewBackendLabel} • {quality} • dropped " +
               $"{sample.Dropped}/{observed} ({percentage:0.0}%) • " +
-              $"late {sample.MaximumLatenessMs:0} ms • stills {cacheMiB:0} MiB";
+              $"late {sample.MaximumLatenessMs:0} ms • stills {cacheMiB:0} MiB" + audioLabel;
     }
 
     private void OnPlaybackFailure(int generation, string error)
     {
         if (_closing || generation != _activePlaybackGeneration) return;
+        if (TryRecoverVstLatency(error)) return;
         if (_professionalTrimPlaybackEnd.HasValue && _professionalTrimLoopFailed is { } loopFailed)
         {
             loopFailed(error);
             SetViewerPreviewFeedback("Trim loop failed · see status bar");
-            SetStatus(error);
-            return;
-        }
-        if (error.StartsWith("Audio preview:", StringComparison.Ordinal))
-        {
             SetStatus(error);
             return;
         }

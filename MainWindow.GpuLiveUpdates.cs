@@ -32,6 +32,7 @@ public partial class MainWindow
         // replacement and is left to that established pipeline.
         (!_playingRequested ||
          (_activeGpuFirstPlayback && _activePlaybackGeneration >= 0 &&
+          _compositePlayer.IsPlaying && !_professionalTrimPlaybackEnd.HasValue &&
           _activePlaybackSequence is not null));
 
     /// <summary>
@@ -75,15 +76,19 @@ public partial class MainWindow
             if (_playingRequested)
             {
                 var playing = _activePlaybackSequence!;
-                if (Vst3AudioPreparation.HasEffects(playing) ||
-                    Vst3AudioPreparation.HasEffects(fresh))
-                    return false;
-
-                _activePlaybackAudioIdentity ??= PlaybackAudioIdentity.Of(playing);
-                soundIdentity = PlaybackAudioIdentity.Of(fresh);
-                if (!string.Equals(_activePlaybackAudioIdentity,
-                    soundIdentity, StringComparison.Ordinal))
-                    return false;
+                var hasPlugins = Vst3AudioPreparation.HasEffects(fresh);
+                if (hasPlugins && !CanStreamVst3Preview(fresh)) return false;
+                _activePlaybackAudioIdentity ??= PlaybackSoundIdentity(playing);
+                soundIdentity = PlaybackSoundIdentity(fresh);
+                if (!string.Equals(_activePlaybackAudioIdentity, soundIdentity, StringComparison.Ordinal))
+                {
+                    if (!CanRetainPictureForAudioEdit(playing, fresh)) return false;
+                    var updated = hasPlugins
+                        ? _compositePlayer.TryUpdateVst3Audio(fresh, _activePlaybackGeneration)
+                        : _compositePlayer.TryUpdateRealtimeAudio(fresh, _activePlaybackGeneration);
+                    if (!updated && !_compositePlayer.TryQueueAudioGraphUpdate(fresh, _activePlaybackGeneration))
+                        return false;
+                }
             }
 
             var next = GpuCompositePlan.Build(fresh, _project.Media.ToArray(), previous: previous);
@@ -109,6 +114,7 @@ public partial class MainWindow
                 // still/transport requests when swapping the immutable plan.
                 _activePlaybackRevision = _revision;
                 _activePlaybackSequence = fresh;
+                _activePlaybackVideoSequence = fresh;
                 _activePlaybackAudioIdentity = soundIdentity;
                 _playbackVideoStale = false;
                 _playbackEditKeptAudio = true;

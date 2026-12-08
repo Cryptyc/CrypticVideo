@@ -1,7 +1,9 @@
 using System.Buffers;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using NAudio.Wave;
+using NAudio.CoreAudioApi;
 using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
@@ -9,7 +11,9 @@ namespace CrypticVideo.Services;
 /// <summary>Presentation-clock observations, not decoded input FPS. Values
 /// reset for each Play generation and never count invalidated angle frames.</summary>
 internal sealed record PreviewPlaybackTelemetry(
-    int Presented, int Dropped, double MaximumLatenessMs, double ElapsedSeconds);
+    int Presented, int Dropped, double MaximumLatenessMs, double ElapsedSeconds,
+    double AudioQueueMs = 0, double EndpointLeadMs = 0, long AudioUnderrunFrames = 0,
+    string? AudioBackend = null);
 
 /// <summary>
 /// Continuous sequence playback with bounded lookahead. FFmpeg subprocesses
@@ -26,7 +30,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
 
     private async Task PlayContinuouslyAsync(RenderSequence sequence, double start,
         PreviewDecodeMode mode, int generation, bool gpuFirst, CancellationToken token,
-        double? endAt)
+        double? endAt, RealtimeAudioMix? realtimeMix, bool streamVst3, bool loop, Vst3LiveControls? vstControls,
+        AudioGraphAdmission.Lease admission)
     {
         var playbackEnd = endAt ?? sequence.DurationSeconds;
         var strictAudio = endAt.HasValue;
@@ -39,18 +44,23 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     FullMode = BoundedChannelFullMode.Wait
                 });
         var channel = NewVideoQueue();
-        var audioFormat = new WaveFormat(SampleRate, BytesPerSample * 8, Channels);
-        var pcm = new BufferedWaveProvider(audioFormat)
+        var audioFormat = realtimeMix is null
+            ? new WaveFormat(SampleRate, BytesPerSample * 8, Channels)
+            : WaveFormat.CreateIeeeFloatWaveFormat(SampleRate, Channels);
+        var audioSequences = realtimeMix?.Stems ?? new[] { sequence };
+        var buffers = audioSequences.Select(_ => new BufferedWaveProvider(audioFormat)
         {
             BufferDuration = TimeSpan.FromSeconds(4),
             DiscardOnBufferOverflow = false,
-            ReadFully = true
-        };
+            ReadFully = false
+        }).ToArray();
+        var renderAudio = new RealtimeAudioOutputProvider(buffers, realtimeMix,
+            origin, playbackEnd);
         using var workersCancel = CancellationTokenSource.CreateLinkedTokenSource(token);
         using var audioCancel = CancellationTokenSource.CreateLinkedTokenSource(
             workersCancel.Token);
-        var audioPrimed = new TaskCompletionSource<bool>(
-            TaskCreationOptions.RunContinuationsAsynchronously);
+        var audioPrimed = audioSequences.Select(_ => new TaskCompletionSource<bool>(
+            TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
 
         var videoCancellation = CancellationTokenSource.CreateLinkedTokenSource(
             workersCancel.Token);
@@ -60,26 +70,69 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         // Both backends use this one audio-master clock and bounded video
         // deadline queue. GPU-first produces ONLY timestamp tokens (zero BGRA
         // allocations, no software video FFmpeg process or frame pipe).
-        var videoWorker = gpuFirst
-            ? Task.Run(() => ProduceGpuFrameTimesAsync(sequence, origin,
-                generation, channel.Writer, videoCancellation.Token, playbackEnd))
-            : Task.Run(() => ProduceVideoAsync(sequence, origin,
-                mode, generation, channel.Writer, videoCancellation.Token, playbackEnd));
+        var videoWorker = loop
+            ? Task.Run(() => ProduceLoopVideoAsync(sequence, origin, mode, generation,
+                gpuFirst, channel.Writer, videoCancellation.Token, playbackEnd))
+            : gpuFirst
+                ? Task.Run(() => ProduceGpuFrameTimesAsync(sequence, origin,
+                    generation, channel.Writer, videoCancellation.Token, playbackEnd))
+                : Task.Run(() => ProduceVideoAsync(sequence, origin,
+                    mode, generation, channel.Writer, videoCancellation.Token, playbackEnd));
 
         // A truly video-only (or completely muted) timeline needs neither
         // an FFmpeg audio mixer nor a WaveOut device. Driving its playhead
         // from the fallback Stopwatch avoids generating/consuming millions
         // of silent PCM samples just to maintain playback timing.
-        var hasAudibleAudio = TimelinePreviewGraph.ForAudio(sequence).Clips.Any(c =>
-            c.Start < playbackEnd && c.Start + c.Duration > origin);
-        if (!hasAudibleAudio) audioPrimed.TrySetResult(false);
-        var audioWorker = hasAudibleAudio
-            ? Task.Run(() => ProduceAudioAsync(sequence, origin,
-                pcm, audioPrimed, generation, audioCancel.Token, playbackEnd))
-            : Task.CompletedTask;
+        var hasAudibleAudio = audioSequences.Any(stem =>
+            TimelinePreviewGraph.ForAudio(stem).Clips.Any(c =>
+                c.Start < playbackEnd && c.Start + c.Duration > origin));
+        if (!hasAudibleAudio)
+            foreach (var ready in audioPrimed) ready.TrySetResult(false);
+        string? workerFailure = null;
+        void Fail(string message)
+        {
+            if (token.IsCancellationRequested || generation != Generation) return;
+            if (Interlocked.CompareExchange(ref workerFailure, message, null) is null)
+                workersCancel.Cancel();
+        }
 
-        WaveOutEvent? output = null;
+        async Task RunAudio(Func<Task> produce, TaskCompletionSource<bool> primed)
+        {
+            try { await produce(); }
+            catch (OperationCanceledException) when (audioCancel.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                // Retirement is normal cancellation, not an active-graph
+                // failure. A real producer failure wakes the video consumer
+                // even if its channel is empty and cancels sibling stems.
+                if (!audioCancel.IsCancellationRequested)
+                    Fail("Audio preview: " + ex.Message);
+                throw;
+            }
+            finally { primed.TrySetResult(false); }
+        }
+
+        var referenceAudio = !streamVst3 && realtimeMix is null &&
+            !Vst3AudioPreparation.HasEffects(sequence) && Vst3RealtimePreview.CanStageReference(sequence);
+        var audioWorker = !hasAudibleAudio ? Task.CompletedTask :
+            streamVst3 ? Task.Run(() => RunAudio(() => Vst3RealtimePreview.ProduceAsync(sequence,
+                origin, playbackEnd, buffers[0], audioPrimed[0], audioCancel.Token,
+                wholeLoop: loop, live: vstControls), audioPrimed[0])) :
+            realtimeMix is not null
+                ? Task.WhenAll(audioSequences.Select((stem, index) => Task.Run(() =>
+                    RunAudio(() => Vst3RealtimePreview.ProduceFloatStemAsync(stem, origin, playbackEnd,
+                        buffers[index], audioPrimed[index], audioCancel.Token), audioPrimed[index]))))
+                : referenceAudio
+                    ? Task.Run(() => RunAudio(() => Vst3RealtimePreview.ProduceReferenceAsync(sequence,
+                        origin, playbackEnd, buffers[0], audioPrimed[0], loop, audioCancel.Token), audioPrimed[0]))
+                    : Task.Run(() => RunAudio(() => ProduceAudioAsync(sequence, origin, buffers[0], audioPrimed[0],
+                        generation, audioCancel.Token, playbackEnd, false, loop), audioPrimed[0]));
+        var playbackToken = workersCancel.Token;
+
+        IWavePlayer? output = null;
         DeviceAudioClock? audioClock = null;
+        AudioDeliveryCounter? delivery = null;
+        AudioGraphHandoff? handoff = null;
         var fallbackClock = new Stopwatch();
         var clockStarted = false;
         var shownFrames = 0;
@@ -90,11 +143,30 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         var reportedPresented = 0;
         var reportedDropped = 0;
         var telemetryWatch = Stopwatch.StartNew();
+        var audioStartup = Stopwatch.StartNew();
+        var loopSeconds = loop ? LoopPcmProvider.Frames(origin, playbackEnd) / (double)SampleRate : 0;
+
+        void CheckAudioHealth()
+        {
+            AudioGraphAdmission.ObservePlayback();
+            if (Volatile.Read(ref workerFailure) is { } failure)
+                throw new InvalidOperationException(failure);
+            if (handoff?.Failure is { } handoffError)
+                throw new InvalidOperationException("Audio graph handoff: " + handoffError);
+            if (audioClock is null) return;
+            _ = audioClock.Seconds;
+            if (audioClock.DeviceUnavailable)
+                throw new InvalidOperationException("Audio preview: output device clock stopped.");
+            if ((handoff?.UnderrunFrames ?? renderAudio.UnderrunFrames) > 0)
+                throw new InvalidOperationException("Audio preview: PCM underrun; playback stopped to preserve sync.");
+        }
+
         try
         {
-            while (!token.IsCancellationRequested)
+            while (!playbackToken.IsCancellationRequested)
             {
-              await foreach (var frame in channel.Reader.ReadAllAsync(token))
+              await foreach (var frame in ReadFramesWithWatchdog(channel.Reader,
+                  CheckAudioHealth, playbackToken, () => clockStarted))
               {
                 try
                 {
@@ -111,27 +183,47 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         var ready = false;
                         try
                         {
-                            ready = await audioPrimed.Task.WaitAsync(
-                                TimeSpan.FromMilliseconds(strictAudio ? 8000 : 1800), token);
+                            var results = await Task.WhenAll(audioPrimed.Select(p => p.Task)).WaitAsync(
+                                TimeSpan.FromSeconds(streamVst3 || loop || referenceAudio || realtimeMix is not null
+                                    ? 30 : 8), playbackToken);
+                            ready = results.All(result => result);
                         }
                         catch (TimeoutException)
                         {
-                            if (strictAudio && hasAudibleAudio)
-                                throw new InvalidOperationException("Audio preview: trim loop audio preparation timed out.");
+                            if (hasAudibleAudio)
+                                throw new InvalidOperationException("Audio preview: audio preparation timed out.");
                         }
-                        if (strictAudio && hasAudibleAudio && !ready)
-                            throw new InvalidOperationException("Audio preview: trim loop audio could not be prepared.");
+                        if (hasAudibleAudio && !ready)
+                            throw new InvalidOperationException("Audio preview: audio could not be prepared.");
 
                         if (ready)
                         {
                             try
                             {
-                                output = new WaveOutEvent
+                                IWaveProvider source = renderAudio;
+                                if (loop)
                                 {
-                                    DesiredLatency = 90,
-                                    NumberOfBuffers = 3
-                                };
-                                output.Init(new StereoPeakMeter(pcm,
+                                    // The short trim range fits in the existing bounded
+                                    // queue. Require a complete successful render before
+                                    // opening the endpoint; never replay a partial range.
+                                    await audioWorker.WaitAsync(TimeSpan.FromSeconds(30), playbackToken);
+                                    var bytes = checked((int)(LoopPcmProvider.Frames(origin, playbackEnd) * 4));
+                                    if (buffers[0].BufferedBytes != bytes)
+                                        throw new InvalidDataException("Trim loop PCM length mismatch.");
+                                    var samples = new byte[bytes];
+                                    if (buffers[0].Read(samples, 0, bytes) != bytes)
+                                        throw new EndOfStreamException("Trim loop PCM incomplete.");
+                                    source = new LoopPcmProvider(samples);
+                                }
+                                else if (!strictAudio)
+                                {
+                                    var initial = new AudioGraphLease(renderAudio, buffers, realtimeMix,
+                                        vstControls, audioCancel, audioWorker, ownsCancel: false, admission: admission);
+                                    handoff = new AudioGraphHandoff(initial, origin, playbackEnd,
+                                        sequence.FramesPerSecond, playbackToken, Fail);
+                                    source = handoff.Provider;
+                                }
+                                var metered = new StereoPeakMeter(source,
                                     (left, right) =>
                                     {
                                         if (generation == Generation)
@@ -141,23 +233,21 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                     {
                                         if (generation == Generation)
                                             AudioTelemetry?.Invoke(generation, snapshot);
-                                    }));
-                                if (!RememberOutput(output, generation)) return;
-                                audioClock = new DeviceAudioClock(output,
-                                    audioFormat.AverageBytesPerSecond);
-                                output.Play();
+                                    });
+                                delivery = new AudioDeliveryCounter(metered);
+                                output = OpenAudioDevice(delivery, out audioClock);
+                                playbackToken.ThrowIfCancellationRequested();
+                                if (!StartOutput(output, generation, handoff)) return;
+                                audioClock.MarkStarted();
+                                RendererProfiler.Observe("Audio device startup (ms)",
+                                    audioStartup.Elapsed.TotalMilliseconds);
                             }
-                            catch (Exception ex)
+                            catch (Exception ex) when (ex is not OperationCanceledException)
                             {
-                                PlaybackFailed?.Invoke(generation,
-                                    "Audio preview: " + ex.Message);
-                                try { output?.Stop(); } catch (Exception stopError) { DiagnosticsLog.LogIgnored("Timeline audio device stop after start failure", stopError); }
-                                output?.Dispose();
-                                output = null;
-                                audioClock = null;
-                                audioCancel.Cancel();
-                                if (strictAudio) throw new InvalidOperationException(
-                                    "Audio preview: trim loop audio device could not start.", ex);
+                                // The outer owner stops and disposes the
+                                // endpoint exactly once, before retiring leases.
+                                throw new InvalidOperationException(
+                                    "Audio preview: audio device could not start: " + ex.Message, ex);
                             }
                         }
                         else
@@ -167,31 +257,31 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         clockStarted = true;
                     }
 
-                    var due = Math.Max(0, frame.TimelineTime - origin);
+                    var due = Math.Max(0, frame.TimelineTime - origin) +
+                        frame.LoopIteration * loopSeconds;
                     double Elapsed()
                     {
-                        var seconds = audioClock?.Seconds ?? fallbackClock.Elapsed.TotalSeconds;
-                        if (strictAudio && audioClock?.DeviceUnavailable == true)
-                            throw new InvalidOperationException("Audio preview: trim loop lost the audio clock.");
-                        return seconds;
+                        CheckAudioHealth();
+                        return audioClock?.Seconds ?? fallbackClock.Elapsed.TotalSeconds;
                     }
 
                     // WaveOut's output position (bytes played at 48 kHz) is
                     // the master clock. Backpressure on the video producer
                     // holds memory use down without stretching the audio.
-                    while (!token.IsCancellationRequested &&
+                    while (!playbackToken.IsCancellationRequested &&
                            !HasVideoSwitchAt(frame.TimelineTime))
                     {
                         var remaining = due - Elapsed();
                         if (remaining <= .002) break;
                         await Task.Delay(TimeSpan.FromMilliseconds(
-                            Math.Clamp(remaining * 1000, 1, 16)), token);
+                            Math.Clamp(remaining * 1000, 1, 16)), playbackToken);
                     }
 
-                    if (token.IsCancellationRequested || generation != Generation)
-                        return;
+                    playbackToken.ThrowIfCancellationRequested();
+                    if (generation != Generation) return;
                     if (HasVideoSwitchAt(frame.TimelineTime)) continue;
                     var late = Elapsed() - due;
+                    if (generation == Generation) Interlocked.Increment(ref _presentationTicks);
                     // When the video decoder stalls, drop stale frames and
                     // catch up to the audible clock instead of letting the
                     // audio run increasingly ahead of the image.
@@ -229,9 +319,23 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                             droppedFrames - reportedDropped);
                         reportedPresented = shownFrames;
                         reportedDropped = droppedFrames;
+                        var queueMs = 0d;
+                        var endpointMs = 0d;
+                        if (audioClock is not null)
+                        {
+                            queueMs = loop ? loopSeconds * 1000 :
+                                handoff?.QueueMs ?? buffers.Min(b => b.BufferedBytes * 1000d / b.WaveFormat.AverageBytesPerSecond);
+                            endpointMs = Math.Max(0, ((delivery?.SubmittedSeconds ?? 0) - audioClock.Seconds) * 1000);
+                            RendererProfiler.Observe("Audio PCM lookahead (ms)", queueMs);
+                            RendererProfiler.Observe("Audio estimated endpoint lead (ms)", endpointMs);
+                            RendererProfiler.Observe("Audio underrun frames", handoff?.UnderrunFrames ?? renderAudio.UnderrunFrames);
+                            RendererProfiler.Observe("Audio device clock vs wall (ms)",
+                                (fallbackClock.Elapsed.TotalSeconds - audioClock.Seconds) * 1000);
+                        }
                         PlaybackTelemetry?.Invoke(generation, new PreviewPlaybackTelemetry(
-                            shownFrames, droppedFrames, maxLatenessMs,
-                            Math.Max(0, Elapsed())));
+                            shownFrames, droppedFrames, maxLatenessMs, Math.Max(0, Elapsed()),
+                            queueMs, endpointMs, handoff?.UnderrunFrames ?? renderAudio.UnderrunFrames,
+                            output is WasapiOut ? "WASAPI" : output is WaveOutEvent ? "WaveOut" : null));
                         telemetryWatch.Restart();
                         maxLatenessMs = 0;
                     }
@@ -265,6 +369,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                   videoCancellation.Cancel();
             }
 
+            playbackToken.ThrowIfCancellationRequested();
             if (!clockStarted && !token.IsCancellationRequested && generation == Generation)
                 throw new InvalidOperationException("Playback decoder returned no video frames.");
 
@@ -276,17 +381,16 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 var end = Math.Max(0, playbackEnd - origin);
                 double Elapsed()
                 {
-                    var seconds = audioClock?.Seconds ?? fallbackClock.Elapsed.TotalSeconds;
-                    if (strictAudio && audioClock?.DeviceUnavailable == true)
-                        throw new InvalidOperationException("Audio preview: trim loop lost the audio clock.");
-                    return seconds;
+                    CheckAudioHealth();
+                    return audioClock?.Seconds ?? fallbackClock.Elapsed.TotalSeconds;
                 }
-                while (!token.IsCancellationRequested &&
+                while (!playbackToken.IsCancellationRequested &&
                        generation == Generation && Elapsed() < end)
                     await Task.Delay(TimeSpan.FromMilliseconds(
-                        Math.Clamp((end - Elapsed()) * 1000, 1, 15)), token);
+                        Math.Clamp((end - Elapsed()) * 1000, 1, 15)), playbackToken);
             }
 
+            playbackToken.ThrowIfCancellationRequested();
             if (!token.IsCancellationRequested && generation == Generation)
             {
                 // PCM is bounded to the requested end; stop the output before
@@ -296,16 +400,29 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 SegmentFinished?.Invoke(generation, playbackEnd);
             }
         }
-        catch (OperationCanceledException) { }
+        catch (OperationCanceledException) when (playbackToken.IsCancellationRequested)
+        {
+            if (Volatile.Read(ref workerFailure) is { } error &&
+                !token.IsCancellationRequested && generation == Generation)
+                PlaybackFailed?.Invoke(generation, error);
+        }
         catch (Exception ex)
         {
             if (!token.IsCancellationRequested && generation == Generation)
-                PlaybackFailed?.Invoke(generation, ex.Message);
+                PlaybackFailed?.Invoke(generation, Volatile.Read(ref workerFailure) ?? ex.Message);
         }
         finally
         {
             workersCancel.Cancel();
             audioCancel.Cancel();
+            // End callback reads before retiring graph leases.
+            try { output?.Stop(); }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline audio device stop", ex); }
+            if (handoff is not null)
+            {
+                try { await handoff.DisposeAsync(); }
+                catch (Exception ex) { DiagnosticsLog.LogIgnored("Audio graph handoff cleanup", ex); }
+            }
             // Stop may have already killed the active FFmpeg children.
             // Wait for both producers so no old-generation task can keep
             // writing PCM or touching a process after the output is disposed.
@@ -329,7 +446,10 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     _playing = false;
                     _gpuFirst = false;
                     _video = null;
-                    _audio = null;
+                    _audioProcesses.Clear();
+                    _realtimeAudioMix = null;
+                    _vst3LiveControls = null;
+                    _audioHandoff = null;
                     _output = null;
                     _videoCancellation = null;
                     _videoSwitch = null;
@@ -345,6 +465,86 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     /// times as the software compositor. The channel bounds lookahead and
     /// cancellation drains any old generation without retaining buffers.
     /// </summary>
+    internal static async IAsyncEnumerable<PreviewFrame> ReadFramesWithWatchdog(
+        ChannelReader<PreviewFrame> reader, Action checkHealth,
+        [EnumeratorCancellation] CancellationToken token, Func<bool> started)
+    {
+        while (true)
+        {
+            var ready = reader.WaitToReadAsync(token).AsTask();
+            var waiting = Stopwatch.StartNew();
+            while (!ready.IsCompleted)
+            {
+                try { await ready.WaitAsync(TimeSpan.FromMilliseconds(100), token); }
+                catch (TimeoutException)
+                {
+                    checkHealth();
+                    // A video decoder can hang on a damaged file or remote
+                    // drive after audio has started. Do not leave the output
+                    // playing indefinitely without any picture deadlines.
+                    if (waiting.Elapsed > TimeSpan.FromSeconds(started() ? 10 : 30))
+                        throw new TimeoutException("Video preview: decoder stopped producing frames.");
+                }
+            }
+            if (!await ready) yield break;
+            while (reader.TryRead(out var frame)) yield return frame;
+        }
+    }
+
+    private async Task ProduceLoopVideoAsync(RenderSequence sequence, double origin,
+        PreviewDecodeMode mode, int generation, bool gpuFirst,
+        ChannelWriter<PreviewFrame> writer, CancellationToken token, double playbackEnd)
+    {
+        try
+        {
+            for (long iteration = 0; !token.IsCancellationRequested; iteration++)
+            {
+                var queue = Channel.CreateBounded<PreviewFrame>(new BoundedChannelOptions(2)
+                { SingleReader = true, SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
+                using var passCancel = CancellationTokenSource.CreateLinkedTokenSource(token);
+                var producer = gpuFirst
+                    ? Task.Run(() => ProduceGpuFrameTimesAsync(sequence, origin, generation,
+                        queue.Writer, passCancel.Token, playbackEnd))
+                    : Task.Run(() => ProduceVideoAsync(sequence, origin, mode, generation,
+                        queue.Writer, passCancel.Token, playbackEnd));
+                var count = 0;
+                try
+                {
+                    await foreach (var frame in queue.Reader.ReadAllAsync(token))
+                    {
+                        try
+                        {
+                            await writer.WriteAsync(frame with { LoopIteration = iteration }, token);
+                            count++;
+                        }
+                        catch
+                        {
+                            if (!gpuFirst) ArrayPool<byte>.Shared.Return(frame.Pixels);
+                            throw;
+                        }
+                    }
+                    await producer;
+                    if (count == 0 && !token.IsCancellationRequested)
+                        throw new InvalidOperationException("Trim loop returned no frames.");
+                }
+                finally
+                {
+                    passCancel.Cancel();
+                    try { await producer; }
+                    catch (OperationCanceledException) { }
+                    finally
+                    {
+                        while (queue.Reader.TryRead(out var frame))
+                            if (!gpuFirst) ArrayPool<byte>.Shared.Return(frame.Pixels);
+                    }
+                }
+            }
+            writer.TryComplete();
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { writer.TryComplete(); }
+        catch (Exception ex) { writer.TryComplete(ex); }
+    }
+
     private static async Task ProduceGpuFrameTimesAsync(RenderSequence sequence,
         double origin, int generation, ChannelWriter<PreviewFrame> writer,
         CancellationToken token, double playbackEnd)
@@ -577,7 +777,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
 
     private async Task ProduceAudioAsync(RenderSequence sequence, double start,
         BufferedWaveProvider pcm, TaskCompletionSource<bool> primed,
-        int generation, CancellationToken token, double playbackEnd)
+        int generation, CancellationToken token, double playbackEnd, bool floatAudio, bool wholeLoop)
     {
         Process? process = null;
         Task<string>? stderr = null;
@@ -586,19 +786,20 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         {
             var position = start;
             var block = new byte[16384];
-            var bytesPerSecond = SampleRate * Channels * BytesPerSample;
+            var frameBytes = pcm.WaveFormat.BlockAlign;
+            var bytesPerSecond = pcm.WaveFormat.AverageBytesPerSecond;
             var primeBytes = (int)(bytesPerSecond * AudioPrimeSeconds);
-            var maxBufferedBytes = (int)(bytesPerSecond * AudioLookAheadSeconds);
+            var maxBufferedBytes = (int)(bytesPerSecond * (wholeLoop ? 3.5 : AudioLookAheadSeconds));
             while (!token.IsCancellationRequested &&
                    position < playbackEnd - .25 / sequence.FramesPerSecond)
             {
                 var window = TimelinePreviewGraph.Slice(sequence, position,
-                    Math.Min(TimelinePreviewGraph.WindowSeconds, playbackEnd - position));
+                    RealtimeAudioMix.WindowSeconds(sequence, position, playbackEnd));
                 var end = position + window.DurationSeconds;
                 var startSample = (long)Math.Round(position * SampleRate);
                 var endSample = (long)Math.Round(end * SampleRate);
-                var remaining = (endSample - startSample) *
-                    Channels * BytesPerSample;
+                var remaining = (endSample - startSample) * frameBytes;
+                var carry = 0;
 
                 try
                 {
@@ -608,7 +809,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     script = await WriteScriptAsync(
                         TimelinePreviewGraph.AudioFilter(audioWindow), token);
                     process = StartProcess(audioWindow, script, video: false,
-                        hardware: false, maxFrames: 0);
+                        hardware: false, maxFrames: 0, floatAudio: floatAudio);
                     if (!RememberAudio(process, generation)) return;
                     using var cancellation = token.Register(
                         () => FfmpegMediaService.Kill(process));
@@ -622,13 +823,17 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         while (pcm.BufferedBytes > maxBufferedBytes)
                             await Task.Delay(10, token);
 
-                        var request = (int)Math.Min(block.Length, remaining);
+                        var request = (int)Math.Min(block.Length - carry, remaining);
                         var count = await process.StandardOutput.BaseStream.ReadAsync(
-                            block.AsMemory(0, request), token);
+                            block.AsMemory(carry, request), token);
                         if (count == 0) break;
-                        pcm.AddSamples(block, 0, count);
+                        var total = carry + count;
+                        var aligned = total - total % frameBytes;
+                        if (aligned > 0) pcm.AddSamples(block, 0, aligned);
+                        carry = total - aligned;
+                        if (carry > 0) Buffer.BlockCopy(block, aligned, block, 0, carry);
                         remaining -= count;
-                        if (pcm.BufferedBytes >= primeBytes)
+                        if (!wholeLoop && pcm.BufferedBytes >= primeBytes)
                             primed.TrySetResult(true);
                     }
 
@@ -639,7 +844,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     await process.StandardOutput.BaseStream.CopyToAsync(
                         Stream.Null, token);
                     await process.WaitForExitAsync(token);
-                    if (process.ExitCode != 0 || remaining > bytesPerSecond / 100)
+                    if (process.ExitCode != 0 || carry != 0 || remaining > bytesPerSecond / 100)
                         throw new InvalidOperationException(
                             $"FFmpeg audio mix incomplete ({remaining} bytes missing): " +
                             (stderr is null ? "" : await stderr));
@@ -661,7 +866,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     }
                     lock (_gate)
                     {
-                        if (ReferenceEquals(_audio, process)) _audio = null;
+                        if (process is not null) _audioProcesses.Remove(process);
                     }
                     process?.Dispose();
                     Delete(script);
@@ -669,17 +874,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     stderr = null;
                     script = null;
                 }
-                position = Math.Round(end * sequence.FramesPerSecond) / sequence.FramesPerSecond;
+                position = end;
             }
             primed.TrySetResult(pcm.BufferedBytes > 0);
         }
-        catch (OperationCanceledException) { primed.TrySetResult(false); }
-        catch (Exception ex)
-        {
-            primed.TrySetResult(false);
-            if (!token.IsCancellationRequested && generation == Generation)
-                PlaybackFailed?.Invoke(generation, "Audio preview: " + ex.Message);
-        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { primed.TrySetResult(false); }
         finally
         {
             primed.TrySetResult(false);
@@ -687,15 +886,61 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     }
 
     /// <summary>
-    /// Hardware waveOutGetPosition reports bytes actually played (rather
-    /// than the number of bytes queued by FFmpeg). It is sampled on the
-    /// presentation worker, so all video frames follow that same clock.
+    /// Hardware output position reports bytes actually played (rather
+    /// than bytes queued by FFmpeg). Both endpoints use their own hardware
+    /// format and a single presentation clock.
     /// </summary>
+    private static IWavePlayer OpenAudioDevice(IWaveProvider provider, out DeviceAudioClock clock)
+    {
+        IWavePlayer? wasapi = null;
+        try
+        {
+            // Shared/event-driven mode retains compatibility with the
+            // endpoint's native format; the clock uses that format below.
+            wasapi = new WasapiOut(AudioClientShareMode.Shared, true, 50);
+            wasapi.Init(provider);
+            // Validate the clock before accepting this endpoint, rather
+            // than losing the WaveOut fallback on an unusable WASAPI clock.
+            clock = new DeviceAudioClock((IWavePosition)wasapi);
+            return wasapi;
+        }
+        catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
+        {
+            DiagnosticsLog.LogIgnored("WASAPI preview initialization; using WaveOut", ex);
+            try { wasapi?.Dispose(); }
+            catch (Exception cleanup) { DiagnosticsLog.LogIgnored("WASAPI cleanup", cleanup); }
+        }
+        var legacy = new WaveOutEvent { DesiredLatency = 90, NumberOfBuffers = 3 };
+        try
+        {
+            legacy.Init(provider);
+            clock = new DeviceAudioClock(legacy);
+            return legacy;
+        }
+        catch { legacy.Dispose(); throw; }
+    }
+
+    private sealed class AudioDeliveryCounter : IWaveProvider
+    {
+        private readonly IWaveProvider _source;
+        private long _bytes;
+        public AudioDeliveryCounter(IWaveProvider source) => _source = source;
+        public WaveFormat WaveFormat => _source.WaveFormat;
+        public double SubmittedSeconds => Interlocked.Read(ref _bytes) /
+            (double)WaveFormat.AverageBytesPerSecond;
+        public int Read(byte[] buffer, int offset, int count)
+        {
+            var read = _source.Read(buffer, offset, count);
+            Interlocked.Add(ref _bytes, read);
+            return read;
+        }
+    }
+
     private sealed class DeviceAudioClock
     {
-        private readonly WaveOutEvent _output;
+        private readonly IWavePosition _output;
         private readonly int _bytesPerSecond;
-        private readonly Stopwatch _watch = Stopwatch.StartNew();
+        private readonly Stopwatch _watch = new();
         private readonly long _initial;
         private long _previous;
         private long _wraps;
@@ -703,12 +948,15 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         private double _lastAdvanceAt;
         private bool _deviceUnavailable;
 
-        public DeviceAudioClock(WaveOutEvent output, int bytesPerSecond)
+        public DeviceAudioClock(IWavePosition output)
         {
             _output = output;
-            _bytesPerSecond = bytesPerSecond;
+            _bytesPerSecond = output.OutputWaveFormat.AverageBytesPerSecond;
+            if (_bytesPerSecond <= 0) throw new InvalidOperationException("Invalid audio endpoint clock format.");
             _initial = _previous = output.GetPosition();
         }
+
+        public void MarkStarted() => _watch.Restart();
 
         public bool DeviceUnavailable => _deviceUnavailable;
 
@@ -725,7 +973,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                     var position = _output.GetPosition();
                     // Some winmm drivers expose a wrapping 32-bit byte
                     // position. A long recording must survive those wraps.
-                    if (position < _previous &&
+                    if (_output is WaveOutEvent && position < _previous &&
                         _previous - position > int.MaxValue)
                         _wraps += 1L << 32;
                     _previous = position;

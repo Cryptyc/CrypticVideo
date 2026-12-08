@@ -7,8 +7,8 @@ namespace CrypticVideo.Services;
 
 /// <summary>
 /// Bounded-window realtime FFmpeg compositor. Video and mixed stereo PCM
-/// are decoded ahead of playback in independent 60-second windows. A single
-/// WaveOut device runs continuously across those windows; video is presented
+/// are decoded ahead of playback independently. A single WASAPI (or WaveOut
+/// compatibility) device runs continuously across audio windows; video is presented
 /// against its output-device sample position rather than an unrelated timer.
 ///
 /// The filter graph is shared with MP4 export, so video layering, transforms,
@@ -24,8 +24,21 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     private readonly object _gate = new();
     private CancellationTokenSource? _cancel;
     private Process? _video;
-    private Process? _audio;
-    private WaveOutEvent? _output;
+    private readonly HashSet<Process> _audioProcesses = new();
+    private readonly HashSet<Task> _playbackWorkers = new();
+
+    // Capture all extant generations, including superseded ones, before
+    // deleting any prepared media that their decoders may still have open.
+    internal Task DrainPlaybackAsync()
+    {
+        lock (_gate) return Task.WhenAll(_playbackWorkers.ToArray());
+    }
+    private IWavePlayer? _output;
+    private RealtimeAudioMix? _realtimeAudioMix;
+    private Vst3LiveControls? _vst3LiveControls;
+    private AudioGraphHandoff? _audioHandoff;
+    private long _presentationTicks;
+    internal long PresentationTicks => Interlocked.Read(ref _presentationTicks);
     private CancellationTokenSource? _videoCancellation;
     private VideoSwitchRequest? _videoSwitch;
     private sealed record VideoSwitchRequest(RenderSequence Sequence, double Time, int Graph);
@@ -79,7 +92,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         lock (_gate)
         {
             if (_video is not null) RendererProfiler.Register(_video);
-            if (_audio is not null) RendererProfiler.Register(_audio);
+            foreach (var audio in _audioProcesses) RendererProfiler.Register(audio);
         }
     }
 
@@ -89,7 +102,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     private bool _boundedPlayback;
 
     public int Play(RenderSequence sequence, double start,
-        PreviewDecodeMode mode, bool gpuFirst = false, double? endAt = null)
+        PreviewDecodeMode mode, bool gpuFirst = false, double? endAt = null,
+        bool streamVst3 = false, bool loop = false)
     {
         Stop();
         // Keep all original clip geometry for source mapping, transitions
@@ -100,7 +114,15 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 throw new ArgumentOutOfRangeException(nameof(endAt));
             endAt = Math.Min(end, sequence.DurationSeconds);
         }
+        if (loop && (!endAt.HasValue || LoopPcmProvider.Frames(start, endAt.Value) <= 0 ||
+            endAt.Value - start > LoopPcmProvider.MaximumSeconds))
+            throw new ArgumentOutOfRangeException(nameof(loop), "Trim loop exceeds bounded PCM storage.");
+        if (streamVst3 && !Vst3RealtimePreview.CanStream(sequence))
+            throw new ArgumentException("Unsupported realtime VST3 graph.", nameof(sequence));
+        var realtimeMix = endAt.HasValue || streamVst3 ? null : RealtimeAudioMix.TryCreate(sequence);
+        var vstControls = streamVst3 && !endAt.HasValue ? Vst3LiveControls.TryCreate(sequence) : null;
         Interlocked.Exchange(ref _slowPreviewWindows, 0);
+        Interlocked.Exchange(ref _presentationTicks, 0);
         var cancellation = new CancellationTokenSource();
         int generation;
         lock (_gate)
@@ -111,19 +133,53 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             _playing = true;
             _gpuFirst = gpuFirst;
             _boundedPlayback = endAt.HasValue;
+            _realtimeAudioMix = realtimeMix;
+            _vst3LiveControls = vstControls;
         }
-        _ = Task.Run(async () =>
+        var playbackWorker = Task.Run(async () =>
         {
             try
             {
+                // Reserve the whole graph before opening any of its
+                // persistent children. A superseded generation releases
+                // its lease only after producer cleanup.
+                var reference = !streamVst3 && realtimeMix is null &&
+                    !Vst3AudioPreparation.HasEffects(sequence) && Vst3RealtimePreview.CanStageReference(sequence);
+                using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
+                limit.CancelAfter(TimeSpan.FromSeconds(8));
+                using var admission = await AudioGraphAdmission.Shared.AcquirePrimaryAsync(
+                    AudioGraphAdmission.Estimate(sequence, realtimeMix, streamVst3, reference), limit.Token);
+                limit.CancelAfter(Timeout.InfiniteTimeSpan);
+                AudioGraphAdmission.ObservePlayback();
                 await PlayContinuouslyAsync(sequence, start, mode,
-                    generation, gpuFirst, cancellation.Token, endAt);
+                    generation, gpuFirst, cancellation.Token, endAt, realtimeMix, streamVst3, loop, vstControls, admission);
+            }
+            catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                if (generation == Generation)
+                    PlaybackFailed?.Invoke(generation, "Audio preview admission/start: " + ex.Message);
             }
             finally
             {
+                lock (_gate)
+                {
+                    if (generation == _generation)
+                    {
+                        _playing = false;
+                        _cancel = null;
+                        _realtimeAudioMix = null;
+                        _vst3LiveControls = null;
+                    }
+                }
                 cancellation.Dispose();
             }
         });
+        lock (_gate) _playbackWorkers.Add(playbackWorker);
+        _ = playbackWorker.ContinueWith(completed =>
+        {
+            lock (_gate) _playbackWorkers.Remove(completed);
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         return generation;
     }
 
@@ -154,6 +210,63 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         return true;
     }
 
+    internal bool TryUpdateRealtimeAudio(RenderSequence sequence, int generation)
+    {
+        RealtimeAudioMix? current;
+        AudioGraphHandoff? handoff;
+        lock (_gate)
+        {
+            if (!_playing || generation != _generation || _boundedPlayback) return false;
+            current = _realtimeAudioMix;
+            handoff = _audioHandoff;
+        }
+        if (handoff is not null) return handoff.TryUpdateManaged(sequence);
+        if (current is null) return false;
+        var next = RealtimeAudioMix.TryCreate(sequence);
+        if (next is null || !current.CompatibleWith(next)) return false;
+        lock (_gate)
+        {
+            if (!_playing || generation != _generation ||
+                !ReferenceEquals(current, _realtimeAudioMix)) return false;
+            current.Publish(next.Parameters);
+            return true;
+        }
+    }
+
+    internal bool TryUpdateVst3Audio(RenderSequence sequence, int generation)
+    {
+        Vst3LiveControls? current;
+        AudioGraphHandoff? handoff;
+        lock (_gate)
+        {
+            if (!_playing || generation != _generation || _boundedPlayback) return false;
+            current = _vst3LiveControls;
+            handoff = _audioHandoff;
+        }
+        if (handoff is not null) return handoff.TryUpdatePlugins(sequence);
+        if (current is null) return false;
+        var next = Vst3LiveControls.TryCreate(sequence);
+        if (next is null || !current.CompatibleWith(next)) return false;
+        lock (_gate)
+        {
+            if (!_playing || generation != _generation || !ReferenceEquals(current, _vst3LiveControls))
+                return false;
+            current.Publish(next);
+            return true;
+        }
+    }
+
+    internal bool TryQueueAudioGraphUpdate(RenderSequence sequence, int generation)
+    {
+        AudioGraphHandoff? handoff;
+        lock (_gate)
+        {
+            if (!_playing || generation != _generation || _boundedPlayback) return false;
+            handoff = _audioHandoff;
+        }
+        return handoff?.TryQueue(sequence) == true;
+    }
+
     private VideoSwitchRequest? ConsumeVideoSwitch(int generation)
     {
         lock (_gate)
@@ -172,8 +285,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     public void Stop()
     {
         CancellationTokenSource? cancellation;
-        Process? video, audio;
-        WaveOutEvent? output;
+        Process? video;
+        Process[] audio;
+        IWavePlayer? output;
         lock (_gate)
         {
             ++_generation;
@@ -183,13 +297,18 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             cancellation = _cancel;
             _cancel = null;
             video = _video;
-            audio = _audio;
+            audio = _audioProcesses.ToArray();
+            _audioProcesses.Clear();
             output = _output;
+            _output = null;
+            _realtimeAudioMix = null;
+            _vst3LiveControls = null;
+            _audioHandoff = null;
         }
         try { cancellation?.Cancel(); }
         catch (ObjectDisposedException) { }
         FfmpegMediaService.Kill(video);
-        FfmpegMediaService.Kill(audio);
+        foreach (var process in audio) FfmpegMediaService.Kill(process);
         try { output?.Stop(); } catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline audio device stop", ex); }
     }
 
@@ -208,17 +327,21 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         lock (_gate)
         {
             if (generation != _generation) return false;
-            _audio = process;
+            _audioProcesses.Add(process);
             return true;
         }
     }
 
-    private bool RememberOutput(WaveOutEvent output, int generation)
+    private bool StartOutput(IWavePlayer output, int generation, AudioGraphHandoff? handoff)
     {
         lock (_gate)
         {
-            if (generation != _generation) return false;
+            if (generation != _generation || !_playing) return false;
             _output = output;
+            _audioHandoff = handoff;
+            // Serialize publication and start against Stop: an obsolete
+            // generation must never reopen its device after cancellation.
+            output.Play();
             return true;
         }
     }

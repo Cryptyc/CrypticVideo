@@ -36,7 +36,7 @@ internal static class DialogueCleanupFilterBuilder
             if (s.NoiseBands is { Length: 15 } bands)
                 denoise += ":nt=c:bn='" + string.Join(" ",
                     bands.Select(N)) + "'";
-            filters.Add(denoise);
+            filters.Add(AudioMixerFilterBuilder.CompensatedDenoise(denoise));
         }
 
         if (s.EnhanceVoice)
