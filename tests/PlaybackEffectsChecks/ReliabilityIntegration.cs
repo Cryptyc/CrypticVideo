@@ -50,7 +50,7 @@ internal static class ReliabilityIntegration
             var random = new Random(seed);
             var destination = Path.Combine(folder, "delivery.mp4");
             var referenceHashes = new Dictionary<(int Project, int Frame), byte[]>();
-            using var player = new FfmpegTimelinePreviewPlayer();
+            using var player = new FfmpegTimelinePreviewPlayer { ResolutionMode = PreviewResolutionMode.Balanced };
             var cache = new CompositeStillCache();
             for (int round = 0; round < rounds; round++)
             {
@@ -67,11 +67,18 @@ internal static class ReliabilityIntegration
                 var sequence = TimelineRenderService.Capture(project);
                 int frame = random.Next(5, 100);
                 var position = SequenceTimecode.SecondsAt(frame, sequence.FrameRate);
-                var direct = await FfmpegTimelinePreviewPlayer.DecodeStillAsync(sequence, position,
-                    PreviewDecodeMode.Software, token);
+                byte[]? direct = null;
+                await FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(sequence, position, 1,
+                    PreviewDecodeMode.Software, (_, pixels) =>
+                    {
+                        direct = pixels;
+                        return Task.CompletedTask;
+                    }, token, resolution: PreviewResolutionMode.Balanced);
                 Require(direct is not null && direct.Length == FfmpegMediaService.FrameByteCount,
                     "Real decoder returned incomplete image.");
                 var digest = SHA256.HashData(direct!);
+                if (referenceHashes.TryGetValue((1 - which, frame), out var other))
+                    Require(!other.SequenceEqual(digest), "Distinct project sources returned identical pixels.");
                 if (referenceHashes.TryGetValue((which, frame), out var reference))
                     Require(reference.SequenceEqual(digest), "Repeated seek returned different pixels.");
                 else referenceHashes[(which, frame)] = digest;
@@ -89,10 +96,17 @@ internal static class ReliabilityIntegration
                             PreviewDecodeMode.Software, (_, pixels) =>
                             {
                                 Require(pixels.Length == FfmpegMediaService.FrameByteCount, "Truncated burst frame.");
+                                long difference = 0;
+                                for (int i = 0; i < pixels.Length; i += 4)
+                                    difference += Math.Abs(pixels[i] - direct![i]) +
+                                        Math.Abs(pixels[i + 1] - direct[i + 1]) +
+                                        Math.Abs(pixels[i + 2] - direct[i + 2]);
+                                Require(difference / (pixels.Length / 4d * 3) <= 10,
+                                    "Real burst first frame differs from independent seek.");
                                 received++;
                                 abort.Cancel();
                                 return Task.CompletedTask;
-                            }, abort.Token);
+                            }, abort.Token, resolution: PreviewResolutionMode.Balanced);
                         throw new InvalidOperationException("Cancelled decoder completed successfully.");
                     }
                     catch (OperationCanceledException) when (received == 1 && !token.IsCancellationRequested) { }
