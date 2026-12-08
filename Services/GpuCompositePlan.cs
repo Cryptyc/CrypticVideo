@@ -179,7 +179,7 @@ internal sealed class GpuCompositePlan
                 Array.Empty<ClipMask>();
             if (masks.Length > ClipMask.MaxPerClip || masks.Any(m =>
                 m.Application == MaskApplication.CornerPin ||
-                !ClipMask.IsValid(m, clip.Duration + clip.MaskLocalStart) ||
+                !ClipMask.IsValid(m, clip.FullMaskDuration) ||
                 m.OutlineVertexCount > GpuLayerConstants.MaskVertexBudget))
                 throw new NotSupportedException(
                     "Native mask bank exceeds its validated four-mask/128 vertices per mask budget.");

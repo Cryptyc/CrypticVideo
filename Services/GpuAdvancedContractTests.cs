@@ -81,6 +81,20 @@ internal static class GpuAdvancedContractTests
             frame.Layers[0].Effect1.X == 2 &&
             frame.Layers[0].Effect1.Y > 0,
             "Up to four ordered effect-stack entries must retain automation.");
+        // A sliced preview keeps full mask curves and uses MaskLocalStart
+        // to evaluate the original clock. Future keys must not force CPU fallback.
+        var animatedMask=adjustment with {
+            VideoTransition=VideoTransitionKind.None,VideoFadeIn=0,VideoFadeOut=0,
+            Effects=adjustment.Effects with { Masks=new[]{
+                new ClipMask("window",Track:new[]{
+                    new MaskTrackPoint(0,.2,.5),new MaskTrackPoint(4,.8,.5) })
+            }}
+        };
+        var window=TimelinePreviewGraph.Slice(Sequence(animatedMask),1,1);
+        var windowBank=GpuCompositePlan.Build(window,Array.Empty<MediaAsset>()).Evaluate(.5).Layers[0];
+        Require(window.Clips[0].FullMaskDuration==4 &&
+            Math.Abs(windowBank.MaskBank[4].X-.425f)<1e-5,
+            "sliced native preview rejected future mask keys or evaluated the wrong clock");
         var analytic = adjustment with
         {
             Effects = adjustment.Effects with { Grade = new ColorGrade(), EffectStack = new[] {

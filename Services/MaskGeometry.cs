@@ -14,6 +14,24 @@ internal static class MaskGeometry
             ? (double)asset.Height / asset.Width : (double)asset.Width / asset.Height;
     }
 
+    internal static double SourceAspect(EditorProject project,TimelineClip clip,double fallback)
+    {
+        if(!string.IsNullOrEmpty(clip.SourceSequenceId))
+            return project.Sequences.FirstOrDefault(s=>s.Id==clip.SourceSequenceId)?.Settings.AspectRatio??fallback;
+        return SourceAspect(project.Media.FirstOrDefault(a=>a.Id==clip.MediaId),fallback);
+    }
+
+    internal static (double Zoom,double Rotation,double X,double Y) AffineAt(TimelineClip clip,double time)
+    {
+        // Evaluating four affine channels must not repeatedly deep-copy a
+        // potentially large mask/roto bank via TimelineClip.GetEffects().
+        var fx=new ClipEffects(RotationDegrees:clip.RotationDegrees,Zoom:clip.Zoom,
+            PositionX:clip.PositionX,PositionY:clip.PositionY);
+        double Value(ClipKeyframeProperty p)=>ClipKeyframeMath.Evaluate(fx,clip.Keyframes,p,time);
+        return (Value(ClipKeyframeProperty.Zoom),Value(ClipKeyframeProperty.Rotation),
+            Value(ClipKeyframeProperty.PositionX),Value(ClipKeyframeProperty.PositionY));
+    }
+
     internal static (double Width, double Height) RasterSize(CanvasFit fit,
         double sourceAspect, double canvasWidth, double canvasHeight)
     {

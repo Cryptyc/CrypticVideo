@@ -597,15 +597,11 @@ internal sealed class MaskPanel : UserControl
                 source.Masks.Any(m=>m.Enabled && m.Application==MaskApplication.CornerPin) ||
                 ProfessionalTransitionLibrary.IsProfessional(source.VideoTransition))
                 throw new InvalidOperationException("Corner pinning requires a source without stabilization, time remapping, projective warp or a professional transition.");
-            var asset=project.Media.FirstOrDefault(a=>a.Id==source.MediaId);
             var (w,h)=project.SequenceSettings.FitWithin(FfmpegMediaService.PreviewWidth,FfmpegMediaService.PreviewHeight);
-            var raster=MaskGeometry.RasterSize(source.Fit,MaskGeometry.SourceAspect(asset,(double)w/h),w,h);
+            var raster=MaskGeometry.RasterSize(source.Fit,MaskGeometry.SourceAspect(project,source,(double)w/h),w,h);
             IReadOnlyList<MaskVertex> ToCanvas(double time,IReadOnlyList<MaskVertex> points)
             {
-                var zoom=source.EffectValue(ClipKeyframeProperty.Zoom,time);
-                var rotation=source.EffectValue(ClipKeyframeProperty.Rotation,time);
-                var x=source.EffectValue(ClipKeyframeProperty.PositionX,time);
-                var y=source.EffectValue(ClipKeyframeProperty.PositionY,time);
+                var (zoom,rotation,x,y)=MaskGeometry.AffineAt(source,time);
                 return points.Select(v=>{
                     var point=MaskGeometry.CanvasPoint(v.X,v.Y,raster.Width,raster.Height,w,h,zoom,rotation,x,y);
                     return new MaskVertex(point.X,point.Y);
@@ -639,7 +635,7 @@ internal sealed class MaskPanel : UserControl
         if (_host.IsTrackingMask || source is null || mask is null ||
             mask.Application==MaskApplication.CornerPin ||
             (mask.Track is not { Count: > 0 } && mask.PolygonKeys is not { Count: > 1 }) ||
-            target is null || source.IsAudio || target.IsAudio ||
+            target is null || source.IsAudio || target.IsAudio || target.IsAdjustmentLayer ||
             target.TrackIndex >= source.TrackIndex ||
             project.LockedTracks[target.TrackIndex] || project.LockedTracks[source.TrackIndex]) return;
         if (source.Stabilization.Enabled || source.TimeRemap.Enabled ||
@@ -678,9 +674,8 @@ internal sealed class MaskPanel : UserControl
 
         var (spaceWidth, spaceHeight) = project.SequenceSettings.FitWithin(
             FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight);
-        var asset=project.Media.FirstOrDefault(a=>a.Id==source.MediaId);
         var raster=MaskGeometry.RasterSize(source.Fit,
-            MaskGeometry.SourceAspect(asset,(double)spaceWidth/spaceHeight),spaceWidth,spaceHeight);
+            MaskGeometry.SourceAspect(project,source,(double)spaceWidth/spaceHeight),spaceWidth,spaceHeight);
         (double X,double Y) SubjectAt(double time)
         {
             var centre=mask.CenterAt(time);
@@ -689,11 +684,9 @@ internal sealed class MaskPanel : UserControl
                 var points=mask.VerticesAt(time);
                 centre=(points.Average(v=>v.X),points.Average(v=>v.Y));
             }
+            var affine=MaskGeometry.AffineAt(source,time);
             return MaskGeometry.CanvasPoint(centre.X,centre.Y,raster.Width,raster.Height,
-                spaceWidth,spaceHeight,source.EffectValue(ClipKeyframeProperty.Zoom,time),
-                source.EffectValue(ClipKeyframeProperty.Rotation,time),
-                source.EffectValue(ClipKeyframeProperty.PositionX,time),
-                source.EffectValue(ClipKeyframeProperty.PositionY,time));
+                spaceWidth,spaceHeight,affine.Zoom,affine.Rotation,affine.X,affine.Y);
         }
         var initial = SubjectAt(first - source.Start);
         var baseX = pinToSubject ? 0 :
@@ -701,6 +694,12 @@ internal sealed class MaskPanel : UserControl
         var baseY = pinToSubject ? 0 :
             target.EffectValue(ClipKeyframeProperty.PositionY, first - target.Start);
 
+        if(2L*times.Length+target.Keyframes.Count(k=>k.Property is not
+            (ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY))>2048)
+        {
+            _host.SetStatus("Motion attachment exceeds the clip keyframe budget; shorten the overlap.");
+            return;
+        }
         _host.BeginEdit();
         target.Keyframes.RemoveAll(k => k.Property is
             ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY);

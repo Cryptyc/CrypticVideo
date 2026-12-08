@@ -39,16 +39,16 @@ public partial class MainWindow
         }
         var mask = SelectedMask(clip);
         var local = ClipRelativeTime(clip);
-        var asset = _project.Media.FirstOrDefault(a => a.Id == clip.MediaId);
         var (w,h) = _project.SequenceSettings.FitWithin(FfmpegMediaService.PreviewWidth,FfmpegMediaService.PreviewHeight);
-        var raster = MaskGeometry.RasterSize(clip.Fit,MaskGeometry.SourceAspect(asset,(double)w/h),w,h);
+        var raster = MaskGeometry.RasterSize(clip.Fit,MaskGeometry.SourceAspect(_project,clip,(double)w/h),w,h);
+        var affine = MaskGeometry.AffineAt(clip,local);
         var canvasMask = clip.IsAdjustmentLayer || mask?.Application == MaskApplication.CornerPin;
         _maskOverlay.RasterWidth = canvasMask ? 1 : raster.Width/w;
         _maskOverlay.RasterHeight = canvasMask ? 1 : raster.Height/h;
-        _maskOverlay.Zoom = canvasMask ? 1 : clip.EffectValue(ClipKeyframeProperty.Zoom,local);
-        _maskOverlay.Rotation = canvasMask ? 0 : clip.EffectValue(ClipKeyframeProperty.Rotation,local);
-        _maskOverlay.OffsetX = canvasMask ? 0 : clip.EffectValue(ClipKeyframeProperty.PositionX,local)/w;
-        _maskOverlay.OffsetY = canvasMask ? 0 : clip.EffectValue(ClipKeyframeProperty.PositionY,local)/h;
+        _maskOverlay.Zoom = canvasMask ? 1 : affine.Zoom;
+        _maskOverlay.Rotation = canvasMask ? 0 : affine.Rotation;
+        _maskOverlay.OffsetX = canvasMask ? 0 : affine.X/w;
+        _maskOverlay.OffsetY = canvasMask ? 0 : affine.Y/h;
         _maskOverlay.Show(mask, local,
             !_project.LockedTracks[clip.TrackIndex] &&
             _maskTrackingCancellation is null && mask is not null &&
