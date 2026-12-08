@@ -74,9 +74,10 @@ internal static class FfmpegMediaService
         using var child = ChildProcess.Start(info, "ffprobe", token);
         var process = child.Process;
         string json, error;
+        Task<string>? stdout = null;
         try
         {
-            var stdout = process.StandardOutput.ReadToEndAsync(token);
+            stdout = process.StandardOutput.ReadToEndAsync(token);
             await process.WaitForExitAsync(token);
             json = await stdout;
             error = await child.Errors.WaitAsync(token);
@@ -87,6 +88,19 @@ internal static class FfmpegMediaService
                 $"Reading {Path.GetFileName(path)} took longer than {ProbeTimeout.TotalSeconds:0} seconds, so it was stopped. " +
                 "If the file is on a network or removable drive, check that the drive is connected and try again.",
                 new TimeoutException());
+        }
+        finally
+        {
+            // Portable-proxy probing is part of the admission lease.
+            // Join before deletion of the staging file or encoder retry.
+            ChildProcess.Kill(process);
+            await process.WaitForExitAsync(CancellationToken.None);
+            await child.Errors;
+            if (stdout is not null)
+            {
+                try { await stdout; }
+                catch (Exception ex) when (ex is OperationCanceledException or IOException) { }
+            }
         }
         if (process.ExitCode != 0)
             throw new InvalidOperationException($"ffprobe failed for {Path.GetFileName(path)}: {error.Trim()}");

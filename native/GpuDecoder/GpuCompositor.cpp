@@ -1048,6 +1048,8 @@ public:
         }
     }
 
+    void DiscardOwnDecoders() noexcept {_poolHealthy=false;}
+
     void InvalidatePool() noexcept {
         _poolHealthy=false;
         gDecoderPool.Trim(true);
@@ -1410,6 +1412,11 @@ __declspec(dllexport) void* __cdecl cv_composite_shared_handle(
 __declspec(dllexport) int __cdecl cv_composite_surface_count(
     void* handle) noexcept {
     return handle?kPoolSize:0;
+}
+__declspec(dllexport) void __cdecl cv_composite_close_unpooled(void* handle) noexcept {
+    auto* compositor=reinterpret_cast<Compositor*>(handle);
+    if(compositor) compositor->DiscardOwnDecoders();
+    delete compositor;
 }
 __declspec(dllexport) void __cdecl cv_composite_close(void* handle) noexcept {
     delete reinterpret_cast<Compositor*>(handle);

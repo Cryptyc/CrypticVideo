@@ -232,6 +232,7 @@ struct Decoder {
     double lastRequest{-1}, convertedPts{-1};
     int convertedDepth{};
     bool convertedValid{};
+    bool fatal{};
     bool hwFormatChosen{false};
     std::wstring error;
     int width{}, height{};
@@ -574,7 +575,7 @@ struct Decoder {
     // No graphics commands or decoder operations are allowed while idle.
     // Query device health and the actual adapter's process-local budget.
     bool PoolInfo(LUID expected, uint64_t* estimate) noexcept {
-        if (!device || device->GetDeviceRemovedReason()!=S_OK ||
+        if (fatal || !device || device->GetDeviceRemovedReason()!=S_OK ||
             !input || !input->pb || !(input->pb->seekable & AVIO_SEEKABLE_NORMAL))
             return false;
         ComPtr<IDXGIDevice> dxgi;
@@ -632,18 +633,22 @@ struct Decoder {
     int DecodeAt(double seconds, unsigned int slot,
         double* actualSeconds, int* bits) {
         inputWaitMs=0;
+        if(fatal) Fail("Native decoder is no longer reusable.");
         if (!std::isfinite(seconds) || seconds < 0 || slot >= outputCount)
             Fail("Invalid native hardware decode request.");
         // The compositor consumes exactly one output synchronously. Repeat
         // requests (live parameter changes, scrubs, or a busy later layer)
         // may hand off the previous converted texture without advancing PTS.
+        const double timebase=av_q2d(stream->time_base);
+        const double tolerance=(timebase>0?timebase:.001)+.01;
         if(outputCount==1 && convertedValid && !forceSeek &&
-            std::abs(seconds-lastRequest)<1e-9) {
+            seconds>=lastRequest && seconds<=convertedPts+tolerance) {
             auto& previous=output[0];
             const auto key=previous.mutex->AcquireSync(0,50);
             if(key==WAIT_TIMEOUT) return 1;
             if(key!=S_OK || previous.mutex->ReleaseSync(1)!=S_OK)
                 Fail("Cannot recycle the converted compositor frame.");
+            lastRequest=seconds;
             if(actualSeconds) *actualSeconds=convertedPts;
             if(bits) *bits=convertedDepth;
             return 0;
@@ -775,9 +780,11 @@ __declspec(dllexport) int __cdecl cv_gpu_decode(
             pts, depth);
     } catch (const std::exception& ex) {
         auto* decoder = reinterpret_cast<Decoder*>(handle);
+        decoder->fatal=true;
         decoder->error = Utf16(ex.what());
         return -1;
     } catch (...) {
+        reinterpret_cast<Decoder*>(handle)->fatal=true;
         reinterpret_cast<Decoder*>(handle)->error =
             L"Unknown D3D11VA driver/FFmpeg decoding failure.";
         return -1;

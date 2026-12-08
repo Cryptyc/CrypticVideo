@@ -188,6 +188,12 @@ internal sealed class NativeGpuCompositor : IDisposable
         if (handle != IntPtr.Zero) _api.Close(handle);
     }
 
+    internal void DisposeUnpooled()
+    {
+        var handle = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (handle != IntPtr.Zero) _api.CloseUnpooled(handle);
+    }
+
     internal static void ClearDecoderPool() => Api.ClearLoadedPool();
 
     internal static string DecoderPoolDiagnostics => Api.LoadedPoolDiagnostics;
@@ -224,6 +230,7 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly CountDelegate _count;
         private readonly ErrorDelegate _error;
         private readonly CloseDelegate _close;
+        private readonly CloseDelegate? _closeUnpooled;
         private readonly MetricsDelegate? _metrics;
         private readonly InputWaitDelegate? _inputWait;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -291,6 +298,8 @@ internal sealed class NativeGpuCompositor : IDisposable
             _count = Get<CountDelegate>("cv_composite_surface_count");
             _error = Get<ErrorDelegate>("cv_composite_error");
             _close = Get<CloseDelegate>("cv_composite_close");
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_close_unpooled", out var unpooled))
+                _closeUnpooled = Marshal.GetDelegateForFunctionPointer<CloseDelegate>(unpooled);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_metrics", out var metrics))
                 _metrics = Marshal.GetDelegateForFunctionPointer<MetricsDelegate>(metrics);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_input_wait_ms", out var inputWait))
@@ -377,5 +386,16 @@ internal sealed class NativeGpuCompositor : IDisposable
             _metrics is not null && _metrics(handle, out var sample) == 0
                 ? sample : FrameMetrics.Unavailable;
         public void Close(IntPtr handle) => _close(handle);
+        public void CloseUnpooled(IntPtr handle)
+        {
+            if (_closeUnpooled is not null) _closeUnpooled(handle);
+            else
+            {
+                // Intermediate PR DLLs may support pooling but not a
+                // per-handle discard. Clear the epoch before closing.
+                TrimPool(clear: true);
+                _close(handle);
+            }
+        }
     }
 }

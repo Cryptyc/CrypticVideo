@@ -169,7 +169,16 @@ internal static class ExportProfiles
         }
         finally
         {
-            child?.Dispose();
+            if (child is not null)
+            {
+                try
+                {
+                    ChildProcess.Kill(child.Process);
+                    await child.Process.WaitForExitAsync(CancellationToken.None);
+                    await child.Errors;
+                }
+                finally { child.Dispose(); }
+            }
         }
     }
 }

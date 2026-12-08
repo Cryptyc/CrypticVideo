@@ -225,7 +225,7 @@ internal sealed class ProxyMediaService : IDisposable
                             }
                             catch (Exception ex) when (
                                 attempt.IsCancellationRequested &&
-                                ex is OperationCanceledException or IOException or InvalidOperationException &&
+                                (ex is OperationCanceledException or IOException or InvalidOperationException) &&
                                 admission.Preemption.IsCancellationRequested &&
                                 !linked.IsCancellationRequested)
                             {

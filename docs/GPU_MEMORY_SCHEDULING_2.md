@@ -108,3 +108,23 @@ Existing adaptive quality and audio master clock policies remain in force.
 Diagnostics shows the current diagnosis, host evidence and proxy preemption
 count. Windows build, smoke execution, hardware parity and performance
 measurements remain unverified.
+
+## P1 review corrections
+
+- Invalid diagnostic capture arguments do not poison a valid pending frame.
+  Fatal decoder/compositor errors do not return uncertain keyed ownership
+  after a failed GPU fence. Repeated source-time requests reuse the converted
+  frame, short backward seeks reset the decode cursor, and eviction/reopen
+  verifies the original file identity.
+- Paused Busy responses retry the latest still epoch; idle trim is joined
+  before playback. Superseded opens are discarded without invalidating the
+  current generation. Old memory pressure expires, and persistent unavailable
+  timestamps fall back to a separately reset wall estimator.
+- Speculative cache admission yields to higher-priority proxy/explicit work,
+  current canceled tiles can resume, and measured tile cost excludes queue
+  delay. Proxy, cache and export process cleanup joins before returning
+  admission; helper probes and audio preparation are also joined on cancel.
+  Proxy retry distinguishes scheduler preemption from user cancellation.
+
+Review is source-level; Windows runtime behavior and new regression cases
+still require local execution.

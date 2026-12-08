@@ -402,6 +402,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         }
         catch (Exception ex)
         {
+            if (generation != _generation) return false;
             if (reportFailure)
                 Fail("Native GPU compositor unavailable: " + ex.Message);
             else
@@ -415,7 +416,11 @@ internal sealed class NativeGpuCompositingSurface : Control
             }
             return false;
         }
-        finally { created?.Dispose(); }
+        finally
+        {
+            // Superseded startup must not return decoders to a reset pool.
+            if (created is not null) await Task.Run(created.DisposeUnpooled);
+        }
     }
 
     private void Unsupported(string message)
@@ -638,8 +643,6 @@ internal sealed class NativeGpuCompositingSurface : Control
                 if (metrics.MemoryRatio is { } ratio)
                     RendererProfiler.Observe("Native DXGI local budget used percent", ratio * 100);
                 RendererProfiler.Observe("Native GPU timing available", metrics.HasGpuTiming ? 1 : 0);
-                _slowWindows = GpuPreviewWorkloadBudget.EffectiveSlowWindows(
-                    _transportSlowWindows, _gpuWorkload.SlowWindows);
                 RendererProfiler.Observe("Native GPU composition wall ms",
                     wallMs);
                 RendererProfiler.Observe("Native GPU frame-budget overrun",
@@ -662,6 +665,15 @@ internal sealed class NativeGpuCompositingSurface : Control
                 if (++_busyCount >= 24)
                     throw new TimeoutException(
                         "Native GPU compositor produced no frame in 24 requests.");
+                // Admission only queues work; Busy did not display a still.
+                // Retry only the current epoch, not a newer scrub/transport.
+                if (!audioDeadline && _pausedQuality && currentPlan &&
+                    stillEpoch == _stillRequestEpoch &&
+                    _latestStillTime is null)
+                {
+                    _latestStillTime = timelineTime;
+                    _stillRetry.Start();
+                }
                 return;
             }
             _busyCount = 0;
