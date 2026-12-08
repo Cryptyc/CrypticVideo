@@ -3216,6 +3216,22 @@ Check("voiceover rejects locked tracks and truncated take ranges", () =>
 Console.WriteLine($"Playback/GPU-first/inspector/interchange/voiceover checks: {passed}/{total} passed.");
 if (passed != total) Environment.ExitCode = 1;
 
+// Optional full streaming graph test: FFmpeg + simulated latent VST chains,
+ // no vendor plug-in or sound device required.
+if (args.Length > 0 && args[0] == "--vst3-stream-smoke")
+{
+    try
+    {
+        await CrypticVideo.Tests.Vst3StreamingSmoke.RunAsync();
+        Console.WriteLine("PASS streaming VST3 clip/track/master impulse alignment.");
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine("FAIL VST3 streaming graph: " + ex);
+        Environment.ExitCode = 1;
+    }
+}
+
 // Optional generated-source rendering, audio, colour and nested-sequence parity smoke.
 if (args.Length > 0 && args[0] == "--source-workflow-smoke")
 {

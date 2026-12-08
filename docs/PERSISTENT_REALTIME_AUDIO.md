@@ -61,6 +61,15 @@ fails explicitly rather than corrupting A/V sync. No full-history seek
 preroll, seamless state migration, or real-time performance guarantee is
 claimed. Export keeps the existing offline path.
 
+Intersecting clip chains open during initial lookahead (even when the clip
+starts later); normal completion requests clean worker teardown, and upstream
+worker failure kills downstream FFmpeg instead of padding the rest with silence.
+
+Run the optional synthetic graph check (requires FFmpeg, no vendor DLL):
+`dotnet run --project tests/PlaybackEffectsChecks -p:BundleFFmpeg=false -- --vst3-stream-smoke`.
+It verifies a pair of delayed parallel impulses through the clip, track and
+master stages, exact output length, and the persistent session lifecycle.
+
 Rebuild the optional worker with scripts/Build-Vst3Worker.ps1. Test parallel
 dry/latent impulses, chains with latency exceeding a block and clip duration,
 seek/trim boundaries, long playback across decoder windows, plug-in crash or

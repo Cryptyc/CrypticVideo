@@ -9,7 +9,14 @@ namespace CrypticVideo.Services;
 /// <summary>Binary request/reply session owned exclusively by an audio
 /// lookahead producer. Timeouts kill the worker tree even if native code
 /// hangs or a pipe cancellation is not honoured by the OS.</summary>
-internal sealed class Vst3StreamSession : IDisposable
+internal interface IVst3StreamingSession : IDisposable
+{
+    int Latency { get; }
+    Task<byte[]> ProcessAsync(byte[] input, CancellationToken token);
+    Task CompleteAsync(CancellationToken token);
+}
+
+internal sealed class Vst3StreamSession : IVst3StreamingSession
 {
     private readonly ChildProcess _child;
     private readonly byte[] _header = new byte[4];
@@ -70,7 +77,7 @@ internal sealed class Vst3StreamSession : IDisposable
         finally { Vst3HostClient.SafeDelete(config); }
     }
 
-    internal async Task<byte[]> ProcessAsync(byte[] input, CancellationToken token)
+    public async Task<byte[]> ProcessAsync(byte[] input, CancellationToken token)
     {
         var frames = input.Length / Vst3StreamingProtocol.FrameBytes;
         if (frames < 1 || frames > Vst3StreamingProtocol.BlockFrames ||
@@ -98,6 +105,25 @@ internal sealed class Vst3StreamSession : IDisposable
         {
             token.ThrowIfCancellationRequested();
             throw await FailureAsync(_child, "VST3 streaming processing failed", ex);
+        }
+    }
+
+    public async Task CompleteAsync(CancellationToken token)
+    {
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+        limit.CancelAfter(TimeSpan.FromSeconds(3));
+        using var kill = limit.Token.Register(() => ChildProcess.Kill(_child.Process));
+        try
+        {
+            Array.Clear(_header);
+            await _child.Process.StandardInput.BaseStream.WriteAsync(_header, limit.Token);
+            await _child.Process.StandardInput.BaseStream.FlushAsync(limit.Token);
+            await _child.WaitForSuccessAsync("VST3 worker did not close cleanly", limit.Token);
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException)
+        {
+            token.ThrowIfCancellationRequested();
+            throw await FailureAsync(_child, "VST3 streaming shutdown failed", ex);
         }
     }
 

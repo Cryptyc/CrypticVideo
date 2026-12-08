@@ -16,6 +16,10 @@ internal static class Vst3RealtimePreview
     private const int Block = Vst3StreamingProtocol.BlockFrames;
     private const int Bytes = Vst3StreamingProtocol.FrameBytes;
     private static readonly MasterAudioSettings NeutralMaster = new(LimiterEnabled: false);
+    // The opt-in graph smoke test supplies a deterministic delay processor,
+    // exercising the real FFmpeg and compensation pipeline without vendor DLLs.
+    internal delegate Task<IVst3StreamingSession> SessionFactory(
+        IReadOnlyList<Vst3EffectInstance> chain, double origin, CancellationToken token);
     private static bool Active(IReadOnlyList<Vst3EffectInstance>? chain) =>
         Vst3EffectRules.Active(chain).Count != 0;
     private static bool HasClipOrTrackEffects(RenderSequence sequence) =>
@@ -54,12 +58,14 @@ internal static class Vst3RealtimePreview
         });
 
     public static async Task ProduceAsync(RenderSequence sequence, double origin, double end,
-        BufferedWaveProvider pcm, TaskCompletionSource<bool> primed, CancellationToken token)
+        BufferedWaveProvider pcm, TaskCompletionSource<bool> primed, CancellationToken token,
+        SessionFactory? factory = null)
     {
+        factory ??= async (chain, clock, ct) => await Vst3StreamSession.OpenAsync(chain, clock, ct);
         if (!CanStream(sequence)) throw new InvalidOperationException("Unsupported streaming VST3 graph.");
         var frames = Samples(end) - Samples(origin);
         if (frames <= 0) { primed.TrySetResult(false); return; }
-        var source = Build(sequence, origin, end, frames, token);
+        var source = Build(sequence, origin, end, frames, factory, token);
         await using var cursor = new Cursor(source, token);
         var output = new byte[Block * 4];
         var primeBytes = (int)(pcm.WaveFormat.AverageBytesPerSecond * .35);
@@ -90,7 +96,7 @@ internal static class Vst3RealtimePreview
     private static long Samples(double time) => (long)Math.Round(time * Rate);
 
     private static IAsyncEnumerable<byte[]> Build(RenderSequence sequence, double origin,
-        double end, long frames, CancellationToken token)
+        double end, long frames, SessionFactory factory, CancellationToken token)
     {
         var master = sequence.MasterAudio ?? new MasterAudioSettings();
         var clock = sequence.AudioAutomationStart + origin;
@@ -118,7 +124,7 @@ internal static class Vst3RealtimePreview
                     {
                         var isolated = Isolate(audible, new[] { clip }, index, new());
                         sources.Add(ClipChain(Dry(isolated, origin, end, token), clip,
-                            origin, frames, token));
+                            origin, frames, factory, token));
                     }
                     track = Mix(sources, frames, token);
                     track = Filter(track, AudioMixerFilterBuilder.TrackFilters(cleanStrip, clock), frames, token);
@@ -126,14 +132,14 @@ internal static class Vst3RealtimePreview
                 else
                     track = Dry(Isolate(audible, group.ToArray(), index, cleanStrip), origin, end, token);
                 if (Active(strip.Vst3Effects))
-                    track = Chain(track, Vst3EffectRules.Active(strip.Vst3Effects), clock, frames, token);
+                    track = Chain(track, Vst3EffectRules.Active(strip.Vst3Effects), clock, frames, factory, token);
                 tracks.Add(track);
             }
             mixed = Mix(tracks, frames, token);
             mixed = Filter(mixed, AudioMixerFilterBuilder.MasterFilters(master).TrimEnd(','), frames, token);
         }
         return Active(master.Vst3Effects)
-            ? Chain(mixed, Vst3EffectRules.Active(master.Vst3Effects), clock, frames, token)
+            ? Chain(mixed, Vst3EffectRules.Active(master.Vst3Effects), clock, frames, factory, token)
             : mixed;
     }
 
@@ -147,19 +153,25 @@ internal static class Vst3RealtimePreview
     };
 
     private static async IAsyncEnumerable<byte[]> ClipChain(IAsyncEnumerable<byte[]> source,
-        RenderClip clip, double origin, long total, [EnumeratorCancellation] CancellationToken token)
+        RenderClip clip, double origin, long total, SessionFactory factory,
+        [EnumeratorCancellation] CancellationToken token)
     {
         // Exact timeline placement, including cuts inside a 512-frame block.
         // Run only inside the clip range (no noise/reverb outside the clip).
         var first = Math.Clamp(Samples(clip.Start) - Samples(origin), 0, total);
         var last = Math.Clamp(Samples(clip.Start + clip.Duration) - Samples(origin), first, total);
+        var localClock = Math.Max(0, (Samples(origin) + first - Samples(clip.Start)) / (double)Rate);
+        // Open every intersecting chain during initial lookahead, not at a
+        // distant clip's first audible sample. Avoid a mid-playback DLL load.
+        using var session = last > first
+            ? await factory(Vst3EffectRules.Active(clip.Vst3Effects), localClock, token)
+            : null;
         await using var cursor = new Cursor(source, token);
         await foreach (var block in Take(cursor, first, token)) yield return block;
-        if (last > first)
+        if (session is not null)
         {
-            var localClock = Math.Max(0, (Samples(origin) + first - Samples(clip.Start)) / (double)Rate);
-            await foreach (var block in Chain(Take(cursor, last - first, token),
-                Vst3EffectRules.Active(clip.Vst3Effects), localClock, last - first, token))
+            await foreach (var block in ProcessSession(Take(cursor, last - first, token),
+                session, last - first, token))
                 yield return block;
         }
         await foreach (var block in Take(cursor, total - last, token)) yield return block;
@@ -179,10 +191,17 @@ internal static class Vst3RealtimePreview
     }
 
     private static async IAsyncEnumerable<byte[]> Chain(IAsyncEnumerable<byte[]> source,
-        IReadOnlyList<Vst3EffectInstance> chain, double clock, long frames,
+        IReadOnlyList<Vst3EffectInstance> chain, double clock, long frames, SessionFactory factory,
         [EnumeratorCancellation] CancellationToken token)
     {
-        using var session = await Vst3StreamSession.OpenAsync(chain, clock, token);
+        using var session = await factory(chain, clock, token);
+        await foreach (var block in ProcessSession(source, session, frames, token))
+            yield return block;
+    }
+
+    private static async IAsyncEnumerable<byte[]> ProcessSession(IAsyncEnumerable<byte[]> source,
+        IVst3StreamingSession session, long frames, [EnumeratorCancellation] CancellationToken token)
+    {
         var compensation = new Vst3DelayCompensation(frames, session.Latency);
         await using var cursor = new Cursor(source, token);
         for (long remaining = frames; remaining > 0;)
@@ -202,6 +221,7 @@ internal static class Vst3RealtimePreview
             if (keep.Count > 0)
                 yield return result.AsSpan(keep.Offset * Bytes, keep.Count * Bytes).ToArray();
         }
+        await session.CompleteAsync(token);
     }
 
     private static async IAsyncEnumerable<byte[]> Mix(IReadOnlyList<IAsyncEnumerable<byte[]>> sources,
@@ -306,15 +326,25 @@ internal static class Vst3RealtimePreview
         // neither may wait for the other to finish the entire sequence.
         async Task Feed()
         {
-            using var stdin = child.Process.StandardInput.BaseStream;
-            await foreach (var block in source.WithCancellation(cancel.Token))
-                await stdin.WriteAsync(block, cancel.Token);
-            await stdin.FlushAsync(cancel.Token);
+            try
+            {
+                using var stdin = child.Process.StandardInput.BaseStream;
+                await foreach (var block in source.WithCancellation(cancel.Token))
+                    await stdin.WriteAsync(block, cancel.Token);
+                await stdin.FlushAsync(cancel.Token);
+            }
+            catch
+            {
+                // Otherwise apad could conceal a crashed upstream plug-in
+                // by synthesizing silence for the rest of the timeline.
+                ChildProcess.Kill(child.Process);
+                throw;
+            }
         }
         var feed = Feed();
         try
         {
-            await foreach (var block in ReadPcm(child.Process.StandardOutput.BaseStream, frames, false, cancel.Token))
+            await foreach (var block in ReadPcm(child.Process.StandardOutput.BaseStream, frames, false, cancel.Token, feed))
                 yield return block;
             await child.Process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, cancel.Token);
             await feed;
@@ -330,10 +360,11 @@ internal static class Vst3RealtimePreview
     }
 
     private static async IAsyncEnumerable<byte[]> ReadPcm(Stream stream, long frames, bool allowShort,
-        [EnumeratorCancellation] CancellationToken token)
+        [EnumeratorCancellation] CancellationToken token, Task? upstream = null)
     {
         while (frames > 0)
         {
+            if (upstream is { IsCompleted: true, IsCompletedSuccessfully: false }) await upstream;
             var n = (int)Math.Min(Block, frames);
             var block = new byte[n * Bytes];
             var read = 0;
@@ -343,6 +374,7 @@ internal static class Vst3RealtimePreview
                 if (count == 0) break;
                 read += count;
             }
+            if (upstream is { IsCompleted: true, IsCompletedSuccessfully: false }) await upstream;
             if (read != block.Length &&
                 (!allowShort || read % Bytes != 0 || frames - read / Bytes > Rate / 100))
                 throw new EndOfStreamException("Incomplete streaming VST3 PCM source.");

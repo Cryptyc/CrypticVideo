@@ -1,0 +1,105 @@
+using System.Buffers.Binary;
+using CrypticVideo.Models;
+using CrypticVideo.Services;
+using NAudio.Wave;
+
+namespace CrypticVideo.Tests;
+
+internal static class Vst3StreamingSmoke
+{
+    public static async Task RunAsync()
+    {
+        var path = Path.Combine(Path.GetTempPath(), "crypticvideo-vst3-impulse-" +
+            Guid.NewGuid().ToString("N") + ".wav");
+        try
+        {
+            const int rate = 48000;
+            const int impulse = 1000;
+            const int clipStart = 9600;
+            var data = new byte[rate / 2 * 8];
+            BinaryPrimitives.WriteSingleLittleEndian(data.AsSpan(impulse * 8, 4), .25f);
+            BinaryPrimitives.WriteSingleLittleEndian(data.AsSpan(impulse * 8 + 4, 4), .25f);
+            using (var wav = new WaveFileWriter(path, WaveFormat.CreateIeeeFloatWaveFormat(rate, 2)))
+                wav.Write(data, 0, data.Length);
+
+            Vst3EffectInstance Effect(int latency) => new(latency.ToString(), "fake.vst3",
+                new string('0', 32), "Synthetic latency");
+            var clip = new RenderClip("impulse", path, 3, .2, .5, 0, new ClipEffects(),
+                true, true, "", Array.Empty<ClipKeyframe>(), VideoTransitionKind.None,
+                0, 0, AudioTransitionKind.None, 0, 0, Vst3Effects: new[] { Effect(1033) });
+            var strips = Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToArray();
+            strips[3] = strips[3] with { Vst3Effects = new[] { Effect(333) } };
+            strips[4] = strips[4] with { Vst3Effects = new[] { Effect(700) } };
+            var sequence = new RenderSequence(new[] { clip, clip with
+                { TrackIndex = 4, Vst3Effects = null } }, 1, SequenceSettings.Default,
+                strips, new MasterAudioSettings(Vst3Effects: new[] { Effect(511) }));
+            var pcm = new BufferedWaveProvider(new WaveFormat(rate, 16, 2))
+                { BufferDuration = TimeSpan.FromSeconds(4), ReadFully = false };
+            var primed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            var opened = 0;
+            var closed = 0;
+            var processed = 0;
+            await Vst3RealtimePreview.ProduceAsync(sequence, 0, 1, pcm, primed,
+                timeout.Token, (chain, _, ct) =>
+                {
+                    ct.ThrowIfCancellationRequested();
+                    Interlocked.Increment(ref opened);
+                    IVst3StreamingSession session = new Delay(
+                        chain.Sum(e => int.Parse(e.Id)),
+                        () => Interlocked.Increment(ref processed),
+                        () => Interlocked.Increment(ref closed));
+                    return Task.FromResult(session);
+                });
+            var result = new byte[rate * 4];
+            if (!await primed.Task || pcm.Read(result, 0, result.Length) != result.Length ||
+                pcm.BufferedBytes != 0 || opened != 4 || closed != 4 || processed <= 4)
+                throw new InvalidOperationException("Streaming session lifecycle or PCM length differs.");
+            for (var frame = 0; frame < rate; frame++)
+            for (var channel = 0; channel < 2; channel++)
+            {
+                var sample = BinaryPrimitives.ReadInt16LittleEndian(result.AsSpan(frame * 4 + channel * 2, 2));
+                var expected = frame == clipStart + impulse ? 16384 : 0;
+                if (Math.Abs(sample - expected) > 4)
+                    throw new InvalidOperationException($"Unexpected impulse sample {frame}: {sample}, expected {expected}.");
+            }
+        }
+        finally { File.Delete(path); }
+    }
+
+    private sealed class Delay : IVst3StreamingSession
+    {
+        private readonly byte[] _ring;
+        private readonly Action _processed, _closed;
+        private int _position;
+        public int Latency { get; }
+        public Delay(int latency, Action processed, Action closed)
+        {
+            Latency = latency;
+            _ring = new byte[latency * 8];
+            _processed = processed;
+            _closed = closed;
+        }
+        public Task<byte[]> ProcessAsync(byte[] input, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            _processed();
+            if (Latency == 0) return Task.FromResult(input.ToArray());
+            var output = new byte[input.Length];
+            for (var i = 0; i < input.Length; i += 8)
+            {
+                Buffer.BlockCopy(_ring, _position, output, i, 8);
+                Buffer.BlockCopy(input, i, _ring, _position, 8);
+                _position = (_position + 8) % _ring.Length;
+            }
+            return Task.FromResult(output);
+        }
+        public Task CompleteAsync(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            _closed();
+            return Task.CompletedTask;
+        }
+        public void Dispose() { }
+    }
+}
