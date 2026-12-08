@@ -4,7 +4,9 @@ Finite helper processes share weighted CPU and disk admission, with visible,
 normal, low and idle priorities. CPU capacity scales with the machine (3–8
 units); disk capacity is three concurrent work units. These are admission
 weights, not OS-enforced CPU percentages or disk bandwidth quotas. All non-visible
-work leaves one unit of each budget available for visible requests. Interactive
+work leaves one unit of each budget available for visible requests, with separate
+accounting for visible work. Normal jobs waiting two seconds behind only visible
+work get the next suitable admission rather than starving. Interactive
 audio and preview remain outside the wait queue. Low/idle admission waits for
 750 ms of inactivity; existing GPU admission continues to preempt cache/proxy
 attempts. Explicit exports and user-requested analyses are not automatically

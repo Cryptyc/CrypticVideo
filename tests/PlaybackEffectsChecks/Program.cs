@@ -78,6 +78,34 @@ Check("long normal work leaves a visible slot even on the minimum budget", () =>
         "minimum-budget leases leaked");
 });
 
+Check("visible work does not consume the non-visible budget and normal jobs cannot starve", () =>
+{
+    long clock = 0;
+    var manager = new GlobalResourceManager(3, 3, () => Interlocked.Read(ref clock));
+    using var first = manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 1, 1,
+        CancellationToken.None).GetAwaiter().GetResult();
+    using (manager.AcquireAsync(GlobalResourceManager.Priority.Normal, 2, 2,
+        CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(manager.GetSnapshot().CpuInUse == 3, "visible reserve charged twice");
+    using var second = manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 1, 1,
+        CancellationToken.None).GetAwaiter().GetResult();
+    var normal = manager.AcquireAsync(GlobalResourceManager.Priority.Normal, 2, 2,
+        CancellationToken.None);
+    Expect(!normal.IsCompleted, "normal admitted beyond total capacity");
+    Interlocked.Exchange(ref clock, 3 * Stopwatch.Frequency);
+    var visible = manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 1, 1,
+        CancellationToken.None);
+    Expect(!visible.IsCompleted, "aged normal job was bypassed");
+    second.Dispose();
+    using (normal.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(!visible.IsCompleted, "new visible work exceeded capacity");
+    using (visible.WaitAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult())
+        Expect(manager.GetSnapshot().Active == 2, "visible work did not resume");
+    first.Dispose();
+    Expect(manager.GetSnapshot().Active == 0 && manager.GetSnapshot().Waiting == 0,
+        "aged queue leaked");
+});
+
 Check("scheduled helper launch failure and awaited disposal release admission", () =>
 {
     var manager = new GlobalResourceManager(3, 3);

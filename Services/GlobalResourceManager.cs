@@ -20,20 +20,22 @@ internal sealed class GlobalResourceManager
     private readonly object _gate = new();
     private readonly int _cpuLimit, _diskLimit;
     private readonly List<Request> _queue = new();
-    private int _cpu, _disk, _active;
+    private int _cpu, _disk, _active, _nonVisibleCpu, _nonVisibleDisk;
+    private readonly Func<long> _timestamp;
     private long? _lastInteractive;
     private TaskCompletionSource _changed = NewSignal();
 
-    private sealed record Request(Priority Priority, int Cpu, int Disk);
+    private sealed record Request(Priority Priority, int Cpu, int Disk, long EnqueuedAt);
     private static TaskCompletionSource NewSignal() =>
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    internal GlobalResourceManager(int cpuLimit, int diskLimit)
+    internal GlobalResourceManager(int cpuLimit, int diskLimit, Func<long>? timestamp = null)
     {
         if (cpuLimit < 3 || diskLimit < 3)
             throw new ArgumentOutOfRangeException(nameof(cpuLimit));
         _cpuLimit = cpuLimit;
         _diskLimit = diskLimit;
+        _timestamp = timestamp ?? Stopwatch.GetTimestamp;
     }
 
     internal Snapshot GetSnapshot()
@@ -43,7 +45,7 @@ internal sealed class GlobalResourceManager
 
     internal void ObserveInteractive()
     {
-        lock (_gate) _lastInteractive = Stopwatch.GetTimestamp();
+        lock (_gate) _lastInteractive = _timestamp();
     }
 
     private void SignalLocked()
@@ -54,7 +56,7 @@ internal sealed class GlobalResourceManager
     }
 
     private bool InteractiveLocked() => _lastInteractive is long stamp &&
-        Stopwatch.GetElapsedTime(stamp) < TimeSpan.FromMilliseconds(750);
+        Stopwatch.GetElapsedTime(stamp, _timestamp()) < TimeSpan.FromMilliseconds(750);
 
     private bool FitsLocked(Request request)
     {
@@ -62,10 +64,12 @@ internal sealed class GlobalResourceManager
         if (background && InteractiveLocked()) return false;
         // All non-visible work, including long exports and analyses, leaves
         // one admission unit available for visible decoders and probes.
-        var cpuCap = request.Priority == Priority.Visible ? _cpuLimit : _cpuLimit - 1;
-        var diskCap = request.Priority == Priority.Visible ? _diskLimit : _diskLimit - 1;
         if (request.Priority == Priority.Idle && _active != 0) return false;
-        return _cpu + request.Cpu <= cpuCap && _disk + request.Disk <= diskCap;
+        if (_cpu + request.Cpu > _cpuLimit || _disk + request.Disk > _diskLimit)
+            return false;
+        return request.Priority == Priority.Visible ||
+            (_nonVisibleCpu + request.Cpu <= _cpuLimit - 1 &&
+             _nonVisibleDisk + request.Disk <= _diskLimit - 1);
     }
 
     internal async Task<Lease> AcquireAsync(Priority priority, int cpu, int disk,
@@ -78,7 +82,7 @@ internal sealed class GlobalResourceManager
         if (disk < 1 || disk > _diskLimit - reserve)
             throw new ArgumentOutOfRangeException(nameof(disk));
         token.ThrowIfCancellationRequested();
-        var request = new Request(priority, cpu, disk);
+        var request = new Request(priority, cpu, disk, _timestamp());
         lock (_gate) { _queue.Add(request); SignalLocked(); }
         try
         {
@@ -88,18 +92,31 @@ internal sealed class GlobalResourceManager
                 Task changed;
                 lock (_gate)
                 {
-                    // Stable priority order, then FIFO. A blocked higher
-                    // priority request cannot be starved by smaller lower jobs.
-                    var first = _queue.OrderBy(r => r.Priority).First();
+                    // Stable priority/FIFO by default. When normal work has
+                    // waited two seconds behind only visible work, let the
+                    // existing visible decoders finish instead of admitting
+                    // an endless stream of new ones. The normal job itself
+                    // leaves the visible reserve free once admitted.
+                    var oldestNormal = _nonVisibleCpu == 0
+                        ? _queue.FirstOrDefault(r => r.Priority == Priority.Normal) : null;
+                    var first = oldestNormal is not null &&
+                        Stopwatch.GetElapsedTime(oldestNormal.EnqueuedAt, _timestamp()) >=
+                            TimeSpan.FromSeconds(2)
+                        ? oldestNormal : _queue.OrderBy(r => r.Priority).First();
                     if (ReferenceEquals(first, request) && FitsLocked(request))
                     {
                         token.ThrowIfCancellationRequested();
                         _cpu += cpu;
                         _disk += disk;
                         _active++;
+                        if (priority != Priority.Visible)
+                        {
+                            _nonVisibleCpu += cpu;
+                            _nonVisibleDisk += disk;
+                        }
                         _queue.RemoveAll(r => ReferenceEquals(r, request));
                         SignalLocked();
-                        return new Lease(this, cpu, disk);
+                        return new Lease(this, priority, cpu, disk);
                     }
                     changed = _changed.Task;
                 }
@@ -119,13 +136,18 @@ internal sealed class GlobalResourceManager
         }
     }
 
-    private void Release(int cpu, int disk)
+    private void Release(Priority priority, int cpu, int disk)
     {
         lock (_gate)
         {
             _cpu -= cpu;
             _disk -= disk;
             _active--;
+            if (priority != Priority.Visible)
+            {
+                _nonVisibleCpu -= cpu;
+                _nonVisibleDisk -= disk;
+            }
             SignalLocked();
         }
     }
@@ -134,8 +156,9 @@ internal sealed class GlobalResourceManager
     {
         private GlobalResourceManager? _owner;
         private readonly int _cpu, _disk;
-        internal Lease(GlobalResourceManager owner, int cpu, int disk)
-        { _owner = owner; _cpu = cpu; _disk = disk; }
-        public void Dispose() => Interlocked.Exchange(ref _owner, null)?.Release(_cpu, _disk);
+        private readonly Priority _priority;
+        internal Lease(GlobalResourceManager owner, Priority priority, int cpu, int disk)
+        { _owner = owner; _priority = priority; _cpu = cpu; _disk = disk; }
+        public void Dispose() => Interlocked.Exchange(ref _owner, null)?.Release(_priority, _cpu, _disk);
     }
 }

@@ -77,7 +77,8 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
         try
         {
             token.ThrowIfCancellationRequested();
-            process = StartTracked(info, description);
+            process = StartUntracked(info, description);
+            Track(process);
             child = new ChildProcess(process, token, drainErrors, errorLimit);
             child._resourceLease = lease;
             if (priority >= GlobalResourceManager.Priority.Low)
@@ -107,13 +108,32 @@ internal sealed class ChildProcess : IDisposable, IAsyncDisposable
     /// </summary>
     public static Process StartTracked(ProcessStartInfo info, string description)
     {
+        var process = StartUntracked(info, description);
+        try
+        {
+            Track(process);
+            return process;
+        }
+        catch
+        {
+            Kill(process);
+            process.Dispose();
+            throw;
+        }
+    }
+
+    private static Process StartUntracked(ProcessStartInfo info, string description)
+    {
         info.UseShellExecute = false;
         info.CreateNoWindow = true;
-        var process = Process.Start(info) ??
+        return Process.Start(info) ??
             throw new InvalidOperationException($"Could not start {description}.");
+    }
+
+    private static void Track(Process process)
+    {
         ProcessJob.Assign(process);
         RendererProfiler.Register(process);
-        return process;
     }
 
     /// <summary>Exit code, after waiting for the process and its error stream.</summary>
