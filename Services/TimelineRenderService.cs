@@ -474,7 +474,7 @@ internal static class TimelineRenderService
         // FFmpeg remains the production backend for Phase 2: it serialises
         // the same established filters, preserving existing image/audio
         // output, while the typed DAG is available to future native engines.
-        sequence = TemporalVideoHistory.PrepareClock(sequence);
+        if (includeVideo) sequence = TemporalVideoHistory.PrepareClock(sequence);
         var request = RenderGraphRequest.From(settings,
             includeVideo, includeAudio, padAudio);
         var plan = RenderExecutionGraphBuilder.Build(sequence, request);
@@ -492,7 +492,7 @@ internal static class TimelineRenderService
         bool includeAudio = true, bool padAudio = false,
         bool hardwareVideo = false, bool cudaCompositing = false)
     {
-        sequence = TemporalVideoHistory.PrepareClock(sequence);
+        if (includeVideo) sequence = TemporalVideoHistory.PrepareClock(sequence);
         if (sequence.Clips.Any(c => c.NestedSequence is not null))
             return TimelineNestedGraph.Build(sequence, settings, includeVideo,
                 includeAudio, padAudio, hardwareVideo, cudaCompositing);
@@ -543,6 +543,7 @@ internal static class TimelineRenderService
         // Position X/Y are stored in preview-canvas pixels (960 wide for 16:9).
         var positionSpace = sequence.Settings.FitWithin(
             FfmpegMediaService.PreviewWidth, FfmpegMediaService.PreviewHeight);
+        var pixelScale = canvasWidth / (double)positionSpace.Width;
         if (includeVideo)
         {
         output.Append($"color=c=black:s={canvasWidth}x{canvasHeight}:r={sequence.FrameRate.Ffmpeg}:d={seconds}," +
@@ -576,7 +577,7 @@ internal static class TimelineRenderService
                         ? definitions[clip.TrackIndex].Opacity : 1;
                 output.Append(AdjustmentLayerFilterBuilder.Build(
                     clip, layer, trackOpacityForLayer,
-                    VideoColourManagement.Hdr(working) ? 10 : 8));
+                    VideoColourManagement.Hdr(working) ? 10 : 8, pixelScale));
                 continue;
             }
             var frames = clip.Keyframes;
@@ -602,7 +603,7 @@ internal static class TimelineRenderService
                 VideoColourManagement.ClipFormat(working));
             // Source correction is inherited before any clip-local effect or effects mask.
             output.Append(SourceProcessingService.Video(clip.SourceCorrection, clip.SourceEffects, layer,
-                VideoColourManagement.Hdr(working) ? 10 : 8));
+                VideoColourManagement.Hdr(working) ? 10 : 8, pixelScale));
             var effectsMasks = clip.Effects.Masks?.Where(mask => mask.Enabled &&
                 mask.Application == MaskApplication.Effects).ToArray() ?? Array.Empty<ClipMask>();
             if (effectsMasks.Length > 0)
@@ -614,7 +615,8 @@ internal static class TimelineRenderService
             // before transforms/compositing, preserving effect order.
             output.Append(StackEffectFilterBuilder.Video(clip.SoftwareEffectStack ?? clip.Effects.EffectStack,
                 layer, clip.SoftwareEffectTimeOffset,
-                bitDepth: VideoColourManagement.Hdr(working) ? 10 : 8));
+                bitDepth: VideoColourManagement.Hdr(working) ? 10 : 8,
+                pixelScale: pixelScale));
             if (effectsMasks.Length > 0)
             {
                 output.Append(ClipMaskFilterBuilder.Video(effectsMasks, clip.MaskLocalStart));
