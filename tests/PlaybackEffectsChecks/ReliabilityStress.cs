@@ -37,10 +37,17 @@ internal static class ReliabilityStress
                     return 1; // A successful write without reaching the checkpoint is failure.
                 }
                 if (args.Length != 2) return 2;
-                if (args[1] is "runner-zero" or "runner-nonzero" or "runner-crash" or "runner-hang")
+                if (args[1] is "runner-zero" or "runner-nonzero" or "runner-crash" or "runner-hang" or "runner-success")
                 {
                     if (await Console.In.ReadLineAsync() != "START") return 2;
                     if (args[1] == "runner-zero") return 0;
+                    if (args[1] == "runner-success")
+                    {
+                        var receipt = Environment.GetEnvironmentVariable("CRYPTICVIDEO_STRESS_COMPLETION")!;
+                        await File.WriteAllTextAsync(receipt, JsonSerializer.Serialize(
+                            new StressRunnerSupport.Completion(args[1], 1, 1)));
+                        return 0;
+                    }
                     if (args[1] == "runner-nonzero") return 17;
                     if (args[1] == "runner-crash")
                     {
@@ -104,7 +111,8 @@ internal static class ReliabilityStress
                     case "cache-cycles": ReliabilityCoverage.CacheCycles(workerSeed, workerRounds); break;
                     case "runner-regression": await RunnerRegression(); break;
                 }
-                ReliabilityCoverage.Measure(workerRounds, final: true);
+                int completedRounds = StressRunnerSupport.ExpectedCompleted(args[1], workerRounds);
+                ReliabilityCoverage.Measure(completedRounds, final: true);
                 using (var self = Process.GetCurrentProcess())
                     Console.WriteLine($"METRICS managedAllocatedBytes={GC.GetTotalAllocatedBytes()} peakWorkingSetBytes={self.PeakWorkingSet64}");
                 Console.WriteLine("PASS " + args[1]);
@@ -112,8 +120,7 @@ internal static class ReliabilityStress
                     await File.WriteAllTextAsync(completion, JsonSerializer.Serialize(new
                     {
                         Scenario = args[1], Rounds = workerRounds,
-                        Completed = args[1] is "runner-lifetime" or "runner-regression" ? 1 :
-                            args[1] == "deep-history" ? Math.Max(120, workerRounds) : workerRounds
+                        Completed = completedRounds
                     }));
                 return 0;
             }
@@ -150,7 +157,8 @@ internal static class ReliabilityStress
     private sealed record Result(string Scenario, string Status, int? ExitCode,
         double Seconds, string Stdout, string Stderr, string? Error,
         int RequestedRounds, int? CompletedRounds, int TimeoutSeconds,
-        StressRunnerSupport.LogSummary? StdoutSummary, StressRunnerSupport.LogSummary? StderrSummary);
+        StressRunnerSupport.LogSummary? StdoutSummary, StressRunnerSupport.LogSummary? StderrSummary,
+        uint PeakJobProcesses, uint? RemainingJobProcesses);
 
     private static async Task<int> RunParent(StressRunnerSupport.Options options, string folder, bool selfTest = false)
     {
@@ -192,6 +200,9 @@ internal static class ReliabilityStress
                 int timeout = options.TimeoutFor(scenario);
                 int? completed = null;
                 string completion = Path.Combine(folder, scenario + ".completion.json");
+                string progress = Path.Combine(folder, scenario + ".progress");
+                uint peakJobProcesses = 0;
+                uint? remainingJobProcesses = null;
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancelled.Token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(timeout));
                 await using var outFile = File.Create(Path.Combine(folder, stdout));
@@ -205,6 +216,7 @@ internal static class ReliabilityStress
                         rounds.ToString(System.Globalization.CultureInfo.InvariantCulture));
                     info.Environment["CRYPTICVIDEO_STRESS_ARTIFACTS"] = folder;
                     info.Environment["CRYPTICVIDEO_STRESS_COMPLETION"] = completion;
+                    info.Environment["CRYPTICVIDEO_STRESS_PROGRESS"] = progress;
                     process = Process.Start(info) ?? throw new InvalidOperationException("Failed to launch stress worker.");
                     // No test or descendant can start before strict assignment.
                     job.Assign(process);
@@ -212,7 +224,15 @@ internal static class ReliabilityStress
                     errors = StressRunnerSupport.DrainAsync(process.StandardError.BaseStream, errFile);
                     await process.StandardInput.WriteLineAsync("START");
                     process.StandardInput.Close();
-                    await Task.WhenAll(process.WaitForExitAsync(), output, errors).WaitAsync(deadline.Token);
+                    var finished = Task.WhenAll(process.WaitForExitAsync(), output, errors);
+                    while (!finished.IsCompleted)
+                    {
+                        var active = job.Active;
+                        peakJobProcesses = Math.Max(peakJobProcesses, active);
+                        await Task.WhenAny(finished, Task.Delay(250, deadline.Token));
+                        deadline.Token.ThrowIfCancellationRequested();
+                    }
+                    await finished.WaitAsync(deadline.Token);
                     exit = process.ExitCode;
                     if (exit == 0)
                     {
@@ -240,7 +260,12 @@ internal static class ReliabilityStress
                                 status = "failed";
                                 error = "Worker exited but descendants remained active.";
                             }
-                            if (job is not null) await job.DrainAsync(OperationTimeout);
+                            if (job is not null)
+                            {
+                                peakJobProcesses = Math.Max(peakJobProcesses, job.Active);
+                                await job.DrainAsync(OperationTimeout);
+                                remainingJobProcesses = job.Active;
+                            }
                             ChildProcess.Kill(process);
                             await process.WaitForExitAsync().WaitAsync(OperationTimeout);
                         }
@@ -258,8 +283,12 @@ internal static class ReliabilityStress
                     }
                     finally { job?.Dispose(); process?.Dispose(); }
                 }
+                if (completed is null && File.Exists(progress) &&
+                    int.TryParse(await File.ReadAllTextAsync(progress), out int confirmed) && confirmed >= 0 &&
+                    confirmed <= StressRunnerSupport.ExpectedCompleted(scenario, rounds))
+                    completed = confirmed;
                 results.Add(new(scenario, status, exit, watch.Elapsed.TotalSeconds, stdout, stderr, error,
-                    rounds, completed, timeout, outputSummary, errorSummary));
+                    rounds, completed, timeout, outputSummary, errorSummary, peakJobProcesses, remainingJobProcesses));
                 Console.WriteLine($"{status.ToUpperInvariant()} {scenario} ({watch.Elapsed.TotalSeconds:F2}s)");
                 await Publish(false);
                 if (status is "cleanup-failed" or "cancelled" || cancelled.IsCancellationRequested) return 1;
@@ -340,7 +369,7 @@ internal static class ReliabilityStress
 
             // Exercise the actual production test runner, not a simulated
             // state machine. Zero without a completion record must fail.
-            var cases = new[] { "runner-zero", "runner-nonzero", "runner-crash", "runner-hang" };
+            var cases = new[] { "runner-zero", "runner-nonzero", "runner-crash", "runner-hang", "runner-success" };
             var options = new StressRunnerSupport.Options(42, 1, root, cases, 5, 5, new());
             Require(await RunParent(options, root, selfTest: true) == 1, "Faulted child run reported success.");
             using var results = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(root, "report.json")));
@@ -348,10 +377,14 @@ internal static class ReliabilityStress
             Require(data.GetProperty("Complete").GetBoolean() && !data.GetProperty("Passed").GetBoolean(),
                 "Failure report incorrectly marked success or incomplete.");
             var rows = data.GetProperty("Results").EnumerateArray().ToArray();
-            Require(rows.Length == 4 && rows.Take(3).All(x => x.GetProperty("Status").GetString() == "failed") &&
+            Require(rows.Length == 5 && rows.Take(3).All(x => x.GetProperty("Status").GetString() == "failed") &&
                 rows[0].GetProperty("ExitCode").GetInt32() == 0 &&
                 rows[1].GetProperty("ExitCode").GetInt32() == 17 &&
-                rows[3].GetProperty("Status").GetString() == "timeout", "Runner misclassified child faults.");
+                rows[3].GetProperty("Status").GetString() == "timeout" &&
+                rows[4].GetProperty("Status").GetString() == "passed" &&
+                rows[4].GetProperty("CompletedRounds").GetInt32() == 1 &&
+                rows.All(x => x.GetProperty("RemainingJobProcesses").GetInt32() == 0),
+                "Runner misclassified child faults or left active processes.");
         }
         catch { Console.Error.WriteLine("Preserved runner fixture: " + root); throw; }
         Directory.Delete(root, recursive: true);
@@ -512,7 +545,7 @@ internal static class ReliabilityStress
             var history = new TimelineEditHistory();
             for (int round = 0; round < rounds; round++)
             {
-                Step(round);
+                ReliabilityCoverage.Measure(round, historyBytes: history.EstimatedBytes);
                 var index = random.Next(project.Clips.Count);
                 var clip = project.Clips[index];
                 var selected = new[] { clip.Id };
@@ -686,7 +719,7 @@ internal static class ReliabilityStress
         var cache = new CompositeStillCache();
         for (int round = 0; round < rounds; round++)
         {
-            Step(round);
+            ReliabilityCoverage.Measure(round, cache.EstimatedBytes);
             var track = random.Next(5);
             var first = random.NextDouble() * 14400;
             void Compare()
