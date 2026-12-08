@@ -241,6 +241,7 @@ struct Decoder {
     // conversion has actually finished (not just until command submission).
     ComPtr<ID3D11Query> conversionFence;
     std::array<Output, kOutputs> output{};
+    unsigned int outputCount{kOutputs};
 
     ~Decoder() {
         // Tear down GPU views before FFmpeg releases decoder-owned hardware.
@@ -282,7 +283,10 @@ struct Decoder {
         return AV_PIX_FMT_NONE;
     }
 
-    void Open(const std::wstring& path, int targetWidth, int targetHeight) {
+    void Open(const std::wstring& path, int targetWidth, int targetHeight,
+        unsigned int slots=kOutputs) {
+        if(slots!=1 && slots!=kOutputs) Fail("Invalid decoder output count.");
+        outputCount=slots;
         if (path.empty() || targetWidth < 2 || targetHeight < 2 ||
             targetWidth > 3840 || targetHeight > 2160 ||
             (targetWidth & 1) || (targetHeight & 1))
@@ -406,9 +410,11 @@ struct Decoder {
         videoContext->VideoProcessorSetOutputBackgroundColor(
             processor.Get(), FALSE, &black);
 
-        // Bound the *presentation* pool at exactly three BGRA textures.
-        // FFmpeg manages its separate decoder reference-picture pool.
-        for (auto& s : output) {
+        // Standalone presentation needs three outputs. A compositor
+        // synchronously consumes slot zero and never uses the other two.
+        // FFmpeg still owns its independent reference-picture pool.
+        for (unsigned int i=0;i<outputCount;++i) {
+            auto& s=output[i];
             D3D11_TEXTURE2D_DESC tex{};
             tex.Width = static_cast<UINT>(width);
             tex.Height = static_cast<UINT>(height);
@@ -439,7 +445,7 @@ struct Decoder {
     }
 
     int ConvertFrame(unsigned int slot) {
-        if (slot >= kOutputs) Fail("Output texture slot out of range.");
+        if (slot >= outputCount) Fail("Output texture slot out of range.");
         if (device->GetDeviceRemovedReason() != S_OK)
             Fail("D3D11 device removed; restart hardware decoder.");
         if (frame->format != AV_PIX_FMT_D3D11 || !frame->data[0])
@@ -574,9 +580,9 @@ struct Decoder {
             static_cast<double>(memory.CurrentUsage)/memory.Budget>=.75)
             return false;
         // Conservative accounting heuristic, not a measurement of driver
-        // allocations: 24 four-byte reference surfaces + 3 BGRA outputs.
+        // allocations: 24 four-byte reference surfaces + actual BGRA outputs.
         const uint64_t bytes=24ull*4*sourceWidth*sourceHeight+
-            3ull*4*width*height;
+            static_cast<uint64_t>(outputCount)*4*width*height;
         if(bytes>memory.Budget/8) return false;
         if(estimate) *estimate=bytes;
         return true;
@@ -586,7 +592,8 @@ struct Decoder {
         // Only the compositor-only decoder path calls this, after its
         // consumer references are gone and all source fences completed.
         // A stuck key or abandoned resource must never enter another graph.
-        for(auto& slot:output) {
+        for(unsigned int i=0;i<outputCount;++i) {
+            auto& slot=output[i];
             if(!slot.mutex || slot.mutex->AcquireSync(0,0)!=S_OK)
                 return false;
             if(slot.mutex->ReleaseSync(0)!=S_OK) return false;
@@ -608,7 +615,7 @@ struct Decoder {
     // negative = fatal error, returned with cv_gpu_error() for software fallback.
     int DecodeAt(double seconds, unsigned int slot,
         double* actualSeconds, int* bits) {
-        if (!std::isfinite(seconds) || seconds < 0 || slot >= kOutputs)
+        if (!std::isfinite(seconds) || seconds < 0 || slot >= outputCount)
             Fail("Invalid native hardware decode request.");
         if (forceSeek || (lastDecodedTime < 0 && seconds > 0.05) ||
             (lastDecodedTime >= 0 &&
@@ -680,14 +687,15 @@ thread_local std::wstring lastError;
 extern "C" {
 // ABI version permits managed callers to reject stale native builds.
 __declspec(dllexport) unsigned int __cdecl cv_gpu_abi() noexcept { return 3; }
-__declspec(dllexport) int __cdecl cv_gpu_open(
-    const wchar_t* path, int width, int height, void** result) noexcept {
+static int OpenDecoderWithSlots(
+    const wchar_t* path, int width, int height, void** result,
+    unsigned int slots) noexcept {
     if (!result) return -1;
     *result = nullptr;
     try {
         if (!path) Error("No video source path provided.");
         auto instance = std::make_unique<Decoder>();
-        instance->Open(path, width, height);
+        instance->Open(path, width, height, slots);
         *result = instance.release();
         lastError.clear();
         return 0;
@@ -698,6 +706,14 @@ __declspec(dllexport) int __cdecl cv_gpu_open(
         lastError = L"Unexpected D3D11VA decoder initialization failure.";
         return -1;
     }
+}
+__declspec(dllexport) int __cdecl cv_gpu_open(
+    const wchar_t* path,int width,int height,void** result) noexcept {
+    return OpenDecoderWithSlots(path,width,height,result,kOutputs);
+}
+int __cdecl cv_gpu_open_compositor(
+    const wchar_t* path,int width,int height,void** result) noexcept {
+    return OpenDecoderWithSlots(path,width,height,result,1);
 }
 __declspec(dllexport) int __cdecl cv_gpu_decode(
     void* handle, double seconds, int slot, double* pts, int* depth) noexcept {
@@ -718,8 +734,10 @@ __declspec(dllexport) int __cdecl cv_gpu_decode(
 }
 __declspec(dllexport) void* __cdecl cv_gpu_shared_handle(
     void* decoder, int slot) noexcept {
-    if (!decoder || slot < 0 || slot >= static_cast<int>(kOutputs)) return nullptr;
-    return reinterpret_cast<Decoder*>(decoder)->output[slot].handle;
+    if (!decoder || slot < 0) return nullptr;
+    auto* instance=reinterpret_cast<Decoder*>(decoder);
+    return static_cast<unsigned int>(slot)<instance->outputCount ?
+        instance->output[slot].handle : nullptr;
 }
 __declspec(dllexport) const wchar_t* __cdecl cv_gpu_error(void* decoder) noexcept {
     return decoder
@@ -727,7 +745,7 @@ __declspec(dllexport) const wchar_t* __cdecl cv_gpu_error(void* decoder) noexcep
         : lastError.c_str();
 }
 __declspec(dllexport) int __cdecl cv_gpu_surface_count(void* decoder) noexcept {
-    return decoder ? static_cast<int>(kOutputs) : 0;
+    return decoder ? static_cast<int>(reinterpret_cast<Decoder*>(decoder)->outputCount) : 0;
 }
 // Internal cross-translation-unit helpers. The standalone decoder ABI and
 // ownership remain unchanged; standalone presentation never enters the pool.

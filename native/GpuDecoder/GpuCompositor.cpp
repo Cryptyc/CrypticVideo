@@ -42,7 +42,7 @@
 using Microsoft::WRL::ComPtr;
 
 extern "C" {
-int __cdecl cv_gpu_open(const wchar_t*, int, int, void**) noexcept;
+int __cdecl cv_gpu_open_compositor(const wchar_t*, int, int, void**) noexcept;
 int __cdecl cv_gpu_decode(void*, double, int, double*, int*) noexcept;
 void* __cdecl cv_gpu_shared_handle(void*, int) noexcept;
 const wchar_t* __cdecl cv_gpu_error(void*) noexcept;
@@ -592,6 +592,9 @@ class Compositor {
     ComPtr<ID3D11Texture2D> _staging;
     std::vector<std::unique_ptr<Source>> _sources;
     std::array<RenderTexture, 2> _pingpong;
+    std::array<unsigned,2> _scratchIdle{};
+    std::chrono::steady_clock::time_point _lastCapture{};
+    uint64_t _textureEvictions{};
     std::array<FinalTexture, kPoolSize> _outputs;
     std::wstring _lastError;
     LUID _adapterId{};
@@ -712,7 +715,7 @@ class Compositor {
                 CloseDecoder(source);
             }
         }
-        if(cv_gpu_open(source.path.c_str(),_width,_height,&source.decoder)!=0)
+        if(cv_gpu_open_compositor(source.path.c_str(),_width,_height,&source.decoder)!=0)
             throw std::runtime_error(
                 "Cannot create persistent D3D11VA decoder for GPU layer.");
         BindDecoder(source);
@@ -789,11 +792,35 @@ class Compositor {
             _metrics.gpuMs=1000.0*static_cast<double>(end-begin)/clock.Frequency;
     }
 
-    void EvictIdleTextures(const std::array<bool,kMaxStages>& active) {
+    void DropSource(Source& source) noexcept {
+        if(source.acquired) return;
+        if(source.texture) ++_textureEvictions;
+        CloseDecoder(source);
+    }
+
+    void DropScratch(size_t index) noexcept {
+        if(_pingpong[index].texture) ++_textureEvictions;
+        _pingpong[index]=RenderTexture{};
+    }
+
+    void DropStaging() noexcept {
+        if(_staging) ++_textureEvictions;
+        _staging.Reset();
+    }
+
+    void EvictIdleTextures(const std::array<bool,kMaxStages>& active,int count) {
         const bool pressure=MemoryPressured();
-        if(pressure) {
-            _staging.Reset();
-            gDecoderPool.Trim(false);
+        if(pressure) gDecoderPool.Trim(false);
+        if(pressure || std::chrono::steady_clock::now()-_lastCapture>=
+            std::chrono::seconds(10)) DropStaging();
+        // Gap frames need no scratch; one active stage needs only the
+        // black background target. The last stage draws directly to dest.
+        for(size_t i=0;i<_pingpong.size();++i) {
+            if(count>static_cast<int>(i)) _scratchIdle[i]=0;
+            else {
+                _scratchIdle[i]=std::min(_scratchIdle[i]+1,120u);
+                if(pressure || _scratchIdle[i]>=120) DropScratch(i);
+            }
         }
         for(size_t i=0;i<_sources.size();++i) {
             auto& source=*_sources[i];
@@ -802,16 +829,8 @@ class Compositor {
             // This runs after the existing fence and ReleaseSources.
             // Inactive layers have no outstanding decoder or shader work.
             // Never reclaim an Avalonia output or an acquired source.
-            if(pressure && source.idleFrames>=120 && !source.acquired) {
-                source.view.Reset();
-                source.mutex.Reset();
-                source.texture.Reset();
-                if(source.decoder) {
-                    cv_gpu_close(source.decoder);
-                    source.decoder=nullptr;
-                    source.decoderKey={};
-                }
-            }
+            if((pressure && source.idleFrames>=30) ||
+                source.idleFrames>=120) DropSource(source);
         }
     }
 
@@ -977,7 +996,8 @@ public:
         query.Query=D3D11_QUERY_EVENT;
         Check(_device->CreateQuery(&query,&_fence),
             "Cannot allocate GPU compositing fence");
-        for(auto& temp:_pingpong) InitTarget(temp,false);
+        // Scratch textures are allocated on demand for actual layer
+        // count, not on open. The imported three-slot ring stays fixed.
         for(auto& surface:_outputs) {
             InitTarget(surface,true);
             Check(surface.texture.As(&surface.mutex),
@@ -1070,8 +1090,9 @@ public:
                         static_cast<size_t>(y)*mapped.RowPitch,rowBytes);
             }
             _context->Unmap(_staging.Get(),0);
+            _lastCapture=std::chrono::steady_clock::now();
             SampleMemory();
-            if(MemoryPressured()) _staging.Reset();
+            if(MemoryPressured()) DropStaging();
             Check(dest.mutex->ReleaseSync(0),
                 "Cannot recycle captured GPU parity texture");
             owned=false;
@@ -1081,6 +1102,18 @@ public:
         }
     }
 
+    // Only called by the same serialized worker after a completed frame.
+    // Keep the displayed Avalonia image and output handles alive while
+    // dropping every source and transient texture during a long pause.
+    uint64_t TrimPaused() {
+        Check(_device->GetDeviceRemovedReason(),"GPU device removed before idle trim");
+        const auto before=_textureEvictions;
+        DropStaging();
+        for(size_t i=0;i<_pingpong.size();++i) DropScratch(i);
+        for(auto& source:_sources) DropSource(*source);
+        gDecoderPool.Trim(false);
+        return _textureEvictions-before;
+    }
     FrameMetrics Metrics() const noexcept {return _metrics;}
     int Count() const {return static_cast<int>(_sources.size());}
     void* SharedHandle(int slot) const {
@@ -1164,25 +1197,32 @@ public:
             }
             _metrics.decodeMs=std::chrono::duration<double,std::milli>(
                 std::chrono::steady_clock::now()-decodeStart).count();
+            // Allocate only needed scratch targets before GPU timestamps.
+            for(int i=0;i<std::min(count,2);++i)
+                if(!_pingpong[i].texture) InitTarget(_pingpong[i],false);
             BeginTiming();
             timing=true;
             const FLOAT clear[]={0,0,0,1};
-            _context->ClearRenderTargetView(_pingpong[0].target.Get(),clear);
-            // Composite in the exact bottom-to-top order determined by
-            // RenderExecutionGraph. Inputs are held until the GPU fence.
-            for(int i=0;i<Count();i++) {
-                if(!active[i])continue;
-                Draw(*_sources[i],layers[i],
-                    _pingpong[current],_pingpong[1-current]);
-                current=1-current;
-            }
-            if(count==0 && Count()>0 && layers[0].additional.x==2.0f) {
-                // The displayed black background is in false-colour band 0.
+            if(count==0) {
                 const FLOAT darkBand[]={.28f,.06f,.46f,1};
-                _context->ClearRenderTargetView(_pingpong[0].target.Get(),darkBand);
+                _context->ClearRenderTargetView(dest.target.Get(),
+                    Count()>0 && layers[0].additional.x==2.0f ? darkBand : clear);
+            } else {
+                _context->ClearRenderTargetView(_pingpong[0].target.Get(),clear);
+                int remaining=count;
+                for(int i=0;i<Count();i++) {
+                    if(!active[i])continue;
+                    // Identical HLSL and BGRA8 target format, without a
+                    // redundant final full-frame CopyResource.
+                    if(--remaining==0)
+                        Draw(*_sources[i],layers[i],_pingpong[current],dest);
+                    else {
+                        Draw(*_sources[i],layers[i],
+                            _pingpong[current],_pingpong[1-current]);
+                        current=1-current;
+                    }
+                }
             }
-            _context->CopyResource(dest.texture.Get(),
-                _pingpong[current].texture.Get());
             EndTiming();
             timing=false;
             WaitFence();
@@ -1191,7 +1231,7 @@ public:
             if(!_poolHealthy)
                 throw std::runtime_error("D3D11VA source mutex release failed.");
             SampleMemory();
-            EvictIdleTextures(active);
+            EvictIdleTextures(active,count);
             Check(dest.mutex->ReleaseSync(1),
                 "Cannot release composed output to Avalonia");
             outputOwned=false;
@@ -1266,6 +1306,13 @@ __declspec(dllexport) void __cdecl cv_composite_trim_decoder_pool(int clear) noe
 __declspec(dllexport) int __cdecl cv_composite_decoder_pool_stats(PoolStats* stats) noexcept {
     if(!stats) return -1;
     return gDecoderPool.Stats(*stats)?0:1;
+}
+__declspec(dllexport) int __cdecl cv_composite_trim_paused(
+    void* handle,uint64_t* evictions) noexcept {
+    if(!handle || !evictions) return -1;
+    auto* compositor=reinterpret_cast<Compositor*>(handle);
+    try {*evictions=compositor->TrimPaused();return 0;}
+    catch(...) {compositor->InvalidatePool();return -1;}
 }
 __declspec(dllexport) int __cdecl cv_composite_metrics(
     void* handle,FrameMetrics* metrics) noexcept {

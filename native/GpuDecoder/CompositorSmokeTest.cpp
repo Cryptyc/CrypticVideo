@@ -43,6 +43,7 @@ extern "C" {
 __declspec(dllimport) void __cdecl cv_composite_enable_decoder_pool() noexcept;
 __declspec(dllimport) void __cdecl cv_composite_trim_decoder_pool(int) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_decoder_pool_stats(PoolStats*) noexcept;
+__declspec(dllimport) int __cdecl cv_composite_trim_paused(void*,uint64_t*) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_metrics(void*,FrameMetrics*) noexcept;
 __declspec(dllimport) unsigned int __cdecl cv_composite_abi() noexcept;
 __declspec(dllimport) int __cdecl cv_composite_discard(void*,int) noexcept;
@@ -196,7 +197,14 @@ static bool TestDecoderPool(const wchar_t* path) {
     PoolStats cleared{};
     if(cv_composite_decoder_pool_stats(&cleared)!=0 || cleared.idle!=0 ||
         cleared.estimatedBytes!=0) return false;
-    std::puts("Cross-compositor decoder pool: exclusive reuse, rewind parity, dimension isolation and reset PASSED.");
+    if(cv_composite_open(paths,1,960,540,&handles.cold)!=0 ||
+        !capture(handles.cold,.04,rewound) || expected!=rewound) return false;
+    auto shared=cv_composite_shared_handle(handles.cold,0);
+    uint64_t evictions=0;
+    if(cv_composite_trim_paused(handles.cold,&evictions)!=0 || evictions<2 ||
+        cv_composite_shared_handle(handles.cold,0)!=shared ||
+        !capture(handles.cold,.04,rewound) || expected!=rewound) return false;
+    std::puts("Cross-compositor decoder pool: exclusive reuse, rewind parity, dimension isolation, reset and idle trim PASSED.");
     return true;
 }
 

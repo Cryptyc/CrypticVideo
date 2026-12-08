@@ -189,6 +189,12 @@ internal sealed class NativeGpuCompositor : IDisposable
 
     internal static string DecoderPoolDiagnostics => Api.LoadedPoolDiagnostics;
 
+    internal ulong TrimPausedResources()
+    {
+        if (_handle == IntPtr.Zero) return 0;
+        return _api.TrimPaused(_handle);
+    }
+
     private sealed class PinnedArray<T> : IDisposable where T : struct
     {
         private GCHandle _pin;
@@ -217,6 +223,9 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly CloseDelegate _close;
         private readonly MetricsDelegate? _metrics;
         private readonly TrimPoolDelegate? _trimPool;
+        private readonly TrimPausedDelegate? _trimPaused;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int TrimPausedDelegate(IntPtr handle, out ulong evictions);
         private readonly PoolStatsDelegate? _poolStats;
         private readonly Timer? _poolTimer;
         [StructLayout(LayoutKind.Sequential)]
@@ -278,6 +287,8 @@ internal sealed class NativeGpuCompositor : IDisposable
             _close = Get<CloseDelegate>("cv_composite_close");
             if (NativeLibrary.TryGetExport(dll, "cv_composite_metrics", out var metrics))
                 _metrics = Marshal.GetDelegateForFunctionPointer<MetricsDelegate>(metrics);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_trim_paused", out var paused))
+                _trimPaused = Marshal.GetDelegateForFunctionPointer<TrimPausedDelegate>(paused);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_enable_decoder_pool", out var enable) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_trim_decoder_pool", out var trim))
             {
@@ -314,6 +325,13 @@ internal sealed class NativeGpuCompositor : IDisposable
             if (Loader.IsValueCreated) Loader.Value.TrimPool(clear: true);
         }
         public void TrimPool(bool clear) => _trimPool?.Invoke(clear ? 1 : 0);
+        public ulong TrimPaused(IntPtr handle)
+        {
+            if (_trimPaused is null) return 0;
+            if (_trimPaused(handle, out var evictions) != 0)
+                throw new InvalidOperationException("Native GPU paused-resource trim failed.");
+            return evictions;
+        }
         public static string LoadedPoolDiagnostics =>
             Loader.IsValueCreated ? Loader.Value.PoolDiagnostics() : "Not initialised";
         private string PoolDiagnostics()

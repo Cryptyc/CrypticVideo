@@ -24,6 +24,9 @@ internal sealed class NativeGpuCompositingSurface : Control
         new ICompositionImportedGpuImage?[PoolSize];
     private readonly DispatcherTimer _resize = new()
         { Interval = TimeSpan.FromMilliseconds(300) };
+    private readonly DispatcherTimer _idleTrim = new()
+        { Interval = TimeSpan.FromSeconds(2) };
+    private bool _trimmedSinceFrame;
     private CompositionDrawingSurface? _surface;
     private CompositionSurfaceVisual? _visual;
     private ICompositionGpuInterop? _interop;
@@ -166,6 +169,18 @@ internal sealed class NativeGpuCompositingSurface : Control
     {
         IsVisible = false;
         IsHitTestVisible = false;
+        _idleTrim.Tick += (_, _) =>
+        {
+            if (!_ready || !_pausedQuality || _rendering || _trimmedSinceFrame ||
+                _latestStillTime is not null || _compositor is not { } renderer ||
+                _lastAdmittedAt == 0 ||
+                Stopwatch.GetElapsedTime(_lastAdmittedAt) < TimeSpan.FromSeconds(10))
+                return;
+            _trimmedSinceFrame = true;
+            _rendering = true;
+            _renderStarted = Stopwatch.GetTimestamp();
+            _worker = TrimPausedAsync(renderer, _generation);
+        };
         _stillRetry.Tick += (_, _) =>
         {
             if (!_ready || _latestStillTime is not { } latest)
@@ -199,6 +214,27 @@ internal sealed class NativeGpuCompositingSurface : Control
                 Fail("GPU compositor resize recovery failed: " + ex.Message);
             }
         };
+    }
+
+    private async Task TrimPausedAsync(NativeGpuCompositor renderer, int generation)
+    {
+        try
+        {
+            var count = await Task.Run(renderer.TrimPausedResources);
+            RendererProfiler.Observe("Native paused texture evictions", count);
+        }
+        catch (Exception ex)
+        {
+            if (generation == _generation) Fail("GPU idle trim failed: " + ex.Message);
+        }
+        finally
+        {
+            if (generation == _generation)
+            {
+                _rendering = false;
+                _renderStarted = 0;
+            }
+        }
     }
 
     private void UpdateVisualPlacement()
@@ -335,6 +371,8 @@ internal sealed class NativeGpuCompositingSurface : Control
             _interop = interop;
             ElementComposition.SetElementChildVisual(this, _visual);
             _ready = true;
+            _trimmedSinceFrame = false;
+            _idleTrim.Start();
             _rendering = false;
             _renderStarted = 0;
             _lastAdmittedAt = Stopwatch.GetTimestamp();
@@ -459,6 +497,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _rendering = true;
             _renderStarted = Stopwatch.GetTimestamp();
             _lastAdmittedAt = _renderStarted;
+            _trimmedSinceFrame = false;
             if (audioDeadline)
             {
                 _lastSubmittedAudioFrame = frame;
@@ -700,6 +739,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     {
         ++_generation;
         ++_planEpoch;
+        _idleTrim.Stop();
         _ready = false;
         _resize.Stop();
         _stillRetry.Stop();
