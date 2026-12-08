@@ -131,16 +131,10 @@ internal static class NativeGpuExportService
             try
             {
                 var count = FrameCount(sequence);
-                // GPU admission is held by TimelineRenderService. Do not nest
-                // a scheduled FFmpeg process inside this managed CPU/disk lease.
-                using (var lease = await GlobalResourceManager.Shared.AcquireAsync(
-                    GlobalResourceManager.Priority.Normal, 2, 2, token, "Native GPU export")
-                    .ConfigureAwait(false))
-                {
-                    await Task.Run(() => EncodeFrames(plan, sequence, settings, video,
-                        count, progress, lease.Token), lease.Token).ConfigureAwait(false);
-                    lease.Token.ThrowIfCancellationRequested();
-                }
+                // The isolated worker owns its scheduled CPU/disk lease;
+                // never nest a managed resource lease around a child process.
+                await NativeExportWorker.EncodeAsync(plan, sequence, settings,
+                    video, count, progress, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 progress?.Report(new RenderProgress(.88, "Mixing audio and muxing native video…"));
                 await MuxAsync(sequence, settings, video, output, script, token).ConfigureAwait(false);
@@ -167,53 +161,6 @@ internal static class NativeGpuExportService
             }
         }
         finally { NativeSession.Release(); }
-    }
-
-    private static void EncodeFrames(GpuCompositePlan plan, RenderSequence sequence,
-        ExportSettings settings, string path, long count,
-        IProgress<RenderProgress>? progress, CancellationToken token)
-    {
-        using var measure = RendererProfiler.Measure("Native D3D11/NVENC export wall");
-        token.ThrowIfCancellationRequested();
-        var renderer = NativeGpuCompositor.Open(plan, settings.Width, settings.Height);
-        try
-        {
-            renderer.BeginExport(path, settings.Codec == ExportVideoCodec.Hevc,
-                sequence.FrameRate.Numerator, sequence.FrameRate.Denominator, settings.VideoBitrateKbps);
-            var report = Stopwatch.StartNew();
-            for (long index = 0; index < count; index++)
-            {
-                token.ThrowIfCancellationRequested();
-                var (times, layers) = plan.Evaluate(SequenceTimecode.SecondsAt(index, sequence.FrameRate));
-                // Offline delivery may not drop frames. Retry the exact
-                // same rational timestamp on busy, with a finite deadline.
-                var wait = Stopwatch.StartNew();
-                while (renderer.Render(times, layers, 0, out _) == NativeGpuCompositor.FrameStatus.Busy)
-                {
-                    token.ThrowIfCancellationRequested();
-                    if (wait.Elapsed > TimeSpan.FromSeconds(5))
-                        throw new TimeoutException("Native export frame did not become ready.");
-                    Thread.Sleep(10);
-                }
-                token.ThrowIfCancellationRequested();
-                renderer.EncodeExportFrame(0, index);
-                if (report.ElapsedMilliseconds >= 250 || index + 1 == count)
-                {
-                    progress?.Report(new RenderProgress(.85 * (index + 1d) / count,
-                        $"Native GPU video: frame {index + 1:N0} / {count:N0}"));
-                    report.Restart();
-                }
-            }
-            token.ThrowIfCancellationRequested();
-            renderer.FinishExport(count);
-            token.ThrowIfCancellationRequested();
-        }
-        finally
-        {
-            // Export owns a private compositor, never a viewer surface.
-            // Dispose all decoder leases even on cancellation/device loss.
-            renderer.DisposeUnpooled();
-        }
     }
 
     private static ProcessStartInfo Tool(string name)
