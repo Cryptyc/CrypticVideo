@@ -16,6 +16,7 @@ public sealed class MaskOverlay : Control
     private bool _dragging;
     private bool _resizing;
     private int _vertexIndex = -1;
+    private int _tangent = 0; // -1 incoming, +1 outgoing
     private Point _origin;
     private double _initialX, _initialY, _initialWidth, _initialHeight;
 
@@ -27,6 +28,7 @@ public sealed class MaskOverlay : Control
     public event Action? EditStarted;
     public event Action<double, double, double, double>? Edited;
     public event Action<int, double, double>? VertexEdited;
+    public event Action<int, bool, double, double>? TangentEdited;
     public event Action<int>? VertexSelected;
     public event Action? EditFinished;
 
@@ -122,7 +124,25 @@ public sealed class MaskOverlay : Control
         {
             var vertices = mask.VerticesAt(ClipTime);
             var nearest = -1;
+            _tangent = 0;
             var best = 15.0 * 15.0;
+            // Existing handles are independently draggable. Alt/Shift on
+            // an anchor creates an incoming/outgoing handle from zero.
+            for (var i = 0; i < vertices.Count; i++)
+            {
+                var v = vertices[i];
+                foreach (var direction in new[] { -1, 1 })
+                {
+                    var hx = direction < 0 ? v.InX : v.OutX;
+                    var hy = direction < 0 ? v.InY : v.OutY;
+                    if (Math.Abs(hx)+Math.Abs(hy) < 1e-8) continue;
+                    var px = frame.X + (v.X+hx)*frame.Width;
+                    var py = frame.Y + (v.Y+hy)*frame.Height;
+                    var d = Math.Pow(pos.X-px,2)+Math.Pow(pos.Y-py,2);
+                    if (d >= best) continue;
+                    best=d; nearest=i; _tangent=direction;
+                }
+            }
             for (var i = 0; i < vertices.Count; i++)
             {
                 var vx = frame.X + vertices[i].X * frame.Width;
@@ -131,6 +151,8 @@ public sealed class MaskOverlay : Control
                 if (sq >= best) continue;
                 best = sq;
                 nearest = i;
+                _tangent = e.KeyModifiers.HasFlag(KeyModifiers.Alt) ? -1 :
+                    e.KeyModifiers.HasFlag(KeyModifiers.Shift) ? 1 : 0;
             }
             if (nearest < 0) return;
             _vertexIndex = nearest;
@@ -168,6 +190,15 @@ public sealed class MaskOverlay : Control
         var pos = e.GetPosition(this);
         if (_vertexIndex >= 0)
         {
+            if (_tangent != 0)
+            {
+                var v = Mask.VerticesAt(ClipTime)[_vertexIndex];
+                TangentEdited?.Invoke(_vertexIndex,_tangent < 0,
+                    Math.Clamp((pos.X-frame.X)/frame.Width-v.X,-.5,.5),
+                    Math.Clamp((pos.Y-frame.Y)/frame.Height-v.Y,-.5,.5));
+                e.Handled = true;
+                return;
+            }
             VertexEdited?.Invoke(_vertexIndex,
                 Math.Clamp((pos.X - frame.X) / frame.Width, 0, 1),
                 Math.Clamp((pos.Y - frame.Y) / frame.Height, 0, 1));

@@ -97,6 +97,23 @@ public partial class MainWindow
                 SetStatus(ex.Message);
             }
         };
+        _maskOverlay.TangentEdited += (vertex, incoming, x, y) =>
+        {
+            var clip = SelectedClip();
+            if (clip is null || _project.LockedTracks[clip.TrackIndex]) return;
+            var index = clip.Masks.FindIndex(m => m.Id == _maskSelection.MaskId);
+            if (index < 0 || clip.Masks[index].Shape != ClipMaskShape.Polygon) return;
+            try
+            {
+                clip.Masks[index] = clip.Masks[index].EditVertexAt(ClipRelativeTime(clip),vertex,v =>
+                    incoming ? v with { InX=x, InY=y } : v with { OutX=x, OutY=y });
+                MarkDirty();
+                _stillCache.Clear();
+                UpdateMaskOverlay(clip);
+                QueueEffectRefresh(clip);
+            }
+            catch (InvalidOperationException ex) { SetStatus(ex.Message); }
+        };
         _maskOverlay.EditFinished += () =>
         {
             CommitEdit();
@@ -125,6 +142,29 @@ public partial class MainWindow
             $"{start:0.00}s (up to 20 seconds)…");
         try
         {
+            if (mask.Shape == ClipMaskShape.Polygon && mask.TrackingMode == MaskTrackingMode.Similarity)
+            {
+                var keys = await MaskMotionTracker.TrackContourAsync(asset.FilePath,
+                    sourceIn,duration,start,mask,backwards,cancellation.Token);
+                var contourIndex = clip.Masks.FindIndex(m => m.Id == mask.Id);
+                if (cancellation.IsCancellationRequested || !_project.Clips.Contains(clip) ||
+                    clip.Id != clipId || clip.SourceIn != sourceIn || clip.Duration != duration ||
+                    _project.LockedTracks[clip.TrackIndex] || contourIndex < 0 ||
+                    clip.Masks[contourIndex] != mask)
+                {
+                    SetStatus("Contour tracking discarded: clip or mask changed.");
+                    return;
+                }
+                var contour = mask.WithContourTracking(keys);
+                if (!ClipMask.IsValid(contour,duration))
+                    throw new InvalidOperationException("The tracked contour is outside the supported range.");
+                BeginEdit();
+                clip.Masks[contourIndex] = contour;
+                CommitEdit();
+                QueueEffectRefresh(clip);
+                SetStatus($"Tracked rotation and scale across {keys.Length} samples; inspect the shape keys.");
+                return;
+            }
             // Track a textured feature near the currently drawn polygon,
             // not its original rectangular-mask centre (which may be far
             // outside a hand-edited contour). Translate the tracked result

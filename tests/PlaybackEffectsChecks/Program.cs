@@ -100,6 +100,22 @@ Check("advanced mask curves, animated feather and ordered coverage", () =>
     Expect(filter.Contains("min(") && !filter.Contains("boxblur"), "per-mask coverage before composition");
 });
 
+Check("similarity mask tracking fits rotation, scale and translation", () =>
+{
+    var anchors = new[] { (X:.2,Y:.2), (X:.7,Y:.2), (X:.3,Y:.8) };
+    const double a=1.1,b=.3,tx=.05,ty=-.02;
+    var matches=anchors.Select(p=>(p.X,p.Y,U:a*p.X-b*p.Y+tx,V:b*p.X+a*p.Y+ty)).ToArray();
+    Expect(MaskMotionTracker.TryFitSimilarity(matches,out var fit),"fit rejected");
+    Near(fit.A,a,"similarity scale/rotation real"); Near(fit.B,b,"similarity imaginary");
+    Near(fit.Tx,tx,"similarity translation x"); Near(fit.Ty,ty,"similarity translation y");
+    Expect(!MaskMotionTracker.TryFitSimilarity(new[] { matches[0], matches[0] },out _),
+        "degenerate feature geometry accepted");
+    var mask=ClipMask.CreatePolygon("track") with { Track=new[] {
+        new MaskTrackPoint(0,.5,.5),new MaskTrackPoint(2,.9,.5) } };
+    var crop=mask.Crop(1,2);
+    Near(crop.VerticesAt(0)[2].X,mask.VerticesAt(1)[2].X,"trim preserves offscreen contour");
+});
+
 Check("professional routing taps, buses, mapping and presets", () =>
 {
     var project = new EditorProject();

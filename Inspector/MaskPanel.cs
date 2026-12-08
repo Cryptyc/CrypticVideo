@@ -236,6 +236,12 @@ internal sealed class MaskPanel : UserControl
                 Mutate(mask => mask with { CombineMode = (MaskCombineMode)combine.SelectedIndex });
         };
         _settings.Children.Add(combine);
+        var order = new StackPanel { Orientation=Orientation.Horizontal, Spacing=5 };
+        var up = new Button { Content="Move earlier", IsEnabled=editable && clip.Masks.IndexOf(chosen)>0 };
+        var down = new Button { Content="Move later", IsEnabled=editable && clip.Masks.IndexOf(chosen)<clip.Masks.Count-1 };
+        up.Click += (_,_) => MoveMask(-1);
+        down.Click += (_,_) => MoveMask(1);
+        order.Children.Add(up); order.Children.Add(down); _settings.Children.Add(order);
         if (chosen.Shape == ClipMaskShape.Polygon)
             AddPolygonSettings(clip, chosen, time, editable);
         else
@@ -269,6 +275,18 @@ internal sealed class MaskPanel : UserControl
 
     private void AddPolygonSettings(TimelineClip clip, ClipMask chosen, double time, bool editable)
     {
+        var mode = new ComboBox
+        {
+            ItemsSource = new[] { "Translation tracking", "Rotation + scale tracking (roto keys)" },
+            SelectedIndex = (int)chosen.TrackingMode, IsEnabled=editable,
+            HorizontalAlignment=HorizontalAlignment.Stretch
+        };
+        mode.SelectionChanged += (_,_) =>
+        {
+            if (!_syncing && mode.SelectedIndex>=0)
+                Mutate(m => m with { TrackingMode=(MaskTrackingMode)mode.SelectedIndex });
+        };
+        _settings.Children.Add(mode);
         var vertices = chosen.VerticesAt(time);
         Selection.Vertex = Math.Clamp(Selection.Vertex, 0, Math.Max(0, vertices.Count - 1));
         _settings.Children.Add(new TextBlock
@@ -276,7 +294,8 @@ internal sealed class MaskPanel : UserControl
             Text = "Drag the polygon's circular handles in the monitor " +
                 "to edit the contour at the playhead. Vertex positions " +
                 "interpolate between shape keys; motion tracking can " +
-                "translate the entire contour.",
+                "translate the entire contour. Alt-drag an anchor for its incoming tangent, " +
+                "Shift-drag for its outgoing tangent, or drag existing tangent handles.",
             FontSize = 10, TextWrapping = TextWrapping.Wrap,
             Foreground = Brush.Parse("#B7C9E3")
         });
@@ -473,6 +492,22 @@ internal sealed class MaskPanel : UserControl
         _host.BeginEdit();
         clip.Masks.Add(mask);
         Selection.MaskId = mask.Id;
+        _host.CommitEdit();
+        _host.RefreshInspector();
+        _host.ClipChanged(clip);
+    }
+
+    private void MoveMask(int delta)
+    {
+        var clip = _host.SelectedClip;
+        if (clip is null || _host.IsTrackingMask || _host.Project.LockedTracks[clip.TrackIndex]) return;
+        var index = clip.Masks.FindIndex(m => m.Id==Selection.MaskId);
+        var target = index+delta;
+        if (index<0 || target<0 || target>=clip.Masks.Count) return;
+        _host.BeginEdit();
+        var mask = clip.Masks[index];
+        clip.Masks.RemoveAt(index);
+        clip.Masks.Insert(target,mask);
         _host.CommitEdit();
         _host.RefreshInspector();
         _host.ClipChanged(clip);

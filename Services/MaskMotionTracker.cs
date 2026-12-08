@@ -17,9 +17,23 @@ internal static class MaskMotionTracker
     private const int SamplesPerSecond = 8;
     public const double MaxPassSeconds = 20;
 
-    public static async Task<MaskTrackPoint[]> TrackAsync(
+    public static Task<MaskTrackPoint[]> TrackAsync(
         string path, double sourceIn, double duration, double playhead,
-        ClipMask mask, bool backwards, CancellationToken cancellationToken)
+        ClipMask mask, bool backwards, CancellationToken cancellationToken) =>
+        TrackCoreAsync(path,sourceIn,duration,playhead,backwards,cancellationToken,
+            (frames,from,anchorTime,token) => Analyze(frames,from,anchorTime,
+                mask.CenterAt(anchorTime),backwards,token));
+
+    public static Task<MaskPolygonKey[]> TrackContourAsync(
+        string path, double sourceIn, double duration, double playhead,
+        ClipMask mask, bool backwards, CancellationToken cancellationToken) =>
+        TrackCoreAsync(path,sourceIn,duration,playhead,backwards,cancellationToken,
+            (frames,from,anchorTime,token) => AnalyzeContour(frames,from,anchorTime,mask,backwards,token));
+
+    private static async Task<T> TrackCoreAsync<T>(
+        string path, double sourceIn, double duration, double playhead,
+        bool backwards, CancellationToken cancellationToken,
+        Func<IReadOnlyList<byte[]>,double,double,CancellationToken,T> analyze)
     {
         if (!File.Exists(path)) throw new FileNotFoundException("Tracking source is missing.", path);
         if (duration <= 0 || !double.IsFinite(duration) ||
@@ -76,9 +90,110 @@ internal static class MaskMotionTracker
         if (frames.Count < 2)
             throw new InvalidOperationException("There are not enough video frames to track.");
 
-        var anchor = mask.CenterAt(playhead);
-        return await Task.Run(() => Analyze(frames, from, playhead, anchor,
-            backwards, cancellationToken), cancellationToken);
+        return await Task.Run(() => analyze(frames,from,playhead,cancellationToken),
+            cancellationToken);
+    }
+
+    private static MaskPolygonKey[] AnalyzeContour(IReadOnlyList<byte[]> frames,
+        double from, double playhead, ClipMask mask, bool backwards, CancellationToken token)
+    {
+        var outline = mask.OutlineAt(playhead);
+        if (outline.Count < 3) throw new InvalidOperationException("Draw a polygon first.");
+        var left = outline.Min(v=>v.X); var right = outline.Max(v=>v.X);
+        var top = outline.Min(v=>v.Y); var bottom = outline.Max(v=>v.Y);
+        bool Inside(double x,double y)
+        {
+            var inside=false;
+            for(var i=0;i<outline.Count;i++)
+            {
+                var a=outline[i]; var b=outline[(i+1)%outline.Count];
+                if ((a.Y>y)!=(b.Y>y) && x<a.X+(y-a.Y)*(b.X-a.X)/(b.Y-a.Y))
+                    inside=!inside;
+            }
+            return inside;
+        }
+        var trajectories = new List<MaskTrackPoint[]>();
+        foreach (var fy in new[] {.2,.5,.8})
+        foreach (var fx in new[] {.2,.5,.8})
+        {
+            token.ThrowIfCancellationRequested();
+            var x=left+(right-left)*fx; var y=top+(bottom-top)*fy;
+            if (x<.07 || x>.93 || y<.09 || y>.91 || !Inside(x,y)) continue;
+            try { trajectories.Add(Analyze(frames,from,playhead,(x,y),backwards,token)); }
+            catch (InvalidOperationException) { /* Insufficient texture at this anchor. */ }
+        }
+        if (trajectories.Count < 2)
+            throw new InvalidOperationException("Rotation/scale tracking needs at least two textured regions.");
+        var original = mask.VerticesAt(playhead);
+        var result = new List<MaskPolygonKey> {
+            new(playhead,mask.UntrackedVerticesAt(playhead).ToArray()) };
+        var times=trajectories.SelectMany(p=>p.Select(k=>k.Time))
+            .Where(t=>Math.Abs(t-playhead)>.0005).Distinct().OrderBy(t=>Math.Abs(t-playhead));
+        var ratio=FrameWidth/(double)FrameHeight;
+        foreach(var time in times)
+        {
+            token.ThrowIfCancellationRequested();
+            var matches=trajectories.Where(p=>time>=p[0].Time && time<=p[^1].Time)
+                .Select(p=>
+                {
+                    var start=backwards?p[^1]:p[0];
+                    var end=At(p,time);
+                    return (X:start.X*ratio,Y:start.Y,U:end.X*ratio,V:end.Y);
+                }).ToArray();
+            if(!TryFitSimilarity(matches,out var fit)) break;
+            (double X,double Y) Map(double x,double y) =>
+                ((fit.A*x*ratio-fit.B*y+fit.Tx)/ratio,fit.B*x*ratio+fit.A*y+fit.Ty);
+            var centre=mask.CenterAt(time);
+            var dx=centre.X-mask.CenterX; var dy=centre.Y-mask.CenterY;
+            var vertices=original.Select(v=>
+            {
+                var p=Map(v.X,v.Y); var a=Map(v.X+v.InX,v.Y+v.InY);
+                var b=Map(v.X+v.OutX,v.Y+v.OutY);
+                return v with { X=p.X-dx,Y=p.Y-dy,InX=a.X-p.X,InY=a.Y-p.Y,
+                    OutX=b.X-p.X,OutY=b.Y-p.Y };
+            }).ToArray();
+            // Reject an unsupported/out-of-image contour instead of clipping
+            // a transformed anchor and silently deforming the shape.
+            if(vertices.Any(v=>v.X<0 || v.X>1 || v.Y<0 || v.Y>1 ||
+                Math.Abs(v.InX)>1 || Math.Abs(v.InY)>1 ||
+                Math.Abs(v.OutX)>1 || Math.Abs(v.OutY)>1)) break;
+            result.Add(new MaskPolygonKey(time,vertices));
+        }
+        if(result.Count<2) throw new InvalidOperationException("Rotation/scale tracking lost the contour.");
+        return result.OrderBy(k=>k.Time).ToArray();
+    }
+
+    private static MaskTrackPoint At(IReadOnlyList<MaskTrackPoint> points,double time)
+    {
+        for(var i=1;i<points.Count;i++)
+        {
+            var a=points[i-1]; var b=points[i];
+            if(time>b.Time) continue;
+            var t=Math.Clamp((time-a.Time)/Math.Max(1e-9,b.Time-a.Time),0,1);
+            return new(time,a.X+(b.X-a.X)*t,a.Y+(b.Y-a.Y)*t);
+        }
+        return points[^1];
+    }
+
+    internal static bool TryFitSimilarity(
+        IReadOnlyList<(double X,double Y,double U,double V)> matches,
+        out (double A,double B,double Tx,double Ty) fit)
+    {
+        fit=default;
+        if(matches.Count<2) return false;
+        var x=matches.Average(p=>p.X); var y=matches.Average(p=>p.Y);
+        var u=matches.Average(p=>p.U); var v=matches.Average(p=>p.V);
+        var denom=matches.Sum(p=>(p.X-x)*(p.X-x)+(p.Y-y)*(p.Y-y));
+        if(denom<.0025) return false;
+        var a=matches.Sum(p=>(p.X-x)*(p.U-u)+(p.Y-y)*(p.V-v))/denom;
+        var b=matches.Sum(p=>(p.X-x)*(p.V-v)-(p.Y-y)*(p.U-u))/denom;
+        var tx=u-a*x+b*y; var ty=v-b*x-a*y;
+        var scale=Math.Sqrt(a*a+b*b);
+        if(!double.IsFinite(scale) || scale<.25 || scale>4 ||
+            matches.Any(p=>Math.Pow(a*p.X-b*p.Y+tx-p.U,2)+
+                Math.Pow(b*p.X+a*p.Y+ty-p.V,2)>.0009)) return false;
+        fit=(a,b,tx,ty);
+        return true;
     }
 
     private static MaskTrackPoint[] Analyze(IReadOnlyList<byte[]> frames,

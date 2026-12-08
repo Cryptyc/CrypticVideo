@@ -174,9 +174,9 @@ internal sealed class GpuCompositePlan
                 m.CombineMode == MaskCombineMode.Subtract || m.HasVariableFeather ||
                 m.OutlineVertexCount > 16))
                 throw new NotSupportedException(
-                    "A Phase 5 shader supports one tracked clip-alpha mask, " +
-                    "including a polygon of up to 16 vertices. Effects-only " +
-                    "or multiple masks retain FFmpeg.");
+                    "Native masking supports one clip-alpha mask with uniform feather " +
+                    "and up to 16 tessellated vertices. Advanced combinations or " +
+                    "larger contours retain FFmpeg.");
             var grade = fx.Grade is { Enabled: true } g ? g : new ColorGrade();
             // The new shader equations only have one sampling stage and
             // cannot reproduce intermediate clipping after arbitrary colour

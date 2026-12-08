@@ -11,12 +11,15 @@ public enum MaskApplication { Clip, Effects }
 /// <summary>Ordered coverage operations within each mask application.</summary>
 public enum MaskCombineMode { Add, Subtract, Intersect }
 
+public enum MaskTrackingMode { Translation, Similarity }
+
 public sealed record MaskTrackPoint(double Time, double X, double Y);
 /// <summary>Normalized contour vertex, independent of output resolution.</summary>
 public sealed record MaskVertex(double X, double Y,
     double InX = 0, double InY = 0, double OutX = 0, double OutY = 0,
     double? EdgeFeather = null)
 {
+    [System.Text.Json.Serialization.JsonIgnore]
     public bool HasHandles => InX != 0 || InY != 0 || OutX != 0 || OutY != 0;
 }
 /// <summary>All roto contour vertices at one clip-local time sample. Vertex
@@ -36,7 +39,8 @@ public sealed record ClipMask(
     IReadOnlyList<MaskTrackPoint>? Track = null,
     IReadOnlyList<MaskVertex>? PolygonVertices = null,
     IReadOnlyList<MaskPolygonKey>? PolygonKeys = null,
-    MaskCombineMode CombineMode = MaskCombineMode.Add)
+    MaskCombineMode CombineMode = MaskCombineMode.Add,
+    MaskTrackingMode TrackingMode = MaskTrackingMode.Translation)
 {
     public const int MaxPerClip = 4;
     public const int MaxTrackingPoints = 256;
@@ -102,6 +106,7 @@ public sealed record ClipMask(
                 L(a.EdgeFeather ?? Feather,b.EdgeFeather ?? Feather,t));
     }
 
+    [System.Text.Json.Serialization.JsonIgnore]
     public bool HasVariableFeather => (PolygonVertices?.Any(v => v.EdgeFeather.HasValue) ?? false) ||
         (PolygonKeys?.Any(k => k.Vertices.Any(v => v.EdgeFeather.HasValue)) ?? false);
 
@@ -138,6 +143,7 @@ public sealed record ClipMask(
         }).ToArray();
     }
 
+    [System.Text.Json.Serialization.JsonIgnore]
     public int OutlineVertexCount => PolygonVertices is null ? 0 :
         Enumerable.Range(0, PolygonVertices.Count).Sum(SegmentSteps);
 
@@ -294,22 +300,18 @@ public sealed record ClipMask(
             }
             result = result with
             {
-                CenterX = start.X, CenterY = start.Y, Track = points
+                CenterX = Shape == ClipMaskShape.Polygon ? CenterX : start.X,
+                CenterY = Shape == ClipMaskShape.Polygon ? CenterY : start.Y,
+                Track = points
             };
         }
         if (Shape == ClipMaskShape.Polygon &&
             PolygonVertices is { Count: >= 3 })
         {
-            // Translate the original shape by the inherited tracking offset
-            // at the new clip origin. New crop-local tracking starts at that
-            // centre, so no movement is applied twice.
-            var startCenter = CenterAt(from);
-            var dx = startCenter.X - CenterX;
-            var dy = startCenter.Y - CenterY;
-            MaskVertex[] Shift(IReadOnlyList<MaskVertex> vertices) =>
-                vertices.Select(v => v with {
-                    X = Math.Clamp(v.X + dx, 0, 1),
-                    Y = Math.Clamp(v.Y + dy, 0, 1) }).ToArray();
+            // Keep the original tracking reference centre. Rebasing it would
+            // require moving the entire animated contour, including anchors
+            // that may now lie outside the frame; clamping would deform it.
+            static MaskVertex[] Shift(IReadOnlyList<MaskVertex> vertices) => vertices.ToArray();
             var frames = new[] { new MaskPolygonKey(0, Shift(UntrackedVerticesAt(from))) }
                 .Concat((PolygonKeys ?? Array.Empty<MaskPolygonKey>())
                     .Where(k => k.Time > from && k.Time < to)
@@ -342,7 +344,8 @@ public sealed record ClipMask(
             mask.Id.Length > 128 || string.IsNullOrWhiteSpace(mask.Name) ||
             mask.Name.Length > 80 ||
             !Enum.IsDefined(mask.Shape) || !Enum.IsDefined(mask.Application) ||
-            !Enum.IsDefined(mask.CombineMode) ||
+            !Enum.IsDefined(mask.CombineMode) || !Enum.IsDefined(mask.TrackingMode) ||
+            (mask.Shape != ClipMaskShape.Polygon && mask.TrackingMode != MaskTrackingMode.Translation) ||
             mask.Track?.Count > MaxTrackingPoints)
             return false;
         static bool Between(double value, double min, double max) =>
@@ -385,6 +388,25 @@ public sealed record ClipMask(
             last = point.Time;
         }
         return true;
+    }
+
+    /// <summary>Replace the analysed contour interval, keeping existing keys outside it.</summary>
+    public ClipMask WithContourTracking(IEnumerable<MaskPolygonKey> tracked)
+    {
+        var samples = tracked.OrderBy(k => k.Time).ToArray();
+        if (samples.Length < 2) return this;
+        var existing = PolygonKeys ?? Array.Empty<MaskPolygonKey>();
+        var outside = existing.Where(k => k.Time < samples[0].Time-.0005 ||
+            k.Time > samples[^1].Time+.0005).ToList();
+        if (existing.Count == 0 && samples[0].Time > .0005)
+            outside.Add(new MaskPolygonKey(0, PolygonVertices!.ToArray()));
+        var available = MaxPolygonKeys-outside.Count;
+        if (available < 2)
+            throw new InvalidOperationException("Not enough free shape keys; remove some existing keys first.");
+        if (samples.Length > available)
+            samples = Enumerable.Range(0,available).Select(i =>
+                samples[(int)Math.Round(i*(samples.Length-1.0)/(available-1))]).ToArray();
+        return this with { PolygonKeys = outside.Concat(samples).OrderBy(k => k.Time).ToArray() };
     }
 
     /// <summary>Replace tracking in the analysed interval, retaining anchors elsewhere.</summary>
