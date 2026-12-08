@@ -7,12 +7,12 @@ using CrypticVideo.Services;
 internal static class ReliabilityStress
 {
     private static readonly string[] Scenarios =
-        ["resources", "audio-admission", "editing-persistence", "scrub-generations", "large-timeline-cache", "gpu-admission", "helper-faults"];
+        ["resources", "audio-admission", "editing-persistence", "scrub-generations", "large-timeline-cache", "gpu-admission", "helper-faults", "runner-lifetime"];
     private static readonly TimeSpan CaseTimeout = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(15);
 
     internal static bool IsMode(string[] args) => args.Length > 0 && args[0] is
-        "--reliability-stress" or "--reliability-stress-worker" or "--reliability-stress-helper";
+        "--reliability-stress" or "--reliability-integration" or "--reliability-stress-worker" or "--reliability-stress-helper";
 
     internal static async Task<int> RunAsync(string[] args)
     {
@@ -27,6 +27,24 @@ internal static class ReliabilityStress
                     Console.Error.WriteLine("END-OF-ERROR-TAIL");
                     return 17;
                 }
+                if (args[1] == "contained-stall")
+                {
+                    if (await Console.In.ReadLineAsync() != "START") return 2;
+                    Console.WriteLine("READY");
+                    await Task.Delay(Timeout.InfiniteTimeSpan);
+                }
+                if (args[1] == "owner")
+                {
+                    if (await Console.In.ReadLineAsync() != "START") return 2;
+                    using var job = new StressProcessJob();
+                    using var child = Process.Start(Self("--reliability-stress-helper", "contained-stall"))!;
+                    job.Assign(child);
+                    await child.StandardInput.WriteLineAsync("START");
+                    child.StandardInput.Close();
+                    if (await child.StandardOutput.ReadLineAsync() != "READY") return 1;
+                    Console.WriteLine(child.Id);
+                    await Task.Delay(Timeout.InfiniteTimeSpan);
+                }
                 if (args[1] == "stall")
                 {
                     Console.WriteLine("READY");
@@ -36,10 +54,11 @@ internal static class ReliabilityStress
             }
             if (args[0] == "--reliability-stress-worker")
             {
-                if (args.Length != 4 || !Scenarios.Contains(args[1]) ||
+                if (args.Length != 4 || !(Scenarios.Contains(args[1]) || args[1] == "integration") ||
                     !int.TryParse(args[2], out var workerSeed) ||
                     !int.TryParse(args[3], out var workerRounds) || workerRounds is < 1 or > 10000)
                     return 2;
+                if (await Console.In.ReadLineAsync() != "START") return 2;
                 Console.WriteLine($"BEGIN {args[1]} seed={workerSeed} rounds={workerRounds}");
                 switch (args[1])
                 {
@@ -50,18 +69,20 @@ internal static class ReliabilityStress
                     case "large-timeline-cache": LargeTimeline(workerSeed, workerRounds); break;
                     case "gpu-admission": await Gpu(workerRounds); break;
                     case "helper-faults": await Helpers(workerRounds); break;
+                    case "runner-lifetime": await RunnerLifetime(); break;
+                    case "integration": await ReliabilityIntegration.RunAsync(workerSeed, workerRounds); break;
                 }
                 using (var self = Process.GetCurrentProcess())
                     Console.WriteLine($"METRICS managedAllocatedBytes={GC.GetTotalAllocatedBytes()} peakWorkingSetBytes={self.PeakWorkingSet64}");
                 Console.WriteLine("PASS " + args[1]);
                 return 0;
             }
-            int seed = 142026, rounds = 100;
+            int seed = 142026, rounds = args[0] == "--reliability-integration" ? 20 : 100;
             if (args.Length > 4 ||
                 (args.Length >= 2 && !int.TryParse(args[1], out seed)) ||
                 (args.Length >= 3 && (!int.TryParse(args[2], out rounds) || rounds is < 1 or > 10000)))
             {
-                Console.Error.WriteLine("Usage: --reliability-stress [seed] [rounds 1..10000] [report-root]");
+                Console.Error.WriteLine("Usage: --reliability-stress|--reliability-integration [seed] [rounds 1..10000] [report-root]");
                 return 2;
             }
             var root = Path.GetFullPath(args.Length == 4 ? args[3] :
@@ -69,7 +90,8 @@ internal static class ReliabilityStress
             var folder = Path.Combine(root, DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" +
                 Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
-            return await RunParent(seed, rounds, folder);
+            return await RunParent(seed, rounds, folder,
+                args[0] == "--reliability-integration" ? ["integration"] : Scenarios);
         }
         catch (Exception ex)
         {
@@ -84,7 +106,7 @@ internal static class ReliabilityStress
         var info = new ProcessStartInfo(path)
         {
             UseShellExecute = false, CreateNoWindow = true,
-            RedirectStandardOutput = true, RedirectStandardError = true
+            RedirectStandardOutput = true, RedirectStandardError = true, RedirectStandardInput = true
         };
         // Supports apphost.exe and dotnet <assembly.dll>.
         if (Path.GetFileNameWithoutExtension(path).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
@@ -96,7 +118,7 @@ internal static class ReliabilityStress
     private sealed record Result(string Scenario, string Status, int? ExitCode,
         double Seconds, string Stdout, string Stderr, string? Error);
 
-    private static async Task<int> RunParent(int seed, int rounds, string folder)
+    private static async Task<int> RunParent(int seed, int rounds, string folder, string[] scenarios)
     {
         var results = new List<Result>();
         var report = Path.Combine(folder, "report.json");
@@ -106,8 +128,9 @@ internal static class ReliabilityStress
             {
                 Schema = 1, Seed = seed, Rounds = rounds, Complete = complete,
                 Runtime = Environment.Version.ToString(), OS = Environment.OSVersion.ToString(),
+                Scenarios = scenarios, IntegrationTimeoutSeconds = 1800,
                 Environment.ProcessorCount, CaseTimeoutSeconds = CaseTimeout.TotalSeconds,
-                Passed = complete && results.Count == Scenarios.Length && results.All(x => x.Status == "passed"),
+                Passed = complete && results.Count == scenarios.Length && results.All(x => x.Status == "passed"),
                 Results = results
             };
             await File.WriteAllTextAsync(report + ".tmp",
@@ -115,62 +138,105 @@ internal static class ReliabilityStress
             File.Move(report + ".tmp", report, overwrite: true);
         }
         Console.WriteLine($"Reliability seed={seed} rounds={rounds} report={report}");
-        await Publish(false);
-        foreach (var scenario in Scenarios)
+        using var cancelled = new CancellationTokenSource();
+        ConsoleCancelEventHandler cancelHandler = (_, e) => { e.Cancel = true; cancelled.Cancel(); };
+        Console.CancelKeyPress += cancelHandler;
+        try
         {
-            var watch = Stopwatch.StartNew();
-            string stdout = scenario + ".stdout.log", stderr = scenario + ".stderr.log";
-            string status = "failed";
-            string? error = null;
-            int? exit = null;
-            Process? process = null;
-            try
+            await Publish(false);
+            foreach (var scenario in scenarios)
             {
+                if (cancelled.IsCancellationRequested) return 1;
+                var watch = Stopwatch.StartNew();
+                string stdout = scenario + ".stdout.log", stderr = scenario + ".stderr.log";
+                string status = "failed";
+                string? error = null;
+                int? exit = null;
+                Process? process = null;
+                StressProcessJob? job = null;
+                Task? output = null, errors = null;
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancelled.Token);
+                deadline.CancelAfter(scenario == "integration" ? TimeSpan.FromMinutes(30) : CaseTimeout);
                 await using var outFile = File.Create(Path.Combine(folder, stdout));
                 await using var errFile = File.Create(Path.Combine(folder, stderr));
-                using var deadline = new CancellationTokenSource(CaseTimeout);
-                var info = Self("--reliability-stress-worker", scenario,
-                    seed.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                    rounds.ToString(System.Globalization.CultureInfo.InvariantCulture));
-                info.Environment["CRYPTICVIDEO_STRESS_ARTIFACTS"] = folder;
-                process = Process.Start(info)
-                    ?? throw new InvalidOperationException("Failed to launch stress worker.");
-                var output = process.StandardOutput.BaseStream.CopyToAsync(outFile, deadline.Token);
-                var errors = process.StandardError.BaseStream.CopyToAsync(errFile, deadline.Token);
                 try
                 {
-                    await Task.WhenAll(process.WaitForExitAsync(deadline.Token), output, errors)
-                        .WaitAsync(deadline.Token);
+                    job = new StressProcessJob();
+                    var info = Self("--reliability-stress-worker", scenario,
+                        seed.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                        rounds.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    info.Environment["CRYPTICVIDEO_STRESS_ARTIFACTS"] = folder;
+                    process = Process.Start(info) ?? throw new InvalidOperationException("Failed to launch stress worker.");
+                    // No test or descendant can start before strict assignment.
+                    job.Assign(process);
+                    output = process.StandardOutput.BaseStream.CopyToAsync(outFile);
+                    errors = process.StandardError.BaseStream.CopyToAsync(errFile);
+                    await process.StandardInput.WriteLineAsync("START");
+                    process.StandardInput.Close();
+                    await Task.WhenAll(process.WaitForExitAsync(), output, errors).WaitAsync(deadline.Token);
                     exit = process.ExitCode;
                     status = exit == 0 ? "passed" : "failed";
                 }
                 catch (OperationCanceledException) when (deadline.IsCancellationRequested)
                 {
-                    status = "timeout";
-                    error = "Worker exceeded the case deadline.";
-                    ChildProcess.Kill(process);
-                    try { await process.WaitForExitAsync().WaitAsync(OperationTimeout); }
-                    catch (Exception ex) { error += " Cleanup: " + ex.Message; }
-                    // Observe pending pipe operations before disposing log streams.
-                    try { await Task.WhenAll(output, errors).WaitAsync(OperationTimeout); }
-                    catch (Exception ex) { error += " Pipe cleanup: " + ex.Message; }
+                    status = cancelled.IsCancellationRequested ? "cancelled" : "timeout";
+                    error = "Worker interrupted or exceeded its case deadline.";
                 }
-            }
-            catch (Exception ex) { error = ex.ToString(); status = "failed"; }
-            finally
-            {
-                if (process is not null)
+                catch (Exception ex) { error = ex.ToString(); }
+                finally
                 {
-                    ChildProcess.Kill(process);
-                    process.Dispose();
+                    try
+                    {
+                        // Close the gate even if assignment failed.
+                        if (process is not null)
+                        {
+                            try { process.StandardInput.Close(); } catch (ObjectDisposedException) { }
+                            if (status == "passed" && job!.Active != 0)
+                            {
+                                status = "failed";
+                                error = "Worker exited but descendants remained active.";
+                            }
+                            if (job is not null) await job.DrainAsync(OperationTimeout);
+                            ChildProcess.Kill(process);
+                            await process.WaitForExitAsync().WaitAsync(OperationTimeout);
+                        }
+                        if (output is not null && errors is not null)
+                            await Task.WhenAll(output, errors).WaitAsync(OperationTimeout);
+                    }
+                    catch (Exception ex)
+                    {
+                        status = "cleanup-failed";
+                        error = (error ?? "") + " Cleanup: " + ex;
+                    }
+                    finally { job?.Dispose(); process?.Dispose(); }
                 }
+                results.Add(new(scenario, status, exit, watch.Elapsed.TotalSeconds, stdout, stderr, error));
+                Console.WriteLine($"{status.ToUpperInvariant()} {scenario} ({watch.Elapsed.TotalSeconds:F2}s)");
+                await Publish(false);
+                if (status is "cleanup-failed" or "cancelled" || cancelled.IsCancellationRequested) return 1;
             }
-            results.Add(new(scenario, status, exit, watch.Elapsed.TotalSeconds, stdout, stderr, error));
-            Console.WriteLine($"{status.ToUpperInvariant()} {scenario} ({watch.Elapsed.TotalSeconds:F2}s)");
-            await Publish(false);
+            await Publish(true);
+            return results.All(x => x.Status == "passed") ? 0 : 1;
         }
-        await Publish(true);
-        return results.All(x => x.Status == "passed") ? 0 : 1;
+        finally { Console.CancelKeyPress -= cancelHandler; }
+    }
+
+    private static async Task RunnerLifetime()
+    {
+        // The outer case job is only a safety net: assert the inner owner's
+        // kill-on-close job stops its child before outer cleanup happens.
+        using var deadline = new CancellationTokenSource(OperationTimeout);
+        using var owner = Process.Start(Self("--reliability-stress-helper", "owner"))!;
+        await owner.StandardInput.WriteLineAsync("START");
+        owner.StandardInput.Close();
+        var line = await owner.StandardOutput.ReadLineAsync(deadline.Token);
+        Require(int.TryParse(line, out var pid), "Owner did not report a ready descendant.");
+        using var child = Process.GetProcessById(pid);
+        _ = child.Handle; // Hold the original process handle across termination.
+        owner.Kill(); // Deliberately kill only the owner, not its process tree.
+        await owner.WaitForExitAsync(deadline.Token);
+        await child.WaitForExitAsync(deadline.Token);
+        Require(child.HasExited, "Descendant survived abrupt parent termination.");
     }
 
     private static void Require(bool value, string message)
