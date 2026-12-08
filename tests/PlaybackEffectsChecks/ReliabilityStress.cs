@@ -8,7 +8,6 @@ internal static class ReliabilityStress
 {
     private static readonly string[] Scenarios =
         ["resources", "audio-admission", "editing-persistence", "scrub-generations", "large-timeline-cache", "gpu-admission", "helper-faults", "runner-lifetime", "deep-history", "cache-cycles", "runner-regression"];
-    private static readonly TimeSpan CaseTimeout = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(15);
 
     internal static bool IsMode(string[] args) => args.Length > 0 && args[0] is
@@ -38,6 +37,19 @@ internal static class ReliabilityStress
                     return 1; // A successful write without reaching the checkpoint is failure.
                 }
                 if (args.Length != 2) return 2;
+                if (args[1] is "runner-zero" or "runner-nonzero" or "runner-crash" or "runner-hang")
+                {
+                    if (await Console.In.ReadLineAsync() != "START") return 2;
+                    if (args[1] == "runner-zero") return 0;
+                    if (args[1] == "runner-nonzero") return 17;
+                    if (args[1] == "runner-crash")
+                    {
+                        Process.GetCurrentProcess().Kill();
+                        return 1;
+                    }
+                    await Task.Delay(Timeout.InfiniteTimeSpan);
+                    return 1;
+                }
                 if (args[1] == "flood")
                 {
                     for (var i = 0; i < 2048; i++) Console.Error.WriteLine(new string('x', 128));
@@ -105,21 +117,13 @@ internal static class ReliabilityStress
                     }));
                 return 0;
             }
-            int seed = 142026, rounds = args[0] == "--reliability-integration" ? 20 : 100;
-            if (args.Length > 4 ||
-                (args.Length >= 2 && !int.TryParse(args[1], out seed)) ||
-                (args.Length >= 3 && (!int.TryParse(args[2], out rounds) || rounds is < 1 or > 10000)))
-            {
-                Console.Error.WriteLine("Usage: --reliability-stress|--reliability-integration [seed] [rounds 1..10000] [report-root]");
-                return 2;
-            }
-            var root = Path.GetFullPath(args.Length == 4 ? args[3] :
-                Path.Combine(Path.GetTempPath(), "CrypticVideo-reliability"));
-            var folder = Path.Combine(root, DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" +
+            StressRunnerSupport.Options options;
+            try { options = StressRunnerSupport.Parse(args, Scenarios); }
+            catch (ArgumentException ex) { Console.Error.WriteLine(ex.Message); return 2; }
+            var folder = Path.Combine(options.Root, DateTime.UtcNow.ToString("yyyyMMdd-HHmmss") + "-" +
                 Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
-            return await RunParent(seed, rounds, folder,
-                args[0] == "--reliability-integration" ? ["integration"] : Scenarios);
+            return await RunParent(options, folder);
         }
         catch (Exception ex)
         {
@@ -144,9 +148,11 @@ internal static class ReliabilityStress
     }
 
     private sealed record Result(string Scenario, string Status, int? ExitCode,
-        double Seconds, string Stdout, string Stderr, string? Error);
+        double Seconds, string Stdout, string Stderr, string? Error,
+        int RequestedRounds, int? CompletedRounds, int TimeoutSeconds,
+        StressRunnerSupport.LogSummary? StdoutSummary, StressRunnerSupport.LogSummary? StderrSummary);
 
-    private static async Task<int> RunParent(int seed, int rounds, string folder, string[] scenarios)
+    private static async Task<int> RunParent(StressRunnerSupport.Options options, string folder, bool selfTest = false)
     {
         var results = new List<Result>();
         var report = Path.Combine(folder, "report.json");
@@ -154,25 +160,23 @@ internal static class ReliabilityStress
         {
             var data = new
             {
-                Schema = 1, Seed = seed, Rounds = rounds, Complete = complete,
+                Schema = 2, options.Seed, options.Rounds, Complete = complete,
                 Runtime = Environment.Version.ToString(), OS = Environment.OSVersion.ToString(),
-                Scenarios = scenarios, IntegrationTimeoutSeconds = 1800,
-                Environment.ProcessorCount, CaseTimeoutSeconds = CaseTimeout.TotalSeconds,
-                Passed = complete && results.Count == scenarios.Length && results.All(x => x.Status == "passed"),
+                options.Scenarios, options.Overrides, options.IntegrationTimeoutSeconds,
+                Environment.ProcessorCount, CaseTimeoutSeconds = options.TimeoutSeconds,
+                Passed = complete && results.Count == options.Scenarios.Length && results.All(x => x.Status == "passed"),
                 Results = results
             };
-            await File.WriteAllTextAsync(report + ".tmp",
-                JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true }));
-            File.Move(report + ".tmp", report, overwrite: true);
+            await StressRunnerSupport.PublishAsync(report, data);
         }
-        Console.WriteLine($"Reliability seed={seed} rounds={rounds} report={report}");
+        Console.WriteLine($"Reliability seed={options.Seed} rounds={options.Rounds} report={report}");
         using var cancelled = new CancellationTokenSource();
         ConsoleCancelEventHandler cancelHandler = (_, e) => { e.Cancel = true; cancelled.Cancel(); };
         Console.CancelKeyPress += cancelHandler;
         try
         {
             await Publish(false);
-            foreach (var scenario in scenarios)
+            foreach (var scenario in options.Scenarios)
             {
                 if (cancelled.IsCancellationRequested) return 1;
                 var watch = Stopwatch.StartNew();
@@ -182,28 +186,40 @@ internal static class ReliabilityStress
                 int? exit = null;
                 Process? process = null;
                 StressProcessJob? job = null;
-                Task? output = null, errors = null;
+                Task<StressRunnerSupport.LogSummary>? output = null, errors = null;
+                StressRunnerSupport.LogSummary? outputSummary = null, errorSummary = null;
+                int rounds = options.RoundsFor(scenario);
+                int timeout = options.TimeoutFor(scenario);
+                int? completed = null;
+                string completion = Path.Combine(folder, scenario + ".completion.json");
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancelled.Token);
-                deadline.CancelAfter(scenario == "integration" ? TimeSpan.FromMinutes(30) : CaseTimeout);
+                deadline.CancelAfter(TimeSpan.FromSeconds(timeout));
                 await using var outFile = File.Create(Path.Combine(folder, stdout));
                 await using var errFile = File.Create(Path.Combine(folder, stderr));
                 try
                 {
                     job = new StressProcessJob();
-                    var info = Self("--reliability-stress-worker", scenario,
-                        seed.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    var info = selfTest ? Self("--reliability-stress-helper", scenario) :
+                        Self("--reliability-stress-worker", scenario,
+                        options.Seed.ToString(System.Globalization.CultureInfo.InvariantCulture),
                         rounds.ToString(System.Globalization.CultureInfo.InvariantCulture));
                     info.Environment["CRYPTICVIDEO_STRESS_ARTIFACTS"] = folder;
+                    info.Environment["CRYPTICVIDEO_STRESS_COMPLETION"] = completion;
                     process = Process.Start(info) ?? throw new InvalidOperationException("Failed to launch stress worker.");
                     // No test or descendant can start before strict assignment.
                     job.Assign(process);
-                    output = process.StandardOutput.BaseStream.CopyToAsync(outFile);
-                    errors = process.StandardError.BaseStream.CopyToAsync(errFile);
+                    output = StressRunnerSupport.DrainAsync(process.StandardOutput.BaseStream, outFile);
+                    errors = StressRunnerSupport.DrainAsync(process.StandardError.BaseStream, errFile);
                     await process.StandardInput.WriteLineAsync("START");
                     process.StandardInput.Close();
                     await Task.WhenAll(process.WaitForExitAsync(), output, errors).WaitAsync(deadline.Token);
                     exit = process.ExitCode;
-                    status = exit == 0 ? "passed" : "failed";
+                    if (exit == 0)
+                    {
+                        completed = StressRunnerSupport.ValidateCompletion(completion, scenario, rounds);
+                        status = "passed";
+                    }
+                    else status = "failed";
                 }
                 catch (OperationCanceledException) when (deadline.IsCancellationRequested)
                 {
@@ -229,7 +245,11 @@ internal static class ReliabilityStress
                             await process.WaitForExitAsync().WaitAsync(OperationTimeout);
                         }
                         if (output is not null && errors is not null)
+                        {
                             await Task.WhenAll(output, errors).WaitAsync(OperationTimeout);
+                            outputSummary = await output;
+                            errorSummary = await errors;
+                        }
                     }
                     catch (Exception ex)
                     {
@@ -238,7 +258,8 @@ internal static class ReliabilityStress
                     }
                     finally { job?.Dispose(); process?.Dispose(); }
                 }
-                results.Add(new(scenario, status, exit, watch.Elapsed.TotalSeconds, stdout, stderr, error));
+                results.Add(new(scenario, status, exit, watch.Elapsed.TotalSeconds, stdout, stderr, error,
+                    rounds, completed, timeout, outputSummary, errorSummary));
                 Console.WriteLine($"{status.ToUpperInvariant()} {scenario} ({watch.Elapsed.TotalSeconds:F2}s)");
                 await Publish(false);
                 if (status is "cleanup-failed" or "cancelled" || cancelled.IsCancellationRequested) return 1;
@@ -265,6 +286,75 @@ internal static class ReliabilityStress
         await owner.WaitForExitAsync(deadline.Token);
         await child.WaitForExitAsync(deadline.Token);
         Require(child.HasExited, "Descendant survived abrupt parent termination.");
+    }
+
+    private static async Task RunnerRegression()
+    {
+        var root = Path.Combine(Environment.GetEnvironmentVariable("CRYPTICVIDEO_STRESS_ARTIFACTS") ??
+            Path.GetTempPath(), "runner-regression-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            foreach (var args in new[]
+            {
+                new[] { "--reliability-stress", "--timeout", "0" },
+                new[] { "--reliability-stress", "--scenarios", "unknown" },
+                new[] { "--reliability-stress", "--rounds-for", "resources=0" },
+                new[] { "--reliability-stress", "--profile" }
+            })
+            {
+                try { StressRunnerSupport.Parse(args, Scenarios); throw new InvalidOperationException("Invalid args accepted."); }
+                catch (ArgumentException) { }
+            }
+            var parsed = StressRunnerSupport.Parse(["--reliability-stress", "42", "--profile", "overnight",
+                "--scenarios", "resources,integration", "--rounds-for", "resources=3", "--timeout", "90"], Scenarios);
+            Require(parsed.Seed == 42 && parsed.Rounds == 2000 && parsed.RoundsFor("resources") == 3 &&
+                parsed.TimeoutFor("resources") == 90 && parsed.TimeoutFor("integration") == 28800,
+                "Soak options not applied.");
+            using var input = new MemoryStream(System.Text.Encoding.UTF8.GetBytes("BEGIN\n" +
+                new string('x', 20000) + "\nEND"));
+            using var output = new MemoryStream();
+            var log = await StressRunnerSupport.DrainAsync(input, output, 1024);
+            var retained = System.Text.Encoding.UTF8.GetString(output.ToArray());
+            Require(log.Truncated && log.TotalBytes == input.Length && output.Length <= 1024 &&
+                retained.StartsWith("BEGIN") && retained.EndsWith("END"), "Bounded log lost prefix or tail.");
+
+            var report = Path.Combine(root, "atomic.json");
+            await StressRunnerSupport.PublishAsync(report, new { Complete = false });
+            // An interrupted staging write must not alter the prior report.
+            await File.WriteAllTextAsync(report + ".tmp", "{ incomplete");
+            using (var previous = JsonDocument.Parse(await File.ReadAllTextAsync(report)))
+                Require(!previous.RootElement.GetProperty("Complete").GetBoolean(), "Interrupted report changed prior result.");
+            await StressRunnerSupport.PublishAsync(report, new { Complete = true });
+            Require(!File.Exists(report + ".tmp"), "Report staging leaked.");
+            var blocked = Path.Combine(root, "not-a-directory");
+            await File.WriteAllTextAsync(blocked, "sentinel");
+            try
+            {
+                await StressRunnerSupport.PublishAsync(Path.Combine(blocked, "report.json"), new { Complete = true });
+                throw new InvalidOperationException("Invalid report destination accepted.");
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            Require(await File.ReadAllTextAsync(blocked) == "sentinel", "Report failure modified existing file.");
+
+            // Exercise the actual production test runner, not a simulated
+            // state machine. Zero without a completion record must fail.
+            var cases = new[] { "runner-zero", "runner-nonzero", "runner-crash", "runner-hang" };
+            var options = new StressRunnerSupport.Options(42, 1, root, cases, 5, 5, new());
+            Require(await RunParent(options, root, selfTest: true) == 1, "Faulted child run reported success.");
+            using var results = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(root, "report.json")));
+            var data = results.RootElement;
+            Require(data.GetProperty("Complete").GetBoolean() && !data.GetProperty("Passed").GetBoolean(),
+                "Failure report incorrectly marked success or incomplete.");
+            var rows = data.GetProperty("Results").EnumerateArray().ToArray();
+            Require(rows.Length == 4 && rows.Take(3).All(x => x.GetProperty("Status").GetString() == "failed") &&
+                rows[0].GetProperty("ExitCode").GetInt32() == 0 &&
+                rows[1].GetProperty("ExitCode").GetInt32() == 17 &&
+                rows[3].GetProperty("Status").GetString() == "timeout", "Runner misclassified child faults.");
+        }
+        catch { Console.Error.WriteLine("Preserved runner fixture: " + root); throw; }
+        Directory.Delete(root, recursive: true);
     }
 
     private static void Require(bool value, string message)
