@@ -679,8 +679,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         _resize.Stop();
         _stillRetry.Stop();
         _latestStillTime = null;
+        _ = StopAsync(discardDecoders: true);
         Failed?.Invoke(reason);
-        _ = StopAsync();
     }
 
     public void SimulateDeviceLoss()
@@ -691,11 +691,11 @@ internal sealed class NativeGpuCompositingSurface : Control
     public async Task<bool> ResetAsync()
     {
         var plan = _plan;
-        await StopAsync();
+        await StopAsync(discardDecoders: true);
         return plan is not null && await StartAsync(plan);
     }
 
-    public Task StopAsync()
+    public Task StopAsync(bool discardDecoders = false)
     {
         ++_generation;
         ++_planEpoch;
@@ -705,11 +705,11 @@ internal sealed class NativeGpuCompositingSurface : Control
         _latestStillTime = null;
         IsVisible = false;
         var previous = _teardown;
-        _teardown = ReleaseAsync(previous);
+        _teardown = ReleaseAsync(previous, discardDecoders);
         return _teardown;
     }
 
-    private async Task ReleaseAsync(Task previous)
+    private async Task ReleaseAsync(Task previous, bool discardDecoders)
     {
         await previous;
         try { await _worker; }
@@ -750,8 +750,14 @@ internal sealed class NativeGpuCompositingSurface : Control
         _surface?.Dispose();
         _surface = null;
         _interop = null;
-        _compositor?.Dispose();
+        var compositor = _compositor;
         _compositor = null;
+        // The pool may release FFmpeg and D3D resources on close. Avoid
+        // blocking the UI, and join teardown before another surface opens.
+        if (compositor is not null)
+            await Task.Run(() => compositor.Dispose(discardDecoders));
+        else if (discardDecoders)
+            await Task.Run(NativeGpuCompositor.ClearDecoderPool);
         _lastPresentedSlot = -1;
         _lastGpuPresentationAt = 0;
         _latestAudioFrame = -1;

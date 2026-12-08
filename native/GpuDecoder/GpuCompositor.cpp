@@ -35,6 +35,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -46,6 +47,8 @@ int __cdecl cv_gpu_decode(void*, double, int, double*, int*) noexcept;
 void* __cdecl cv_gpu_shared_handle(void*, int) noexcept;
 const wchar_t* __cdecl cv_gpu_error(void*) noexcept;
 void __cdecl cv_gpu_close(void*) noexcept;
+bool __cdecl cv_gpu_pool_info(void*,LUID,uint64_t*) noexcept;
+bool __cdecl cv_gpu_prepare_reuse(void*) noexcept;
 }
 namespace {
 thread_local std::wstring gOpenFailure;
@@ -341,8 +344,207 @@ struct FrameMetrics {
 };
 static_assert(sizeof(FrameMetrics)==32, "Managed telemetry ABI mismatch");
 
+// File ID + size + both last-write and change timestamps prevent reuse
+// after a proxy replacement or source edit at the same pathname. Unknown
+// identities (remote/unsupported filesystems) opt out of pooling.
+struct FileIdentity {
+    FILE_ID_INFO id{};
+    LARGE_INTEGER size{}, modified{}, changed{};
+    bool valid{};
+    bool Matches(const FileIdentity& other) const noexcept {
+        return valid && other.valid &&
+            id.VolumeSerialNumber==other.id.VolumeSerialNumber &&
+            std::memcmp(id.FileId.Identifier,other.id.FileId.Identifier,16)==0 &&
+            size.QuadPart==other.size.QuadPart &&
+            modified.QuadPart==other.modified.QuadPart &&
+            changed.QuadPart==other.changed.QuadPart;
+    }
+};
+FileIdentity Identify(const std::wstring& path) noexcept {
+    FileIdentity identity{};
+    HANDLE file=CreateFileW(path.c_str(),FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,
+        OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if(file==INVALID_HANDLE_VALUE) return identity;
+    FILE_BASIC_INFO basic{};
+    FILE_STANDARD_INFO standard{};
+    identity.valid=GetFileType(file)==FILE_TYPE_DISK &&
+        GetFileInformationByHandleEx(file,FileIdInfo,&identity.id,
+            sizeof(identity.id)) &&
+        GetFileInformationByHandleEx(file,FileBasicInfo,&basic,sizeof(basic)) &&
+        GetFileInformationByHandleEx(file,FileStandardInfo,&standard,sizeof(standard)) &&
+        !standard.Directory && !standard.DeletePending;
+    identity.size=standard.EndOfFile;
+    identity.modified=basic.LastWriteTime;
+    identity.changed=basic.ChangeTime;
+    CloseHandle(file);
+    return identity;
+}
+
+struct DecoderKey {
+    FileIdentity file{};
+    LUID adapter{};
+    int width{},height{};
+    bool Matches(const DecoderKey& other) const noexcept {
+        return width==other.width && height==other.height &&
+            adapter.HighPart==other.adapter.HighPart &&
+            adapter.LowPart==other.adapter.LowPart && file.Matches(other.file);
+    }
+};
+
+struct PoolStats {
+    uint64_t hits{}, misses{}, returns{}, evictions{}, idle{}, estimatedBytes{};
+};
+static_assert(sizeof(PoolStats)==48,"Decoder pool telemetry ABI mismatch");
+
+// Idle sessions only. A checkout removes the raw handle under the lock
+// before it can be opened by another compositor. Entries contain no
+// owning C++ destructors (FFmpeg DLL teardown must not run under loader
+// lock); normal expiry/clear explicitly closes every retired handle.
+class DecoderPool {
+    using Clock=std::chrono::steady_clock;
+    static constexpr size_t Capacity=2;
+    static constexpr uint64_t ByteCap=1024ull*1024*1024;
+    static constexpr auto Lifetime=std::chrono::seconds(10);
+    struct Entry {
+        void* handle{};
+        DecoderKey key{};
+        uint64_t bytes{};
+        Clock::time_point returned{};
+    };
+    std::mutex _gate;
+    std::array<Entry,Capacity> _entries{};
+    uint64_t _epoch{1};
+    bool _enabled{};
+    PoolStats _stats{};
+
+    static void CloseRetired(const std::array<void*,Capacity>& retired) noexcept {
+        for(auto handle:retired) if(handle) cv_gpu_close(handle);
+    }
+    void Retire(size_t index,std::array<void*,Capacity>& retired,
+        size_t& count) noexcept {
+        retired[count++]=_entries[index].handle;
+        _entries[index]=Entry{};
+        ++_stats.evictions;
+    }
+
+public:
+    void Enable() noexcept {
+        std::lock_guard lock(_gate);
+        _enabled=true;
+    }
+    uint64_t Epoch() noexcept {
+        std::lock_guard lock(_gate);
+        return _epoch;
+    }
+    void Trim(bool clear) noexcept {
+        std::array<void*,Capacity> retired{};
+        size_t count=0;
+        {
+            std::lock_guard lock(_gate);
+            if(clear) ++_epoch;
+            const auto now=Clock::now();
+            for(size_t i=0;i<Capacity;++i) {
+                const auto& entry=_entries[i];
+                if(entry.handle && (clear || now-entry.returned>=Lifetime ||
+                    !cv_gpu_pool_info(entry.handle,entry.key.adapter,nullptr)))
+                    Retire(i,retired,count);
+            }
+        }
+        CloseRetired(retired);
+    }
+    void* Take(const DecoderKey& key,uint64_t epoch) noexcept {
+        Trim(false);
+        void* result=nullptr;
+        {
+            std::lock_guard lock(_gate);
+            if(_enabled && epoch==_epoch && key.file.valid) {
+                for(auto& entry:_entries) {
+                    if(entry.handle && entry.key.Matches(key)) {
+                        result=entry.handle;
+                        entry=Entry{};
+                        break;
+                    }
+                }
+            }
+        }
+        // Exclusive after removal. The adapter or mutex might have been
+        // lost since return. A rejected session is destroyed, not recycled.
+        if(result && (!cv_gpu_pool_info(result,key.adapter,nullptr) ||
+            !cv_gpu_prepare_reuse(result))) {
+            cv_gpu_close(result);
+            result=nullptr;
+            std::lock_guard lock(_gate);
+            ++_stats.evictions;
+        }
+        {
+            std::lock_guard lock(_gate);
+            if(result) ++_stats.hits;
+            else ++_stats.misses;
+        }
+        return result;
+    }
+    void Put(void* handle,const DecoderKey& key,uint64_t epoch) noexcept {
+        if(!handle) return;
+        bool enabled;
+        {
+            std::lock_guard lock(_gate);
+            enabled=_enabled && epoch==_epoch;
+        }
+        if(!enabled) {cv_gpu_close(handle);return;}
+        uint64_t bytes{};
+        if(!key.file.valid ||
+            !cv_gpu_pool_info(handle,key.adapter,&bytes) || bytes>ByteCap ||
+            !cv_gpu_prepare_reuse(handle)) {
+            cv_gpu_close(handle);
+            return;
+        }
+        Trim(false);
+        std::array<void*,Capacity> retired{};
+        size_t count=0;
+        bool stored=false;
+        {
+            std::lock_guard lock(_gate);
+            if(_enabled && epoch==_epoch) {
+                for(;;) {
+                    size_t freeSlot=Capacity, oldest=Capacity;
+                    uint64_t total=0;
+                    for(size_t i=0;i<Capacity;++i) {
+                        const auto& entry=_entries[i];
+                        if(!entry.handle) {freeSlot=i;continue;}
+                        total+=entry.bytes;
+                        if(oldest==Capacity ||
+                            entry.returned<_entries[oldest].returned) oldest=i;
+                    }
+                    if(freeSlot!=Capacity && total+bytes<=ByteCap) {
+                        _entries[freeSlot]={handle,key,bytes,Clock::now()};
+                        ++_stats.returns;
+                        stored=true;
+                        break;
+                    }
+                    if(oldest==Capacity) break;
+                    Retire(oldest,retired,count);
+                }
+            }
+        }
+        CloseRetired(retired);
+        if(!stored) cv_gpu_close(handle);
+    }
+    PoolStats Stats() noexcept {
+        std::lock_guard lock(_gate);
+        auto stats=_stats;
+        for(const auto& entry:_entries) if(entry.handle) {
+            ++stats.idle;
+            stats.estimatedBytes+=entry.bytes;
+        }
+        return stats;
+    }
+};
+DecoderPool gDecoderPool;
+
 struct Source {
     void* decoder{};
+    DecoderKey decoderKey{};
     bool adjustment{};
     bool still{};
     ComPtr<ID3D11Texture2D> texture;
@@ -391,6 +593,10 @@ class Compositor {
     std::array<RenderTexture, 2> _pingpong;
     std::array<FinalTexture, kPoolSize> _outputs;
     std::wstring _lastError;
+    LUID _adapterId{};
+    bool _hasAdapterId{};
+    bool _poolHealthy{true};
+    uint64_t _poolEpoch{};
 
     // Existing Skia title/shape renderer writes a deterministic, transparent
     // PNG. WIC decodes it once into a GPU texture; clip motion, opacity,
@@ -464,10 +670,16 @@ class Compositor {
             "Cannot sample transparent title GPU texture");
     }
 
-    void OpenDecoder(Source& source) {
-        if(cv_gpu_open(source.path.c_str(),_width,_height,&source.decoder)!=0)
-            throw std::runtime_error(
-                "Cannot create persistent D3D11VA decoder for GPU layer.");
+    void CloseDecoder(Source& source) noexcept {
+        source.view.Reset();
+        source.mutex.Reset();
+        source.texture.Reset();
+        if(source.decoder) cv_gpu_close(source.decoder);
+        source.decoder=nullptr;
+        source.decoderKey={};
+    }
+
+    void BindDecoder(Source& source) {
         auto shared=cv_gpu_shared_handle(source.decoder,0);
         if(!shared)
             throw std::runtime_error(
@@ -481,12 +693,44 @@ class Compositor {
             nullptr,&source.view),"Decoder source texture cannot be shader sampled");
     }
 
+    void OpenDecoder(Source& source) {
+        const DecoderKey key{Identify(source.path),_adapterId,_width,_height};
+        if(_hasAdapterId && _poolHealthy && !MemoryPressured()) {
+            source.decoder=gDecoderPool.Take(key,_poolEpoch);
+            if(source.decoder) {
+                try {
+                    BindDecoder(source);
+                    if(key.file.Matches(Identify(source.path))) {
+                        source.decoderKey=key;
+                        return;
+                    }
+                } catch(...) {
+                    // A shared texture import can fail on a new D3D device.
+                    // Retry once with a cold session; never retry a bad lease.
+                }
+                CloseDecoder(source);
+            }
+        }
+        if(cv_gpu_open(source.path.c_str(),_width,_height,&source.decoder)!=0)
+            throw std::runtime_error(
+                "Cannot create persistent D3D11VA decoder for GPU layer.");
+        BindDecoder(source);
+        if(_hasAdapterId && key.file.Matches(Identify(source.path)))
+            source.decoderKey=key;
+    }
+
     void InitTelemetry() {
         ComPtr<IDXGIDevice> dxgi;
         ComPtr<IDXGIAdapter> adapter;
         if(SUCCEEDED(_device.As(&dxgi)) &&
-            SUCCEEDED(dxgi->GetAdapter(&adapter)))
+            SUCCEEDED(dxgi->GetAdapter(&adapter))) {
+            DXGI_ADAPTER_DESC desc{};
+            if(SUCCEEDED(adapter->GetDesc(&desc))) {
+                _adapterId=desc.AdapterLuid;
+                _hasAdapterId=true;
+            }
             adapter.As(&_adapter);
+        }
         D3D11_QUERY_DESC desc{};
         desc.Query=D3D11_QUERY_TIMESTAMP_DISJOINT;
         if(FAILED(_device->CreateQuery(&desc,&_disjoint))) return;
@@ -546,7 +790,10 @@ class Compositor {
 
     void EvictIdleTextures(const std::array<bool,kMaxStages>& active) {
         const bool pressure=MemoryPressured();
-        if(pressure) _staging.Reset();
+        if(pressure) {
+            _staging.Reset();
+            gDecoderPool.Trim(false);
+        }
         for(size_t i=0;i<_sources.size();++i) {
             auto& source=*_sources[i];
             if(active[i]) {source.idleFrames=0;continue;}
@@ -561,6 +808,7 @@ class Compositor {
                 if(source.decoder) {
                     cv_gpu_close(source.decoder);
                     source.decoder=nullptr;
+                    source.decoderKey={};
                 }
             }
         }
@@ -608,7 +856,8 @@ class Compositor {
     void ReleaseSources() {
         for(auto& source : _sources) {
             if(source->acquired) {
-                source->mutex->ReleaseSync(0);
+                if(source->mutex->ReleaseSync(0)!=S_OK)
+                    _poolHealthy=false;
                 source->acquired=false;
             }
         }
@@ -654,7 +903,10 @@ public:
             "Cannot create hardware D3D11 compositing device");
         if(level<D3D_FEATURE_LEVEL_11_0)
             throw std::runtime_error("GPU compositing requires D3D11 feature level 11.");
+        _poolEpoch=gDecoderPool.Epoch();
         InitTelemetry();
+        SampleMemory();
+        if(MemoryPressured()) gDecoderPool.Trim(false);
         // All source decoders must be GPU-shareable with this device. This
         // fails cleanly on multi-adapter laptops if cross-GPU sharing is
         // unavailable; the FFmpeg graph remains the fallback.
@@ -737,6 +989,35 @@ public:
         }
     }
 
+    ~Compositor() noexcept {
+        // Managed teardown has joined the render worker and released its
+        // imported outputs. Native diagnostic callers follow the same
+        // single-owner contract. A failed render/device is never pooled.
+        SampleMemory();
+        if(!_poolHealthy || !_hasAdapterId || MemoryPressured() ||
+            _device->GetDeviceRemovedReason()!=S_OK) {
+            gDecoderPool.Trim(false);
+            return; // Source destructors close the sessions.
+        }
+        for(auto& source:_sources) {
+            if(!source->decoder || source->acquired ||
+                !source->decoderKey.file.Matches(Identify(source->path))) continue;
+            // Drop all consumer references BEFORE handing the exclusive
+            // decoder lease to another device. No pool-owned imported view.
+            source->view.Reset();
+            source->mutex.Reset();
+            source->texture.Reset();
+            auto handle=source->decoder;
+            source->decoder=nullptr;
+            gDecoderPool.Put(handle,source->decoderKey,_poolEpoch);
+        }
+    }
+
+    void InvalidatePool() noexcept {
+        _poolHealthy=false;
+        gDecoderPool.Trim(true);
+    }
+
     // A superseded shader-parameter epoch must be discarded without ever
     // being displayed. The render released keyed mutex 1; consume that key
     // and restore 0 so this bounded output slot can be reused safely.
@@ -747,7 +1028,8 @@ public:
         const HRESULT acquired=dest.mutex->AcquireSync(1,40);
         if(acquired==WAIT_TIMEOUT)
             throw std::runtime_error("Stale GPU output mutex timed out.");
-        Check(acquired,"Cannot acquire stale GPU output for discard");
+        if(acquired!=S_OK)
+            throw std::runtime_error("Stale GPU output mutex was abandoned or unavailable.");
         Check(dest.mutex->ReleaseSync(0),
             "Cannot recycle stale GPU output texture");
     }
@@ -829,7 +1111,8 @@ public:
         auto& dest=_outputs[slot];
         HRESULT acquire=dest.mutex->AcquireSync(0,40);
         if(acquire==WAIT_TIMEOUT) return 1;
-        Check(acquire,"Cannot acquire Avalonia GPU output slot");
+        if(acquire!=S_OK)
+            throw std::runtime_error("Avalonia GPU output mutex was abandoned or unavailable.");
         bool outputOwned=true;
         bool timing=false;
         try {
@@ -870,7 +1153,8 @@ public:
                 if(acquire==WAIT_TIMEOUT)
                     throw std::runtime_error(
                         "GPU layer's keyed texture is locked unexpectedly");
-                Check(acquire,"Cannot acquire D3D11VA GPU layer");
+                if(acquire!=S_OK)
+                    throw std::runtime_error("D3D11VA source mutex was abandoned or unavailable.");
                 source.acquired=true;
                 active[i]=true;
                 count++;
@@ -901,6 +1185,8 @@ public:
             WaitFence();
             ResolveTiming();
             ReleaseSources(); // protects D3D11VA source array slices
+            if(!_poolHealthy)
+                throw std::runtime_error("D3D11VA source mutex release failed.");
             SampleMemory();
             EvictIdleTextures(active);
             Check(dest.mutex->ReleaseSync(1),
@@ -961,9 +1247,23 @@ __declspec(dllexport) int __cdecl cv_composite_render(
     auto* compositor=reinterpret_cast<Compositor*>(handle);
     try {return compositor->Render(times,params,slot,activeLayers);}
     catch(const std::exception& ex) {
+        compositor->InvalidatePool();
         compositor->SetError(ex);
         return -1;
-    } catch(...) {return -1;}
+    } catch(...) {compositor->InvalidatePool();return -1;}
+}
+// Additive pool ABI. Older managed clients still work; new clients trim
+// on a managed timer and explicitly clear before a device-reset teardown.
+__declspec(dllexport) void __cdecl cv_composite_enable_decoder_pool() noexcept {
+    gDecoderPool.Enable();
+}
+__declspec(dllexport) void __cdecl cv_composite_trim_decoder_pool(int clear) noexcept {
+    gDecoderPool.Trim(clear!=0);
+}
+__declspec(dllexport) int __cdecl cv_composite_decoder_pool_stats(PoolStats* stats) noexcept {
+    if(!stats) return -1;
+    *stats=gDecoderPool.Stats();
+    return 0;
 }
 __declspec(dllexport) int __cdecl cv_composite_metrics(
     void* handle,FrameMetrics* metrics) noexcept {
@@ -977,9 +1277,10 @@ __declspec(dllexport) int __cdecl cv_composite_discard(
     auto* compositor=reinterpret_cast<Compositor*>(handle);
     try {compositor->Discard(slot);return 0;}
     catch(const std::exception& ex) {
+        compositor->InvalidatePool();
         compositor->SetError(ex);
         return -1;
-    } catch(...) {return -1;}
+    } catch(...) {compositor->InvalidatePool();return -1;}
 }
 __declspec(dllexport) int __cdecl cv_composite_capture(
     void* handle,int slot,uint8_t* pixels,int capacity) noexcept {
@@ -987,9 +1288,10 @@ __declspec(dllexport) int __cdecl cv_composite_capture(
     auto* compositor=reinterpret_cast<Compositor*>(handle);
     try {compositor->Capture(slot,pixels,capacity);return 0;}
     catch(const std::exception& ex) {
+        compositor->InvalidatePool();
         compositor->SetError(ex);
         return -1;
-    } catch(...) {return -1;}
+    } catch(...) {compositor->InvalidatePool();return -1;}
 }
 __declspec(dllexport) const wchar_t* __cdecl cv_composite_error(
     void* handle) noexcept {

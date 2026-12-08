@@ -35,7 +35,36 @@ preemption/cancellation and below-normal process priority are retained.
 - Verify old ABI 7 DLL still opens and reports unavailable timestamp telemetry.
 
 ## Remaining scope
-Cross-compositor decoder pooling, preemption of running proxy jobs, broader
+Preemption of running proxy jobs, broader
 texture eviction, storage/CPU bottleneck classification and Windows runtime
 validation are not delivered by this initial change. FFmpeg fallback remains
 unchanged. No CI workflows or build checks were added.
+
+## Cross-compositor decoder session pool
+
+Only healthy compositor-owned FFmpeg/D3D11VA sessions enter the idle pool.
+Each lease is exclusive; decoder contexts and their video processor/shared
+BGRA outputs move together, never an Avalonia output or a compositor view.
+The reuse key includes file identity (volume and file ID, size, write/change
+time), actual GPU adapter LUID and exact even output dimensions. Unknown
+identity or DXGI budget disables reuse. Reopening shared resources can fail
+on the new device; the caller closes that session and retries cold once.
+Checkout flushes decoder state and forces the next request to seek even at
+zero, an identical PTS or after EOF. Standalone native video decoding is
+unchanged and simultaneous layers use independent leases.
+
+At most two idle sessions and 1 GiB of estimated idle cost are retained for
+10 seconds. The estimate is a conservative policy heuristic (24 four-byte
+reference surfaces plus three BGRA outputs), not exact allocation telemetry.
+Retention additionally requires usage below 75% of the actual adapter budget
+and estimated cost <= one eighth of that budget per session. A two-second
+managed timer trims expired or pressured entries even without playback.
+Device reset/failure clears idle sessions and invalidates the pool epoch;
+active old-epoch leases are destroyed on return. Legacy clients without
+the additive opt-in export never retain idle sessions.
+
+Validate on Windows by reopening the same media/output size, switching
+source identity or dimensions, playing two simultaneous same-file layers,
+seeking to zero after checkout, simulating device loss, and leaving the
+editor paused for more than 12 seconds. Compare GPU pool counters and
+startup timings; no measured speedup is claimed yet.

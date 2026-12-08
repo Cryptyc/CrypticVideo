@@ -176,11 +176,16 @@ internal sealed class NativeGpuCompositor : IDisposable
         return shared;
     }
 
-    public void Dispose()
+    public void Dispose() => Dispose(discardDecoders: false);
+
+    internal void Dispose(bool discardDecoders)
     {
         var handle = Interlocked.Exchange(ref _handle, IntPtr.Zero);
+        if (discardDecoders) _api.TrimPool(clear: true);
         if (handle != IntPtr.Zero) _api.Close(handle);
     }
+
+    internal static void ClearDecoderPool() => Api.ClearLoadedPool();
 
     private sealed class PinnedArray<T> : IDisposable where T : struct
     {
@@ -209,6 +214,20 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly ErrorDelegate _error;
         private readonly CloseDelegate _close;
         private readonly MetricsDelegate? _metrics;
+        private readonly TrimPoolDelegate? _trimPool;
+        private readonly PoolStatsDelegate? _poolStats;
+        private readonly Timer? _poolTimer;
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PoolStats
+        {
+            public ulong Hits, Misses, Returns, Evictions, Idle, EstimatedBytes;
+        }
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void EnablePoolDelegate();
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void TrimPoolDelegate(int clear);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int PoolStatsDelegate(out PoolStats stats);
 
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         internal delegate uint AbiDelegate();
@@ -257,6 +276,23 @@ internal sealed class NativeGpuCompositor : IDisposable
             _close = Get<CloseDelegate>("cv_composite_close");
             if (NativeLibrary.TryGetExport(dll, "cv_composite_metrics", out var metrics))
                 _metrics = Marshal.GetDelegateForFunctionPointer<MetricsDelegate>(metrics);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_enable_decoder_pool", out var enable) &&
+                NativeLibrary.TryGetExport(dll, "cv_composite_trim_decoder_pool", out var trim))
+            {
+                _trimPool = Marshal.GetDelegateForFunctionPointer<TrimPoolDelegate>(trim);
+                if (NativeLibrary.TryGetExport(dll, "cv_composite_decoder_pool_stats", out var stats))
+                    _poolStats = Marshal.GetDelegateForFunctionPointer<PoolStatsDelegate>(stats);
+                // Native module stays loaded for the process lifetime. Timer
+                // expiry also works when playback and all compositors stop.
+                _poolTimer = new Timer(_ => TrimPool(clear: false), null,
+                    TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(2));
+                Marshal.GetDelegateForFunctionPointer<EnablePoolDelegate>(enable)();
+                AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+                {
+                    _poolTimer.Dispose();
+                    TrimPool(clear: true);
+                };
+            }
         }
         private static Api OpenExports()
         {
@@ -271,9 +307,26 @@ internal sealed class NativeGpuCompositor : IDisposable
             }
         }
         public static Api Current => Loader.Value;
+        public static void ClearLoadedPool()
+        {
+            if (Loader.IsValueCreated) Loader.Value.TrimPool(clear: true);
+        }
+        public void TrimPool(bool clear) => _trimPool?.Invoke(clear ? 1 : 0);
+        private void ReportPool()
+        {
+            if (_poolStats is null || _poolStats(out var stats) != 0) return;
+            RendererProfiler.Observe("Native decoder pool idle sessions", stats.Idle);
+            RendererProfiler.Observe("Native decoder pool estimated idle MiB",
+                stats.EstimatedBytes / (1024d * 1024d));
+        }
         public uint Abi() => _abi();
         public int Open(IntPtr paths, int count, int width, int height,
-            out IntPtr handle) => _open(paths, count, width, height, out handle);
+            out IntPtr handle)
+        {
+            var status = _open(paths, count, width, height, out handle);
+            ReportPool();
+            return status;
+        }
         public int Render(IntPtr handle, IntPtr times, IntPtr parameters,
             int slot, out int active) =>
             _frame(handle, times, parameters, slot, out active);
@@ -288,6 +341,10 @@ internal sealed class NativeGpuCompositor : IDisposable
         public FrameMetrics Metrics(IntPtr handle) =>
             _metrics is not null && _metrics(handle, out var sample) == 0
                 ? sample : FrameMetrics.Unavailable;
-        public void Close(IntPtr handle) => _close(handle);
+        public void Close(IntPtr handle)
+        {
+            _close(handle);
+            ReportPool();
+        }
     }
 }

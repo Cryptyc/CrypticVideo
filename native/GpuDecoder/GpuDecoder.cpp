@@ -19,7 +19,7 @@
 #endif
 #include <windows.h>
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <array>
@@ -226,6 +226,7 @@ struct Decoder {
     int streamIndex{-1};
     double lastDecodedTime{-1.0};
     bool reachedEof{false};
+    bool forceSeek{false};
     bool hwFormatChosen{false};
     std::wstring error;
     int width{}, height{};
@@ -479,7 +480,8 @@ struct Decoder {
         auto& s = output[slot];
         const HRESULT acquired = s.mutex->AcquireSync(0, 50);
         if (acquired == WAIT_TIMEOUT) return 1; // compositor still reading
-        CheckHr(acquired, "D3D11 frame pool keyed mutex acquisition failed");
+        if (acquired != S_OK)
+            Fail("D3D11 frame pool keyed mutex acquisition failed or was abandoned.");
 
         bool owned = true;
         try {
@@ -551,13 +553,64 @@ struct Decoder {
         return description.Format == DXGI_FORMAT_P010 ? 10 : 8;
     }
 
+    // No graphics commands or decoder operations are allowed while idle.
+    // Query device health and the actual adapter's process-local budget.
+    bool PoolInfo(LUID expected, uint64_t* estimate) noexcept {
+        if (!device || device->GetDeviceRemovedReason()!=S_OK) return false;
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIAdapter3> budgetAdapter;
+        DXGI_ADAPTER_DESC desc{};
+        DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+        if (FAILED(device.As(&dxgi)) ||
+            FAILED(dxgi->GetAdapter(&adapter)) ||
+            FAILED(adapter->GetDesc(&desc)) ||
+            desc.AdapterLuid.HighPart!=expected.HighPart ||
+            desc.AdapterLuid.LowPart!=expected.LowPart ||
+            FAILED(adapter.As(&budgetAdapter)) ||
+            FAILED(budgetAdapter->QueryVideoMemoryInfo(
+                0,DXGI_MEMORY_SEGMENT_GROUP_LOCAL,&memory)) ||
+            !memory.Budget ||
+            static_cast<double>(memory.CurrentUsage)/memory.Budget>=.75)
+            return false;
+        // Conservative accounting heuristic, not a measurement of driver
+        // allocations: 24 four-byte reference surfaces + 3 BGRA outputs.
+        const uint64_t bytes=24ull*4*sourceWidth*sourceHeight+
+            3ull*4*width*height;
+        if(bytes>memory.Budget/8) return false;
+        if(estimate) *estimate=bytes;
+        return true;
+    }
+
+    bool PrepareReuse() noexcept {
+        // Only the compositor-only decoder path calls this, after its
+        // consumer references are gone and all source fences completed.
+        // A stuck key or abandoned resource must never enter another graph.
+        for(auto& slot:output) {
+            if(!slot.mutex || slot.mutex->AcquireSync(0,0)!=S_OK)
+                return false;
+            if(slot.mutex->ReleaseSync(0)!=S_OK) return false;
+        }
+        // The next owner seeks even if its first target is zero, identical,
+        // or just after the previous owner's cursor. Do not carry EOF,
+        // pending packets or a stale reference picture across ownership.
+        if(frame) api.av_frame_unref(frame);
+        if(packet) api.av_packet_unref(packet);
+        api.avcodec_flush_buffers(codec);
+        forceSeek=true;
+        lastDecodedTime=-1;
+        reachedEof=false;
+        error.clear();
+        return true;
+    }
+
     // 0 = new GPU frame presented to output slot; 1 = no frame / busy
     // negative = fatal error, returned with cv_gpu_error() for software fallback.
     int DecodeAt(double seconds, unsigned int slot,
         double* actualSeconds, int* bits) {
         if (!std::isfinite(seconds) || seconds < 0 || slot >= kOutputs)
             Fail("Invalid native hardware decode request.");
-        if ((lastDecodedTime < 0 && seconds > 0.05) ||
+        if (forceSeek || (lastDecodedTime < 0 && seconds > 0.05) ||
             (lastDecodedTime >= 0 &&
                 (seconds < lastDecodedTime - 0.035 ||
                  seconds > lastDecodedTime + kSeekingThresholdSeconds))) {
@@ -572,6 +625,7 @@ struct Decoder {
                 AVSEEK_FLAG_BACKWARD), "av_seek_frame(D3D11VA)");
             api.avcodec_flush_buffers(codec);
             reachedEof = false;
+            forceSeek = false;
             lastDecodedTime = -1;
         }
         for (int packetCount = 0; packetCount < kMaximumPacketsPerRequest;
@@ -674,6 +728,14 @@ __declspec(dllexport) const wchar_t* __cdecl cv_gpu_error(void* decoder) noexcep
 }
 __declspec(dllexport) int __cdecl cv_gpu_surface_count(void* decoder) noexcept {
     return decoder ? static_cast<int>(kOutputs) : 0;
+}
+// Internal cross-translation-unit helpers. The standalone decoder ABI and
+// ownership remain unchanged; standalone presentation never enters the pool.
+bool __cdecl cv_gpu_pool_info(void* handle,LUID adapter,uint64_t* estimate) noexcept {
+    return handle && reinterpret_cast<Decoder*>(handle)->PoolInfo(adapter,estimate);
+}
+bool __cdecl cv_gpu_prepare_reuse(void* handle) noexcept {
+    return handle && reinterpret_cast<Decoder*>(handle)->PrepareReuse();
 }
 __declspec(dllexport) void __cdecl cv_gpu_close(void* decoder) noexcept {
     delete reinterpret_cast<Decoder*>(decoder);
