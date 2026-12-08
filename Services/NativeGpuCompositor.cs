@@ -71,7 +71,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             (height & 1) != 0)
             throw new NotSupportedException(
                 "Native D3D11 compositing requires Windows and even ≤3840×2160 output.");
-        if (Marshal.SizeOf<GpuLayerConstants>() != 352)
+        if (Marshal.SizeOf<GpuLayerConstants>() != GpuLayerConstants.AbiBytes)
             throw new InvalidOperationException(
                 "GPU HLSL constant layout does not match the native ABI.");
 
@@ -247,7 +247,7 @@ internal sealed class NativeGpuCompositor : IDisposable
 
     private sealed class Api
     {
-        private const uint ExpectedAbi = 8;
+        private const uint ExpectedAbi = 9;
         private static readonly Lazy<Api> Loader =
             new(OpenExports, LazyThreadSafetyMode.ExecutionAndPublication);
         private readonly AbiDelegate _abi;
@@ -328,7 +328,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             // the real cause.
             if (_abi() != ExpectedAbi)
                 throw new NotSupportedException(
-                    "GPU compositor ABI mismatch. Rebuild the expanded-effects " +
+                    "GPU compositor ABI mismatch. Rebuild the advanced-mask " +
                     "live-update DLL with -p:BuildNativeGpuDecoder=true.");
             _open = Get<OpenDelegate>("cv_composite_open");
             _frame = Get<FrameDelegate>("cv_composite_render");

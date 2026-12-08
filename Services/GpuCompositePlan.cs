@@ -11,13 +11,19 @@ namespace CrypticVideo.Services;
 /// is prepared by the established FFmpeg backend (explicit hybrid mode).
 /// </summary>
 internal sealed record GpuCompositeLayer(RenderClip Clip,
-    double TrackOpacity, ClipMask? VisibilityMask,
+    double TrackOpacity, IReadOnlyList<ClipMask> Masks,
     ColorGrade BasicGrade, bool Grayscale, bool IsAdjustment = false);
 
 /// <summary>
-/// Explicit blittable native ABI: 22 float4 slots = 352 bytes. Keep the
+/// Explicit blittable native ABI: 542 float4 slots = 8672 bytes. Keep the
 /// HLSL constant buffer and C++ LayerConstants in exactly this order.
 /// </summary>
+[System.Runtime.CompilerServices.InlineArray(520)]
+internal struct GpuMaskBank
+{
+    private Vector4 _element0;
+}
+
 [StructLayout(LayoutKind.Sequential, Pack = 4)]
 internal struct GpuLayerConstants
 {
@@ -26,6 +32,9 @@ internal struct GpuLayerConstants
     public Vector4 Polygon0, Polygon1, Polygon2, Polygon3;
     public Vector4 Polygon4, Polygon5, Polygon6, Polygon7;
     public Vector4 Effect0, Effect1, Effect2, Effect3;
+    public GpuMaskBank MaskBank;
+    public const int AbiBytes = 8672;
+    public const int MaskVertexBudget = 128;
 }
 
 internal sealed class GpuCompositePlan
@@ -168,15 +177,11 @@ internal sealed class GpuCompositePlan
 
             var masks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
                 Array.Empty<ClipMask>();
-            if (masks.Length > 1 || masks.Any(m =>
-                m.Application != MaskApplication.Clip ||
+            if (masks.Length > ClipMask.MaxPerClip || masks.Any(m =>
                 !ClipMask.IsValid(m, clip.Duration + clip.MaskLocalStart) ||
-                m.CombineMode == MaskCombineMode.Subtract || m.HasVariableFeather ||
-                m.OutlineVertexCount > 16))
+                m.OutlineVertexCount > GpuLayerConstants.MaskVertexBudget))
                 throw new NotSupportedException(
-                    "Native masking supports one clip-alpha mask with uniform feather " +
-                    "and up to 16 tessellated vertices. Advanced combinations or " +
-                    "larger contours retain FFmpeg.");
+                    "Native mask bank exceeds its validated four-mask/128 vertices per mask budget.");
             var grade = fx.Grade is { Enabled: true } g ? g : new ColorGrade();
             // The new shader equations only have one sampling stage and
             // cannot reproduce intermediate clipping after arbitrary colour
@@ -249,7 +254,7 @@ internal sealed class GpuCompositePlan
             }
 
             list.Add(new GpuCompositeLayer(clip, track?.Opacity ?? 1,
-                masks.FirstOrDefault(), grade,
+                masks, grade,
                 fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment));
         }
 
@@ -272,7 +277,7 @@ internal sealed class GpuCompositePlan
             Math.Abs(grade.Highlights) < 1e-6);
 
     /// <summary>
-    /// Exactly 22 float4 registers per HLSL operation, including animated
+    /// Fixed-size ABI 9 uniforms per HLSL operation, including animated
     /// masks, shader effects and transitions. The native side receives no
     /// mutable project state or backend filter strings.
     /// </summary>
@@ -318,7 +323,7 @@ internal sealed class GpuCompositePlan
 
             float Key(ClipKeyframeProperty p) =>
                 (float)ClipKeyframeMath.Evaluate(fx, clip.Keyframes, p, local);
-            var mask = l.VisibilityMask;
+            var mask = l.Masks.FirstOrDefault();
             var maskTime = local + clip.MaskLocalStart;
             var center = mask?.CenterAt(maskTime);
             var incoming = clip.VideoFadeIn > 0
@@ -395,7 +400,7 @@ internal sealed class GpuCompositePlan
                     fx.EffectPreset == ClipEffectPreset.Sepia ? 1 : 0),
                 Operation = new Vector4(l.IsAdjustment ? 1 : 0, 0, 0, 0)
             };
-            if (mask is { Shape: ClipMaskShape.Polygon })
+            if (mask is { Shape: ClipMaskShape.Polygon } && mask.OutlineVertexCount <= 16)
             {
                 var vertices = mask.OutlineAt(maskTime);
                 if (vertices.Count is < 3 or > 16)
@@ -428,6 +433,32 @@ internal sealed class GpuCompositePlan
                 param.Polygon7 = values[7];
             }
 
+            param.Operation.Z = l.Masks.Count;
+            for (var maskIndex = 0; maskIndex < l.Masks.Count; maskIndex++)
+            {
+                var item = l.Masks[maskIndex];
+                var position = item.CenterAt(maskTime);
+                var outline = item.Shape == ClipMaskShape.Polygon
+                    ? item.OutlineAt(maskTime) : Array.Empty<MaskVertex>();
+                // Header: shape, combine, application, signed vertex count
+                // (negative = inverted; primitive count is +/-1).
+                var count = item.Shape == ClipMaskShape.Polygon ? outline.Count : 1;
+                param.MaskBank[maskIndex] = new Vector4((int)item.Shape+1,
+                    (int)item.CombineMode,(int)item.Application,item.Inverted ? -count : count);
+                // Primitives store center and dimensions; polygon uses vertex
+                // entries. Feather lives in the first entry for primitives.
+                param.MaskBank[4+maskIndex] = new Vector4((float)position.X,(float)position.Y,
+                    (float)item.Width,(float)item.Height);
+                var first = 8+maskIndex*GpuLayerConstants.MaskVertexBudget;
+                if (item.Shape == ClipMaskShape.Polygon)
+                {
+                    for (var j=0; j<outline.Count; j++)
+                        param.MaskBank[first+j] = new Vector4((float)outline[j].X,
+                            (float)outline[j].Y,(float)(outline[j].EdgeFeather ?? item.Feather),0);
+                }
+                else param.MaskBank[first] = new Vector4(0,0,(float)item.Feather,0);
+            }
+
             var enabled = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??
                 Array.Empty<StackEffect>();
             for (var j = 0; j < enabled.Length; j++)
@@ -453,7 +484,7 @@ internal sealed class GpuCompositePlan
                     StackEffectKind.Displacement => 15,
                     _ => 0
                 };
-                // Both additional controls fit the existing 352-byte shader ABI.
+                // Both additional controls fit the existing effect slots.
                 var effectValue = kind is >= 10 and <= 15
                     ? new Vector4(kind, amount,
                         StackEffectRules.Parameter(effect.Kind, 1) is null ? 0 :

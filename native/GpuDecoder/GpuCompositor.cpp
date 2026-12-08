@@ -71,9 +71,10 @@ struct alignas(16) LayerConstants {
     Float4 advancedColour,spatialEffects,additional,operation;
     Float4 polygon[8];
     Float4 effects[4];
+    Float4 maskBank[520];
 };
-static_assert(sizeof(LayerConstants) == 352,
-    "Managed GpuLayerConstants / HLSL constant buffer must both be 352 bytes");
+static_assert(sizeof(LayerConstants) == 8672,
+    "Managed GpuLayerConstants / HLSL constant buffer must both be 8672 bytes");
 
 // All shaders are assembled from literals, never user-controlled filter text.
 // Source images and output textures are GPU-resident throughout this path.
@@ -94,6 +95,7 @@ cbuffer Params : register(b0) {
     float4 Operation;       // 0 media / 1 adjustment, polygon count
     float4 Polygon[8];     // 16 vertices (x,y pairs)
     float4 Effects[4];     // kind, animated amount, optional parameter 1 and 2
+    float4 MaskBank[520]; // 4 headers, 4 bounds, 4 x 128 (xy, feather, reserved)
 };
 struct VSOut { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
 VSOut VSMain(uint vertex : SV_VertexID) {
@@ -163,6 +165,62 @@ float MaskCoverage(float2 uv) {
         coverage=1-smoothstep(-feather,feather,d);
     }
     return Grade2.w>.5?1-coverage:coverage;
+}
+// Same normalized coverage equations as ClipMaskFilterBuilder.
+// Keep the old single-mask slots only for native diagnostic clients using
+// ABI 9; managed rendering always sends the bank count for active masks.
+float BankMaskCoverage(float2 uv,int index) {
+    float4 header=MaskBank[index];
+    int kind=(int)header.x;
+    int first=8+index*128;
+    float alpha=0;
+    if(kind==3) {
+        int count=clamp((int)abs(header.w),3,128);
+        bool inside=false;
+        float nearest=1000, feather=0;
+        [loop] for(int j=0;j<128;j++) {
+            if(j>=count) break;
+            float4 point=MaskBank[first+j];
+            float2 a=point.xy,b=MaskBank[first+((j+1)%count)].xy;
+            if((a.y>uv.y)!=(b.y>uv.y)) {
+                float cross=a.x+(uv.y-a.y)*(b.x-a.x)/(b.y-a.y);
+                if(uv.x<cross) inside=!inside;
+            }
+            float2 edge=b-a;
+            float projection=saturate(dot(uv-a,edge)/max(1e-12,dot(edge,edge)));
+            float distance=length(uv-a-projection*edge);
+            if(distance<nearest) {nearest=distance;feather=point.z;}
+        }
+        float signedDistance=inside?nearest:-nearest;
+        alpha=feather<=1e-7?(inside?1:0):smoothstep(-feather,feather,signedDistance);
+    } else {
+        float4 bounds=MaskBank[4+index];
+        float2 halfSize=max(bounds.zw*.5,.0001);
+        float2 v=abs(uv-bounds.xy);
+        float signedDistance=kind==2?1-length(v/halfSize):
+            min(halfSize.x-v.x,halfSize.y-v.y);
+        float feather=MaskBank[first].z;
+        alpha=feather<1e-7?(signedDistance>0?1:0):saturate(signedDistance/feather);
+    }
+    return header.w<0?1-alpha:alpha;
+}
+float MaskGroup(float2 uv,int application) {
+    int count=clamp((int)Operation.z,0,4);
+    if(count==0) return application==0?MaskCoverage(uv):1;
+    float coverage=1;
+    bool found=false;
+    [loop] for(int j=0;j<4;j++) {
+        if(j>=count) break;
+        float4 header=MaskBank[j];
+        if((int)header.z!=application) continue;
+        float next=BankMaskCoverage(uv,j);
+        int combine=(int)header.y;
+        if(!found) {coverage=combine==1?1-next:next;found=true;}
+        else if(combine==1) coverage=min(coverage,1-next);
+        else if(combine==2) coverage=min(coverage,next);
+        else coverage=max(coverage,next);
+    }
+    return coverage;
 }
 float Reveal(float axis,float progress,float softness) {
     if(progress<=0)return 0;
@@ -369,6 +427,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
         return float4(MonitorSignal(base.rgb,i.position.xy),base.a);
 
     float4 image=adjust?base:LayerImage.Sample(LinearSampler,sourceUV);
+    float4 unfiltered=image;
     float blur=SpatialEffects.x;
     float sharp=SpatialEffects.y;
     [unroll] for(int k=0;k<4;k++) {
@@ -387,7 +446,11 @@ float4 PSMain(VSOut i) : SV_TARGET {
         rgb=image.rgb;
     }
     rgb=SimpleColour(rgb,effectUV);
-    float weight=saturate(Grade.x)*MaskCoverage(adjust?uv:sourceUV)
+    // Effect masks select filtered colour independently of clip visibility.
+    // Do not change original media alpha when mixing colour.
+    float2 maskUV=(adjust?uv:sourceUV)-.5*texel;
+    rgb=lerp(unfiltered.rgb,rgb,MaskGroup(maskUV,1));
+    float weight=saturate(Grade.x)*MaskGroup(maskUV,0)
         *TransitionCoverage(uv);
     if(adjust)
         return float4(MonitorSignal(lerp(base.rgb,rgb,weight),i.position.xy),base.a);
@@ -1396,8 +1459,8 @@ public:
 
 extern "C" {
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
-    // ABI 8 includes the expanded shader opcode contract (same buffer size).
-    return 8;
+    // ABI 9 appends a four-mask bank to the constant buffer.
+    return 9;
 }
 __declspec(dllexport) int __cdecl cv_composite_open(
     const wchar_t* const* paths,int count,int width,int height,

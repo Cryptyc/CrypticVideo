@@ -58,8 +58,8 @@ internal static class GpuAdvancedContractTests
     public static string Run()
     {
         _cases = 0;
-        Require(Marshal.SizeOf<GpuLayerConstants>() == 352,
-            "Managed native/HLSL shader uniform ABI must be 352 bytes.");
+        Require(Marshal.SizeOf<GpuLayerConstants>() == GpuLayerConstants.AbiBytes,
+            "Managed native/HLSL shader uniform ABI must be 8672 bytes.");
 
         var adjustment = Adjustment();
         var graph = GpuCompositePlan.Build(Sequence(adjustment),
@@ -145,17 +145,27 @@ internal static class GpuAdvancedContractTests
             {
                 Masks = new[]
                 {
-                    new ClipMask("mask1"),
-                    new ClipMask("mask2")
+                    ClipMask.CreatePolygon("curve").EditVertexAt(0,0,v=>v with { OutY=-.2, EdgeFeather=.04 }),
+                    new ClipMask("cut", CombineMode:MaskCombineMode.Subtract),
+                    new ClipMask("effect", Application:MaskApplication.Effects),
+                    new ClipMask("intersect", CombineMode:MaskCombineMode.Intersect, Inverted:true)
                 }
             }
         };
+        var bank = GpuCompositePlan.Build(Sequence(tooMany),
+            Array.Empty<MediaAsset>()).Evaluate(2).Layers[0];
+        Require(bank.Operation.Z==4 && bank.MaskBank[0].W==13 &&
+            bank.MaskBank[1].Y==1 && bank.MaskBank[2].Z==1 &&
+            bank.MaskBank[3].Y==2 && bank.MaskBank[3].W==-1 &&
+            Math.Abs(bank.MaskBank[8].Z-.04f)<1e-6,
+            "Native ordered mask bank, curved contour and variable feather.");
         var rejected = false;
-        try { GpuCompositePlan.Build(Sequence(tooMany),
-            Array.Empty<MediaAsset>()); }
-        catch (NotSupportedException) { rejected = true; }
-        Require(rejected,
-            "Multiple native masks must fail closed to FFmpeg.");
+        try {
+            GpuCompositePlan.Build(Sequence(tooMany with { Effects=tooMany.Effects with {
+                Masks=tooMany.Effects.Masks!.Append(new ClipMask("overflow")).ToArray()
+            } }),Array.Empty<MediaAsset>());
+        } catch(NotSupportedException) { rejected=true; }
+        Require(rejected,"Mask bank must reject more than four masks.");
 
         rejected = false;
         try
