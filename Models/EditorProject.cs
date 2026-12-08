@@ -327,14 +327,18 @@ public sealed record TrackAudioRouting(
     MixerChannelMapping ChannelMapping = MixerChannelMapping.Stereo,
     string DetectorTrackId = "",
     string? OutputBusId = null,
-    IReadOnlyList<MixerSend>? AdditionalSends = null)
+    IReadOnlyList<MixerSend>? AdditionalSends = null,
+    string? SendBusId = null)
 {
     public const int MaxAdditionalSends = 4;
+    [System.Text.Json.Serialization.JsonIgnore]
     public string OutputId => OutputBusId ?? Output.ToString();
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string SendId => SendBusId ?? Send.ToString();
 
     public IEnumerable<MixerSend> Sends()
     {
-        if (SendEnabled) yield return new(Send.ToString(), SendGainDb, PreFader, true);
+        if (SendEnabled) yield return new(SendId, SendGainDb, PreFader, true);
         foreach (var send in AdditionalSends ?? Array.Empty<MixerSend>())
             if (send.Enabled) yield return send;
     }
@@ -356,6 +360,7 @@ public sealed record TrackAudioRouting(
          double.IsFinite(route.SendGainDb) && route.SendGainDb is >= -60 and <= 12 &&
          route.DetectorTrackId is { Length: <= 128 } &&
          (route.OutputBusId is null || route.OutputBusId.Length is > 0 and <= 128) &&
+         (route.SendBusId is null || route.SendBusId is { Length: > 0 and <= 128 } && route.SendBusId != "Master") &&
          (route.AdditionalSends is null || route.AdditionalSends.Count <= MaxAdditionalSends &&
           route.AdditionalSends.All(MixerSend.Valid)));
 }
@@ -405,7 +410,7 @@ public sealed record MixerBusBank(
         };
 
     public const int MaxCustomBuses = 12;
-    public static readonly string[] BuiltInIds = { "Dialogue", "Music", "Effects", "Auxiliary" };
+    public static IReadOnlyList<string> BuiltInIds { get; } = Array.AsReadOnly(new[] { "Dialogue", "Music", "Effects", "Auxiliary" });
 
     public IEnumerable<string> Ids() => BuiltInIds.Concat(
         (Custom ?? Array.Empty<CustomMixerBus>()).Select(b => b.Id));
@@ -421,7 +426,7 @@ public sealed record MixerBusBank(
 
     public bool Contains(string id) => id == "Master" || Ids().Contains(id);
     public bool Accepts(TrackAudioRouting? route) => TrackAudioRouting.Valid(route) &&
-        (route is null || Contains(route.OutputId) &&
+        (route is null || Contains(route.OutputId) && Contains(route.SendId) &&
          (route.AdditionalSends?.All(s => Contains(s.DestinationId)) ?? true));
 
     // Source before destination, deterministic even for disconnected buses.

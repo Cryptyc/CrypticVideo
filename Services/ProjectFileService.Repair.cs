@@ -188,7 +188,15 @@ internal static partial class ProjectFileService
         {
             var bank = master!.Buses ?? new MixerBusBank();
             if (bank.Accepts(strips[i].Routing)) continue;
-            strips[i] = strips[i] with { Routing = null };
+            var route = strips[i].Routing ?? new();
+            strips[i] = strips[i] with { Routing = route with
+            {
+                OutputBusId = bank.Contains(route.OutputId) ? route.OutputBusId : "Master",
+                SendBusId = bank.Contains(route.SendId) ? route.SendBusId : "Auxiliary",
+                SendEnabled = route.SendEnabled && bank.Contains(route.SendId),
+                AdditionalSends = route.AdditionalSends?.Select(s => bank.Contains(s.DestinationId)
+                    ? s : s with { DestinationId = "Auxiliary", Enabled = false }).ToArray()
+            }};
             note?.Invoke("Reset a mixer route pointing to a missing bus.");
         }
         return (locked, strips, master!);

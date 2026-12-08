@@ -67,6 +67,7 @@ internal sealed record MixerConfiguration(int Version,
         foreach (var id in newBank.Ids())
             if (oldBank.Contains(id) && oldBank.Get(id).Vst3Effects is { Count: > 0 } chain)
                 newBank = newBank.Set(id, newBank.Get(id) with { Vst3Effects = chain });
-        return (strips, Master with { Vst3Effects = project.MasterAudio.Vst3Effects, Buses = newBank });
+        return (strips, Master with { Vst3Effects = project.MasterAudio.Vst3Effects, Buses = Master.Buses is null && newBank.Ids().All(id =>
+            (newBank.Get(id).Vst3Effects?.Count ?? 0) == 0) ? null : newBank });
     }
 }

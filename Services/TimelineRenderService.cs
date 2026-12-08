@@ -52,7 +52,8 @@ internal sealed record RenderSequence(IReadOnlyList<RenderClip> Clips,
     [property: System.Text.Json.Serialization.JsonIgnore] RenderSequence? VideoHistoryOrigin = null,
     [property: System.Text.Json.Serialization.JsonIgnore] double VideoHistoryOffset = 0,
     [property: System.Text.Json.Serialization.JsonIgnore] int VideoPrerollFrames = 0,
-    [property: System.Text.Json.Serialization.JsonIgnore] string? RoutingTap = null)
+    [property: System.Text.Json.Serialization.JsonIgnore] string? RoutingTap = null,
+    int? OriginalAudioStripCount = null)
 {
     public SequenceFrameRate FrameRate => Settings.FrameRate;
     /// <summary>Decimal rate for arithmetic; pass <see cref="FrameRate"/> to FFmpeg.</summary>

@@ -8,7 +8,10 @@ internal static class AudioRoutingGraph
 {
     internal static bool ActiveHere(RenderSequence sequence) =>
         sequence.MasterAudio?.Buses is not null ||
-        sequence.AudioTracks?.Any(s => s.Routing is not null && s.Routing != new TrackAudioRouting()) == true;
+        sequence.AudioTracks?.Any(s => s.Routing is { } r &&
+            (r.OutputId != "Master" || r.Sends().Any() ||
+             r.ChannelMapping != MixerChannelMapping.Stereo ||
+             s.DuckingEnabled && !string.IsNullOrEmpty(r.DetectorTrackId))) == true;
 
     internal static bool Active(RenderSequence sequence) => ActiveHere(sequence) ||
         sequence.Clips.Any(c => c.NestedSequence is { } child && Active(child));
@@ -30,7 +33,7 @@ internal static class AudioRoutingGraph
         var route = sequence.AudioTracks?[target].Routing;
         var start = sequence.Tracks?.Count(t => t.Kind == TimelineTrackKind.Video) ?? 3;
         var candidates = available.Where(i => i != target && i >= start &&
-            (sequence.Tracks is null || i < sequence.Tracks.Count)).ToArray();
+            i < (sequence.OriginalAudioStripCount ?? sequence.Tracks?.Count ?? int.MaxValue)).ToArray();
         if (!string.IsNullOrEmpty(route?.DetectorTrackId))
             return sequence.Tracks is { } tracks
                 ? candidates.FirstOrDefault(i => i < tracks.Count &&

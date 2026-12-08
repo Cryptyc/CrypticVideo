@@ -179,10 +179,9 @@ internal sealed class MixerControls
         panel.Children.Add(TrackSwitch(track, "Aux send", s => s.Routing?.SendEnabled == true,
             (s, v) => s with { Routing = (s.Routing ?? new()) with { SendEnabled = v } }));
         if (compact) return panel;
-        panel.Children.Add(Choice("Send destination",
-            () => Enum.GetValues<MixerDestination>().Where(d => d != MixerDestination.Master).ToArray(),
-            d => d.ToString(), () => Route(track).Send,
-            d => SetRoute(track, r => r with { Send = d })));
+        panel.Children.Add(Choice("Send destination", () => Bank.Ids().ToArray(),
+            id => Bank.Name(id), () => Route(track).SendId,
+            id => SetRoute(track, r => r with { SendBusId = id })));
         panel.Children.Add(TrackSlider(track, "Send gain", -60, 12, "dB",
             s => s.Routing?.SendGainDb ?? -12,
             (s, v) => s with { Routing = (s.Routing ?? new()) with { SendGainDb = v } }));
@@ -328,7 +327,7 @@ internal sealed class MixerControls
             if ((Bank.Get(id).Vst3Effects?.Count ?? 0) > 0 ||
                 Bank.Ids().Any(other => other != id && Bank.Get(other).OutputBusId == id) ||
                 _host.Project.AudioTracks.Any(strip => strip.Routing is { } route &&
-                    (route.OutputId == id || route.AdditionalSends?.Any(s => s.DestinationId == id) == true)))
+                    (route.OutputId == id || route.SendId == id || route.AdditionalSends?.Any(s => s.DestinationId == id) == true)))
             {
                 _host.SetStatus("Remove the bus's inserts and reassign all routes/sends before deleting it.");
                 return;

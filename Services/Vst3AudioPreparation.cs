@@ -234,7 +234,8 @@ internal static class Vst3AudioPreparation
         // Bounce bus inserts in dependency order. The dry branch is consumed
         // by a muted original bus; a neutral synthetic track carries the
         // time-aligned wet signal through its bus fader to the next bus.
-        if (source.MasterAudio?.Buses is { } bank && TimelineRenderService.HasAudio(source))
+        if (source.MasterAudio?.Buses is { } bank && bank.Ids().Any(id =>
+                Vst3EffectRules.Active(bank.Get(id).Vst3Effects).Count > 0) && TimelineRenderService.HasAudio(source))
         {
             var order = bank.Ordered() ?? throw new InvalidOperationException("Invalid mixer bus graph.");
             foreach (var id in order)
@@ -263,6 +264,7 @@ internal static class Vst3AudioPreparation
                 {
                     Clips = source.Clips.Append(Stem(wet, index, 0, source.DurationSeconds)).ToArray(),
                     AudioTracks = strips,
+                    OriginalAudioStripCount = source.OriginalAudioStripCount ?? index,
                     MasterAudio = source.MasterAudio! with { Buses = bank }
                 };
             }
