@@ -16,7 +16,9 @@ internal static class ExpandedVideoEffectsChecks
             StackEffectKind.Displacement,
             StackEffectKind.TiltShift,
             StackEffectKind.Halation,
-            StackEffectKind.AdaptiveSharpen };
+            StackEffectKind.AdaptiveSharpen, StackEffectKind.LensFlare,
+            StackEffectKind.DropShadow, StackEffectKind.AnimatedFilmGrain,
+            StackEffectKind.MotionTrails, StackEffectKind.TemporalShutterBlur };
 
     public static void Run()
     {
@@ -38,6 +40,27 @@ internal static class ExpandedVideoEffectsChecks
                 !StackEffectRules.IsValid(effect with { Amount = min - 1 }, false) &&
                 !StackEffectRules.IsValid(effect with { Amount = double.NaN }, false),
                 "invalid bounds accepted " + kind);
+            for (var slot = 1; slot <= 2; slot++)
+            {
+                if (StackEffectRules.Parameter(kind, slot) is { } range)
+                {
+                    var edited = slot == 1 ? effect with { Parameter1 = range.Max } :
+                        effect with { Parameter2 = range.Max };
+                    var bad = slot == 1 ? effect with { Parameter1 = range.Max + 1 } :
+                        effect with { Parameter2 = double.NaN };
+                    Require(StackEffectRules.IsValid(edited, false) &&
+                        !StackEffectRules.IsValid(bad, false), "parameter bounds " + kind);
+                    var serialized = System.Text.Json.JsonSerializer.Serialize(edited);
+                    Require(System.Text.Json.JsonSerializer.Deserialize<StackEffect>(serialized) == edited,
+                        "parameter serialization " + kind);
+                }
+                else
+                {
+                    var bad = slot == 1 ? effect with { Parameter1 = 0 } :
+                        effect with { Parameter2 = 0 };
+                    Require(!StackEffectRules.IsValid(bad, false), "unused parameter accepted " + kind);
+                }
+            }
             var chain = StackEffectFilterBuilder.Video(new[] { effect });
             Require(chain.Length > 0 && chain.StartsWith(","), "missing filter " + kind);
             Require(StackEffectFilterBuilder.Video(new[] { effect with { Enabled = false } }) == "",
@@ -49,9 +72,12 @@ internal static class ExpandedVideoEffectsChecks
             var animatedGraph = StackEffectFilterBuilder.Video(new[] { animated, animated }, 5, 1);
             Require(animatedGraph.Contains("fxLow5_0") && animatedGraph.Contains("fxLow5_1") &&
                 animatedGraph.Contains("T+1"), "duplicate animation lost order or time " + kind);
-            var sourceGraph = SourceProcessingService.Video(null, new[] { animated }, 5);
-            Require(sourceGraph.Contains("fxLowsource5_0") &&
-                !sourceGraph.Contains("fxLow5_0"), "source and clip labels collide " + kind);
+            if (StackEffectRules.CanApplyToSource(kind))
+            {
+                var sourceGraph = SourceProcessingService.Video(null, new[] { animated }, 5);
+                Require(sourceGraph.Contains("fxLowsource5_0") &&
+                    !sourceGraph.Contains("fxLow5_0"), "source and clip labels collide " + kind);
+            }
             var roundTrip = System.Text.Json.JsonSerializer.Deserialize<StackEffect>(
                 System.Text.Json.JsonSerializer.Serialize(animated));
             Require(roundTrip is not null && roundTrip.Kind == kind &&
@@ -67,6 +93,59 @@ internal static class ExpandedVideoEffectsChecks
         var branches = StackEffectFilterBuilder.Video(new[] { keyed }, 9);
         Require(branches.Contains("expanded9_0looriginal") &&
             branches.Contains("expanded9_0hioriginal"), "animated endpoint labels collide");
+
+        var temporal = new[] { StackEffectRules.Create(StackEffectKind.MotionTrails),
+            StackEffectRules.Create(StackEffectKind.TemporalShutterBlur),
+            StackEffectRules.Create(StackEffectKind.MotionTrails) with { Enabled = false } };
+        var media = new RenderClip("fixture", "fixture.mkv", 0, 0, 8, 0,
+            new ClipEffects(EffectStack: temporal), false, true, "",
+            Array.Empty<ClipKeyframe>(), VideoTransitionKind.None, 0, 0,
+            AudioTransitionKind.None, 0, 0);
+        var scene = new RenderSequence(new[] { media }, 8, SequenceSettings.Default);
+        var fps = scene.FramesPerSecond;
+        var position = 90 / fps;
+        var first = TimelinePreviewGraph.Slice(scene, position - 10 / fps, 2);
+        var sliced = TimelinePreviewGraph.Slice(first, 10 / fps, 1 / fps);
+        var window = TimelinePreviewGraph.ForVideo(sliced);
+        Require(window.VideoPrerollFrames == 6 &&
+            Math.Abs(window.DurationSeconds - 1 / fps) < 1e-7 &&
+            Math.Abs(window.Clips[0].SourceIn - (position - 6 / fps)) < 1e-6 &&
+            Math.Abs(window.Clips[0].Duration - 7 / fps) < 1e-6,
+            "repeated slice did not retain finite frame history");
+        Require(TimelinePreviewGraph.VideoFilter(window).Contains("trim=start_frame=6,setpts=PTS-STARTPTS"),
+            "preroll leaked into visible output");
+        var audio = TimelinePreviewGraph.ForAudio(sliced);
+        Require(audio.VideoPrerollFrames == 0 && audio.VideoHistoryOrigin is null &&
+            Math.Abs(audio.Clips[0].SourceIn - position) < 1e-6,
+            "video history changed audio seek");
+        var initialWindow = TimelinePreviewGraph.ForVideo(
+            TimelinePreviewGraph.Slice(scene, 2 / fps, 1 / fps));
+        Require(initialWindow.VideoPrerollFrames == 2, "pre-roll crossed timeline start");
+        var withoutHistory = scene with
+        {
+            Clips = new[] { media with { Duration = 1 },
+                media with { Name = "plain", Start = 3, Duration = 4,
+                    Effects = new ClipEffects() } }
+        };
+        Require(TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(
+            withoutHistory, 4, 1 / fps)).VideoPrerollFrames == 0,
+            "unrelated historical effects warmed an unrelated window");
+
+        var child = scene with { Clips = new[] {
+            media with { Effects = new ClipEffects(EffectStack: new[] { keyed }),
+                SourceEffects = new[] { glow } } } };
+        var nested = media with { SourcePath = "", HasAudio = false,
+            NestedSequence = child, Effects = new ClipEffects(EffectStack: new[] { keyed }) };
+        var nestedScene = scene with { Clips = new[] { nested, nested with { TrackIndex = 1 } } };
+        var nestedGraph = TimelinePreviewGraph.VideoFilter(nestedScene);
+        Require(nestedGraph.Contains("[n0_expandedsource0_0original]") &&
+            nestedGraph.Contains("[n1_expandedsource0_0original]") &&
+            nestedGraph.Contains("[n0_fxLow0_0]") && nestedGraph.Contains("[n1_fxLow0_0]"),
+            "nested source or animated graph labels collide");
+        Require(!StackEffectRules.CanApplyToSource(StackEffectKind.MotionTrails) &&
+            !StackEffectRules.CanApplyToSource(StackEffectKind.TemporalShutterBlur) &&
+            !StackEffectRules.CanApplyToSource(StackEffectKind.AnimatedFilmGrain),
+            "time-dependent effects exposed to static source processing");
     }
 
     // Opt-in integration test against the executable supplied by the caller.
@@ -76,13 +155,15 @@ internal static class ExpandedVideoEffectsChecks
     {
         foreach (var format in new[] { "rgba", "yuva444p10le", "yuv420p10le" })
         {
-            var baseline = await HashFrames(ffmpeg, format, "");
+            var depth = format.Contains("10") ? 10 : 8;
+            var alpha = format != "yuv420p10le";
+            var baseline = await HashFrames(ffmpeg, format, "", alpha: alpha);
             foreach (var kind in Kinds)
             {
                 var effect = StackEffectRules.Create(kind);
-                var chain = StackEffectFilterBuilder.Video(new[] { effect }, 3);
-                var actual = await HashFrames(ffmpeg, format, chain);
-                if (actual.SequenceEqual(baseline))
+                var chain = StackEffectFilterBuilder.Video(new[] { effect }, 3, bitDepth: depth);
+                var actual = await HashFrames(ffmpeg, format, chain, alpha: alpha);
+                if ((kind != StackEffectKind.DropShadow || alpha) && actual.SequenceEqual(baseline))
                     throw new InvalidOperationException(kind + " produced no pixel changes in " + format);
                 if (actual.Length != baseline.Length)
                     throw new InvalidOperationException(kind + " changed frame count in " + format);
@@ -92,18 +173,46 @@ internal static class ExpandedVideoEffectsChecks
             var glow = StackEffectRules.Create(StackEffectKind.Glow);
             var animated = glow with { AmountKeys = new[] {
                 new StackAmountKeyframe(0, .2), new StackAmountKeyframe(1, .8) } };
-            var source = SourceProcessingService.Video(null, new[] { glow }, 3);
-            var stack = StackEffectFilterBuilder.Video(new[] { animated, animated }, 3);
+            var source = SourceProcessingService.Video(null, new[] { glow }, 3, depth);
+            var stack = StackEffectFilterBuilder.Video(new[] { animated, animated }, 3, bitDepth: depth);
             var full = await HashFrames(ffmpeg, format, source + stack);
             var repeated = await HashFrames(ffmpeg, format, source + stack);
             if (full.Length != baseline.Length || !full.SequenceEqual(repeated))
                 throw new InvalidOperationException("Animated/source duplicate graph not deterministic: " + format);
             Console.WriteLine("PASS source + animated duplicate glow " + format);
+
+            var temporal = new[] { StackEffectRules.Create(StackEffectKind.MotionTrails),
+                StackEffectRules.Create(StackEffectKind.TemporalShutterBlur) };
+            var temporalChain = StackEffectFilterBuilder.Video(temporal, bitDepth: depth);
+            var uninterrupted = await HashFrames(ffmpeg, format, temporalChain, count: 20);
+            var fromSeek = await HashFrames(ffmpeg, format, temporalChain,
+                startFrame: 4, preroll: 6, count: 10);
+            if (!uninterrupted.Skip(10).SequenceEqual(fromSeek))
+                throw new InvalidOperationException("Temporal seek parity failed: " + format);
+            var grain = StackEffectRules.Create(StackEffectKind.AnimatedFilmGrain);
+            var grainFull = await HashFrames(ffmpeg, format,
+                StackEffectFilterBuilder.Video(new[] { grain }, bitDepth: depth), count: 20);
+            var grainSeek = await HashFrames(ffmpeg, format,
+                StackEffectFilterBuilder.Video(new[] { grain }, timeOffset: 1, bitDepth: depth),
+                startFrame: 10, count: 10);
+            if (!grainFull.Skip(10).SequenceEqual(grainSeek))
+                throw new InvalidOperationException("Animated grain seek parity failed: " + format);
+            Console.WriteLine("PASS temporal and grain seek parity " + format);
         }
+        await RenderGraphParityAsync(ffmpeg);
     }
 
-    private static async Task<string[]> HashFrames(string ffmpeg, string format, string chain)
+    private static async Task<string[]> HashFrames(string ffmpeg, string format, string chain,
+        int startFrame = 0, int preroll = 0, int count = 3, bool alpha = false)
     {
+        var depth = format.Contains("10") ? 10 : 8;
+        var setup = "[0:v]format=" + format;
+        if (alpha)
+            setup += ",format=" + (depth == 10 ? "gbrap10le" : "gbrap") +
+                ",geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(between(X,18,56)*between(Y,14,46)," +
+                (depth == 10 ? "1023" : "255") + ",0)':interpolation=nearest,format=" + format;
+        if (startFrame > 0) setup += $",trim=start_frame={startFrame},setpts=PTS-STARTPTS";
+        var tail = preroll > 0 ? $",trim=start_frame={preroll},setpts=PTS-STARTPTS" : "";
         var info = new System.Diagnostics.ProcessStartInfo(ffmpeg)
         {
             UseShellExecute = false,
@@ -113,10 +222,15 @@ internal static class ExpandedVideoEffectsChecks
         };
         foreach (var arg in new[] { "-v", "error", "-nostdin",
             "-filter_complex_threads", "1", "-f", "lavfi", "-i",
-            "testsrc2=s=96x64:r=2:d=1.5", "-filter_complex",
-            "[0:v]format=" + format + chain + ",format=" + format + "[v]",
-            "-map", "[v]", "-frames:v", "3", "-f", "framehash", "-" })
+            "testsrc2=s=96x64:r=10:d=2", "-filter_complex",
+            setup + chain + tail + ",format=" + format + "[v]",
+            "-map", "[v]", "-frames:v", count.ToString(System.Globalization.CultureInfo.InvariantCulture), "-f", "framehash", "-" })
             info.ArgumentList.Add(arg);
+        return await RunHashProcessAsync(info, count);
+    }
+
+    private static async Task<string[]> RunHashProcessAsync(System.Diagnostics.ProcessStartInfo info, int count)
+    {
         using var process = System.Diagnostics.Process.Start(info) ??
             throw new InvalidOperationException("Could not start FFmpeg");
         var stdout = process.StandardOutput.ReadToEndAsync();
@@ -136,8 +250,83 @@ internal static class ExpandedVideoEffectsChecks
         var hashes = output.Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Where(line => !line.StartsWith("#", StringComparison.Ordinal))
             .Select(line => line.Split(',').Last().Trim()).ToArray();
-        if (hashes.Length != 3)
-            throw new InvalidOperationException("Expected three output frame hashes");
+        if (hashes.Length != count)
+            throw new InvalidOperationException($"Expected {count} output frame hashes, got {hashes.Length}");
         return hashes;
+    }
+
+    // Use the real sequence serializer and its input planning, not just
+    // an isolated filter suffix. Both paths render at the same dimensions.
+    private static async Task RenderGraphParityAsync(string ffmpeg)
+    {
+        var folder = Path.Combine(Path.GetTempPath(), "cv-expanded-fx-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(folder);
+        try
+        {
+            var fixture = Path.Combine(folder, "fixture.mkv");
+            var make = new System.Diagnostics.ProcessStartInfo(ffmpeg)
+            {
+                UseShellExecute = false, RedirectStandardError = true, CreateNoWindow = true
+            };
+            foreach (var arg in new[] { "-v", "error", "-nostdin", "-f", "lavfi",
+                "-i", "testsrc2=s=320x180:r=25:d=2", "-an", "-c:v", "ffv1", fixture })
+                make.ArgumentList.Add(arg);
+            using (var process = System.Diagnostics.Process.Start(make) ??
+                throw new InvalidOperationException("Could not generate temporal fixture"))
+            {
+                var errors = process.StandardError.ReadToEndAsync();
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                try { await process.WaitForExitAsync(timeout.Token); }
+                catch (OperationCanceledException)
+                {
+                    try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+                    throw;
+                }
+                if (process.ExitCode != 0) throw new InvalidOperationException(await errors);
+            }
+            var effect = new[] { StackEffectRules.Create(StackEffectKind.MotionTrails),
+                StackEffectRules.Create(StackEffectKind.TemporalShutterBlur),
+                StackEffectRules.Create(StackEffectKind.AnimatedFilmGrain) };
+            var clip = new RenderClip("fixture", fixture, 0, 0, 2, 0,
+                new ClipEffects(EffectStack: effect), false, false, "",
+                Array.Empty<ClipKeyframe>(), VideoTransitionKind.None, 0, 0,
+                AudioTransitionKind.None, 0, 0);
+            var scene = new RenderSequence(new[] { clip }, 2,
+                SequenceSettings.Default with { Width = 320, Height = 180, FrameRate = SequenceFrameRate.Fps25 });
+            async Task<string[]> Render(RenderSequence input, bool preview, int count)
+            {
+                var settings = new ExportSettings("fixture.mp4", "mpeg4", 320, 180, 1000);
+                var graph = preview ? TimelinePreviewGraph.VideoFilter(input,
+                    renderWidth: 320, renderHeight: 180, outputWidth: 320, outputHeight: 180)
+                    : TimelineRenderService.BuildFilterGraph(input, settings, includeAudio: false)
+                        .Replace("format=yuv420p[vout]", "format=bgra[vout]", StringComparison.Ordinal);
+                var script = Path.Combine(folder, Guid.NewGuid().ToString("N") + ".txt");
+                await File.WriteAllTextAsync(script, graph);
+                var info = new System.Diagnostics.ProcessStartInfo(ffmpeg)
+                {
+                    UseShellExecute = false, RedirectStandardOutput = true,
+                    RedirectStandardError = true, CreateNoWindow = true
+                };
+                foreach (var arg in new[] { "-v", "error", "-nostdin", "-filter_complex_threads", "1" })
+                    info.ArgumentList.Add(arg);
+                TimelineRenderService.AppendExportInputs(info, input);
+                foreach (var arg in new[] { "-filter_complex_script", script, "-map", "[v]",
+                    "-frames:v", count.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    "-f", "framehash", "-" }) info.ArgumentList.Add(arg);
+                return await RunHashProcessAsync(info, count);
+            }
+            var full = await Render(scene, false, 50);
+            var window = TimelinePreviewGraph.ForVideo(TimelinePreviewGraph.Slice(scene, 1, .4));
+            var preview = await Render(window, true, 10);
+            if (!full.Skip(25).Take(10).SequenceEqual(preview))
+                throw new InvalidOperationException("Production export/preview temporal graph parity failed.");
+            Console.WriteLine("PASS production export/preview temporal graph parity");
+        }
+        finally
+        {
+            try { Directory.Delete(folder, recursive: true); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 }
