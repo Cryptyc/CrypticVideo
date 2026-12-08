@@ -43,6 +43,7 @@ public partial class MainWindow
         var raster = MaskGeometry.RasterSize(clip.Fit,MaskGeometry.SourceAspect(_project,clip,(double)w/h),w,h);
         var affine = MaskGeometry.AffineAt(clip,local);
         var canvasMask = clip.IsAdjustmentLayer || mask?.Application == MaskApplication.CornerPin;
+        _maskOverlay.TessellationPixels = Math.Max(_project.SequenceSettings.Width,_project.SequenceSettings.Height);
         _maskOverlay.RasterWidth = canvasMask ? 1 : raster.Width/w;
         _maskOverlay.RasterHeight = canvasMask ? 1 : raster.Height/h;
         _maskOverlay.Zoom = canvasMask ? 1 : affine.Zoom;

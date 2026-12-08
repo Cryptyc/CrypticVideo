@@ -276,6 +276,25 @@ internal sealed class MaskPanel : UserControl
             (m, v) => m with { Feather = v }, editable);
         AddSlider(id, "Motion blur shutter (seconds)",0,.1,chosen.MotionBlurSeconds,
             (m,v)=>m with { MotionBlurSeconds=v },editable);
+        var shutterSamples=new ComboBox { ItemsSource=new[]{"3 shutter samples","5 shutter samples","7 shutter samples"},
+            SelectedIndex=(chosen.MotionBlurSamples-3)/2,IsEnabled=editable,
+            HorizontalAlignment=HorizontalAlignment.Stretch };
+        shutterSamples.SelectionChanged+=(_,_)=>{
+            if(!_syncing && shutterSamples.SelectedIndex>=0)
+                Mutate(m=>m with { MotionBlurSamples=3+2*shutterSamples.SelectedIndex });
+        };
+        _settings.Children.Add(shutterSamples);
+        if(chosen.Shape==ClipMaskShape.Polygon)
+        {
+            var featherMode=new ComboBox { ItemsSource=new[]{"Smooth per-edge feather","Legacy combined alpha blur (software)"},
+                SelectedIndex=(int)chosen.FeatherMode,IsEnabled=editable,
+                HorizontalAlignment=HorizontalAlignment.Stretch };
+            featherMode.SelectionChanged+=(_,_)=>{
+                if(!_syncing && featherMode.SelectedIndex>=0)
+                    Mutate(m=>m with { FeatherMode=(MaskFeatherMode)featherMode.SelectedIndex });
+            };
+            _settings.Children.Add(featherMode);
+        }
         if (chosen.Track is { Count: > 0 } track)
         {
             var clear = new Button

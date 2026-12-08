@@ -12,7 +12,7 @@ namespace CrypticVideo.Services;
 internal static partial class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 23;
+    public const int CurrentVersion = 24;
     internal const long MaximumProjectBytes = 32L * 1024 * 1024;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -264,13 +264,35 @@ internal static partial class ProjectFileService
         }
         CheckVersion(data.Version);
         Repair(data);
+        MigrateLegacyMaskFeather(data);
         Validate(data);
         return data;
+    }
+
+    internal static void MigrateLegacyMaskFeather(ProjectFile data)
+    {
+        if(data.Version>=24)return;
+        IEnumerable<ClipEntry> clips=data.Version>=5?data.Sequences.SelectMany(s=>s.Clips):data.Clips;
+        foreach(var clip in clips)
+        {
+            for(var i=0;i<clip.Masks.Count;i++)
+            {
+                var m=clip.Masks[i];
+                // Draft PR5 projects may already have advanced contours.
+                if(m.Shape==ClipMaskShape.Polygon && m.Application!=MaskApplication.CornerPin &&
+                    !m.HasVariableFeather && m.MotionBlurSeconds==0 &&
+                    m.TrackingMode==MaskTrackingMode.Translation && m.CombineMode==MaskCombineMode.Add &&
+                    !(m.PolygonVertices?.Any(v=>v.HasHandles)??false) &&
+                    !(m.PolygonKeys?.Any(k=>k.Generated || k.Vertices.Any(v=>v.HasHandles))??false))
+                    clip.Masks[i]=m with { FeatherMode=MaskFeatherMode.LegacyBox };
+            }
+        }
     }
 
     public static EditorProject ToModel(ProjectFile data, string projectPath)
     {
         Validate(data);
+        MigrateLegacyMaskFeather(data);
         var directory = Path.GetDirectoryName(Path.GetFullPath(projectPath))!;
         var result = new EditorProject
         {

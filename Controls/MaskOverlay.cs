@@ -23,6 +23,7 @@ public sealed class MaskOverlay : Control
     public ClipMask? Mask { get; private set; }
     /// <summary>Width/height of the active sequence canvas.</summary>
     public double CanvasAspect { get; set; } = ViewerCanvas.FrameAspect;
+    public int TessellationPixels { get; set; } = 3840;
     public double RasterWidth { get; set; } = 1;
     public double RasterHeight { get; set; } = 1;
     public double Zoom { get; set; } = 1;
@@ -92,7 +93,7 @@ public sealed class MaskOverlay : Control
                     frame.Y + v.Y * frame.Height)).ToArray();
             if (points.Length < 3) return;
             var pen = new Pen(Brush.Parse("#FFE6B35B"), 2);
-            var outlinePoints = mask.OutlineAt(ClipTime).Select(v =>
+            var outlinePoints = mask.OutlineAt(ClipTime,mask.TessellationPlan(TessellationPixels)).Select(v =>
                 new Point(frame.X+v.X*frame.Width, frame.Y+v.Y*frame.Height)).ToArray();
             for (var i = 0; i < outlinePoints.Length; i++)
                 context.DrawLine(pen,outlinePoints[i],outlinePoints[(i+1)%outlinePoints.Length]);

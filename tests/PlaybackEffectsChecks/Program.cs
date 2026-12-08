@@ -89,7 +89,16 @@ Check("advanced mask curves, animated feather and ordered coverage", () =>
     Expect(ClipMask.IsValid(mask,2), "advanced contour must be valid");
     Expect(Math.Abs(mask.UntrackedVerticesAt(1)[0].OutY+.15)<1e-8, "tangent interpolation");
     Expect(Math.Abs(mask.UntrackedVerticesAt(1)[0].EdgeFeather!.Value-.06)<1e-8, "feather interpolation");
-    Expect(mask.OutlineVertexCount == mask.PolygonVertices!.Count+7, "bounded tessellation");
+    Expect(mask.OutlineVertexCount > mask.PolygonVertices!.Count &&
+        mask.OutlineVertexCount<=ClipMask.MaxOutlineVertices,"bounded adaptive tessellation");
+    Expect(mask.TessellationPlan(4096)[0]>mask.TessellationPlan(256)[0],
+        "higher resolution did not refine curve");
+    var points=mask.UntrackedVerticesAt(0);
+    Near(mask.FeatherAtEdge(points,0,1),mask.FeatherAtEdge(points,1,0),"shared feather endpoint");
+    Near(mask.FeatherAtEdge(points,0,.5),.04,"edge midpoint feather");
+    var legacy=mask with { FeatherMode=MaskFeatherMode.LegacyBox };
+    Expect(ClipMaskFilterBuilder.Video(new[]{legacy}).Contains("boxblur"),"legacy blur missing");
+    Expect(ClipMaskFilterBuilder.CoverageVideo(new[]{legacy with { Application=MaskApplication.Effects }},0).Contains("boxblur"),"legacy effects feather missing");
     var split = mask.InsertPolygonVertex(0);
     Expect(ClipMask.IsValid(split,2) && split.PolygonVertices!.Count==mask.PolygonVertices.Count+1,
         "curve subdivision preserves topology");
@@ -150,6 +159,11 @@ Check("mask temporal shutter samples preserve static coverage and animate motion
     Near(mask.CenterAt(mask.SampleTime(.5,1)).X,.488,"opening shutter");
     Near(mask.CenterAt(mask.SampleTime(.5,2)).X,.512,"closing shutter");
     Expect(ClipMaskFilterBuilder.Video(new[]{mask}).Contains("/3"),"temporal alpha averaging missing");
+    var high=mask with { MotionBlurSamples=7 };
+    Expect(high.ShutterSampleCount==7 && ClipMaskFilterBuilder.Video(new[]{high}).Contains("/7"),"seven shutter samples missing");
+    var sampleTimes=Enumerable.Range(0,7).Select(i=>high.SampleTime(.5,i)).OrderBy(t=>t).ToArray();
+    for(var i=1;i<sampleTimes.Length;i++)Near(sampleTimes[i]-sampleTimes[i-1],.04/6,"uniform shutter spacing");
+    Expect(!ClipMask.IsValid(mask with { MotionBlurSamples=9 },1),"unsupported shutter sample count accepted");
     Expect(!((mask with { Track=null }).HasMotionBlur),"static mask needs no sampling");
     Expect(!ClipMask.IsValid(mask with { MotionBlurSeconds=.2 },1),"invalid shutter accepted");
 });

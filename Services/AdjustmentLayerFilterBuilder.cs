@@ -14,7 +14,7 @@ internal static class AdjustmentLayerFilterBuilder
 {
     private static string N(double n) => ClipEffectFilterBuilder.Number(n);
 
-    public static string Build(RenderClip clip, int layer, double trackOpacity, int bitDepth = 8, double pixelScale = 1)
+    public static string Build(RenderClip clip, int layer, double trackOpacity, int bitDepth = 8, double pixelScale = 1,int referencePixels=3840)
     {
         if (!clip.IsAdjustmentLayer || clip.IsAudio || clip.NestedSequence is not null ||
             clip.SourcePath.Length != 0 || clip.HasAudio)
@@ -80,7 +80,7 @@ internal static class AdjustmentLayerFilterBuilder
             // existing clip alpha-mask implementation. This branch uses
             // RGBA, matching normal masked clip compositing.
             b.Append(ClipMaskFilterBuilder.Video(
-                clip.Effects.Masks, clip.MaskLocalStart, bitDepth, separateApplications: true));
+                clip.Effects.Masks, clip.MaskLocalStart, bitDepth, separateApplications: true,referencePixels:referencePixels));
             var hdr = bitDepth == 10;
             b.Append(hdr
                 ? ",format=yuva444p10le,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*"

@@ -13,46 +13,63 @@ internal static class ClipMaskFilterBuilder
 {
     private static string N(double value) => value.ToString("0.########", CultureInfo.InvariantCulture);
 
-    public static string Video(IEnumerable<ClipMask>? masks, double localStart = 0, int bitDepth = 8, bool separateApplications = false)
+    public static string Video(IEnumerable<ClipMask>? masks, double localStart = 0, int bitDepth = 8, bool separateApplications = false, int referencePixels = 3840)
     {
         var active = (masks ?? Array.Empty<ClipMask>()).Where(m => m.Enabled && m.Application != MaskApplication.CornerPin).ToArray();
         if (active.Length == 0) return "";
         if (active.Length > ClipMask.MaxPerClip || active.Any(m => !ClipMask.IsValid(m, double.MaxValue)))
             throw new ArgumentException("Invalid clip mask.");
-        var opacity = Coverage(active, localStart, separateApplications);
+        var opacity = Coverage(active, localStart, separateApplications,referencePixels);
         var hdr = bitDepth == 10;
-        return (hdr
+        var result = (hdr
             ? ",format=yuva444p10le,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)'"
             : ",format=gbrap,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)'") +
             ":a='alpha(X,Y)*(" + opacity + ")'" +
             (hdr ? ":interpolation=nearest" : ",format=rgba");
+        var legacy=LegacyRadius(active);
+        if(legacy is not null)
+            result+=(hdr?",format=yuva444p10le":",format=yuva444p")+
+                ",boxblur=lr=0:lp=0:cr=0:cp=0:ar="+legacy+":ap=1"+(hdr?"":",format=rgba");
+        return result;
+    }
+
+    private static string? LegacyRadius(IEnumerable<ClipMask> masks)
+    {
+        var feather=masks.Where(m=>m.LegacyFeather).Select(m=>m.Feather).DefaultIfEmpty(0).Max();
+        // Radius cannot exceed half the shortest plane dimension.
+        return feather<=0?null:"min(min(20\\,floor(min(w\\,h)/2))\\,ceil(w*"+N(feather)+"))";
     }
 
     // The mask stream is independent of incoming alpha. All three colour
     // planes carry full-range coverage, including in 10-bit working space.
-    internal static string CoverageVideo(IEnumerable<ClipMask> masks, double localStart, int bitDepth = 8)
+    internal static string CoverageVideo(IEnumerable<ClipMask> masks, double localStart, int bitDepth = 8,int referencePixels=3840)
     {
         var active = masks.Where(m => m.Enabled && m.Application == MaskApplication.Effects).ToArray();
         if (active.Length > ClipMask.MaxPerClip || active.Any(m => !ClipMask.IsValid(m, double.MaxValue)))
             throw new ArgumentException("Invalid effects mask.");
-        var value = (bitDepth == 10 ? "1023" : "255") + "*(" + Coverage(active, localStart, false) + ")";
-        return bitDepth == 10
+        var value = (bitDepth == 10 ? "1023" : "255") + "*(" + Coverage(active, localStart, false,referencePixels) + ")";
+        var result = bitDepth == 10
             ? ",format=yuva444p10le,geq=lum='" + value + "':cb='" + value + "':cr='" + value + "':a='1023':interpolation=nearest"
             : ",format=gbrap,geq=r='" + value + "':g='" + value + "':b='" + value + "':a='255':interpolation=nearest";
+        // Legacy effects masks retain spatial blur without restoring the
+        // alpha-over-alpha compositing defect.
+        var legacy=LegacyRadius(active);
+        if(legacy is not null)result+=",boxblur=lr="+legacy+":lp=1:cr="+legacy+":cp=1:ar=0:ap=0";
+        return result;
     }
 
-    private static string Coverage(ClipMask[] active, double localStart, bool separateApplications)
+    private static string Coverage(ClipMask[] active, double localStart, bool separateApplications,int referencePixels)
     {
         if (active.Length == 0) return "1";
         if (separateApplications)
-            return "(" + Coverage(active.Where(m => m.Application == MaskApplication.Clip).ToArray(), localStart, false)
-                + ")*(" + Coverage(active.Where(m => m.Application == MaskApplication.Effects).ToArray(), localStart, false) + ")";
+            return "(" + Coverage(active.Where(m => m.Application == MaskApplication.Clip).ToArray(), localStart, false,referencePixels)
+                + ")*(" + Coverage(active.Where(m => m.Application == MaskApplication.Effects).ToArray(), localStart, false,referencePixels) + ")";
         var clock = Math.Abs(localStart) < 1e-8 ? "T" : "(T+" + N(localStart) + ")";
-        var opacity = ShapeAlpha(active[0], clock);
+        var opacity = ShapeAlpha(active[0], clock,referencePixels);
         if (active[0].CombineMode == MaskCombineMode.Subtract) opacity = "(1-(" + opacity + "))";
         foreach (var mask in active.Skip(1))
         {
-            var coverage = ShapeAlpha(mask, clock);
+            var coverage = ShapeAlpha(mask, clock,referencePixels);
             opacity = mask.CombineMode switch
             {
                 MaskCombineMode.Subtract => "min(" + opacity + ",1-(" + coverage + "))",
@@ -63,17 +80,16 @@ internal static class ClipMaskFilterBuilder
         return opacity;
     }
 
-    private static string ShapeAlpha(ClipMask mask, string clock)
+    private static string ShapeAlpha(ClipMask mask,string clock,int referencePixels)
     {
-        if (!mask.HasMotionBlur) return InstantAlpha(mask,clock);
-        // Three equally weighted shutter samples. Average coverage, not
-        // filtered RGB or incoming alpha, before ordered mask combination.
-        var half=N(mask.MotionBlurSeconds*.5);
-        return "(("+InstantAlpha(mask,clock)+")+("+InstantAlpha(mask,"("+clock+"-"+half+")")+
-            ")+("+InstantAlpha(mask,"("+clock+"+"+half+")")+"))/3";
+        var count=mask.ShutterSampleCount;
+        var plan=mask.Shape==ClipMaskShape.Polygon?mask.TessellationPlan(referencePixels):Array.Empty<int>();
+        if(count==1)return InstantAlpha(mask,clock,plan);
+        return "(("+string.Join("+",Enumerable.Range(0,count).Select(i=>
+            "("+InstantAlpha(mask,"("+clock+"+("+N(mask.SampleTime(0,i))+"))",plan)+")"))+")/"+count+")";
     }
 
-    private static string InstantAlpha(ClipMask mask, string clock)
+    private static string InstantAlpha(ClipMask mask, string clock,int[] plan)
     {
         var cx = Coordinate(mask, clock, x: true);
         var cy = Coordinate(mask, clock, x: false);
@@ -82,7 +98,7 @@ internal static class ClipMaskFilterBuilder
         string signed;
         if (mask.Shape == ClipMaskShape.Polygon)
         {
-            var coverage = PolygonAlpha(mask, clock);
+            var coverage = PolygonAlpha(mask, clock,plan);
             return mask.Inverted ? "(1-(" + coverage + "))" : coverage;
         }
         if (mask.Shape == ClipMaskShape.Rectangle)
@@ -129,13 +145,13 @@ internal static class ClipMaskFilterBuilder
 
     // Even-odd fill and nearest segment distance, evaluated independently
     // before combining masks or multiplying incoming alpha.
-    private static string PolygonAlpha(ClipMask mask, string clock)
+    private static string PolygonAlpha(ClipMask mask, string clock,int[] plan)
     {
         var count = mask.PolygonVertices?.Count ?? 0;
         if (count < 3) return "0";
         var samples = Enumerable.Range(0,count).SelectMany(edge =>
         {
-            var steps = mask.SegmentSteps(edge);
+            var steps = plan[edge];
             return Enumerable.Range(0,steps).Select(i => (Edge:edge, T:(double)i/steps));
         }).ToArray();
         var expression = new System.Text.StringBuilder("st(4,0);st(5,1000);st(6,0)");
@@ -152,7 +168,8 @@ internal static class ClipMaskFilterBuilder
                 .Append("max(0.000000000001,pow(ld(2)-ld(0),2)+pow(ld(3)-ld(1),2)),0,1))")
                 .Append(";st(8,hypot(X/W-ld(0)-ld(7)*(ld(2)-ld(0)),Y/H-ld(1)-ld(7)*(ld(3)-ld(1))))")
                 .Append(";if(lt(ld(8),ld(5)),st(5,ld(8))+st(6,")
-                .Append(VertexExpression(mask,clock,vs => vs[a.Edge].EdgeFeather ?? mask.Feather))
+                .Append(mask.LegacyFeather?"0":"("+VertexExpression(mask,clock,vs=>mask.FeatherAtEdge(vs,a.Edge,a.T))+
+                    ")*(1-ld(7))+("+VertexExpression(mask,clock,vs=>mask.FeatherAtEdge(vs,b.Edge,b.T))+")*ld(7)")
                 .Append("),0)");
         }
         expression.Append(";if(lte(ld(6),0.0000001),mod(ld(4),2),")

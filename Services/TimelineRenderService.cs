@@ -592,7 +592,8 @@ internal static class TimelineRenderService
                         ? definitions[clip.TrackIndex].Opacity : 1;
                 output.Append(AdjustmentLayerFilterBuilder.Build(
                     clip, layer, trackOpacityForLayer,
-                    VideoColourManagement.Hdr(working) ? 10 : 8, pixelScale));
+                    VideoColourManagement.Hdr(working) ? 10 : 8, pixelScale,
+                    Math.Max(sequence.Settings.Width,sequence.Settings.Height)));
                 continue;
             }
             var frames = clip.Keyframes;
@@ -637,7 +638,8 @@ internal static class TimelineRenderService
                 var hdrMask = VideoColourManagement.Hdr(working);
                 var maskFormat = hdrMask ? "yuva444p10le" : "gbrap";
                 output.Append($",format={maskFormat}[maskfiltered{layer}];[maskcoverage{layer}]null");
-                output.Append(ClipMaskFilterBuilder.CoverageVideo(effectsMasks, clip.MaskLocalStart, hdrMask ? 10 : 8));
+                output.Append(ClipMaskFilterBuilder.CoverageVideo(effectsMasks, clip.MaskLocalStart, hdrMask ? 10 : 8,
+                    Math.Max(sequence.Settings.Width,sequence.Settings.Height)));
                 output.Append($"[maskweight{layer}];[maskoriginal{layer}]format={maskFormat}[maskbase{layer}];" +
                     $"[maskbase{layer}][maskfiltered{layer}][maskweight{layer}]maskedmerge=planes=7[maskresult{layer}];[maskresult{layer}]null");
             }
@@ -646,7 +648,8 @@ internal static class TimelineRenderService
             output.Append(VideoKeyFilterBuilder.Video(clip.Effects.Key));
             output.Append(ClipMaskFilterBuilder.Video(clip.Effects.Masks?.Where(mask =>
                 mask.Application == MaskApplication.Clip), clip.MaskLocalStart,
-                VideoColourManagement.Hdr(working) ? 10 : 8));
+                VideoColourManagement.Hdr(working) ? 10 : 8,
+                referencePixels:Math.Max(sequence.Settings.Width,sequence.Settings.Height)));
             output.Append(CornerPinFilter.Video(clip.Effects.Masks,clip.MaskLocalStart,
                 VideoColourManagement.Hdr(working) ? 10 : 8));
 

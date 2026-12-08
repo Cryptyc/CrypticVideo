@@ -28,9 +28,9 @@ struct alignas(16) LayerConstants {
     Float4 transform, colour, colour2, mask, transition, maskControl;
     Float4 advancedColour, spatialEffects, additional, operation;
     Float4 polygon[8], effects[4];
-    Float4 maskBank[1560];
+    Float4 maskBank[3640];
 };
-static_assert(sizeof(LayerConstants)==25312, "HLSL parameter layout must be stable");
+static_assert(sizeof(LayerConstants)==58592, "HLSL parameter layout must be stable");
 struct FrameMetrics {
     double gpuMs, decodeMs;
     uint64_t usageBytes, budgetBytes;
@@ -222,7 +222,7 @@ int wmain(int argc, wchar_t** argv) {
         std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4]\n",stderr);
         return 2;
     }
-    if(cv_composite_abi()!=10) {
+    if(cv_composite_abi()!=11) {
         std::fputs("Phase 7 fidelity capture compositor ABI mismatch.\n",stderr);
         return 3;
     }
@@ -542,6 +542,12 @@ int wmain(int argc, wchar_t** argv) {
             params[1].maskBank[1045]={.53f,.5f,.15f,.15f};
             params[1].maskBank[656]={0,0,.01f,0};
             params[1].maskBank[1176]={0,0,.01f,0};
+            for(int sample=3;sample<7;sample++) {
+                int offset=sample*520;
+                params[1].maskBank[offset+1]={1,1,0,1};
+                params[1].maskBank[offset+5]={.5f+(sample%2?-1:1)*.01f,.5f,.15f,.15f};
+                params[1].maskBank[offset+136]={0,0,.01f,0};
+            }
             params[1].effects[0]={1,.75f,0,0}; // greyscale
             params[1].effects[1]={2,.25f,0,0}; // sepia
             double timeline[2]{.2,0};

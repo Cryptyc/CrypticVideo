@@ -10,7 +10,7 @@ namespace CrypticVideo.Services;
 internal static class NativeExportWorker
 {
     internal const string Argument = "--native-export-worker";
-    private const int Magic = 0x43564534; // CVE4: temporal mask uniforms
+    private const int Magic = 0x43564535; // CVE5: configurable shutter uniforms
     private const byte Ack = 0xAC;
     private static readonly TimeSpan OperationLimit = TimeSpan.FromSeconds(45);
 

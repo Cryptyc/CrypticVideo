@@ -12,6 +12,7 @@ public enum MaskApplication { Clip, Effects, CornerPin }
 public enum MaskCombineMode { Add, Subtract, Intersect }
 
 public enum MaskTrackingMode { Translation, Similarity, PlanarPerspective }
+public enum MaskFeatherMode { Smooth, LegacyBox }
 
 public sealed record MaskTrackPoint(double Time, double X, double Y);
 /// <summary>Normalized contour vertex, independent of output resolution.</summary>
@@ -50,7 +51,8 @@ public sealed record ClipMask(
     IReadOnlyList<MaskPolygonKey>? PolygonKeys = null,
     MaskCombineMode CombineMode = MaskCombineMode.Add,
     MaskTrackingMode TrackingMode = MaskTrackingMode.Translation,
-    double MotionBlurSeconds = 0)
+    double MotionBlurSeconds = 0, MaskFeatherMode FeatherMode = MaskFeatherMode.Smooth,
+    int MotionBlurSamples = 3)
 {
     public const int MaxPerClip = 4;
     public const int MaxTrackingPoints = 256;
@@ -73,12 +75,21 @@ public sealed record ClipMask(
     public bool HasMotionBlur => MotionBlurSeconds > 1e-7 &&
         (Track is { Count: > 1 } || PolygonKeys is { Count: > 1 });
 
-    public double SampleTime(double time,int sample) => sample switch
+    public const int MaxShutterSamples = 7;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public int ShutterSampleCount => HasMotionBlur ? MotionBlurSamples : 1;
+
+    public double SampleTime(double time,int sample)
     {
-        1 => time-MotionBlurSeconds*.5,
-        2 => time+MotionBlurSeconds*.5,
-        _ => time
-    };
+        if(sample==0 || ShutterSampleCount==1)return time;
+        var pairs=ShutterSampleCount/2;
+        var distance=MotionBlurSeconds*.5*(pairs-(sample-1)/2)/pairs;
+        return time+(sample%2==1?-distance:distance);
+    }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool LegacyFeather => Shape==ClipMaskShape.Polygon &&
+        FeatherMode==MaskFeatherMode.LegacyBox && Feather>0;
 
     public ClipMask DeepCopy() => this with
     {
@@ -135,18 +146,50 @@ public sealed record ClipMask(
     public bool HasVariableFeather => (PolygonVertices?.Any(v => v.EdgeFeather.HasValue) ?? false) ||
         (PolygonKeys?.Any(k => k.Vertices.Any(v => v.EdgeFeather.HasValue)) ?? false);
 
-    // Use identical fixed tessellation for every time sample (including
-    // animated handles), so preview, export and the monitor share geometry.
-    public int SegmentSteps(int index)
+    public const int MaxOutlineVertices = 128;
+    // Stable topology across animated poses. Cubic second differences
+    // bound linear interpolation error; allocate samples by projected error.
+    public int[] TessellationPlan(int referencePixels=3840)
     {
-        bool Curved(IReadOnlyList<MaskVertex> vs)
+        var points=PolygonVertices;
+        if(points is null || points.Count<3)return Array.Empty<int>();
+        referencePixels=Math.Clamp(referencePixels,128,8192);
+        var n=points.Count;
+        var curvature=new double[n];
+        void Include(IReadOnlyList<MaskVertex> vs)
         {
-            var a = vs[index]; var b = vs[(index+1)%vs.Count];
-            return a.OutX != 0 || a.OutY != 0 || b.InX != 0 || b.InY != 0;
+            for(var i=0;i<n;i++)
+            {
+                var a=vs[i];var b=vs[(i+1)%n];
+                if(a.OutX==0 && a.OutY==0 && b.InX==0 && b.InY==0)continue;
+                var bx=a.X+a.OutX;var by=a.Y+a.OutY;
+                var cx=b.X+b.InX;var cy=b.Y+b.InY;
+                double Length(double x,double y)=>Math.Sqrt(x*x+y*y);
+                var d=6*Math.Max(Length(a.X-2*bx+cx,a.Y-2*by+cy),
+                    Length(bx-2*cx+b.X,by-2*cy+b.Y));
+                curvature[i]=Math.Max(curvature[i],d*referencePixels/8);
+            }
         }
-        return PolygonVertices is { } points && (Curved(points) ||
-            (PolygonKeys?.Any(k => Curved(k.Vertices)) ?? false)) ? 8 : 1;
+        Include(points);
+        foreach(var key in PolygonKeys??Array.Empty<MaskPolygonKey>())Include(key.Vertices);
+        var stride=HasVariableFeather?2:1;
+        var steps=Enumerable.Repeat(stride,n).ToArray();
+        var total=steps.Sum();
+        while(total+stride<=MaxOutlineVertices)
+        {
+            var best=-1;var error=.5;
+            for(var i=0;i<n;i++)
+            {
+                var e=curvature[i]/(steps[i]*steps[i]);
+                if(e>error){error=e;best=i;}
+            }
+            if(best<0)break;
+            steps[best]+=stride;total+=stride;
+        }
+        return steps;
     }
+
+    public int SegmentSteps(int index)=>TessellationPlan()[index];
 
     public static MaskVertex SampleEdge(IReadOnlyList<MaskVertex> points, int edge, double t)
     {
@@ -158,19 +201,36 @@ public sealed record ClipMask(
             EdgeFeather: a.EdgeFeather);
     }
 
-    public IReadOnlyList<MaskVertex> OutlineAt(double time)
+    // Adjacent edges meet at averaged endpoint values; the midpoint
+    // retains the individual outgoing-edge feather setting.
+    public double FeatherAtEdge(IReadOnlyList<MaskVertex> points,int edge,double t)
+    {
+        var n=points.Count;
+        var current=points[edge].EdgeFeather??Feather;
+        var previous=points[(edge+n-1)%n].EdgeFeather??Feather;
+        var next=points[(edge+1)%n].EdgeFeather??Feather;
+        return t<=.5 ? current+(previous-current)*(.5-t) :
+            current+(next-current)*(t-.5);
+    }
+
+    public IReadOnlyList<MaskVertex> OutlineAt(double time,IReadOnlyList<int>? plan=null)
     {
         var points = VerticesAt(time);
+        plan??=TessellationPlan();
         return Enumerable.Range(0, points.Count).SelectMany(edge =>
         {
-            var steps = SegmentSteps(edge);
-            return Enumerable.Range(0, steps).Select(i => SampleEdge(points, edge, (double)i/steps));
+            var steps = plan[edge];
+            return Enumerable.Range(0, steps).Select(i =>
+            {
+                var t=(double)i/steps;
+                var v=SampleEdge(points,edge,t);
+                return v with { EdgeFeather=FeatherAtEdge(points,edge,t) };
+            });
         }).ToArray();
     }
 
     [System.Text.Json.Serialization.JsonIgnore]
-    public int OutlineVertexCount => PolygonVertices is null ? 0 :
-        Enumerable.Range(0, PolygonVertices.Count).Sum(SegmentSteps);
+    public int OutlineVertexCount => TessellationPlan().Sum();
 
     public ClipMask PlaceVertexAt(double time, int index, double x, double y)
     {
@@ -372,6 +432,7 @@ public sealed record ClipMask(
             mask.Name.Length > 80 ||
             !Enum.IsDefined(mask.Shape) || !Enum.IsDefined(mask.Application) ||
             !Enum.IsDefined(mask.CombineMode) || !Enum.IsDefined(mask.TrackingMode) ||
+            !Enum.IsDefined(mask.FeatherMode) || mask.MotionBlurSamples is not (3 or 5 or 7) ||
             (mask.Shape != ClipMaskShape.Polygon && mask.TrackingMode != MaskTrackingMode.Translation) ||
             mask.Track?.Count > MaxTrackingPoints)
             return false;

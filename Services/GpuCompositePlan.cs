@@ -12,13 +12,14 @@ namespace CrypticVideo.Services;
 /// </summary>
 internal sealed record GpuCompositeLayer(RenderClip Clip,
     double TrackOpacity, IReadOnlyList<ClipMask> Masks,
-    ColorGrade BasicGrade, bool Grayscale, bool IsAdjustment = false);
+    ColorGrade BasicGrade, bool Grayscale, bool IsAdjustment = false,
+    IReadOnlyList<int[]>? MaskPlans = null);
 
 /// <summary>
-/// Explicit blittable native ABI: 1582 float4 slots = 25312 bytes. Keep the
+/// Explicit blittable native ABI: 3662 float4 slots = 58592 bytes. Keep the
 /// HLSL constant buffer and C++ LayerConstants in exactly this order.
 /// </summary>
-[System.Runtime.CompilerServices.InlineArray(1560)]
+[System.Runtime.CompilerServices.InlineArray(3640)]
 internal struct GpuMaskBank
 {
     private Vector4 _element0;
@@ -33,7 +34,7 @@ internal struct GpuLayerConstants
     public Vector4 Polygon4, Polygon5, Polygon6, Polygon7;
     public Vector4 Effect0, Effect1, Effect2, Effect3;
     public GpuMaskBank MaskBank;
-    public const int AbiBytes = 25312;
+    public const int AbiBytes = 58592;
     public const int MaskVertexBudget = 128;
 }
 
@@ -178,9 +179,9 @@ internal sealed class GpuCompositePlan
             var masks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
                 Array.Empty<ClipMask>();
             if (masks.Length > ClipMask.MaxPerClip || masks.Any(m =>
-                m.Application == MaskApplication.CornerPin ||
+                m.Application == MaskApplication.CornerPin || m.LegacyFeather ||
                 !ClipMask.IsValid(m, clip.FullMaskDuration) ||
-                m.OutlineVertexCount > GpuLayerConstants.MaskVertexBudget))
+                m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height)).Sum() > GpuLayerConstants.MaskVertexBudget))
                 throw new NotSupportedException(
                     "Native mask bank exceeds its validated four-mask/128 vertices per mask budget.");
             var grade = fx.Grade is { Enabled: true } g ? g : new ColorGrade();
@@ -265,7 +266,8 @@ internal sealed class GpuCompositePlan
 
             list.Add(new GpuCompositeLayer(clip, track?.Opacity ?? 1,
                 masks, grade,
-                fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment));
+                fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment,
+                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray()));
         }
 
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
@@ -410,9 +412,9 @@ internal sealed class GpuCompositePlan
                     fx.EffectPreset == ClipEffectPreset.Sepia ? 1 : 0),
                 Operation = new Vector4(l.IsAdjustment ? 1 : 0, 0, 0, 0)
             };
-            if (mask is { Shape: ClipMaskShape.Polygon } && mask.OutlineVertexCount <= 16)
+            if (mask is { Shape: ClipMaskShape.Polygon } && (l.MaskPlans?[0].Sum() ?? mask.OutlineVertexCount) <= 16)
             {
-                var vertices = mask.OutlineAt(maskTime);
+                var vertices = mask.OutlineAt(maskTime,l.MaskPlans?[0]);
                 if (vertices.Count is < 3 or > 16)
                     throw new InvalidOperationException(
                         "Animated polygon left the bounded HLSL vertex budget.");
@@ -447,13 +449,13 @@ internal sealed class GpuCompositePlan
             for (var maskIndex = 0; maskIndex < l.Masks.Count; maskIndex++)
             {
                 var item = l.Masks[maskIndex];
-                for (var sample=0; sample<(item.HasMotionBlur?3:1); sample++)
+                for (var sample=0; sample<item.ShutterSampleCount; sample++)
                 {
                 var offset = sample*520;
                 var sampleTime = item.SampleTime(maskTime,sample);
                 var position = item.CenterAt(sampleTime);
                 var outline = item.Shape == ClipMaskShape.Polygon
-                    ? item.OutlineAt(sampleTime) : Array.Empty<MaskVertex>();
+                    ? item.OutlineAt(sampleTime,l.MaskPlans?[maskIndex]) : Array.Empty<MaskVertex>();
                 // Header: shape, combine, application, signed vertex count
                 // (negative = inverted; primitive count is +/-1).
                 var count = item.Shape == ClipMaskShape.Polygon ? outline.Count : 1;
