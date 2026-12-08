@@ -53,6 +53,7 @@ internal static class CornerPinFilter
     internal static PlanarHomography Inverse(IReadOnlyList<MaskVertex> quad)
     {
         if(!ClipMask.IsPinQuad(quad)) throw new InvalidOperationException("Invalid corner pin.");
+        if(quad.SequenceEqual(IdentityQuad()))return new(1,0,0,0,1,0,0,0);
         var uv=new[]{(0d,0d),(1d,0d),(1d,1d),(0d,1d)};
         var matches=quad.Select((v,i)=>(X:v.X,Y:v.Y,U:uv[i].Item1,V:uv[i].Item2)).ToArray();
         if(!PlanarHomography.TryFit(matches,CancellationToken.None,out var map))
@@ -264,17 +265,18 @@ internal static class CornerPinFilter
         if(!ClipMask.IsValid(pin,double.MaxValue)) throw new InvalidOperationException("Invalid corner pin.");
         var frames=(pin.PolygonKeys is { Count:>0 } keys ? keys :
             new[]{new MaskPolygonKey(0,pin.PolygonVertices!)}).Select(k=>(k.Time,Map:Map(k))).ToArray();
+        if(frames.All(k=>k.Map==new PlanarHomography(1,0,0,0,1,0,0,0)))return "";
         var time="(T+"+N(offset)+")";
         string Curve(Func<PlanarHomography,double> select) =>
             ClipMaskFilterBuilder.KeyCurve(frames.Select(k=>(k.Time,select(k.Map))).ToArray(),time);
         string Row(Func<PlanarHomography,double> a,Func<PlanarHomography,double> b,Func<PlanarHomography,double> c)
-            => "("+Curve(a)+")*X/W+("+Curve(b)+")*Y/H+("+Curve(c)+")";
+            => "("+Curve(a)+")*(X+0.5)/W+("+Curve(b)+")*(Y+0.5)/H+("+Curve(c)+")";
         var setup="st(0,"+Row(h=>h.G,h=>h.H,_=>1)+");"+
             "st(1,("+Row(h=>h.A,h=>h.B,h=>h.C)+")/if(lt(abs(ld(0)),0.000001),0.000001,ld(0)));"+
             "st(2,("+Row(h=>h.D,h=>h.E,h=>h.F)+")/if(lt(abs(ld(0)),0.000001),0.000001,ld(0)));";
         string Channel(string name,string outside) => setup+
             "if(gte(ld(0),0.000001)*between(ld(1),0,1)*between(ld(2),0,1),"+
-            name+"(ld(1)*(W-1),ld(2)*(H-1)),"+outside+")";
+            name+"(clip(ld(1)*W-0.5,0,W-1),clip(ld(2)*H-0.5,0,H-1)),"+outside+")";
         return (bitDepth==10
             ? ",format=yuva444p10le,geq=lum='"+Channel("lum","64")+"':cb='"+Channel("cb","512")+"':cr='"+Channel("cr","512")+"'"
             : ",format=gbrap,geq=r='"+Channel("r","0")+"':g='"+Channel("g","0")+"':b='"+Channel("b","0")+"'")+

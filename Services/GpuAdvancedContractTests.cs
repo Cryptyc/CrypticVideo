@@ -125,7 +125,7 @@ internal static class GpuAdvancedContractTests
                 Array.Empty<MediaAsset>()).Evaluate(2).Layers[0].Effect0;
             Require(constants.X is >= 12 and <= 15 && constants.Y > 0,
                 "Expanded native spatial opcode or amount missing: " + kind);
-            bool rejected = false;
+            bool spatialRejected = false;
             try
             {
                 GpuCompositePlan.Build(Sequence(spatial with { Effects = spatial.Effects with
@@ -135,8 +135,8 @@ internal static class GpuAdvancedContractTests
                         new StackAmountKeyframe(4, StackEffectRules.Range(kind).Default) } } }
                 } }), Array.Empty<MediaAsset>());
             }
-            catch (NotSupportedException) { rejected = true; }
-            Require(rejected, "Nonlinear animated spatial endpoints need software parity.");
+            catch (NotSupportedException) { spatialRejected = true; }
+            Require(spatialRejected, "Nonlinear animated spatial endpoints need software parity.");
         }
         var temporalRejected = false;
         try

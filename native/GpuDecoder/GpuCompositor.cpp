@@ -446,10 +446,10 @@ float4 PSMain(VSOut i) : SV_TARGET {
         -s*offset.x+c*offset.y)/zoom+.5;
     if(!adjust && Operation.y<-.5) {
         // The admitted native pin has no other masks/effects/affine
-        // operations. Evaluate the same integer-pixel normalized inverse
-        // homography as FFmpeg geq and sample [0,W-1] / [0,H-1].
+        // operations. Evaluate the same pixel-centre normalized inverse
+        // homography as FFmpeg geq, with edge-clamped bilinear sampling.
         float2 size=MaskControl.zw;
-        float2 dst=(i.position.xy-.5)/size;
+        float2 dst=i.position.xy/size;
         float denominator=dot(Polygon[1].zw,dst)+1;
         if(denominator<.000001)
             return float4(MonitorSignal(base.rgb,i.position.xy),base.a);
@@ -457,7 +457,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
             dot(float3(Polygon[0].w,Polygon[1].xy),float3(dst,1)))/denominator;
         if(any(warped<0)||any(warped>1))
             return float4(MonitorSignal(base.rgb,i.position.xy),base.a);
-        sourceUV=(warped*(size-1)+.5)/size;
+        sourceUV=clamp(warped,.5/size,1-.5/size);
     }
     if(!adjust&&(any(sourceUV<0)||any(sourceUV>1)))
         return float4(MonitorSignal(base.rgb,i.position.xy),base.a);

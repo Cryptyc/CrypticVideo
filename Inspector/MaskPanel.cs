@@ -52,11 +52,11 @@ internal sealed class MaskPanel : UserControl
         polygon.Click += (_, _) => AddMask(ClipMaskShape.Polygon);
         var quad = new Button { Content = "+ Planar quad" };
         quad.Click += (_,_) => AddMask(ClipMaskShape.Polygon,quad:true);
-        var pin=new Button {Content="+ Corner pin"};
-        pin.Click+=(_,_)=>AddCornerPin();
+        var addCornerPinButton=new Button {Content="+ Corner pin"};
+        addCornerPinButton.Click+=(_,_)=>AddCornerPin();
         var remove = new Button { Content = "Remove" };
         remove.Click += (_, _) => Mutate(_ => null);
-        foreach (var control in new[] { rectangle, ellipse, polygon, quad, pin, remove })
+        foreach (var control in new[] { rectangle, ellipse, polygon, quad, addCornerPinButton, remove })
         {
             control.Margin = new Thickness(0, 0, 5, 5);
             addRow.Children.Add(control);
