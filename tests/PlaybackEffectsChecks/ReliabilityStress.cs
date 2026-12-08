@@ -7,7 +7,7 @@ using CrypticVideo.Services;
 internal static class ReliabilityStress
 {
     private static readonly string[] Scenarios =
-        ["resources", "audio-admission", "editing-persistence", "scrub-generations", "helper-faults"];
+        ["resources", "audio-admission", "editing-persistence", "scrub-generations", "large-timeline-cache", "gpu-admission", "helper-faults"];
     private static readonly TimeSpan CaseTimeout = TimeSpan.FromMinutes(5);
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromSeconds(15);
 
@@ -47,6 +47,8 @@ internal static class ReliabilityStress
                     case "audio-admission": await Audio(workerSeed, workerRounds); break;
                     case "editing-persistence": await Editing(workerSeed, workerRounds); break;
                     case "scrub-generations": await Scrub(workerSeed, workerRounds); break;
+                    case "large-timeline-cache": LargeTimeline(workerSeed, workerRounds); break;
+                    case "gpu-admission": await Gpu(workerRounds); break;
                     case "helper-faults": await Helpers(workerRounds); break;
                 }
                 Console.WriteLine("PASS " + args[1]);
@@ -387,6 +389,101 @@ internal static class ReliabilityStress
                 !PreviewFrameConsistency.AcceptStill(true, revision, revision, generation, generation) &&
                 ScrubDecoderSession.IsSupersededNativeFrame(generation - 1, generation),
                 "Stale output passed generation checks.");
+        }
+    }
+
+    private static void LargeTimeline(int seed, int rounds)
+    {
+        var random = new Random(seed ^ 0x675);
+        var project = new EditorProject();
+        for (int i = 0; i < 10000; i++)
+            project.Clips.Add(new TimelineClip { TrackIndex = i % 5,
+                Start = random.NextDouble() * 14400, Duration = 1 + random.NextDouble() * 15 });
+        var index = TimelineClipIndex.For(project);
+        var cache = new CompositeStillCache();
+        for (int round = 0; round < rounds; round++)
+        {
+            Step(round);
+            var track = random.Next(5);
+            var first = random.NextDouble() * 14400;
+            void Compare()
+            {
+                Require(index.Visible(first, first + 15, track).SequenceEqual(project.Clips.Where(c =>
+                    c.TrackIndex == track && c.Start <= first + 15 && c.Start + c.Duration >= first)),
+                    "Large timeline visible index differs from linear reference.");
+                Require(index.Hit(track, first) == project.Clips.LastOrDefault(c =>
+                    c.TrackIndex == track && c.Start <= first && c.Start + c.Duration >= first),
+                    "Large timeline hit differs from linear reference.");
+            }
+            index.BeginLiveEdits();
+            try
+            {
+                var builds = index.BuildCount;
+                for (int j = 0; j < 80; j++)
+                {
+                    var clip = project.Clips[random.Next(project.Clips.Count)];
+                    clip.TrackIndex = track;
+                    clip.Start = first + j / 10d;
+                }
+                Compare();
+                Require(index.BuildCount == builds, "Live drag rebuilt the complete index.");
+            }
+            finally { index.CommitEdits(); }
+            Compare();
+
+            int capacity = random.Next(6, 49);
+            cache.SetCapacity(capacity);
+            for (int frame = 0; frame < 60; frame++)
+            {
+                var pixels = cache.RentBuffer();
+                pixels[0] = (byte)frame;
+                cache.Store(round, frame, round, pixels);
+                Require(cache.Count <= capacity && cache.EstimatedBytes <=
+                    (long)capacity * FfmpegMediaService.FrameByteCount, "Still cache exceeded capacity.");
+            }
+            Require(cache.TryGet(round, 59, round, out var current) && current[0] == 59,
+                "Newest still was missing or overwritten.");
+            Require(!cache.TryGet(round, 0, round, out _) &&
+                !cache.TryGet(round, 59, round + 1, out _) &&
+                !cache.TryGet(round + 1, 59, round, out _), "Evicted or stale still was returned.");
+            cache.Clear();
+            Require(cache.Count == 0 && cache.EstimatedBytes == 0, "Still cache did not clear.");
+        }
+    }
+
+    private static async Task Gpu(int rounds)
+    {
+        var admission = new GpuWorkloadAdmission();
+        var workload = new GpuPreviewWorkloadBudget();
+        for (int round = 0; round < Math.Min(rounds, 40); round++)
+        {
+            Step(round);
+            using var deadline = new CancellationTokenSource(OperationTimeout);
+            using var proxy = await admission.AcquireAsync(GpuWorkloadAdmission.Work.Proxy, deadline.Token);
+            using var export = admission.BeginExport();
+            Require(proxy.Preemption.IsCancellationRequested, "Export did not preempt proxy.");
+            using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+            var pending = admission.AcquireAsync(GpuWorkloadAdmission.Work.Cache, cancelled.Token);
+            var explicitWork = admission.AcquireAsync(GpuWorkloadAdmission.Work.ExplicitRender, deadline.Token);
+            Require(!pending.IsCompleted && !explicitWork.IsCompleted, "Offline work bypassed export.");
+            cancelled.Cancel();
+            try { using var unexpected = await pending; throw new InvalidOperationException("Cancelled cache admitted."); }
+            catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
+            export.Dispose();
+            Require(!explicitWork.IsCompleted, "Preempted proxy released admission before cleanup.");
+            proxy.Dispose();
+            using (var next = await explicitWork)
+            {
+                var cache = admission.AcquireAsync(GpuWorkloadAdmission.Work.Cache, deadline.Token);
+                Require(!cache.IsCompleted, "Cache overlapped explicit render.");
+                next.Dispose();
+                using var resumed = await cache;
+            }
+            for (int i = 0; i < 3; i++) workload.ObserveMemory(.95);
+            Require(workload.MemoryPressured, "Sustained GPU memory pressure not observed.");
+            for (int i = 0; i < 8; i++) workload.ObserveMemory(.70);
+            Require(!workload.MemoryPressured, "GPU memory pressure failed to recover.");
+            workload.Reset();
         }
     }
 
