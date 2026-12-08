@@ -530,6 +530,7 @@ int wmain(int argc, wchar_t** argv) {
             params[1].maskBank[9]={.8f,.2f,.05f,0};
             params[1].maskBank[10]={.8f,.8f,.02f,0};
             params[1].maskBank[11]={.2f,.8f,0,0};
+            params[1].maskBank[4]={.15f,.15f,.85f,.85f};
             params[1].maskBank[5]={.5f,.5f,.15f,.15f};
             params[1].maskBank[6]={.5f,.5f,.8f,.8f};
             params[1].maskBank[136]={0,0,.01f,0};

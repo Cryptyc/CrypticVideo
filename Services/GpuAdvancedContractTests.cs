@@ -157,7 +157,8 @@ internal static class GpuAdvancedContractTests
         Require(bank.Operation.Z==4 && bank.MaskBank[0].W==13 &&
             bank.MaskBank[1].Y==1 && bank.MaskBank[2].Z==1 &&
             bank.MaskBank[3].Y==2 && bank.MaskBank[3].W==-1 &&
-            Math.Abs(bank.MaskBank[8].Z-.04f)<1e-6,
+            Math.Abs(bank.MaskBank[8].Z-.04f)<1e-6 &&
+            bank.MaskBank[4].X<.22f && bank.MaskBank[4].Z>.78f,
             "Native ordered mask bank, curved contour and variable feather.");
         var rejected = false;
         try {

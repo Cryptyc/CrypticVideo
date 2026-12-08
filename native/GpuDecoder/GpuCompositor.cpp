@@ -175,6 +175,8 @@ float BankMaskCoverage(float2 uv,int index) {
     int first=8+index*128;
     float alpha=0;
     if(kind==3) {
+        float4 bounds=MaskBank[4+index];
+        if(any(uv<bounds.xy)||any(uv>bounds.zw)) return header.w<0?1:0;
         int count=clamp((int)abs(header.w),3,128);
         bool inside=false;
         float nearest=1000, feather=0;

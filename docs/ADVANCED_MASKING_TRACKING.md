@@ -10,5 +10,5 @@
 
 ## Validation / limitations
 - Managed regression tests check bank ABI/packing and homography consensus, and the Windows compositor smoke fixture exercises the new mask groups. Actual Windows compilation, shader execution, real-footage tracking and native export parity are unverified.
-- Native per-pixel cost is bounded but complex curves/multiple masks need GPU benchmarks; large FFmpeg expressions also need stress tests.
+- Feather-expanded contour bounds skip edge evaluation for outside pixels. Native per-pixel cost is bounded but complex curves/multiple masks need GPU benchmarks; large FFmpeg expressions also need stress tests.
 - Tracking retains the existing 256x144, 8 samples/sec and 20 second pass limits. Perspective tracking is polygon-only and assumes a single textured planar surface. It stops on insufficient feature support; it does not perform AI segmentation or motion-blurred edge sampling.

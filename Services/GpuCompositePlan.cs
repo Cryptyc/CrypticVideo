@@ -452,6 +452,14 @@ internal sealed class GpuCompositePlan
                 var first = 8+maskIndex*GpuLayerConstants.MaskVertexBudget;
                 if (item.Shape == ClipMaskShape.Polygon)
                 {
+                    // Conservative feather-expanded bounds reject pixels
+                    // that cannot contribute without evaluating every edge.
+                    var padding = outline.Max(v=>v.EdgeFeather ?? item.Feather);
+                    param.MaskBank[4+maskIndex] = new Vector4(
+                        (float)(outline.Min(v=>v.X)-padding-.00001),
+                        (float)(outline.Min(v=>v.Y)-padding-.00001),
+                        (float)(outline.Max(v=>v.X)+padding+.00001),
+                        (float)(outline.Max(v=>v.Y)+padding+.00001));
                     for (var j=0; j<outline.Count; j++)
                         param.MaskBank[first+j] = new Vector4((float)outline[j].X,
                             (float)outline[j].Y,(float)(outline[j].EdgeFeather ?? item.Feather),0);
