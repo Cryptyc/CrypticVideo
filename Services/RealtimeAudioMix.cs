@@ -40,7 +40,7 @@ internal sealed class RealtimeAudioMix
         var strips = sequence.AudioTracks;
         // Spectral denoise and integrated EBU normalization keep the exact
         // FFmpeg reference rather than silently substituting unrelated DSP.
-        if (master.LoudnessNormalizeEnabled || strips is null ||
+        if (AudioRoutingGraph.Active(sequence) || master.LoudnessNormalizeEnabled || strips is null ||
             Vst3AudioPreparation.HasEffects(sequence))
             return null;
 

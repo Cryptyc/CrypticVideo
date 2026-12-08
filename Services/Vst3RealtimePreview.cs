@@ -34,7 +34,7 @@ internal static class Vst3RealtimePreview
 
     public static bool CanStream(RenderSequence sequence)
     {
-        if (!Vst3AudioPreparation.HasEffects(sequence)) return false;
+        if (AudioRoutingGraph.Active(sequence) || !Vst3AudioPreparation.HasEffects(sequence)) return false;
         var budget = 24;
         return Eligible(sequence, 0, ref budget) &&
             AudioGraphAdmission.Estimate(sequence, null, streamPlugins: true, reference: true) <= 96;
@@ -116,6 +116,7 @@ internal static class Vst3RealtimePreview
 
     internal static bool CanStageReference(RenderSequence sequence)
     {
+        if (AudioRoutingGraph.Active(sequence)) return false;
         var clips = TimelinePreviewGraph.ForAudio(sequence).Clips;
         return clips.All(c => c.TrackIndex >= 0) &&
             clips.Select(c => c.TrackIndex).Distinct().Count() <= 8;

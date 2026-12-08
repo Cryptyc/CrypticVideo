@@ -49,7 +49,11 @@ internal static class AudioMixerFilterBuilder
         "aresample=48000,apad=pad_len=1200," + filter +
         ",atrim=start_sample=1200,asetpts=PTS-STARTPTS";
 
-    public static string TrackFilters(AudioTrackSettings strip, double sequenceOffset = 0)
+    public static string TrackFilters(AudioTrackSettings strip, double sequenceOffset = 0) =>
+        string.Join(",", new[] { TrackInserts(strip), TrackFader(strip, sequenceOffset) }
+            .Where(f => f != "anull").DefaultIfEmpty("anull"));
+
+    internal static string TrackInserts(AudioTrackSettings strip)
     {
         var filters = new List<string>();
         if (strip.NoiseReductionEnabled)
@@ -64,6 +68,12 @@ internal static class AudioMixerFilterBuilder
             filters.Add($"acompressor=threshold={Linear(strip.CompressorThresholdDb)}:" +
                 $"ratio={N(strip.CompressorRatio)}:attack=20:release=250:makeup=1");
 
+        return filters.Count == 0 ? "anull" : string.Join(",", filters);
+    }
+
+    internal static string TrackFader(AudioTrackSettings strip, double sequenceOffset = 0)
+    {
+        var filters = new List<string>();
         if (strip.GainAutomation is { Count: > 0 } gain)
             filters.Add("volume=pow(10\\,(" + Envelope(gain, sequenceOffset) + ")/20):eval=frame");
         else if (strip.GainDb != 0)

@@ -305,6 +305,71 @@ public enum VideoTransitionKind
 /// </summary>
 public sealed record AudioAutomationPoint(double Time, double Value);
 
+// Fixed destination slots are stable across track insertion, reorder and rename.
+public enum MixerDestination { Master, Dialogue, Music, Effects, Auxiliary }
+public enum MixerChannelMapping { Stereo, MonoSum, LeftMono, RightMono, Swap }
+
+public sealed record TrackAudioRouting(
+    MixerDestination Output = MixerDestination.Master,
+    MixerDestination Send = MixerDestination.Auxiliary,
+    bool SendEnabled = false,
+    double SendGainDb = -12,
+    bool PreFader = false,
+    MixerChannelMapping ChannelMapping = MixerChannelMapping.Stereo,
+    string DetectorTrackId = "")
+{
+    public static bool Valid(TrackAudioRouting? route) => route is null ||
+        (Enum.IsDefined(route.Output) && Enum.IsDefined(route.Send) &&
+         route.Send != MixerDestination.Master && Enum.IsDefined(route.ChannelMapping) &&
+         double.IsFinite(route.SendGainDb) && route.SendGainDb is >= -60 and <= 12 &&
+         route.DetectorTrackId is { Length: <= 128 });
+}
+
+public sealed record MixerBusSettings(
+    double GainDb = 0, bool Mute = false,
+    double EqLowDb = 0, double EqMidDb = 0, double EqHighDb = 0,
+    bool CompressorEnabled = false, double ThresholdDb = -18, double Ratio = 3)
+{
+    public static bool Valid(MixerBusSettings? bus) => bus is null ||
+        (double.IsFinite(bus.GainDb) && bus.GainDb is >= -60 and <= 12 &&
+         double.IsFinite(bus.EqLowDb) && bus.EqLowDb is >= -15 and <= 15 &&
+         double.IsFinite(bus.EqMidDb) && bus.EqMidDb is >= -15 and <= 15 &&
+         double.IsFinite(bus.EqHighDb) && bus.EqHighDb is >= -15 and <= 15 &&
+         double.IsFinite(bus.ThresholdDb) && bus.ThresholdDb is >= -48 and <= 0 &&
+         double.IsFinite(bus.Ratio) && bus.Ratio is >= 1 and <= 10);
+}
+
+// Value-only records: snapshots, undo and serialization need no mutable
+// routing collections or separate track-index bookkeeping.
+public sealed record MixerBusBank(
+    MixerBusSettings? Dialogue = null, MixerBusSettings? Music = null,
+    MixerBusSettings? Effects = null, MixerBusSettings? Auxiliary = null)
+{
+    public MixerBusSettings Get(MixerDestination destination) =>
+        (destination switch
+        {
+            MixerDestination.Dialogue => Dialogue,
+            MixerDestination.Music => Music,
+            MixerDestination.Effects => Effects,
+            MixerDestination.Auxiliary => Auxiliary,
+            _ => null
+        }) ?? new();
+
+    public MixerBusBank Set(MixerDestination destination, MixerBusSettings settings) =>
+        destination switch
+        {
+            MixerDestination.Dialogue => this with { Dialogue = settings },
+            MixerDestination.Music => this with { Music = settings },
+            MixerDestination.Effects => this with { Effects = settings },
+            MixerDestination.Auxiliary => this with { Auxiliary = settings },
+            _ => throw new ArgumentOutOfRangeException(nameof(destination))
+        };
+
+    public static bool Valid(MixerBusBank? bank) => bank is null ||
+        (MixerBusSettings.Valid(bank.Dialogue) && MixerBusSettings.Valid(bank.Music) &&
+         MixerBusSettings.Valid(bank.Effects) && MixerBusSettings.Valid(bank.Auxiliary));
+}
+
 /// <summary>Immutable, non-destructive channel strip for a timeline track.</summary>
 public sealed record AudioTrackSettings(
     bool Mute = false,
@@ -328,7 +393,8 @@ public sealed record AudioTrackSettings(
     double DuckRatio = 6,
     double DuckAttackMs = 80,
     double DuckReleaseMs = 450,
-    IReadOnlyList<Vst3EffectInstance>? Vst3Effects = null);
+    IReadOnlyList<Vst3EffectInstance>? Vst3Effects = null,
+    TrackAudioRouting? Routing = null);
 
 /// <summary>Master bus: the same loudness target is used for preview/export.</summary>
 public sealed record MasterAudioSettings(
@@ -338,7 +404,8 @@ public sealed record MasterAudioSettings(
     bool LoudnessNormalizeEnabled = false,
     double TargetLufs = -16,
     double TruePeakDb = -1.5,
-    IReadOnlyList<Vst3EffectInstance>? Vst3Effects = null);
+    IReadOnlyList<Vst3EffectInstance>? Vst3Effects = null,
+    MixerBusBank? Buses = null);
 
 public enum AudioTransitionKind
 {

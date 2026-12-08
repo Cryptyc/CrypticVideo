@@ -207,6 +207,7 @@ internal static partial class ProjectFileService
             DuckRatio = Clamp(strip.DuckRatio, 1, 20, d.DuckRatio),
             DuckAttackMs = Clamp(strip.DuckAttackMs, 1, 1000, d.DuckAttackMs),
             DuckReleaseMs = Clamp(strip.DuckReleaseMs, 20, 3000, d.DuckReleaseMs),
+            Routing = TrackAudioRouting.Valid(strip.Routing) ? strip.Routing : null,
             Vst3Effects = Vst3EffectRules.Repair(strip.Vst3Effects)
         };
         return ValidAudioStrip(repaired) ? repaired : d;
@@ -222,6 +223,7 @@ internal static partial class ProjectFileService
             LimiterCeilingDb = Clamp(master.LimiterCeilingDb, -12, 0, d.LimiterCeilingDb),
             TargetLufs = Clamp(master.TargetLufs, -30, -8, d.TargetLufs),
             TruePeakDb = Clamp(master.TruePeakDb, -9, -.1, d.TruePeakDb),
+            Buses = MixerBusBank.Valid(master.Buses) ? master.Buses : null,
             Vst3Effects = Vst3EffectRules.Repair(master.Vst3Effects)
         };
         return ValidMasterBus(repaired) ? repaired : d;

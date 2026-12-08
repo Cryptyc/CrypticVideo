@@ -184,8 +184,22 @@ internal static class Vst3AudioPreparation
             // and therefore still reacts to the prepared track's samples.
             var dry = Temp("track-dry");
             var wet = Temp("track-wet");
+            // A routed strip must leave fader, pan and sends for the parent
+            // graph. Bake channel mapping and inserts before the native VST.
+            var routing = AudioRoutingGraph.ActiveHere(source);
+            var originalStrip = strips[track];
+            var stageStrip = originalStrip with
+            {
+                Mute = false, Solo = false, DuckingEnabled = false,
+                Routing = routing ? new TrackAudioRouting(ChannelMapping:
+                    originalStrip.Routing?.ChannelMapping ?? MixerChannelMapping.Stereo) : null
+            };
+            if (routing) stageStrip = stageStrip with
+            {
+                GainDb = 0, Pan = 0, GainAutomation = null, PanAutomation = null
+            };
             var busStrips = strips.Select((strip, index) =>
-                index == track ? strip : new AudioTrackSettings()).ToArray();
+                index == track ? stageStrip : new AudioTrackSettings()).ToArray();
             var bus = Isolate(source, live,
                 source.DurationSeconds, busStrips);
             await MixToWavAsync(bus, dry, token);
@@ -193,7 +207,16 @@ internal static class Vst3AudioPreparation
                 workspace, automationOrigin: 0, source.DurationSeconds, token);
             Vst3HostClient.SafeDelete(dry);
             // A baked bus has already applied its own built-in strip controls.
-            strips[track] = NeutralStrip(strips[track]);
+            strips[track] = routing
+                ? NeutralStrip(originalStrip) with
+                {
+                    GainDb = originalStrip.GainDb, Pan = originalStrip.Pan,
+                    GainAutomation = originalStrip.GainAutomation,
+                    PanAutomation = originalStrip.PanAutomation,
+                    Routing = originalStrip.Routing is { } route
+                        ? route with { ChannelMapping = MixerChannelMapping.Stereo } : null
+                }
+                : NeutralStrip(originalStrip);
             var hidden = source.Clips.Where(c => c.TrackIndex == track).Select(c =>
                 c.IsAudio && c.HasAudio
                     ? null

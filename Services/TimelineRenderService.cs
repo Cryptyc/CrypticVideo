@@ -759,6 +759,8 @@ internal static class TimelineRenderService
             }
 
             var buses = new List<string>();
+            var routed = AudioRoutingGraph.ActiveHere(sequence);
+            var rawTracks = new Dictionary<int, string>();
             foreach (var group in audio.Select((item, n) => (item.clip.TrackIndex, n))
                          .GroupBy(item => item.TrackIndex).OrderBy(group => group.Key))
             {
@@ -769,12 +771,25 @@ internal static class TimelineRenderService
                     output.Append($"[audio{member.n}]");
                 if (members.Length > 1)
                     output.Append($"amix=inputs={members.Length}:duration=longest:normalize=0,");
-                output.Append(AudioMixerFilterBuilder.TrackFilters(strip,
-                    sequence.AudioAutomationStart));
-                output.Append($"[track{group.Key}];");
-                buses.Add($"[track{group.Key}]");
+                if (routed)
+                {
+                    var raw = $"[routeRaw{group.Key}]";
+                    output.Append("anull" + raw + ";");
+                    rawTracks.Add(group.Key, raw);
+                }
+                else
+                {
+                    output.Append(AudioMixerFilterBuilder.TrackFilters(strip,
+                        sequence.AudioAutomationStart));
+                    output.Append($"[track{group.Key}];");
+                    buses.Add($"[track{group.Key}]");
+                }
             }
 
+            if (routed)
+                buses = AudioRoutingGraph.Append(output, sequence, rawTracks, seconds);
+            else
+            {
             // Duck the first enabled music strip against a different
             // audible audio lane. Track IDs travel with mixer settings
             // during reorders, preserving ducking even when indices change.
@@ -805,6 +820,8 @@ internal static class TimelineRenderService
                     buses[buses.IndexOf($"[track{detector}]")] =
                         $"[track{detector}programme]";
                 }
+            }
+
             }
 
             if (buses.Count == 0)
