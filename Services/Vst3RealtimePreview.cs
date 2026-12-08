@@ -36,7 +36,8 @@ internal static class Vst3RealtimePreview
     {
         if (!Vst3AudioPreparation.HasEffects(sequence)) return false;
         var budget = 24;
-        return Eligible(sequence, 0, ref budget);
+        return Eligible(sequence, 0, ref budget) &&
+            AudioGraphAdmission.Estimate(sequence, null, streamPlugins: true, reference: true) <= 96;
     }
 
     private static bool Eligible(RenderSequence sequence, int depth, ref int budget)

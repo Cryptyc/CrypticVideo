@@ -133,3 +133,7 @@ dry/latent impulses, chains with latency exceeding a block and clip duration,
 seek/trim boundaries, long playback across decoder windows, plug-in crash or
 hang, latency-changing preset, and master limiter/automation parity on Windows.
 
+
+### Additional audio integration checks
+
+Run `dotnet run --project tests/PlaybackEffectsChecks -p:BundleFFmpeg=false -- --audio-stream-integration` with the supported FFmpeg installed. The generated WAV tests cover a 61-second decoder-window crossing, sample-exact stereo impulses, dynamic native delay changes without reopening the session, failure propagation through a downstream filter, and cancellation while a processor is blocked. The separate `--audio-device-smoke` option uses a real Windows WASAPI/WaveOut device and checks the presentation clock through natural completion. It plays a short generated audio impulse. Run the ordinary regression suite as well; unplug/reconnect, third-party VST3 and stress testing remain manual.

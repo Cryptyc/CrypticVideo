@@ -53,6 +53,30 @@ Check("audio graph admission bounds overlapping work and releases cancellation",
     Expect(budget.Snapshot.Graphs == 0 && budget.Snapshot.Cost == 0, "resource lease leaked");
 });
 
+Check("managed output limiter prefetches and flushes short graph without moving sample positions", () =>
+{
+    var clip = new RenderClip("audio", "fixture.wav", 3, 0, 1, 0,
+        new ClipEffects(), true, true, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0);
+    var seq = new RenderSequence(new[] { clip }, 1, SequenceSettings.Default,
+        Enumerable.Range(0, 5).Select(_ => new AudioTrackSettings()).ToArray(),
+        new MasterAudioSettings(LimiterEnabled: true, LimiterCeilingDb: -6));
+    var mix = RealtimeAudioMix.TryCreate(seq)!;
+    var pcm = new NAudio.Wave.BufferedWaveProvider(NAudio.Wave.WaveFormat.CreateIeeeFloatWaveFormat(48000, 2))
+        { ReadFully = false };
+    var input = new byte[160 * 8];
+    System.Buffers.Binary.BinaryPrimitives.WriteSingleLittleEndian(input.AsSpan(79 * 8, 4), 2f);
+    pcm.AddSamples(input, 0, input.Length);
+    var provider = new RealtimeAudioOutputProvider(new[] { pcm }, mix, 0, 160 / 48000d);
+    var result = new byte[200 * 4];
+    provider.Read(result, 0, 17 * 4);
+    provider.Read(result, 17 * 4, 183 * 4);
+    Expect(Math.Abs(BitConverter.ToInt16(result, 79 * 4) - 16423) <= 2,
+        "lookahead moved or truncated the impulse");
+    Expect(result.Skip(160 * 4).All(b => b == 0) && provider.UnderrunFrames == 0 &&
+        pcm.BufferedBytes == 0, "limiter tail read beyond available samples");
+});
+
 Check("managed lookahead limiter preserves sample order, peak ceiling and tail", () =>
 {
     var limiter = new RealtimeAudioDsp.LookaheadLimiter();
@@ -3438,6 +3462,23 @@ if (args.Length > 0 && args[0] == "--vst3-stream-smoke")
     catch (Exception ex)
     {
         Console.Error.WriteLine("FAIL VST3 streaming graph: " + ex);
+        Environment.ExitCode = 1;
+    }
+}
+
+if (args.Length > 0 && args[0] is "--audio-stream-integration" or "--audio-device-smoke")
+{
+    try
+    {
+        if (args[0] == "--audio-device-smoke")
+            await CrypticVideo.Tests.AudioStreamingIntegration.RunDeviceAsync();
+        else
+            await CrypticVideo.Tests.AudioStreamingIntegration.RunAsync();
+        Console.WriteLine("PASS persistent audio integration: " + args[0]);
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine("FAIL persistent audio integration: " + ex);
         Environment.ExitCode = 1;
     }
 }
