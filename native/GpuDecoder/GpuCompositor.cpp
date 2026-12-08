@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -81,6 +82,8 @@ static_assert(sizeof(LayerConstants) == 58592,
 constexpr char kShader[] = R"HLSL(
 Texture2D BaseImage  : register(t0);
 Texture2D LayerImage : register(t1);
+Texture2D<float2> MaskImage : register(t2);
+Buffer<float4> MaskBank : register(t3);
 SamplerState LinearSampler : register(s0);
 cbuffer Params : register(b0) {
     float4 Transform;       // pan X/Y, zoom, radians
@@ -95,7 +98,6 @@ cbuffer Params : register(b0) {
     float4 Operation;       // 0 media / 1 adjustment, polygon count
     float4 Polygon[8];     // 16 vertices (x,y pairs)
     float4 Effects[4];     // kind, animated amount, optional parameter 1 and 2
-    float4 MaskBank[3640]; // 4 headers, 4 bounds, 4 x 128 (xy, feather, reserved)
 };
 struct VSOut { float4 position : SV_POSITION; float2 uv : TEXCOORD0; };
 VSOut VSMain(uint vertex : SV_VertexID) {
@@ -420,6 +422,14 @@ float3 MonitorSignal(float3 rgb,float2 pixel) {
     }
     return rgb;
 }
+// Rasterize clip-local coverage independently of source pixels, colour
+// effects, affine transforms and the accumulated composite.
+float2 PSMask(VSOut i) : SV_TARGET {
+    float2 uv=i.uv;
+    // Match the old integer-pixel mask convention.
+    uv=(i.position.xy-.5)/MaskControl.zw;
+    return float2(MaskGroup(uv,0),MaskGroup(uv,1));
+}
 float4 PSMain(VSOut i) : SV_TARGET {
     float2 uv=i.uv;
     float4 base=BaseImage.Sample(LinearSampler,uv);
@@ -459,18 +469,18 @@ float4 PSMain(VSOut i) : SV_TARGET {
     // Effect masks select filtered colour independently of clip visibility.
     // Do not change original media alpha when mixing colour.
     float2 maskUV=(adjust?uv:sourceUV)-.5*texel;
-    rgb=lerp(unfiltered.rgb,rgb,MaskGroup(maskUV,1));
-    float weight=saturate(Grade.x)*MaskGroup(maskUV,0)
+    float2 coverage;
+    if(Operation.w>.5)
+        coverage=MaskImage.Sample(LinearSampler,adjust?uv:sourceUV);
+    else
+        coverage=float2(MaskGroup(maskUV,0),MaskGroup(maskUV,1));
+    rgb=lerp(unfiltered.rgb,rgb,coverage.y);
+    float weight=saturate(Grade.x)*coverage.x
         *TransitionCoverage(uv);
     if(adjust)
         return float4(MonitorSignal(lerp(base.rgb,rgb,weight),i.position.xy),base.a);
 
-    bool hasEffectsMask=false;
-    [loop] for(int maskIndex=0;maskIndex<4;maskIndex++) {
-        if(maskIndex>=(int)Operation.z) break;
-        if((int)MaskBank[maskIndex].z==1) hasEffectsMask=true;
-    }
-    weight*=hasEffectsMask?unfiltered.a:image.a; // preserve source alpha under effects masks
+    weight*=MaskControl.y>.5?unfiltered.a:image.a; // preserve source alpha under effects masks
     float3 mixed=Blend(base.rgb,rgb,(int)Grade2.y);
     float resultAlpha=weight+base.a*(1-weight);
     float3 combined=(mixed*weight+base.rgb*base.a*(1-weight))/
@@ -716,6 +726,14 @@ struct RenderTexture {
     ComPtr<ID3D11RenderTargetView> target;
     ComPtr<ID3D11ShaderResourceView> view;
 };
+// Keep a bounded, device-local LRU of combined coverage textures. The
+// full bank is retained only as a CPU equality key, not a per-draw upload.
+struct MaskCacheEntry {
+    RenderTexture raster;
+    std::array<Float4,3640> key{};
+    int count{};
+    uint64_t lastUse{};
+};
 struct FinalTexture : RenderTexture {
     ComPtr<IDXGIKeyedMutex> mutex;
     HANDLE handle{}; // borrowed DXGI shared handle
@@ -726,7 +744,13 @@ class Compositor {
     ComPtr<ID3D11Device> _device;
     ComPtr<ID3D11DeviceContext> _context;
     ComPtr<ID3D11VertexShader> _vs;
-    ComPtr<ID3D11PixelShader> _ps;
+    ComPtr<ID3D11PixelShader> _ps, _maskPs;
+    ComPtr<ID3D11Buffer> _maskGeometry;
+    ComPtr<ID3D11ShaderResourceView> _maskGeometryView;
+    std::array<MaskCacheEntry,4> _maskCache;
+    uint64_t _maskClock{};
+    static constexpr uint64_t kMaskCacheBytes=64ull*1024*1024;
+    static constexpr UINT kHeaderBytes=22*sizeof(Float4);
     ComPtr<ID3D11SamplerState> _sampler;
     ComPtr<ID3D11Buffer> _constants;
     ComPtr<ID3D11Query> _fence;
@@ -964,6 +988,13 @@ class Compositor {
 
     void EvictIdleTextures(const std::array<bool,kMaxStages>& active,int count) {
         const bool pressure=MemoryPressured();
+        for(auto& entry:_maskCache) {
+            if(entry.raster.texture && (pressure || count==0 || _maskClock-entry.lastUse>120)) {
+                entry.raster=RenderTexture{};
+                entry.count=0;
+                ++_textureEvictions;
+            }
+        }
         if(pressure) gDecoderPool.Trim(false);
         if(pressure || std::chrono::steady_clock::now()-_lastCapture>=
             std::chrono::seconds(10)) DropStaging();
@@ -988,13 +1019,14 @@ class Compositor {
         }
     }
 
-    void InitTarget(RenderTexture& target, bool shared) {
+    void InitTarget(RenderTexture& target, bool shared,
+        DXGI_FORMAT format=DXGI_FORMAT_B8G8R8A8_UNORM) {
         D3D11_TEXTURE2D_DESC td{};
         td.Width = static_cast<UINT>(_width);
         td.Height = static_cast<UINT>(_height);
         td.ArraySize = 1;
         td.MipLevels = 1;
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.Format = format;
         td.SampleDesc.Count = 1;
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         td.Usage = D3D11_USAGE_DEFAULT;
@@ -1036,9 +1068,87 @@ class Compositor {
             }
         }
     }
+    void UploadMaskGeometry(const LayerConstants& params,int count) {
+        // WRITE_DISCARD avoids synchronizing with an earlier draw. Only
+        // headers and referenced vertices are written; unused slots are
+        // never read. All seven sample headers are explicitly initialized.
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        Check(_context->Map(_maskGeometry.Get(),0,D3D11_MAP_WRITE_DISCARD,0,&mapped),
+            "Cannot upload GPU mask geometry");
+        auto* dest=static_cast<Float4*>(mapped.pData);
+        for(int sample=0;sample<7;++sample) {
+            const int offset=sample*520;
+            std::memcpy(dest+offset,params.maskBank+offset,8*sizeof(Float4));
+            for(int mask=0;mask<count;++mask) {
+                const auto& h=params.maskBank[offset+mask];
+                if(h.x<=0)continue;
+                const int n=h.x==3?std::clamp(static_cast<int>(std::abs(h.w)),3,128):1;
+                const int first=offset+8+mask*128;
+                std::memcpy(dest+first,params.maskBank+first,n*sizeof(Float4));
+            }
+        }
+        _context->Unmap(_maskGeometry.Get(),0);
+    }
+
+    ID3D11ShaderResourceView* PrepareMask(const LayerConstants& params,
+        std::array<Float4,22>& header,int count) {
+        if(count==0)return nullptr;
+        const uint64_t bytes=static_cast<uint64_t>(_width)*_height*4;
+        if(!_maskPs || MemoryPressured() || bytes>kMaskCacheBytes) {
+            UploadMaskGeometry(params,count);
+            return nullptr;
+        }
+        const size_t capacity=static_cast<size_t>(std::min<uint64_t>(
+            _maskCache.size(),kMaskCacheBytes/bytes));
+        MaskCacheEntry* victim=nullptr;
+        for(size_t i=0;i<capacity;++i) {
+            auto& entry=_maskCache[i];
+            if(entry.raster.texture && entry.count==count &&
+                std::memcmp(entry.key.data(),params.maskBank,sizeof(params.maskBank))==0) {
+                entry.lastUse=_maskClock;
+                return entry.raster.view.Get();
+            }
+            if(!victim || !entry.raster.texture ||
+                (victim->raster.texture && entry.lastUse<victim->lastUse))victim=&entry;
+        }
+        if(!victim) {
+            UploadMaskGeometry(params,count);
+            return nullptr;
+        }
+        if(!victim->raster.texture) {
+            if(_metrics.budgetBytes && _metrics.usageBytes+bytes>
+                static_cast<uint64_t>(_metrics.budgetBytes*.90)) {
+                UploadMaskGeometry(params,count);
+                return nullptr;
+            }
+            try {
+                InitTarget(victim->raster,false,DXGI_FORMAT_R16G16_UNORM);
+            } catch(...) {
+                victim->raster=RenderTexture{};
+                Check(_device->GetDeviceRemovedReason(),"GPU mask raster device removed");
+                UploadMaskGeometry(params,count);
+                return nullptr;
+            }
+        }
+        UploadMaskGeometry(params,count);
+        _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
+        _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
+        _context->PSSetShaderResources(3,1,_maskGeometryView.GetAddressOf());
+        _context->OMSetRenderTargets(1,victim->raster.target.GetAddressOf(),nullptr);
+        _context->PSSetShader(_maskPs.Get(),nullptr,0);
+        _context->Draw(3,0);
+        ID3D11ShaderResourceView* noGeometry=nullptr;
+        _context->PSSetShaderResources(3,1,&noGeometry);
+        ID3D11RenderTargetView* noTarget=nullptr;
+        _context->OMSetRenderTargets(1,&noTarget,nullptr);
+        std::memcpy(victim->key.data(),params.maskBank,sizeof(params.maskBank));
+        victim->count=count;
+        victim->lastUse=_maskClock;
+        return victim->raster.view.Get();
+    }
+
     void Draw(const Source& source,const LayerConstants& params,
         const RenderTexture& below,const RenderTexture& output) {
-        _context->OMSetRenderTargets(1,output.target.GetAddressOf(),nullptr);
         D3D11_VIEWPORT viewport{};
         viewport.Width=static_cast<float>(_width);
         viewport.Height=static_cast<float>(_height);
@@ -1047,16 +1157,29 @@ class Compositor {
         _context->RSSetViewports(1,&viewport);
         _context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         _context->VSSetShader(_vs.Get(),nullptr,0);
+        std::array<Float4,22> header{};
+        std::memcpy(header.data(),&params,kHeaderBytes);
+        const int count=std::clamp(static_cast<int>(params.operation.z),0,4);
+        // MaskControl.y is an internal effects-alpha flag; zw are raster size.
+        header[5].y=0;
+        header[5].z=static_cast<float>(_width);
+        header[5].w=static_cast<float>(_height);
+        for(int mask=0;mask<count;++mask)
+            if(static_cast<int>(params.maskBank[mask].z)==1)header[5].y=1;
+        auto* coverage=PrepareMask(params,header,count);
+        header[9].w=coverage?1.0f:0.0f;
+        _context->OMSetRenderTargets(1,output.target.GetAddressOf(),nullptr);
         _context->PSSetShader(_ps.Get(),nullptr,0);
-        _context->UpdateSubresource(_constants.Get(),0,nullptr,&params,0,0);
+        _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
         _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
         _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
         ID3D11ShaderResourceView* resources[]={
-            below.view.Get(),source.view.Get()};
-        _context->PSSetShaderResources(0,2,resources);
+            below.view.Get(),source.view.Get(),coverage,
+            count && !coverage?_maskGeometryView.Get():nullptr};
+        _context->PSSetShaderResources(0,4,resources);
         _context->Draw(3,0);
-        ID3D11ShaderResourceView* nulls[]={nullptr,nullptr};
-        _context->PSSetShaderResources(0,2,nulls);
+        ID3D11ShaderResourceView* nulls[]={nullptr,nullptr,nullptr,nullptr};
+        _context->PSSetShaderResources(0,4,nulls);
         ID3D11RenderTargetView* nullTarget=nullptr;
         _context->OMSetRenderTargets(1,&nullTarget,nullptr);
     }
@@ -1137,11 +1260,34 @@ public:
             pixelBytecode->GetBufferSize(),nullptr,&_ps),
             "Cannot create HLSL composite shader");
         D3D11_BUFFER_DESC cb{};
-        cb.ByteWidth=sizeof(LayerConstants);
+        cb.ByteWidth=kHeaderBytes;
         cb.Usage=D3D11_USAGE_DEFAULT;
         cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
         Check(_device->CreateBuffer(&cb,nullptr,&_constants),
             "Cannot allocate GPU shader constants");
+        // Geometry is a typed SRV rather than a 58 KiB constant buffer.
+        // Keep the managed wire ABI unchanged.
+        static_assert(offsetof(LayerConstants,maskBank)==kHeaderBytes,"Mask header ABI mismatch");
+        D3D11_BUFFER_DESC geometry{};
+        geometry.ByteWidth=sizeof(Float4)*3640;
+        geometry.Usage=D3D11_USAGE_DYNAMIC;
+        geometry.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        geometry.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
+        Check(_device->CreateBuffer(&geometry,nullptr,&_maskGeometry),"Cannot allocate mask geometry buffer");
+        D3D11_SHADER_RESOURCE_VIEW_DESC geometryView{};
+        geometryView.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+        geometryView.ViewDimension=D3D11_SRV_DIMENSION_BUFFER;
+        geometryView.Buffer.FirstElement=0;
+        geometryView.Buffer.NumElements=3640;
+        Check(_device->CreateShaderResourceView(_maskGeometry.Get(),&geometryView,&_maskGeometryView),
+            "Cannot create mask geometry SRV");
+        UINT support=0;
+        if(SUCCEEDED(_device->CheckFormatSupport(DXGI_FORMAT_R16G16_UNORM,&support)) &&
+            (support&D3D11_FORMAT_SUPPORT_RENDER_TARGET) && (support&D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)) {
+            static const auto maskBytecode=compile("PSMask","ps_4_0");
+            Check(_device->CreatePixelShader(maskBytecode->GetBufferPointer(),
+                maskBytecode->GetBufferSize(),nullptr,&_maskPs),"Cannot create mask raster shader");
+        }
         D3D11_SAMPLER_DESC sampler{};
         sampler.Filter=D3D11_FILTER_MIN_MAG_MIP_LINEAR;
         sampler.AddressU=sampler.AddressV=sampler.AddressW=
@@ -1405,6 +1551,7 @@ public:
             // Allocate only needed scratch targets before GPU timestamps.
             for(int i=0;i<std::min(count,2);++i)
                 if(!_pingpong[i].texture) InitTarget(_pingpong[i],false);
+            ++_maskClock;
             BeginTiming();
             timing=true;
             submitted=true;
