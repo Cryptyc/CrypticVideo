@@ -20,18 +20,36 @@ internal static class TemporalVideoHistory
                 _ => 0
             });
 
-    internal static int Frames(RenderSequence sequence)
+    private static bool Visible(RenderSequence sequence, RenderClip clip) =>
+        !clip.IsAudio && (sequence.Tracks is not { } tracks ||
+            clip.TrackIndex < 0 || clip.TrackIndex >= tracks.Count ||
+            tracks[clip.TrackIndex].Visible);
+
+    internal static bool HasEffects(RenderSequence sequence) =>
+        sequence.Clips.Any(c => Visible(sequence, c) &&
+            Frames(c.SoftwareEffectStack ?? c.Effects.EffectStack) > 0);
+
+    internal static int Frames(RenderSequence sequence, double start, double duration)
     {
         var longest = 0;
         long adjustments = 0;
-        foreach (var clip in sequence.Clips)
+        // Visit latest-ending branches first. Once a branch is wholly
+        // earlier than the required interval, no earlier branch can affect
+        // this window. This avoids decoding unrelated historical edits.
+        var candidates = sequence.Clips.Where(c => Visible(sequence, c) &&
+                c.Start < start + duration)
+            .Select(c => (Clip: c,
+                History: Frames(c.SoftwareEffectStack ?? c.Effects.EffectStack)))
+            .Where(c => c.History > 0)
+            .OrderByDescending(c => c.Clip.Start + c.Clip.Duration);
+        foreach (var item in candidates)
         {
-            if (clip.IsAudio || sequence.Tracks is { } tracks &&
-                clip.TrackIndex >= 0 && clip.TrackIndex < tracks.Count &&
-                !tracks[clip.TrackIndex].Visible) continue;
-            var frames = Frames(clip.SoftwareEffectStack ?? clip.Effects.EffectStack);
-            if (clip.IsAdjustmentLayer) adjustments += frames;
-            else longest = Math.Max(longest, frames);
+            var clip = item.Clip;
+            if (clip.Start + clip.Duration <=
+                start - (longest + adjustments) / sequence.FramesPerSecond)
+                break;
+            if (clip.IsAdjustmentLayer) adjustments += item.History;
+            else longest = Math.Max(longest, item.History);
         }
         return (int)Math.Min(int.MaxValue, longest + adjustments);
     }
