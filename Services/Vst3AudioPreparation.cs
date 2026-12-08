@@ -243,6 +243,9 @@ internal static class Vst3AudioPreparation
     private static async Task MixToWavAsync(RenderSequence slice,
         string output, CancellationToken token)
     {
+        using var admission = await GlobalResourceManager.Shared.AcquireAsync(
+            GlobalResourceManager.Priority.Visible, 1, 1, token, "VST3 audio stem preparation");
+        token = admission.Token;
         var script = Path.Combine(Path.GetTempPath(),
             "crypticvideo-vst3-graph-" + Guid.NewGuid().ToString("N") + ".txt");
         Process? process = null;
@@ -276,8 +279,7 @@ internal static class Vst3AudioPreparation
         {
             if (process is not null)
             {
-                FfmpegMediaService.Kill(process);
-                try { await process.WaitForExitAsync(CancellationToken.None); }
+                try { await ChildProcess.StopAndWaitAsync(process); }
                 finally { process.Dispose(); }
             }
             Vst3HostClient.SafeDelete(script);

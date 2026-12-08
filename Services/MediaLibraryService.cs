@@ -161,6 +161,9 @@ internal static class MediaLibraryService
         IReadOnlyList<MediaAsset> assets, IProgress<MediaLibraryProgress>? progress,
         CancellationToken token) => Task.Run(async () =>
     {
+        using var admission = await GlobalResourceManager.Shared.AcquireAsync(
+            GlobalResourceManager.Priority.Normal, 1, 1, token, "Duplicate media scan");
+        token = admission.Token;
         var candidates = new List<MediaAsset>();
         foreach (var asset in assets)
         {
@@ -237,8 +240,11 @@ internal static class MediaLibraryService
                 group => group.ToArray(), StringComparer.OrdinalIgnoreCase);
         // Do not recursively enumerate folders on the Avalonia UI thread.
         // Slow network drives and large footage trees must remain cancellable.
-        var paths = await Task.Run(() =>
+        var paths = await Task.Run(async () =>
         {
+            using var admission = await GlobalResourceManager.Shared.AcquireAsync(
+                GlobalResourceManager.Priority.Normal, 1, 1, token, "Find missing media");
+            var scanToken = admission.Token;
             var found = new Dictionary<string, List<string>>(
                 StringComparer.OrdinalIgnoreCase);
             var pending = new Stack<string>();
@@ -246,7 +252,7 @@ internal static class MediaLibraryService
             var enumerated = 0;
             while (pending.Count > 0)
             {
-                token.ThrowIfCancellationRequested();
+                scanToken.ThrowIfCancellationRequested();
                 var dir = pending.Pop();
                 try
                 {
@@ -364,6 +370,9 @@ internal static class MediaLibraryService
         // compare. An unknown or transcoded recording is never assumed equal.
         if (original.ContentSha256.Length != 64 || original.FingerprintSize != stamp.Size ||
             (!original.IsMissing && !FingerprintCurrent(original))) return;
+        using var admission = await GlobalResourceManager.Shared.AcquireAsync(
+            GlobalResourceManager.Priority.Normal, 1, 1, token, "Verify relink recording");
+        token = admission.Token;
         await using var stream = new FileStream(candidate.FilePath, FileMode.Open, FileAccess.Read,
             FileShare.Read, 128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
         var hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, token)).ToLowerInvariant();

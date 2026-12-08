@@ -45,6 +45,9 @@ internal static class ReviewPackageService
             "." + Guid.NewGuid().ToString("N") + ".review-tmp");
         try
         {
+            using var admission = await GlobalResourceManager.Shared.AcquireAsync(
+                GlobalResourceManager.Priority.Normal, 1, 2, token, "Review package archive");
+            token = admission.Token;
             await using (var output = new FileStream(temporary, FileMode.CreateNew,
                 FileAccess.Write, FileShare.None, 81920, useAsync: true))
             using (var zip = new ZipArchive(output, ZipArchiveMode.Create,

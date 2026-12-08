@@ -85,6 +85,49 @@ public partial class MainWindow
 
         root.Children.Add(new TextBlock
         {
+            Text = "GLOBAL RESOURCE JOBS", FontSize = 13,
+            FontWeight = FontWeight.SemiBold, Foreground = EditorTheme.Text
+        });
+        var resourceSummary = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        root.Children.Add(resourceSummary);
+        var jobList = new ListBox { Height = 125 };
+        root.Children.Add(jobList);
+        var stopJob = new Button { Content = "Cancel selected job", IsEnabled = false };
+        root.Children.Add(stopJob);
+        var listedJobs = Array.Empty<GlobalResourceManager.Job>();
+        void RefreshResourceJobs()
+        {
+            var selected = jobList.SelectedIndex >= 0 && jobList.SelectedIndex < listedJobs.Length
+                ? listedJobs[jobList.SelectedIndex].Id : -1;
+            var snapshot = GlobalResourceManager.Shared.GetSnapshot();
+            resourceSummary.Text = $"CPU units {snapshot.CpuInUse}/{snapshot.CpuLimit} · " +
+                $"disk units {snapshot.DiskInUse}/{snapshot.DiskLimit} · " +
+                $"{snapshot.Active} active · {snapshot.Waiting} queued (weighted admission, not OS utilisation)";
+            listedJobs = GlobalResourceManager.Shared.GetJobs().ToArray();
+            jobList.ItemsSource = listedJobs.Select(j =>
+                $"{(j.Cancelling ? "Cancelling" : j.Active ? "Running" : "Queued")} · " +
+                $"{j.Priority} · {j.Name} · {j.Seconds:0}s").ToArray();
+            jobList.SelectedIndex = Array.FindIndex(listedJobs, j => j.Id == selected);
+            stopJob.IsEnabled = jobList.SelectedIndex >= 0 &&
+                !listedJobs[jobList.SelectedIndex].Cancelling;
+        }
+        jobList.SelectionChanged += (_, _) =>
+        {
+            var index = jobList.SelectedIndex;
+            stopJob.IsEnabled = index >= 0 && index < listedJobs.Length &&
+                !listedJobs[index].Cancelling;
+        };
+        stopJob.Click += (_, _) =>
+        {
+            var index = jobList.SelectedIndex;
+            if (index >= 0 && index < listedJobs.Length)
+                GlobalResourceManager.Shared.Cancel(listedJobs[index].Id);
+            RefreshResourceJobs();
+        };
+        RefreshResourceJobs();
+
+        root.Children.Add(new TextBlock
+        {
             Text = "REPRODUCIBLE CURRENT-TIMELINE BENCHMARK",
             FontSize = 13, FontWeight = FontWeight.SemiBold,
             Foreground = EditorTheme.Text
@@ -293,6 +336,7 @@ public partial class MainWindow
         updates.Tick += async (_, _) =>
         {
             if (_rendererDiagnosticsWindow != window) return;
+            RefreshResourceJobs();
             PreviewHostCounters.Request();
             lastSnapshot = RendererProfiler.Capture(lastGpu?.EngineActivity,
                 lastGpu?.DedicatedBytes,
