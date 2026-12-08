@@ -30,8 +30,8 @@ internal static class TimeRemapFilterBuilder
             // Whole-second input seek keeps the decoded timestamp lattice
             // intact across demuxer timebases. Bounded lead and tail give
             // the fps filter its neighbouring source samples.
-            var seek = Math.Max(0, Math.Floor(clip.SourceIn) - 1);
-            return (seek, clip.SourceIn - seek + clip.Duration + 1);
+            var stableSeek = Math.Max(0, Math.Floor(clip.SourceIn) - 1);
+            return (stableSeek, clip.SourceIn - stableSeek + clip.Duration + 1);
         }
         if (clip.IsStillImage || !clip.TimeRemap.Enabled)
             return (clip.SourceIn, clip.Duration);
@@ -52,13 +52,13 @@ internal static class TimeRemapFilterBuilder
         var fpsValue = Math.Max(1, frameRate.Value);
         if (StableClock(clip))
         {
-            var (seek, _) = InputSpan(clip, fpsValue);
+            var (stableSeek, _) = InputSpan(clip, fpsValue);
             var origin = clip.SourceIn - clip.SoftwareEffectTimeOffset;
             // Do not reset to the first decoded frame: that would shift
             // the 24->30 (or VFR->CFR) sampling phase on every window.
             // Round the offset on a common microsecond timebase before fps.
-            return $"trim=start={Precise(Math.Max(0, origin - seek))},settb=AVTB," +
-                $"setpts=PTS+round(({Precise(seek - origin)})/TB)," +
+            return $"trim=start={Precise(Math.Max(0, origin - stableSeek))},settb=AVTB," +
+                $"setpts=PTS+round(({Precise(stableSeek - origin)})/TB)," +
                 $"fps={rate}:start_time={Precise(clip.SoftwareEffectTimeOffset)}," +
                 $"trim=duration={duration},setpts=PTS-STARTPTS,";
         }
@@ -158,8 +158,8 @@ internal static class TimeRemapFilterBuilder
     {
         if (StableClock(clip))
         {
-            var (seek, _) = InputSpan(clip, fps);
-            return $"atrim=start={Precise(clip.SourceIn - seek)}:duration={N(clip.Duration)},asetpts=PTS-STARTPTS,";
+            var (stableSeek, _) = InputSpan(clip, fps);
+            return $"atrim=start={Precise(clip.SourceIn - stableSeek)}:duration={N(clip.Duration)},asetpts=PTS-STARTPTS,";
         }
         if (!clip.TimeRemap.Enabled)
             return $"atrim=duration={N(clip.Duration)},asetpts=PTS-STARTPTS,";
