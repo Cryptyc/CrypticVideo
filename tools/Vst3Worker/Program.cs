@@ -292,12 +292,26 @@ static void StreamChain(IReadOnlyList<Vst3EffectInstance> chain, double origin)
 
         var settings = opened.Select(item => item.Config.Parameters?.ToArray() ??
             Array.Empty<Vst3ParameterSetting>()).ToArray();
-         var prefix = Vst3StreamingProtocol.PrefixLatencies(
+        int[] ReadLatencies() => Vst3StreamingProtocol.PrefixLatencies(
             opened.Select(item => (long)item.Plugin.LatencySamples));
+        var silence = new float[Vst3StreamingProtocol.BlockFrames * 2];
+        var discard = new float[silence.Length];
+        Vst3StreamingProtocol.SettleInitialLatency(ReadLatencies, () =>
+        {
+            // Process only silence, separately in each effect. These
+            // blocks precede the transport and never advance automation
+            // or the editor's sample counter.
+            foreach (var item in opened)
+            {
+                Array.Clear(discard);
+                item.Plugin.Process(silence.AsSpan(), discard.AsSpan(),
+                    Vst3StreamingProtocol.BlockFrames);
+            }
+        });
+        var prefix = ReadLatencies();
         bool Changed()
         {
-            var actual = Vst3StreamingProtocol.PrefixLatencies(
-                opened.Select(item => (long)item.Plugin.LatencySamples));
+            var actual = ReadLatencies();
             if (actual.SequenceEqual(prefix)) return false;
             writer.Write(Vst3StreamingProtocol.LatencyChangedResponse);
             writer.Write(actual[^1]);

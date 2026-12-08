@@ -96,6 +96,22 @@ Check("bounded trim loop repeats PCM without gaps or resetting sample phase", ()
     Expect(LoopPcmProvider.Frames(1.001, 2.002) == 48048, "fractional-frame loop length drift");
 });
 
+Check("VST3 startup latency is negotiated after queued controller changes", () =>
+{
+    var blocks = 0;
+    Vst3StreamingProtocol.SettleInitialLatency(
+        () => new[] { 0, blocks == 0 ? 0 : 1024 },
+        () => blocks++);
+    Expect(blocks == 3, "latency was negotiated before the processor applied its initial state");
+    var rejected = false;
+    try
+    {
+        Vst3StreamingProtocol.SettleInitialLatency(() => new[] { 0, blocks }, () => blocks++);
+    }
+    catch (InvalidOperationException) { rejected = true; }
+    Expect(rejected, "unstable initial latency accepted");
+});
+
 Check("VST3 streaming delay compensation: serial and parallel chains", () =>
 {
     var prefix = Vst3StreamingProtocol.PrefixLatencies(new long[] { 333, 700 });

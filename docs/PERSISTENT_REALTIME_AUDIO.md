@@ -45,7 +45,8 @@ serialized with Stop.
 
 The output never intentionally drops queued samples: incomplete PCM frames
 are accumulated, and underruns stop playback instead of silently shifting
-audio relative to video. All producers are tracked and cancelled together.
+audio relative to video. All producers are tracked and cancelled together. A stalled video queue
+is polled for endpoint/producer faults, with bounded decoder wait times.
 
 ## Validation
 Run on Windows:
@@ -66,6 +67,9 @@ audio graph rather than rebuilding the device when eligible.
 
 ## Persistent VST3 preview and delay compensation
 
+The worker negotiates initial latency only after queued controller changes
+settle on silent preflight blocks; these blocks never enter the timeline.
+An unstable initial latency fails explicitly.
 A versioned binary PCM protocol keeps each isolated worker's effect chain
 loaded across 512-frame processing blocks and FFmpeg window changes.
 Clip effects run after clip processing and before track summing; track effects

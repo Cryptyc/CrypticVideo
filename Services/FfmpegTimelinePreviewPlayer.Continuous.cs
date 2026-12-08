@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using NAudio.Wave;
 using NAudio.CoreAudioApi;
@@ -143,11 +144,27 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         var telemetryWatch = Stopwatch.StartNew();
         var audioStartup = Stopwatch.StartNew();
         var loopSeconds = loop ? LoopPcmProvider.Frames(origin, playbackEnd) / (double)SampleRate : 0;
+
+        void CheckAudioHealth()
+        {
+            if (Volatile.Read(ref workerFailure) is { } failure)
+                throw new InvalidOperationException(failure);
+            if (handoff?.Failure is { } handoffError)
+                throw new InvalidOperationException("Audio graph handoff: " + handoffError);
+            if (audioClock is null) return;
+            _ = audioClock.Seconds;
+            if (audioClock.DeviceUnavailable)
+                throw new InvalidOperationException("Audio preview: output device clock stopped.");
+            if ((handoff?.UnderrunFrames ?? renderAudio.UnderrunFrames) > 0)
+                throw new InvalidOperationException("Audio preview: PCM underrun; playback stopped to preserve sync.");
+        }
+
         try
         {
             while (!playbackToken.IsCancellationRequested)
             {
-              await foreach (var frame in channel.Reader.ReadAllAsync(playbackToken))
+              await foreach (var frame in ReadFramesWithWatchdog(channel.Reader,
+                  CheckAudioHealth, playbackToken, () => clockStarted))
               {
                 try
                 {
@@ -242,14 +259,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         frame.LoopIteration * loopSeconds;
                     double Elapsed()
                     {
-                        var seconds = audioClock?.Seconds ?? fallbackClock.Elapsed.TotalSeconds;
-                        if (audioClock?.DeviceUnavailable == true)
-                            throw new InvalidOperationException("Audio preview: output device clock stopped.");
-                        if (handoff?.Failure is { } handoffError)
-                            throw new InvalidOperationException("Audio graph handoff: " + handoffError);
-                        if (audioClock is not null && (handoff?.UnderrunFrames ?? renderAudio.UnderrunFrames) > 0)
-                            throw new InvalidOperationException("Audio preview: PCM underrun; playback stopped to preserve sync.");
-                        return seconds;
+                        CheckAudioHealth();
+                        return audioClock?.Seconds ?? fallbackClock.Elapsed.TotalSeconds;
                     }
 
                     // WaveOut's output position (bytes played at 48 kHz) is
@@ -368,14 +379,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                 var end = Math.Max(0, playbackEnd - origin);
                 double Elapsed()
                 {
-                    var seconds = audioClock?.Seconds ?? fallbackClock.Elapsed.TotalSeconds;
-                    if (audioClock?.DeviceUnavailable == true)
-                        throw new InvalidOperationException("Audio preview: output device clock stopped.");
-                    if (handoff?.Failure is { } handoffError)
-                        throw new InvalidOperationException("Audio graph handoff: " + handoffError);
-                    if (audioClock is not null && (handoff?.UnderrunFrames ?? renderAudio.UnderrunFrames) > 0)
-                        throw new InvalidOperationException("Audio preview: PCM underrun; playback stopped to preserve sync.");
-                    return seconds;
+                    CheckAudioHealth();
+                    return audioClock?.Seconds ?? fallbackClock.Elapsed.TotalSeconds;
                 }
                 while (!playbackToken.IsCancellationRequested &&
                        generation == Generation && Elapsed() < end)
@@ -458,6 +463,32 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     /// times as the software compositor. The channel bounds lookahead and
     /// cancellation drains any old generation without retaining buffers.
     /// </summary>
+    internal static async IAsyncEnumerable<PreviewFrame> ReadFramesWithWatchdog(
+        ChannelReader<PreviewFrame> reader, Action checkHealth,
+        [EnumeratorCancellation] CancellationToken token, Func<bool> started)
+    {
+        while (true)
+        {
+            var ready = reader.WaitToReadAsync(token).AsTask();
+            var waiting = Stopwatch.StartNew();
+            while (!ready.IsCompleted)
+            {
+                try { await ready.WaitAsync(TimeSpan.FromMilliseconds(100), token); }
+                catch (TimeoutException)
+                {
+                    checkHealth();
+                    // A video decoder can hang on a damaged file or remote
+                    // drive after audio has started. Do not leave the output
+                    // playing indefinitely without any picture deadlines.
+                    if (waiting.Elapsed > TimeSpan.FromSeconds(started() ? 10 : 30))
+                        throw new TimeoutException("Video preview: decoder stopped producing frames.");
+                }
+            }
+            if (!await ready) yield break;
+            while (reader.TryRead(out var frame)) yield return frame;
+        }
+    }
+
     private async Task ProduceLoopVideoAsync(RenderSequence sequence, double origin,
         PreviewDecodeMode mode, int generation, bool gpuFirst,
         ChannelWriter<PreviewFrame> writer, CancellationToken token, double playbackEnd)

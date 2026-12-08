@@ -26,6 +26,26 @@ internal static class Vst3StreamingProtocol
         return result.ToArray();
     }
 
+    // Controller setters can enqueue changes that the processor applies
+    // only at the next process() call. Do not negotiate the pre-edit latency
+    // and immediately fail/restart forever on the first programme block.
+    // Two unchanged reports after silent processing settle the initial
+    // parameters. Non-convergent effects are rejected rather than guessed.
+    public static void SettleInitialLatency(Func<int[]> read, Action processSilence)
+    {
+        var previous = read();
+        var stable = 0;
+        for (var i = 0; i < 8; i++)
+        {
+            processSilence();
+            var next = read();
+            stable = previous.SequenceEqual(next) ? stable + 1 : 0;
+            if (stable >= 2) return;
+            previous = next;
+        }
+        throw new InvalidOperationException("VST3 initial latency did not stabilize.");
+    }
+
     public static double AutomationTime(double origin, long processed, int precedingLatency) =>
         origin + Math.Max(0, processed - precedingLatency) / (double)Rate;
 }
