@@ -264,6 +264,26 @@ internal static class ReliabilityStress
         {
             Step(round);
             using var stop = new CancellationTokenSource(OperationTimeout);
+            // Prove pressure admission with spare resources, not saturation.
+            manager.ApplyPressure(true, true, true);
+            using (var normal = await manager.AcquireAsync(GlobalResourceManager.Priority.Normal, 1, 1, stop.Token))
+            {
+                var low = manager.AcquireAsync(GlobalResourceManager.Priority.Low, 1, 1, stop.Token);
+                var idle = manager.AcquireAsync(GlobalResourceManager.Priority.Idle, 1, 1, stop.Token);
+                Require(!low.IsCompleted && !idle.IsCompleted, "Pressure admitted speculative work despite spare capacity.");
+                using (var visible = await manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 1, 1, stop.Token))
+                {
+                    var pressure = manager.GetSnapshot();
+                    Require(pressure.Active == 2 && pressure.CpuLimit == 3 && pressure.DiskLimit == 2,
+                        "Pressure removed interactive headroom or did not shrink capacity.");
+                }
+                manager.ApplyPressure(false, false, false);
+                using (var resumed = await low.WaitAsync(stop.Token))
+                    Require(!idle.IsCompleted, "Idle work overlapped active work.");
+                normal.Dispose();
+                using var idleLease = await idle.WaitAsync(stop.Token);
+            }
+            Empty(manager);
             // Saturate the manager, then race queued cancellations against release.
             using var held = await manager.AcquireAsync(GlobalResourceManager.Priority.Visible, 6, 4, stop.Token);
             manager.ApplyPressure(true, true, true);
@@ -323,6 +343,8 @@ internal static class ReliabilityStress
             using var cancel = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
             var cost = random.Next(6, 12);
             using var primary = await admission.AcquirePrimaryAsync(cost, deadline.Token);
+            Require(admission.TryAcquireReplacement(12 - cost, true) is null,
+                "Pressure admitted replacement despite available capacity.");
             using var replacement = admission.TryAcquireReplacement(12 - cost, false)
                 ?? throw new InvalidOperationException("Replacement unexpectedly rejected.");
             Require(admission.TryAcquireReplacement(1, false) is null, "Third graph admitted.");
@@ -405,17 +427,36 @@ internal static class ReliabilityStress
                         (c.Id, c.MediaId, c.TrackIndex, c.Start, c.Duration, c.SourceIn, c.Name))) &&
                     reopened.Media.Count == project.Media.Count, "Saved timeline diverged on reload.");
                 var original = await File.ReadAllBytesAsync(path, deadline.Token);
-                using var cancelled = new CancellationTokenSource();
-                cancelled.Cancel();
-                try
+                var name = project.ProjectName;
+                project.ProjectName = "uncommitted-" + round;
+                var modified = ProjectFileService.Capture(project, path, false, 300, 300);
+                project.ProjectName = name;
+                foreach (var target in Enum.GetValues<ProjectFileService.SaveStage>())
                 {
-                    await ProjectFileService.SaveAsync(doc, path, cancelled.Token);
-                    throw new InvalidOperationException("Pre-cancelled save succeeded.");
+                    using var cancelled = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+                    bool reached = false;
+                    try
+                    {
+                        await ProjectFileService.SaveWithCheckpointsAsync(modified, path, stage =>
+                        {
+                            if (stage != target) return;
+                            reached = true;
+                            cancelled.Cancel();
+                        }, cancelled.Token);
+                        throw new InvalidOperationException("Interrupted save succeeded at " + target);
+                    }
+                    catch (OperationCanceledException) when (reached && !deadline.IsCancellationRequested) { }
+                    Require(reached && original.SequenceEqual(await File.ReadAllBytesAsync(path, deadline.Token)),
+                        "Interrupted save replaced the last good file at " + target);
+                    var readable = await ProjectFileService.ReadAsync(path, deadline.Token);
+                    Require(readable.ProjectName == name, "Previous project not readable.");
+                    foreach (var backup in Directory.EnumerateFiles(folder, "project.crypticvideo.recovery*"))
+                    {
+                        var recovery = await ProjectFileService.ReadAsync(backup, deadline.Token);
+                        ProjectFileService.ToModel(recovery, backup);
+                    }
+                    Require(!Directory.EnumerateFiles(folder, "*.tmp").Any(), "Save staging file leaked.");
                 }
-                catch (OperationCanceledException) { }
-                Require(original.SequenceEqual(await File.ReadAllBytesAsync(path, deadline.Token)),
-                    "Cancelled save replaced the last good file.");
-                Require(!Directory.EnumerateFiles(folder, "*.tmp").Any(), "Save staging file leaked.");
                 var state = new ProjectEditState();
                 state.Changed(render: true);
                 var saving = state.DocumentRevision;
@@ -424,7 +465,8 @@ internal static class ReliabilityStress
                 Require(state.IsDirty, "Stale save completion cleared newer edit.");
             }
         }
-        finally { Directory.Delete(folder, recursive: true); }
+        catch { Console.Error.WriteLine("Preserved editing fixture: " + folder); throw; }
+        Directory.Delete(folder, recursive: true);
     }
 
     private static async Task Scrub(int seed, int rounds)
