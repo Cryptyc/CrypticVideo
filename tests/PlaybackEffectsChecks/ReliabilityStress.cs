@@ -203,6 +203,7 @@ internal static class ReliabilityStress
                 string progress = Path.Combine(folder, scenario + ".progress");
                 uint peakJobProcesses = 0;
                 uint? remainingJobProcesses = null;
+                double nextSample = 0;
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancelled.Token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(timeout));
                 await using var outFile = File.Create(Path.Combine(folder, stdout));
@@ -229,6 +230,14 @@ internal static class ReliabilityStress
                     {
                         var active = job.Active;
                         peakJobProcesses = Math.Max(peakJobProcesses, active);
+                        if (watch.Elapsed.TotalSeconds >= nextSample)
+                        {
+                            // Separate, compact job samples; do not write to the
+                            // concurrently drained stdout stream.
+                            await File.AppendAllTextAsync(Path.Combine(folder, scenario + ".jobs.csv"),
+                                FormattableString.Invariant($"{watch.Elapsed.TotalSeconds:F2},{active}\n"));
+                            nextSample = watch.Elapsed.TotalSeconds + 5;
+                        }
                         await Task.WhenAny(finished, Task.Delay(250, deadline.Token));
                         deadline.Token.ThrowIfCancellationRequested();
                     }
@@ -283,10 +292,15 @@ internal static class ReliabilityStress
                     }
                     finally { job?.Dispose(); process?.Dispose(); }
                 }
-                if (completed is null && File.Exists(progress) &&
-                    int.TryParse(await File.ReadAllTextAsync(progress), out int confirmed) && confirmed >= 0 &&
-                    confirmed <= StressRunnerSupport.ExpectedCompleted(scenario, rounds))
-                    completed = confirmed;
+                try
+                {
+                    if (completed is null && File.Exists(progress) &&
+                        int.TryParse(await File.ReadAllTextAsync(progress), out int confirmed) && confirmed >= 0 &&
+                        confirmed <= StressRunnerSupport.ExpectedCompleted(scenario, rounds))
+                        completed = confirmed;
+                }
+                catch (IOException ex) { error = (error ?? "") + " Progress read: " + ex.Message; }
+                catch (UnauthorizedAccessException ex) { error = (error ?? "") + " Progress read: " + ex.Message; }
                 results.Add(new(scenario, status, exit, watch.Elapsed.TotalSeconds, stdout, stderr, error,
                     rounds, completed, timeout, outputSummary, errorSummary, peakJobProcesses, remainingJobProcesses));
                 Console.WriteLine($"{status.ToUpperInvariant()} {scenario} ({watch.Elapsed.TotalSeconds:F2}s)");
@@ -370,7 +384,7 @@ internal static class ReliabilityStress
             // Exercise the actual production test runner, not a simulated
             // state machine. Zero without a completion record must fail.
             var cases = new[] { "runner-zero", "runner-nonzero", "runner-crash", "runner-hang", "runner-success" };
-            var options = new StressRunnerSupport.Options(42, 1, root, cases, 5, 5, new());
+            var options = new StressRunnerSupport.Options(42, 1, root, cases, 15, 15, new());
             Require(await RunParent(options, root, selfTest: true) == 1, "Faulted child run reported success.");
             using var results = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(root, "report.json")));
             var data = results.RootElement;
