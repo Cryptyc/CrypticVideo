@@ -557,10 +557,11 @@ internal static class RenderingFidelityV2
             // Exercise the existing bounded burst decoder used by scrub sessions.
             // A single process serves neighbouring frames, not a fresh lead-in
             // decode for each request. Compare every returned sample to a cold seek.
-            if (scene.Name == "fractional-23976-2997-to-5994")
+            if (scene.Name is "fractional-23976-2997-to-5994" or "fractional-2997-to-23976")
             {
                 report["Stage"] = "bounded scrub burst benchmark";
-                report["ScrubBurst"] = await CheckBurstAsync(snapshot, 117, token);
+                report["ScrubBurst"] = await CheckBurstAsync(snapshot,
+                    scene.Name == "fractional-2997-to-23976" ? 60 : 117, token);
             }
             if (scene.Name == "temporal-history")
             {
@@ -621,6 +622,9 @@ internal static class RenderingFidelityV2
     {
         const int count = 8;
         var frames = new Dictionary<int, byte[]>();
+        var session = new ScrubDecoderSession(new ScrubDecoderSession.Window(checked((int)first), count),
+            checked((int)first));
+        int retargets = 0;
         var watch = Stopwatch.StartNew();
         double? firstMs = null;
         await FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(sequence,
@@ -629,10 +633,20 @@ internal static class RenderingFidelityV2
             {
                 firstMs ??= watch.Elapsed.TotalMilliseconds;
                 Require(frames.TryAdd(i, pixels), "Duplicate scrub frame");
+                // Retarget the live bounded session twice without reopening
+                // the input decoder or allocating another history window.
+                if (i is 2 or 5)
+                {
+                    Require(session.TryRetarget(checked((int)first + (i == 2 ? 5 : 7))),
+                        "Adjacent scrub retarget reopened its decoder");
+                    retargets++;
+                }
                 return Task.CompletedTask;
-            }, token, resolution: PreviewResolutionMode.Full);
+            }, token, resolution: PreviewResolutionMode.Full,
+            beforeRead: session.BeforeReadAsync, shouldRetain: session.ShouldRetain);
+        session.Complete();
         var burstMs = watch.Elapsed.TotalMilliseconds;
-        Require(frames.Count == count, "Incomplete bounded scrub burst");
+        Require(frames.Count == count && retargets == 2, "Incomplete bounded scrub burst/retarget");
         watch.Restart();
         for (int i = 0; i < count; i++)
         {
@@ -641,7 +655,7 @@ internal static class RenderingFidelityV2
                 RenderingFidelityService.Compare(cold, warm, RenderingFidelityService.Limits.Software).Passed,
                 "Scrub burst differs from cold seek at " + (first + i));
         }
-        return new { FirstFrame = first, Frames = count, FirstFrameMilliseconds = firstMs,
+        return new { FirstFrame = first, Frames = count, RetargetsWithoutRestart = retargets, FirstFrameMilliseconds = firstMs,
             BurstMilliseconds = burstMs, ColdSeekMilliseconds = watch.Elapsed.TotalMilliseconds };
     }
 

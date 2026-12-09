@@ -4070,6 +4070,10 @@ Check("mixed-rate source uses the original frame sampling phase", () =>
         Clips = new[] { clip with { StableVideoClock = false, PreviewVideoPath = "proxy.mp4" } }
     });
     Expect(proxy.Clips.Single().StableVideoClock, "fixed-30fps proxy clock was ignored");
+    bool nativeRejected = false;
+    try { GpuCompositePlan.Build(sequence, new[] { asset }); }
+    catch (NotSupportedException ex) { nativeRejected = ex.Message.Contains("clock",StringComparison.OrdinalIgnoreCase); }
+    Expect(nativeRejected, "native compositor bypassed the required source clock");
 });
 
 Check("fidelity fixture gate rejects matching blank output", () =>
