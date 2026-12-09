@@ -88,8 +88,9 @@ internal static class TemporalVideoHistory
                 var branches = 0;
                 if (effect.AmountKeys is { Count: > 0 } keys)
                 {
-                    var low = keys.Min(k => k.Amount);
-                    var high = keys.Max(k => k.Amount);
+                    var basis=StackEffectRules.Endpoints(effect,0)!;
+                    var low = basis.Low;
+                    var high = basis.High;
                     if (high > 1e-6) branches++;
                     if (low > 1e-6 && high - low >= 1e-6) branches++;
                 }

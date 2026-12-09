@@ -118,6 +118,34 @@ internal static class NativeGpuExportService
                     (clip.Duration - clip.VideoFadeOut)) + clip.VideoFadeOut / 2);
             foreach (var key in clip.Keyframes.Where(k => k.Property != ClipKeyframeProperty.VolumeDb))
                 Around(clip.Start + key.Time);
+            foreach(var effect in (clip.SoftwareEffectStack??clip.Effects.EffectStack??Array.Empty<StackEffect>()).Where(e=>e.Enabled))
+            {
+                // The proof must cover all effect curves, including short
+                // pulses between ordinary edit/transition samples.
+                for(int slot=0;slot<=2;slot++)
+                {
+                    if(StackEffectAutomation.Keys(effect,slot) is not { Count: > 0 } keys)continue;
+                    double offset=clip.SoftwareEffectStack is null?0:clip.SoftwareEffectTimeOffset;
+                    foreach(var key in keys)
+                        if(key.Time-offset>=0 && key.Time-offset<=clip.Duration)
+                            Around(clip.Start+key.Time-offset);
+                    for(int i=1;i<keys.Count;i++)
+                    {
+                        double begin=Math.Max(0,keys[i-1].Time-offset);
+                        double end=Math.Min(clip.Duration,keys[i].Time-offset);
+                        if(end>begin)Add(Frame(clip.Start+(begin+end)*.5));
+                    }
+                }
+                if(StackEffectRules.IsTemporal(effect.Kind))
+                {
+                    int history=effect.Kind==StackEffectKind.MotionTrails?4:2;
+                    for(int i=0;i<=history+1;i++)
+                    {
+                        long at=Frame(clip.Start)+i;
+                        if(at<Frame(clip.Start+clip.Duration))Add(at);
+                    }
+                }
+            }
             // A projective edit can occur far from ordinary affine keys.
             // Check each authored correction and representative baked poses.
             foreach(var pin in clip.Effects.Masks??Array.Empty<ClipMask>())

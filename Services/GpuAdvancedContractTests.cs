@@ -238,6 +238,15 @@ internal static class GpuAdvancedContractTests
         Require(secondaryFrame.AdvancedColour.W==2 && Math.Abs(secondaryFrame.Effect0.Z-.5f)<1e-6 &&
             Math.Abs(secondaryFrame.Polygon0.Z-.2f)<1e-6 && Math.Abs(secondaryFrame.Polygon1.Y-.7f)<1e-6,
             "GPU secondary endpoint ranges and animation flags.");
+        var cropped=StackEffectAutomation.Rebase(secondary,1,2);
+        Require(cropped.Parameter1Endpoints is { Low:.2,High:.8 } && cropped.Parameter2Endpoints is { Low:.3,High:.7 } &&
+            StackEffectRules.IsValid(cropped,false), "Trimming retains the original nonlinear appearance endpoints.");
+        var hold=secondary with { Parameter1Keys=new[]{new StackAmountKeyframe(0,.2,KeyframeEasing.Hold),new StackAmountKeyframe(4,.8)} };
+        var held=StackEffectAutomation.Rebase(hold,1,3);
+        Require(Math.Abs(StackEffectAutomation.Evaluate(held,2.9,1)-.2)<1e-6 &&
+            Math.Abs(StackEffectAutomation.Evaluate(held,3,1)-.8)<1e-6,"Trimmed hold key must not become a ramp.");
+        var croppedPlan=GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with { EffectStack=new[]{cropped} }}),Array.Empty<MediaAsset>());
+        Require(Math.Abs(croppedPlan.Evaluate(1).Layers[0].Polygon0.Z-.2f)<1e-6,"GPU retains cropped endpoint basis.");
         var secondaryGraph=StackEffectFilterBuilder.Video(new[]{secondary});
         Require(secondaryGraph.Contains("blend=all_expr") && secondaryGraph.Contains("pa0_0"),
             "Secondary keyframes must build endpoint appearance branches.");
@@ -271,6 +280,9 @@ internal static class GpuAdvancedContractTests
             var temporalPlan=GpuCompositePlan.Build(Sequence(clip),new[]{asset});
             var initial=temporalPlan.Evaluate(0).Layers[0];
             var later=temporalPlan.Evaluate(SequenceTimecode.SecondsAt(6,rate)).Layers[0];
+            Require(temporalPlan.Evaluate(SequenceTimecode.SecondsAt(6,rate)-.1/rate.Value).Layers[0].Effect0.W==4 &&
+                temporalPlan.Evaluate(SequenceTimecode.SecondsAt(1,rate)-.1/rate.Value).Layers[0].Effect0.W==1,
+                "Native clock uses same rounded frame as transport.");
             Require(initial.Effect0.X==28 && initial.Effect0.W==0 && later.Effect0.W==4 &&
                 later.Additional.W==1 && later.Effect1.X==10, "Exact temporal preroll clock and start clamp.");
             var parameters=new[]{later};

@@ -16,8 +16,9 @@ internal static class StackEffectAutomation
     { 0=>effect.AmountKeys, 1=>effect.Parameter1Keys, 2=>effect.Parameter2Keys,
         _=>throw new ArgumentOutOfRangeException(nameof(slot)) };
     internal static StackEffect WithKeys(StackEffect effect,int slot,IReadOnlyList<StackAmountKeyframe>? keys) => slot switch
-    { 0=>effect with { AmountKeys=keys }, 1=>effect with { Parameter1Keys=keys },
-        2=>effect with { Parameter2Keys=keys }, _=>throw new ArgumentOutOfRangeException(nameof(slot)) };
+    { 0=>effect with { AmountKeys=keys, AmountEndpoints=null },
+        1=>effect with { Parameter1Keys=keys, Parameter1Endpoints=null },
+        2=>effect with { Parameter2Keys=keys, Parameter2Endpoints=null }, _=>throw new ArgumentOutOfRangeException(nameof(slot)) };
     internal static StackEffect WithValue(StackEffect effect,int slot,double value) => slot switch
     { 0=>effect with { Amount=value }, 1=>effect with { Parameter1=value },
         2=>effect with { Parameter2=value }, _=>throw new ArgumentOutOfRangeException(nameof(slot)) };
@@ -121,10 +122,20 @@ internal static class StackEffectAutomation
 
     public static StackEffect Rebase(StackEffect effect,double from,double duration,double fps=30)
     {
-        var result=RebaseAmount(effect,from,duration,fps);
-        for(int slot=1;slot<=2;slot++)
-            if(Keys(effect,slot) is { Count: > 0 })
-                result=WithKeys(result,slot,RebaseAmount(AsAmount(effect,slot),from,duration,fps).AmountKeys);
+        var result=effect;
+        for(int slot=0;slot<=2;slot++)
+        {
+            if(Keys(effect,slot) is not { Count: > 0 })continue;
+            var basis=StackEffectRules.Endpoints(effect,slot);
+            var rebased=RebaseAmount(AsAmount(effect,slot),from,duration,fps).AmountKeys;
+            result=WithKeys(result,slot,rebased);
+            if(rebased is not { Count: > 0 })continue;
+            result=slot switch {
+                0=>result with { AmountEndpoints=basis },
+                1=>result with { Parameter1Endpoints=basis },
+                _=>result with { Parameter2Endpoints=basis }
+            };
+        }
         return result;
     }
 
@@ -136,39 +147,44 @@ internal static class StackEffectAutomation
         if (duration <= 0) return effect with
         { AmountKeys = Array.Empty<StackAmountKeyframe>() };
 
-        var list = new List<StackAmountKeyframe>
+        var end=from+duration;
+        var list=new SortedDictionary<double,StackAmountKeyframe>();
+        void Put(double original,KeyframeEasing easing=KeyframeEasing.Linear)
         {
-            new(0, Evaluate(effect, from))
-        };
-        list.AddRange(keys.Where(k => k.Time > from + 1e-5 &&
-            k.Time < from + duration - 1e-5)
-            .Select(k => k with { Time = k.Time - from }));
-        list.Add(new StackAmountKeyframe(duration, Evaluate(effect, from + duration)));
-
-        // Preserve the shape at boundaries of eased intervals. Split/slice
-        // uses per-frame sampling (bounded to 32 per cropped segment) only
-        // for intervals that started before the new trim region.
-        for (var i = 0; i + 1 < keys.Count; i++)
+            var at=Math.Clamp(original-from,0,duration);
+            list[at]=new(at,Evaluate(effect,original),easing);
+        }
+        Put(from); Put(end);
+        foreach(var key in keys)
+            if(key.Time>from && key.Time<end)Put(key.Time,key.Easing);
+        for(int i=0;i+1<keys.Count;i++)
         {
-            var a = keys[i];
-            var b = keys[i + 1];
-            if (a.Easing is KeyframeEasing.Linear or KeyframeEasing.Hold ||
-                (a.Time >= from && b.Time <= from + duration))
-                continue;
-            var start = Math.Max(from, a.Time);
-            var end = Math.Min(from + duration, b.Time);
-            if (end <= start) continue;
-            var steps = Math.Min(32, Math.Max(2,
-                (int)Math.Round((end - start) * fps)));
-            for (var step = 1; step < steps; step++)
+            var left=keys[i];var right=keys[i+1];
+            var lo=Math.Max(from,left.Time);var hi=Math.Min(end,right.Time);
+            if(hi<=lo)continue;
+            var full=lo==left.Time && hi==right.Time;
+            var easing=full || left.Easing is KeyframeEasing.Linear or KeyframeEasing.Hold
+                ?left.Easing:KeyframeEasing.Linear;
+            Put(lo,easing);
+            if(!full && left.Easing is not (KeyframeEasing.Linear or KeyframeEasing.Hold))
             {
-                var t = start + (end - start) * step / steps;
-                list.Add(new StackAmountKeyframe(t - from, Evaluate(effect, t)));
+                // Truncated eased intervals cannot retain the original
+                // polynomial using only two new endpoints. Sample at frame
+                // times, bounded; never reapply easing to those samples.
+                int steps=Math.Min(32,Math.Max(2,(int)Math.Round((hi-lo)*fps)));
+                for(int step=1;step<steps;step++)
+                    Put(lo+(hi-lo)*step/steps);
             }
         }
-        var ordered = list.OrderBy(k => k.Time)
-            .GroupBy(k => Math.Round(k.Time * Math.Max(1, fps)))
-            .Select(g => g.First()).ToArray();
+        // Preserve actual start/end and authored close points. The project
+        // validator requires at least 10 microseconds between keys.
+        var distinct=new List<StackAmountKeyframe>();
+        foreach(var key in list.Values)
+        {
+            if(distinct.Count==0 || key.Time-distinct[^1].Time>=1e-5)distinct.Add(key);
+            else if(key.Time==duration && distinct.Count>1)distinct[^1]=key;
+        }
+        var ordered=distinct.ToArray();
         // JSON project validation caps animation at 64 keyframes.
         return effect with { AmountKeys = ordered.Length <= 64
             ? ordered : Enumerable.Range(0,64).Select(i=>ordered[(int)Math.Round(i*(ordered.Length-1)/63d)]).ToArray() };
@@ -179,7 +195,10 @@ internal static class StackEffectAutomation
         var result=FitAmount(effect,duration);
         for(int slot=1;slot<=2;slot++)
             if(Keys(effect,slot) is { Count: > 0 })
-                result=WithKeys(result,slot,FitAmount(AsAmount(effect,slot),duration).AmountKeys);
+            {
+                var fitted=FitAmount(AsAmount(effect,slot),duration).AmountKeys;
+                result=slot==1?result with { Parameter1Keys=fitted }:result with { Parameter2Keys=fitted };
+            }
         return result;
     }
 

@@ -42,8 +42,9 @@ internal static class StackEffectFilterBuilder
                 index++;
                 continue;
             }
-            var minimum = keys.Min(k => k.Amount);
-            var maximum = keys.Max(k => k.Amount);
+            var basis=StackEffectRules.Endpoints(effect,0)!;
+            var minimum = basis.Low;
+            var maximum = basis.High;
             if (maximum - minimum < 1e-6)
             {
                 filters += StaticVideo(effect, minimum, name, timeOffset, bitDepth, pixelScale);
@@ -76,7 +77,8 @@ internal static class StackEffectFilterBuilder
             if(slot==3)return StaticVideo(item,item.Amount,label,timeOffset,bitDepth,pixelScale);
             var keys=StackEffectAutomation.Keys(effect,slot);
             if(keys is not { Count: > 0 })return Build(item,slot+1,label);
-            var min=keys.Min(k=>k.Amount); var max=keys.Max(k=>k.Amount);
+            var basis=StackEffectRules.Endpoints(effect,slot)!;
+            var min=basis.Low; var max=basis.High;
             var low=StackEffectAutomation.WithValue(item,slot,min);
             if(max-min<1e-6)return Build(low,slot+1,label);
             var high=StackEffectAutomation.WithValue(item,slot,max);

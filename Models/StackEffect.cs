@@ -37,6 +37,10 @@ public enum StackEffectKind
 public sealed record StackAmountKeyframe(
     double Time, double Amount, KeyframeEasing Easing = KeyframeEasing.Linear);
 
+// A crop retains the appearance basis of its original animation. A newly
+// authored envelope resets the basis; old projects derive it from their keys.
+public sealed record StackEndpointRange(double Low,double High);
+
 public sealed record StackEffect(
     string Id, StackEffectKind Kind, double Amount, bool Enabled = true,
     ColorGrade? Grade = null,
@@ -48,7 +52,10 @@ public sealed record StackEffect(
     // Optional immutable per-kind controls; null preserves older project defaults.
     double? Parameter1 = null, double? Parameter2 = null,
     IReadOnlyList<StackAmountKeyframe>? Parameter1Keys = null,
-    IReadOnlyList<StackAmountKeyframe>? Parameter2Keys = null);
+    IReadOnlyList<StackAmountKeyframe>? Parameter2Keys = null,
+    StackEndpointRange? AmountEndpoints = null,
+    StackEndpointRange? Parameter1Endpoints = null,
+    StackEndpointRange? Parameter2Endpoints = null);
 
 /// <summary>Single source for slider limits, initial settings and validation.</summary>
 internal static class StackEffectRules
@@ -178,11 +185,24 @@ internal static class StackEffectRules
     public static bool HasParameterKeys(StackEffect effect) =>
         effect.Parameter1Keys is { Count: > 0 } || effect.Parameter2Keys is { Count: > 0 };
     public static bool HasKeys(StackEffect effect) => effect.AmountKeys is { Count: > 0 } || HasParameterKeys(effect);
+    public static StackEndpointRange? Endpoints(StackEffect effect,int slot)
+    {
+        var (keys,basis)=slot switch {
+            0=>(effect.AmountKeys,effect.AmountEndpoints),
+            1=>(effect.Parameter1Keys,effect.Parameter1Endpoints),
+            2=>(effect.Parameter2Keys,effect.Parameter2Endpoints),
+            _=>throw new ArgumentOutOfRangeException(nameof(slot))
+        };
+        if(keys is not { Count: > 0 })return null;
+        var low=keys.Min(k=>k.Amount);var high=keys.Max(k=>k.Amount);
+        return basis is null?new(low,high):new(Math.Min(low,basis.Low),Math.Max(high,basis.High));
+    }
+
     public static int EndpointBranches(StackEffect effect)
     {
         int branches=1;
-        foreach(var keys in new[]{effect.AmountKeys,effect.Parameter1Keys,effect.Parameter2Keys})
-            if(keys is { Count: > 1 } && keys.Max(k=>k.Amount)-keys.Min(k=>k.Amount)>=1e-6)branches*=2;
+        for(int slot=0;slot<=2;slot++)
+            if(Endpoints(effect,slot) is { } basis && basis.High-basis.Low>=1e-6)branches*=2;
         return branches;
     }
 
@@ -202,6 +222,10 @@ internal static class StackEffectRules
                 grade ?? ColorGrade.FromLook(ColorLook.Cinematic) : null);
     }
 
+    private static bool ValidBasis(StackEndpointRange? basis,double min,double max) =>
+        basis is null || (double.IsFinite(basis.Low) && double.IsFinite(basis.High) &&
+            basis.Low>=min && basis.High<=max && basis.Low<=basis.High);
+
     public static bool IsValid(StackEffect? effect, bool isAudio)
     {
         if (effect is null || !Enum.IsDefined(effect.Kind) ||
@@ -218,7 +242,7 @@ internal static class StackEffectRules
               effect.GroupEnabledBeforeBypass.HasValue)))
             return false;
         var (min, max, _, _) = Range(effect.Kind);
-        if (effect.Amount < min || effect.Amount > max) return false;
+        if (effect.Amount < min || effect.Amount > max || !ValidBasis(effect.AmountEndpoints,min,max)) return false;
         if (effect.AmountKeys is { } keys)
         {
             if (keys.Count > 64 ||
@@ -234,6 +258,9 @@ internal static class StackEffectRules
         for(int slot=1;slot<=2;slot++)
         {
             var parameterKeys=slot==1?effect.Parameter1Keys:effect.Parameter2Keys;
+            var basis=slot==1?effect.Parameter1Endpoints:effect.Parameter2Endpoints;
+            if(basis is not null && (isAudio || Parameter(effect.Kind,slot) is not { } bounds ||
+                !ValidBasis(basis,bounds.Min,bounds.Max)))return false;
             if(parameterKeys is not { Count: > 0 })continue;
             if(isAudio || Parameter(effect.Kind,slot) is not { } range || parameterKeys.Count>64 ||
                 parameterKeys.Any(k=>k is null || !double.IsFinite(k.Time) || k.Time<0 || k.Time>24*3600 ||

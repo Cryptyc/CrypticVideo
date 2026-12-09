@@ -304,7 +304,7 @@ internal static class ClipAttributeEditing
                     var next = effect with
                     {
                         Amount = amount,
-                        AmountKeys = Array.Empty<StackAmountKeyframe>()
+                        AmountKeys = Array.Empty<StackAmountKeyframe>(), AmountEndpoints=null
                     };
                     if (next == effect || (effect.Amount == amount &&
                         (effect.AmountKeys?.Count ?? 0) == 0)) continue;

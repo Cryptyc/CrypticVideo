@@ -393,7 +393,7 @@ internal sealed class GpuCompositePlan
         if (exportIndex is null && timelineTime >= 0 && Layers.Any(l => l.ExactClock))
         {
             var frameRate = Graph.Snapshot.FrameRate;
-            exportIndex = (long)Math.Floor(timelineTime * frameRate.Value + 1e-7);
+            exportIndex = SequenceTimecode.FrameAt(timelineTime,frameRate);
             exportRate = frameRate;
         }
         var times = new double[Layers.Count];
@@ -656,13 +656,15 @@ internal sealed class GpuCompositePlan
                             float value=(float)StackEffectAutomation.BaseValue(effect,slot);
                             return (value,value,value);
                         }
-                        return ((float)keys.Min(k=>k.Amount),(float)keys.Max(k=>k.Amount),
+                        var basis=StackEffectRules.Endpoints(effect,slot)!;
+                        return ((float)basis.Low,(float)basis.High,
                             (float)StackEffectAutomation.Evaluate(effect,local,slot));
                     }
                     var primary=Axis(0);var p1=Axis(1);var p2=Axis(2);
                     var first=new Vector4(primary.Low,primary.High,p1.Low,p1.High);
-                    var second=new Vector4(p2.Low,p2.High,kind==20?(float)Math.Floor(local*(effect.Parameter2Keys is { Count: > 0 } rateKeys?rateKeys.Min(k=>k.Amount):StackEffectRules.ParameterValue(effect,2))+.00001):0,
-                        kind==20?(float)Math.Floor(local*(effect.Parameter2Keys is { Count: > 0 } highRateKeys?highRateKeys.Max(k=>k.Amount):StackEffectRules.ParameterValue(effect,2))+.00001):0);
+                    var rateBasis=kind==20?StackEffectRules.Endpoints(effect,2):null;
+                    var second=new Vector4(p2.Low,p2.High,kind==20?(float)Math.Floor(local*(rateBasis?.Low??StackEffectRules.ParameterValue(effect,2))+.00001):0,
+                        kind==20?(float)Math.Floor(local*(rateBasis?.High??StackEffectRules.ParameterValue(effect,2))+.00001):0);
                     effectValue=new Vector4(kind,primary.Current,p1.Current,p2.Current);
                     param.AdvancedColour.W += 1 << j;
                     switch(j)

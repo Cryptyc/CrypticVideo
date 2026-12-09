@@ -511,6 +511,7 @@ internal sealed class EffectStackPanel : UserControl
                 if (_host.SelectedClip is null) return item;
                 return item with
                 {
+                    AmountEndpoints = null,
                     AmountKeys = StackEffectAutomation.Set(
                         item, PlayheadInSelection(), slider.Value,
                         _host.Project.FrameRate)
@@ -592,6 +593,7 @@ internal sealed class EffectStackPanel : UserControl
                 : existing.ToArray();
             return item with
             {
+                AmountEndpoints = null,
                 AmountKeys = StackEffectAutomation.Set(
                     item with { AmountKeys = seed }, at,
                     StackEffectAutomation.Evaluate(item, at), frameRate)
@@ -608,7 +610,8 @@ internal sealed class EffectStackPanel : UserControl
                 Amount = remaining.Count == 0
                     ? StackEffectAutomation.Evaluate(item, at)
                     : item.Amount,
-                AmountKeys = remaining
+                AmountKeys = remaining,
+                AmountEndpoints = null
             };
         });
         keysRow.Children.Add(addKey);
