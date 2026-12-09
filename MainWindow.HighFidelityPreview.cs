@@ -208,12 +208,10 @@ public partial class MainWindow
         catch (Exception ex)
         {
             // The low-resolution preview remains valid and visible.
-            Dispatcher.UIThread.Post(() =>
-            {
-                if (!_closing && !token.IsCancellationRequested &&
-                    _refinement.IsCurrent(cancellation))
-                    DiagnosticsLog.Write("High-quality still refinement failed", ex);
-            });
+            // Log while the operation still owns the request; a posted
+            // callback would run after the thread-safe completion below.
+            if (!token.IsCancellationRequested && _refinement.IsCurrent(cancellation))
+                DiagnosticsLog.Write("High-quality still refinement failed", ex);
         }
         finally
         {

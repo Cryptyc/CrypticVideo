@@ -204,6 +204,7 @@ internal static class ProfessionalRenderService
             if (isSequence)
             {
                 ValidatePngSequence(temporary, expectedPngFrames, token);
+                token.ThrowIfCancellationRequested();
                 // The destination folder is required to be new; a failed
                 // render never alters a previously delivered image sequence.
                 Directory.Move(temporary, frameFolder);

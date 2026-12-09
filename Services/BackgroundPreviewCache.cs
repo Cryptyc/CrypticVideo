@@ -442,7 +442,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 PreviewSchedulingPolicy.PreemptForForeground(
                     _activeTileIndex, foregroundTile, sustainedScrub);
             if (SuspendedLocked() && preempt &&
-                _activeCancellation is { IsCancellationRequested: false } active)
+                _activeCancellation is { IsCancellationRequested: false })
             {
                 CancelActiveLocked();
                 RendererProfiler.Observe("Cache foreground preemptions", 1);

@@ -267,6 +267,23 @@ Check("shared rational duration bound preserves frame-aligned and partial durati
     }
 });
 
+Check("video-only production graph has enough frames for partial final frame", () =>
+{
+    foreach (var rate in SequenceFrameRate.Standard)
+    {
+        var seconds = SequenceTimecode.SecondsAt(30, rate) + .01 / rate.Value;
+        var seq = new RenderSequence(Array.Empty<RenderClip>(), seconds,
+            SequenceSettings.Default with { FrameRate = rate });
+        var duration = SequenceTimecode.VideoDuration(seconds, rate)
+            .ToString("0.######", System.Globalization.CultureInfo.InvariantCulture);
+        var graph = TimelinePreviewGraph.VideoFilter(seq);
+        Expect(graph.Contains($":r={rate.Ffmpeg}:d={duration},", StringComparison.Ordinal),
+            "production preview graph did not align canvas duration");
+        var region = ManualPrerenderRange.Create(0, seconds, seconds, rate, 0, 960);
+        Expect(region.EndFrame == 31, "manual cache end diverged from video graph");
+    }
+});
+
 Check("project history coordinator trims across source and sequence domains", () =>
 {
     var project = new EditorProject();

@@ -10,8 +10,8 @@ unmerged. Node compositing and OpenFX are out of scope.
   with replacement, and UI image publication remains UI-thread owned.
 - SequenceTimecode owns the exclusive duration frame bound used by cursor
   snapping, GPU deadlines and PNG-sequence export. Native export still only
-  admits certified frame-aligned ranges. Bounded software decoder windows keep
-  their existing FFmpeg-specific rounding until parity is established.
+  admits only supported frame-aligned ranges. Software decoder windows and
+  cache tiles now share the same exclusive bound (second review below).
 - ProjectHistoryCoordinator owns cross-domain redo invalidation and budget
   trimming. Timeline and source validation/replay remain specialised.
 - Persistent audio uses the existing global manager directly for nonblocking
