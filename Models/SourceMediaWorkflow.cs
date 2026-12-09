@@ -48,7 +48,7 @@ public sealed record SourceMediaSettings(SourceCorrection? Correction = null,
             (audio && string.Equals(layout, "stereo", StringComparison.OrdinalIgnoreCase)));
 
     public static bool IsValid(SourceMediaSettings? value, double duration, bool video,
-        bool audio, string? layout)
+        bool audio, string? layout, bool validateTranscript = true)
     {
         if (value is null || !double.IsFinite(duration) || duration <= 0 ||
             value.Correction is { IsValid: false } ||
@@ -56,7 +56,7 @@ public sealed record SourceMediaSettings(SourceCorrection? Correction = null,
             !SupportsMapping(audio, layout, value.AudioMapping) ||
             value.MarkerList.Count > MaxAnnotations || value.SubclipList.Count > MaxAnnotations ||
             !ValidEffects(value.EffectList, video, audio) ||
-            !SourceTranscript.Valid(value.Transcript, duration, audio))
+            (validateTranscript && !SourceTranscript.Valid(value.Transcript, duration, audio)))
             return false;
 
         var ids = new HashSet<string>(StringComparer.Ordinal);

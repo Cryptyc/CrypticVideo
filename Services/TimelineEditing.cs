@@ -40,6 +40,7 @@ internal static class TimelineEditing
             .ToArray();
         if (targets.Length == 0 ||
             targets.Any(c => project.LockedTracks[c.TrackIndex])) return false;
+        var order = CaptureCutOrder(project);
         // The old linked group belongs to the left side, and the right-hand
         // pieces become a new linked group. This prevents split pieces from
         // unintentionally moving as one long video/audio pair.
@@ -60,8 +61,10 @@ internal static class TimelineEditing
             if (!string.IsNullOrEmpty(clip.LinkGroupId))
                 right.LinkGroupId = rightGroups[clip.LinkGroupId];
             clip.Duration = offset;
+            order[right.Id] = order[clip.Id];
             project.Clips.Insert(project.Clips.IndexOf(clip) + 1, right);
         }
+        PreserveCutLayerOrder(project, time, order);
         return true;
     }
 
@@ -94,6 +97,7 @@ internal static class TimelineEditing
             (project.Tracks[c.TrackIndex].SyncLocked || requiredTracks?.Contains(c.TrackIndex) == true)).ToArray();
         if (affected.Length == 0 || !ProfessionalTrimEditing.CanRipple(project, affected,
             c => ProfessionalTrimEditing.DeleteAction(c, from, to))) return false;
+        var order = CaptureCutOrder(project);
         var amount = to - from;
         foreach (var marker in project.Markers.ToArray())
         {
@@ -139,6 +143,7 @@ internal static class TimelineEditing
                         newGroups[clip.LinkGroupId] = newGroup = Guid.NewGuid().ToString("N");
                     tail.LinkGroupId = newGroup;
                 }
+                order[tail.Id] = order[clip.Id];
                 additions.Add((clip, tail));
                 clip.Duration = from - start;
             }
@@ -172,7 +177,38 @@ internal static class TimelineEditing
 
         foreach (var clip in removed) project.Clips.Remove(clip);
         foreach (var (original, tail) in additions) project.Clips.Insert(project.Clips.IndexOf(original) + 1, tail);
+        PreserveCutLayerOrder(project, from, order);
         return true;
+    }
+
+    // The renderer sorts each video lane by start, then collection index.
+    // A cut may collapse formerly different starts onto a common boundary.
+    // Preserve the pre-cut precedence within each such tie, not the order
+    // in which split tails happened to be appended.
+    private static Dictionary<string, (double Start, int Index)> CaptureCutOrder(EditorProject project) =>
+        project.Clips.Select((clip, index) => (clip, index)).ToDictionary(x => x.clip.Id, x => (x.clip.Start, x.index));
+
+    private static void PreserveCutLayerOrder(EditorProject project, double boundary,
+        Dictionary<string, (double Start, int Index)> order)
+    {
+        foreach (var group in project.Clips.Where(c => !c.IsAudio && c.Start == boundary)
+            .GroupBy(c => (c.TrackIndex, c.IsAdjustmentLayer)).Select(g => g.ToArray()).ToArray())
+        {
+            if (group.Length < 2) continue;
+            var desired = group.OrderBy(c => order[c.Id].Start).ThenBy(c => order[c.Id].Index).ToArray();
+            if (group.SequenceEqual(desired)) continue;
+            // Replace only the ordering of the tied members. Move, rather
+            // than temporarily inserting duplicate IDs into the collection.
+            // Use a stable target permutation to preserve unrelated members.
+            var slots = group.Select(c => project.Clips.IndexOf(c)).OrderBy(i => i).ToArray();
+            var target = project.Clips.ToArray();
+            for (var i = 0; i < slots.Length; i++) target[slots[i]] = desired[i];
+            for (var i = slots[0]; i <= slots[^1]; i++)
+            {
+                if (ReferenceEquals(project.Clips[i], target[i])) continue;
+                project.Clips.Move(project.Clips.IndexOf(target[i]), i);
+            }
+        }
     }
 
     public static bool Link(EditorProject project, IEnumerable<string> selectedIds)

@@ -259,6 +259,32 @@ Check("unaligned tokens, multicam master audio and mixed speech protection", () 
     Expect(MediaSourceTransaction.Problem(project, master, proposed) is not null, "stale transcript retained through source switch");
 });
 
+Check("transcript range edits preserve compositing ties and roll back a partially applied batch", () =>
+{
+    var project = new EditorProject();
+    var top = new TimelineClip { Name = "Later foreground", Start = 2, Duration = 8, TrackIndex = 0 };
+    var bottom = new TimelineClip { Name = "Earlier background", Start = 0, Duration = 10, TrackIndex = 0 };
+    // Deliberately reverse collection order relative to the renderer's start-time order.
+    project.Clips.Add(top); project.Clips.Add(bottom);
+    var selection = Array.Empty<string>();
+    var before = TimelineState.Capture(project, selection);
+    Expect(TimelineEditTransaction.TryApply(project, before, () => selection,
+        () => TranscriptEditingService.RippleRanges(project, new[] { (Start: 4d, End: 5d) }),
+        out _, out _, out _), "overlap ripple rejected");
+    var tails = project.Clips.Where(c => c.Start == 4).ToArray();
+    Expect(tails.Length == 2 && tails[0].Name == bottom.Name && tails[1].Name == top.Name,
+        "compositing precedence reversed after cut");
+    before.Restore(project);
+    project.Clips.Add(new TimelineClip { Name = "Locked clip", Start = 0, Duration = 2, TrackIndex = 1 });
+    project.LockedTracks[1] = true;
+    before = TimelineState.Capture(project, selection);
+    var changed = TimelineEditTransaction.TryApply(project, before, () => selection,
+        () => TranscriptEditingService.RippleRanges(project, new[] { (Start: .5, End: 1d), (Start: 6d, End: 7d) }),
+        out _, out _, out var restored);
+    Expect(!changed && restored && before.SameClips(TimelineState.Capture(project, selection)),
+        "rejected earlier interval did not restore successful later interval");
+});
+
 Check("advanced mask curves, animated feather and ordered coverage", () =>
 {
     var mask = ClipMask.CreatePolygon("curve");
