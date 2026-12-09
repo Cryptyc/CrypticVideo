@@ -516,6 +516,20 @@ int wmain(int argc, wchar_t** argv) {
                             // Median and adaptive sharpen may be neutral on
                             // uniform quadrants, so don't assert changed pixels there.
                             if(fx.x!=22 && fx.x!=26) pass=pass && filtered!=clean;
+                            if(pass && (fx.x==19 || fx.x==20)) {
+                                const uint32_t phase=static_cast<uint32_t>(fx.w)%65521u;
+                                for(unsigned y=0;y<540 && pass;y+=17)for(unsigned x=0;x<960;x+=19) {
+                                    uint32_t h=(x*257u+y*911u+phase*3571u)%65521u;
+                                    h=(h*h+12345u)%65521u;h=(h*25173u+13849u)%65521u;
+                                    const float delta=fx.y*.01f*255*(2.f*h/65521.f-1.f);
+                                    size_t index=(size_t(y)*960+x)*4;
+                                    for(int channel=0;channel<3;channel++) {
+                                        int expected=static_cast<int>(std::round(std::clamp(clean[index+channel]+delta,0.f,255.f)));
+                                        if(std::abs(int(filtered[index+channel])-expected)>2)pass=false;
+                                    }
+                                    if(filtered[index+3]!=clean[index+3])pass=false;
+                                }
+                            }
                             if(fx.x==20) {
                                 p.ordered[0].value.w+=1;
                                 pass=pass && capture(p,repeat) && filtered!=repeat;

@@ -272,6 +272,14 @@ internal static class GpuAdvancedContractTests
         var longFrame=longPlan.Evaluate(2).Layers[0];
         Require(longFrame.OrderedStack[31].Value.X==10 && longFrame.OrderedStack[31].Flags.X==1 &&
             longFrame.Operation.Z>0,"Full 32-entry stack and independent animated mask constants.");
+        var lookAnimated=StackEffectRules.Create(StackEffectKind.ColourLook,new ColorGrade(Enabled:true,Exposure:.5)) with {
+            AmountKeys=new[]{new StackAmountKeyframe(0,0),new StackAmountKeyframe(4,1)} };
+        var lookPlan=GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with {
+            EffectStack=new[]{lookAnimated},Masks=analytic.Effects.Masks }}),Array.Empty<MediaAsset>());
+        var lookFrame=lookPlan.Evaluate(2).Layers[0];
+        Require(lookFrame.Operation.Z>0 && lookFrame.OrderedStack[0].Flags.X==1 &&
+            lookFrame.OrderedStack[0].Flags.Y==0 && lookFrame.OrderedStack[0].Flags.Z==1 &&
+            Math.Abs(lookFrame.OrderedStack[0].First.X-.5f)<1e-6,"Masked animated look retains both grade and endpoint metadata.");
         var secondaryGraph=StackEffectFilterBuilder.Video(new[]{secondary});
         Require(secondaryGraph.Contains("blend=all_expr") && secondaryGraph.Contains("pa0_0"),
             "Secondary keyframes must build endpoint appearance branches.");

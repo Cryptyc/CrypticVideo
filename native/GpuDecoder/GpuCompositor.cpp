@@ -1339,7 +1339,12 @@ class Compositor {
             [](const HistoryFrame& a,const HistoryFrame& b){return a.used<b.used;});
         if(!frame->raster.texture) {
             try {
-                CheckNewScratchBytes(frameBytes);
+                // Reserve room for required effect/composite targets before
+                // admitting optional history cache storage.
+                uint64_t reserve=frameBytes;
+                for(const auto& scratch:_effectScratch)if(!scratch.texture)reserve+=frameBytes;
+                for(const auto& scratch:_pingpong)if(!scratch.texture)reserve+=frameBytes*2;
+                CheckNewScratchBytes(reserve);
                 InitTarget(frame->raster,false);
             } catch(...) {
                 // Optional cache allocation failure must not disable the
@@ -1654,6 +1659,8 @@ class Compositor {
         EnsureStackShader();
         if(params.advancedColour.w!=1)throw std::runtime_error("Invalid ordered GPU flag.");
         int required=params.spatialEffects.x>0?3:2;
+        uint64_t estimatedSamples=0;
+        const uint64_t pixels=uint64_t(_width)*_height;
         for(int mask=0;mask<std::clamp(static_cast<int>(params.operation.z),0,4);mask++)
             if(static_cast<int>(params.maskBank[mask].z)>1)
                 throw std::runtime_error("Ordered GPU corner pin unsupported.");
@@ -1667,6 +1674,35 @@ class Compositor {
                 throw std::runtime_error("Unsupported ordered GPU effect.");
             if(entry.flags.x==1)required=4;
             if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==23 || effect.x==25)required=std::max(required,3);
+            // Estimate a conservative upper bound before issuing any stack
+            // draws. A 32-slot stack must not imply unbounded GPU time.
+            const bool animated=entry.flags.x==1;
+            const float amount=animated?entry.first.y:effect.y;
+            const float radiusParam=animated?entry.first.w:effect.z;
+            if(!std::isfinite(amount) || !std::isfinite(radiusParam))
+                throw std::runtime_error("Invalid ordered endpoint workload.");
+            uint64_t taps=1;
+            if(effect.x==22) {
+                const int r=std::max(1,static_cast<int>(std::floor(std::clamp(amount,0.f,4.f)*_width/960.0f+.5f)));
+                taps=uint64_t(2*r+1)*(2*r+1)*(r==1?1:8);
+            } else if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25) {
+                const float sigma=effect.x==8?std::clamp(amount,0.f,10.f):
+                    (effect.x==25?10.f:std::clamp(radiusParam,1.f,32.f))*_width/960.f;
+                taps=4+4*static_cast<uint64_t>(std::ceil(3*sigma)/2);
+            } else if(effect.x==12 || effect.x==14 || effect.x==24 || effect.x==26 || effect.x==9)taps=9;
+            else if(effect.x==23)taps=5; // compact reduction visits each input pixel only twice
+            uint64_t corners=1;
+            if(animated) {
+                if(effect.x==27)corners=std::abs(entry.flags.z-entry.flags.y)>1e-6f?2:1;
+                else {
+                    if(std::abs(entry.first.y-entry.first.x)>1e-6f)corners*=2;
+                    if(std::abs(entry.first.w-entry.first.z)>1e-6f)corners*=2;
+                    if(std::abs(entry.second.y-entry.second.x)>1e-6f)corners*=2;
+                }
+            }
+            estimatedSamples+=pixels*(taps+2)*corners;
+            if(estimatedSamples>500000000ull)
+                throw std::runtime_error("Ordered GPU stack exceeds bounded shader work; use software rendering.");
         }
         const uint64_t bytes=uint64_t(_width)*_height*4*required;
         if(bytes>128ull*1024*1024)
@@ -1690,6 +1726,7 @@ class Compositor {
             const Float4& look,const Float4& extra,int slot,ID3D11ShaderResourceView* protectedView) -> ID3D11ShaderResourceView* {
             if(effect.x==0 || (effect.x!=5 && std::abs(effect.y)<.000001f))return src;
             if(effect.x==22) {
+                if(effect.y<0 || effect.y>4)throw std::runtime_error("Invalid GPU median radius.");
                 const int radius=std::max(1,static_cast<int>(std::floor(effect.y*_width/960.0f+.5f)));
                 const uint64_t samples=uint64_t(_width)*_height*(2*radius+1)*(2*radius+1)*8;
                 if(radius>1 && samples>350000000ull)
