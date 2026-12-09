@@ -1,6 +1,6 @@
 #pragma once
 // Included by the D3D11 compositor. All methods run on its serialized worker.
-// The shared image is still owned by the compositor while the compute pass reads it.
+// Compute reads a private GPU snapshot, never an imported shared output.
 class GpuScopes {
     static constexpr UINT bins=96, cells=bins*bins, words=1024+5*cells+1;
     ComPtr<ID3D11ComputeShader> shader, hdrShader;
@@ -20,8 +20,8 @@ void main(uint3 tid:SV_DispatchThreadID) {
     uint3 rgb=(uint3)round(saturate(frame.Load(int3(x,y,0)).rgb)*255.0);
 #ifdef HDR
     float3 p=pow(saturate(frame.Load(int3(x,y,0)).rgb),1.0/(2523.0/32.0));
-    float3 linear=pow(max(p-3424.0/4096.0,0)/max(2413.0/128.0-2392.0/128.0*p,1e-6),1.0/(2610.0/16384.0));
-    float lum=dot(linear,float3(.2627,.6780,.0593));
+    float3 linearLight=pow(max(p-3424.0/4096.0,0)/max(2413.0/128.0-2392.0/128.0*p,1e-6),1.0/(2610.0/16384.0));
+    float lum=dot(linearLight,float3(.2627,.6780,.0593));
     float q=pow(saturate(lum),2610.0/16384.0);
     uint l=(uint)round(saturate(pow((3424.0/4096.0+2413.0/128.0*q)/(1+2392.0/128.0*q),2523.0/32.0))*255);
     float encodedLuma=dot(float3(rgb),float3(.2627,.6780,.0593));
@@ -34,6 +34,10 @@ void main(uint3 tid:SV_DispatchThreadID) {
 #endif
     uint wx=min(95u,x*96u/w);
     uint wy=95u-l*96u/256u;
+#ifdef HDR
+    float pqLum=saturate(pow((3424.0/4096.0+2413.0/128.0*q)/(1+2392.0/128.0*q),2523.0/32.0));
+    wy=95u-min(95u,(uint)(pqLum*96.0));
+#endif
     uint vx=(uint)clamp((u+.5)*96.0,0.0,95.0);
     uint vy=(uint)clamp((.5-v)*96.0,0.0,95.0);
     InterlockedAdd(counts[rgb.r],1);
@@ -54,8 +58,11 @@ void main(uint3 tid:SV_DispatchThreadID) {
             if(!hdr || hdrShader) return true;
             ComPtr<ID3DBlob> bc,err;
             const D3D_SHADER_MACRO defines[]={{"HDR","1"},{nullptr,nullptr}};
-            return SUCCEEDED(D3DCompile(code,std::strlen(code),nullptr,defines,nullptr,"main","cs_5_0",0,0,&bc,&err)) &&
-                SUCCEEDED(device->CreateComputeShader(bc->GetBufferPointer(),bc->GetBufferSize(),nullptr,&hdrShader));
+            if(FAILED(D3DCompile(code,std::strlen(code),nullptr,defines,nullptr,"main","cs_5_0",0,0,&bc,&err)) ||
+                FAILED(device->CreateComputeShader(bc->GetBufferPointer(),bc->GetBufferSize(),nullptr,&hdrShader))) {
+                Reset(); unavailable=true; return false;
+            }
+            return true;
         }
         ComPtr<ID3DBlob> bytecode, errors;
         D3D11_BUFFER_DESC d{};

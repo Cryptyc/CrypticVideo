@@ -149,7 +149,8 @@ public partial class MainWindow
                 var sequence = project.ActiveSequenceId;
                 var revision = _revision;
                 var proxies = _proxies.Revision;
-                var snapshot = CapturePreviewSequence();
+                // Confidence monitoring must not inherit the main viewer's effect bypass/proxy substitution.
+                var snapshot = TimelineRenderService.Capture(project);
                 var plan = GpuCompositePlan.Build(snapshot, project.Media.ToArray(), nativeHdr: true);
                 var window = new NativeHdrMonitorWindow(plan, project.ColourSettings, () =>
                     !_closing && ReferenceEquals(project, _project) &&

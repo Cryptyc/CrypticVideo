@@ -29,6 +29,16 @@ internal static class HdrScopeMath
         }
         return total<=4L*count && over16*20<=count && severe*100<=count;
     }
+    internal static bool PassesTenBitYuv420Parity(ReadOnlySpan<byte> reference,ReadOnlySpan<byte> actual,int width,int height)
+    {
+        if(width<=0 || height<=0 || (width&1)!=0 || (height&1)!=0) return false;
+        long pixels=(long)width*height;
+        if(pixels*3!=reference.Length || reference.Length!=actual.Length) return false;
+        int y=checked((int)(pixels*2)), uv=checked((int)(pixels/2));
+        return PassesTenBitParity(reference[..y],actual[..y]) &&
+            PassesTenBitParity(reference.Slice(y,uv),actual.Slice(y,uv)) &&
+            PassesTenBitParity(reference[(y+uv)..],actual[(y+uv)..]);
+    }
     internal static double PqToNits(double pq)
     {
         if (!double.IsFinite(pq)) throw new ArgumentOutOfRangeException(nameof(pq));

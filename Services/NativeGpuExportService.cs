@@ -348,7 +348,7 @@ internal static class NativeGpuExportService
     {
         var info = Tool("ffprobe");
         Add(info, "-v", "error", "-show_entries",
-            "stream=codec_name,codec_type,width,height,pix_fmt,avg_frame_rate,nb_frames,start_time,duration,color_range,color_space,color_transfer,color_primaries,sample_rate,channels",
+            "stream=codec_name,codec_type,width,height,pix_fmt,profile,chroma_location,avg_frame_rate,nb_frames,start_time,duration,color_range,color_space,color_transfer,color_primaries,sample_rate,channels",
             "-of", "json", output);
         var json = await RunTextAsync(info, "Native delivery metadata validation", token,
             TimeSpan.FromSeconds(45)).ConfigureAwait(false);
@@ -361,7 +361,7 @@ internal static class NativeGpuExportService
         var colour=sequence.ColourSettings ?? new ColourManagementSettings();
         if (colour.ExportMaxCll==0 && colour.ExportMaxFall==0) return;
         var info=Tool("ffprobe");
-        Add(info,"-v","error","-read_intervals","%+#1","-show_frames","-of","json",path);
+        Add(info,"-v","error","-read_intervals","%+#32","-select_streams","v:0","-show_frames","-of","json",path);
         var json=await RunTextAsync(info,"HDR10 content light validation",token,TimeSpan.FromSeconds(45)).ConfigureAwait(false);
         using var doc=JsonDocument.Parse(json);
         if (doc.RootElement.TryGetProperty("frames",out var frames))
@@ -403,7 +403,9 @@ internal static class NativeGpuExportService
         var start = Real(v, "start_time");
         if (Value(v, "codec_name") != (settings.Codec == ExportVideoCodec.Hevc ? "hevc" : "h264") ||
             Integer(v, "width") != settings.Width || Integer(v, "height") != settings.Height ||
-            Value(v, "pix_fmt") != (hdr ? "yuv420p10le" : "yuv420p") || !correctRate || Integer(v, "nb_frames") != count ||
+            Value(v, "pix_fmt") != (hdr ? "yuv420p10le" : "yuv420p") ||
+            (hdr && (Value(v,"profile")!="Main 10" || Value(v,"chroma_location") !=
+                (settings.OutputColour==VideoColourSpace.Rec2020Hlg?"topleft":"left"))) || !correctRate || Integer(v, "nb_frames") != count ||
             !double.IsFinite(duration) || Math.Abs(duration - count / rate.Value) > .001 ||
             !double.IsFinite(start) || Math.Abs(start) > .001 ||
             Value(v, "color_range") != "tv" || Value(v, "color_space") != VideoColourManagement.MatrixTag(settings.OutputColour) ||
@@ -464,7 +466,7 @@ internal static class NativeGpuExportService
             expected.ReadExactly(referencePixels);
             if (hdr)
             {
-                if (!HdrScopeMath.PassesTenBitParity(referencePixels,pixels))
+                if (!HdrScopeMath.PassesTenBitYuv420Parity(referencePixels,pixels,settings.Width,settings.Height))
                     throw new InvalidOperationException($"Native HDR delivery differs from 10-bit FFmpeg reference at frame {frames[index]}.");
                 return;
             }

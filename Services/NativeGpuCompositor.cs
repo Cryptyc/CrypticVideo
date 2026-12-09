@@ -124,7 +124,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             if (result != 0 || handle == IntPtr.Zero)
                 throw new NotSupportedException(
                     "Native GPU compositor could not initialise. It needs a " +
-                    "D3D11 feature-level 11 GPU able to share all decoder textures.");
+                    "D3D11 feature-level 11 GPU able to share all decoder textures. " + api.Error(IntPtr.Zero));
             if (api.SurfaceCount(handle) != MaximumSurfaces)
             {
                 api.Close(handle);

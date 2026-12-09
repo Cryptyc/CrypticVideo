@@ -140,7 +140,7 @@ internal sealed class GpuCompositePlan
                 fx.EffectPreset != ClipEffectPreset.None ||
                 fx.EffectStack?.Any(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) == true ||
                 fx.Masks?.Any(m => m.Enabled) == true ||
-                clip.SoftwareEffectStack is not null ||
+                clip.SoftwareEffectStack is not null || Math.Abs(clip.SoftwareEffectTimeOffset)>1e-8 ||
                 clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve) ||
                 (clip.VideoTransition == VideoTransitionKind.None &&
                     (clip.VideoFadeIn != 0 || clip.VideoFadeOut != 0))))

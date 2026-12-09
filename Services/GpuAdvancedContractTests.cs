@@ -96,6 +96,11 @@ internal static class GpuAdvancedContractTests
             "10-bit delivery comparison");
         Require(!HdrScopeMath.PassesTenBitParity(new byte[]{0,2},new byte[]{0,3}),
             "10-bit delivery cannot silently pass clipped data");
+        var yuv=new byte[12]; var wrongChroma=new byte[12]; wrongChroma[8]=30;
+        Require(HdrScopeMath.PassesTenBitYuv420Parity(yuv,yuv,2,2) &&
+            !HdrScopeMath.PassesTenBitYuv420Parity(yuv,wrongChroma,2,2) &&
+            !HdrScopeMath.PassesTenBitYuv420Parity(yuv,yuv,3,2),
+            "each HDR delivery plane must independently pass ten-bit fidelity");
 
         var adjustment = Adjustment();
         var graph = GpuCompositePlan.Build(Sequence(adjustment),
