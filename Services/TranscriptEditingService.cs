@@ -6,7 +6,7 @@ namespace CrypticVideo.Services;
 internal static class TranscriptEditingService
 {
     internal sealed record Row(string ClipId, string MediaId, SourceTranscript Transcript,
-        int Passage, int Word, double Start, double End, string Text, string Speaker, bool Estimated)
+        int Passage, int Word, double Start, double End, string Text, string Speaker, bool Estimated, string Instance = "")
     {
         public override string ToString() =>
             $"{Start:0.000}–{End:0.000}  {Speaker}  {Text}" + (Estimated ? " [estimated]" : "");
@@ -60,18 +60,27 @@ internal static class TranscriptEditingService
     {
         using var document = System.Text.Json.JsonDocument.Parse(json);
         var segments = document.RootElement.GetProperty("segments");
+        IReadOnlyList<TranscriptSpeechRegion>? speech = null;
+        if (document.RootElement.TryGetProperty("speech_regions", out var regions))
+        {
+            if (regions.ValueKind != System.Text.Json.JsonValueKind.Array || regions.GetArrayLength() > 100000)
+                throw new InvalidDataException("Invalid voice activity regions.");
+            speech = regions.EnumerateArray().Select(r => new TranscriptSpeechRegion(
+                r.GetProperty("start").GetDouble(), Math.Min(media.DurationSeconds, r.GetProperty("end").GetDouble()))).ToArray();
+        }
         var passages = new List<TranscriptPassage>();
         foreach (var segment in segments.EnumerateArray())
         {
             if (passages.Count >= 50000) throw new InvalidDataException("Too many transcript segments.");
             var start = segment.GetProperty("start").GetDouble();
-            var end = segment.GetProperty("end").GetDouble();
+            var end = Math.Min(media.DurationSeconds, segment.GetProperty("end").GetDouble());
             var text = segment.GetProperty("text").GetString()?.Trim() ?? "";
             var speaker = segment.TryGetProperty("speaker", out var label) && label.ValueKind == System.Text.Json.JsonValueKind.String
                 ? label.GetString() ?? "" : "";
             if (segment.TryGetProperty("words", out var list) && list.ValueKind == System.Text.Json.JsonValueKind.Array)
             {
                 var words = new List<TranscriptWord>();
+                if (list.GetArrayLength() > 500) throw new InvalidDataException("Too many words in one segment.");
                 foreach (var word in list.EnumerateArray())
                 {
                     if (words.Count >= 500) throw new InvalidDataException("Too many words in one segment.");
@@ -79,9 +88,16 @@ internal static class TranscriptEditingService
                         a.ValueKind != System.Text.Json.JsonValueKind.Number || b.ValueKind != System.Text.Json.JsonValueKind.Number)
                         continue;
                     var value = word.GetProperty("word").GetString()?.Trim() ?? "";
-                    if (value.Length > 0) words.Add(new(value, a.GetDouble(), b.GetDouble(), false));
+                    var wordSpeaker = word.TryGetProperty("speaker", out var ws) && ws.ValueKind == System.Text.Json.JsonValueKind.String ? ws.GetString() ?? "" : "";
+                    if (value.Length > 0 && b.GetDouble() > a.GetDouble())
+                        words.Add(new(value, Math.Max(start, a.GetDouble()), Math.Min(end, b.GetDouble()), false, wordSpeaker));
                 }
-                passages.Add(new(text, start, end, speaker, words.ToArray()));
+                if (words.Count == 0)
+                {
+                    var estimated = Import(media, new[] { new CaptionCue(start, end, text, Speaker: speaker) });
+                    passages.AddRange(estimated.Passages.Select(p => p with { Words = p.Words.Select(w => w with { Estimated = true }).ToArray() }));
+                }
+                else passages.Add(new(text, start, end, speaker, words.ToArray()));
             }
             else
             {
@@ -90,55 +106,49 @@ internal static class TranscriptEditingService
                     Words = p.Words.Select(w => w with { Estimated = true }).ToArray() }));
             }
         }
-        var result = new SourceTranscript(media.SourceGeneration, passages.OrderBy(p => p.Start).ToArray());
-        if (result.Passages.Count == 0 || !SourceTranscript.Valid(result, media.DurationSeconds, media.HasAudio))
+        var result = new SourceTranscript(media.SourceGeneration, passages.OrderBy(p => p.Start).ToArray(), speech);
+        if ((result.Passages.Count == 0 && result.SpeechRegions is null) || !SourceTranscript.Valid(result, media.DurationSeconds, media.HasAudio))
             throw new InvalidDataException("Invalid or overlapping timed transcript JSON.");
         return result;
     }
 
-    internal static bool Eligible(EditorProject project, TimelineClip clip)
-    {
-        if (clip.Title is not null || clip.IsAdjustmentLayer || clip.TimeRemap.Enabled ||
-            !string.IsNullOrEmpty(clip.SourceSequenceId) || !string.IsNullOrEmpty(clip.MulticamGroupId))
-            return false;
-        if (clip.IsAudio) return true;
-        if (clip.SuppressEmbeddedAudio) return false;
-        return string.IsNullOrEmpty(clip.LinkGroupId) ||
-            !project.Clips.Any(c => c.IsAudio && c.LinkGroupId == clip.LinkGroupId);
-    }
+    // Kept for the legacy per-clip raw audio analysis, which cannot
+    // decode a nested reference or time-remapped audio window directly.
+    internal static bool Eligible(EditorProject project, TimelineClip clip) =>
+        TranscriptProjection.Audible(project.ActiveSequence, clip) && !clip.TimeRemap.Enabled &&
+        string.IsNullOrEmpty(clip.SourceSequenceId) && string.IsNullOrEmpty(clip.MulticamGroupId);
 
     internal static Row[] Rows(EditorProject project, bool words)
     {
         var rows = new List<Row>();
-        var sources = project.Media.ToDictionary(m => m.Id);
-        foreach (var clip in project.Clips.Where(c => Eligible(project, c)))
+        foreach (var window in TranscriptProjection.Windows(project))
         {
-            if (!sources.TryGetValue(clip.MediaId, out var media) || !media.HasAudio ||
-                media.SourceSettings.Transcript is not { } transcript ||
-                transcript.Generation != media.SourceGeneration) continue;
+            if (TranscriptProjection.Transcript(window) is not { } transcript) continue;
             for (var i = 0; i < transcript.Passages.Count; i++)
             {
                 var p = transcript.Passages[i];
-                if (p.End <= clip.SourceIn || p.Start >= clip.SourceIn + clip.Duration) continue;
-                void Add(int word, double start, double end, string text, bool estimated)
+                if (p.Start >= window.SourceEnd) break;
+                if (p.End <= window.SourceStart) continue;
+                void Add(int word, double start, double end, string text, string speaker, bool estimated)
                 {
-                    var a = Math.Max(start, clip.SourceIn);
-                    var b = Math.Min(end, clip.SourceIn + clip.Duration);
+                    var a = Math.Max(start, window.SourceStart);
+                    var b = Math.Min(end, window.SourceEnd);
                     if (b <= a) return;
-                    rows.Add(new Row(clip.Id, media.Id, transcript, i, word,
-                        clip.Start + a - clip.SourceIn, clip.Start + b - clip.SourceIn,
-                        text, p.Speaker, estimated || a > start + 1e-7 || b < end - 1e-7));
+                    if (rows.Count >= 200000) throw new InvalidOperationException("Transcript view exceeds 200,000 rows; use a shorter sequence.");
+                    rows.Add(new Row(window.RootClipId, window.Media.Id, transcript, i, word,
+                        window.At(a), window.At(b), text, speaker,
+                        estimated || a > start + 1e-7 || b < end - 1e-7, window.Path));
                 }
                 if (words)
                     for (var j = 0; j < p.Words.Count; j++)
                     {
                         var w = p.Words[j];
-                        Add(j, w.Start, w.End, w.Text, w.Estimated);
+                        Add(j, w.Start, w.End, w.Text, string.IsNullOrEmpty(w.Speaker) ? p.Speaker : w.Speaker, w.Estimated);
                     }
-                else Add(-1, p.Start, p.End, p.Text, false);
+                else Add(-1, p.Start, p.End, p.Text, p.Speaker, false);
             }
         }
-        return rows.OrderBy(r => r.Start).ThenBy(r => r.ClipId).ThenBy(r => r.Word).ToArray();
+        return rows.OrderBy(r => r.Start).ThenBy(r => r.Instance).ThenBy(r => r.Word).ToArray();
     }
 
     internal static bool Filler(Row row) => row.Word >= 0 &&
@@ -147,18 +157,35 @@ internal static class TranscriptEditingService
 
     internal static bool Current(EditorProject project, Row row)
     {
-        var clip = project.Clips.FirstOrDefault(c => c.Id == row.ClipId);
-        var media = project.Media.FirstOrDefault(m => m.Id == row.MediaId);
-        if (clip is null || media is null || clip.MediaId != media.Id ||
-            !Eligible(project, clip) || !ReferenceEquals(media.SourceSettings.Transcript, row.Transcript) ||
-            media.SourceGeneration != row.Transcript.Generation ||
+        var window = TranscriptProjection.Windows(project, row.ClipId)
+            .FirstOrDefault(w => w.Path == row.Instance && w.Media.Id == row.MediaId);
+        if (window is null || !ReferenceEquals(TranscriptProjection.Transcript(window), row.Transcript) ||
             row.Passage < 0 || row.Passage >= row.Transcript.Passages.Count) return false;
         var p = row.Transcript.Passages[row.Passage];
-        if (row.Word >= p.Words.Count) return false;
+        if (row.Word < -1 || row.Word >= p.Words.Count) return false;
         var a = row.Word < 0 ? p.Start : p.Words[row.Word].Start;
         var b = row.Word < 0 ? p.End : p.Words[row.Word].End;
-        return Math.Abs(clip.Start + Math.Max(a, clip.SourceIn) - clip.SourceIn - row.Start) < 1e-7 &&
-            Math.Abs(clip.Start + Math.Min(b, clip.SourceIn + clip.Duration) - clip.SourceIn - row.End) < 1e-7;
+        var start = Math.Max(a, window.SourceStart);
+        var end = Math.Min(b, window.SourceEnd);
+        return end > start && Math.Abs(window.At(start) - row.Start) < 1e-7 &&
+            Math.Abs(window.At(end) - row.End) < 1e-7;
+    }
+
+    internal static SourceTranscript RefineWord(MediaAsset media, SourceTranscript transcript,
+        int passage, int word, double start, double end, string speaker)
+    {
+        if (passage < 0 || passage >= transcript.Passages.Count ||
+            word < 0 || word >= transcript.Passages[passage].Words.Count)
+            throw new ArgumentException("Select one source word.");
+        var passages = transcript.Passages.ToArray();
+        var p = passages[passage];
+        var words = p.Words.ToArray();
+        words[word] = words[word] with { Start = start, End = end, Estimated = false, Speaker = speaker };
+        passages[passage] = p with { Words = words };
+        var result = transcript with { Passages = passages };
+        if (transcript.Generation != media.SourceGeneration || !SourceTranscript.Valid(result, media.DurationSeconds, media.HasAudio))
+            throw new ArgumentException("Word bounds must be ordered, non-overlapping and inside the source passage.");
+        return result;
     }
 
     // Must be called inside the shared timeline transaction: any failed range

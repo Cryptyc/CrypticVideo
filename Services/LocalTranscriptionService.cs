@@ -68,7 +68,7 @@ internal static class LocalTranscriptionService
         }
     }
 
-    private static async Task RunAsync(string executable, IEnumerable<string> args,
+    internal static async Task RunAsync(string executable, IEnumerable<string> args,
         CancellationToken token)
     {
         var info = new ProcessStartInfo
@@ -84,7 +84,7 @@ internal static class LocalTranscriptionService
         token = child.ExecutionToken;
         var process = child.Process;
         // Keep stdout drained to prevent a full pipe blocking the process.
-        var outputTask = process.StandardOutput.ReadToEndAsync(token);
+        var outputTask = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, token);
         await process.WaitForExitAsync(token);
         var error = await child.Errors.WaitAsync(token);
         await outputTask;
