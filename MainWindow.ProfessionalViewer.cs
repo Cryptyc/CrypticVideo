@@ -15,6 +15,7 @@ namespace CrypticVideo;
 /// </summary>
 public partial class MainWindow
 {
+    private NativeHdrMonitorWindow? _nativeHdrMonitor;
     private ProfessionalViewerOverlay? _professionalViewerOverlay;
     private Button? _professionalGuidesButton, _professionalSignalButton,
         _professionalZebraButton, _professionalHdrButton;
@@ -133,6 +134,34 @@ public partial class MainWindow
             "The source HDR working space and final HDR export remain intact. " +
             "Requires an eligible 16:9 sequence no longer than five minutes.");
         tools.Children.Add(_professionalHdrButton);
+        var nativeHdr = new Button
+        {
+            Content = "Native HDR monitor", Classes = { "ghost" },
+            Padding = new Avalonia.Thickness(9, 5), FontSize = 11
+        };
+        ToolTip.SetTip(nativeHdr, "Experimental independent HDR10 monitor. Requires Windows HDR and matching original 10-bit tagged PQ/HLG video. Unsupported edits retain the SDR viewer.");
+        nativeHdr.Click += (_, _) =>
+        {
+            try
+            {
+                if (_nativeHdrMonitor is not null) { _nativeHdrMonitor.Activate(); return; }
+                var project = _project;
+                var sequence = project.ActiveSequenceId;
+                var revision = _revision;
+                var proxies = _proxies.Revision;
+                var snapshot = CapturePreviewSequence();
+                var plan = GpuCompositePlan.Build(snapshot, project.Media.ToArray(), nativeHdr: true);
+                var window = new NativeHdrMonitorWindow(plan, project.ColourSettings, () =>
+                    !_closing && ReferenceEquals(project, _project) &&
+                    sequence == project.ActiveSequenceId && revision == _revision &&
+                    proxies == _proxies.Revision ? project.PlayheadSeconds : null);
+                _nativeHdrMonitor = window;
+                window.Closed += (_, _) => { if (ReferenceEquals(_nativeHdrMonitor, window)) _nativeHdrMonitor = null; };
+                window.Show(this);
+            }
+            catch (Exception ex) { _nativeHdrMonitor = null; SetStatus("Native HDR monitor unavailable: " + ex.Message); }
+        };
+        tools.Children.Add(nativeHdr);
         var inspectDisplay = new Button
         {
             Content = "Inspect display", Classes = { "ghost" }, FontSize = 11,

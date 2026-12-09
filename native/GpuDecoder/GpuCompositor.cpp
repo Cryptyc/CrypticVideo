@@ -1874,6 +1874,13 @@ __declspec(dllexport) int __cdecl cv_composite_hdr_window(void* handle,HWND wind
     catch(const std::exception& e){c->SetError(e);return -1;}
     catch(...){return -1;}
 }
+__declspec(dllexport) int __cdecl cv_composite_hdr_validate(void* handle) noexcept {
+    if(!handle) return -1;
+    auto* c=reinterpret_cast<Compositor*>(handle);
+    try {c->ValidateHdrOutput();return 0;}
+    catch(const std::exception& e){c->SetError(e);return -1;}
+    catch(...){return -1;}
+}
 __declspec(dllexport) int __cdecl cv_composite_hdr_present(void* handle,int slot) noexcept {
     if(!handle) return -1;
     auto* c=reinterpret_cast<Compositor*>(handle);

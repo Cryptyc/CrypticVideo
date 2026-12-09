@@ -25,6 +25,7 @@ internal sealed class NativeGpuCompositor : IDisposable
         { return "DXGI display information unavailable; rebuild the optional native DLL."; }
     }
     internal void OpenHdrWindow(IntPtr window, int peak, int cll, int fall) => _api.OpenHdrWindow(_handle,window,peak,cll,fall);
+    internal void ValidateHdrDisplay() => _api.ValidateHdrDisplay(_handle);
     internal void PresentHdr(int slot) => _api.PresentHdr(_handle,slot);
     internal void RequestScopes(bool enabled) => _api.RequestScopes(_handle, enabled);
     internal ColorScopeSample? ReadScopes()
@@ -299,6 +300,9 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly HdrOpenDelegate? _hdrOpen;
         private readonly HdrWindowDelegate? _hdrWindow;
         private readonly HdrPresentDelegate? _hdrPresent;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int HdrValidateDelegate(IntPtr handle);
+        private readonly HdrValidateDelegate? _hdrValidate;
         private readonly FrameDelegate _frame;
         private readonly DiscardDelegate _discard;
         private readonly CaptureDelegate _capture;
@@ -414,6 +418,8 @@ internal sealed class NativeGpuCompositor : IDisposable
                     "GPU compositor ABI mismatch. Rebuild the advanced-mask " +
                     "live-update DLL with -p:BuildNativeGpuDecoder=true.");
             _open = Get<OpenDelegate>("cv_composite_open");
+            if (NativeLibrary.TryGetExport(dll,"cv_composite_hdr_validate",out var hdrValidate))
+                _hdrValidate=Marshal.GetDelegateForFunctionPointer<HdrValidateDelegate>(hdrValidate);
             if (NativeLibrary.TryGetExport(dll,"cv_composite_open_hdr",out var hdrOpen) &&
                 NativeLibrary.TryGetExport(dll,"cv_composite_hdr_window",out var hdrWindow) &&
                 NativeLibrary.TryGetExport(dll,"cv_composite_hdr_present",out var hdrPresent))
@@ -541,6 +547,11 @@ internal sealed class NativeGpuCompositor : IDisposable
         {
             if (_hdrWindow is null || _hdrWindow(handle,window,peak,cll,fall)!=0)
                 throw new InvalidOperationException("Native HDR window failed: "+Error(handle));
+        }
+        public void ValidateHdrDisplay(IntPtr handle)
+        {
+            if (_hdrValidate is null || _hdrValidate(handle)!=0)
+                throw new InvalidOperationException("Native HDR display unavailable: "+Error(handle));
         }
         public void PresentHdr(IntPtr handle,int slot)
         {

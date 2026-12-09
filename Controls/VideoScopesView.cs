@@ -25,6 +25,7 @@ internal sealed class VideoScopesView : Control
             Color.FromArgb((byte)(30 + i * 22), 113, 220, 218))).ToArray();
     private ColorScopeSample? _data;
     private ScopeDisplayMode _mode;
+    public bool HdrNits { get; init; }
 
     public ScopeDisplayMode Mode
     {
@@ -117,9 +118,25 @@ internal sealed class VideoScopesView : Control
 
     private void DrawWaveform(DrawingContext context, Rect rect)
     {
-        Grid(context, rect);
-        if (_data is null) return;
-        PlotDensity(context, rect, _data.Waveform);
+        if (!HdrNits)
+        {
+            Grid(context, rect);
+            if (_data is not null) PlotDensity(context, rect, _data.Waveform);
+            return;
+        }
+        // The GPU waveform stores PQ-spaced luminance, derived from
+        // linear Rec.2020 RGB. Mark the actual absolute nit positions.
+        if (rect.Width < 65 || rect.Height < 20) return;
+        var plot = new Rect(rect.X + 52, rect.Y, rect.Width - 52, rect.Height);
+        if (_data is not null) PlotDensity(context, plot, _data.Waveform);
+        foreach (var nits in new[] { 0, 1, 10, 100, 203, 400, 1000, 4000, 10000 })
+        {
+            var y = plot.Bottom - plot.Height * HdrScopeMath.NitsToPq(nits);
+            context.DrawLine(new Pen(GridBrush, .7), new Point(plot.Left, y), new Point(plot.Right, y));
+            context.DrawText(new FormattedText(nits.ToString(),
+                System.Globalization.CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
+                new Typeface("Inter"), 9, LumaBrush), new Point(rect.Left, Math.Clamp(y - 5, rect.Top, rect.Bottom - 10)));
+        }
     }
 
     private void DrawVectorscope(DrawingContext context, Rect rect)

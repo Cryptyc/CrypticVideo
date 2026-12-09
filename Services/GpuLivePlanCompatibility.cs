@@ -12,6 +12,7 @@ internal static class GpuLivePlanCompatibility
     {
         if (current is null || next is null ||
             current.PreparedByFfmpeg || next.PreparedByFfmpeg ||
+            current.NativeHdrProfile != next.NativeHdrProfile ||
             current.Layers.Count != next.Layers.Count ||
             current.SourcePaths.Count != next.SourcePaths.Count ||
             current.VideoOutputNode != next.VideoOutputNode ||

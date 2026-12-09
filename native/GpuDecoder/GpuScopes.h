@@ -4,9 +4,11 @@
 class GpuScopes {
     static constexpr UINT bins=96, cells=bins*bins, words=1024+5*cells+1;
     ComPtr<ID3D11ComputeShader> shader, hdrShader;
-    ComPtr<ID3D11Buffer> counts, staging;
+    ComPtr<ID3D11Buffer> counts;
+    struct Readback { ComPtr<ID3D11Buffer> staging; ComPtr<ID3D11Query> ready; bool pending{}, current{}; };
+    std::array<Readback,3> ring;
     ComPtr<ID3D11UnorderedAccessView> uav;
-    bool pending=false, unavailable=false;
+    bool unavailable=false;
     static constexpr const char* code=R"HLSL(
 Texture2D<float4> frame : register(t0);
 RWStructuredBuffer<uint> counts : register(u0);
@@ -75,8 +77,14 @@ void main(uint3 tid:SV_DispatchThreadID) {
         d.Usage=D3D11_USAGE_STAGING;
         d.BindFlags=0; d.MiscFlags=0; d.StructureByteStride=0;
         d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
-        if(FAILED(device->CreateBuffer(&d,nullptr,&staging)) ||
-            FAILED(device->CreateComputeShader(bytecode->GetBufferPointer(),
+        D3D11_QUERY_DESC query{}; query.Query=D3D11_QUERY_EVENT;
+        for(auto& slot:ring) {
+            if(FAILED(device->CreateBuffer(&d,nullptr,&slot.staging)) ||
+               FAILED(device->CreateQuery(&query,&slot.ready))) {
+                Reset(); unavailable=true; return false;
+            }
+        }
+        if(FAILED(device->CreateComputeShader(bytecode->GetBufferPointer(),
                 bytecode->GetBufferSize(),nullptr,&shader))) {
             Reset(); unavailable=true; return false;
         }
@@ -84,13 +92,21 @@ void main(uint3 tid:SV_DispatchThreadID) {
     }
 public:
     void Reset() noexcept {
-        pending=false; shader.Reset(); hdrShader.Reset(); counts.Reset(); staging.Reset(); uav.Reset();
+        shader.Reset(); hdrShader.Reset(); counts.Reset(); uav.Reset();
+        for(auto& slot:ring) slot=Readback{};
     }
-    void Invalidate() noexcept { pending=false; }
+    // Superseded frames cannot relabel a delayed scope result as current.
+    void Invalidate() noexcept { for(auto& slot:ring) slot.current=false; }
     void Submit(ID3D11Device* device,ID3D11DeviceContext* context,
         ID3D11ShaderResourceView* input,UINT width,UINT height,bool hdr=false) noexcept {
-        pending=false;
         if(!Initialize(device,hdr)) return;
+        Readback* free=nullptr;
+        for(auto& slot:ring) {
+            if(slot.pending && !slot.current && context->GetData(slot.ready.Get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH)==S_OK)
+                slot.pending=false;
+            if(!free && !slot.pending) free=&slot;
+        }
+        if(!free) return;
         const UINT zeros[4]{};
         context->ClearUnorderedAccessViewUint(uav.Get(),zeros);
         context->CSSetShader(hdr?hdrShader.Get():shader.Get(),nullptr,0);
@@ -103,19 +119,25 @@ public:
         context->CSSetShaderResources(0,1,&noInput);
         context->CSSetUnorderedAccessViews(0,1,&noOutput,nullptr);
         context->CSSetShader(nullptr,nullptr,0);
-        context->CopyResource(staging.Get(),counts.Get());
-        pending=true;
+        context->CopyResource(free->staging.Get(),counts.Get());
+        context->End(free->ready.Get());
+        free->pending=true; free->current=true;
     }
     // Called only after the existing compositor fence; never introduces a
     // second wait or flush. If the result cannot be mapped, skip the sample.
     bool Read(ID3D11DeviceContext* context,UINT* output,int capacity) noexcept {
-        if(!pending || !output || capacity!=static_cast<int>(words)) return false;
-        pending=false;
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if(context->Map(staging.Get(),0,D3D11_MAP_READ,
-            D3D11_MAP_FLAG_DO_NOT_WAIT,&mapped)!=S_OK) return false;
-        std::memcpy(output,mapped.pData,words*sizeof(UINT));
-        context->Unmap(staging.Get(),0);
-        return true;
+        if(!output || capacity!=static_cast<int>(words)) return false;
+        for(auto& slot:ring) {
+            if(!slot.pending || !slot.current ||
+               context->GetData(slot.ready.Get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH)!=S_OK) continue;
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if(context->Map(slot.staging.Get(),0,D3D11_MAP_READ,D3D11_MAP_FLAG_DO_NOT_WAIT,&mapped)!=S_OK)
+                return false;
+            std::memcpy(output,mapped.pData,words*sizeof(UINT));
+            context->Unmap(slot.staging.Get(),0);
+            slot.pending=false; slot.current=false;
+            return true;
+        }
+        return false;
     }
 };
