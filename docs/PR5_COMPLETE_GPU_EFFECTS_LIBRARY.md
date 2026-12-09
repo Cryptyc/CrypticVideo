@@ -16,3 +16,4 @@ Run PlaybackEffectsChecks for managed ABI, effect opcodes, deterministic clock, 
 - Exact-clock preview rounds using the transport frame index and decoder sessions reopen when strictness changes.
 - Trim/crop retains original appearance endpoints and hold/easing semantics; native delivery parity samples effect key boundaries, interval midpoints and temporal warm-up.
 - Legacy blur uses actual raster pixels and filters alpha; masked adjustment overlays respect filtered alpha. Optional stack shader compilation is isolated from ordinary GPU timelines. Projected memory budget and decoded depth are checked before the new path runs.
+- Nonlinear basic grade animation (exposure, gamma, contrast, saturation and vibrance) uses bounded endpoint blending instead of incorrect direct parameter interpolation. Secondary-key edits have explicit graph-invalidation regression coverage.

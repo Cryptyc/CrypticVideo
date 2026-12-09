@@ -359,7 +359,9 @@ internal sealed class GpuCompositePlan
         (effect.AmountKeys is { Count: > 0 } && !StackEffectRules.IsTemporal(effect.Kind) &&
             effect.Kind != StackEffectKind.ColourLook &&
             (ExpandedSpatial(effect.Kind) || NewRasterEffect(effect.Kind) ||
-             effect.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen));
+             effect.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen or
+                 StackEffectKind.Exposure or StackEffectKind.Gamma or StackEffectKind.Contrast or
+                 StackEffectKind.Saturation or StackEffectKind.Vibrance));
 
     private static bool NativeEffect(StackEffectKind kind) => NewRasterEffect(kind) || ExpandedSpatial(kind) ||
         kind is StackEffectKind.Grayscale or StackEffectKind.Sepia or StackEffectKind.Exposure or

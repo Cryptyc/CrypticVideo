@@ -247,6 +247,14 @@ internal static class GpuAdvancedContractTests
             Math.Abs(StackEffectAutomation.Evaluate(held,3,1)-.8)<1e-6,"Trimmed hold key must not become a ramp.");
         var croppedPlan=GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with { EffectStack=new[]{cropped} }}),Array.Empty<MediaAsset>());
         Require(Math.Abs(croppedPlan.Evaluate(1).Layers[0].Polygon0.Z-.2f)<1e-6,"GPU retains cropped endpoint basis.");
+        var exposure=StackEffectRules.Create(StackEffectKind.Exposure) with {
+            AmountKeys=new[]{new StackAmountKeyframe(0,-2),new StackAmountKeyframe(4,2)} };
+        var exposurePlan=GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with {
+            EffectStack=new[]{exposure} }}),Array.Empty<MediaAsset>());
+        var exposureFrame=exposurePlan.Evaluate(2).Layers[0];
+        Require(exposureFrame.AdvancedColour.W==2 && exposureFrame.Effect0.Y==0 &&
+            exposureFrame.Polygon0.X==-2 && exposureFrame.Polygon0.Y==2,
+            "Nonlinear exposure animation must blend endpoint appearances, not evaluate zero stops at its midpoint.");
         var secondaryGraph=StackEffectFilterBuilder.Video(new[]{secondary});
         Require(secondaryGraph.Contains("blend=all_expr") && secondaryGraph.Contains("pa0_0"),
             "Secondary keyframes must build endpoint appearance branches.");
