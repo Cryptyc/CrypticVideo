@@ -73,7 +73,8 @@ internal static class IntelligentMediaSearch
                 var items = await run(token).ConfigureAwait(false);
                 if (key != await modelKey().ConfigureAwait(false))
                     throw new InvalidDataException("Model changed during analysis.");
-                await store.PublishAsync(asset, MediaSearchIndexStore.Create(asset, stamp, kind, key, items), token).ConfigureAwait(false);
+                await PublishComponentAsync(store, asset, MediaSearchIndexStore.Create(asset, stamp, kind, key, items),
+                    priority, token).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
             catch (Exception ex) when (!UiErrorGuard.IsFatal(ex)) { errors.Add(kind + ": " + ex.Message); }
@@ -121,8 +122,19 @@ internal static class IntelligentMediaSearch
         var transcript = TranscriptEditingService.Import(asset, cues, joinWordCues: true, trustSingleWordCues: false)
             with { RecordingStamp = new(stamp.Size, stamp.LastWriteTicks) };
         if (key != Identity()) throw new InvalidDataException("Whisper model changed during analysis.");
-        await store.PublishAsync(asset, MediaSearchIndexStore.Create(asset, stamp, "dialogue", key,
-            Array.Empty<Observation>(), transcript), token).ConfigureAwait(false);
+        await PublishComponentAsync(store, asset, MediaSearchIndexStore.Create(asset, stamp, "dialogue", key,
+            Array.Empty<Observation>(), transcript), background ? GlobalResourceManager.Priority.Low : GlobalResourceManager.Priority.Normal,
+            token).ConfigureAwait(false);
+    }
+
+    // No process lease is held here: each inference helper has already exited.
+    // Budget serialization, cache enumeration, eviction and disk publication too.
+    private static async Task PublishComponentAsync(MediaSearchIndexStore store, MediaAsset asset,
+        MediaSearchIndexStore.Component component, GlobalResourceManager.Priority priority, CancellationToken token)
+    {
+        using var lease = await GlobalResourceManager.Shared.AcquireAsync(priority,
+            1, 1, token, "Publish media search component").ConfigureAwait(false);
+        await store.PublishAsync(asset, component, lease.Token).ConfigureAwait(false);
     }
 
     internal static async Task<SourceTranscript?> GeneratedTranscriptAsync(MediaAsset asset, CancellationToken token)
