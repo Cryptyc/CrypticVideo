@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -17,6 +18,13 @@ internal static class RenderingFidelityV2
     private const int Height = RenderingFidelityService.Height;
     private static readonly RenderingFidelityService.Limits EncodedLimits = new(10, 35, 10);
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    private sealed record PlaneError(double MeanAbsoluteError, int P95, int Maximum,
+        double SignedBias, bool Passed);
+    private sealed record HdrSample(long Frame, PlaneError Luma, PlaneError ChromaU, PlaneError ChromaV)
+    {
+        public bool Passed => Luma.Passed && ChromaU.Passed && ChromaV.Passed;
+    }
+
     private sealed record Scene(string Name, EditorProject Project, long[] Frames,
         VideoColourSpace Output, bool Native, bool Audio);
     private sealed record Sample(long Frame, double Seconds, string ReferenceSha256,
@@ -79,7 +87,13 @@ internal static class RenderingFidelityV2
                 "p=bt2020:t=" + VideoColourManagement.TransferTag(profile) +
                 ":m=bt2020nc:r=limited:npl=203,format=yuv420p10le",
                 "-c:v", "ffv1", "-pix_fmt", "yuv420p10le" });
-        else args.AddRange(new[] { "-c:v", "libx264", "-preset", "fast", "-crf", "15", "-pix_fmt", "yuv420p" });
+        else
+        {
+            // Make the incoming 60 fps clip visually distinguishable at cuts and
+            // mask boundaries, not just the same pattern sampled at a new rate.
+            if (rate == 60) args.AddRange(new[] { "-vf", "hflip,hue=h=60" });
+            args.AddRange(new[] { "-c:v", "libx264", "-preset", "fast", "-crf", "15", "-pix_fmt", "yuv420p" });
+        }
         args.AddRange(new[] { "-threads", "2", "-color_primaries", VideoColourManagement.PrimariesTag(profile),
             "-color_trc", VideoColourManagement.TransferTag(profile),
             "-colorspace", VideoColourManagement.MatrixTag(profile), "-color_range", "tv", "-y", path });
@@ -184,22 +198,106 @@ internal static class RenderingFidelityV2
             Require(transform.EndsWith(suffix, StringComparison.Ordinal), "Unexpected HDR tone map");
             filter = transform[..^suffix.Length] + filter;
         }
-        filter += ",select='" + string.Join("+", scene.Frames.Select(frame => "eq(n\\," + Number(frame) + ")")) + "'";
+        filter += "," + Selection(scene.Frames);
         var info = Command("ffmpeg", new[] { "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-threads", "2", "-filter_threads", "2", "-i", path, "-map", "0:v:0", "-an",
-            "-vf", filter, "-fps_mode", "passthrough", "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1" });
-        await using var child = await ChildProcess.StartScheduledAsync(info, "Fidelity delivery decode",
+            "-threads", "2", "-filter_threads", "2", "-i", path, "-map", "0:v:0", "-an", "-vf", filter });
+        return await ReadRawAsync(info, scene.Frames.Length, "bgra", RenderingFidelityService.FrameBytes, token);
+    }
+
+    private static string Selection(IEnumerable<long> frames) =>
+        "select='" + string.Join("+", frames.Select(frame => "eq(n\\," + Number(frame) + ")")) + "'";
+
+    private static async Task<byte[][]> ReadRawAsync(ProcessStartInfo info, int count,
+        string pixelFormat, int frameBytes, CancellationToken token)
+    {
+        foreach (var arg in new[] { "-fps_mode", "passthrough", "-pix_fmt", pixelFormat,
+            "-threads:v", "1", "-f", "rawvideo", "pipe:1" }) info.ArgumentList.Add(arg);
+        await using var child = await ChildProcess.StartScheduledAsync(info, "Fidelity sample decode",
             token, GlobalResourceManager.Priority.Normal, executionLimit: TimeSpan.FromMinutes(3));
         var stream = child.Process.StandardOutput.BaseStream;
-        var frames = new byte[scene.Frames.Length][];
+        var frames = new byte[count][];
         for (var i = 0; i < frames.Length; i++)
         {
-            frames[i] = new byte[RenderingFidelityService.FrameBytes];
+            frames[i] = new byte[frameBytes];
             await stream.ReadExactlyAsync(frames[i], child.ExecutionToken);
         }
         Require(await stream.ReadAsync(new byte[1], child.ExecutionToken) == 0, "Extra delivery sample");
         await child.WaitForSuccessAsync("Delivery decode failed", child.ExecutionToken);
         return frames;
+    }
+
+    // 10-bit delivery is also checked before SDR tone mapping. Comparing
+    // just BGRA8 could hide HDR code-value differences compressed by the
+    // tone curve. The independent reference uses actual export input args.
+    private static async Task<HdrSample[]> CheckHdrAsync(string path, Scene scene,
+        RenderSequence sequence, ExportSettings settings, CancellationToken token)
+    {
+        var graph = TimelineRenderService.BuildFilterGraph(sequence, settings, includeAudio: false);
+        const string terminal = "format=yuv420p10le[vout]";
+        Require(graph.EndsWith(terminal, StringComparison.Ordinal),
+            "HDR reference did not end with 10-bit delivery format");
+        var script = Path.Combine(Path.GetDirectoryName(path)!, "hdr-reference-filter.txt");
+        await File.WriteAllTextAsync(script, graph[..^terminal.Length] + "format=yuv420p10le[hdr_ref];" +
+            "[hdr_ref]" + Selection(scene.Frames) + "[vout]", token);
+        var reference = Command("ffmpeg", new[] { "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-filter_complex_threads", "2" });
+        TimelineRenderService.AppendExportInputs(reference, sequence);
+        foreach (var arg in new[] { "-/filter_complex", script, "-map", "[vout]", "-an" })
+            reference.ArgumentList.Add(arg);
+        var delivery = Command("ffmpeg", new[] { "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-threads", "2", "-filter_threads", "2", "-i", path, "-map", "0:v:0", "-an",
+            "-vf", Selection(scene.Frames) });
+        // 4:2:0 planar: Y has W*H samples, Cb and Cr each W*H/4.
+        const int luma = Width * Height * 2, chroma = Width * Height / 2;
+        var gold = await ReadRawAsync(reference, scene.Frames.Length, "yuv420p10le", luma + 2 * chroma, token);
+        var actual = await ReadRawAsync(delivery, scene.Frames.Length, "yuv420p10le", luma + 2 * chroma, token);
+        return scene.Frames.Select((frame, i) => new HdrSample(frame,
+            ComparePlane(gold[i].AsSpan(0, luma), actual[i].AsSpan(0, luma)),
+            ComparePlane(gold[i].AsSpan(luma, chroma), actual[i].AsSpan(luma, chroma)),
+            ComparePlane(gold[i].AsSpan(luma + chroma, chroma), actual[i].AsSpan(luma + chroma, chroma)))).ToArray();
+    }
+
+    private static PlaneError ComparePlane(ReadOnlySpan<byte> gold, ReadOnlySpan<byte> actual)
+    {
+        Require(gold.Length > 0 && gold.Length == actual.Length && gold.Length % 2 == 0, "Invalid 10-bit plane size");
+        var histogram = new int[1024];
+        long total = 0, bias = 0;
+        var maximum = 0;
+        for (var i = 0; i < gold.Length; i += 2)
+        {
+            int a = BinaryPrimitives.ReadUInt16LittleEndian(gold[i..]);
+            int b = BinaryPrimitives.ReadUInt16LittleEndian(actual[i..]);
+            Require(a <= 1023 && b <= 1023, "Non-10-bit sample in HDR plane");
+            int delta = b - a, magnitude = Math.Abs(delta);
+            histogram[magnitude]++;
+            total += magnitude; bias += delta; maximum = Math.Max(maximum, magnitude);
+        }
+        int count = gold.Length / 2, threshold = (int)Math.Ceiling(.95 * count), cumulative = 0, p95 = 0;
+        for (; p95 < histogram.Length; p95++)
+        {
+            cumulative += histogram[p95];
+            if (cumulative >= threshold) break;
+        }
+        var mean = total / (double)count;
+        // Provisional limits in actual 10-bit code values, per plane.
+        return new PlaneError(mean, p95, maximum, bias / (double)count, mean <= 12 && p95 <= 50);
+    }
+
+    internal static void CheckHdrMetricContract()
+    {
+        byte[] zero = { 0, 0, 0, 0 };
+        byte[] changed = { 0, 2, 255, 3 }; // 512, 1023; never truncate to 8-bit
+        var exact = ComparePlane(zero, zero);
+        var error = ComparePlane(zero, changed);
+        Require(exact.Passed && exact.Maximum == 0 && !error.Passed &&
+            error.Maximum == 1023 && error.P95 == 1023 && error.MeanAbsoluteError == 767.5,
+            "10-bit code-value metric lost high bits");
+        try
+        {
+            ComparePlane(zero, new byte[] { 0, 4, 0, 0 });
+        }
+        catch (InvalidOperationException) { return; }
+        throw new InvalidOperationException("Metric accepted an out-of-range 10-bit value");
     }
 
     private static async Task<object> InspectDeliveryAsync(string path, Scene scene,
@@ -231,6 +329,23 @@ internal static class RenderingFidelityV2
             Field(video, "color_range") == "tv" &&
             Integer(video, "width") == Width && Integer(video, "height") == Height,
             "Encoded delivery signalling or resolution differs");
+        var ptsJson = await TextAsync("ffprobe", token, "-v", "error", "-select_streams", "v:0",
+            "-show_frames", "-show_entries", "frame=best_effort_timestamp", "-of", "json", path);
+        using var ptsDocument = JsonDocument.Parse(ptsJson);
+        var timestamps = ptsDocument.RootElement.GetProperty("frames").EnumerateArray()
+            .Select(f => Integer(f, "best_effort_timestamp")).ToArray();
+        var timebase = Field(video, "time_base").Split('/');
+        Require(timebase.Length == 2 && timestamps.LongLength == expected, "Missing video timestamps");
+        var tick = double.Parse(timebase[0], CultureInfo.InvariantCulture) /
+            double.Parse(timebase[1], CultureInfo.InvariantCulture);
+        Require(double.IsFinite(tick) && tick > 0, "Invalid stream timebase");
+        double maxPtsError = 0;
+        for (var i = 0; i < timestamps.Length; i++)
+        {
+            Require(i == 0 || timestamps[i] > timestamps[i - 1], "Non-increasing presentation timestamps");
+            maxPtsError = Math.Max(maxPtsError, Math.Abs(timestamps[i] * tick - SequenceTimecode.SecondsAt(i, rate)));
+        }
+        Require(maxPtsError <= tick + 1e-9, "Presentation timestamps do not follow the rational frame clock");
         Require(audio.Length == (scene.Audio ? 1 : 0), "Unexpected audio stream count");
         double? audioStart = null, audioEnd = null;
         if (scene.Audio)
@@ -247,6 +362,7 @@ internal static class RenderingFidelityV2
         }
         return new { Frames = frames, ExpectedFrames = expected, FrameRate = Field(video, "avg_frame_rate"),
             VideoStart = videoStart, VideoEnd = videoEnd, AudioStart = audioStart, AudioEnd = audioEnd,
+            MaxVideoPtsErrorSeconds = maxPtsError, VideoTimebase = Field(video, "time_base"),
             Colour = scene.Output.ToString(), PixelFormat = Field(video, "pix_fmt"),
             AudioEndpointToleranceSeconds = 1024d / 48000 };
     }
@@ -270,7 +386,7 @@ internal static class RenderingFidelityV2
             ["Scene"] = scene.Name, ["Status"] = "Failed", ["RequestedFrames"] = scene.Frames,
             ["NativeRequired"] = scene.Native && requireNative,
             ["NativeStatus"] = scene.Native ? "Not requested" : "Outside this scene's native acceptance scope",
-            ["Scope"] = "960x540 SDR monitor pixels; decoded MP4 with HDR tone mapped for comparison. Not physical HDR, long-run drift or memory certification."
+            ["Scope"] = "960x540 SDR monitor pixels and decoded MP4; HDR also compared per 10-bit Y/Cb/Cr plane. Not physical HDR, long-run drift or memory certification."
         };
         var samples = new List<Sample>();
         report["Samples"] = samples;
@@ -304,6 +420,14 @@ internal static class RenderingFidelityV2
             report["ExportResult"] = exported;
             report["Delivery"] = await InspectDeliveryAsync(output, scene, snapshot, token);
             var decoded = await ReadDeliveryAsync(output, scene, snapshot, token);
+            var hdrPassed = true;
+            if (hdr)
+            {
+                report["Stage"] = "10-bit HDR code-value comparison";
+                var hdrSamples = await CheckHdrAsync(output, scene, snapshot, settings, token);
+                report["HdrCodeValueSamples"] = hdrSamples;
+                hdrPassed = hdrSamples.Length == scene.Frames.Length && hdrSamples.All(s => s.Passed);
+            }
 
             report["Stage"] = "pixel comparisons";
             // Seek in deliberately nonmonotonic order, including an adjacent
@@ -337,7 +461,7 @@ internal static class RenderingFidelityV2
             report["Stage"] = "identity";
             var unchanged = await RenderingFidelitySourceIdentity.InputsUnchangedAsync(snapshot, sourceHash, token);
             report["InputsUnchanged"] = unchanged;
-            var pass = unchanged && graphExact && nativePassed && samples.Count == scene.Frames.Length &&
+            var pass = unchanged && graphExact && nativePassed && hdrPassed && samples.Count == scene.Frames.Length &&
                 samples.All(s => s.ReloadExact && s.PreviewVsReference.Passed &&
                     s.DeliveryVsReference.Passed && s.PreviewVsDelivery.Passed);
             report["Status"] = pass ? (scene.Native && requireNative ? "PassedNativeAndSoftware" : "PassedSoftware") : "Failed";
@@ -367,6 +491,7 @@ internal static class RenderingFidelityV2
             ["Runtime"] = Environment.Version.ToString(), ["OS"] = Environment.OSVersion.ToString(),
             ["SoftwareLimits"] = RenderingFidelityService.Limits.Software, ["EncodedLimits"] = EncodedLimits,
             ["NativeLimits"] = RenderingFidelityService.Limits.Native,
+            ["HdrCodeValueLimits"] = new { MeanAbsoluteError = 12, P95 = 50 },
             ["ThresholdsProvisional"] = true
         };
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(45));

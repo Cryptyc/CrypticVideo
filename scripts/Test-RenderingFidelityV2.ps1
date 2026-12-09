@@ -12,7 +12,8 @@ $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $appOut = Join-Path $repo 'bin\Debug\net10.0'
 $testProject = Join-Path $repo 'tests\PlaybackEffectsChecks\PlaybackEffectsChecks.csproj'
 if (-not $FfmpegDirectory) {
-    $FfmpegDirectory = Join-Path $appOut 'ffmpeg'
+    if ($env:CRYPTICVIDEO_FFMPEG_DIR) { $FfmpegDirectory = $env:CRYPTICVIDEO_FFMPEG_DIR }
+    else { $FfmpegDirectory = Join-Path $appOut 'ffmpeg' }
 }
 $FfmpegDirectory = (Resolve-Path $FfmpegDirectory).Path
 foreach ($tool in @('ffmpeg.exe', 'ffprobe.exe')) {

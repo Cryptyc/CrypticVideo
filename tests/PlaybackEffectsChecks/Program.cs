@@ -4004,6 +4004,9 @@ Check("FFV1 cache boundary math preserves absolute frame identity", () =>
     }
 });
 
+Check("fidelity 2.0 HDR code-value metric retains full precision", () =>
+    CrypticVideo.Tests.RenderingFidelityV2.CheckHdrMetricContract());
+
 Check("parity measurements detect pixel errors and produce finite JSON", () =>
 {
     const int pixels = 16;
