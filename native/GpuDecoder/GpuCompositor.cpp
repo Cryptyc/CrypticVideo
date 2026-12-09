@@ -172,7 +172,7 @@ float MaskCoverage(float2 uv) {
 }
 // Same normalized coverage equations as ClipMaskFilterBuilder.
 // Keep the old single-mask slots only for native diagnostic clients using
-// ABI 16; managed rendering always sends the bank count for active masks.
+// ABI 17; managed rendering always sends the bank count for active masks.
 float BankMaskCoverage(float2 uv,int index,int offset) {
     float4 header=MaskBank[offset+index];
     int kind=(int)header.x;
@@ -428,6 +428,15 @@ float4 PSStack(VSOut i):SV_TARGET {
     int kind=(int)effect.x;
     float amount=effect.y;
     float4 original=LayerImage.Sample(LinearSampler,uv);
+    if(kind==30) {
+        // Internal history accumulation: running weighted mean in FP16.
+        if(amount>=1)return original;
+        return float4(lerp(BaseImage.Sample(LinearSampler,uv).rgb,original.rgb,amount),original.a);
+    }
+    if(kind==28 || kind==29) {
+        float priorWeight=kind==28?7.0/12.0:2.0/3.0;
+        return float4(lerp(original.rgb,BaseImage.Sample(LinearSampler,uv).rgb,amount*priorWeight),original.a);
+    }
     if(kind==8 || kind==17 || kind==18 || kind==25) {
         float sigma=kind==25?10.0:(kind==8?max(.001,amount):clamp(effect.z,1.0,32.0));
         if(Operation.w<1.5)
@@ -496,6 +505,7 @@ float4 PSStack(VSOut i):SV_TARGET {
     }
     if(kind==23) {
         float block=max(1.0,floor(amount*MaskControl.z/960.0+.5));
+        if(block<=1)return original;
         float2 start=floor((i.position.xy-.5)/block)*block;
         float2 extent=min(float2(block,block),MaskControl.zw-start);
         float3 average=0;
@@ -1000,6 +1010,9 @@ class Compositor {
     std::vector<std::unique_ptr<Source>> _sources;
     std::array<RenderTexture, 2> _pingpong;
     std::array<RenderTexture, 3> _effectScratch;
+    std::array<RenderTexture, 2> _historyScratch;
+    ID3D11ShaderResourceView* _historyView{};
+    unsigned _historyIdle{};
     bool _effectScratchUsed{};
     unsigned _effectScratchIdle{};
     GpuScopes _scopes;
@@ -1232,6 +1245,14 @@ class Compositor {
         _pingpong[index]=RenderTexture{};
     }
 
+    void DropHistoryScratch() noexcept {
+        _historyView=nullptr;
+        for(auto& surface:_historyScratch) {
+            if(surface.texture) ++_textureEvictions;
+            surface=RenderTexture{};
+        }
+        _historyIdle=0;
+    }
     void DropEffectScratch() noexcept {
         for(auto& surface:_effectScratch) {
             if(surface.texture) ++_textureEvictions;
@@ -1253,6 +1274,9 @@ class Compositor {
 
     void EvictIdleTextures(const std::array<bool,kMaxStages>& active,int count) {
         const bool pressure=MemoryPressured();
+        if(_historyView) _historyIdle=0;
+        else _historyIdle=std::min(_historyIdle+1,120u);
+        if(pressure || count==0 || _historyIdle>=120) DropHistoryScratch();
         if(_effectScratchUsed) _effectScratchIdle=0;
         else _effectScratchIdle=std::min(_effectScratchIdle+1,120u);
         if(pressure || count==0 || _effectScratchIdle>=120) DropEffectScratch();
@@ -1455,7 +1479,7 @@ class Compositor {
                 throw std::runtime_error("Ordered GPU effect masks unsupported.");
         for(const auto& effect:params.effects) {
             if(effect.x==0) continue;
-            if(effect.x<1 || effect.x>27 || !std::isfinite(effect.x) ||
+            if(effect.x<1 || effect.x>29 || !std::isfinite(effect.x) ||
                 effect.x!=std::floor(effect.x) || !std::isfinite(effect.y) ||
                 !std::isfinite(effect.z) || !std::isfinite(effect.w))
                 throw std::runtime_error("Unsupported ordered GPU effect.");
@@ -1487,6 +1511,9 @@ class Compositor {
                 auto* horizontal=_effectScratch[next].view.Get();
                 next=freeSlot(input,horizontal);
                 DrawStackPass(horizontal,input,_effectScratch[next],effect,2,look,extra);
+            } else if(effect.x==28 || effect.x==29) {
+                if(slot!=0 || !_historyView) throw std::runtime_error("Missing exact GPU temporal history.");
+                DrawStackPass(input,_historyView,_effectScratch[next],effect,0,look,extra);
             } else DrawStackPass(input,nullptr,_effectScratch[next],effect,0,look,extra);
             input=_effectScratch[next].view.Get();
         }
@@ -1939,6 +1966,7 @@ public:
         _maskRasterUnavailable=false;
         for(size_t i=0;i<_pingpong.size();++i) DropScratch(i);
         DropEffectScratch();
+        DropHistoryScratch();
         for(auto& source:_sources) DropSource(*source);
         gDecoderPool.Trim(false);
         return _textureEvictions-before;
@@ -2027,6 +2055,7 @@ public:
             int count=0;
             _inputWaitMs=0;
             std::array<bool,kMaxStages> active{};
+            _historyView=nullptr;
             // PREPARE all inputs before submitting GPU draws. If a decoder
             // is busy we can release every keyed source immediately: no
             // shader has started reading a previous source's memory.
@@ -2047,7 +2076,51 @@ public:
                 double pts{};
                 int bits{};
                 if(!_sources[i]->decoder) OpenDecoder(*_sources[i]);
-                const int decoded=_exportEncoder ?
+                auto& temporal=layers[i].effects[0];
+                if((temporal.x==28 || temporal.x==29) && temporal.y>0.000001f) {
+                    auto& source=*_sources[i];
+                    if(_historyView || _hdrProfile || layers[i].additional.w!=1 ||
+                        !std::isfinite(temporal.z) || temporal.z<=0 || temporal.z>1 ||
+                        !std::isfinite(temporal.w) || temporal.w<0 || temporal.w>4 ||
+                        temporal.w!=std::floor(temporal.w) || MemoryPressured() ||
+                        uint64_t(_width)*_height*16>128ull*1024*1024)
+                        throw std::runtime_error("GPU temporal history exceeds supported clock or memory bounds.");
+                    for(auto& target:_historyScratch)
+                        if(!target.texture) InitTarget(target,false,DXGI_FORMAT_R16G16B16A16_FLOAT);
+                    const int prior=temporal.x==28?4:2;
+                    const int weights[]={1,1,2,3};
+                    int total=0;
+                    D3D11_VIEWPORT viewport{};
+                    viewport.Width=static_cast<float>(_width); viewport.Height=static_cast<float>(_height);
+                    viewport.MaxDepth=1;
+                    _context->RSSetViewports(1,&viewport);
+                    _context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    _context->VSSetShader(_vs.Get(),nullptr,0);
+                    for(int k=0;k<prior;k++) {
+                        const int back=std::min(prior-k,static_cast<int>(temporal.w));
+                        const double request=std::max(0.0,times[i]-back*static_cast<double>(temporal.z));
+                        const int historyDecoded=cv_gpu_decode_export(source.decoder,request,0,&pts,&bits);
+                        _inputWaitMs+=cv_gpu_input_wait_ms(source.decoder);
+                        if(historyDecoded!=0) throw std::runtime_error("Cannot decode exact GPU temporal history frame.");
+                        if(source.mutex->AcquireSync(1,40)!=S_OK)
+                            throw std::runtime_error("Cannot acquire GPU temporal history frame.");
+                        source.acquired=true;
+                        if(bits!=8)throw std::runtime_error("GPU temporal history requires 8-bit video.");
+                        const int weight=temporal.x==28?weights[k]:1;
+                        total+=weight;
+                        submitted=true; fenceAttempted=false; fenceComplete=false;
+                        DrawStackPass(source.view.Get(),_historyView,_historyScratch[k%2],
+                            Float4{30,static_cast<float>(weight)/total,0,0},0,Float4{},Float4{});
+                        fenceAttempted=true;
+                        WaitFence(); fenceComplete=true;
+                        Check(source.mutex->ReleaseSync(0),"Release GPU temporal history source");
+                        source.acquired=false;
+                        submitted=false; fenceAttempted=false; fenceComplete=false;
+                        _historyView=_historyScratch[k%2].view.Get();
+                    }
+                }
+                const bool exactClock=layers[i].additional.w==1;
+                const int decoded=(_exportEncoder || exactClock) ?
                     cv_gpu_decode_export(_sources[i]->decoder,times[i],0,&pts,&bits) :
                     cv_gpu_decode(_sources[i]->decoder,times[i],0,&pts,&bits);
                 _inputWaitMs+=cv_gpu_input_wait_ms(_sources[i]->decoder);
@@ -2070,7 +2143,7 @@ public:
                 if(acquire!=S_OK)
                     throw std::runtime_error("D3D11VA source mutex was abandoned or unavailable.");
                 source.acquired=true;
-                if(_exportEncoder && bits!=(_hdrProfile?10:8))
+                if((_exportEncoder || exactClock) && bits!=(_hdrProfile?10:8))
                     throw std::runtime_error("Native export source changed from the required bit depth.");
                 active[i]=true;
                 count++;
@@ -2254,7 +2327,7 @@ __declspec(dllexport) int __cdecl cv_composite_hdr_present(void* handle,int slot
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 12 adds explicit ring successor indices to mask vertices.
     // ABI 15 adds ordered raster effect opcodes and the AdvancedColour.w flag.
-    return 16;
+    return 17;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result) noexcept {
     if(!result) return -1;

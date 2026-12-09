@@ -14,7 +14,7 @@ internal sealed record GpuCompositeLayer(RenderClip Clip,
     double TrackOpacity, IReadOnlyList<ClipMask> Masks,
     ColorGrade BasicGrade, bool Grayscale, bool IsAdjustment = false,
     IReadOnlyList<int[]>? MaskPlans = null, ClipMask? CornerPin = null,
-    bool OrderedEffects = false);
+    bool OrderedEffects = false, bool ExactClock = false);
 
 /// <summary>
 /// Explicit blittable native ABI: 3662 float4 slots = 58592 bytes. Keep the
@@ -97,6 +97,10 @@ internal sealed class GpuCompositePlan
             throw new NotSupportedException(
                 "A native timeline supports at most four persistent D3D11VA video decoders.");
 
+        bool clockEffects = !nativeHdr && !preparedByFfmpeg && sequence.Clips.Any(c =>
+            c.Effects.EffectStack?.Any(e => e.Enabled && (StackEffectRules.IsTemporal(e.Kind) ||
+                e.Kind == StackEffectKind.AnimatedFilmGrain)) == true);
+        int temporalStages = 0;
         var list = new List<GpuCompositeLayer>();
         foreach (var node in nodes)
         {
@@ -120,8 +124,13 @@ internal sealed class GpuCompositePlan
             // Native timestamp requests do not implement the phase-preserving
             // software resampling lattice. Prepared CFR media is the only
             // exception: its frames have already been selected by FFmpeg.
-            if (!preparedByFfmpeg && clip.StableVideoClock)
+            if (!preparedByFfmpeg && clip.StableVideoClock && !clockEffects)
                 throw new NotSupportedException("Source frame clock requires phase-preserving FFmpeg preparation.");
+            if (clockEffects && (!NativeGpuExportService.IsFrameAligned(clip.Start, sequence.FrameRate) ||
+                !NativeGpuExportService.IsFrameAligned(clip.Duration, sequence.FrameRate) ||
+                (!clip.IsStillImage && !adjustment &&
+                 !NativeGpuExportService.IsFrameAligned(clip.SourceIn, sequence.FrameRate))))
+                throw new NotSupportedException("Native clock effects require frame-aligned edits and source in-points.");
             if (clip.SourceCorrection is { IsNeutral: false } ||
                 clip.SourceEffects?.Any(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) == true ||
                 clip.IsAudio || clip.NestedSequence is not null ||
@@ -179,7 +188,11 @@ internal sealed class GpuCompositePlan
             if (stack.Any(e => !StackEffectRules.IsValid(e, isAudio: false)))
                 throw new NotSupportedException("Invalid native effect parameters.");
             if (stack.Length > 4 || stack.Any(e => !NativeEffect(e.Kind)))
-                throw new NotSupportedException("Native GPU supports up to four non-temporal stack effects.");
+                throw new NotSupportedException("Native GPU supports up to four stack effects.");
+            int temporalCount = stack.Count(e => StackEffectRules.IsTemporal(e.Kind));
+            if (temporalCount != 0 && (!clockEffects || adjustment || clip.IsStillImage ||
+                temporalCount != 1 || !StackEffectRules.IsTemporal(stack[0].Kind) || ++temporalStages > 1))
+                throw new NotSupportedException("Native temporal effects require one first-pass video effect in the timeline.");
             if (stack.Any(e => e.Kind == StackEffectKind.ColourLook &&
                 (e.Grade is null || !SimpleGrade(e.Grade) || !e.Grade.Enabled)))
                 throw new NotSupportedException("Native Colour Look requires an enabled basic grade without LUTs, curves, wheels, shadows or highlights.");
@@ -239,7 +252,7 @@ internal sealed class GpuCompositePlan
                         e.Kind is not (StackEffectKind.Vignette or StackEffectKind.LensFlare)))) ||
                     stack.Any(e => (ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind) ||
                         e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen) &&
-                        e.AmountKeys is { Count: > 0 }) ||
+                        !StackEffectRules.IsTemporal(e.Kind) && e.AmountKeys is { Count: > 0 }) ||
                     Math.Abs(fx.Zoom - 1) > 1e-6 || Math.Abs(fx.RotationDegrees) > 1e-6 ||
                     Math.Abs(fx.PositionX) > 1e-6 || Math.Abs(fx.PositionY) > 1e-6 ||
                     clip.Keyframes.Any(k => k.Property is ClipKeyframeProperty.Zoom or
@@ -295,6 +308,10 @@ internal sealed class GpuCompositePlan
                         TimelineRenderService.RequiresStableSourceClock(asset, sequence.FrameRate,
                             false, false, false, false))
                         throw new NotSupportedException("Native preview requires matching source/sequence cadence.");
+                    if (clockEffects && (asset is null || asset.VariableFrameCadence == true ||
+                        !asset.HasVideo || !double.IsFinite(asset.FramesPerSecond) ||
+                        Math.Abs(asset.FramesPerSecond - sequence.FramesPerSecond) > .001))
+                        throw new NotSupportedException("Native clock effects require matching source cadence; exact PTS is verified by the decoder.");
                     if (asset is null || asset.IsMissing ||
                         asset.Width <= 0 || asset.Height <= 0 ||
                         Math.Abs(asset.Width / (double)asset.Height - 16d / 9d) > .005 ||
@@ -309,7 +326,7 @@ internal sealed class GpuCompositePlan
             list.Add(new GpuCompositeLayer(clip, track?.Opacity ?? 1,
                 masks, grade,
                 fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment,
-                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects));
+                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects,clockEffects));
         }
 
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
@@ -326,7 +343,8 @@ internal sealed class GpuCompositePlan
         kind is StackEffectKind.DropShadow or StackEffectKind.Glow or StackEffectKind.Halation or
             StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain or StackEffectKind.LensDistortion or
             StackEffectKind.NoiseReduction or StackEffectKind.Pixelation or StackEffectKind.EdgeDetection or
-            StackEffectKind.TiltShift or StackEffectKind.AdaptiveSharpen or StackEffectKind.ColourLook;
+            StackEffectKind.TiltShift or StackEffectKind.AdaptiveSharpen or StackEffectKind.ColourLook or
+            StackEffectKind.MotionTrails or StackEffectKind.TemporalShutterBlur;
 
     private static bool NativeEffect(StackEffectKind kind) => NewRasterEffect(kind) || ExpandedSpatial(kind) ||
         kind is StackEffectKind.Grayscale or StackEffectKind.Sepia or StackEffectKind.Exposure or
@@ -359,6 +377,11 @@ internal sealed class GpuCompositePlan
     private (double[] Times, GpuLayerConstants[] Layers) EvaluateCore(
         double timelineTime, long? exportIndex, SequenceFrameRate? exportRate)
     {
+        if (exportIndex is null && Layers.Any(l => l.ExactClock))
+        {
+            var frameRate = Graph.Snapshot.FrameRate;
+            timelineTime = SequenceTimecode.SecondsAt((long)Math.Floor(timelineTime * frameRate.Value + 1e-7), frameRate);
+        }
         var times = new double[Layers.Count];
         var output = new GpuLayerConstants[Layers.Count];
         for (var i = 0; i < Layers.Count; i++)
@@ -381,6 +404,13 @@ internal sealed class GpuCompositePlan
                         sourceTime = SequenceTimecode.SecondsAt(
                             (long)Math.Round(clip.SourceIn * rate.Value) + localFrame, rate);
                 }
+            }
+            if (active && l.ExactClock && exportIndex is null)
+            {
+                var rate = Graph.Snapshot.FrameRate;
+                var frame = (long)Math.Round(local * rate.Value);
+                local = SequenceTimecode.SecondsAt(frame, rate);
+                sourceTime = SequenceTimecode.SecondsAt((long)Math.Round(clip.SourceIn * rate.Value) + frame, rate);
             }
             times[i] = active
                 ? l.IsAdjustment || clip.IsStillImage ? 0 : sourceTime
@@ -464,6 +494,7 @@ internal sealed class GpuCompositePlan
                     fx.EffectPreset == ClipEffectPreset.Sharpen ? 1 : 0,
                     l.Grayscale ? 1 : 0,
                     fx.EffectPreset == ClipEffectPreset.Sepia ? 1 : 0),
+                Additional = new Vector4(0, 0, 0, l.ExactClock ? 1 : 0),
                 Operation = new Vector4(l.IsAdjustment ? 1 : 0, 0, 0, 0)
             };
             if (mask is { Shape: ClipMaskShape.Polygon, RingCount:1 } && (l.MaskPlans?[0].Sum() ?? mask.OutlineVertexCount) <= 16)
@@ -584,6 +615,8 @@ internal sealed class GpuCompositePlan
                     StackEffectKind.TiltShift => 25,
                     StackEffectKind.AdaptiveSharpen => 26,
                     StackEffectKind.ColourLook => 27,
+                    StackEffectKind.MotionTrails => 28,
+                    StackEffectKind.TemporalShutterBlur => 29,
                     _ => 0
                 };
                 // Both additional controls fit the existing effect slots.
@@ -594,6 +627,13 @@ internal sealed class GpuCompositePlan
                         StackEffectRules.Parameter(effect.Kind, 2) is null ? 0 :
                             (float)StackEffectRules.ParameterValue(effect, 2))
                     : new Vector4(kind, amount, 0, 0);
+                if (kind is 28 or 29)
+                {
+                    var rate = Graph.Snapshot.FrameRate;
+                    var prior = kind == 28 ? 4 : 2;
+                    effectValue.Z = (float)(1 / rate.Value);
+                    effectValue.W = (float)Math.Clamp(Math.Round(local * rate.Value), 0, prior);
+                }
                 if (kind == 20)
                     effectValue.W = (float)Math.Floor(local * StackEffectRules.ParameterValue(effect, 2) + .00001);
                 if (kind == 27)

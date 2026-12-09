@@ -231,7 +231,31 @@ internal static class GpuAdvancedContractTests
             }), Array.Empty<MediaAsset>());
         }
         catch (NotSupportedException) { temporalRejected = true; }
-        Require(temporalRejected, "Temporal effects must not disappear in native GPU rendering.");
+        Require(temporalRejected, "Temporal adjustment effects must not disappear in native GPU rendering.");
+        var temporalPath=Path.Combine(Path.GetTempPath(),"cv-temporal-"+Guid.NewGuid().ToString("N")+".mp4");
+        try
+        {
+            File.WriteAllBytes(temporalPath,new byte[]{0});
+            var clip=ordered with { IsAdjustmentLayer=false, IsStillImage=false, SourcePath=temporalPath,
+                SourceIn=1, StableVideoClock=true, Fit=CanvasFit.Fit,
+                Effects=ordered.Effects with { EffectStack=new[] {
+                    StackEffectRules.Create(StackEffectKind.MotionTrails),
+                    StackEffectRules.Create(StackEffectKind.Vignette) } }};
+            // Use aligned edit points at the default sequence cadence.
+            var rate=Sequence(clip).FrameRate;
+            clip=clip with { SourceIn=SequenceTimecode.SecondsAt(30,rate), Duration=SequenceTimecode.SecondsAt(120,rate) };
+            var asset=new MediaAsset { FilePath=temporalPath, HasVideo=true, Width=1920, Height=1080,
+                FramesPerSecond=rate.Value, NominalFramesPerSecond=rate.Value };
+            var temporalPlan=GpuCompositePlan.Build(Sequence(clip),new[]{asset});
+            var initial=temporalPlan.Evaluate(0).Layers[0];
+            var later=temporalPlan.Evaluate(SequenceTimecode.SecondsAt(6,rate)).Layers[0];
+            Require(initial.Effect0.X==28 && initial.Effect0.W==0 && later.Effect0.W==4 &&
+                later.Additional.W==1 && later.Effect1.X==10, "Exact temporal preroll clock and start clamp.");
+            var parameters=new[]{later};
+            ProfessionalViewerPolicy.ApplyGpuMonitor(parameters,new[]{1d},(ViewerSignalMode)1,.9);
+            Require(parameters[0].Additional.W==1,"Monitoring must preserve exact decoder clock.");
+        }
+        finally { File.Delete(temporalPath); }
         Require(graph.Evaluate(-1).Times[0] == -1 &&
             graph.Evaluate(6).Times[0] == -1,
             "Adjustment stage must obey clip visibility intervals.");
