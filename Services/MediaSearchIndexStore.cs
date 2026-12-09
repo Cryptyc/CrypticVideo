@@ -12,24 +12,23 @@ internal sealed class MediaSearchIndexStore
 {
     internal const int Version = 3;
     private const int MaxBytes = 8 * 1024 * 1024, MaxHeader = 1024 * 1024;
-    private const long DefaultBudget = 1024L * 1024 * 1024;
     private const int MaxResident = 64;
     internal static readonly string[] Kinds = { "scene", "visual", "audio", "dialogue" };
-    internal static MediaSearchIndexStore Shared { get; } = new(Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-        "CrypticVideo", "MediaSearch", "v3"));
+    internal static MediaSearchIndexStore Shared { get; } = new(PersistentCacheBudget.AnalysisDirectory, PersistentCacheBudget.Shared);
     internal sealed record Header(int Schema, MediaSourceFileStamp Stamp, string Generation,
         string Kind, string Model, IntelligentMediaSearch.Observation[] Items, string Publication);
     internal sealed record Payload(float[]?[]? Vectors = null, SourceTranscript? Transcript = null);
     internal sealed record Component(Header Header, Payload Payload);
     private sealed record Resident(long Size, long Ticks, Header Header, long Access);
     private readonly string _directory;
-    private readonly long _budget;
-    private readonly SemaphoreSlim _writes = new(1, 1);
+    private readonly PersistentCacheBudget _budget;
     private readonly object _gate = new();
     private readonly Dictionary<string, Resident> _resident = new(StringComparer.OrdinalIgnoreCase);
     private long _access;
-    internal MediaSearchIndexStore(string directory, long budget = DefaultBudget)
+    internal MediaSearchIndexStore(string directory, long budget = PersistentCacheBudget.DefaultBytes)
+        : this(directory, new PersistentCacheBudget(directory, budget)) { }
+
+    internal MediaSearchIndexStore(string directory, PersistentCacheBudget budget)
     {
         _directory = directory; _budget = budget;
     }
@@ -78,6 +77,7 @@ internal sealed class MediaSearchIndexStore
     internal async Task<Header?> ReadHeaderAsync(MediaAsset asset, string kind,
         MediaSourceFileStamp stamp, CancellationToken token)
     {
+        bool hit = false;
         try
         {
             token.ThrowIfCancellationRequested();
@@ -85,14 +85,21 @@ internal sealed class MediaSearchIndexStore
             var fi = new FileInfo(path);
             if (!fi.Exists || fi.Length > MaxBytes) return null;
             long size = fi.Length, ticks = fi.LastWriteTimeUtc.Ticks;
+            Header? residentHeader = null;
             lock (_gate)
             {
                 if (_resident.TryGetValue(path, out var r) && r.Size == size && r.Ticks == ticks &&
                     HeaderValid(r.Header, asset, kind, stamp))
                 {
                     _resident[path] = r with { Access = ++_access };
-                    return r.Header;
+                    residentHeader = r.Header;
                 }
+            }
+            if (residentHeader is not null)
+            {
+                hit = true;
+                _budget.Hit(path);
+                return residentHeader;
             }
             using var stream = Open(path);
             if (stream.Length > MaxBytes) return null;
@@ -111,18 +118,23 @@ internal sealed class MediaSearchIndexStore
                         _resident.Remove(_resident.MinBy(x => x.Value.Access).Key);
                 }
             }
+            hit = true;
+            _budget.Hit(path);
             return h;
         }
         catch (Exception ex) when (Recoverable(ex)) { return null; }
+        finally { if (!hit && !token.IsCancellationRequested) _budget.Miss(); }
     }
 
     internal async Task<Component?> ReadAsync(MediaAsset asset, string kind,
         MediaSourceFileStamp stamp, CancellationToken token)
     {
+        bool hit = false;
         try
         {
             token.ThrowIfCancellationRequested();
-            using var stream = Open(PathFor(asset, kind));
+            var path = PathFor(asset, kind);
+            using var stream = Open(path);
             if (stream.Length > MaxBytes) return null;
             using var reader = new StreamReader(stream, Encoding.UTF8);
             var line = await reader.ReadLineAsync(token).ConfigureAwait(false);
@@ -133,9 +145,13 @@ internal sealed class MediaSearchIndexStore
             if (payload is null) return null;
             var data = JsonSerializer.Deserialize<Payload>(payload);
             var c = data is null ? null : new Component(h!, data);
-            return ComponentValid(c, asset, kind, stamp) ? c : null;
+            if (!ComponentValid(c, asset, kind, stamp)) return null;
+            hit = true;
+            _budget.Hit(path);
+            return c;
         }
         catch (Exception ex) when (Recoverable(ex)) { return null; }
+        finally { if (!hit && !token.IsCancellationRequested) _budget.Miss(); }
     }
 
     internal async Task PublishAsync(MediaAsset asset, Component c, CancellationToken token)
@@ -145,43 +161,12 @@ internal sealed class MediaSearchIndexStore
             throw new InvalidDataException("Invalid or stale media analysis.");
         var header = JsonSerializer.Serialize(h);
         var contents = header + "\n" + JsonSerializer.Serialize(c.Payload);
-        var bytes = Encoding.UTF8.GetByteCount(contents);
-        if (header.Length > MaxHeader || bytes > MaxBytes || bytes > _budget)
+        var bytes = Encoding.UTF8.GetBytes(contents);
+        if (header.Length > MaxHeader || bytes.Length > MaxBytes)
             throw new InvalidDataException("Media search component exceeds cache limits.");
-        await _writes.WaitAsync(token).ConfigureAwait(false);
-        try
-        {
-            Directory.CreateDirectory(_directory);
-            var destination = PathFor(asset, h.Kind);
-            // Enforce a process-wide on-disk budget before writing. Only
-            // files owned by this cache are eligible for eviction.
-            var existing = new DirectoryInfo(_directory).EnumerateFiles("*.jsonl")
-                .Where(f => Kinds.Any(k => f.Name.EndsWith("." + k + ".jsonl", StringComparison.Ordinal)) &&
-                    f.Name.Length > 64 && f.Name[..64].All(Uri.IsHexDigit)).ToArray();
-            long total = existing.Sum(f => f.Length);
-            // Remove old generations first when space is needed, oldest publication first.
-            foreach (var f in existing.Where(f => !string.Equals(f.FullName, destination, StringComparison.OrdinalIgnoreCase))
-                         .OrderBy(f => f.LastWriteTimeUtc))
-            {
-                if (total + bytes <= _budget) break;
-                token.ThrowIfCancellationRequested();
-                try { long len = f.Length; f.Delete(); total -= len; lock (_gate) _resident.Remove(f.FullName); }
-                catch (IOException) { }
-                catch (UnauthorizedAccessException) { }
-            }
-            if (total + bytes > _budget)
-                throw new IOException("Media search cache is full; free disk space or clear the derived cache.");
-            var temp = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                await File.WriteAllTextAsync(temp, contents, token).ConfigureAwait(false);
-                token.ThrowIfCancellationRequested();
-                if (!h.Stamp.Matches(asset.FilePath)) throw new InvalidDataException("Recording changed during analysis.");
-                File.Move(temp, destination, overwrite: true);
-                lock (_gate) _resident.Remove(destination);
-            }
-            finally { try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
-        }
-        finally { _writes.Release(); }
+        var destination = PathFor(asset, h.Kind);
+        await _budget.PublishAsync(destination, bytes, () => h.Stamp.Matches(asset.FilePath), token)
+            .ConfigureAwait(false);
+        lock (_gate) _resident.Remove(destination);
     }
 }

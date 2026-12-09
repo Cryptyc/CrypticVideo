@@ -38,7 +38,7 @@ internal sealed class TimelineMediaCache : IDisposable
     private bool _disposed;
 
     private readonly record struct ChunkKey(
-        string MediaId, string Path, int Chunk, bool IsVideo,
+        string MediaId, string Path, int Chunk, bool IsVideo, string SourceGeneration,
         long SingleFrameMilliseconds = -1);
 
     private sealed class CacheEntry
@@ -76,7 +76,7 @@ internal sealed class TimelineMediaCache : IDisposable
         // The cache key includes the actual decoder path, so switching
         // original/proxy sources never reuses stale thumbnail bitmaps.
         var source = proxyVideoPath ?? media.FilePath;
-        var entry = Request(new ChunkKey(media.Id, source, chunk, true));
+        var entry = Request(new ChunkKey(media.Id, source, chunk, true, media.SourceGeneration));
         return entry?.Frames;
     }
 
@@ -96,7 +96,7 @@ internal sealed class TimelineMediaCache : IDisposable
         var milliseconds = (long)Math.Round(sourceSeconds * 1000,
             MidpointRounding.AwayFromZero);
         var entry = Request(new ChunkKey(media.Id, source, 0,
-            IsVideo: true, SingleFrameMilliseconds: milliseconds));
+            IsVideo: true, SourceGeneration: media.SourceGeneration, SingleFrameMilliseconds: milliseconds));
         return entry?.Frames is { Length: > 0 } frames ? frames[0] : null;
     }
 
@@ -104,7 +104,7 @@ internal sealed class TimelineMediaCache : IDisposable
     {
         if (_disposed || chunk < 0 || !media.HasAudio || string.IsNullOrWhiteSpace(media.FilePath))
             return null;
-        var entry = Request(new ChunkKey(media.Id, media.FilePath, chunk, false));
+        var entry = Request(new ChunkKey(media.Id, media.FilePath, chunk, false, media.SourceGeneration));
         return entry?.Peaks;
     }
 
@@ -112,7 +112,7 @@ internal sealed class TimelineMediaCache : IDisposable
     {
         if (_disposed || chunk < 0 || !media.HasAudio || string.IsNullOrWhiteSpace(media.FilePath))
             return null;
-        return Request(new ChunkKey(media.Id, media.FilePath, chunk, false))?.Pyramid;
+        return Request(new ChunkKey(media.Id, media.FilePath, chunk, false, media.SourceGeneration))?.Pyramid;
     }
 
     private CacheEntry? Request(ChunkKey key)
@@ -155,17 +155,19 @@ internal sealed class TimelineMediaCache : IDisposable
             acquired = true;
             if (key.IsVideo)
             {
-                var pixels = key.SingleFrameMilliseconds >= 0
-                    ? new[] { await TimelineMediaDecoder.ReadVideoFrameAsync(
-                        key.Path, key.SingleFrameMilliseconds / 1000d, token) }
-                    : await TimelineMediaDecoder.ReadVideoChunkAsync(
-                        key.Path, key.Chunk, token);
+                var pixels = await TimelineDerivedCache.Shared.VideoAsync(key.Path, key.Chunk,
+                    key.SingleFrameMilliseconds, async ct => key.SingleFrameMilliseconds >= 0
+                        ? new[] { await TimelineMediaDecoder.ReadVideoFrameAsync(
+                            key.Path, key.SingleFrameMilliseconds / 1000d, ct) }
+                        : await TimelineMediaDecoder.ReadVideoChunkAsync(key.Path, key.Chunk, ct), token,
+                    sourceGeneration: key.SourceGeneration);
                 Dispatcher.UIThread.Post(() => CompleteVideo(key, generation, pixels));
             }
             else
             {
-                var peaks = await TimelineMediaDecoder.ReadAudioChunkAsync(
-                    key.Path, key.Chunk, token);
+                var peaks = await TimelineDerivedCache.Shared.AudioAsync(key.Path, key.Chunk,
+                    ct => TimelineMediaDecoder.ReadAudioChunkAsync(key.Path, key.Chunk, ct), token,
+                    sourceGeneration: key.SourceGeneration);
                 var pyramid = new WaveformPeakPyramid(peaks);
                 Dispatcher.UIThread.Post(() => CompleteAudio(key, generation, peaks, pyramid));
             }

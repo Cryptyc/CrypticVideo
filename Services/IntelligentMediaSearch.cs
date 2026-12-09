@@ -21,14 +21,13 @@ internal static class IntelligentMediaSearch
 
     private const int MaxBytes = 8 * 1024 * 1024;
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
-    internal static string CacheDirectory => Path.Combine(Environment.GetFolderPath(
-        Environment.SpecialFolder.LocalApplicationData), "CrypticVideo", "MediaSearch", "v3");
+    internal static string CacheDirectory => PersistentCacheBudget.AnalysisDirectory;
     internal static bool ValidVector(float[] vector) => vector.Length is > 0 and <= 2048 &&
         vector.All(float.IsFinite) && vector.Sum(x => (double)x * x) is > .90 and < 1.10;
 
     internal static MediaSourceFileStamp? TryStamp(MediaAsset asset)
     {
-        try { return MediaSourceFileStamp.Capture(asset.FilePath); }
+        try { return MediaSourceFileStamp.CapturePersistent(asset.FilePath); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         { return null; }
     }
@@ -56,7 +55,7 @@ internal static class IntelligentMediaSearch
         string audio, CancellationToken token, bool force = false, bool scenes = false,
         bool background = true)
     {
-        var stamp = MediaSourceFileStamp.Capture(asset.FilePath);
+        var stamp = MediaSourceFileStamp.CapturePersistent(asset.FilePath);
         var store = MediaSearchIndexStore.Shared;
         var priority = background ? GlobalResourceManager.Priority.Low : GlobalResourceManager.Priority.Normal;
         var errors = new List<string>();
@@ -103,7 +102,7 @@ internal static class IntelligentMediaSearch
     internal static async Task AnalyzeSpeechAsync(MediaAsset asset, MediaSearchSettings settings,
         bool force, bool background, CancellationToken token)
     {
-        var stamp = MediaSourceFileStamp.Capture(asset.FilePath);
+        var stamp = MediaSourceFileStamp.CapturePersistent(asset.FilePath);
         var store = MediaSearchIndexStore.Shared;
         string Identity()
         {
@@ -196,7 +195,7 @@ internal static class IntelligentMediaSearch
     internal static bool TagMatches(MediaAsset asset, string kind, string query,
         IReadOnlyDictionary<string, TagSummary>? tags) =>
         query.Length > 0 && tags is not null && tags.TryGetValue(asset.Id, out var tag) &&
-        tag.Generation == asset.SourceGeneration && tag.Stamp.Matches(asset.FilePath) &&
+        tag.Generation == asset.SourceGeneration && (tag.Stamp with { SampleHash = null }).Matches(asset.FilePath) &&
         tag.Items.Any(i => i.Kind == kind && (query == "*" || Contains(i.Text, query)));
 
     internal static bool HitCurrent(Hit hit) =>
@@ -257,7 +256,7 @@ internal static class IntelligentMediaSearch
     {
         var t = asset.SourceSettings.Transcript;
         if (t is null && tags is not null && tags.TryGetValue(asset.Id, out var generated) &&
-            generated.Generation == asset.SourceGeneration && generated.Stamp.Matches(asset.FilePath))
+            generated.Generation == asset.SourceGeneration && (generated.Stamp with { SampleHash = null }).Matches(asset.FilePath))
             t = generated.GeneratedTranscript;
         return query.Length > 0 && t is not null && TranscriptEditingService.RecordingCurrent(asset, t) &&
             t.Passages.Any(p => Contains(p.Text + " " + p.Speaker, query));

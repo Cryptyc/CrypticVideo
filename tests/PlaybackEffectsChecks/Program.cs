@@ -139,6 +139,9 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("persistent derived cache reuse, corruption, source identity and shared disk budget", () =>
+    CrypticVideo.Tests.PersistentCacheChecks.RunAsync().GetAwaiter().GetResult());
+
 Check("latest operation ownership rejects replaced and cancelled results", () =>
 {
     var owner = new LatestOperation();
