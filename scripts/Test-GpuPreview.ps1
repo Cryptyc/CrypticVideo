@@ -52,14 +52,13 @@ function Check-Preview([string]$name, [bool]$accelerated) {
         '-f', 'rawvideo', '-y', $output)
 
     Write-Host "Checking $name decode..."
-    & $FfmpegPath @args
+    & $FfmpegPath @arguments
     $exit = $LASTEXITCODE
     $size = if (Test-Path -LiteralPath $output) {
         (Get-Item -LiteralPath $output).Length
     } else { 0 }
 
-    $valid = $exit -eq 0 -and $size -ge $expectedFrameBytes -and
-        ($size % $expectedFrameBytes) -eq 0
+    $valid = $exit -eq 0 -and $size -eq (5 * $expectedFrameBytes)
     if ($valid) {
         Write-Host ("PASS: {0} decoded {1} BGRA frames" -f $name,
             ($size / $expectedFrameBytes)) -ForegroundColor Green

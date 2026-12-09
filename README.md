@@ -81,6 +81,10 @@ Experimental native HDR: after rebuilding the optional DLL, choose a PQ or HLG w
 
 For the implementation details, supported features and limitations, see [GPU rendering Phase 3](docs/GPU_RENDERING_PHASE3.md), [Phase 4](docs/GPU_RENDERING_PHASE4.md) and [Phase 5](docs/GPU_RENDERING_PHASE5.md).
 
+## Local Windows integration validation
+
+Run the opt-in [Windows integration and regression gate](docs/WINDOWS_INTEGRATION_VALIDATION.md) before release. It records managed/native builds, shader compilation, stress and hardware smoke evidence without enabling CI.
+
 ## Publish (Windows x64)
 
 For a framework-dependent Release build:
