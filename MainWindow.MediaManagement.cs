@@ -337,6 +337,7 @@ public partial class MainWindow
         _pendingMediaProject = project;
         _pendingMediaSelection = selected;
         _mediaFilterPending = true;
+        ResetMediaDrag();
         list.IsEnabled = false;
         list.SelectedItems?.Clear();
         list.ItemsSource = Array.Empty<MediaAsset>();
@@ -356,7 +357,8 @@ public partial class MainWindow
             await Task.Delay(120, cts.Token);
             var ids = await Task.Run(() => MediaLibraryService.FilterAsync(snapshots, all, terms, used, cts.Token), cts.Token);
             if (!Current() || cts.IsCancellationRequested) return;
-            var byId = candidates.Where(project.Media.Contains).ToDictionary(a => a.Id, StringComparer.Ordinal);
+            var live = project.Media.ToHashSet();
+            var byId = candidates.Where(live.Contains).ToDictionary(a => a.Id, StringComparer.Ordinal);
             Publish(ids.Where(byId.ContainsKey).Select(id => byId[id]).ToArray());
         }
         catch (OperationCanceledException) { if (Current()) Publish(Array.Empty<MediaAsset>()); }

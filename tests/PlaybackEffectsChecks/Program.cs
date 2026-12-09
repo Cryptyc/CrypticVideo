@@ -138,18 +138,19 @@ Check("intelligent media search ranking, source stamps and dialogue query", () =
         "incompatible vectors compared");
     Expect(MediaLibraryService.Filter(project, project.Media, "dialogue:\"hello world\"").Count == 1,
         "quoted dialogue query failed");
-    var index = new IntelligentMediaSearch.Index(2, MediaSourceFileStamp.Capture(asset.FilePath), "test",
-        "visual", "", new[] { new IntelligentMediaSearch.Observation(1, "visual", "dog", new float[] { 1, 0 }) });
-    Expect(IntelligentMediaSearch.Valid(index, asset), "valid index rejected");
-    Expect(!IntelligentMediaSearch.Valid(index with { Items = new[] {
-        new IntelligentMediaSearch.Observation(11, "visual", "dog") } }, asset), "out-of-range timestamp accepted");
-    Expect(!IntelligentMediaSearch.Valid(index with { Items = new[] {
-        new IntelligentMediaSearch.Observation(1, "visual", "dog", new[] { float.NaN }) } }, asset), "invalid vector accepted");
+    var stamp = MediaSourceFileStamp.Capture(asset.FilePath);
+    var index = MediaSearchIndexStore.Create(asset, stamp, "visual", "visual",
+        new[] { new IntelligentMediaSearch.Observation(1, "visual", "dog", new float[] { 1, 0 }) });
+    Expect(MediaSearchIndexStore.ComponentValid(index, asset, "visual", stamp), "valid index rejected");
+    Expect(!MediaSearchIndexStore.ComponentValid(index with { Header = index.Header with { Items = new[] {
+        new IntelligentMediaSearch.Observation(11, "visual", "dog") } } }, asset, "visual", stamp), "out-of-range timestamp accepted");
+    Expect(!MediaSearchIndexStore.ComponentValid(index with { Payload = new MediaSearchIndexStore.Payload(new float[]?[] {
+        new[] { float.NaN } }) }, asset, "visual", stamp), "invalid vector accepted");
     var results = IntelligentMediaSearch.SearchAsync(project.Media.ToArray(), "hello world", "dialogue", null,
         CancellationToken.None).GetAwaiter().GetResult();
     Expect(results.Length == 1 && results[0].Time == 1, "source dialogue result or timestamp missing");
     var tagData = new Dictionary<string, IntelligentMediaSearch.TagSummary> {
-        [asset.Id] = new(index.Stamp, index.Generation, new[] {
+        [asset.Id] = new(stamp, asset.SourceGeneration, new[] {
             new IntelligentMediaSearch.Observation(1, "visual", "dog on beach"),
             new IntelligentMediaSearch.Observation(2, "audio", "applause"),
             new IntelligentMediaSearch.Observation(3, "scene", "Scene change") }) };
@@ -163,8 +164,80 @@ Check("intelligent media search ranking, source stamps and dialogue query", () =
     Expect(!IntelligentMediaSearch.HitCurrent(results[0]), "stale hit accepted");
     Expect(MediaLibraryService.Filter(project, project.Media, "visual:dog", generatedTags: tagData).Count == 0,
         "stale generated tag matched");
-    Expect(!IntelligentMediaSearch.Valid(index, asset), "stale index accepted");
+    Expect(!MediaSearchIndexStore.ComponentValid(index, asset, "visual", MediaSourceFileStamp.Capture(asset.FilePath)), "stale index accepted");
     Expect(MediaLibraryService.Filter(project, project.Media, "dialogue:\"hello world\"").Count == 0, "stale dialogue matched");
+});
+
+Check("media search component persistence, cancellation and independent publication", () =>
+{
+    using var recording = new TranscriptTestRecording();
+    var asset = new MediaAsset { FilePath = recording.Path, HasAudio = true, HasVideo = true,
+        DurationSeconds = 10, SourceGeneration = "components" };
+    var directory = Path.Combine(Path.GetTempPath(), "media-search-test-" + Guid.NewGuid().ToString("N"));
+    var token = CancellationToken.None;
+    try
+    {
+        var stamp = MediaSourceFileStamp.Capture(asset.FilePath);
+        var store = new MediaSearchIndexStore(directory);
+        var visual = MediaSearchIndexStore.Create(asset, stamp, "visual", "clip-model",
+            new[] { new IntelligentMediaSearch.Observation(1, "visual", "beach", new float[] { 1, 0 }) });
+        var audio = MediaSearchIndexStore.Create(asset, stamp, "audio", "ast-model",
+            new[] { new IntelligentMediaSearch.Observation(2, "audio", "applause") });
+        var scenes = MediaSearchIndexStore.Create(asset, stamp, "scene", "scene-v1",
+            new[] { new IntelligentMediaSearch.Observation(3, "scene", "cut") });
+        store.PublishAsync(asset, visual, token).GetAwaiter().GetResult();
+        store.PublishAsync(asset, audio, token).GetAwaiter().GetResult();
+        store.PublishAsync(asset, scenes, token).GetAwaiter().GetResult();
+        var bad = audio with { Header = audio.Header with { Items = new[] {
+            new IntelligentMediaSearch.Observation(30, "audio", "invalid") } } };
+        try { store.PublishAsync(asset, bad, token).GetAwaiter().GetResult(); throw new Exception("bad component accepted"); }
+        catch (InvalidDataException) { }
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        try { store.PublishAsync(asset, scenes, cts.Token).GetAwaiter().GetResult(); throw new Exception("cancelled write accepted"); }
+        catch (OperationCanceledException) { }
+        var refreshed = MediaSearchIndexStore.Create(asset, stamp, "scene", "scene-v2", Array.Empty<IntelligentMediaSearch.Observation>());
+        store.PublishAsync(asset, refreshed, token).GetAwaiter().GetResult();
+        var reopened = new MediaSearchIndexStore(directory);
+        Expect(reopened.ReadHeaderAsync(asset, "visual", stamp, token).GetAwaiter().GetResult()?.Items[0].Vector is null,
+            "lightweight header contains vector");
+        var v = reopened.ReadAsync(asset, "visual", stamp, token).GetAwaiter().GetResult();
+        Expect(v?.Payload.Vectors?[0]?[0] == 1, "scene reanalysis lost visual data");
+        Expect(reopened.ReadHeaderAsync(asset, "audio", stamp, token).GetAwaiter().GetResult()?.Publication == audio.Header.Publication,
+            "failed audio reanalysis replaced valid data");
+        Expect(reopened.ReadHeaderAsync(asset, "scene", stamp, token).GetAwaiter().GetResult()?.Model == "scene-v2",
+            "scene update not published");
+        var transcript = TranscriptEditingService.Import(asset, new[] { new CaptionCue(1, 2, "generated dialogue") });
+        var speech = MediaSearchIndexStore.Create(asset, stamp, "dialogue", "whisper-model",
+            Array.Empty<IntelligentMediaSearch.Observation>(), transcript);
+        store.PublishAsync(asset, speech, token).GetAwaiter().GetResult();
+        var derived = reopened.ReadAsync(asset, "dialogue", stamp, token).GetAwaiter().GetResult()?.Payload.Transcript;
+        Expect(derived?.Passages[0].Text == "generated dialogue" && asset.SourceSettings.Transcript is null,
+            "automatic speech mutated project annotation");
+        var summary = new Dictionary<string, IntelligentMediaSearch.TagSummary> {
+            [asset.Id] = new(stamp, asset.SourceGeneration, Array.Empty<IntelligentMediaSearch.Observation>(), derived) };
+        Expect(IntelligentMediaSearch.DialogueMatches(asset, "generated dialogue", summary), "derived dialogue not searchable");
+        asset.SourceSettings = asset.SourceSettings with { Transcript = TranscriptEditingService.Import(asset,
+            new[] { new CaptionCue(1, 2, "corrected") }) };
+        Expect(!IntelligentMediaSearch.DialogueMatches(asset, "generated dialogue", summary), "derived speech overrode authored transcript");
+
+        // A small, isolated quota forces eviction without touching real user indexes.
+        var quotaPath = Path.Combine(directory, "quota");
+        var quota = new MediaSearchIndexStore(quotaPath, 2000);
+        for (int i = 0; i < 8; i++)
+        {
+            var generation = new MediaAsset { FilePath = recording.Path, HasVideo = true,
+                DurationSeconds = 10, SourceGeneration = "generation-" + i };
+            var part = MediaSearchIndexStore.Create(generation, stamp, "scene", "scene",
+                new[] { new IntelligentMediaSearch.Observation(1, "scene", new string('x', 400)) });
+            quota.PublishAsync(generation, part, token).GetAwaiter().GetResult();
+            Expect(new DirectoryInfo(quotaPath).EnumerateFiles("*.jsonl").Sum(f => f.Length) <= 2000, "cache quota exceeded");
+        }
+        File.AppendAllText(recording.Path, "changed");
+        var changed = MediaSourceFileStamp.Capture(asset.FilePath);
+        Expect(reopened.ReadHeaderAsync(asset, "visual", changed, token).GetAwaiter().GetResult() is null, "stale resident cache accepted");
+    }
+    finally { Directory.Delete(directory, true); }
 });
 
 Check("source transcript mapping, precise words, persistence and transactional cuts", () =>

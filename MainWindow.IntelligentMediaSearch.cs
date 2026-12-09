@@ -91,7 +91,9 @@ public partial class MainWindow
         try
         {
             token.ThrowIfCancellationRequested();
-            if (!SearchSourceCurrent(project, asset) || asset.IsMissing) return;
+            if (!SearchSourceCurrent(project, asset)) return;
+            var analysisAsset = MediaLibraryService.Snapshot(asset);
+            if (await Task.Run(() => analysisAsset.IsMissing, token)) return;
             var errors = new List<string>();
             if ((settings.Scenes && asset.HasVideo && !asset.IsStillImage) ||
                 (settings.HasModels && ((settings.Visual.Length > 0 && (asset.HasVideo || asset.IsStillImage)) ||
@@ -99,7 +101,7 @@ public partial class MainWindow
             {
                 try
                 {
-                    await Task.Run(() => IntelligentMediaSearch.AnalyzeAsync(asset, settings.Python,
+                    await Task.Run(() => IntelligentMediaSearch.AnalyzeAsync(analysisAsset, settings.Python,
                         settings.HasModels ? settings.Visual : "", settings.HasModels ? settings.Audio : "",
                         token, rebuild, settings.Scenes, background), token);
                 }
@@ -285,7 +287,7 @@ public partial class MainWindow
             var configuration = ReadSettings();
             MediaSearchPreferences.ValidateSetup(configuration);
             var rebuild = force.IsChecked == true;
-            var candidates = assets.Where(m => !m.IsMissing && configuration.Applies(m)).ToArray();
+            var candidates = assets.Where(configuration.Applies).ToArray();
             int completed = 0, failed = 0; string lastError = "";
             foreach (var asset in candidates)
             {
@@ -339,7 +341,8 @@ public partial class MainWindow
                 embedding = await Task.Run(() => IntelligentMediaSearch.EmbedAsync(configuration.Python, configuration.Visual, q, token), token);
             var found = await Task.Run(() => IntelligentMediaSearch.SearchAsync(assets, q, kind, embedding, token), token);
             if (!Current()) return;
-            results.ItemsSource = found.Where(h => originals.TryGetValue(h.Asset.Id, out var a) && project.Media.Contains(a) &&
+            var live = project.Media.ToHashSet();
+            results.ItemsSource = found.Where(h => originals.TryGetValue(h.Asset.Id, out var a) && live.Contains(a) &&
                 ReferenceEquals(a.SourceSettings, h.Asset.SourceSettings))
                 .Select(h => h with { Asset = originals[h.Asset.Id] }).ToArray();
             status.Text = $"{((IntelligentMediaSearch.Hit[])results.ItemsSource).Length} results (maximum 500). Source times and model labels are approximate.";

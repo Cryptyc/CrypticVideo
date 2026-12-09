@@ -2018,6 +2018,7 @@ public partial class MainWindow : Window
 
     private async void MediaPointerMoved(MediaAsset asset, Control row, PointerEventArgs e)
     {
+        if (_mediaFilterPending || !_project.Media.Contains(asset)) { ResetMediaDrag(); return; }
         if (_mediaDragAsset != asset || _mediaDragPress is null) return;
         if (!e.GetCurrentPoint(row).Properties.IsLeftButtonPressed)
         {

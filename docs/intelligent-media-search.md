@@ -36,19 +36,25 @@ Select scene detection and/or model folders. Analyze imported media or just
 selected media. Enable Rebuild existing indexes to regenerate derived data.
 When speech is configured, sources without transcripts are transcribed
 automatically, including in manually started analysis batches. Existing
-transcripts (including corrections) are never overwritten. Automatic
-transcripts are added through the existing source history and project
-validation, with estimated Whisper timing. Silent sources can have empty
-transcripts. Sources longer than four hours require shorter source analysis.
+transcripts (including corrections) are never overwritten. Generated speech is stored in the disposable search cache with estimated Whisper timing.
+It is searchable without changing the project or its undo/redo history. To use it
+in Professional Transcript editing, select a generated dialogue result and click
+**Adopt generated transcript for editing**. This explicit edit uses the existing
+source history and project validation. Authored transcripts take precedence.
+Silent sources can have empty transcripts. Sources longer than four hours require
+shorter source analysis.
 
 To analyze new imports automatically, explicitly enable automatic analysis
 and save settings. A single project-bound queue processes eligible sources at
 low priority. Cancel queued automatic analysis to stop the current batch;
 disabling automatic analysis and saving stops future import jobs. Project
 switch and application shutdown cancel project-bound work. Completed
-indexes are retained. Automatic transcripts are project annotations and mark
-the project dirty; visual/audio/scene data remain disposable machine-local
-indexes. Model analysis and speech failures are reported independently.
+indexes are retained. Automatic transcripts, visual/audio/scene data are disposable machine-local
+indexes; only explicit adoption changes project history. Manual search and analysis
+preempt queued/running automatic jobs, which resume afterward. Scene, visual,
+audio and speech components publish independently, including after partial
+failures. Whisper and FFmpeg extraction are constrained to CPU-only single-threaded
+processing for search jobs. Semantic queries use visible-priority admission.
 
 Scene changes are detected via FFmpeg consecutive-frame scene scores (0.35
 threshold), limited to the first four hours or 192 detected cuts. Visual
@@ -74,10 +80,14 @@ recordings. Manual tags are never overwritten. Generated tags are local to
 each machine; saved criteria travel with the project, but indexes may need to
 be regenerated there.
 
-Indexes live in LocalAppData/CrypticVideo/MediaSearch/v2. They include recording
-path, size, mtime and generation, model directory metadata identity and scene
-configuration. V1 indexes are not reused; regenerate them. Deleting the cache
-folder while the editor is closed clears generated data. No cloud API is
+Indexes live in LocalAppData/CrypticVideo/MediaSearch/v3. Each component includes
+recording path, size, mtime and generation, its own model identity, and an atomic
+publication ID. Unselected components are retained when reanalyzing a subset.
+Text-only searches read lightweight headers without deserializing visual vectors;
+up to 64 headers are retained in memory. The shared store enforces a 1 GiB disk
+budget within the editor process, evicting oldest publications as needed. V1/V2
+indexes are not reused; regenerate them and remove old cache folders if desired.
+Deleting the cache folder while the editor is closed clears generated data. No cloud API is
 required. Use only trusted executables and models.
 
 ## Verification
