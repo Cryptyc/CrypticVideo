@@ -29,8 +29,9 @@ struct alignas(16) LayerConstants {
     Float4 advancedColour, spatialEffects, additional, operation;
     Float4 polygon[8], effects[4];
     Float4 maskBank[3640];
+    struct OrderedEffect { Float4 value,first,second,flags; } ordered[32];
 };
-static_assert(sizeof(LayerConstants)==58592, "HLSL parameter layout must be stable");
+static_assert(sizeof(LayerConstants)==60640, "HLSL parameter layout must be stable");
 struct FrameMetrics {
     double gpuMs, decodeMs;
     uint64_t usageBytes, budgetBytes;
@@ -222,15 +223,15 @@ static bool TestDecoderPool(const wchar_t* path) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if(argc<2 || argc>3) {
-        std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4]\n",stderr);
+    if(argc<2 || argc>4) {
+        std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4] [optional-exact-30fps-fixture.mp4]\n",stderr);
         return 2;
     }
-    if(cv_composite_abi()!=14) {
+    if(cv_composite_abi()!=19) {
         std::fputs("Phase 7 fidelity capture compositor ABI mismatch.\n",stderr);
         return 3;
     }
-    const wchar_t* paths[]={argv[1],argc==3?argv[2]:argv[1]};
+    const wchar_t* paths[]={argv[1],argc>=3?argv[2]:argv[1]};
     void* compositor=nullptr;
     if(cv_composite_open(paths,2,960,540,&compositor)!=0) {
         std::fwprintf(stderr,L"Cannot create GPU HLSL compositor: %ls\n",
@@ -376,6 +377,34 @@ int wmain(int argc, wchar_t** argv) {
     }
     cv_composite_close(compositor);
 
+    if(result==0 && argc==4) {
+        const wchar_t* exactPaths[]={argv[3]};
+        void* exact=nullptr;
+        if(cv_composite_open(exactPaths,1,960,540,&exact)!=0)result=51;
+        else {
+            LayerConstants p{};
+            p.transform={0,0,1,0};p.colour={1,0,1,1};p.colour2={1,0,0,0};
+            p.transition={0,1,1,0};p.advancedColour.w=1;p.additional.w=1;
+            p.ordered[0].value={28,.8f,1.f/30.f,0};
+            const auto capture=[&](int frame,std::vector<unsigned char>& pixels) {
+                double time=frame/30.0;
+                p.ordered[0].value.w=static_cast<float>(std::min(frame,4));
+                int active=0;
+                return cv_composite_render(exact,&time,&p,0,&active)==0 && active==1 &&
+                    cv_composite_capture(exact,0,pixels.data(),static_cast<int>(pixels.size()))==0;
+            };
+            std::vector<unsigned char> warm(960u*540u*4u),cold(warm.size()),temporary(warm.size());
+            bool pass=true;
+            for(int frame=0;frame<=12 && pass;frame++)pass=capture(frame,warm);
+            uint64_t evictions=0;
+            pass=pass && cv_composite_trim_paused(exact,&evictions)==0 && capture(12,cold) && warm==cold &&
+                capture(5,temporary) && capture(12,cold) && warm==cold;
+            cv_composite_close(exact);
+            if(!pass){std::fputs("Temporal GPU cache/cold/random seek parity failed.\n",stderr);result=51;}
+            else std::puts("Temporal GPU exact cache, trim and backward seek parity PASSED.");
+        }
+    }
+
     if(result==0) {
         // Independently construct a known image. Check exact corners in BGRA
         // order after GPU readback, twice on the same output slot. Invalid
@@ -433,6 +462,102 @@ int wmain(int argc, wchar_t** argv) {
                             result=28;
                             break;
                         }
+                    }
+                    if(result==0) {
+                        // Ordered effects must be applied to the preceding
+                        // raster, not all sampled from the original image.
+                        // Test diffusion + vignette in both orders, repeat
+                        // after pause trim, then restore the neutral path.
+                        LayerConstants ordered=neutral;
+                        ordered.advancedColour.w=1;
+                        ordered.ordered[0].value={10,.8f,.5f,.5f};
+                        ordered.ordered[1].value={17,.9f,8,0};
+                        std::vector<unsigned char> forward(bgra.size()), reverse(bgra.size()), again(bgra.size());
+                        const auto capture=[&](const LayerConstants& params,std::vector<unsigned char>& pixels) {
+                            int active=0;
+                            return cv_composite_render(known,sourceTime,&params,0,&active)==0 &&
+                                active==1 && cv_composite_capture(known,0,pixels.data(),
+                                    static_cast<int>(pixels.size()))==0;
+                        };
+                        bool pass=capture(ordered,forward);
+                        std::swap(ordered.ordered[0],ordered.ordered[1]);
+                        pass=pass && capture(ordered,reverse) && forward!=reverse;
+                        uint64_t evictions=0;
+                        pass=pass && cv_composite_trim_paused(known,&evictions)==0 &&
+                            evictions>=3 && capture(ordered,again) && again==reverse &&
+                            capture(neutral,bgra) && PatternPixelsMatch(bgra);
+                        if(!pass) {
+                            std::fputs("Ordered GPU effects, texture trim or neutral restoration failed.\n",stderr);
+                            result=48;
+                        } else std::puts("Ordered GPU effects: non-commuting passes, trim/rebuild and neutral restoration PASSED.");
+                    }
+                    if(result==0) {
+                        // Check the real shader kernels, not merely opcode
+                        // admission, on the deterministic quadrant PNG.
+                        const Float4 cases[]={
+                            {19,12,1,0},{20,12,1,48},{21,.3f,0,0},
+                            {22,2,0,0},{23,63,0,0},{24,1,0,0},
+                            {25,.65f,.5f,.2f},{26,.5f,0,0},{27,1,0,0}
+                        };
+                        std::vector<unsigned char> clean(bgra.size()), filtered(bgra.size()), repeat(bgra.size());
+                        const auto capture=[&](const LayerConstants& p,std::vector<unsigned char>& pixels) {
+                            int active=0;
+                            return cv_composite_render(known,sourceTime,&p,0,&active)==0 &&
+                                active==1 && cv_composite_capture(known,0,pixels.data(),
+                                    static_cast<int>(pixels.size()))==0;
+                        };
+                        bool pass=capture(neutral,clean);
+                        for(auto fx:cases) {
+                            LayerConstants p=neutral;
+                            p.advancedColour.w=1;
+                            p.ordered[0].value=fx;
+                            if(fx.x==27) p.ordered[0].first={-.5f,1,1,1};
+                            pass=pass && capture(p,filtered) && capture(p,repeat) && filtered==repeat;
+                            // Median and adaptive sharpen may be neutral on
+                            // uniform quadrants, so don't assert changed pixels there.
+                            if(fx.x!=22 && fx.x!=26) pass=pass && filtered!=clean;
+                            if(pass && (fx.x==19 || fx.x==20)) {
+                                const uint32_t phase=static_cast<uint32_t>(fx.w)%65521u;
+                                for(unsigned y=0;y<540 && pass;y+=17)for(unsigned x=0;x<960;x+=19) {
+                                    uint32_t h=(x*257u+y*911u+phase*3571u)%65521u;
+                                    h=(h*h+12345u)%65521u;h=(h*25173u+13849u)%65521u;
+                                    const float delta=fx.y*.01f*255*(2.f*h/65521.f-1.f);
+                                    size_t index=(size_t(y)*960+x)*4;
+                                    for(int channel=0;channel<3;channel++) {
+                                        int expected=static_cast<int>(std::round(std::clamp(clean[index+channel]+delta,0.f,255.f)));
+                                        if(std::abs(int(filtered[index+channel])-expected)>2)pass=false;
+                                    }
+                                    if(filtered[index+3]!=clean[index+3])pass=false;
+                                }
+                            }
+                            if(fx.x==20) {
+                                p.ordered[0].value.w+=1;
+                                pass=pass && capture(p,repeat) && filtered!=repeat;
+                                p.ordered[0].value.w-=1;
+                                pass=pass && capture(p,repeat) && filtered==repeat;
+                            }
+                        }
+                        if(!pass) {
+                            std::fputs("Expanded GPU raster kernel or deterministic grain smoke failed.\n",stderr);
+                            result=49;
+                        }
+                    }
+                    if(result==0) {
+                        LayerConstants p=neutral;
+                        p.advancedColour.w=1;
+                        p.ordered[31]={{10,.7f,.5f,.5f},{.7f,.7f,.2f,.8f},{.5f,.5f,0,0},{1,0,0,0}};
+                        std::vector<unsigned char> lo(bgra.size()),hi(bgra.size()),mid(bgra.size());
+                        const auto capture=[&](float centre,std::vector<unsigned char>& pixels) {
+                            p.ordered[31].value.z=centre;
+                            int active=0;
+                            return cv_composite_render(known,sourceTime,&p,0,&active)==0 &&
+                                active==1 && cv_composite_capture(known,0,pixels.data(),
+                                    static_cast<int>(pixels.size()))==0;
+                        };
+                        bool pass=capture(.2f,lo) && capture(.8f,hi) && capture(.5f,mid) && lo!=hi;
+                        if(pass)for(size_t i=0;i<mid.size();i++)
+                            if(std::abs(int(mid[i])-(int(lo[i])+int(hi[i]))*.5)>2) {pass=false;break;}
+                        if(!pass){std::fputs("GPU endpoint animation blend failed.\n",stderr);result=50;}
                     }
                     if(result==0) {
                         // The exact same native GPU pixel shader must support

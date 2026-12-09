@@ -59,7 +59,7 @@ internal static class GpuAdvancedContractTests
     {
         _cases = 0;
         Require(Marshal.SizeOf<GpuLayerConstants>() == GpuLayerConstants.AbiBytes,
-            "Managed native/HLSL shader uniform ABI must be 58592 bytes.");
+            "Managed native/HLSL shader uniform ABI must be 60640 bytes.");
 
         // Same compact ABI layout as the native compute shader. Validate
         // each plane, reject incomplete or invalid samples, and check RGB
@@ -177,8 +177,114 @@ internal static class GpuAdvancedContractTests
                 } }), Array.Empty<MediaAsset>());
             }
             catch (NotSupportedException) { spatialRejected = true; }
-            Require(spatialRejected, "Nonlinear animated spatial endpoints need software parity.");
+            Require(!spatialRejected, "Ordered animated spatial endpoints can coexist with mask geometry.");
         }
+        var ordered = analytic with { Effects = analytic.Effects with {
+            Masks = Array.Empty<ClipMask>(),
+            EffectStack = new[] {
+                StackEffectRules.Create(StackEffectKind.Vignette),
+                StackEffectRules.Create(StackEffectKind.Glow),
+                StackEffectRules.Create(StackEffectKind.Displacement),
+                StackEffectRules.Create(StackEffectKind.Halation)
+            }
+        }};
+        var orderedPlan = GpuCompositePlan.Build(Sequence(ordered), Array.Empty<MediaAsset>());
+        var orderedFrame = orderedPlan.Evaluate(2).Layers[0];
+        Require(orderedPlan.Layers[0].OrderedEffects && orderedFrame.AdvancedColour.W == 1 &&
+            orderedFrame.Effect0.X == 10 && orderedFrame.Effect1.X == 17 &&
+            orderedFrame.Effect1.Z == 8 && orderedFrame.Effect2.X == 15 &&
+            orderedFrame.Effect3.X == 18, "Ordered native effect passes preserve stack order and radius.");
+        var effectMasked=ordered with { Effects=ordered.Effects with {
+            Masks=new[]{new ClipMask("fx", Application:MaskApplication.Effects)} }};
+        Require(GpuCompositePlan.Build(Sequence(effectMasked),Array.Empty<MediaAsset>()).Layers[0].OrderedEffects,
+            "Ordered effects mask uses original unfiltered source and filtered raster.");
+        var graded=ordered with { Effects=ordered.Effects with {
+            Grade=new ColorGrade(Enabled:true,Exposure:.25), EffectPreset=ClipEffectPreset.Grayscale }};
+        var gradedFrame=GpuCompositePlan.Build(Sequence(graded),Array.Empty<MediaAsset>()).Evaluate(2).Layers[0];
+        Require(gradedFrame.SpatialEffects.Z==1 && gradedFrame.Colour.W==1 &&
+            Math.Abs(gradedFrame.Colour.Y-.25f)<1e-5,"Ordered preset and grade prepass constants.");
+        var visibility = ordered with { Effects = ordered.Effects with { Masks = analytic.Effects.Masks }};
+        Require(GpuCompositePlan.Build(Sequence(visibility), Array.Empty<MediaAsset>()).Layers[0].OrderedEffects,
+            "Visibility masks must remain available after ordered raster processing.");
+        var extraKinds = new[] { StackEffectKind.FilmGrain, StackEffectKind.AnimatedFilmGrain,
+            StackEffectKind.LensDistortion, StackEffectKind.NoiseReduction, StackEffectKind.Pixelation,
+            StackEffectKind.EdgeDetection, StackEffectKind.TiltShift, StackEffectKind.AdaptiveSharpen,
+            StackEffectKind.ColourLook };
+        for (int i=0; i<extraKinds.Length; i++)
+        {
+            var effect = StackEffectRules.Create(extraKinds[i]);
+            if (extraKinds[i] == StackEffectKind.ColourLook)
+                effect = effect with { Grade = new ColorGrade(Enabled:true, Exposure:.25) };
+            var candidate = ordered with { Effects = ordered.Effects with { EffectStack = new[] { effect } } };
+            var candidatePlan = GpuCompositePlan.Build(Sequence(candidate), Array.Empty<MediaAsset>());
+            var candidateFrame = candidatePlan.Evaluate(2).Layers[0];
+            Require(candidatePlan.Layers[0].OrderedEffects && candidateFrame.Effect0.X == 19+i,
+                "New GPU effect opcode: " + extraKinds[i]);
+            if (extraKinds[i] == StackEffectKind.AnimatedFilmGrain)
+                Require(candidateFrame.Effect0.W == 48, "Animated grain clock must use clip-local time.");
+            if (extraKinds[i] == StackEffectKind.ColourLook)
+                Require(Math.Abs(candidateFrame.OrderedStack[0].First.X-.25f)<1e-5, "Colour Look grade packing.");
+        }
+        var legacyGrain=StackEffectRules.Create(StackEffectKind.FilmGrain) with { GrainHashVersion=0 };
+        Require(StackEffectFilterBuilder.Video(new[]{legacyGrain}).Contains("sin("),"Legacy grain appearance retained.");
+        var newGrain=StackEffectRules.Create(StackEffectKind.FilmGrain);
+        Require(newGrain.GrainHashVersion==1 && StackEffectFilterBuilder.Video(new[]{newGrain}).Contains("65521"),
+            "New grain uses shared integer hash.");
+        bool legacyRejected=false;
+        try { GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with { EffectStack=new[]{legacyGrain} }}),Array.Empty<MediaAsset>()); }
+        catch(NotSupportedException){legacyRejected=true;}
+        Require(legacyRejected,"Legacy grain must not silently change appearance on GPU.");
+        var secondary=StackEffectRules.Create(StackEffectKind.Vignette) with {
+            Parameter1Keys=new[]{new StackAmountKeyframe(0,.2),new StackAmountKeyframe(4,.8)},
+            Parameter2Keys=new[]{new StackAmountKeyframe(0,.3),new StackAmountKeyframe(4,.7)} };
+        Require(StackEffectRules.IsValid(secondary,false) &&
+            Math.Abs(StackEffectAutomation.Evaluate(secondary,2,1)-.5)<1e-6 &&
+            Math.Abs(StackEffectAutomation.Evaluate(StackEffectAutomation.Rebase(secondary,1,2),1,2)-.5)<1e-6,
+            "Secondary keyframe range, evaluation and trim.");
+        var secondaryPlan=GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with {
+            EffectStack=new[]{secondary} }}),Array.Empty<MediaAsset>());
+        var secondaryFrame=secondaryPlan.Evaluate(2).Layers[0];
+        Require(secondaryFrame.AdvancedColour.W==1 && secondaryFrame.OrderedStack[0].Flags.X==1 && Math.Abs(secondaryFrame.Effect0.Z-.5f)<1e-6 &&
+            Math.Abs(secondaryFrame.OrderedStack[0].First.Z-.2f)<1e-6 && Math.Abs(secondaryFrame.OrderedStack[0].Second.Y-.7f)<1e-6,
+            "GPU secondary endpoint ranges and animation flags.");
+        var cropped=StackEffectAutomation.Rebase(secondary,1,2);
+        Require(cropped.Parameter1Endpoints is { Low:.2,High:.8 } && cropped.Parameter2Endpoints is { Low:.3,High:.7 } &&
+            StackEffectRules.IsValid(cropped,false), "Trimming retains the original nonlinear appearance endpoints.");
+        var hold=secondary with { Parameter1Keys=new[]{new StackAmountKeyframe(0,.2,KeyframeEasing.Hold),new StackAmountKeyframe(4,.8)} };
+        var held=StackEffectAutomation.Rebase(hold,1,3);
+        Require(Math.Abs(StackEffectAutomation.Evaluate(held,2.9,1)-.2)<1e-6 &&
+            Math.Abs(StackEffectAutomation.Evaluate(held,3,1)-.8)<1e-6,"Trimmed hold key must not become a ramp.");
+        var croppedPlan=GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with { EffectStack=new[]{cropped} }}),Array.Empty<MediaAsset>());
+        Require(Math.Abs(croppedPlan.Evaluate(1).Layers[0].OrderedStack[0].First.Z-.2f)<1e-6,"GPU retains cropped endpoint basis.");
+        var exposure=StackEffectRules.Create(StackEffectKind.Exposure) with {
+            AmountKeys=new[]{new StackAmountKeyframe(0,-2),new StackAmountKeyframe(4,2)} };
+        var exposurePlan=GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with {
+            EffectStack=new[]{exposure} }}),Array.Empty<MediaAsset>());
+        var exposureFrame=exposurePlan.Evaluate(2).Layers[0];
+        Require(exposureFrame.AdvancedColour.W==1 && exposureFrame.OrderedStack[0].Flags.X==1 && exposureFrame.Effect0.Y==0 &&
+            exposureFrame.OrderedStack[0].First.X==-2 && exposureFrame.OrderedStack[0].First.Y==2,
+            "Nonlinear exposure animation must blend endpoint appearances, not evaluate zero stops at its midpoint.");
+        var longStack=Enumerable.Range(0,StackEffectRules.MaxPerClip).Select(i=>
+            StackEffectRules.Create(StackEffectKind.Vignette) with { Id="long"+i }).ToArray();
+        longStack[^1]=secondary;
+        var longPlan=GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with {
+            EffectStack=longStack, Masks=analytic.Effects.Masks }}),Array.Empty<MediaAsset>());
+        var longFrame=longPlan.Evaluate(2).Layers[0];
+        Require(longFrame.OrderedStack[31].Value.X==10 && longFrame.OrderedStack[31].Flags.X==1 &&
+            longFrame.Operation.Z>0,"Full 32-entry stack and independent animated mask constants.");
+        var lookAnimated=StackEffectRules.Create(StackEffectKind.ColourLook,new ColorGrade(Enabled:true,Exposure:.5)) with {
+            AmountKeys=new[]{new StackAmountKeyframe(0,0),new StackAmountKeyframe(4,1)} };
+        var lookPlan=GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with {
+            EffectStack=new[]{lookAnimated},Masks=analytic.Effects.Masks }}),Array.Empty<MediaAsset>());
+        var lookFrame=lookPlan.Evaluate(2).Layers[0];
+        Require(lookFrame.Operation.Z>0 && lookFrame.OrderedStack[0].Flags.X==1 &&
+            lookFrame.OrderedStack[0].Flags.Y==0 && lookFrame.OrderedStack[0].Flags.Z==1 &&
+            Math.Abs(lookFrame.OrderedStack[0].First.X-.5f)<1e-6,"Masked animated look retains both grade and endpoint metadata.");
+        var secondaryGraph=StackEffectFilterBuilder.Video(new[]{secondary});
+        Require(secondaryGraph.Contains("blend=all_expr") && secondaryGraph.Contains("pa0_0"),
+            "Secondary keyframes must build endpoint appearance branches.");
+        Require(!StackEffectRules.IsValid(secondary with { Kind=StackEffectKind.Blur },false),
+            "Unsupported secondary keyframe slot must be rejected.");
         var temporalRejected = false;
         try
         {
@@ -189,7 +295,37 @@ internal static class GpuAdvancedContractTests
             }), Array.Empty<MediaAsset>());
         }
         catch (NotSupportedException) { temporalRejected = true; }
-        Require(temporalRejected, "Temporal effects must not disappear in native GPU rendering.");
+        Require(temporalRejected, "Temporal adjustment effects must not disappear in native GPU rendering.");
+        var temporalPath=Path.Combine(Path.GetTempPath(),"cv-temporal-"+Guid.NewGuid().ToString("N")+".mp4");
+        try
+        {
+            File.WriteAllBytes(temporalPath,new byte[]{0});
+            var clip=ordered with { IsAdjustmentLayer=false, IsStillImage=false, SourcePath=temporalPath,
+                SourceIn=1, StableVideoClock=true, Fit=CanvasFit.Fit,
+                Effects=ordered.Effects with { EffectStack=new[] {
+                    StackEffectRules.Create(StackEffectKind.MotionTrails),
+                    StackEffectRules.Create(StackEffectKind.Vignette) } }};
+            // Use aligned edit points at the default sequence cadence.
+            var rate=Sequence(clip).FrameRate;
+            clip=clip with { SourceIn=SequenceTimecode.SecondsAt(30,rate), Duration=SequenceTimecode.SecondsAt(120,rate) };
+            var asset=new MediaAsset { FilePath=temporalPath, HasVideo=true, Width=1920, Height=1080,
+                FramesPerSecond=rate.Value, NominalFramesPerSecond=rate.Value };
+            var temporalPlan=GpuCompositePlan.Build(Sequence(clip),new[]{asset});
+            var initial=temporalPlan.Evaluate(0).Layers[0];
+            var later=temporalPlan.Evaluate(SequenceTimecode.SecondsAt(6,rate)).Layers[0];
+            var noTemporal=clip with { StableVideoClock=false, Effects=clip.Effects with { EffectStack=Array.Empty<StackEffect>() } };
+            Require(!GpuLivePlanCompatibility.CanSwap(GpuCompositePlan.Build(Sequence(noTemporal),new[]{asset}),temporalPlan),
+                "Strict clock change must reopen decoder state.");
+            Require(temporalPlan.Evaluate(SequenceTimecode.SecondsAt(6,rate)-.1/rate.Value).Layers[0].Effect0.W==4 &&
+                temporalPlan.Evaluate(SequenceTimecode.SecondsAt(1,rate)-.1/rate.Value).Layers[0].Effect0.W==1,
+                "Native clock uses same rounded frame as transport.");
+            Require(initial.Effect0.X==28 && initial.Effect0.W==0 && later.Effect0.W==4 &&
+                later.Additional.W==1 && later.Effect1.X==10, "Exact temporal preroll clock and start clamp.");
+            var parameters=new[]{later};
+            ProfessionalViewerPolicy.ApplyGpuMonitor(parameters,new[]{1d},(ViewerSignalMode)1,.9);
+            Require(parameters[0].Additional.W==1,"Monitoring must preserve exact decoder clock.");
+        }
+        finally { File.Delete(temporalPath); }
         Require(graph.Evaluate(-1).Times[0] == -1 &&
             graph.Evaluate(6).Times[0] == -1,
             "Adjustment stage must obey clip visibility intervals.");

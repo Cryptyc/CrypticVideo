@@ -111,7 +111,7 @@ internal static class ProfessionalViewerPolicy
         {
             if (!double.IsFinite(times[i]) || times[i] < 0) continue;
             constants[i].Additional = new Vector4(
-                (int)mode, ClampZebraThreshold(zebraThreshold), 0, 0);
+                (int)mode, ClampZebraThreshold(zebraThreshold), 0, constants[i].Additional.W);
             return;
         }
         // No active layer: reserve the first inactive stage's monitor flag

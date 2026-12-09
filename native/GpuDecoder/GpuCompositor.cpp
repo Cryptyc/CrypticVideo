@@ -75,9 +75,10 @@ struct alignas(16) LayerConstants {
     Float4 polygon[8];
     Float4 effects[4];
     Float4 maskBank[3640];
+    struct OrderedEffect { Float4 value,first,second,flags; } ordered[32];
 };
-static_assert(sizeof(LayerConstants) == 58592,
-    "Managed GpuLayerConstants / HLSL constant buffer must both be 58592 bytes");
+static_assert(sizeof(LayerConstants) == 60640,
+    "Managed GpuLayerConstants must match 60640-byte native wire layout");
 
 // All shaders are assembled from literals, never user-controlled filter text.
 // Source images and output textures are GPU-resident throughout this path.
@@ -85,6 +86,7 @@ constexpr char kShader[] = R"HLSL(
 Texture2D BaseImage  : register(t0);
 Texture2D LayerImage : register(t1);
 Texture2D<float2> MaskImage : register(t2);
+Texture2D OriginalImage : register(t4);
 Buffer<float4> MaskBank : register(t3);
 SamplerState LinearSampler : register(s0);
 cbuffer Params : register(b0) {
@@ -172,7 +174,7 @@ float MaskCoverage(float2 uv) {
 }
 // Same normalized coverage equations as ClipMaskFilterBuilder.
 // Keep the old single-mask slots only for native diagnostic clients using
-// ABI 14; managed rendering always sends the bank count for active masks.
+// ABI 19; managed rendering always sends the bank count for active masks.
 float BankMaskCoverage(float2 uv,int index,int offset) {
     float4 header=MaskBank[offset+index];
     int kind=(int)header.x;
@@ -401,6 +403,261 @@ float4 ExpandedSpatialSample(float2 uv,float2 texel,bool adjustment,float4 effec
     }
     return original;
 }
+// Dedicated ordered SDR raster pass. t1 is the preceding straight-alpha
+// image; t0 is the original input only for the second diffusion pass.
+// Intermediate surfaces quantize to 8-bit, as does the software RGB stack.
+float ShadowAlpha(float2 uv,float2 texel) {
+    if(any(uv<.5*texel)||any(uv>1-.5*texel))return 0;
+    return LayerImage.Sample(LinearSampler,uv).a;
+}
+// Discrete, normalized Gaussian with bilinear pairing of adjacent taps.
+// Sampling actual raster texels avoids the old sparse reference-pixel kernel.
+float4 DiffusionSample(float2 uv,float2 axis,float sigma) {
+    if(sigma<.15)return LayerImage.Sample(LinearSampler,uv);
+    int radius=min(384,(int)ceil(3*sigma));
+    float4 sum=LayerImage.Sample(LinearSampler,uv);
+    float total=1;
+    [loop] for(int k=1;k<=radius;k+=2) {
+        float x=(float)k;
+        float w0=exp(-.5*x*x/(sigma*sigma));
+        float w1=k<radius?exp(-.5*(x+1)*(x+1)/(sigma*sigma)):0;
+        float w=w0+w1;
+        float offset=x+w1/max(w,1e-12);
+        sum+=(LayerImage.SampleLevel(LinearSampler,uv+axis*offset,0)+
+              LayerImage.SampleLevel(LinearSampler,uv-axis*offset,0))*w;
+        total+=2*w;
+    }
+    return sum/total;
+}
+float4 PSStack(VSOut i):SV_TARGET {
+    float2 uv=i.uv;
+    float2 texel=1.0/MaskControl.zw;
+    float2 referenceTexel=float2(1.0/960.0,1.0/540.0);
+    float4 effect=Effects[0];
+    int kind=(int)effect.x;
+    float amount=effect.y;
+    float4 original=LayerImage.Sample(LinearSampler,uv);
+    if(kind==31)return lerp(BaseImage.Sample(LinearSampler,uv),original,amount);
+    if(kind==30) {
+        // Internal history accumulation: running weighted mean in FP16.
+        if(amount>=1)return original;
+        return float4(lerp(BaseImage.Sample(LinearSampler,uv).rgb,original.rgb,amount),original.a);
+    }
+    if(kind==28 || kind==29) {
+        float priorWeight=kind==28?7.0/12.0:2.0/3.0;
+        return float4(lerp(original.rgb,BaseImage.Sample(LinearSampler,uv).rgb,amount*priorWeight),original.a);
+    }
+    if(kind==8 || kind==17 || kind==18 || kind==25) {
+        float sigma=kind==25?10.0:(kind==8?max(.001,amount):clamp(effect.z,1.0,32.0));
+        if(kind!=8)sigma*=MaskControl.z/960.0;
+        float2 kernelTexel=texel;
+        if(Operation.w<1.5) {
+            float4 horizontal=DiffusionSample(uv,float2(kernelTexel.x,0),sigma);
+            if(kind!=8)horizontal.a=original.a;
+            return horizontal;
+        }
+        float4 input=BaseImage.Sample(LinearSampler,uv);
+        float4 vertical=DiffusionSample(uv,float2(0,kernelTexel.y),sigma);
+        if(kind==8)return vertical;
+        float3 blurred=vertical.rgb;
+        if(kind==25) {
+            float weight=amount*saturate((abs(uv.y-.5*texel.y-effect.z)-effect.w*.5)/max(.05,.5-effect.w*.5));
+            return float4(lerp(input.rgb,blurred,weight),input.a);
+        }
+        float3 screen=1-(1-input.rgb)*(1-blurred);
+        float3 strength=kind==18?float3(amount,0,0):float3(amount,amount,amount);
+        return float4(saturate(lerp(input.rgb,screen,strength)),input.a);
+    }
+    if(abs(amount)<.000001 && kind!=5)return original;
+    if(kind>=12 && kind<=15)
+        return ExpandedSpatialSample(uv,texel,false,effect);
+    float2 d=uv-.5*texel-effect.zw;
+    if(kind==10)original.rgb*=1-amount*min(1,2*dot(d,d));
+    if(kind==11) {
+        float2 ghost=uv-.5*texel-(1-effect.zw);
+        float intensity=amount*(.65*exp(-180*dot(d,d))+
+            .25*exp(-14*dot(d,d))+.10*exp(-100*dot(ghost,ghost)));
+        original.rgb=lerp(original.rgb,float3(1,.85,.55),intensity);
+    }
+    if(kind==16) {
+        float angle=effect.w*3.141592653589793/180;
+        float2 pos=uv-effect.z*float2(cos(angle),sin(angle))*referenceTexel;
+        float2 spread=3*referenceTexel;
+        float soft=(ShadowAlpha(pos,texel)+ShadowAlpha(pos+float2(spread.x,0),texel)+
+            ShadowAlpha(pos-float2(spread.x,0),texel)+ShadowAlpha(pos+float2(0,spread.y),texel)+
+            ShadowAlpha(pos-float2(0,spread.y),texel))/5;
+        float combined=original.a+amount*soft*(1-original.a);
+        original.rgb*=original.a/max(1.0/255.0,combined);
+        original.a=combined;
+    }
+    if(kind>=1 && kind<=7) {
+        float y=dot(original.rgb,float3(.2126,.7152,.0722));
+        if(kind==1)original.rgb=lerp(original.rgb,y.xxx,saturate(amount));
+        if(kind==2)original.rgb=lerp(original.rgb,Sepia(original.rgb),saturate(amount));
+        if(kind==3)original.rgb*=exp2(amount);
+        if(kind==4)original.rgb=(original.rgb-.5)*amount+.5;
+        if(kind==5)original.rgb=lerp(y.xxx,original.rgb,amount);
+        if(kind==6)original.rgb=pow(saturate(original.rgb),1/max(.01,amount));
+        if(kind==7)original.rgb=lerp(y.xxx,original.rgb,1+amount*.4);
+    }
+    if(kind==19 || kind==20) {
+        // Shared version-1 hash, exact integer arithmetic on both backends.
+        uint cell=max(1u,(uint)floor(effect.z*MaskControl.z/960.0+.5));
+        uint2 xy=(uint2)i.position.xy/cell;
+        uint phase=(uint)max(0,effect.w)%65521u;
+        uint h=(xy.x*257u+xy.y*911u+phase*3571u)%65521u;
+        h=(h*h+12345u)%65521u;
+        h=(h*25173u+13849u)%65521u;
+        float noise=2.0*(float)h/65521.0-1.0;
+        original.rgb+=amount*.01*noise;
+    }
+    if(kind==21) {
+        float2 offset=uv-.5;
+        float2 pixel=offset*MaskControl.zw;
+        float radius2=dot(pixel,pixel)/max(1.0,dot(MaskControl.zw*.5,MaskControl.zw*.5));
+        float2 pos=.5+offset*(1+amount*radius2+effect.z*radius2*radius2);
+        if(any(pos<.5*texel)||any(pos>1-.5*texel))return float4(0,0,0,0);
+        return LayerImage.Sample(LinearSampler,pos);
+    }
+    if(kind==23) {
+        int block=max(1,(int)floor(amount*MaskControl.z/960.0+.5));
+        if(block<=1)return original;
+        int2 p=int2(i.position.xy);
+        int2 size=int2(MaskControl.zw);
+        int2 blocks=(size+block-1)/block;
+        // Compact horizontal means in the first columns, then compact
+        // vertical means in the first rows. Only grid cells do reduction.
+        if(Operation.w<1.5) {
+            if(p.x>=blocks.x)return 0;
+            int x=p.x*block;
+            int width=min(block,size.x-x);
+            float3 sum=0;
+            [loop] for(int k=0;k<width;k++)
+                sum+=LayerImage.Load(int3(x+k,p.y,0)).rgb;
+            return float4(sum/width,1);
+        }
+        if(Operation.w<2.5) {
+            if(any(p>=blocks))return 0;
+            int y=p.y*block;
+            int height=min(block,size.y-y);
+            float3 sum=0;
+            [loop] for(int k=0;k<height;k++)
+                sum+=LayerImage.Load(int3(p.x,y+k,0)).rgb;
+            return float4(sum/height,1);
+        }
+        return float4(LayerImage.Load(int3(p/block,0)).rgb,
+            BaseImage.Load(int3(p,0)).a);
+    }
+    if(kind==22 || kind==24 || kind==26 || kind==9) {
+        float radius=kind==22?max(1.0,floor(amount*MaskControl.z/960.0+.5)):1;
+        float2 step=texel*radius;
+        float3 a=LayerImage.Sample(LinearSampler,uv+float2(-step.x,-step.y)).rgb;
+        float3 b=LayerImage.Sample(LinearSampler,uv+float2(0,-step.y)).rgb;
+        float3 c=LayerImage.Sample(LinearSampler,uv+float2(step.x,-step.y)).rgb;
+        float3 d0=LayerImage.Sample(LinearSampler,uv+float2(-step.x,0)).rgb;
+        float3 f=LayerImage.Sample(LinearSampler,uv+float2(step.x,0)).rgb;
+        float3 g=LayerImage.Sample(LinearSampler,uv+float2(-step.x,step.y)).rgb;
+        float3 h0=LayerImage.Sample(LinearSampler,uv+float2(0,step.y)).rgb;
+        float3 j=LayerImage.Sample(LinearSampler,uv+float2(step.x,step.y)).rgb;
+        if(kind==22 && radius>1) {
+            // Exact per-channel order statistic on the quantized raster.
+            // Binary search needs no large dynamically indexed arrays.
+            int r=(int)radius;
+            int target=(2*r+1)*(2*r+1)/2;
+            int2 centre=int2(i.position.xy), edge=int2(MaskControl.zw)-1;
+            uint3 low=0,high=255;
+            [loop] for(int bit=0;bit<8;bit++) {
+                uint3 mid=(low+high)/2;
+                uint3 count=0;
+                [loop] for(int dy=-r;dy<=r;dy++)
+                    [loop] for(int dx=-r;dx<=r;dx++) {
+                        uint3 codeValue=(uint3)round(saturate(LayerImage.Load(int3(clamp(centre+int2(dx,dy),0,edge),0)).rgb)*255);
+                        count+=uint3(codeValue.r<=mid.r?1:0,codeValue.g<=mid.g?1:0,codeValue.b<=mid.b?1:0);
+                    }
+                low=uint3(count.r>target?low.r:mid.r+1,count.g>target?low.g:mid.g+1,count.b>target?low.b:mid.b+1);
+                high=uint3(count.r>target?mid.r:high.r,count.g>target?mid.g:high.g,count.b>target?mid.b:high.b);
+            }
+            original.rgb=float3(low)/255;
+        }
+        if(kind==22 && radius==1) {
+            float3 values[9]={a,b,c,d0,original.rgb,f,g,h0,j};
+            // Exact 3x3 component-wise median, using constant-index sorting.
+            // Constant indices avoid FXC nested-loop unroll failures on SM4.
+            { float3 low=min(values[0],values[1]); values[1]=max(values[0],values[1]); values[0]=low; }
+            { float3 low=min(values[0],values[2]); values[2]=max(values[0],values[2]); values[0]=low; }
+            { float3 low=min(values[0],values[3]); values[3]=max(values[0],values[3]); values[0]=low; }
+            { float3 low=min(values[0],values[4]); values[4]=max(values[0],values[4]); values[0]=low; }
+            { float3 low=min(values[0],values[5]); values[5]=max(values[0],values[5]); values[0]=low; }
+            { float3 low=min(values[0],values[6]); values[6]=max(values[0],values[6]); values[0]=low; }
+            { float3 low=min(values[0],values[7]); values[7]=max(values[0],values[7]); values[0]=low; }
+            { float3 low=min(values[0],values[8]); values[8]=max(values[0],values[8]); values[0]=low; }
+            { float3 low=min(values[1],values[2]); values[2]=max(values[1],values[2]); values[1]=low; }
+            { float3 low=min(values[1],values[3]); values[3]=max(values[1],values[3]); values[1]=low; }
+            { float3 low=min(values[1],values[4]); values[4]=max(values[1],values[4]); values[1]=low; }
+            { float3 low=min(values[1],values[5]); values[5]=max(values[1],values[5]); values[1]=low; }
+            { float3 low=min(values[1],values[6]); values[6]=max(values[1],values[6]); values[1]=low; }
+            { float3 low=min(values[1],values[7]); values[7]=max(values[1],values[7]); values[1]=low; }
+            { float3 low=min(values[1],values[8]); values[8]=max(values[1],values[8]); values[1]=low; }
+            { float3 low=min(values[2],values[3]); values[3]=max(values[2],values[3]); values[2]=low; }
+            { float3 low=min(values[2],values[4]); values[4]=max(values[2],values[4]); values[2]=low; }
+            { float3 low=min(values[2],values[5]); values[5]=max(values[2],values[5]); values[2]=low; }
+            { float3 low=min(values[2],values[6]); values[6]=max(values[2],values[6]); values[2]=low; }
+            { float3 low=min(values[2],values[7]); values[7]=max(values[2],values[7]); values[2]=low; }
+            { float3 low=min(values[2],values[8]); values[8]=max(values[2],values[8]); values[2]=low; }
+            { float3 low=min(values[3],values[4]); values[4]=max(values[3],values[4]); values[3]=low; }
+            { float3 low=min(values[3],values[5]); values[5]=max(values[3],values[5]); values[3]=low; }
+            { float3 low=min(values[3],values[6]); values[6]=max(values[3],values[6]); values[3]=low; }
+            { float3 low=min(values[3],values[7]); values[7]=max(values[3],values[7]); values[3]=low; }
+            { float3 low=min(values[3],values[8]); values[8]=max(values[3],values[8]); values[3]=low; }
+            { float3 low=min(values[4],values[5]); values[5]=max(values[4],values[5]); values[4]=low; }
+            { float3 low=min(values[4],values[6]); values[6]=max(values[4],values[6]); values[4]=low; }
+            { float3 low=min(values[4],values[7]); values[7]=max(values[4],values[7]); values[4]=low; }
+            { float3 low=min(values[4],values[8]); values[8]=max(values[4],values[8]); values[4]=low; }
+            { float3 low=min(values[5],values[6]); values[6]=max(values[5],values[6]); values[5]=low; }
+            { float3 low=min(values[5],values[7]); values[7]=max(values[5],values[7]); values[5]=low; }
+            { float3 low=min(values[5],values[8]); values[8]=max(values[5],values[8]); values[5]=low; }
+            { float3 low=min(values[6],values[7]); values[7]=max(values[6],values[7]); values[6]=low; }
+            { float3 low=min(values[6],values[8]); values[8]=max(values[6],values[8]); values[6]=low; }
+            { float3 low=min(values[7],values[8]); values[8]=max(values[7],values[8]); values[7]=low; }
+            original.rgb=values[4];
+        }
+        if(kind==24) {
+            float3 gx=c+2*f+j-a-2*d0-g;
+            float3 gy=g+2*h0+j-a-2*b-c;
+            original.rgb=amount*sqrt(gx*gx+gy*gy);
+        }
+        if(kind==9 || kind==26) {
+            float3 mean=(b+d0+f+h0)*.25;
+            float3 lo=min(original.rgb,min(min(b,d0),min(f,h0)));
+            float3 hi=max(original.rgb,max(max(b,d0),max(f,h0)));
+            if(kind==9)original.rgb+=amount*(original.rgb-mean);
+            else {
+                // Contrast-adaptive negative cross weights, with extrema
+                // from the cross and its diagonal neighbourhood. Normalize
+                // code values before applying the adaptive amplitude.
+                float3 allLo=min(lo,min(min(a,c),min(g,j)));
+                float3 allHi=max(hi,max(max(a,c),max(g,j)));
+                float3 lower=lo+allLo,upper=hi+allHi;
+                float3 amplitude=sqrt(saturate(min(lower,511.0/255.0-upper)/max(upper,1e-8)));
+                float3 w=-amplitude/lerp(16.0,4.01,amount);
+                original.rgb=(original.rgb+4*mean*w)/(1+4*w);
+            }
+        }
+    }
+    if(kind==27) {
+        float4 look=Polygon[0];
+        float4 extra=Polygon[1];
+        float3 rgb=original.rgb*exp2(look.x*amount);
+        rgb=(rgb-.5)*lerp(1,look.y,amount)+.5;
+        float lum=dot(rgb,float3(.2126,.7152,.0722));
+        rgb=lerp(lum.xxx,rgb,lerp(1,look.z,amount));
+        rgb=pow(saturate(rgb),1/max(.01,lerp(1,look.w,amount)));
+        rgb+=amount*float3(extra.x*.16,-extra.y*.13,-extra.x*.16);
+        lum=dot(rgb,float3(.2126,.7152,.0722));
+        original.rgb=lerp(lum.xxx,rgb,1+extra.z*amount*.4);
+    }
+    return saturate(original);
+}
 // Display-referred Rec.709 monitoring overlays. Additional is populated
 // only on the FINAL ACTIVE stage by C#, so effects, compositing and export
 // parity stay unchanged. BGRA8 cannot represent raw HDR luminance in nits;
@@ -517,26 +774,27 @@ float4 PSMain(VSOut i) : SV_TARGET {
     if(!adjust&&(any(sourceUV<0)||any(sourceUV>1)))
         return float4(MonitorSignal(base.rgb,i.position.xy),base.a);
 
-    float4 image=adjust?base:LayerImage.Sample(LinearSampler,sourceUV);
-    float4 unfiltered=image;
+    bool ordered=AdvancedColour.w>.5;
+    float4 image=adjust && !ordered?base:LayerImage.Sample(LinearSampler,adjust?uv:sourceUV);
+    float4 unfiltered=ordered?(adjust?base:OriginalImage.Sample(LinearSampler,sourceUV)):image;
     float blur=SpatialEffects.x;
     float sharp=SpatialEffects.y;
     [unroll] for(int k=0;k<4;k++) {
         if((int)Effects[k].x==8)blur=max(blur,Effects[k].y);
         if((int)Effects[k].x==9)sharp=max(sharp,Effects[k].y);
     }
-    float3 rgb=SpatialSample(adjust?uv:sourceUV,blur,sharp,adjust);
+    float3 rgb=ordered?image.rgb:SpatialSample(adjust?uv:sourceUV,blur,sharp,adjust);
     // FFmpeg geq evaluates the integer canvas pixel, whereas UV addresses
     // pixel centres. Match its normalised coordinate convention.
     uint canvasWidth,canvasHeight;
     BaseImage.GetDimensions(canvasWidth,canvasHeight);
     float2 texel=1.0/float2(max(1,canvasWidth),max(1,canvasHeight));
     float2 effectUV=(adjust?uv:sourceUV)-.5*texel;
-    if((int)Effects[0].x>=12 && (int)Effects[0].x<=15) {
+    if(!ordered && (int)Effects[0].x>=12 && (int)Effects[0].x<=15) {
         image=ExpandedSpatialSample(adjust?uv:sourceUV,texel,adjust,Effects[0]);
         rgb=image.rgb;
     }
-    rgb=SimpleColour(rgb,effectUV);
+    if(!ordered)rgb=SimpleColour(rgb,effectUV);
     // Effect masks select filtered colour independently of clip visibility.
     // Do not change original media alpha when mixing colour.
     float2 maskUV=(adjust?uv:sourceUV)-.5*texel;
@@ -548,8 +806,10 @@ float4 PSMain(VSOut i) : SV_TARGET {
     rgb=lerp(unfiltered.rgb,rgb,coverage.y);
     float weight=saturate(Grade.x)*coverage.x
         *TransitionCoverage(uv);
-    if(adjust)
+    if(adjust) {
+        if(ordered && Operation.z>.5)weight*=image.a;
         return float4(MonitorSignal(lerp(base.rgb,rgb,weight),i.position.xy),base.a);
+    }
 
     weight*=MaskControl.y>.5?unfiltered.a:image.a; // preserve source alpha under effects masks
     float3 mixed=Blend(base.rgb,rgb,(int)Grade2.y);
@@ -819,7 +1079,7 @@ class Compositor {
     ComPtr<ID3D11Device> _device;
     ComPtr<ID3D11DeviceContext> _context;
     ComPtr<ID3D11VertexShader> _vs;
-    ComPtr<ID3D11PixelShader> _ps, _maskPs;
+    ComPtr<ID3D11PixelShader> _ps, _maskPs, _stackPs;
     int _hdrProfile{};
     ComPtr<IDXGISwapChain4> _hdrSwap;
     HWND _hdrWindow{};
@@ -844,6 +1104,21 @@ class Compositor {
     ComPtr<ID3D11Texture2D> _staging;
     std::vector<std::unique_ptr<Source>> _sources;
     std::array<RenderTexture, 2> _pingpong;
+    std::array<RenderTexture, 4> _effectScratch;
+    std::array<RenderTexture, 2> _historyScratch;
+    struct HistoryFrame {
+        RenderTexture raster;
+        double timestamp=-1;
+        uint64_t used=0;
+    };
+    std::array<HistoryFrame,4> _historyFrames;
+    int _historySource=-1;
+    uint64_t _historyClock=0;
+    static constexpr uint64_t kHistoryCacheBytes=128ull*1024*1024;
+    ID3D11ShaderResourceView* _historyView{};
+    unsigned _historyIdle{};
+    bool _effectScratchUsed{};
+    unsigned _effectScratchIdle{};
     GpuScopes _scopes;
     RenderTexture _scopeSnapshot;
     bool _scopeRequested{},_scopeSnapshotReady{};
@@ -1036,6 +1311,54 @@ class Compositor {
                 _metrics.budgetBytes >= .90;
     }
 
+    void CheckNewScratchBytes(uint64_t additional) {
+        if(!additional)return;
+        SampleMemory();
+        if(_metrics.budgetBytes && (static_cast<long double>(_metrics.usageBytes)+additional) >
+            .90L*static_cast<long double>(_metrics.budgetBytes))
+            throw std::runtime_error("GPU effect scratch allocation exceeds the projected device budget.");
+    }
+
+    // Cache only verified, exact-time decoded pixels; never cache a
+    // temporal result. Therefore a backward seek is equivalent to a cold
+    // reconstruction, and sequential playback typically decodes once/frame.
+    HistoryFrame* FindHistoryFrame(double timestamp) noexcept {
+        for(auto& frame:_historyFrames)
+            if(frame.raster.texture && frame.timestamp>=0 &&
+                std::abs(frame.timestamp-timestamp)<=1e-6) {
+                frame.used=++_historyClock;
+                return &frame;
+            }
+        return nullptr;
+    }
+    HistoryFrame* ReserveHistoryFrame(double timestamp) {
+        if(FindHistoryFrame(timestamp))return nullptr;
+        const uint64_t frameBytes=uint64_t(_width)*_height*4;
+        if(frameBytes*_historyFrames.size()>kHistoryCacheBytes)return nullptr;
+        auto* frame=&*std::min_element(_historyFrames.begin(),_historyFrames.end(),
+            [](const HistoryFrame& a,const HistoryFrame& b){return a.used<b.used;});
+        if(!frame->raster.texture) {
+            try {
+                // Reserve room for required effect/composite targets before
+                // admitting optional history cache storage.
+                uint64_t reserve=frameBytes;
+                for(const auto& scratch:_effectScratch)if(!scratch.texture)reserve+=frameBytes;
+                for(const auto& scratch:_pingpong)if(!scratch.texture)reserve+=frameBytes*2;
+                CheckNewScratchBytes(reserve);
+                InitTarget(frame->raster,false);
+            } catch(...) {
+                // Optional cache allocation failure must not disable the
+                // correctness-first decoder/reconstruction path.
+                frame->raster=RenderTexture{};
+                frame->timestamp=-1;
+                return nullptr;
+            }
+        }
+        frame->timestamp=-1; // publish only after the source copy fence
+        frame->used=++_historyClock;
+        return frame;
+    }
+
     void BeginTiming() noexcept {
         if(!_disjoint) return;
         _context->Begin(_disjoint.Get());
@@ -1074,6 +1397,30 @@ class Compositor {
         _pingpong[index]=RenderTexture{};
     }
 
+    void DropHistoryFrames() noexcept {
+        for(auto& frame:_historyFrames) {
+            if(frame.raster.texture)++_textureEvictions;
+            frame=HistoryFrame{};
+        }
+        _historySource=-1;
+    }
+    void DropHistoryScratch() noexcept {
+        DropHistoryFrames();
+        _historyView=nullptr;
+        for(auto& surface:_historyScratch) {
+            if(surface.texture) ++_textureEvictions;
+            surface=RenderTexture{};
+        }
+        _historyIdle=0;
+    }
+    void DropEffectScratch() noexcept {
+        for(auto& surface:_effectScratch) {
+            if(surface.texture) ++_textureEvictions;
+            surface=RenderTexture{};
+        }
+        _effectScratchIdle=0;
+    }
+
     void DropStaging() noexcept {
         if(_staging) ++_textureEvictions;
         _staging.Reset();
@@ -1087,6 +1434,12 @@ class Compositor {
 
     void EvictIdleTextures(const std::array<bool,kMaxStages>& active,int count) {
         const bool pressure=MemoryPressured();
+        if(_historyView) _historyIdle=0;
+        else _historyIdle=std::min(_historyIdle+1,120u);
+        if(pressure || count==0 || _historyIdle>=120) DropHistoryScratch();
+        if(_effectScratchUsed) _effectScratchIdle=0;
+        else _effectScratchIdle=std::min(_effectScratchIdle+1,120u);
+        if(pressure || count==0 || _effectScratchIdle>=120) DropEffectScratch();
         for(auto& entry:_maskCache) {
             if(entry.raster.texture && (pressure || count==0 || _maskClock-entry.lastUse>120)) {
                 DropMask(entry);
@@ -1255,6 +1608,220 @@ class Compositor {
         return victim->raster.view.Get();
     }
 
+    static ComPtr<ID3DBlob> CompileShader(const char* entry,const char* target) {
+            ComPtr<ID3DBlob> bytecode,errors;
+            const HRESULT result=D3DCompile(kShader,std::strlen(kShader),
+                "GpuComposite.hlsl",nullptr,nullptr,entry,target,
+                D3DCOMPILE_ENABLE_STRICTNESS,0,&bytecode,&errors);
+            if(FAILED(result)) {
+                std::string reason="HLSL GPU compositing shader compilation failed";
+                if(errors) reason+=": "+std::string(
+                    static_cast<const char*>(errors->GetBufferPointer()),
+                    errors->GetBufferSize());
+                throw std::runtime_error(reason);
+            }
+            return bytecode;
+    }
+
+    void EnsureStackShader() {
+        if(_stackPs)return;
+        if(_hdrProfile)throw std::runtime_error("Ordered effects are SDR only.");
+        static const auto bytes=CompileShader("PSStack","ps_4_0");
+        Check(_device->CreatePixelShader(bytes->GetBufferPointer(),bytes->GetBufferSize(),nullptr,&_stackPs),
+            "Create ordered effect shader");
+    }
+
+    void DrawStackPass(ID3D11ShaderResourceView* input,ID3D11ShaderResourceView* original,
+        const RenderTexture& output,const Float4& effect,float mode,
+        const Float4& look,const Float4& extra) {
+        std::array<Float4,22> header{};
+        header[5].z=static_cast<float>(_width); header[5].w=static_cast<float>(_height);
+        header[9].w=mode; header[18]=effect;
+        header[10]=look; header[11]=extra;
+        _context->PSSetShader(_stackPs.Get(),nullptr,0);
+        _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
+        _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
+        _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
+        ID3D11ShaderResourceView* inputs[]={original,input};
+        _context->PSSetShaderResources(0,2,inputs);
+        _context->OMSetRenderTargets(1,output.target.GetAddressOf(),nullptr);
+        _context->Draw(3,0);
+        ID3D11ShaderResourceView* empty[]={nullptr,nullptr};
+        _context->PSSetShaderResources(0,2,empty);
+        ID3D11RenderTargetView* target=nullptr;
+        _context->OMSetRenderTargets(1,&target,nullptr);
+    }
+
+    ID3D11ShaderResourceView* OrderedEffects(ID3D11ShaderResourceView* input,
+        const LayerConstants& params) {
+        if(_hdrProfile || !input || params.operation.y<0)
+            throw std::runtime_error("Invalid ordered SDR effect stage.");
+        EnsureStackShader();
+        if(params.advancedColour.w!=1)throw std::runtime_error("Invalid ordered GPU flag.");
+        int required=params.spatialEffects.x>0?3:2;
+        uint64_t estimatedSamples=0;
+        const uint64_t pixels=uint64_t(_width)*_height;
+        for(int mask=0;mask<std::clamp(static_cast<int>(params.operation.z),0,4);mask++)
+            if(static_cast<int>(params.maskBank[mask].z)>1)
+                throw std::runtime_error("Ordered GPU corner pin unsupported.");
+        for(const auto& entry:params.ordered) {
+            const auto& effect=entry.value;
+            if(effect.x==0)continue;
+            if(effect.x<1 || effect.x>29 || !std::isfinite(effect.x) ||
+                effect.x!=std::floor(effect.x) || !std::isfinite(effect.y) ||
+                !std::isfinite(effect.z) || !std::isfinite(effect.w) ||
+                (entry.flags.x!=0 && entry.flags.x!=1))
+                throw std::runtime_error("Unsupported ordered GPU effect.");
+            if(entry.flags.x==1)required=4;
+            if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==23 || effect.x==25)required=std::max(required,3);
+            // Estimate a conservative upper bound before issuing any stack
+            // draws. A 32-slot stack must not imply unbounded GPU time.
+            const bool animated=entry.flags.x==1;
+            const float amount=animated?entry.first.y:effect.y;
+            const float radiusParam=animated?entry.first.w:effect.z;
+            if(!std::isfinite(amount) || !std::isfinite(radiusParam))
+                throw std::runtime_error("Invalid ordered endpoint workload.");
+            uint64_t taps=1;
+            if(effect.x==22) {
+                const int r=std::max(1,static_cast<int>(std::floor(std::clamp(amount,0.f,4.f)*_width/960.0f+.5f)));
+                taps=uint64_t(2*r+1)*(2*r+1)*(r==1?1:8);
+            } else if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25) {
+                const float sigma=effect.x==8?std::clamp(amount,0.f,10.f):
+                    (effect.x==25?10.f:std::clamp(radiusParam,1.f,32.f))*_width/960.f;
+                taps=4+4*static_cast<uint64_t>(std::ceil(3*sigma)/2);
+            } else if(effect.x==12 || effect.x==14 || effect.x==24 || effect.x==26 || effect.x==9)taps=9;
+            else if(effect.x==23)taps=5; // compact reduction visits each input pixel only twice
+            uint64_t corners=1;
+            if(animated) {
+                if(effect.x==27)corners=std::abs(entry.flags.z-entry.flags.y)>1e-6f?2:1;
+                else {
+                    if(std::abs(entry.first.y-entry.first.x)>1e-6f)corners*=2;
+                    if(std::abs(entry.first.w-entry.first.z)>1e-6f)corners*=2;
+                    if(std::abs(entry.second.y-entry.second.x)>1e-6f)corners*=2;
+                }
+            }
+            estimatedSamples+=pixels*(taps+2)*corners;
+            if(estimatedSamples>500000000ull)
+                throw std::runtime_error("Ordered GPU stack exceeds bounded shader work; use software rendering.");
+        }
+        const uint64_t bytes=uint64_t(_width)*_height*4*required;
+        if(bytes>128ull*1024*1024)
+            throw std::runtime_error("Ordered GPU effect scratch exceeds the available budget.");
+        uint64_t additional=0;
+        for(int k=0;k<required;k++)
+            if(!_effectScratch[k].texture)additional+=uint64_t(_width)*_height*4;
+        CheckNewScratchBytes(additional);
+        for(int k=0;k<required;k++)
+            if(!_effectScratch[k].texture) InitTarget(_effectScratch[k],false);
+        _effectScratchUsed=true;
+        auto freeSlot=[&](ID3D11ShaderResourceView* first,ID3D11ShaderResourceView* second,
+            ID3D11ShaderResourceView* third=nullptr) {
+            for(int k=0;k<required;k++) {
+                auto* view=_effectScratch[k].view.Get();
+                if(view!=first && view!=second && view!=third) return k;
+            }
+            throw std::runtime_error("No free GPU effect scratch texture.");
+        };
+        auto renderEffect=[&](ID3D11ShaderResourceView* src,const Float4& effect,
+            const Float4& look,const Float4& extra,int slot,ID3D11ShaderResourceView* protectedView) -> ID3D11ShaderResourceView* {
+            if(effect.x==0 || (effect.x!=5 && std::abs(effect.y)<.000001f))return src;
+            if(effect.x==22) {
+                if(effect.y<0 || effect.y>4)throw std::runtime_error("Invalid GPU median radius.");
+                const int radius=std::max(1,static_cast<int>(std::floor(effect.y*_width/960.0f+.5f)));
+                const uint64_t samples=uint64_t(_width)*_height*(2*radius+1)*(2*radius+1)*8;
+                if(radius>1 && samples>350000000ull)
+                    throw std::runtime_error("Exact GPU median exceeds bounded sampling workload; use software median.");
+            }
+            if(effect.x==23 && std::floor(effect.y*_width/960.0f+.5f)<=1)return src;
+            int next=freeSlot(src,protectedView);
+            if(effect.x==23) {
+                DrawStackPass(src,nullptr,_effectScratch[next],effect,1,look,extra);
+                auto* horizontal=_effectScratch[next].view.Get();
+                next=freeSlot(src,horizontal,protectedView);
+                DrawStackPass(horizontal,nullptr,_effectScratch[next],effect,2,look,extra);
+                auto* compact=_effectScratch[next].view.Get();
+                next=freeSlot(src,compact,protectedView);
+                DrawStackPass(compact,src,_effectScratch[next],effect,3,look,extra);
+            } else if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25) {
+                DrawStackPass(src,nullptr,_effectScratch[next],effect,1,look,extra);
+                auto* horizontal=_effectScratch[next].view.Get();
+                next=freeSlot(src,horizontal,protectedView);
+                DrawStackPass(horizontal,src,_effectScratch[next],effect,2,look,extra);
+            } else if(effect.x==28 || effect.x==29) {
+                if(slot!=0 || !_historyView) throw std::runtime_error("Missing exact GPU temporal history.");
+                DrawStackPass(src,_historyView,_effectScratch[next],effect,0,look,extra);
+            } else DrawStackPass(src,nullptr,_effectScratch[next],effect,0,look,extra);
+            return _effectScratch[next].view.Get();
+        };
+        auto runEffect=[&](const Float4& effect,const Float4& look,const Float4& extra,int slot) {
+            input=renderEffect(input,effect,look,extra,slot,nullptr);
+        };
+        // Mirror production ordering: preset, base grade, then stack.
+        // Neutral values skip their passes; temporal admission rejects any
+        // non-neutral prepass because prior frames are decoded unfiltered.
+        if(params.spatialEffects.x>0)runEffect(Float4{8,params.spatialEffects.x,0,0},Float4{},Float4{},-1);
+        if(params.spatialEffects.y>0)runEffect(Float4{9,params.spatialEffects.y,0,0},Float4{},Float4{},-1);
+        if(params.spatialEffects.z>.5f)runEffect(Float4{1,1,0,0},Float4{},Float4{},-1);
+        if(params.spatialEffects.w>.5f)runEffect(Float4{2,1,0,0},Float4{},Float4{},-1);
+        if(std::abs(params.colour.y)>1e-6f || std::abs(params.colour.z-1)>1e-6f ||
+            std::abs(params.colour.w-1)>1e-6f || std::abs(params.colour2.x-1)>1e-6f ||
+            std::abs(params.advancedColour.x)>1e-6f || std::abs(params.advancedColour.y)>1e-6f ||
+            std::abs(params.advancedColour.z)>1e-6f)
+            runEffect(Float4{27,1,0,0},Float4{params.colour.y,params.colour.z,params.colour.w,params.colour2.x},
+                Float4{params.advancedColour.x,params.advancedColour.y,params.advancedColour.z,0},-1);
+        for(int slot=0;slot<32;slot++) {
+            const auto& entry=params.ordered[slot];
+            const auto& effect=entry.value;
+            const Float4 look=effect.x==27?entry.first:Float4{};
+            const Float4 extra=effect.x==27?entry.second:Float4{};
+            if(entry.flags.x==0) {
+                runEffect(effect,look,extra,slot);
+                continue;
+            }
+            if(effect.x==0 || effect.x>=28)
+                throw std::runtime_error("Unsupported animated native opcode.");
+            const auto& first=entry.first;
+            const auto& second=entry.second;
+            const float lo[]={effect.x==27?entry.flags.y:first.x,effect.x==27?0:first.z,effect.x==27?0:second.x};
+            const float hi[]={effect.x==27?entry.flags.z:first.y,effect.x==27?0:first.w,effect.x==27?0:second.y};
+            const float value[]={effect.y,effect.z,effect.w};
+            float fraction[3]{};
+            for(int axis=0;axis<3;axis++) {
+                if(!std::isfinite(lo[axis]) || !std::isfinite(hi[axis]) || hi[axis]<lo[axis])
+                    throw std::runtime_error("Invalid GPU effect endpoint range.");
+                if(hi[axis]-lo[axis]>1e-6f)
+                    fraction[axis]=std::clamp((value[axis]-lo[axis])/(hi[axis]-lo[axis]),0.0f,1.0f);
+            }
+            // Evaluate each corner of the appearance cube from the SAME
+            // preceding raster, accumulating a normalized trilinear blend.
+            // Four reusable targets suffice even for a two-pass diffusion
+            // corner while retaining both input and previous accumulation.
+            auto* original=input;
+            ID3D11ShaderResourceView* accumulated=nullptr;
+            float total=0;
+            for(int corner=0;corner<8;corner++) {
+                float weight=1;
+                for(int axis=0;axis<3;axis++)
+                    weight*=corner&(1<<axis)?fraction[axis]:1-fraction[axis];
+                if(weight<=0)continue;
+                Float4 variant{effect.x,corner&1?hi[0]:lo[0],corner&2?hi[1]:lo[1],corner&4?hi[2]:lo[2]};
+                if(effect.x==20)variant.w=corner&4?second.w:second.z;
+                auto* rendered=renderEffect(original,variant,look,extra,slot,accumulated);
+                if(!accumulated) accumulated=rendered;
+                else if(accumulated!=rendered) {
+                    int target=freeSlot(original,accumulated,rendered);
+                    DrawStackPass(rendered,accumulated,_effectScratch[target],
+                        Float4{31,weight/(total+weight),0,0},0,Float4{},Float4{});
+                    accumulated=_effectScratch[target].view.Get();
+                }
+                total+=weight;
+            }
+            if(!accumulated)throw std::runtime_error("No GPU effect endpoint evaluated.");
+            input=accumulated;
+        }
+        return input;
+    }
+
     void Draw(const Source& source,const LayerConstants& params,
         const RenderTexture& below,const RenderTexture& output) {
         D3D11_VIEWPORT viewport{};
@@ -1274,6 +1841,10 @@ class Compositor {
         header[5].w=static_cast<float>(_height);
         for(int mask=0;mask<count;++mask)
             if(static_cast<int>(params.maskBank[mask].z)==1)header[5].y=1;
+        auto* layerView=source.view.Get();
+        if(params.advancedColour.w>.5f) {
+            layerView=OrderedEffects(source.adjustment?below.view.Get():layerView,params);
+        }
         auto* coverage=_hdrProfile?nullptr:PrepareMask(params,header,count);
         header[9].w=coverage?1.0f:0.0f;
         _context->OMSetRenderTargets(1,output.target.GetAddressOf(),nullptr);
@@ -1283,12 +1854,13 @@ class Compositor {
         _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
         _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
         ID3D11ShaderResourceView* resources[]={
-            below.view.Get(),source.view.Get(),coverage,
-            count && !coverage?_maskGeometryView.Get():nullptr};
-        _context->PSSetShaderResources(0,4,resources);
+            below.view.Get(),layerView,coverage,
+            count && !coverage?_maskGeometryView.Get():nullptr,
+            params.advancedColour.w>.5f && !source.adjustment?source.view.Get():nullptr};
+        _context->PSSetShaderResources(0,5,resources);
         _context->Draw(3,0);
-        ID3D11ShaderResourceView* nulls[]={nullptr,nullptr,nullptr,nullptr};
-        _context->PSSetShaderResources(0,4,nulls);
+        ID3D11ShaderResourceView* nulls[]={nullptr,nullptr,nullptr,nullptr,nullptr};
+        _context->PSSetShaderResources(0,5,nulls);
         ID3D11RenderTargetView* nullTarget=nullptr;
         _context->OMSetRenderTargets(1,&nullTarget,nullptr);
     }
@@ -1349,23 +1921,9 @@ public:
 
         // Bytecode is device-independent; cache the two fixed shader
         // variants once per process, but create device-local shader objects.
-        auto compile=[](const char* entry,const char* target) {
-            ComPtr<ID3DBlob> bytecode,errors;
-            const HRESULT result=D3DCompile(kShader,std::strlen(kShader),
-                "GpuComposite.hlsl",nullptr,nullptr,entry,target,
-                D3DCOMPILE_ENABLE_STRICTNESS,0,&bytecode,&errors);
-            if(FAILED(result)) {
-                std::string reason="HLSL GPU compositing shader compilation failed";
-                if(errors) reason+=": "+std::string(
-                    static_cast<const char*>(errors->GetBufferPointer()),
-                    errors->GetBufferSize());
-                throw std::runtime_error(reason);
-            }
-            return bytecode;
-        };
-        static const auto vertexBytecode=compile("VSMain","vs_4_0");
-        static const auto pixelBytecode=compile("PSMain","ps_4_0");
-        auto selectedBytecode=_hdrProfile?compile("PSHdr","ps_4_0"):pixelBytecode;
+        static const auto vertexBytecode=CompileShader("VSMain","vs_4_0");
+        static const auto pixelBytecode=CompileShader("PSMain","ps_4_0");
+        auto selectedBytecode=_hdrProfile?CompileShader("PSHdr","ps_4_0"):pixelBytecode;
         Check(_device->CreateVertexShader(vertexBytecode->GetBufferPointer(),
             vertexBytecode->GetBufferSize(),nullptr,&_vs),
             "Cannot create HLSL vertex shader");
@@ -1373,7 +1931,7 @@ public:
             selectedBytecode->GetBufferSize(),nullptr,&_ps),
             "Cannot create HLSL composite shader");
         if(_hdrProfile) {
-            auto displayBytecode=compile("PSHdrDisplay","ps_4_0");
+            auto displayBytecode=CompileShader("PSHdrDisplay","ps_4_0");
             Check(_device->CreatePixelShader(displayBytecode->GetBufferPointer(),
                 displayBytecode->GetBufferSize(),nullptr,&_hdrDisplayPs),"Create HDR display shader");
         }
@@ -1402,7 +1960,7 @@ public:
         UINT support=0;
         if(SUCCEEDED(_device->CheckFormatSupport(DXGI_FORMAT_R16G16_UNORM,&support)) &&
             (support&D3D11_FORMAT_SUPPORT_RENDER_TARGET) && (support&D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)) {
-            static const auto maskBytecode=compile("PSMask","ps_4_0");
+            static const auto maskBytecode=CompileShader("PSMask","ps_4_0");
             Check(_device->CreatePixelShader(maskBytecode->GetBufferPointer(),
                 maskBytecode->GetBufferSize(),nullptr,&_maskPs),"Cannot create mask raster shader");
         }
@@ -1691,6 +2249,8 @@ public:
         for(auto& entry:_maskCache) DropMask(entry);
         _maskRasterUnavailable=false;
         for(size_t i=0;i<_pingpong.size();++i) DropScratch(i);
+        DropEffectScratch();
+        DropHistoryScratch();
         for(auto& source:_sources) DropSource(*source);
         gDecoderPool.Trim(false);
         return _textureEvictions-before;
@@ -1779,6 +2339,11 @@ public:
             int count=0;
             _inputWaitMs=0;
             std::array<bool,kMaxStages> active{};
+            _historyView=nullptr;
+            int cacheCurrentSource=-1;
+            HistoryFrame* pendingCurrent=nullptr;
+            for(int i=0;i<Count();i++)
+                if(times[i]>=0 && layers[i].advancedColour.w>.5f) {EnsureStackShader();break;}
             // PREPARE all inputs before submitting GPU draws. If a decoder
             // is busy we can release every keyed source immediately: no
             // shader has started reading a previous source's memory.
@@ -1799,7 +2364,75 @@ public:
                 double pts{};
                 int bits{};
                 if(!_sources[i]->decoder) OpenDecoder(*_sources[i]);
-                const int decoded=_exportEncoder ?
+                const auto& temporal=layers[i].ordered[0].value;
+                if((temporal.x==28 || temporal.x==29) && temporal.y>0.000001f) {
+                    auto& source=*_sources[i];
+                    VerifySource(source);
+                    if(_historySource!=i) {DropHistoryFrames();_historySource=i;}
+                    cacheCurrentSource=i;
+                    if(_historyView || _hdrProfile || layers[i].additional.w!=1 ||
+                        !std::isfinite(temporal.z) || temporal.z<=0 || temporal.z>1 ||
+                        !std::isfinite(temporal.w) || temporal.w<0 || temporal.w>4 ||
+                        temporal.w!=std::floor(temporal.w) ||
+                        uint64_t(_width)*_height*16>128ull*1024*1024)
+                        throw std::runtime_error("GPU temporal history exceeds supported clock or memory bounds.");
+                    EnsureStackShader();
+                    uint64_t historyBytes=0;
+                    for(const auto& target:_historyScratch)
+                        if(!target.texture)historyBytes+=uint64_t(_width)*_height*8;
+                    CheckNewScratchBytes(historyBytes);
+                    for(auto& target:_historyScratch)
+                        if(!target.texture) InitTarget(target,false,DXGI_FORMAT_R16G16B16A16_FLOAT);
+                    const int prior=temporal.x==28?4:2;
+                    const int weights[]={1,1,2,3};
+                    int total=0;
+                    D3D11_VIEWPORT viewport{};
+                    viewport.Width=static_cast<float>(_width); viewport.Height=static_cast<float>(_height);
+                    viewport.MaxDepth=1;
+                    _context->RSSetViewports(1,&viewport);
+                    _context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    _context->VSSetShader(_vs.Get(),nullptr,0);
+                    for(int k=0;k<prior;k++) {
+                        const int back=std::min(prior-k,static_cast<int>(temporal.w));
+                        const double request=std::max(0.0,times[i]-back*static_cast<double>(temporal.z));
+                        const int weight=temporal.x==28?weights[k]:1;
+                        total+=weight;
+                        if(auto* cached=FindHistoryFrame(request)) {
+                            submitted=true;fenceAttempted=false;fenceComplete=false;
+                            DrawStackPass(cached->raster.view.Get(),_historyView,_historyScratch[k%2],
+                                Float4{30,static_cast<float>(weight)/total,0,0},0,Float4{},Float4{});
+                            fenceAttempted=true;WaitFence();fenceComplete=true;
+                            submitted=false;fenceAttempted=false;fenceComplete=false;
+                            _historyView=_historyScratch[k%2].view.Get();
+                            continue;
+                        }
+                        const int historyDecoded=cv_gpu_decode_export(source.decoder,request,0,&pts,&bits);
+                        _inputWaitMs+=cv_gpu_input_wait_ms(source.decoder);
+                        if(historyDecoded!=0) throw std::runtime_error("Cannot decode exact GPU temporal history frame.");
+                        if(source.mutex->AcquireSync(1,40)!=S_OK)
+                            throw std::runtime_error("Cannot acquire GPU temporal history frame.");
+                        source.acquired=true;
+                        if(bits!=8)throw std::runtime_error("GPU temporal history requires 8-bit video.");
+                        auto* cached=ReserveHistoryFrame(request);
+                        submitted=true; fenceAttempted=false; fenceComplete=false;
+                        if(cached)_context->CopyResource(cached->raster.texture.Get(),source.texture.Get());
+                        DrawStackPass(source.view.Get(),_historyView,_historyScratch[k%2],
+                            Float4{30,static_cast<float>(weight)/total,0,0},0,Float4{},Float4{});
+                        fenceAttempted=true;
+                        WaitFence(); fenceComplete=true;
+                        if(cached)cached->timestamp=request;
+                        const auto release=source.mutex->ReleaseSync(0);
+                        source.acquired=false;
+                        if(release!=S_OK) {
+                            _poolHealthy=false;
+                            throw std::runtime_error("Release GPU temporal history source failed.");
+                        }
+                        submitted=false; fenceAttempted=false; fenceComplete=false;
+                        _historyView=_historyScratch[k%2].view.Get();
+                    }
+                }
+                const bool exactClock=layers[i].additional.w==1;
+                const int decoded=(_exportEncoder || exactClock) ?
                     cv_gpu_decode_export(_sources[i]->decoder,times[i],0,&pts,&bits) :
                     cv_gpu_decode(_sources[i]->decoder,times[i],0,&pts,&bits);
                 _inputWaitMs+=cv_gpu_input_wait_ms(_sources[i]->decoder);
@@ -1822,8 +2455,8 @@ public:
                 if(acquire!=S_OK)
                     throw std::runtime_error("D3D11VA source mutex was abandoned or unavailable.");
                 source.acquired=true;
-                if(_exportEncoder && bits!=(_hdrProfile?10:8))
-                    throw std::runtime_error("Native export source changed from the required bit depth.");
+                if((_exportEncoder || exactClock || layers[i].advancedColour.w>.5f) && bits!=(_hdrProfile?10:8))
+                    throw std::runtime_error("Native effect/export source changed from the required bit depth.");
                 active[i]=true;
                 count++;
             }
@@ -1856,9 +2489,15 @@ public:
             // Gaps do not lock in a precision before allocation has been tested.
             if(count) _scratchFormatChosen=true;
             ++_maskClock;
+            _effectScratchUsed=false;
             BeginTiming();
             timing=true;
             submitted=true;
+            if(cacheCurrentSource>=0) {
+                pendingCurrent=ReserveHistoryFrame(times[cacheCurrentSource]);
+                if(pendingCurrent)_context->CopyResource(pendingCurrent->raster.texture.Get(),
+                    _sources[cacheCurrentSource]->texture.Get());
+            }
             const FLOAT clear[]={0,0,0,1};
             if(count==0) {
                 const FLOAT darkBand[]={.28f,.06f,.46f,1};
@@ -1903,6 +2542,7 @@ public:
             WaitFence();
             fenceComplete=true;
             ResolveTiming();
+            if(pendingCurrent)pendingCurrent->timestamp=times[cacheCurrentSource];
             ReleaseSources(); // protects D3D11VA source array slices
             if(!_poolHealthy)
                 throw std::runtime_error("D3D11VA source mutex release failed.");
@@ -2004,7 +2644,8 @@ __declspec(dllexport) int __cdecl cv_composite_hdr_present(void* handle,int slot
 }
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 12 adds explicit ring successor indices to mask vertices.
-    return 14;
+    // ABI 15 adds ordered raster effect opcodes and the AdvancedColour.w flag.
+    return 19;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result) noexcept {
     if(!result) return -1;
