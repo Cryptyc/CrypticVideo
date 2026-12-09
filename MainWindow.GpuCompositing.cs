@@ -37,6 +37,12 @@ public partial class MainWindow
         _gpuCompositeSurface = control;
         control.ScopesRequested = () => !_closing && _colourWorkspaceVisible &&
             _videoScopes is not null && ProfessionalGpuDisplayActive();
+        control.ScopesInvalidated += () =>
+        {
+            _nativeScopeSampleAvailable=false;
+            if (ProfessionalGpuDisplayActive()) _videoScopes?.Reset();
+            RefreshProfessionalScopesStatus();
+        };
         control.ScopesReady += sample =>
         {
             if (_closing || !_colourWorkspaceVisible || !ProfessionalGpuDisplayActive() ||

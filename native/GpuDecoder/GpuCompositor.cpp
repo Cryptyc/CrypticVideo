@@ -473,9 +473,11 @@ float4 PSHdr(VSOut i):SV_TARGET {
 float4 PSHdrDisplay(VSOut i):SV_TARGET {
     float3 rgb=PqLinear(BaseImage.Load(int3(int2(i.position.xy),0)).rgb);
     float peak=max(rgb.r,max(rgb.g,rgb.b));
-    float target=Additional.x;
+    float target=Additional.x, source=Additional.y;
     if(target<1.0) {
-        float knee=target*.70;
+        // No unnecessary shoulder across the declared mastering range
+        // on a capable display. Compress only outlying highlights there.
+        float knee=source>target?target*.70:min(source,target*.95);
         if(peak>knee) {
             float span=max(target-knee,.00001);
             float mapped=knee+span*(1-exp(-(peak-knee)/span));
@@ -821,6 +823,7 @@ class Compositor {
     int _hdrProfile{};
     ComPtr<IDXGISwapChain4> _hdrSwap;
     HWND _hdrWindow{};
+    HMONITOR _hdrMonitor{};
     ComPtr<ID3D11PixelShader> _hdrDisplayPs;
     float _hdrDisplayPeak=1.0f,_hdrSourcePeak=1.0f;
     ComPtr<ID3D11Buffer> _maskGeometry;
@@ -1493,7 +1496,7 @@ public:
         metadata.MaxFrameAverageLightLevel=static_cast<UINT16>(fall);
         Check(_hdrSwap->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10,sizeof(metadata),&metadata),"Set HDR10 metadata");
     }
-    void ValidateHdrOutput() {
+    bool ValidateHdrOutput() {
         if(!_hdrSwap || !IsWindow(_hdrWindow)) throw std::runtime_error("HDR monitor closed.");
         ComPtr<IDXGIOutput> output;
         ComPtr<IDXGIOutput6> modern;
@@ -1507,8 +1510,18 @@ public:
         Check(modern->GetDesc1(&desc),"Read HDR output state");
         if(desc.ColorSpace!=DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || desc.BitsPerColor<10)
             throw std::runtime_error("Enable Windows HDR on a 10-bit HDR display.");
-        _hdrDisplayPeak=std::isfinite(desc.MaxLuminance) && desc.MaxLuminance>=100 && desc.MaxLuminance<=10000
+        const float peak=std::isfinite(desc.MaxLuminance) && desc.MaxLuminance>=100 && desc.MaxLuminance<=10000
             ? desc.MaxLuminance/10000.0f : 1.0f;
+        const bool changed=_hdrMonitor!=desc.Monitor || std::abs(_hdrDisplayPeak-peak)>.00001f;
+        if(changed) {
+            UINT support{};
+            Check(_hdrSwap->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,&support),"Recheck HDR10 presentation");
+            if(!(support&DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
+                throw std::runtime_error("HDR10 presentation is unavailable on the current output.");
+            Check(_hdrSwap->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),"Reapply HDR10 colour space");
+        }
+        _hdrMonitor=desc.Monitor; _hdrDisplayPeak=peak;
+        return changed;
     }
     bool PresentHdr(int slot) {
         if(slot<0 || slot>=kPoolSize) throw std::runtime_error("Invalid HDR slot.");
@@ -1963,7 +1976,7 @@ __declspec(dllexport) int __cdecl cv_composite_hdr_window(void* handle,HWND wind
 __declspec(dllexport) int __cdecl cv_composite_hdr_validate(void* handle) noexcept {
     if(!handle) return -1;
     auto* c=reinterpret_cast<Compositor*>(handle);
-    try {c->ValidateHdrOutput();return 0;}
+    try {return c->ValidateHdrOutput()?1:0;}
     catch(const std::exception& e){c->SetError(e);return -1;}
     catch(...){return -1;}
 }

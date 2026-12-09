@@ -65,7 +65,7 @@ internal sealed class NativeHdrMonitorWindow : Window
     private Task? _shutdown;
     private double _last = double.NaN;
     private double _lastScopeTime=double.NaN;
-    private bool _waitingScope;
+    private bool _waitingScope, _forceRefresh;
     private double _pendingScopeTime=double.NaN;
     private long _lastScopeRequestAt, _lastDisplayCheckAt;
 
@@ -102,7 +102,7 @@ internal sealed class NativeHdrMonitorWindow : Window
             // window to an SDR monitor must not keep a stale HDR display.
             var fps=_plan.Graph.Snapshot.FrameRate.Value;
             var time=Math.Floor(Math.Max(0,next.Value)*fps+1e-6)/fps;
-            if (_last == time && _renderer is not null)
+            if (_last == time && _renderer is not null && !_forceRefresh)
             {
                 if (_waitingScope || _lastDisplayCheckAt==0 ||
                     Stopwatch.GetElapsedTime(_lastDisplayCheckAt)>=TimeSpan.FromMilliseconds(250))
@@ -143,7 +143,8 @@ internal sealed class NativeHdrMonitorWindow : Window
                 var validate=_lastDisplayCheckAt==0 ||
                     Stopwatch.GetElapsedTime(_lastDisplayCheckAt)>=TimeSpan.FromMilliseconds(250);
                 if(validate) _lastDisplayCheckAt=Stopwatch.GetTimestamp();
-                var sample=await Task.Run(() => { if(validate) renderer.ValidateHdrDisplay(); return poll?renderer.ReadScopes():null; });
+                var result=await Task.Run(() => (Changed:validate && renderer.ValidateHdrDisplay(), Sample:poll?renderer.ReadScopes():null));
+                var sample=result.Sample;
                 if (!_stopping && sample is not null)
                 {
                     _waitingScope=false;
@@ -152,8 +153,8 @@ internal sealed class NativeHdrMonitorWindow : Window
                 }
                 if (_waitingScope && Stopwatch.GetElapsedTime(_lastScopeRequestAt)>TimeSpan.FromMilliseconds(500))
                 { _waitingScope=false; _scopes.Reset(); _lastScopeTime=double.NaN; UpdateStatus(); }
-                // Re-render the still when display capabilities may have changed.
-                if(validate && !_stopping) _last=double.NaN;
+                // Re-render a paused frame only on an actual output change.
+                if(result.Changed && !_stopping) _forceRefresh=true;
             }
         }
         catch (Exception ex) { await FailAsync(ex); }
@@ -184,7 +185,7 @@ internal sealed class NativeHdrMonitorWindow : Window
             var (times, layers) = _plan.Evaluate(time);
             var pendingTime=_pendingScopeTime;
             var pollPrevious=_waitingScope;
-            var requestScopes=_lastScopeRequestAt==0 || !double.IsFinite(_last) || Math.Abs(time-_last)>.25 ||
+            var requestScopes=_lastScopeRequestAt==0 || _forceRefresh || !double.IsFinite(_last) || Math.Abs(time-_last)>.25 ||
                 Stopwatch.GetElapsedTime(_lastScopeRequestAt)>=TimeSpan.FromMilliseconds(100);
             if(requestScopes) _lastScopeRequestAt=Stopwatch.GetTimestamp();
             var result = await Task.Run(() =>
@@ -201,6 +202,7 @@ internal sealed class NativeHdrMonitorWindow : Window
             if (result.Presented)
             {
                 _last = time;
+                _forceRefresh=false;
                 if (result.Sample is { } sample) { _scopes.Update(sample); _lastScopeTime=time; }
                 else
                 {

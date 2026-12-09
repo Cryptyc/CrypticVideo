@@ -40,6 +40,12 @@ internal sealed class NativeGpuCompositingSurface : Control
     private float _zebraThreshold = .90f;
     internal Func<bool>? ScopesRequested { get; set; }
     internal event Action<ColorScopeSample>? ScopesReady;
+    internal event Action? ScopesInvalidated;
+    private void InvalidateScopes()
+    {
+        _scopeTicket=null; _scopePoll.Stop(); _lastScopeRequestAt=0;
+        ScopesInvalidated?.Invoke();
+    }
     private long _lastScopeRequestAt;
     private long _lastScopePlanEpoch = -1;
     private long _lastScopeStillEpoch = -1;
@@ -59,6 +65,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         _signalMode = nextMode;
         _zebraThreshold = nextThreshold;
         ++_monitorEpoch;
+        InvalidateScopes();
         _lastSubmittedAudioFrame = -1;
     }
 
@@ -137,6 +144,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             return false;
         _plan = next;
         ++_planEpoch;
+        InvalidateScopes();
         // A live parameter swap changes the complexity of the shader graph.
         // Recalibrate against the next native frames without restarting
         // decoders, the GPU texture pool, or the master audio clock.
@@ -184,7 +192,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         _scopePoll.Tick += (_, _) =>
         {
             if (_scopeTicket is not { } ticket || !ScopeTicketCurrent(ticket))
-            { _scopeTicket=null; _scopePoll.Stop(); return; }
+            { if (_scopeTicket is not null) InvalidateScopes(); else _scopePoll.Stop(); return; }
             if (!_pausedQuality || _rendering || _compositor is not { } renderer) return;
             _rendering=true;
             _renderStarted=Stopwatch.GetTimestamp();
@@ -558,6 +566,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         if (!_ready || !double.IsFinite(timelineTime) || timelineTime < 0)
             return false;
         ++_stillRequestEpoch;
+        InvalidateScopes();
         _latestStillTime = timelineTime;
         _lastStillTime = timelineTime;
         // Present at the CURRENT size immediately, so pausing or seeking
@@ -653,6 +662,8 @@ internal sealed class NativeGpuCompositingSurface : Control
             if (previousTicket is not null && ScopeTicketCurrent(previousTicket) && result.previousSample is { } oldSample)
             { _scopeTicket=null; ScopesReady?.Invoke(oldSample); }
             if(requestScopes) _scopeTicket=null;
+            if (GpuMemoryPressured || ScopesRequested?.Invoke()!=true)
+                InvalidateScopes();
             // Compatible live effects can swap while the previous frame
             // is in flight. An old-plan completion may still be displayed,
             // but it must NOT train the new shader graph's cost estimator.
@@ -717,6 +728,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             {
                 // Busy is not a successfully submitted frame. A future
                 // deadline may safely retry the same rational frame.
+                if(requestScopes) _lastScopeRequestAt=0;
                 if (audioDeadline && _lastSubmittedAudioFrame == scheduledFrame)
                     _lastSubmittedAudioFrame = -1;
                 if (++_busyCount >= 24)
@@ -785,7 +797,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _lastPresentedAudioFrame = scheduledFrame;
             FrameSubmitted?.Invoke(timelineTime, result.activeLayers,
                 ++_frames, currentPlan);
-            if (currentPlan && scopeMonitorEpoch == _monitorEpoch &&
+            if (currentPlan && stillEpoch==_stillRequestEpoch && scopeMonitorEpoch == _monitorEpoch &&
                 ScopesRequested?.Invoke() == true && requestScopes)
             {
                 if(result.scopes is { } sample) ScopesReady?.Invoke(sample);

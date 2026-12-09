@@ -25,7 +25,7 @@ internal sealed class NativeGpuCompositor : IDisposable
         { return "DXGI display information unavailable; rebuild the optional native DLL."; }
     }
     internal void OpenHdrWindow(IntPtr window, int peak, int cll, int fall) => _api.OpenHdrWindow(_handle,window,peak,cll,fall);
-    internal void ValidateHdrDisplay() => _api.ValidateHdrDisplay(_handle);
+    internal bool ValidateHdrDisplay() => _api.ValidateHdrDisplay(_handle);
     internal bool PresentHdr(int slot) => _api.PresentHdr(_handle,slot);
     internal void RequestScopes(bool enabled) => _api.RequestScopes(_handle, enabled);
     internal ColorScopeSample? ReadScopes()
@@ -561,10 +561,11 @@ internal sealed class NativeGpuCompositor : IDisposable
             if (_hdrWindow is null || _hdrWindow(handle,window,peak,cll,fall)!=0)
                 throw new InvalidOperationException("Native HDR window failed: "+Error(handle));
         }
-        public void ValidateHdrDisplay(IntPtr handle)
+        public bool ValidateHdrDisplay(IntPtr handle)
         {
-            if (_hdrValidate is null || _hdrValidate(handle)!=0)
-                throw new InvalidOperationException("Native HDR display unavailable: "+Error(handle));
+            var status=_hdrValidate?.Invoke(handle) ?? -1;
+            if(status is not (0 or 1)) throw new InvalidOperationException("Native HDR display unavailable: "+Error(handle));
+            return status==1;
         }
         public bool PresentHdr(IntPtr handle,int slot)
         {
