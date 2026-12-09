@@ -20,3 +20,6 @@ Run PlaybackEffectsChecks for managed ABI, effect opcodes, deterministic clock, 
 
 ## P2 stack and combinations
 ABI 19 appends 32 independent effect descriptors to the wire layout (60,640 bytes); the existing shader header and mask bank offsets do not change. Full model capacity is supported in ordered SDR mode, including masked endpoint animation and masked/basic animated Colour Look. Shader header slots no longer double as effect metadata. Remaining unsupported combinations still fail closed.
+
+## P2 temporal decode reuse
+A four-frame, GPU-resident exact timestamp LRU (up to 128 MiB, optional under projected device budget) caches verified raw source frames, not temporal results. The current frame is published only after its fence, and cache entries are invalidated on source change, pressure, pause and idle eviction. Sequential rendering avoids backwards decoder seeks after warmup; cache misses retain deterministic strict-PTS reconstruction. No measured throughput claim until Windows validation.

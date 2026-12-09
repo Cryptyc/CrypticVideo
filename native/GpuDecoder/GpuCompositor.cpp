@@ -1053,6 +1053,15 @@ class Compositor {
     std::array<RenderTexture, 2> _pingpong;
     std::array<RenderTexture, 4> _effectScratch;
     std::array<RenderTexture, 2> _historyScratch;
+    struct HistoryFrame {
+        RenderTexture raster;
+        double timestamp=-1;
+        uint64_t used=0;
+    };
+    std::array<HistoryFrame,4> _historyFrames;
+    int _historySource=-1;
+    uint64_t _historyClock=0;
+    static constexpr uint64_t kHistoryCacheBytes=128ull*1024*1024;
     ID3D11ShaderResourceView* _historyView{};
     unsigned _historyIdle{};
     bool _effectScratchUsed{};
@@ -1257,6 +1266,41 @@ class Compositor {
             throw std::runtime_error("GPU effect scratch allocation exceeds the projected device budget.");
     }
 
+    // Cache only verified, exact-time decoded pixels; never cache a
+    // temporal result. Therefore a backward seek is equivalent to a cold
+    // reconstruction, and sequential playback typically decodes once/frame.
+    HistoryFrame* FindHistoryFrame(double timestamp) noexcept {
+        for(auto& frame:_historyFrames)
+            if(frame.raster.texture && frame.timestamp>=0 &&
+                std::abs(frame.timestamp-timestamp)<=1e-6) {
+                frame.used=++_historyClock;
+                return &frame;
+            }
+        return nullptr;
+    }
+    HistoryFrame* ReserveHistoryFrame(double timestamp) {
+        if(FindHistoryFrame(timestamp))return nullptr;
+        const uint64_t frameBytes=uint64_t(_width)*_height*4;
+        if(frameBytes*_historyFrames.size()>kHistoryCacheBytes)return nullptr;
+        auto* frame=&*std::min_element(_historyFrames.begin(),_historyFrames.end(),
+            [](const HistoryFrame& a,const HistoryFrame& b){return a.used<b.used;});
+        if(!frame->raster.texture) {
+            try {
+                CheckNewScratchBytes(frameBytes);
+                InitTarget(frame->raster,false);
+            } catch(...) {
+                // Optional cache allocation failure must not disable the
+                // correctness-first decoder/reconstruction path.
+                frame->raster=RenderTexture{};
+                frame->timestamp=-1;
+                return nullptr;
+            }
+        }
+        frame->timestamp=-1; // publish only after the source copy fence
+        frame->used=++_historyClock;
+        return frame;
+    }
+
     void BeginTiming() noexcept {
         if(!_disjoint) return;
         _context->Begin(_disjoint.Get());
@@ -1295,7 +1339,15 @@ class Compositor {
         _pingpong[index]=RenderTexture{};
     }
 
+    void DropHistoryFrames() noexcept {
+        for(auto& frame:_historyFrames) {
+            if(frame.raster.texture)++_textureEvictions;
+            frame=HistoryFrame{};
+        }
+        _historySource=-1;
+    }
     void DropHistoryScratch() noexcept {
+        DropHistoryFrames();
         _historyView=nullptr;
         for(auto& surface:_historyScratch) {
             if(surface.texture) ++_textureEvictions;
@@ -2183,6 +2235,8 @@ public:
             _inputWaitMs=0;
             std::array<bool,kMaxStages> active{};
             _historyView=nullptr;
+            int cacheCurrentSource=-1;
+            HistoryFrame* pendingCurrent=nullptr;
             for(int i=0;i<Count();i++)
                 if(times[i]>=0 && layers[i].advancedColour.w>.5f) {EnsureStackShader();break;}
             // PREPARE all inputs before submitting GPU draws. If a decoder
@@ -2208,6 +2262,9 @@ public:
                 const auto& temporal=layers[i].ordered[0].value;
                 if((temporal.x==28 || temporal.x==29) && temporal.y>0.000001f) {
                     auto& source=*_sources[i];
+                    VerifySource(source);
+                    if(_historySource!=i) {DropHistoryFrames();_historySource=i;}
+                    cacheCurrentSource=i;
                     if(_historyView || _hdrProfile || layers[i].additional.w!=1 ||
                         !std::isfinite(temporal.z) || temporal.z<=0 || temporal.z>1 ||
                         !std::isfinite(temporal.w) || temporal.w<0 || temporal.w>4 ||
@@ -2233,6 +2290,17 @@ public:
                     for(int k=0;k<prior;k++) {
                         const int back=std::min(prior-k,static_cast<int>(temporal.w));
                         const double request=std::max(0.0,times[i]-back*static_cast<double>(temporal.z));
+                        const int weight=temporal.x==28?weights[k]:1;
+                        total+=weight;
+                        if(auto* cached=FindHistoryFrame(request)) {
+                            submitted=true;fenceAttempted=false;fenceComplete=false;
+                            DrawStackPass(cached->raster.view.Get(),_historyView,_historyScratch[k%2],
+                                Float4{30,static_cast<float>(weight)/total,0,0},0,Float4{},Float4{});
+                            fenceAttempted=true;WaitFence();fenceComplete=true;
+                            submitted=false;fenceAttempted=false;fenceComplete=false;
+                            _historyView=_historyScratch[k%2].view.Get();
+                            continue;
+                        }
                         const int historyDecoded=cv_gpu_decode_export(source.decoder,request,0,&pts,&bits);
                         _inputWaitMs+=cv_gpu_input_wait_ms(source.decoder);
                         if(historyDecoded!=0) throw std::runtime_error("Cannot decode exact GPU temporal history frame.");
@@ -2240,13 +2308,14 @@ public:
                             throw std::runtime_error("Cannot acquire GPU temporal history frame.");
                         source.acquired=true;
                         if(bits!=8)throw std::runtime_error("GPU temporal history requires 8-bit video.");
-                        const int weight=temporal.x==28?weights[k]:1;
-                        total+=weight;
+                        auto* cached=ReserveHistoryFrame(request);
                         submitted=true; fenceAttempted=false; fenceComplete=false;
+                        if(cached)_context->CopyResource(cached->raster.texture.Get(),source.texture.Get());
                         DrawStackPass(source.view.Get(),_historyView,_historyScratch[k%2],
                             Float4{30,static_cast<float>(weight)/total,0,0},0,Float4{},Float4{});
                         fenceAttempted=true;
                         WaitFence(); fenceComplete=true;
+                        if(cached)cached->timestamp=request;
                         const auto release=source.mutex->ReleaseSync(0);
                         source.acquired=false;
                         if(release!=S_OK) {
@@ -2319,6 +2388,11 @@ public:
             BeginTiming();
             timing=true;
             submitted=true;
+            if(cacheCurrentSource>=0) {
+                pendingCurrent=ReserveHistoryFrame(times[cacheCurrentSource]);
+                if(pendingCurrent)_context->CopyResource(pendingCurrent->raster.texture.Get(),
+                    _sources[cacheCurrentSource]->texture.Get());
+            }
             const FLOAT clear[]={0,0,0,1};
             if(count==0) {
                 const FLOAT darkBand[]={.28f,.06f,.46f,1};
@@ -2363,6 +2437,7 @@ public:
             WaitFence();
             fenceComplete=true;
             ResolveTiming();
+            if(pendingCurrent)pendingCurrent->timestamp=times[cacheCurrentSource];
             ReleaseSources(); // protects D3D11VA source array slices
             if(!_poolHealthy)
                 throw std::runtime_error("D3D11VA source mutex release failed.");
