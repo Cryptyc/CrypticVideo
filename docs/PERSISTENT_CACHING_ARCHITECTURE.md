@@ -4,17 +4,26 @@
 
 Timeline waveforms, single-frame thumbnails, filmstrip chunks and intelligent
 media-search components now share one application-wide persistent derived-data
-budget (1 GiB, at most 16,384 committed entries). Existing v3 search data is
-kept in its original LocalAppData/CrypticVideo/MediaSearch/v3 directory;
-new timeline products live in LocalAppData/CrypticVideo/DerivedCache/v1.
-Both locations are disposable caches, never project-owned data.
+budget (1 GiB by default, at most 16,384 committed entries). The default
+paths remain LocalAppData/CrypticVideo/MediaSearch/v3 and
+LocalAppData/CrypticVideo/DerivedCache/v1. Both locations are disposable
+caches, never project-owned data. The Resource Jobs and Rendering Diagnostics
+panels expose an absolute custom parent folder, a 64–65536 MiB capacity,
+clear-current-files and reconcile controls. Restart all editor instances
+after saving settings. The old folder is not migrated or removed;
+clear it before changing location if no longer needed.
 
 A single exclusive publication lock serializes writers and eviction across
 updated editor processes. Eviction considers only exactly named cache
-entries and prefers least recently accessed data. The staging file is
+entries and prefers least recently accessed data. Access-time writes are
+throttled per path to once per 30 seconds, with bounded tracking.
+The exclusive file carries a mutation revision; the in-memory inventory
+is incrementally updated and rebuilt on foreign revision changes,
+directory changes or periodic reconciliation (30 seconds on demand).
+The staging file is
 flushed before same-directory atomic replacement; one bounded in-flight
-staging payload may temporarily exceed the committed quota. A subsequent
-publication removes abandoned staging files; legacy search temporary files
+staging payload may temporarily exceed the committed quota. Startup maintenance or a subsequent
+reconciliation removes abandoned staging files and enforces the quota; legacy search temporary files
 are only removed after 24 hours. Old application versions do not participate
 in this lock and should not write the same cache concurrently.
 
@@ -38,11 +47,17 @@ admission or storage is unavailable, publication is best-effort and may be
 skipped. Oversized entries also bypass persistence. A staged publication is
 validated before evicting unrelated entries to limit cancellation churn.
 
-Fast filesystem stamps are not full content hashes: replacing a recording
-with a different file of identical size and timestamp can evade detection.
-External changes while an existing in-memory timeline entry is displayed
-still rely on the application's media refresh/relink invalidation. Bump the
-timeline schema/suffix when decoding or serialization semantics change.
+Persistent source stamps additionally hash five evenly spaced 4 KiB
+windows (or the entire file up to 20 KiB) before use and revalidate
+before publication. This catches many same-size/same-timestamp edits but
+is not a full hash for large media; changes exclusively outside sampled
+windows can still evade detection. Existing analysis entries without
+the new fingerprint are safe misses and will be regenerated; timeline
+keys now include the fingerprint. External changes to already resident
+timeline entries still require media refresh/relink. Concurrent identical
+timeline requests share one in-process decode; waiter cancellation is
+independent, and the last departing waiter cancels the worker.
+Bump the timeline schema/suffix when decoding or serialization semantics change.
 
 Media-search JSONL components retain their existing independent headers,
 payload validation, schema version, generated-transcript isolation and
@@ -65,5 +80,7 @@ The new test covers reopening, exact waveform and frame reuse, source and
 trim identity, corrupt bytes, mixed-cache eviction, cancellation, stale
 publication, concurrent owners, abandoned staging recovery, unrelated-file
 protection, oversized entries, recording-generation changes, staged-write
-cancellation, nonblocking publication and cache failure fallback. Real media and Windows UI behavior
+cancellation, nonblocking publication, same-stamp sampled edits, inventory
+reuse and cross-owner invalidation, settings validation, safe clear, shared
+request cancellation and cache metrics. Real media and Windows UI behavior
 still require a Windows integration run.

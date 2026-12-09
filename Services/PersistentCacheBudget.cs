@@ -36,7 +36,7 @@ internal sealed class PersistentCacheBudget
     private readonly string[] _directories;
     private readonly long _bytes;
     private readonly int _entries;
-    private static readonly StringComparer Paths = OperatingSystem.IsWindows()
+    private static StringComparer Paths => OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
     private sealed record Entry(long Length, DateTime Write);
     private readonly Dictionary<string, Entry> _inventory = new(Paths);
@@ -135,7 +135,9 @@ internal sealed class PersistentCacheBudget
         if (!force && revision is not null && revision == _revision &&
             _directoryTicks.SequenceEqual(DirectoryTicks()) &&
             Stopwatch.GetElapsedTime(_lastScan) < TimeSpan.FromSeconds(30)) return;
-        var next = BeginMutation(lease);
+        _revision = null;
+        var next = revision ?? BeginMutation(lease);
+        bool recoveryMarked = revision is null;
         _inventory.Clear();
         _total = 0;
         foreach (var directory in _directories)
@@ -151,7 +153,10 @@ internal sealed class PersistentCacheBudget
                 }
                 else if (IsStage(file.Name, ".cvstage") ||
                     IsStage(file.Name, ".tmp") && file.LastWriteTimeUtc < DateTime.UtcNow.AddDays(-1))
+                {
+                    if (!recoveryMarked) { next = BeginMutation(lease); recoveryMarked = true; }
                     TryDelete(file.FullName);
+                }
             }
         }
         Interlocked.Increment(ref _scans);

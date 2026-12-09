@@ -65,9 +65,92 @@ public partial class MainWindow
                 GlobalResourceManager.Shared.Cancel(listedJobs[index].Id);
             RefreshResourceJobs();
         };
+        panel.Children.Add(new TextBlock
+        {
+            Text = "PERSISTENT DERIVED CACHE", FontSize = 13,
+            FontWeight = FontWeight.SemiBold, Foreground = EditorTheme.Text
+        });
+        var cacheSummary = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        panel.Children.Add(cacheSummary);
+        var activeCache = PersistentCachePreferences.Active;
+        panel.Children.Add(new TextBlock
+        {
+            Text = "Active root: " + activeCache.Root +
+                "\nSet an absolute parent folder (blank = default). Location and capacity apply after all editor instances restart. " +
+                "Changing location leaves old disposable data in its original folder.",
+            TextWrapping = TextWrapping.Wrap
+        });
+        var location = new TextBox { Text = activeCache.Location, Watermark = "Default local application data" };
+        var capacity = new TextBox
+        {
+            Text = activeCache.CapacityMiB.ToString(CultureInfo.InvariantCulture),
+            Watermark = "Capacity in MiB (64–65536)"
+        };
+        panel.Children.Add(location);
+        panel.Children.Add(new TextBlock { Text = "Capacity (MiB)" });
+        panel.Children.Add(capacity);
+        var cacheActions = new WrapPanel { Orientation = Orientation.Horizontal };
+        var saveCache = new Button { Content = "Save for next restart" };
+        var clearCache = new Button { Content = "Clear current derived files" };
+        var refreshCache = new Button { Content = "Refresh disk usage" };
+        cacheActions.Children.Add(saveCache);
+        cacheActions.Children.Add(clearCache);
+        cacheActions.Children.Add(refreshCache);
+        panel.Children.Add(cacheActions);
+        panel.Children.Add(new TextBlock
+        {
+            Text = "Clearing removes only committed thumbnails, waveforms and generated search data; " +
+                "authored project data, proxies and manual renders are retained. Active jobs may regenerate data.",
+            TextWrapping = TextWrapping.Wrap
+        });
+        var cacheMessage = new TextBlock { TextWrapping = TextWrapping.Wrap };
+        panel.Children.Add(cacheMessage);
+        void RefreshCacheSummary()
+        {
+            var stats = PersistentCacheBudget.Shared.Snapshot;
+            cacheSummary.Text = $"Disk (last reconciled): {stats.Bytes / 1048576d:0.0}/{stats.Budget / 1048576d:0} MiB · " +
+                $"{stats.Entries} entries\nSession: {stats.Hits} hits · {stats.Misses} misses · {stats.Writes} writes · " +
+                $"{stats.Evictions} evictions · {stats.Skipped} skipped timeline writes · {stats.Scans} inventory scans";
+        }
+        async Task CacheAction(Func<Task<string>> action)
+        {
+            saveCache.IsEnabled = clearCache.IsEnabled = refreshCache.IsEnabled = false;
+            try { cacheMessage.Text = await action(); }
+            catch (Exception ex) when (!UiErrorGuard.IsFatal(ex)) { cacheMessage.Text = ex.Message; }
+            finally
+            {
+                saveCache.IsEnabled = clearCache.IsEnabled = refreshCache.IsEnabled = true;
+                RefreshCacheSummary();
+            }
+        }
+        saveCache.Click += async (_, _) =>
+        {
+            if (!int.TryParse(capacity.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var mib))
+            { cacheMessage.Text = "Enter a whole-number capacity in MiB."; return; }
+            var settings = new PersistentCacheSettings(location.Text?.Trim() ?? "", mib);
+            await CacheAction(async () =>
+            {
+                await Task.Run(() => PersistentCachePreferences.Save(settings));
+                return "Saved. Close and restart every editor instance to apply.";
+            });
+        };
+        clearCache.Click += async (_, _) => await CacheAction(async () =>
+        {
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+            int remaining = await Task.Run(() => PersistentCacheBudget.Shared.ClearAsync(stop.Token));
+            return remaining == 0 ? "Committed derived files cleared." :
+                $"{remaining} locked entries remain; retry after active jobs finish.";
+        });
+        refreshCache.Click += async (_, _) => await CacheAction(async () =>
+        {
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            await Task.Run(() => PersistentCacheBudget.Shared.MaintainAsync(stop.Token, force: true));
+            return "Disk usage reconciled.";
+        });
         RefreshResourceJobs();
+        RefreshCacheSummary();
 
-        return (panel, RefreshResourceJobs);
+        return (panel, () => { RefreshResourceJobs(); RefreshCacheSummary(); });
     }
 
     private void ResourceMonitor_Click(object? sender, RoutedEventArgs e)

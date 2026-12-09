@@ -51,6 +51,15 @@ internal static class PersistentCacheChecks
             await store.AudioAsync(source, 0, Audio, token, sourceGeneration: "replacement");
             Require(audioCalls == 4, "recording generation was not persisted");
 
+            // Change bytes without changing path, size or timestamp.
+            var writeTime = File.GetLastWriteTimeUtc(source);
+            var original = File.ReadAllBytes(source);
+            original[0] ^= 0x20;
+            File.WriteAllBytes(source, original);
+            File.SetLastWriteTimeUtc(source, writeTime);
+            await reopened.AudioAsync(source, 0, Audio, token, sourceGeneration: "replacement");
+            Require(audioCalls == 5, "same-size same-timestamp source edit reused stale waveform");
+
             var videoCalls = 0;
             Task<byte[][]> Video(CancellationToken ct)
             {
@@ -76,6 +85,8 @@ internal static class PersistentCacheChecks
                 new string('a', 64) + ".wave.v1.bin." + Guid.NewGuid().ToString("N") + ".cvstage");
             File.WriteAllText(orphan, "incomplete publication");
             var analysisPath = Path.Combine(analysis, new string('b', 64) + ".scene.jsonl");
+            await budget.MaintainAsync(token, force: true);
+            Require(!File.Exists(orphan), "startup maintenance left abandoned staging file");
             var beforeEviction = Directory.GetFiles(timeline, "*.bin").Length;
             await budget.PublishAsync(analysisPath, new byte[140_000], () => true, token);
             Require(File.Exists(analysisPath) && File.Exists(unknown) && !File.Exists(orphan),
@@ -113,6 +124,69 @@ internal static class PersistentCacheChecks
             total = Directory.GetFiles(timeline, "*.bin").Concat(Directory.GetFiles(analysis, "*.jsonl"))
                 .Sum(path => new FileInfo(path).Length);
             Require(total <= 200_000, "concurrent publications exceeded shared budget");
+
+            // Two writes by the same owner reuse its inventory; a foreign
+            // owner changes the revision and forces reconciliation.
+            var inventoryRoot = Path.Combine(root, "inventory");
+            var inventory = new PersistentCacheBudget(inventoryRoot, 1000);
+            string Entry(char c) => Path.Combine(inventoryRoot, new string(c, 64) + ".wave.v1.bin");
+            await inventory.PublishAsync(Entry('1'), new byte[100], () => true, token);
+            long scans = inventory.Snapshot.Scans;
+            await inventory.PublishAsync(Entry('2'), new byte[100], () => true, token);
+            Require(inventory.Snapshot.Scans == scans && inventory.Snapshot.Bytes == 200,
+                "same-owner publication rescanned or miscounted");
+            var foreign = new PersistentCacheBudget(inventoryRoot, 1000);
+            await foreign.PublishAsync(Entry('3'), new byte[100], () => true, token);
+            await inventory.PublishAsync(Entry('4'), new byte[100], () => true, token);
+            Require(inventory.Snapshot.Scans > scans && inventory.Snapshot.Bytes == 400,
+                "foreign publication failed to invalidate inventory");
+            var unrelated = Path.Combine(inventoryRoot, "unrelated.txt");
+            File.WriteAllText(unrelated, "keep");
+            Require(await inventory.ClearAsync(token) == 0 && File.Exists(unrelated) &&
+                inventory.Snapshot.Bytes == 0, "clear removed unrelated files or retained entries");
+
+            var settingsPath = Path.Combine(root, "settings.json");
+            var settings = new PersistentCacheSettings(root, 256);
+            PersistentCachePreferences.Save(settingsPath, settings);
+            Require(PersistentCachePreferences.Load(settingsPath) == settings &&
+                settings.TimelineDirectory.StartsWith(root, StringComparison.Ordinal),
+                "cache settings did not round-trip");
+            File.WriteAllText(settingsPath, "{ malformed");
+            Require(PersistentCachePreferences.Load(settingsPath).CapacityMiB == 1024,
+                "malformed settings did not fall back");
+
+            // Two simultaneous requests for the same identity share one
+            // worker. Cancellation of the first waiter does not cancel the
+            // second; the completed flight must not remain resident.
+            var coalesceRoot = Path.Combine(root, "coalesce");
+            var coalescedBudget = new PersistentCacheBudget(coalesceRoot);
+            var coalesced = new TimelineDerivedCache(coalesceRoot, coalescedBudget);
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int decodes = 0;
+            async Task<float[]> SharedDecode(CancellationToken ct)
+            {
+                Interlocked.Increment(ref decodes);
+                entered.TrySetResult();
+                await release.Task.WaitAsync(ct);
+                return Enumerable.Repeat(.5f, TimelineMediaDecoder.PeaksPerChunk).ToArray();
+            }
+            using (var firstStop = new CancellationTokenSource())
+            {
+                var left = coalesced.AudioAsync(source, 40, SharedDecode, firstStop.Token);
+                await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var right = coalesced.AudioAsync(source, 40, SharedDecode, token);
+                firstStop.Cancel();
+                try { await left; throw new Exception("cancelled waiter returned"); }
+                catch (OperationCanceledException) { }
+                release.TrySetResult();
+                Require((await right.WaitAsync(TimeSpan.FromSeconds(5)))[0] == .5f &&
+                    decodes == 1, "waiter cancellation cancelled or duplicated shared decode");
+            }
+            await coalesced.AudioAsync(source, 40, SharedDecode, token);
+            Require(decodes == 1 && coalescedBudget.Snapshot.Hits == 1 &&
+                coalescedBudget.Snapshot.Misses == 1 && coalescedBudget.Snapshot.Writes == 1,
+                "coalesced cache metrics or persistence incorrect");
 
             // Cache write failures remain a miss, not an editing failure.
             var blocked = Path.Combine(root, "not-a-directory");
