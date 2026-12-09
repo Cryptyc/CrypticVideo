@@ -213,11 +213,11 @@ internal sealed class NativeGpuCompositor : IDisposable
     // Additive export binding. ABI-8 preview DLLs without export stay usable and
     // simply cannot enter the opt-in native export path.
     internal void BeginExport(string path, bool hevc, int rateNumerator,
-        int rateDenominator, int bitrateKbps)
+        int rateDenominator, int bitrateKbps,int hdrProfile=0,int cll=0,int fall=0)
     {
         if (_handle == IntPtr.Zero)
             throw new ObjectDisposedException(nameof(NativeGpuCompositor));
-        _api.BeginExport(_handle, path, hevc, rateNumerator, rateDenominator, bitrateKbps);
+        _api.BeginExport(_handle, path, hevc, rateNumerator, rateDenominator, bitrateKbps,hdrProfile,cll,fall);
     }
 
     internal void EncodeExportFrame(int slot, long index)
@@ -312,6 +312,9 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly CloseDelegate _close;
         private readonly CloseDelegate? _closeUnpooled;
         private readonly ExportOpenDelegate? _exportOpen;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl,CharSet=CharSet.Unicode)]
+        private delegate int HdrExportOpenDelegate(IntPtr handle,[MarshalAs(UnmanagedType.LPWStr)] string path,int hevc,int numerator,int denominator,int bitrate,int cll,int fall);
+        private readonly HdrExportOpenDelegate? _hdrExportOpen;
         private readonly ExportFrameDelegate? _exportFrame;
         private readonly ExportFinishDelegate? _exportFinish;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
@@ -443,6 +446,8 @@ internal sealed class NativeGpuCompositor : IDisposable
                 _scopeRequest = Marshal.GetDelegateForFunctionPointer<ScopeRequestDelegate>(scopeRequest);
                 _scopeRead = Marshal.GetDelegateForFunctionPointer<ScopeReadDelegate>(scopeRead);
             }
+            if (NativeLibrary.TryGetExport(dll,"cv_composite_export_open_hdr",out var hdrExportOpen))
+                _hdrExportOpen=Marshal.GetDelegateForFunctionPointer<HdrExportOpenDelegate>(hdrExportOpen);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_export_abi", out var exportAbi) &&
                 Marshal.GetDelegateForFunctionPointer<AbiDelegate>(exportAbi)() == 2 &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_open", out var exportOpen) &&
@@ -522,8 +527,16 @@ internal sealed class NativeGpuCompositor : IDisposable
                 $" · returns/evictions {stats.Returns}/{stats.Evictions}";
         }
         public void BeginExport(IntPtr handle, string path, bool hevc,
-            int numerator, int denominator, int bitrate)
+            int numerator, int denominator, int bitrate,int hdrProfile,int cll,int fall)
         {
+            if (hdrProfile != 0)
+            {
+                if (_hdrExportOpen is null || _exportOpen is null)
+                    throw new NotSupportedException("Rebuild the native DLL for HDR export.");
+                if (_hdrExportOpen(handle,path,hevc?1:0,numerator,denominator,bitrate,cll,fall)!=0)
+                    throw new InvalidOperationException("Native HDR encoder failed: "+Error(handle));
+                return;
+            }
             if (_exportOpen is null)
                 throw new NotSupportedException("Native export ABI unavailable; rebuild the optional GPU DLL.");
             if (_exportOpen(handle, path, hevc ? 1 : 0, numerator, denominator, bitrate) != 0)

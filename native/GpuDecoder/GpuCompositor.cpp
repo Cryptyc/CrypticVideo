@@ -1488,11 +1488,11 @@ public:
         auto hr=_hdrSwap->Present(0,DXGI_PRESENT_DO_NOT_WAIT);
         if(hr!=DXGI_ERROR_WAS_STILL_DRAWING) Check(hr,"Present HDR10");
     }
-    void StartExport(const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps) {
+    void StartExport(const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps,int cll=0,int fall=0) {
         if(!_poolHealthy || _exportEncoder)
             throw std::runtime_error("Invalid native export session.");
         _exportEncoder=std::make_unique<cvexport::Encoder>(_device.Get(),
-            _context.Get(),_width,_height,path,hevc,rateNum,rateDen,kbps);
+            _context.Get(),_width,_height,path,hevc,rateNum,rateDen,kbps,_hdrProfile,cll,fall);
     }
     void EncodeExportFrame(int slot,int64_t frameIndex) {
         if(!_poolHealthy || !_exportEncoder || slot<0 || slot>=kPoolSize)
@@ -2009,6 +2009,14 @@ __declspec(dllexport) int __cdecl cv_composite_surface_count(
     return handle?kPoolSize:0;
 }
 // Additive export ABI; preview does not require any of these entry points.
+__declspec(dllexport) int __cdecl cv_composite_export_open_hdr(
+    void* handle,const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps,int cll,int fall) noexcept {
+    if(!handle) return -1;
+    auto* compositor=reinterpret_cast<Compositor*>(handle);
+    try {compositor->StartExport(path,hevc,rateNum,rateDen,kbps,cll,fall);return 0;}
+    catch(const std::exception& ex) {compositor->SetError(ex);return -1;}
+    catch(...) {return -1;}
+}
 __declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 2; }
 __declspec(dllexport) int __cdecl cv_composite_export_open(
     void* handle,const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps) noexcept {

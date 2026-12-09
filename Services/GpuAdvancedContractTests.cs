@@ -87,6 +87,16 @@ internal static class GpuAdvancedContractTests
         Require(ColorScopeAnalyzer.FromNativeBins(packed) is null,
             "reject negative native scope count");
 
+        foreach (var nits in new[] { 0d, 1, 100, 203, 1000, 4000, 10000 })
+            Require(Math.Abs(HdrScopeMath.PqToNits(HdrScopeMath.NitsToPq(nits))-nits)<.001,
+                "ST2084 luminance round trip");
+        Require(Math.Abs(HdrScopeMath.NitsToPq(100)-.5080784)<.000001 &&
+            Math.Abs(HdrScopeMath.NitsToPq(1000)-.7518271)<.000001,"ST2084 known reference values");
+        Require(HdrScopeMath.PassesTenBitParity(new byte[]{0,2,255,3},new byte[]{1,2,255,3}),
+            "10-bit delivery comparison");
+        Require(!HdrScopeMath.PassesTenBitParity(new byte[]{0,2},new byte[]{0,3}),
+            "10-bit delivery cannot silently pass clipped data");
+
         var adjustment = Adjustment();
         var graph = GpuCompositePlan.Build(Sequence(adjustment),
             Array.Empty<MediaAsset>());

@@ -10,7 +10,7 @@ namespace CrypticVideo.Services;
 internal static class NativeExportWorker
 {
     internal const string Argument = "--native-export-worker";
-    private const int Magic = 0x43564538; // CVE8: pixel-centre corner pin
+    private const int Magic = 0x43564539; // CVE9: HDR profile and light metadata
     private const byte Ack = 0xAC;
     private static readonly TimeSpan OperationLimit = TimeSpan.FromSeconds(45);
 
@@ -38,7 +38,8 @@ internal static class NativeExportWorker
     }
 
     internal static byte[] Header(IReadOnlyList<string> paths, int width, int height,
-        string output, bool hevc, int numerator, int denominator, int bitrate, long count)
+        string output, bool hevc, int numerator, int denominator, int bitrate, long count,
+        int hdrProfile=0,int cll=0,int fall=0)
     {
         using var stream = new MemoryStream();
         using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true))
@@ -49,6 +50,7 @@ internal static class NativeExportWorker
             writer.Write(output); writer.Write(hevc);
             writer.Write(numerator); writer.Write(denominator);
             writer.Write(bitrate); writer.Write(count);
+            writer.Write(hdrProfile); writer.Write(cll); writer.Write(fall);
             foreach (var path in paths) writer.Write(path);
         }
         return stream.ToArray();
@@ -82,7 +84,9 @@ internal static class NativeExportWorker
         {
             await ExchangeAsync(Header(plan.SourcePaths, settings.Width, settings.Height, path,
                 settings.Codec == ExportVideoCodec.Hevc, sequence.FrameRate.Numerator,
-                sequence.FrameRate.Denominator, settings.VideoBitrateKbps, count),
+                sequence.FrameRate.Denominator, settings.VideoBitrateKbps, count,
+                (int)plan.NativeHdrProfile, sequence.ColourSettings?.ExportMaxCll ?? 0,
+                sequence.ColourSettings?.ExportMaxFall ?? 0),
                 input, output, process, child.ExecutionToken).ConfigureAwait(false);
             var report = Stopwatch.StartNew();
             for (long index = 0; index < count; index++)
@@ -188,16 +192,19 @@ internal static class NativeExportWorker
             var denominator = reader.ReadInt32();
             var bitrate = reader.ReadInt32();
             var count = reader.ReadInt64();
+            var hdrProfile = reader.ReadInt32();
+            var cll = reader.ReadInt32(); var fall = reader.ReadInt32();
             if (count is < 1 or > int.MaxValue ||
                 !new Models.SequenceFrameRate(numerator, denominator).IsValid ||
-                bitrate is < 500 or > 120000)
+                bitrate is < 500 or > 120000 || hdrProfile is < 0 or > 2 ||
+                (hdrProfile != 0 && !hevc) || cll is < 0 or > 10000 || fall < 0 || fall > cll)
                 throw new InvalidDataException("Invalid native worker export settings.");
             var paths = new string[stages];
             for (var i = 0; i < stages; i++) paths[i] = reader.ReadString();
-            var renderer = NativeGpuCompositor.OpenPaths(paths, width, height);
+            var renderer = NativeGpuCompositor.OpenPaths(paths, width, height,hdrProfile);
             try
             {
-                renderer.BeginExport(path, hevc, numerator, denominator, bitrate);
+                renderer.BeginExport(path, hevc, numerator, denominator, bitrate,hdrProfile,cll,fall);
                 void Ready() { output.WriteByte(Ack); output.Flush(); }
                 Ready();
                 var times = new double[stages];

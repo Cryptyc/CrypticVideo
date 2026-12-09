@@ -1,19 +1,18 @@
-# PR 17 — GPU scopes and HDR precision groundwork (partial)
+# PR 17 — Native HDR and GPU scopes
 
-## Implemented
-- FP16 SDR compositor scratch targets on supporting D3D11 devices, reverting to BGRA8 under memory pressure. Final output, export encoder and decoder ABI are unchanged.
-- Optional native compute shader: RGB/luma histogram, luma waveform, BT.709 approximate vectorscope and RGB parade. Bounded sample grid, 47,105 32-bit counters (188,420 bytes), no CPU pixel readback.
-- Only the clean native viewer requests scopes, with a nominal 100 ms cadence and paused-frame update exceptions. The worker copies bin data before the existing frame fence and attempts a nonblocking map after it; no extra fence. Old native binaries retain preview without GPU scopes. Scope plots do not consume shared texture mutex keys.
-- Software scopes also support parade, and histogram normalization accounts for every channel.
-- Inspect display queries the current window's DXGI output via IDXGIOutput6, reports the OS output colour space, bit depth and reported luminance; never implies that the editor itself is displaying HDR.
-- Managed contract checks for scope plane packing, invalid data and parade orientation.
+## Implementation
+- Existing native SDR compositing uses FP16 scratch surfaces when supported; BGRA8 presentation remains unchanged.
+- Experimental separate Native HDR monitor accepts original matching tagged PQ/HLG 10-bit limited-range Rec.2020 video, up to four D3D11VA sources and the existing 16:9 plan limit. It requires exact frame tags and P010, checks driver conversion capabilities, converts to full-range RGB10 PQ, decodes PQ into FP16 linear Rec.2020, interpolates and blends in linear light, and encodes PQ at the final stage.
+- Dedicated owned confidence-monitor window uses a Win32 child HWND and DXGI RGB10 flip swapchain with explicit PQ/2020 colour space and user-configured HDR metadata; it requires Windows HDR active on a 10-bit output. Moving to SDR, project/sequence/proxy changes or driver failure fail closed; main SDR viewer is retained. It samples the playhead at up to 10 Hz, not full-rate audio-master playback.
+- SDR and HDR GPU histograms, waveform, vectorscope and RGB parade use compact counter readback. HDR waveform computes Rec.2020 linear luminance, then PQ-spaced absolute-nit grid. RGB and chroma plots remain PQ signal-domain. Three query/staging slots with nonblocking GetData/Map; stale results are never published as a different frame. Scope GPU work is still submitted before the existing compositor fence, not an independent GPU queue.
+- Experimental native Main10 HEVC export requires both CRYPTICVIDEO_EXPERIMENTAL_NATIVE_GPU_EXPORT=1 and CRYPTICVIDEO_EXPERIMENTAL_NATIVE_HDR_EXPORT=1. Matching PQ or HLG working/output profile only; explicit driver RGB10 PQ-to-P010 conversion, tags and PQ MaxCLL/MaxFALL side data, metadata checks and 10-bit YUV sample parity against FFmpeg. Any unsupported conversion or validation failure retains existing production fallback. No CI/build changes.
+- CPU-side ST2084 reference and ten-bit parity assertions added.
 
-## Not yet implemented
-True HDR is not achieved by changing the scratch format. Existing decoder and shaders remain SDR/display-referred, clamp values and present BGRA8 through Avalonia. PQ/HLG decoding and linear-light compositing, Rec.2020 transforms, native 10-bit HDR swapchain, DXGI swapchain color-space negotiation, HDR metadata, nits-based calibrated scopes, independent asynchronous query ring and HDR export remain outstanding. HDR-to-SDR preparation is unchanged. No HDR capabilities are advertised by this draft.
+## Deliberate limits / remaining validation
+No native HDR effects parity for arbitrary grades, masks, graphics, adjustment layers, non-normal blend modes, mixed SDR/HDR, overrides, nested sequences or complex effects. Unsupported timelines are refused before native admission. HDR monitor is independent and sampled, not integrated into the GPU-first full-rate playback scheduler. HLG conversion depends on driver OOTF/colour conversion; display tone mapping is OS/display-managed; no custom display-specific tone mapping. HDR export is experimental, only native HEVC Main10 on supported drivers; HLG output requires explicit driver support. No mastering-display metadata is fabricated for encoded files. GPU scope query ring does not remove scope compute from the existing composition fence. No Windows build or GPU tests were executed.
 
-## Windows manual validation (not run)
-- Build managed and native targets using existing README commands.
-- Compare native and software histogram, waveform, UV and parade for flat black/white, RGB patches and gradients. Every channel/grid must sum to the same sample count. Verify no clipping of RGB histogram plot.
-- Enable GPU viewer with Color workspace; check playback, scrubbing, paused parameter edits, overlay selection, project switches, native failure and software fallback. Recheck with older compatible DLL.
-- Inspect display on SDR and HDR-enabled Windows monitors, including moving the window between outputs. The editor remains SDR.
-- Test 4K and memory pressure; compare FP16 versus prior BGRA8 multilayer rendering and export parity. Inspect D3D11 debug layer for resource binding/copy warnings.
+## Windows validation
+- Rebuild optional native DLL and managed app. Verify shader compilation and DXGI debug layer.
+- Use known Rec.2020 PQ and HLG 10-bit tagged ramps and patches. Compare PQ nits against reference (100 nits = .508078, 1000 = .751827); test alpha/dissolves, scope plots, moving display, project changes, window close and device loss.
+- Compare SDR scopes, FP16 parity, legacy DLL fallback and memory pressure. Run GPU contract tests and native smoke test.
+- Exercise native HDR export separately for PQ and HLG. Verify ffprobe tags, 10-bit precision, content light metadata, timestamps, frame counts and 10-bit sample parity. If driver/NVENC refuses or parity fails, FFmpeg fallback must preserve delivery.

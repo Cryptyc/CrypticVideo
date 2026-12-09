@@ -11,6 +11,24 @@ internal static class HdrScopeMath
         var p = Math.Pow(Math.Clamp(nits / 10000, 0, 1), M1);
         return nits <= 0 ? 0 : Math.Pow((C1 + C2 * p) / (1 + C3 * p), M2);
     }
+    // Compare actual 10-bit YUV code samples, not tone-mapped 8-bit BGRA.
+    // Conservative initial thresholds (4 code-value mean, 16 p95, 1% >32).
+    internal static bool PassesTenBitParity(ReadOnlySpan<byte> reference,ReadOnlySpan<byte> actual)
+    {
+        if (reference.Length==0 || reference.Length!=actual.Length || (reference.Length&1)!=0) return false;
+        long total=0,severe=0,over16=0;
+        var count=reference.Length/2;
+        for (var i=0;i<reference.Length;i+=2)
+        {
+            int a=reference[i]|reference[i+1]<<8,b=actual[i]|actual[i+1]<<8;
+            if (a>1023 || b>1023) return false;
+            var delta=Math.Abs(a-b);
+            total+=delta;
+            if (delta>16) over16++;
+            if (delta>32) severe++;
+        }
+        return total<=4L*count && over16*20<=count && severe*100<=count;
+    }
     internal static double PqToNits(double pq)
     {
         if (!double.IsFinite(pq)) throw new ArgumentOutOfRangeException(nameof(pq));
