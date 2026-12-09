@@ -13,17 +13,17 @@ internal static class IntelligentMediaSearch
 {
     internal sealed record Observation(double Time, string Kind, string Text, float[]? Vector = null);
     internal sealed record Index(int Version, MediaSourceFileStamp Stamp, string Generation,
-        string VisualModel, string AudioModel, Observation[] Items);
-    internal sealed record Hit(MediaAsset Asset, double? Time, string Kind, string Text, double Score)
+        string VisualModel, string AudioModel, Observation[] Items, bool Scenes = false);
+    internal sealed record Hit(MediaAsset Asset, double? Time, string Kind, string Text, double Score, MediaSourceFileStamp? Stamp = null, SourceTranscript? Transcript = null)
     {
         public override string ToString() => Asset.Name + (Time is double t ? $"  @ {t:0.000}s" : "") +
             $"  [{Kind}]  {Text}";
     }
 
-    private const int Version = 1, MaxBytes = 8 * 1024 * 1024;
+    private const int Version = 2, MaxBytes = 8 * 1024 * 1024;
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
     internal static string CacheDirectory => Path.Combine(Environment.GetFolderPath(
-        Environment.SpecialFolder.LocalApplicationData), "CrypticVideo", "MediaSearch", "v1");
+        Environment.SpecialFolder.LocalApplicationData), "CrypticVideo", "MediaSearch", "v2");
     private static string Key(MediaAsset asset) => Convert.ToHexString(SHA256.HashData(
         Encoding.UTF8.GetBytes(Path.GetFullPath(asset.FilePath).ToUpperInvariant() + "\n" + asset.SourceGeneration)));
     private static string CachePath(MediaAsset asset) => Path.Combine(CacheDirectory, Key(asset) + ".json");
@@ -34,7 +34,7 @@ internal static class IntelligentMediaSearch
         index.AudioModel is { Length: <= 128 } && index.Items is { Length: <= 512 } &&
         index.Items.All(item => item is not null && double.IsFinite(item.Time) && item.Time >= 0 &&
             item.Time <= Math.Max(0, asset.DurationSeconds) + .05 &&
-            (item.Kind is "visual" or "audio") && item.Text is { Length: <= 2048 } &&
+            (item.Kind is "visual" or "audio" or "scene") && item.Text is { Length: <= 2048 } &&
             (item.Vector is null || (item.Kind == "visual" && ValidVector(item.Vector))));
 
     private static bool ValidVector(float[] vector) => vector.Length is > 0 and <= 2048 &&
@@ -95,25 +95,89 @@ internal static class IntelligentMediaSearch
     }
 
     internal static async Task<Index> AnalyzeAsync(MediaAsset asset, string python, string visual,
-        string audio, CancellationToken token, bool force = false)
+        string audio, CancellationToken token, bool force = false, bool scenes = false)
     {
         var stamp = MediaSourceFileStamp.Capture(asset.FilePath);
         visual = asset.HasVideo || asset.IsStillImage ? visual : "";
         audio = asset.HasAudio ? audio : "";
         var vk = ModelKey(visual); var ak = ModelKey(audio);
-        if (vk.Length == 0 && ak.Length == 0) throw new InvalidOperationException("No applicable local model.");
+        scenes = scenes && asset.HasVideo && !asset.IsStillImage && asset.DurationSeconds > 0;
+        if (vk.Length == 0 && ak.Length == 0 && !scenes) throw new InvalidOperationException("No applicable analysis selected.");
         var existing = await ReadAsync(asset, token).ConfigureAwait(false);
-        if (!force && existing is not null && existing.VisualModel == vk && existing.AudioModel == ak)
+        if (!force && existing is not null && existing.VisualModel == vk && existing.AudioModel == ak && existing.Scenes == scenes)
             return existing;
-        var items = await RunAsync<Observation[]>(python, new[] { "index", FfmpegMediaService.FindTool("ffmpeg"),
-            asset.FilePath, Math.Max(0, asset.DurationSeconds).ToString("R", CultureInfo.InvariantCulture),
-            asset.IsStillImage ? "1" : "0", visual, audio }, token).ConfigureAwait(false);
-        if (items is null || items.Length == 0) throw new InvalidDataException("No samples analyzed.");
+        var cuts = scenes ? await DetectScenesAsync(asset, token).ConfigureAwait(false) : Array.Empty<Observation>();
+        var items = vk.Length > 0 || ak.Length > 0
+            ? await RunAsync<Observation[]>(python, new[] { "index", FfmpegMediaService.FindTool("ffmpeg"),
+                asset.FilePath, Math.Max(0, asset.DurationSeconds).ToString("R", CultureInfo.InvariantCulture),
+                asset.IsStillImage ? "1" : "0", visual, audio,
+                string.Join(",", cuts.Select(c => c.Time.ToString("R", CultureInfo.InvariantCulture))) }, token).ConfigureAwait(false)
+            : Array.Empty<Observation>();
+        if (items is null) throw new InvalidDataException("No analysis output.");
         if (vk != ModelKey(visual) || ak != ModelKey(audio)) throw new InvalidDataException("Model changed during analysis.");
-        var index = new Index(Version, stamp, asset.SourceGeneration, vk, ak, items);
+        var index = new Index(Version, stamp, asset.SourceGeneration, vk, ak, items.Concat(cuts).ToArray(), scenes);
         await WriteAsync(asset, index, token).ConfigureAwait(false);
         return index;
     }
+
+    // Decode consecutive frames with FFmpeg's scene score.
+    internal static async Task<Observation[]> DetectScenesAsync(MediaAsset asset, CancellationToken token)
+    {
+        var info = new ProcessStartInfo { FileName = FfmpegMediaService.FindTool("ffmpeg"),
+            UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
+        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1",
+            "-filter_threads", "1", "-i", asset.FilePath, "-map", "0:v:0", "-an", "-sn",
+            "-t", Math.Min(asset.DurationSeconds, 4 * 3600).ToString("R", CultureInfo.InvariantCulture),
+            "-vf", @"scale=320:-2,select=gt(scene\,0.35),metadata=print:key=lavfi.scene_score:file=-",
+            "-frames:v", "192", "-f", "null", "NUL" }) info.ArgumentList.Add(arg);
+        await using var child = await ChildProcess.StartScheduledAsync(info, "Detect scene boundaries", token,
+            GlobalResourceManager.Priority.Low, executionLimit: TimeSpan.FromMinutes(30)).ConfigureAwait(false);
+        var execution = child.ExecutionToken;
+        var cuts = new List<Observation>();
+        while (await child.Process.StandardOutput.ReadLineAsync(execution).ConfigureAwait(false) is { } line)
+        {
+            var match = Regex.Match(line, @"\bpts_time:(?<t>-?[\d.]+(?:[eE][+-]?\d+)?)");
+            if (!match.Success || !double.TryParse(match.Groups["t"].Value, NumberStyles.Float,
+                CultureInfo.InvariantCulture, out var time) || !double.IsFinite(time) || time < 0 ||
+                time > asset.DurationSeconds + .05 || cuts.Count >= 192) continue;
+            if (cuts.Count == 0 || time > cuts[^1].Time)
+                cuts.Add(new Observation(time, "scene", "Scene change / shot boundary"));
+        }
+        await child.Process.WaitForExitAsync(execution).ConfigureAwait(false);
+        var error = await child.Errors.WaitAsync(execution).ConfigureAwait(false);
+        execution.ThrowIfCancellationRequested();
+        if (child.Process.ExitCode != 0) throw new InvalidOperationException("Scene analysis failed: " + error);
+        return cuts.ToArray();
+    }
+
+    internal sealed record TagSummary(MediaSourceFileStamp Stamp, string Generation,
+        IReadOnlyList<Observation> Items);
+    internal static async Task<IReadOnlyDictionary<string, TagSummary>> ReadTagsAsync(
+        IReadOnlyList<MediaAsset> assets, CancellationToken token)
+    {
+        using var lease = await GlobalResourceManager.Shared.AcquireAsync(GlobalResourceManager.Priority.Normal,
+            1, 1, token, "Load generated media tags").ConfigureAwait(false);
+        token = lease.Token;
+        var results = new Dictionary<string, TagSummary>(StringComparer.Ordinal);
+        foreach (var asset in assets)
+        {
+            token.ThrowIfCancellationRequested();
+            var index = await ReadAsync(asset, token).ConfigureAwait(false);
+            if (index is not null) results[asset.Id] = new(index.Stamp, index.Generation,
+                index.Items.Select(i => i with { Vector = null }).ToArray());
+        }
+        return results;
+    }
+    internal static bool TagMatches(MediaAsset asset, string kind, string query,
+        IReadOnlyDictionary<string, TagSummary>? tags) =>
+        query.Length > 0 && tags is not null && tags.TryGetValue(asset.Id, out var tag) &&
+        tag.Generation == asset.SourceGeneration && tag.Stamp.Matches(asset.FilePath) &&
+        tag.Items.Any(i => i.Kind == kind && (query == "*" || Contains(i.Text, query)));
+
+    internal static bool HitCurrent(Hit hit) =>
+        (hit.Stamp is null || hit.Stamp.Value.Matches(hit.Asset.FilePath)) &&
+        (hit.Transcript is null || (ReferenceEquals(hit.Transcript, hit.Asset.SourceSettings.Transcript) &&
+            TranscriptEditingService.RecordingCurrent(hit.Asset, hit.Transcript)));
 
     internal static async Task<(string Key, float[] Vector)> EmbedAsync(string python, string model,
         string query, CancellationToken token)
@@ -218,9 +282,9 @@ internal static class IntelligentMediaSearch
                 foreach (var p in transcript.Passages)
                 {
                     token.ThrowIfCancellationRequested();
-                    Add(new Hit(asset, p.Start, "dialogue", p.Text, TextScore(p.Text + " " + p.Speaker, query)));
+                    Add(new Hit(asset, p.Start, "dialogue", p.Text, TextScore(p.Text + " " + p.Speaker, query), Transcript: transcript));
                 }
-            if (kind is "all" or "visual" or "audio")
+            if (kind is "all" or "visual" or "audio" or "scene")
             {
                 var index = await ReadAsync(asset, token).ConfigureAwait(false);
                 if (index is null) continue;
@@ -233,7 +297,7 @@ internal static class IntelligentMediaSearch
                         var similarity = Similarity(item.Vector, s.Vector);
                         if (similarity >= .20) score = Math.Max(score, similarity);
                     }
-                    Add(new Hit(asset, item.Time, item.Kind, item.Text, score));
+                    Add(new Hit(asset, item.Time, item.Kind, item.Text, score, index.Stamp));
                 }
             }
         }
@@ -264,7 +328,7 @@ with torch.inference_mode():
         inputs = processor(text=[args[1]], return_tensors="pt", padding=True, truncation=True, max_length=77)
         result = normalize(model.get_text_features(**inputs))[0].tolist()
     elif mode == "index":
-        ff, source, duration, still, visual, audio = args
+        ff, source, duration, still, visual, audio, scene_times = args
         duration = float(duration)
         if not math.isfinite(duration) or duration < 0: raise ValueError("Invalid duration")
         def sample(limit, interval):
@@ -285,7 +349,12 @@ with torch.inference_mode():
                 "concert", "stage", "nature", "road", "flowers", "hands", "product", "landscape"]
             text = normalize(model.get_text_features(**processor(text=["a photo of " + x for x in labels],
                 return_tensors="pt", padding=True, truncation=True, max_length=77)))
-            for t in ([0.] if still == "1" else sample(96, 5)):
+            cuts = [float(x) for x in scene_times.split(",") if x]
+            cut_samples = [min(max(0, duration - .001), x + .1) for x in cuts]
+            if len(cut_samples) > 64:
+                cut_samples = [cut_samples[i * len(cut_samples) // 64] for i in range(64)]
+            times = sorted(set(sample(96 - len(cut_samples), 5) + cut_samples))
+            for t in ([0.] if still == "1" else times):
                 raw = ffmpeg(t, ["-map", "0:v:0", "-frames:v", "1", "-vf",
                     "scale=384:384:force_original_aspect_ratio=decrease", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"])
                 if not raw: continue

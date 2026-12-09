@@ -17,7 +17,8 @@ internal static class MediaLibraryService
 {
     public static IReadOnlyList<MediaAsset> Filter(EditorProject project,
         IEnumerable<MediaAsset> candidates, string query,
-        IReadOnlySet<string>? duplicateIds = null)
+        IReadOnlySet<string>? duplicateIds = null,
+        IReadOnlyDictionary<string, IntelligentMediaSearch.TagSummary>? generatedTags = null)
     {
         var terms = Regex.Matches(query ?? "", "(?:[^\\s\"]+:\"[^\"]*\"|\"[^\"]*\"|\\S+)")
             .Select(hit => hit.Value.Trim().Replace("\"", ""))
@@ -28,11 +29,12 @@ internal static class MediaLibraryService
             .Select(clip => clip.MediaId)
             .ToHashSet(StringComparer.Ordinal);
         return candidates.Where(asset => terms.All(term =>
-            Matches(asset, term, used, duplicateIds))).ToArray();
+            Matches(asset, term, used, duplicateIds, generatedTags))).ToArray();
     }
 
     private static bool Matches(MediaAsset asset, string token,
-        IReadOnlySet<string> used, IReadOnlySet<string>? duplicates)
+        IReadOnlySet<string> used, IReadOnlySet<string>? duplicates,
+        IReadOnlyDictionary<string, IntelligentMediaSearch.TagSummary>? generatedTags)
     {
         bool Has(string text, string search) =>
             text.Contains(search, StringComparison.OrdinalIgnoreCase);
@@ -54,6 +56,9 @@ internal static class MediaLibraryService
         if (token.StartsWith("bitdepth>=", StringComparison.OrdinalIgnoreCase) &&
             int.TryParse(token[10..], out var bitDepth))
             return asset.ColourInfo.BitDepth >= bitDepth;
+        foreach (var kind in new[] { "visual", "audio", "scene" })
+            if (token.StartsWith(kind + ":", StringComparison.OrdinalIgnoreCase))
+                return IntelligentMediaSearch.TagMatches(asset, kind, token[(kind.Length + 1)..], generatedTags);
         if (token.StartsWith("dialogue:", StringComparison.OrdinalIgnoreCase))
             return IntelligentMediaSearch.DialogueMatches(asset, token[9..]);
         if (token.StartsWith("tag:", StringComparison.OrdinalIgnoreCase))
