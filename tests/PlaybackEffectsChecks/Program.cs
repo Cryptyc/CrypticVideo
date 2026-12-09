@@ -4082,6 +4082,21 @@ Check("fidelity fixture gate rejects matching blank output", () =>
         "nonuniform fixture rejected");
 });
 
+Check("sampled source cadence detects VFR even when metadata rates agree", () =>
+{
+    var uniform = Enumerable.Range(0, 30).Select(i => Math.Round(i * 1001d / 30) / 1000).ToArray();
+    Expect(FfmpegMediaService.VariableCadence(uniform, Array.Empty<double>(), 30000d/1001, .001) == false,
+        "container timebase quantisation was mistaken for VFR");
+    var variable = uniform.ToArray();
+    for (int i = 15; i < variable.Length; i++) variable[i] += .017;
+    Expect(FfmpegMediaService.VariableCadence(variable, Array.Empty<double>(), 30000d/1001, .001) == true,
+        "timestamp discontinuity was not detected");
+    var source = new MediaAsset { HasVideo = true, FramesPerSecond = 30, NominalFramesPerSecond = 30,
+        VariableFrameCadence = true };
+    Expect(TimelineRenderService.RequiresStableSourceClock(source, SequenceFrameRate.Fps30,
+        false,false,false,false), "VFR with matching metadata was admitted to ordinary clock");
+});
+
 Check("fidelity local tile metrics reject hidden regional damage", () =>
     CrypticVideo.Tests.FidelityRegionMetrics.CheckRegionContract());
 

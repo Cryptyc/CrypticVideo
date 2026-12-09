@@ -27,6 +27,9 @@ public sealed class MediaAsset
     public int Height { get; init; }
     public double FramesPerSecond { get; init; }
     public double NominalFramesPerSecond { get; init; }
+    // True: sampled packet timestamps/durations vary. False: sampled
+    // windows were uniform. Null: unavailable/legacy, not a CFR certificate.
+    public bool? VariableFrameCadence { get; init; }
     public string VideoCodec { get; init; } = "";
     public string AudioCodec { get; init; } = "";
     public string PixelFormat { get; init; } = "";

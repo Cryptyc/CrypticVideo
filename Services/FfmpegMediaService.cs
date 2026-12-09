@@ -112,7 +112,7 @@ internal static class FfmpegMediaService
 
         bool video = false, audio = false;
         int width = 0, height = 0;
-        double fps = 0, nominalFps = 0;
+        double fps = 0, nominalFps = 0, videoTimebase = 0;
         string videoCodec = "", audioCodec = "", pixelFormat = "";
         string audioLayout = "", timecode = "";
         int audioRate = 0, rotation = 0;
@@ -168,6 +168,7 @@ internal static class FfmpegMediaService
                 var fraction = GetString(stream, "avg_frame_rate");
                 fps = ParseRate(fraction);
                 nominalFps = ParseRate(GetString(stream, "r_frame_rate"));
+                videoTimebase = ParseRate(GetString(stream, "time_base"));
                 videoCodec = GetString(stream, "codec_name");
                 pixelFormat = GetString(stream, "pix_fmt");
                 if (stream.TryGetProperty("tags", out var tags) &&
@@ -255,6 +256,20 @@ internal static class FfmpegMediaService
         if (!(duration > 0) || !double.IsFinite(duration))
             throw new InvalidOperationException("Media has no usable finite duration (live streams are not supported).");
 
+        // Release the header probe's resource lease before requesting any
+        // subsequent helper slots. Sampling is bounded and best-effort.
+        await child.DisposeAsync();
+        bool? variableCadence = null;
+        if (video && !GraphicOverlayService.IsImageFile(path) &&
+            double.IsFinite(fps) && fps > 0 && videoTimebase > 0)
+        {
+            if (nominalFps > 0 && Math.Abs(nominalFps - fps) > .001)
+                variableCadence = true;
+            else
+                variableCadence = await ProbeVariableCadenceAsync(path, fps, videoTimebase,
+                    duration, cancellationToken);
+        }
+        cancellationToken.ThrowIfCancellationRequested();
         return new MediaAsset
         {
             FilePath = path,
@@ -265,12 +280,75 @@ internal static class FfmpegMediaService
             Height = height,
             FramesPerSecond = fps,
             NominalFramesPerSecond = nominalFps,
+            VariableFrameCadence = variableCadence,
             VideoCodec = videoCodec, AudioCodec = audioCodec,
             PixelFormat = pixelFormat, AudioSampleRate = audioRate,
             AudioChannelLayout = audioLayout, RotationDegrees = rotation,
             SourceTimecode = timecode, Camera = camera,
             ColourInfo = colour
         };
+    }
+
+    // Only classify the sampled windows, not the entire recording.
+    // Quantised container timestamps may alternate between adjacent ticks
+    // for a perfectly uniform rational cadence.
+    internal static bool? VariableCadence(IReadOnlyList<double> timestamps,
+        IReadOnlyList<double> durations, double fps, double timebase)
+    {
+        if (!double.IsFinite(fps) || fps <= 0 || !double.IsFinite(timebase) || timebase <= 0)
+            return null;
+        var step = 1 / fps;
+        var tolerance = Math.Max(1.5 * timebase, step * .01);
+        var valid = durations.Where(d => double.IsFinite(d) && d > 0).ToArray();
+        if (valid.Any(d => Math.Abs(d - step) > tolerance)) return true;
+        // Sort presentation timestamps to handle B-frame packet reordering.
+        // Exclude both edges: an interval can begin/end inside a GOP.
+        var pts = timestamps.Where(double.IsFinite).OrderBy(t => t).ToArray();
+        if (pts.Length < 10) return valid.Length >= 8 ? false : null;
+        for (int i = 3; i < pts.Length - 2; i++)
+            if (Math.Abs(pts[i] - pts[i-1] - step) > tolerance) return true;
+        return false;
+    }
+
+    private static async Task<bool?> ProbeVariableCadenceAsync(string path, double fps,
+        double timebase, double duration, CancellationToken cancellation)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        deadline.CancelAfter(TimeSpan.FromSeconds(8));
+        bool? evidence = null;
+        try
+        {
+            var starts = duration > 12 ? new[] { 0d, duration / 2 } : new[] { 0d };
+            foreach (var start in starts)
+            {
+                var info = NewProcess(FindTool("ffprobe"));
+                foreach (var argument in new[] { "-v", "error", "-select_streams", "v:0",
+                    "-read_intervals", start.ToString("0.######", CultureInfo.InvariantCulture) + "%+#128",
+                    "-show_packets", "-show_entries", "packet=pts_time,duration_time", "-of", "json", path })
+                    info.ArgumentList.Add(argument);
+                await using var sample = await ChildProcess.StartScheduledAsync(info, "Sample source frame cadence",
+                    deadline.Token, GlobalResourceManager.Priority.Visible, executionLimit: TimeSpan.FromSeconds(5));
+                var json = await sample.Process.StandardOutput.ReadToEndAsync(sample.ExecutionToken);
+                await sample.WaitForSuccessAsync("Frame cadence probe failed", sample.ExecutionToken);
+                using var document = JsonDocument.Parse(json);
+                if (!document.RootElement.TryGetProperty("packets", out var packets)) continue;
+                var stamps = new List<double>(); var durations = new List<double>();
+                foreach (var packet in packets.EnumerateArray())
+                {
+                    if (double.TryParse(GetString(packet,"pts_time"), NumberStyles.Float,
+                            CultureInfo.InvariantCulture, out var pts)) stamps.Add(pts);
+                    if (double.TryParse(GetString(packet,"duration_time"), NumberStyles.Float,
+                            CultureInfo.InvariantCulture, out var span)) durations.Add(span);
+                }
+                var detected = VariableCadence(stamps, durations, fps, timebase);
+                if (detected == true) return true;
+                if (detected == false) evidence = false;
+            }
+        }
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested) { }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException or JsonException) { }
+        cancellation.ThrowIfCancellationRequested();
+        return evidence;
     }
 
     private static double GetNumber(JsonElement element, string property)

@@ -155,7 +155,7 @@ internal static class TimelineRenderService
         // Unknown or contradictory probe rates must not take the simple
         // seek path. A nominal/average disagreement is a VFR warning, not
         // proof that equal metadata implies constant frame duration.
-        return !double.IsFinite(average) || average <= 0 ||
+        return asset.VariableFrameCadence == true || !double.IsFinite(average) || average <= 0 ||
             Math.Abs(average - rate.Value) > .001 ||
             (double.IsFinite(nominal) && nominal > 0 &&
                 (Math.Abs(nominal - average) > .001 || Math.Abs(nominal - rate.Value) > .001));

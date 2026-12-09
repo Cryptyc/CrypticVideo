@@ -202,6 +202,7 @@ internal static class ProjectArchiveService
                     entry.HasVideo = info.HasVideo;
                     entry.HasAudio = info.HasAudio;
                     entry.NominalFramesPerSecond = info.NominalFramesPerSecond;
+                    entry.VariableFrameCadence = info.VariableFrameCadence;
                     entry.VideoCodec = info.VideoCodec;
                     entry.AudioCodec = info.AudioCodec;
                     entry.PixelFormat = info.PixelFormat;

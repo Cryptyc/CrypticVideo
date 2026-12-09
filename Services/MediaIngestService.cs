@@ -354,6 +354,7 @@ internal static class MediaIngestService
             HasAudio=probed.HasAudio,Width=probed.Width,Height=probed.Height,
             FramesPerSecond=probed.FramesPerSecond,
             NominalFramesPerSecond=probed.NominalFramesPerSecond,
+            VariableFrameCadence=probed.VariableFrameCadence,
             VideoCodec=probed.VideoCodec, AudioCodec=probed.AudioCodec,
             PixelFormat=probed.PixelFormat,
             AudioSampleRate=probed.AudioSampleRate,
