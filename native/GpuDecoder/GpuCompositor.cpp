@@ -409,14 +409,14 @@ float ShadowAlpha(float2 uv,float2 texel) {
     if(any(uv<.5*texel)||any(uv>1-.5*texel))return 0;
     return LayerImage.Sample(LinearSampler,uv).a;
 }
-float3 DiffusionSample(float2 uv,float2 axis,float sigma) {
+float4 DiffusionSample(float2 uv,float2 axis,float sigma) {
     float stepSize=max(1.0,sigma*.5);
-    float3 sum=0;
+    float4 sum=0;
     float total=0;
     [unroll] for(int j=-6;j<=6;j++) {
         float distance=j*stepSize;
         float weight=exp(-.5*distance*distance/(sigma*sigma));
-        sum+=LayerImage.Sample(LinearSampler,uv+axis*distance).rgb*weight;
+        sum+=LayerImage.Sample(LinearSampler,uv+axis*distance)*weight;
         total+=weight;
     }
     return sum/max(total,.000001);
@@ -441,11 +441,16 @@ float4 PSStack(VSOut i):SV_TARGET {
     }
     if(kind==8 || kind==17 || kind==18 || kind==25) {
         float sigma=kind==25?10.0:(kind==8?max(.001,amount):clamp(effect.z,1.0,32.0));
-        if(Operation.w<1.5)
-            return float4(DiffusionSample(uv,float2(referenceTexel.x,0),sigma),original.a);
+        float2 kernelTexel=kind==8?texel:referenceTexel;
+        if(Operation.w<1.5) {
+            float4 horizontal=DiffusionSample(uv,float2(kernelTexel.x,0),sigma);
+            if(kind!=8)horizontal.a=original.a;
+            return horizontal;
+        }
         float4 input=BaseImage.Sample(LinearSampler,uv);
-        float3 blurred=DiffusionSample(uv,float2(0,referenceTexel.y),sigma);
-        if(kind==8)return float4(blurred,input.a);
+        float4 vertical=DiffusionSample(uv,float2(0,kernelTexel.y),sigma);
+        if(kind==8)return vertical;
+        float3 blurred=vertical.rgb;
         if(kind==25) {
             float weight=amount*saturate((abs(uv.y-.5*texel.y-effect.z)-effect.w*.5)/max(.05,.5-effect.w*.5));
             return float4(lerp(input.rgb,blurred,weight),input.a);
@@ -533,11 +538,43 @@ float4 PSStack(VSOut i):SV_TARGET {
             float3 values[9]={a,b,c,d0,original.rgb,f,g,h0,j};
             // Component-wise median of nine sparse samples. Larger radii
             // deliberately remain a bounded approximation to FFmpeg median.
-            [unroll] for(int k=0;k<8;k++)
-                [unroll] for(int l=k+1;l<9;l++) {
-                    float3 low=min(values[k],values[l]);
-                    values[l]=max(values[k],values[l]); values[k]=low;
-                }
+            // Constant indices avoid FXC nested-loop unroll failures on SM4.
+            { float3 low=min(values[0],values[1]); values[1]=max(values[0],values[1]); values[0]=low; }
+            { float3 low=min(values[0],values[2]); values[2]=max(values[0],values[2]); values[0]=low; }
+            { float3 low=min(values[0],values[3]); values[3]=max(values[0],values[3]); values[0]=low; }
+            { float3 low=min(values[0],values[4]); values[4]=max(values[0],values[4]); values[0]=low; }
+            { float3 low=min(values[0],values[5]); values[5]=max(values[0],values[5]); values[0]=low; }
+            { float3 low=min(values[0],values[6]); values[6]=max(values[0],values[6]); values[0]=low; }
+            { float3 low=min(values[0],values[7]); values[7]=max(values[0],values[7]); values[0]=low; }
+            { float3 low=min(values[0],values[8]); values[8]=max(values[0],values[8]); values[0]=low; }
+            { float3 low=min(values[1],values[2]); values[2]=max(values[1],values[2]); values[1]=low; }
+            { float3 low=min(values[1],values[3]); values[3]=max(values[1],values[3]); values[1]=low; }
+            { float3 low=min(values[1],values[4]); values[4]=max(values[1],values[4]); values[1]=low; }
+            { float3 low=min(values[1],values[5]); values[5]=max(values[1],values[5]); values[1]=low; }
+            { float3 low=min(values[1],values[6]); values[6]=max(values[1],values[6]); values[1]=low; }
+            { float3 low=min(values[1],values[7]); values[7]=max(values[1],values[7]); values[1]=low; }
+            { float3 low=min(values[1],values[8]); values[8]=max(values[1],values[8]); values[1]=low; }
+            { float3 low=min(values[2],values[3]); values[3]=max(values[2],values[3]); values[2]=low; }
+            { float3 low=min(values[2],values[4]); values[4]=max(values[2],values[4]); values[2]=low; }
+            { float3 low=min(values[2],values[5]); values[5]=max(values[2],values[5]); values[2]=low; }
+            { float3 low=min(values[2],values[6]); values[6]=max(values[2],values[6]); values[2]=low; }
+            { float3 low=min(values[2],values[7]); values[7]=max(values[2],values[7]); values[2]=low; }
+            { float3 low=min(values[2],values[8]); values[8]=max(values[2],values[8]); values[2]=low; }
+            { float3 low=min(values[3],values[4]); values[4]=max(values[3],values[4]); values[3]=low; }
+            { float3 low=min(values[3],values[5]); values[5]=max(values[3],values[5]); values[3]=low; }
+            { float3 low=min(values[3],values[6]); values[6]=max(values[3],values[6]); values[3]=low; }
+            { float3 low=min(values[3],values[7]); values[7]=max(values[3],values[7]); values[3]=low; }
+            { float3 low=min(values[3],values[8]); values[8]=max(values[3],values[8]); values[3]=low; }
+            { float3 low=min(values[4],values[5]); values[5]=max(values[4],values[5]); values[4]=low; }
+            { float3 low=min(values[4],values[6]); values[6]=max(values[4],values[6]); values[4]=low; }
+            { float3 low=min(values[4],values[7]); values[7]=max(values[4],values[7]); values[4]=low; }
+            { float3 low=min(values[4],values[8]); values[8]=max(values[4],values[8]); values[4]=low; }
+            { float3 low=min(values[5],values[6]); values[6]=max(values[5],values[6]); values[5]=low; }
+            { float3 low=min(values[5],values[7]); values[7]=max(values[5],values[7]); values[5]=low; }
+            { float3 low=min(values[5],values[8]); values[8]=max(values[5],values[8]); values[5]=low; }
+            { float3 low=min(values[6],values[7]); values[7]=max(values[6],values[7]); values[6]=low; }
+            { float3 low=min(values[6],values[8]); values[8]=max(values[6],values[8]); values[6]=low; }
+            { float3 low=min(values[7],values[8]); values[8]=max(values[7],values[8]); values[7]=low; }
             original.rgb=values[4];
         }
         if(kind==24) {
@@ -715,8 +752,10 @@ float4 PSMain(VSOut i) : SV_TARGET {
     rgb=lerp(unfiltered.rgb,rgb,coverage.y);
     float weight=saturate(Grade.x)*coverage.x
         *TransitionCoverage(uv);
-    if(adjust)
+    if(adjust) {
+        if(ordered && Operation.z>.5)weight*=image.a;
         return float4(MonitorSignal(lerp(base.rgb,rgb,weight),i.position.xy),base.a);
+    }
 
     weight*=MaskControl.y>.5?unfiltered.a:image.a; // preserve source alpha under effects masks
     float3 mixed=Blend(base.rgb,rgb,(int)Grade2.y);
@@ -1209,6 +1248,14 @@ class Compositor {
                 _metrics.budgetBytes >= .90;
     }
 
+    void CheckNewScratchBytes(uint64_t additional) {
+        if(!additional)return;
+        SampleMemory();
+        if(_metrics.budgetBytes && (static_cast<long double>(_metrics.usageBytes)+additional) >
+            .90L*static_cast<long double>(_metrics.budgetBytes))
+            throw std::runtime_error("GPU effect scratch allocation exceeds the projected device budget.");
+    }
+
     void BeginTiming() noexcept {
         if(!_disjoint) return;
         _context->Begin(_disjoint.Get());
@@ -1450,6 +1497,29 @@ class Compositor {
         return victim->raster.view.Get();
     }
 
+    static ComPtr<ID3DBlob> CompileShader(const char* entry,const char* target) {
+            ComPtr<ID3DBlob> bytecode,errors;
+            const HRESULT result=D3DCompile(kShader,std::strlen(kShader),
+                "GpuComposite.hlsl",nullptr,nullptr,entry,target,
+                D3DCOMPILE_ENABLE_STRICTNESS,0,&bytecode,&errors);
+            if(FAILED(result)) {
+                std::string reason="HLSL GPU compositing shader compilation failed";
+                if(errors) reason+=": "+std::string(
+                    static_cast<const char*>(errors->GetBufferPointer()),
+                    errors->GetBufferSize());
+                throw std::runtime_error(reason);
+            }
+            return bytecode;
+    }
+
+    void EnsureStackShader() {
+        if(_stackPs)return;
+        if(_hdrProfile)throw std::runtime_error("Ordered effects are SDR only.");
+        static const auto bytes=CompileShader("PSStack","ps_4_0");
+        Check(_device->CreatePixelShader(bytes->GetBufferPointer(),bytes->GetBufferSize(),nullptr,&_stackPs),
+            "Create ordered effect shader");
+    }
+
     void DrawStackPass(ID3D11ShaderResourceView* input,ID3D11ShaderResourceView* original,
         const RenderTexture& output,const Float4& effect,float mode,
         const Float4& look,const Float4& extra) {
@@ -1473,8 +1543,9 @@ class Compositor {
 
     ID3D11ShaderResourceView* OrderedEffects(ID3D11ShaderResourceView* input,
         const LayerConstants& params) {
-        if(_hdrProfile || !input || !_stackPs || params.operation.y<0)
+        if(_hdrProfile || !input || params.operation.y<0)
             throw std::runtime_error("Invalid ordered SDR effect stage.");
+        EnsureStackShader();
         if(!std::isfinite(params.advancedColour.w) || params.advancedColour.w<1 ||
             params.advancedColour.w>16 || params.advancedColour.w!=std::floor(params.advancedColour.w))
             throw std::runtime_error("Invalid ordered GPU animation flags.");
@@ -1495,8 +1566,12 @@ class Compositor {
             if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25) required=std::max(required,3);
         }
         const uint64_t bytes=uint64_t(_width)*_height*4*required;
-        if(bytes>128ull*1024*1024 || MemoryPressured())
+        if(bytes>128ull*1024*1024)
             throw std::runtime_error("Ordered GPU effect scratch exceeds the available budget.");
+        uint64_t additional=0;
+        for(int k=0;k<required;k++)
+            if(!_effectScratch[k].texture)additional+=uint64_t(_width)*_height*4;
+        CheckNewScratchBytes(additional);
         for(int k=0;k<required;k++)
             if(!_effectScratch[k].texture) InitTarget(_effectScratch[k],false);
         _effectScratchUsed=true;
@@ -1690,36 +1765,17 @@ public:
 
         // Bytecode is device-independent; cache the two fixed shader
         // variants once per process, but create device-local shader objects.
-        auto compile=[](const char* entry,const char* target) {
-            ComPtr<ID3DBlob> bytecode,errors;
-            const HRESULT result=D3DCompile(kShader,std::strlen(kShader),
-                "GpuComposite.hlsl",nullptr,nullptr,entry,target,
-                D3DCOMPILE_ENABLE_STRICTNESS,0,&bytecode,&errors);
-            if(FAILED(result)) {
-                std::string reason="HLSL GPU compositing shader compilation failed";
-                if(errors) reason+=": "+std::string(
-                    static_cast<const char*>(errors->GetBufferPointer()),
-                    errors->GetBufferSize());
-                throw std::runtime_error(reason);
-            }
-            return bytecode;
-        };
-        static const auto vertexBytecode=compile("VSMain","vs_4_0");
-        static const auto pixelBytecode=compile("PSMain","ps_4_0");
-        auto selectedBytecode=_hdrProfile?compile("PSHdr","ps_4_0"):pixelBytecode;
+        static const auto vertexBytecode=CompileShader("VSMain","vs_4_0");
+        static const auto pixelBytecode=CompileShader("PSMain","ps_4_0");
+        auto selectedBytecode=_hdrProfile?CompileShader("PSHdr","ps_4_0"):pixelBytecode;
         Check(_device->CreateVertexShader(vertexBytecode->GetBufferPointer(),
             vertexBytecode->GetBufferSize(),nullptr,&_vs),
             "Cannot create HLSL vertex shader");
         Check(_device->CreatePixelShader(selectedBytecode->GetBufferPointer(),
             selectedBytecode->GetBufferSize(),nullptr,&_ps),
             "Cannot create HLSL composite shader");
-        if(!_hdrProfile) {
-            static const auto stackBytecode=compile("PSStack","ps_4_0");
-            Check(_device->CreatePixelShader(stackBytecode->GetBufferPointer(),
-                stackBytecode->GetBufferSize(),nullptr,&_stackPs),"Create ordered effect shader");
-        }
         if(_hdrProfile) {
-            auto displayBytecode=compile("PSHdrDisplay","ps_4_0");
+            auto displayBytecode=CompileShader("PSHdrDisplay","ps_4_0");
             Check(_device->CreatePixelShader(displayBytecode->GetBufferPointer(),
                 displayBytecode->GetBufferSize(),nullptr,&_hdrDisplayPs),"Create HDR display shader");
         }
@@ -1748,7 +1804,7 @@ public:
         UINT support=0;
         if(SUCCEEDED(_device->CheckFormatSupport(DXGI_FORMAT_R16G16_UNORM,&support)) &&
             (support&D3D11_FORMAT_SUPPORT_RENDER_TARGET) && (support&D3D11_FORMAT_SUPPORT_SHADER_SAMPLE)) {
-            static const auto maskBytecode=compile("PSMask","ps_4_0");
+            static const auto maskBytecode=CompileShader("PSMask","ps_4_0");
             Check(_device->CreatePixelShader(maskBytecode->GetBufferPointer(),
                 maskBytecode->GetBufferSize(),nullptr,&_maskPs),"Cannot create mask raster shader");
         }
@@ -2128,6 +2184,8 @@ public:
             _inputWaitMs=0;
             std::array<bool,kMaxStages> active{};
             _historyView=nullptr;
+            for(int i=0;i<Count();i++)
+                if(times[i]>=0 && layers[i].advancedColour.w>.5f) {EnsureStackShader();break;}
             // PREPARE all inputs before submitting GPU draws. If a decoder
             // is busy we can release every keyed source immediately: no
             // shader has started reading a previous source's memory.
@@ -2154,9 +2212,14 @@ public:
                     if(_historyView || _hdrProfile || layers[i].additional.w!=1 ||
                         !std::isfinite(temporal.z) || temporal.z<=0 || temporal.z>1 ||
                         !std::isfinite(temporal.w) || temporal.w<0 || temporal.w>4 ||
-                        temporal.w!=std::floor(temporal.w) || MemoryPressured() ||
+                        temporal.w!=std::floor(temporal.w) ||
                         uint64_t(_width)*_height*16>128ull*1024*1024)
                         throw std::runtime_error("GPU temporal history exceeds supported clock or memory bounds.");
+                    EnsureStackShader();
+                    uint64_t historyBytes=0;
+                    for(const auto& target:_historyScratch)
+                        if(!target.texture)historyBytes+=uint64_t(_width)*_height*8;
+                    CheckNewScratchBytes(historyBytes);
                     for(auto& target:_historyScratch)
                         if(!target.texture) InitTarget(target,false,DXGI_FORMAT_R16G16B16A16_FLOAT);
                     const int prior=temporal.x==28?4:2;
@@ -2219,8 +2282,8 @@ public:
                 if(acquire!=S_OK)
                     throw std::runtime_error("D3D11VA source mutex was abandoned or unavailable.");
                 source.acquired=true;
-                if((_exportEncoder || exactClock) && bits!=(_hdrProfile?10:8))
-                    throw std::runtime_error("Native export source changed from the required bit depth.");
+                if((_exportEncoder || exactClock || layers[i].advancedColour.w>.5f) && bits!=(_hdrProfile?10:8))
+                    throw std::runtime_error("Native effect/export source changed from the required bit depth.");
                 active[i]=true;
                 count++;
             }

@@ -227,6 +227,8 @@ internal sealed class GpuCompositePlan
             // neutral grade, canvas-relative expanded effects and no masks.
             // Retain the existing masked single-pass path where supported.
             bool legacySpatialConflict =
+                (stack.Any(e=>e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen) &&
+                    (!grade.IsNeutral || fx.EffectPreset!=ClipEffectPreset.None)) ||
                 stack.Skip(1).Any(e => e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen) ||
                 stack.Count(e => e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen) > 1;
             bool expandedKind = stack.Any(e => ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind) ||

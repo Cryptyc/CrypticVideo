@@ -280,6 +280,9 @@ internal static class GpuAdvancedContractTests
             var temporalPlan=GpuCompositePlan.Build(Sequence(clip),new[]{asset});
             var initial=temporalPlan.Evaluate(0).Layers[0];
             var later=temporalPlan.Evaluate(SequenceTimecode.SecondsAt(6,rate)).Layers[0];
+            var noTemporal=clip with { StableVideoClock=false, Effects=clip.Effects with { EffectStack=Array.Empty<StackEffect>() } };
+            Require(!GpuLivePlanCompatibility.CanSwap(GpuCompositePlan.Build(Sequence(noTemporal),new[]{asset}),temporalPlan),
+                "Strict clock change must reopen decoder state.");
             Require(temporalPlan.Evaluate(SequenceTimecode.SecondsAt(6,rate)-.1/rate.Value).Layers[0].Effect0.W==4 &&
                 temporalPlan.Evaluate(SequenceTimecode.SecondsAt(1,rate)-.1/rate.Value).Layers[0].Effect0.W==1,
                 "Native clock uses same rounded frame as transport.");
