@@ -179,6 +179,26 @@ internal static class GpuAdvancedContractTests
             catch (NotSupportedException) { spatialRejected = true; }
             Require(spatialRejected, "Nonlinear animated spatial endpoints need software parity.");
         }
+        var ordered = analytic with { Effects = analytic.Effects with {
+            Masks = Array.Empty<ClipMask>(),
+            EffectStack = new[] {
+                StackEffectRules.Create(StackEffectKind.Vignette),
+                StackEffectRules.Create(StackEffectKind.Glow),
+                StackEffectRules.Create(StackEffectKind.Displacement),
+                StackEffectRules.Create(StackEffectKind.Halation)
+            }
+        }};
+        var orderedPlan = GpuCompositePlan.Build(Sequence(ordered), Array.Empty<MediaAsset>());
+        var orderedFrame = orderedPlan.Evaluate(2).Layers[0];
+        Require(orderedPlan.Layers[0].OrderedEffects && orderedFrame.AdvancedColour.W == 1 &&
+            orderedFrame.Effect0.X == 10 && orderedFrame.Effect1.X == 17 &&
+            orderedFrame.Effect1.Z == 8 && orderedFrame.Effect2.X == 15 &&
+            orderedFrame.Effect3.X == 18, "Ordered native effect passes preserve stack order and radius.");
+        var maskedOrderedRejected = false;
+        try { GpuCompositePlan.Build(Sequence(ordered with { Effects = ordered.Effects with {
+            Masks = analytic.Effects.Masks } }), Array.Empty<MediaAsset>()); }
+        catch (NotSupportedException) { maskedOrderedRejected = true; }
+        Require(maskedOrderedRejected, "Ordered raster path must reject unsupported mask combinations.");
         var temporalRejected = false;
         try
         {

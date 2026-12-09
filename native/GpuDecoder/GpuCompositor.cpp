@@ -172,7 +172,7 @@ float MaskCoverage(float2 uv) {
 }
 // Same normalized coverage equations as ClipMaskFilterBuilder.
 // Keep the old single-mask slots only for native diagnostic clients using
-// ABI 14; managed rendering always sends the bank count for active masks.
+// ABI 15; managed rendering always sends the bank count for active masks.
 float BankMaskCoverage(float2 uv,int index,int offset) {
     float4 header=MaskBank[offset+index];
     int kind=(int)header.x;
@@ -401,6 +401,67 @@ float4 ExpandedSpatialSample(float2 uv,float2 texel,bool adjustment,float4 effec
     }
     return original;
 }
+// Dedicated ordered SDR raster pass. t1 is the preceding straight-alpha
+// image; t0 is the original input only for the second diffusion pass.
+// Intermediate surfaces quantize to 8-bit, as does the software RGB stack.
+float ShadowAlpha(float2 uv,float2 texel) {
+    if(any(uv<.5*texel)||any(uv>1-.5*texel))return 0;
+    return LayerImage.Sample(LinearSampler,uv).a;
+}
+float3 DiffusionSample(float2 uv,float2 axis,float sigma) {
+    float stepSize=max(1.0,sigma*.5);
+    float3 sum=0;
+    float total=0;
+    [unroll] for(int j=-6;j<=6;j++) {
+        float distance=j*stepSize;
+        float weight=exp(-.5*distance*distance/(sigma*sigma));
+        sum+=LayerImage.Sample(LinearSampler,uv+axis*distance).rgb*weight;
+        total+=weight;
+    }
+    return sum/max(total,.000001);
+}
+float4 PSStack(VSOut i):SV_TARGET {
+    float2 uv=i.uv;
+    float2 texel=1.0/MaskControl.zw;
+    float2 referenceTexel=float2(1.0/960.0,1.0/540.0);
+    float4 effect=Effects[0];
+    int kind=(int)effect.x;
+    float amount=effect.y;
+    float4 original=LayerImage.Sample(LinearSampler,uv);
+    if(kind==17 || kind==18) {
+        float sigma=clamp(effect.z,1.0,32.0);
+        if(Operation.w<1.5)
+            return float4(DiffusionSample(uv,float2(referenceTexel.x,0),sigma),original.a);
+        float4 input=BaseImage.Sample(LinearSampler,uv);
+        float3 blurred=DiffusionSample(uv,float2(0,referenceTexel.y),sigma);
+        float3 screen=1-(1-input.rgb)*(1-blurred);
+        float3 strength=kind==18?float3(amount,0,0):float3(amount,amount,amount);
+        return float4(saturate(lerp(input.rgb,screen,strength)),input.a);
+    }
+    if(abs(amount)<.000001)return original;
+    if(kind>=12 && kind<=15)
+        return ExpandedSpatialSample(uv,texel,false,effect);
+    float2 d=uv-.5*texel-effect.zw;
+    if(kind==10)original.rgb*=1-amount*min(1,2*dot(d,d));
+    if(kind==11) {
+        float2 ghost=uv-.5*texel-(1-effect.zw);
+        float intensity=amount*(.65*exp(-180*dot(d,d))+
+            .25*exp(-14*dot(d,d))+.10*exp(-100*dot(ghost,ghost)));
+        original.rgb=lerp(original.rgb,float3(1,.85,.55),intensity);
+    }
+    if(kind==16) {
+        float angle=effect.w*3.141592653589793/180;
+        float2 pos=uv-effect.z*float2(cos(angle),sin(angle))*referenceTexel;
+        float2 spread=3*referenceTexel;
+        float soft=(ShadowAlpha(pos,texel)+ShadowAlpha(pos+float2(spread.x,0),texel)+
+            ShadowAlpha(pos-float2(spread.x,0),texel)+ShadowAlpha(pos+float2(0,spread.y),texel)+
+            ShadowAlpha(pos-float2(0,spread.y),texel))/5;
+        float combined=original.a+amount*soft*(1-original.a);
+        original.rgb*=original.a/max(1.0/255.0,combined);
+        original.a=combined;
+    }
+    return saturate(original);
+}
 // Display-referred Rec.709 monitoring overlays. Additional is populated
 // only on the FINAL ACTIVE stage by C#, so effects, compositing and export
 // parity stay unchanged. BGRA8 cannot represent raw HDR luminance in nits;
@@ -517,7 +578,8 @@ float4 PSMain(VSOut i) : SV_TARGET {
     if(!adjust&&(any(sourceUV<0)||any(sourceUV>1)))
         return float4(MonitorSignal(base.rgb,i.position.xy),base.a);
 
-    float4 image=adjust?base:LayerImage.Sample(LinearSampler,sourceUV);
+    bool ordered=AdvancedColour.w>.5;
+    float4 image=adjust && !ordered?base:LayerImage.Sample(LinearSampler,adjust?uv:sourceUV);
     float4 unfiltered=image;
     float blur=SpatialEffects.x;
     float sharp=SpatialEffects.y;
@@ -525,18 +587,18 @@ float4 PSMain(VSOut i) : SV_TARGET {
         if((int)Effects[k].x==8)blur=max(blur,Effects[k].y);
         if((int)Effects[k].x==9)sharp=max(sharp,Effects[k].y);
     }
-    float3 rgb=SpatialSample(adjust?uv:sourceUV,blur,sharp,adjust);
+    float3 rgb=ordered?image.rgb:SpatialSample(adjust?uv:sourceUV,blur,sharp,adjust);
     // FFmpeg geq evaluates the integer canvas pixel, whereas UV addresses
     // pixel centres. Match its normalised coordinate convention.
     uint canvasWidth,canvasHeight;
     BaseImage.GetDimensions(canvasWidth,canvasHeight);
     float2 texel=1.0/float2(max(1,canvasWidth),max(1,canvasHeight));
     float2 effectUV=(adjust?uv:sourceUV)-.5*texel;
-    if((int)Effects[0].x>=12 && (int)Effects[0].x<=15) {
+    if(!ordered && (int)Effects[0].x>=12 && (int)Effects[0].x<=15) {
         image=ExpandedSpatialSample(adjust?uv:sourceUV,texel,adjust,Effects[0]);
         rgb=image.rgb;
     }
-    rgb=SimpleColour(rgb,effectUV);
+    if(!ordered)rgb=SimpleColour(rgb,effectUV);
     // Effect masks select filtered colour independently of clip visibility.
     // Do not change original media alpha when mixing colour.
     float2 maskUV=(adjust?uv:sourceUV)-.5*texel;
@@ -819,7 +881,7 @@ class Compositor {
     ComPtr<ID3D11Device> _device;
     ComPtr<ID3D11DeviceContext> _context;
     ComPtr<ID3D11VertexShader> _vs;
-    ComPtr<ID3D11PixelShader> _ps, _maskPs;
+    ComPtr<ID3D11PixelShader> _ps, _maskPs, _stackPs;
     int _hdrProfile{};
     ComPtr<IDXGISwapChain4> _hdrSwap;
     HWND _hdrWindow{};
@@ -844,6 +906,9 @@ class Compositor {
     ComPtr<ID3D11Texture2D> _staging;
     std::vector<std::unique_ptr<Source>> _sources;
     std::array<RenderTexture, 2> _pingpong;
+    std::array<RenderTexture, 3> _effectScratch;
+    bool _effectScratchUsed{};
+    unsigned _effectScratchIdle{};
     GpuScopes _scopes;
     RenderTexture _scopeSnapshot;
     bool _scopeRequested{},_scopeSnapshotReady{};
@@ -1074,6 +1139,14 @@ class Compositor {
         _pingpong[index]=RenderTexture{};
     }
 
+    void DropEffectScratch() noexcept {
+        for(auto& surface:_effectScratch) {
+            if(surface.texture) ++_textureEvictions;
+            surface=RenderTexture{};
+        }
+        _effectScratchIdle=0;
+    }
+
     void DropStaging() noexcept {
         if(_staging) ++_textureEvictions;
         _staging.Reset();
@@ -1087,6 +1160,9 @@ class Compositor {
 
     void EvictIdleTextures(const std::array<bool,kMaxStages>& active,int count) {
         const bool pressure=MemoryPressured();
+        if(_effectScratchUsed) _effectScratchIdle=0;
+        else _effectScratchIdle=std::min(_effectScratchIdle+1,120u);
+        if(pressure || count==0 || _effectScratchIdle>=120) DropEffectScratch();
         for(auto& entry:_maskCache) {
             if(entry.raster.texture && (pressure || count==0 || _maskClock-entry.lastUse>120)) {
                 DropMask(entry);
@@ -1255,6 +1331,64 @@ class Compositor {
         return victim->raster.view.Get();
     }
 
+    void DrawStackPass(ID3D11ShaderResourceView* input,ID3D11ShaderResourceView* original,
+        const RenderTexture& output,const Float4& effect,float mode) {
+        std::array<Float4,22> header{};
+        header[5].z=static_cast<float>(_width); header[5].w=static_cast<float>(_height);
+        header[9].w=mode; header[18]=effect;
+        _context->PSSetShader(_stackPs.Get(),nullptr,0);
+        _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
+        _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
+        _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
+        ID3D11ShaderResourceView* inputs[]={original,input};
+        _context->PSSetShaderResources(0,2,inputs);
+        _context->OMSetRenderTargets(1,output.target.GetAddressOf(),nullptr);
+        _context->Draw(3,0);
+        ID3D11ShaderResourceView* empty[]={nullptr,nullptr};
+        _context->PSSetShaderResources(0,2,empty);
+        ID3D11RenderTargetView* target=nullptr;
+        _context->OMSetRenderTargets(1,&target,nullptr);
+    }
+
+    ID3D11ShaderResourceView* OrderedEffects(ID3D11ShaderResourceView* input,
+        const LayerConstants& params) {
+        if(_hdrProfile || !input || !_stackPs || params.operation.z!=0 || params.operation.y<0)
+            throw std::runtime_error("Invalid ordered SDR effect stage.");
+        int required=2;
+        for(const auto& effect:params.effects) {
+            if(effect.x==0) continue;
+            if(effect.x<10 || effect.x>18 || !std::isfinite(effect.y) ||
+                !std::isfinite(effect.z) || !std::isfinite(effect.w))
+                throw std::runtime_error("Unsupported ordered GPU effect.");
+            if(effect.x==17 || effect.x==18) required=3;
+        }
+        const uint64_t bytes=uint64_t(_width)*_height*4*required;
+        if(bytes>128ull*1024*1024 || MemoryPressured())
+            throw std::runtime_error("Ordered GPU effect scratch exceeds the available budget.");
+        for(int k=0;k<required;k++)
+            if(!_effectScratch[k].texture) InitTarget(_effectScratch[k],false);
+        _effectScratchUsed=true;
+        auto freeSlot=[&](ID3D11ShaderResourceView* first,ID3D11ShaderResourceView* second) {
+            for(int k=0;k<required;k++) {
+                auto* view=_effectScratch[k].view.Get();
+                if(view!=first && view!=second) return k;
+            }
+            throw std::runtime_error("No free GPU effect scratch texture.");
+        };
+        for(const auto& effect:params.effects) {
+            if(effect.x==0 || std::abs(effect.y)<.000001f)continue;
+            int next=freeSlot(input,nullptr);
+            if(effect.x==17 || effect.x==18) {
+                DrawStackPass(input,nullptr,_effectScratch[next],effect,1);
+                auto* horizontal=_effectScratch[next].view.Get();
+                next=freeSlot(input,horizontal);
+                DrawStackPass(horizontal,input,_effectScratch[next],effect,2);
+            } else DrawStackPass(input,nullptr,_effectScratch[next],effect,0);
+            input=_effectScratch[next].view.Get();
+        }
+        return input;
+    }
+
     void Draw(const Source& source,const LayerConstants& params,
         const RenderTexture& below,const RenderTexture& output) {
         D3D11_VIEWPORT viewport{};
@@ -1274,6 +1408,10 @@ class Compositor {
         header[5].w=static_cast<float>(_height);
         for(int mask=0;mask<count;++mask)
             if(static_cast<int>(params.maskBank[mask].z)==1)header[5].y=1;
+        auto* layerView=source.view.Get();
+        if(params.advancedColour.w>.5f) {
+            layerView=OrderedEffects(source.adjustment?below.view.Get():layerView,params);
+        }
         auto* coverage=_hdrProfile?nullptr:PrepareMask(params,header,count);
         header[9].w=coverage?1.0f:0.0f;
         _context->OMSetRenderTargets(1,output.target.GetAddressOf(),nullptr);
@@ -1283,7 +1421,7 @@ class Compositor {
         _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
         _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
         ID3D11ShaderResourceView* resources[]={
-            below.view.Get(),source.view.Get(),coverage,
+            below.view.Get(),layerView,coverage,
             count && !coverage?_maskGeometryView.Get():nullptr};
         _context->PSSetShaderResources(0,4,resources);
         _context->Draw(3,0);
@@ -1372,6 +1510,11 @@ public:
         Check(_device->CreatePixelShader(selectedBytecode->GetBufferPointer(),
             selectedBytecode->GetBufferSize(),nullptr,&_ps),
             "Cannot create HLSL composite shader");
+        if(!_hdrProfile) {
+            static const auto stackBytecode=compile("PSStack","ps_4_0");
+            Check(_device->CreatePixelShader(stackBytecode->GetBufferPointer(),
+                stackBytecode->GetBufferSize(),nullptr,&_stackPs),"Create ordered effect shader");
+        }
         if(_hdrProfile) {
             auto displayBytecode=compile("PSHdrDisplay","ps_4_0");
             Check(_device->CreatePixelShader(displayBytecode->GetBufferPointer(),
@@ -1691,6 +1834,7 @@ public:
         for(auto& entry:_maskCache) DropMask(entry);
         _maskRasterUnavailable=false;
         for(size_t i=0;i<_pingpong.size();++i) DropScratch(i);
+        DropEffectScratch();
         for(auto& source:_sources) DropSource(*source);
         gDecoderPool.Trim(false);
         return _textureEvictions-before;
@@ -1856,6 +2000,7 @@ public:
             // Gaps do not lock in a precision before allocation has been tested.
             if(count) _scratchFormatChosen=true;
             ++_maskClock;
+            _effectScratchUsed=false;
             BeginTiming();
             timing=true;
             submitted=true;
@@ -2004,7 +2149,8 @@ __declspec(dllexport) int __cdecl cv_composite_hdr_present(void* handle,int slot
 }
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 12 adds explicit ring successor indices to mask vertices.
-    return 14;
+    // ABI 15 adds ordered raster effect opcodes and the AdvancedColour.w flag.
+    return 15;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result) noexcept {
     if(!result) return -1;

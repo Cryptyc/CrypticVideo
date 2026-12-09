@@ -13,7 +13,8 @@ namespace CrypticVideo.Services;
 internal sealed record GpuCompositeLayer(RenderClip Clip,
     double TrackOpacity, IReadOnlyList<ClipMask> Masks,
     ColorGrade BasicGrade, bool Grayscale, bool IsAdjustment = false,
-    IReadOnlyList<int[]>? MaskPlans = null, ClipMask? CornerPin = null);
+    IReadOnlyList<int[]>? MaskPlans = null, ClipMask? CornerPin = null,
+    bool OrderedEffects = false);
 
 /// <summary>
 /// Explicit blittable native ABI: 3662 float4 slots = 58592 bytes. Keep the
@@ -175,6 +176,8 @@ internal sealed class GpuCompositePlan
 
             var stack = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??
                 Array.Empty<StackEffect>();
+            if (stack.Any(e => !StackEffectRules.IsValid(e, isAudio: false)))
+                throw new NotSupportedException("Invalid native effect parameters.");
             if (stack.Length > 4 ||
                 ((fx.EffectPreset == ClipEffectPreset.Blur ||
                   fx.EffectPreset == ClipEffectPreset.Sharpen) &&
@@ -190,7 +193,8 @@ internal sealed class GpuCompositePlan
                  StackEffectKind.Vibrance or StackEffectKind.Vignette or
                  StackEffectKind.LensFlare or StackEffectKind.DirectionalMotionBlur or
                  StackEffectKind.ChromaticAberration or StackEffectKind.RadialBlur or
-                 StackEffectKind.Displacement)) ||
+                 StackEffectKind.Displacement or StackEffectKind.DropShadow or
+                 StackEffectKind.Glow or StackEffectKind.Halation)) ||
                 stack.Count(e => e.Kind is StackEffectKind.Blur or
                     StackEffectKind.Sharpen) > 1)
                 throw new NotSupportedException(
@@ -223,32 +227,40 @@ internal sealed class GpuCompositePlan
                     ClipKeyframeProperty.Rotation or ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY) ||
                 clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve)))
                 throw new NotSupportedException("Native corner pin requires a neutral Stretch overlay without other video masks/effects or motion transitions.");
-            // The new shader equations only have one sampling stage and
-            // cannot reproduce intermediate clipping after arbitrary colour
-            // filters or a second spatial pass. Fail closed for those stacks.
-            if (stack.Any(e => ExpandedSpatial(e.Kind) ||
+            // The ordered raster path is initially limited to original SDR,
+            // neutral grade, canvas-relative expanded effects and no masks.
+            // Retain the existing masked single-pass path where supported.
+            bool orderedEffects = stack.Any(e => NewRasterEffect(e.Kind)) ||
+                (stack.Length > 1 && stack.Any(e => ExpandedSpatial(e.Kind)) && masks.Length == 0);
+            if (orderedEffects && (activeMasks.Length != 0 ||
+                (adjustment && stack.Any(e => e.Kind == StackEffectKind.DropShadow)) ||
+                stack.Any(e => !ExpandedSpatial(e.Kind) && !NewRasterEffect(e.Kind) &&
+                    e.Kind is not (StackEffectKind.Vignette or StackEffectKind.LensFlare))))
+                throw new NotSupportedException("Ordered GPU effects require an unmasked expanded SDR stack; shadow requires a source layer.");
+            if (stack.Any(e => ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind) ||
                 e.Kind is StackEffectKind.Vignette or StackEffectKind.LensFlare) &&
                 (fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral ||
-                 stack.Any(e => !ExpandedSpatial(e.Kind) &&
+                 stack.Any(e => !ExpandedSpatial(e.Kind) && !NewRasterEffect(e.Kind) &&
                      e.Kind is not (StackEffectKind.Vignette or StackEffectKind.LensFlare)) ||
                  clip.ColourInfo?.BitDepth > 8 ||
                  clip.SoftwareEffectStack is not null ||
                  Math.Abs(clip.SoftwareEffectTimeOffset) > 1e-8))
                 throw new NotSupportedException("Expanded native effects need a neutral, original SDR stack.");
-            if (stack.Any(e => ExpandedSpatial(e.Kind)) &&
-                (stack.Count(e => ExpandedSpatial(e.Kind)) != 1 ||
-                 !ExpandedSpatial(stack[0].Kind) ||
+            if (stack.Any(e => ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind)) &&
+                ((!orderedEffects && (stack.Count(e => ExpandedSpatial(e.Kind)) != 1 ||
+                 !ExpandedSpatial(stack[0].Kind))) ||
                  stack.Any(e => e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen) ||
                  fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral ||
                  // The software renderer blends nonlinear spatial endpoints, not
                  // an interpolated sampling radius. Keep those animated graphs on CPU.
-                 stack[0].AmountKeys is { Count: > 0 } ||
+                 stack.Any(e => (ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind)) &&
+                     e.AmountKeys is { Count: > 0 }) ||
                  Math.Abs(fx.Zoom - 1) > 1e-6 || Math.Abs(fx.RotationDegrees) > 1e-6 ||
                  Math.Abs(fx.PositionX) > 1e-6 || Math.Abs(fx.PositionY) > 1e-6 ||
                  clip.Keyframes.Any(k => k.Property is ClipKeyframeProperty.Zoom or
                      ClipKeyframeProperty.Rotation or ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY) ||
                  clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve)))
-                throw new NotSupportedException("Native spatial effects need a single static first pass before colour effects.");
+                throw new NotSupportedException("Native raster effects require static spatial amounts and identity transforms; unsupported masked stacks need a single first spatial pass.");
             if (!SimpleGrade(grade))
                 throw new NotSupportedException(
                     "Complex LUTs, curves and three-way colour wheels " +
@@ -259,11 +271,11 @@ internal sealed class GpuCompositePlan
                 // New analytic effects are defined on the fitted canvas.
                 // Non-16:9 PNGs cannot use the native approximation safely.
                 if (clip.IsStillImage && stack.Any(e => (e.Kind is
-                    StackEffectKind.Vignette or StackEffectKind.LensFlare) || ExpandedSpatial(e.Kind)))
+                    StackEffectKind.Vignette or StackEffectKind.LensFlare) || ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind)))
                 {
                     var still = media.FirstOrDefault(m => string.Equals(m.FilePath,
                         clip.SourcePath, StringComparison.OrdinalIgnoreCase));
-                    if (still is null || still.Height <= 0 ||
+                    if (still is null || still.Height <= 0 || still.RotationDegrees != 0 ||
                         Math.Abs(still.Width / (double)still.Height - 16d / 9d) > .005)
                         throw new NotSupportedException("Canvas-relative effects need a fitted 16:9 native source.");
                 }
@@ -309,7 +321,7 @@ internal sealed class GpuCompositePlan
             list.Add(new GpuCompositeLayer(clip, track?.Opacity ?? 1,
                 masks, grade,
                 fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment,
-                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin));
+                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects));
         }
 
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
@@ -321,6 +333,9 @@ internal sealed class GpuCompositePlan
     private static bool ExpandedSpatial(StackEffectKind kind) =>
         kind is StackEffectKind.DirectionalMotionBlur or StackEffectKind.ChromaticAberration or
             StackEffectKind.RadialBlur or StackEffectKind.Displacement;
+
+    private static bool NewRasterEffect(StackEffectKind kind) =>
+        kind is StackEffectKind.DropShadow or StackEffectKind.Glow or StackEffectKind.Halation;
 
     private static bool SimpleGrade(ColorGrade grade) =>
         !grade.Enabled || (
@@ -446,7 +461,7 @@ internal sealed class GpuCompositePlan
                     (float)outgoing, (float)clip.VideoTransitionSoftness),
                 MaskControl = new Vector4((float)(mask?.Feather ?? 0), 0, 0, 0),
                 AdvancedColour = new Vector4((float)grade.Temperature,
-                    (float)grade.Tint, (float)grade.Vibrance, 0),
+                    (float)grade.Tint, (float)grade.Vibrance, l.OrderedEffects ? 1 : 0),
                 SpatialEffects = new Vector4(
                     fx.EffectPreset == ClipEffectPreset.Blur ? 2 : 0,
                     fx.EffectPreset == ClipEffectPreset.Sharpen ? 1 : 0,
@@ -560,10 +575,13 @@ internal sealed class GpuCompositePlan
                     StackEffectKind.ChromaticAberration => 13,
                     StackEffectKind.RadialBlur => 14,
                     StackEffectKind.Displacement => 15,
+                    StackEffectKind.DropShadow => 16,
+                    StackEffectKind.Glow => 17,
+                    StackEffectKind.Halation => 18,
                     _ => 0
                 };
                 // Both additional controls fit the existing effect slots.
-                var effectValue = kind is >= 10 and <= 15
+                var effectValue = kind is >= 10 and <= 18
                     ? new Vector4(kind, amount,
                         StackEffectRules.Parameter(effect.Kind, 1) is null ? 0 :
                             (float)StackEffectRules.ParameterValue(effect, 1),
