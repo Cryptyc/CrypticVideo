@@ -282,6 +282,42 @@ internal static class GpuAdvancedContractTests
         Require(rejected,
             "Unconverted HDR scene must never be interpreted as native SDR.");
 
+        // Planning-only fixture: this does not claim to decode fake media.
+        var hdrPath=Path.Combine(Path.GetTempPath(),"cv-hdr-"+Guid.NewGuid().ToString("N")+".mp4");
+        try
+        {
+            File.WriteAllBytes(hdrPath,new byte[]{0});
+            foreach(var profile in new[]{VideoColourSpace.Rec2020Pq,VideoColourSpace.Rec2020Hlg})
+            {
+                var info=new MediaColourInfo(Detected:profile==VideoColourSpace.Rec2020Pq?
+                    SourceColourOverride.Rec2020Pq:SourceColourOverride.Rec2020Hlg,BitDepth:10);
+                var clip=adjustment with {IsAdjustmentLayer=false,IsStillImage=false,
+                    SourcePath=hdrPath,Effects=new ClipEffects(),Fit=CanvasFit.Fit,
+                    VideoTransition=VideoTransitionKind.None,VideoFadeIn=0,VideoFadeOut=0,ColourInfo=info};
+                var asset=new MediaAsset {FilePath=hdrPath,HasVideo=true,Width=1920,Height=1080,
+                    ColourInfo=info,DurationSeconds=4};
+                var sequence=Sequence(clip) with {ColourSettings=new ColourManagementSettings(WorkingSpace:profile)};
+                var native=GpuCompositePlan.Build(sequence,new[]{asset},nativeHdr:true);
+                Require(native.NativeHdrProfile==profile && native.Layers.Count==1,
+                    "explicit matching HDR plan admitted");
+                foreach(var invalid in new[]{
+                    clip with {ColourInfo=info with {BitDepth=8}},
+                    clip with {ColourInfo=info with {Override=info.Detected}},
+                    clip with {ColourInfo=new MediaColourInfo()},
+                    clip with {Effects=new ClipEffects(Grade:new ColorGrade(Exposure:1))},
+                    clip with {SoftwareEffectTimeOffset=.25}
+                })
+                {
+                    bool refused=false;
+                    try {GpuCompositePlan.Build(Sequence(invalid) with {ColourSettings=sequence.ColourSettings},
+                        new[]{asset},nativeHdr:true);}
+                    catch(NotSupportedException){refused=true;}
+                    Require(refused,"HDR native plan must fail closed for unsupported media/effects");
+                }
+            }
+        }
+        finally {File.Delete(hdrPath);}
+
         rejected = false;
         try
         {

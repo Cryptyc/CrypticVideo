@@ -1480,11 +1480,6 @@ public:
         _hdrWindow=window;
         _hdrSourcePeak=peak/10000.0f;
         ValidateHdrOutput();
-        UINT support{};
-        Check(_hdrSwap->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,&support),"Check HDR10 presentation");
-        if(!(support&DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
-            throw std::runtime_error("HDR10 presentation is unavailable.");
-        Check(_hdrSwap->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),"Set HDR10 swapchain colour space");
         // User-configured mastering target, not measured display/source metadata.
         DXGI_HDR_METADATA_HDR10 metadata{};
         metadata.RedPrimary[0]=35400; metadata.RedPrimary[1]=14600;

@@ -662,8 +662,8 @@ internal sealed class NativeGpuCompositingSurface : Control
             if (previousTicket is not null && ScopeTicketCurrent(previousTicket) && result.previousSample is { } oldSample)
             { _scopeTicket=null; ScopesReady?.Invoke(oldSample); }
             if(requestScopes) _scopeTicket=null;
-            if (GpuMemoryPressured || ScopesRequested?.Invoke()!=true)
-                InvalidateScopes();
+            if ((GpuMemoryPressured || ScopesRequested?.Invoke()!=true) &&
+                (_scopeTicket is not null || _lastScopeRequestAt!=0)) InvalidateScopes();
             // Compatible live effects can swap while the previous frame
             // is in flight. An old-plan completion may still be displayed,
             // but it must NOT train the new shader graph's cost estimator.
