@@ -1,4 +1,5 @@
 using CrypticVideo.Services;
+using CrypticVideo.Models;
 
 namespace CrypticVideo.Tests;
 
@@ -59,6 +60,25 @@ internal static class PersistentCacheChecks
             File.SetLastWriteTimeUtc(source, writeTime);
             await reopened.AudioAsync(source, 0, Audio, token, sourceGeneration: "replacement");
             Require(audioCalls == 5, "same-size same-timestamp source edit reused stale waveform");
+
+            var media = new MediaAsset { FilePath = source, HasVideo = true, DurationSeconds = 10 };
+            var stamp = MediaSourceFileStamp.CapturePersistent(source);
+            var searchStore = new MediaSearchIndexStore(analysis, budget);
+            var component = MediaSearchIndexStore.Create(media, stamp, "scene", "test",
+                new[] { new IntelligentMediaSearch.Observation(1, "scene", "cut") });
+            await searchStore.PublishAsync(media, component, token);
+            Require(await searchStore.ReadHeaderAsync(media, "scene", stamp, token) is not null,
+                "fingerprinted analysis was not readable");
+            var time = File.GetLastWriteTimeUtc(source);
+            var modified = File.ReadAllBytes(source);
+            modified[^1] ^= 0x20;
+            File.WriteAllBytes(source, modified);
+            File.SetLastWriteTimeUtc(source, time);
+            var changedStamp = MediaSourceFileStamp.CapturePersistent(source);
+            Require(changedStamp.Size == stamp.Size && changedStamp.LastWriteTicks == stamp.LastWriteTicks &&
+                changedStamp.SampleHash != stamp.SampleHash &&
+                await searchStore.ReadHeaderAsync(media, "scene", changedStamp, token) is null,
+                "analysis reused same-metadata source after sampled change");
 
             var videoCalls = 0;
             Task<byte[][]> Video(CancellationToken ct)

@@ -195,7 +195,7 @@ internal static class IntelligentMediaSearch
     internal static bool TagMatches(MediaAsset asset, string kind, string query,
         IReadOnlyDictionary<string, TagSummary>? tags) =>
         query.Length > 0 && tags is not null && tags.TryGetValue(asset.Id, out var tag) &&
-        tag.Generation == asset.SourceGeneration && tag.Stamp.Matches(asset.FilePath) &&
+        tag.Generation == asset.SourceGeneration && (tag.Stamp with { SampleHash = null }).Matches(asset.FilePath) &&
         tag.Items.Any(i => i.Kind == kind && (query == "*" || Contains(i.Text, query)));
 
     internal static bool HitCurrent(Hit hit) =>
@@ -256,7 +256,7 @@ internal static class IntelligentMediaSearch
     {
         var t = asset.SourceSettings.Transcript;
         if (t is null && tags is not null && tags.TryGetValue(asset.Id, out var generated) &&
-            generated.Generation == asset.SourceGeneration && generated.Stamp.Matches(asset.FilePath))
+            generated.Generation == asset.SourceGeneration && (generated.Stamp with { SampleHash = null }).Matches(asset.FilePath))
             t = generated.GeneratedTranscript;
         return query.Length > 0 && t is not null && TranscriptEditingService.RecordingCurrent(asset, t) &&
             t.Passages.Any(p => Contains(p.Text + " " + p.Speaker, query));

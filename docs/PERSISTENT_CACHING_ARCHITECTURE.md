@@ -54,7 +54,9 @@ is not a full hash for large media; changes exclusively outside sampled
 windows can still evade detection. Existing analysis entries without
 the new fingerprint are safe misses and will be regenerated; timeline
 keys now include the fingerprint. External changes to already resident
-timeline entries still require media refresh/relink. Concurrent identical
+timeline entries still require media refresh/relink; synchronous media-bin
+filters use metadata-only checks against their last fingerprinted search
+snapshot to avoid reading source payloads on the UI thread. Concurrent identical
 timeline requests share one in-process decode; waiter cancellation is
 independent, and the last departing waiter cancels the worker.
 Bump the timeline schema/suffix when decoding or serialization semantics change.

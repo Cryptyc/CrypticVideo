@@ -85,16 +85,21 @@ internal sealed class MediaSearchIndexStore
             var fi = new FileInfo(path);
             if (!fi.Exists || fi.Length > MaxBytes) return null;
             long size = fi.Length, ticks = fi.LastWriteTimeUtc.Ticks;
+            Header? residentHeader = null;
             lock (_gate)
             {
                 if (_resident.TryGetValue(path, out var r) && r.Size == size && r.Ticks == ticks &&
                     HeaderValid(r.Header, asset, kind, stamp))
                 {
                     _resident[path] = r with { Access = ++_access };
-                    hit = true;
-                    _budget.Hit(path);
-                    return r.Header;
+                    residentHeader = r.Header;
                 }
+            }
+            if (residentHeader is not null)
+            {
+                hit = true;
+                _budget.Hit(path);
+                return residentHeader;
             }
             using var stream = Open(path);
             if (stream.Length > MaxBytes) return null;

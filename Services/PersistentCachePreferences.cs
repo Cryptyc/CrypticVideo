@@ -36,7 +36,8 @@ internal static class PersistentCachePreferences
                 return settings;
             }
         }
-        catch (Exception ex) when (PersistentCacheBudget.Recoverable(ex) || ex is JsonException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
+            or NotSupportedException or System.Security.SecurityException or JsonException) { }
         return new();
     }
     internal static void Save(PersistentCacheSettings settings) => Save(FilePath, settings);

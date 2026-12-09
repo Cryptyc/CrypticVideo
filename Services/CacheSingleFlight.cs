@@ -48,27 +48,32 @@ internal sealed class CacheSingleFlight<T>
 
     private async Task ExecuteAsync(string key, Flight flight, Func<CancellationToken, Task<T>> worker)
     {
-        try { flight.Completion.TrySetResult(await worker(flight.Stop.Token).ConfigureAwait(false)); }
-        catch (OperationCanceledException) when (flight.Stop.IsCancellationRequested)
-        { flight.Completion.TrySetCanceled(flight.Stop.Token); }
-        catch (Exception ex)
+        T result = default!;
+        Exception? error = null;
+        try { result = await worker(flight.Stop.Token).ConfigureAwait(false); }
+        catch (Exception ex) { error = ex; }
+
+        Task? cancellation;
+        lock (_gate)
         {
-            flight.Completion.TrySetException(ex);
+            flight.Done = true;
+            if (_flights.TryGetValue(key, out var current) && ReferenceEquals(current, flight))
+                _flights.Remove(key);
+            cancellation = flight.CancelTask;
+        }
+        // Retire dictionary ownership BEFORE releasing waiters. A new caller
+        // after completion must read the persistent product, not a stale flight.
+        if (error is null) flight.Completion.TrySetResult(result);
+        else if (error is OperationCanceledException && flight.Stop.IsCancellationRequested)
+            flight.Completion.TrySetCanceled(flight.Stop.Token);
+        else
+        {
+            flight.Completion.TrySetException(error);
             _ = flight.Completion.Task.Exception;
         }
-        finally
-        {
-            Task? cancellation;
-            lock (_gate)
-            {
-                flight.Done = true;
-                if (_flights.TryGetValue(key, out var current) && ReferenceEquals(current, flight))
-                    _flights.Remove(key);
-                cancellation = flight.CancelTask;
-            }
-            try { if (cancellation is not null) await cancellation.ConfigureAwait(false); }
-            catch (Exception ex) { DiagnosticsLog.LogIgnored("Cache flight cancellation", ex); }
-            finally { flight.Stop.Dispose(); }
-        }
+
+        try { if (cancellation is not null) await cancellation.ConfigureAwait(false); }
+        catch (Exception ex) { DiagnosticsLog.LogIgnored("Cache flight cancellation", ex); }
+        finally { flight.Stop.Dispose(); }
     }
 }
