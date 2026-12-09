@@ -49,7 +49,7 @@ internal static class StackEffectAutomation
         {
             var previous = keys[i - 1];
             var next = keys[i];
-            if (time > next.Time) continue;
+            if (time >= next.Time) continue;
             if (next.Time <= previous.Time) return next.Amount;
             var value = ClipKeyframeMath.Ease(
                 (time - previous.Time) / (next.Time - previous.Time),
