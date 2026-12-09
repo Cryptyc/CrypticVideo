@@ -140,6 +140,16 @@ internal static class TimelineRenderService
             new HashSet<string>(StringComparer.Ordinal), requirePreparedStabilization));
     }
 
+    // Preserve the source sampling phase when the source and sequence
+    // clocks differ. A one-frame input seek otherwise resets fps conversion
+    // at the first decoded source frame, unlike the full export graph.
+    // Reuse the bounded lead/tail clock already used by temporal effects.
+    internal static bool RequiresStableSourceClock(MediaAsset? asset, SequenceFrameRate rate,
+        bool audio, bool still, bool adjustment, bool remapped) =>
+        !audio && !still && !adjustment && !remapped && asset is { HasVideo: true } &&
+        double.IsFinite(asset.FramesPerSecond) && asset.FramesPerSecond > 0 &&
+        Math.Abs(asset.FramesPerSecond - rate.Value) > .001;
+
     private static RenderSequence CaptureSequence(EditorProject project,
         EditorSequence sequence, HashSet<string> visiting,
         bool requirePreparedStabilization)
@@ -291,6 +301,8 @@ internal static class TimelineRenderService
                     SourceAudioMapping: asset?.SourceSettings.AudioMapping ?? SourceAudioMapping.Original,
                     SourceEffects: RenderSnapshotReuse.DetachStack(asset?.SourceSettings.Effects),
                     ClipId: clip.Id, SourceGeneration: asset?.SourceGeneration ?? "",
+                    StableVideoClock: RequiresStableSourceClock(asset, sequence.Settings.FrameRate,
+                        clip.IsAudio, still, clip.IsAdjustmentLayer, clip.TimeRemap.Enabled),
                      MaskSourceAspect: nested?.Settings.AspectRatio??MaskGeometry.SourceAspect(asset,sequence.Settings.AspectRatio),
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(

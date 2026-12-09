@@ -195,12 +195,34 @@ internal static class RenderingFidelityService
                 "Unexpected production SDR export format; parity cannot " +
                 "safely bypass the output colour conversion.");
         var selection = string.Join("+", frames.Select(frame =>
-            $"eq(n\\,{frame})"));
+            "eq(n\\," + frame.ToString(System.Globalization.CultureInfo.InvariantCulture) + ")"));
         var conversion = deliveryFormat ? "format=yuv420p" : "format=bgra";
         return graph[..^output.Length] + conversion +
             "[cv_fidelity_full];[cv_fidelity_full]select='" + selection +
-            "',setpts=N/(" + sequence.FrameRate.Ffmpeg +
-            "*TB),format=bgra[vout]";
+            "',format=bgra[vout]";
+    }
+
+    // Export input assembly must not open preview proxies or use a
+    // preview-specific input span. Preserve selected frame timestamps and
+    // disable FFmpeg's CFR duplication of gaps between sparse samples.
+    internal static ProcessStartInfo FullReferenceProcessInfo(RenderSequence sequence,
+        string script, int samples, string executable)
+    {
+        if (samples is < 1 or > MaximumSamples)
+            throw new ArgumentOutOfRangeException(nameof(samples));
+        var info = new ProcessStartInfo
+        {
+            FileName = executable, UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-filter_complex_threads", "2" }) info.ArgumentList.Add(arg);
+        TimelineRenderService.AppendExportInputs(info, sequence);
+        foreach (var arg in new[] { "-/filter_complex", script, "-map", "[vout]",
+            "-an", "-fps_mode", "passthrough", "-pix_fmt", "bgra",
+            "-threads:v", "1", "-frames:v", samples.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "-f", "rawvideo", "pipe:1" }) info.ArgumentList.Add(arg);
+        return info;
     }
 
     internal static async Task<IReadOnlyDictionary<long, byte[]>>
@@ -218,14 +240,14 @@ internal static class RenderingFidelityService
             await File.WriteAllTextAsync(script,
                 BuildFullReferenceGraph(sequence, frames, deliveryFormat),
                 cancellation);
-            // Selected frames are re-timestamped into a consecutive stream,
-            // so StartProcess may request exactly the sample count. This
-            // traverses the full production graph once per comparison mode.
-            child = await ChildProcess.StartScheduledTrackedAsync(
-                () => FfmpegTimelinePreviewPlayer.StartProcess(sequence, script,
-                    video: true, hardware: false, maxFrames: frames.Count),
+            // Preserve the source timebase; passthrough prevents sparse
+            // selections from being duplicated to fill their timestamp gaps.
+            // Stop once the last requested sample is emitted.
+            child = await ChildProcess.StartScheduledAsync(
+                FullReferenceProcessInfo(sequence, script, frames.Count,
+                    FfmpegMediaService.FindTool("ffmpeg")),
                 "Fidelity export reference", cancellation, GlobalResourceManager.Priority.Normal,
-                cpu: 2, disk: 2, drainErrors: false);
+                cpu: 2, disk: 2, drainErrors: false, executionLimit: TimeSpan.FromMinutes(3));
             process = child.Process;
             cancellation = child.ExecutionToken;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
@@ -383,7 +405,9 @@ internal static class RenderingFidelityService
     {
         if (samples is < 1 or > MaximumSamples)
             throw new ArgumentOutOfRangeException(nameof(samples));
-        var frames = frameIndices?.ToArray() ?? SelectFrames(snapshot, at, samples);
+        IReadOnlyList<long> frames = frameIndices?.ToArray() ?? SelectFrames(snapshot, at, samples);
+        if (TimelineNestedGraph.LeafInputs(snapshot).Any(c => !c.IsAudio && c.PreviewVideoPath is not null))
+            throw new ArgumentException("Fidelity audit requires an original-media snapshot.", nameof(snapshot));
         if (frames.Count != samples && frameIndices is not null)
             throw new ArgumentException("Explicit fidelity samples must match the requested count.", nameof(frameIndices));
         if (frames.Count == 0)

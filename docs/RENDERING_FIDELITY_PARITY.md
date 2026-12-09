@@ -11,7 +11,9 @@ rendering paths at identical rational timeline frame indices:
    indices. Replace *only the terminal YUV420p conversion* with BGRA8, so
    shader/effect parity is measured **before export colour-format loss**.
    The source inputs, clip positions, nested sequences, effects, transitions
-   and original timebase remain those of the full export graph.
+   and original timebase remain those of the full export graph. The reference
+   uses the actual exporter input builder, preserves sparse timestamps with
+   passthrough output and never opens a preview proxy.
 2. **Software preview.** Render the same original-media snapshot through the
    existing `TimelinePreviewGraph.Slice` and FFmpeg preview graph. This
    **intentionally includes** preview-specific rebasing and fade handling,

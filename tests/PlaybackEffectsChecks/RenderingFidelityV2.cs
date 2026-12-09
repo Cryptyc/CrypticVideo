@@ -373,7 +373,23 @@ internal static class RenderingFidelityV2
         deadline.CancelAfter(TimeSpan.FromSeconds(45));
         return await FfmpegTimelinePreviewPlayer.DecodeStillAsync(sequence,
             SequenceTimecode.SecondsAt(frame, sequence.FrameRate), PreviewDecodeMode.Software,
-            deadline.Token) ?? throw new InvalidOperationException("Missing preview frame " + frame);
+            deadline.Token, resolution: PreviewResolutionMode.Full) ??
+            throw new InvalidOperationException("Missing preview frame " + frame);
+    }
+
+    // All generated fixtures contain a moving, nonuniform test pattern.
+    // Do not let three identically black/flat renderers certify one another.
+    internal static bool HasFixtureContent(ReadOnlySpan<byte> pixels)
+    {
+        if (pixels.Length != RenderingFidelityService.FrameBytes) return false;
+        int low = 255, high = 0;
+        for (int i = 0; i < pixels.Length; i += 4)
+        {
+            int luma = (pixels[i] + 2 * pixels[i + 1] + pixels[i + 2]) / 4;
+            low = Math.Min(low, luma);
+            high = Math.Max(high, luma);
+        }
+        return high - low >= 16;
     }
 
     private static async Task<bool> RunSceneAsync(Scene scene, string folder, bool requireNative,
@@ -407,6 +423,10 @@ internal static class RenderingFidelityV2
             var graphExact = RenderingFidelityService.BuildFullReferenceGraph(snapshot, scene.Frames, false) ==
                 RenderingFidelityService.BuildFullReferenceGraph(reloaded, scene.Frames, false);
             report["ReloadGraphExact"] = graphExact;
+            var reloadSourceHash = await RenderingFidelitySourceIdentity.FingerprintAsync(reloaded, true, token);
+            report["ReloadMediaFingerprint"] = reloadSourceHash;
+            var reloadInputsExact = sourceHash == reloadSourceHash;
+            report["ReloadInputsExact"] = reloadInputsExact;
 
             report["Stage"] = "reference";
             var reference = await RenderingFidelityService.RenderFullReferenceAsync(snapshot, scene.Frames, false, token);
@@ -418,6 +438,9 @@ internal static class RenderingFidelityV2
                 Codec: hdr ? ExportVideoCodec.Hevc : ExportVideoCodec.H264, OutputColour: scene.Output);
             var exported = await TimelineRenderService.RenderAsync(snapshot, settings, null, token);
             report["ExportResult"] = exported;
+            Require(exported.Encoder == settings.Encoder && !exported.UsedGpu &&
+                !exported.UsedGpuCompositing && !exported.UsedNativeGpuCompositing &&
+                !exported.FellBack, "Delivery did not use the requested software encoder/compositor");
             report["Delivery"] = await InspectDeliveryAsync(output, scene, snapshot, token);
             var decoded = await ReadDeliveryAsync(output, scene, snapshot, token);
             var hdrPassed = true;
@@ -430,14 +453,18 @@ internal static class RenderingFidelityV2
             }
 
             report["Stage"] = "pixel comparisons";
-            // Seek in deliberately nonmonotonic order, including an adjacent
-            // frame at a cut and a return to earlier media.
-            for (var i = scene.Frames.Length - 1; i >= 0; i--)
+            // Alternate tail and head rather than simply playing backwards.
+            // Actual stills are uncached and at the fixed full-quality tier.
+            for (var step = 0; step < scene.Frames.Length; step++)
             {
+                int i = step % 2 == 0 ? scene.Frames.Length - 1 - step / 2 : step / 2;
                 var frame = scene.Frames[i];
                 var preview = await PreviewAsync(snapshot, frame, token);
                 var reload = await PreviewAsync(reloaded, frame, token);
                 var gold = reference[frame];
+                Require(HasFixtureContent(gold) && HasFixtureContent(preview) &&
+                    HasFixtureContent(reload) && HasFixtureContent(decoded[i]),
+                    "Missing or flat fixture content at frame " + frame);
                 samples.Add(new Sample(frame, SequenceTimecode.SecondsAt(frame, snapshot.FrameRate),
                     Hash(gold), Hash(preview), Hash(reload), Hash(decoded[i]),
                     RenderingFidelityService.Compare(gold, preview, RenderingFidelityService.Limits.Software),
@@ -454,14 +481,16 @@ internal static class RenderingFidelityV2
                     0, scene.Frames.Length, null, token, frameIndices: scene.Frames);
                 report["NativeAudit"] = audit;
                 report["NativeStatus"] = audit.Status;
-                nativePassed = audit.NativeCompared && audit.NativePassed &&
+                nativePassed = audit.Status == "Passed" && audit.SoftwarePassed &&
+                    audit.NativeCompared && audit.NativePassed && audit.MediaFingerprint == sourceHash &&
+                    audit.RequestedFrames == scene.Frames.Length &&
                     audit.Frames.Select(f => f.Frame).SequenceEqual(scene.Frames);
             }
 
             report["Stage"] = "identity";
             var unchanged = await RenderingFidelitySourceIdentity.InputsUnchangedAsync(snapshot, sourceHash, token);
             report["InputsUnchanged"] = unchanged;
-            var pass = unchanged && graphExact && nativePassed && hdrPassed && samples.Count == scene.Frames.Length &&
+            var pass = unchanged && graphExact && reloadInputsExact && nativePassed && hdrPassed && samples.Count == scene.Frames.Length &&
                 samples.All(s => s.ReloadExact && s.PreviewVsReference.Passed &&
                     s.DeliveryVsReference.Passed && s.PreviewVsDelivery.Passed);
             report["Status"] = pass ? (scene.Native && requireNative ? "PassedNativeAndSoftware" : "PassedSoftware") : "Failed";
@@ -501,6 +530,8 @@ internal static class RenderingFidelityV2
         {
             await using (var ffmpeg = File.OpenRead(FfmpegMediaService.FindTool("ffmpeg")))
                 summary["FfmpegSha256"] = Convert.ToHexString(await SHA256.HashDataAsync(ffmpeg, token));
+            await using (var ffprobe = File.OpenRead(FfmpegMediaService.FindTool("ffprobe")))
+                summary["FfprobeSha256"] = Convert.ToHexString(await SHA256.HashDataAsync(ffprobe, token));
             var scenes = await ScenesAsync(folder, token);
             var results = new Dictionary<string, bool>();
             summary["Scenes"] = results;
