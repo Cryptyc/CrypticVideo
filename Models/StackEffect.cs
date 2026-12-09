@@ -55,7 +55,8 @@ public sealed record StackEffect(
     IReadOnlyList<StackAmountKeyframe>? Parameter2Keys = null,
     StackEndpointRange? AmountEndpoints = null,
     StackEndpointRange? Parameter1Endpoints = null,
-    StackEndpointRange? Parameter2Endpoints = null);
+    StackEndpointRange? Parameter2Endpoints = null,
+    int GrainHashVersion = 0);
 
 /// <summary>Single source for slider limits, initial settings and validation.</summary>
 internal static class StackEffectRules
@@ -219,7 +220,8 @@ internal static class StackEffectRules
         var range = Range(kind);
         return new StackEffect(Guid.NewGuid().ToString("N"), kind, range.Default,
             Grade: kind == StackEffectKind.ColourLook ?
-                grade ?? ColorGrade.FromLook(ColorLook.Cinematic) : null);
+                grade ?? ColorGrade.FromLook(ColorLook.Cinematic) : null,
+            GrainHashVersion: kind is StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain ? 1 : 0);
     }
 
     private static bool ValidBasis(StackEndpointRange? basis,double min,double max) =>
@@ -231,6 +233,8 @@ internal static class StackEffectRules
         if (effect is null || !Enum.IsDefined(effect.Kind) ||
             string.IsNullOrWhiteSpace(effect.Id) || effect.Id.Length > 64 ||
             IsAudio(effect.Kind) != isAudio ||
+            (effect.GrainHashVersion != 0 && (effect.GrainHashVersion != 1 ||
+                effect.Kind is not (StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain))) ||
             !double.IsFinite(effect.Amount) ||
             !ValidParameter(effect.Kind, 1, effect.Parameter1) ||
             !ValidParameter(effect.Kind, 2, effect.Parameter2))

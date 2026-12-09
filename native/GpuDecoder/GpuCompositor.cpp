@@ -501,14 +501,14 @@ float4 PSStack(VSOut i):SV_TARGET {
         if(kind==7)original.rgb=lerp(y.xxx,original.rgb,1+amount*.4);
     }
     if(kind==19 || kind==20) {
-        // Integer hash avoids large-angle sine precision and is stable
-        // across random-access seeks. Not the software sine hash.
-        float cell=max(1.0,effect.z/960.0*MaskControl.z);
-        uint2 xy=(uint2)floor((i.position.xy-.5)/cell);
-        uint h=xy.x*374761393u+xy.y*668265263u+(uint)max(0,effect.w)*2246822519u;
-        h=(h^(h>>13))*1274126177u;
-        h^=h>>16;
-        float noise=2.0*(float)(h&65535u)/65535.0-1.0;
+        // Shared version-1 hash, exact integer arithmetic on both backends.
+        uint cell=max(1u,(uint)floor(effect.z*MaskControl.z/960.0+.5));
+        uint2 xy=(uint2)i.position.xy/cell;
+        uint phase=(uint)max(0,effect.w)%65521u;
+        uint h=(xy.x*257u+xy.y*911u+phase*3571u)%65521u;
+        h=(h*h+12345u)%65521u;
+        h=(h*25173u+13849u)%65521u;
+        float noise=2.0*(float)h/65521.0-1.0;
         original.rgb+=amount*.01*noise;
     }
     if(kind==21) {
@@ -571,8 +571,8 @@ float4 PSStack(VSOut i):SV_TARGET {
                 uint3 count=0;
                 [loop] for(int dy=-r;dy<=r;dy++)
                     [loop] for(int dx=-r;dx<=r;dx++) {
-                        uint3 sample=(uint3)round(saturate(LayerImage.Load(int3(clamp(centre+int2(dx,dy),0,edge),0)).rgb)*255);
-                        count+=uint3(sample.r<=mid.r?1:0,sample.g<=mid.g?1:0,sample.b<=mid.b?1:0);
+                        uint3 codeValue=(uint3)round(saturate(LayerImage.Load(int3(clamp(centre+int2(dx,dy),0,edge),0)).rgb)*255);
+                        count+=uint3(codeValue.r<=mid.r?1:0,codeValue.g<=mid.g?1:0,codeValue.b<=mid.b?1:0);
                     }
                 low=uint3(count.r>target?low.r:mid.r+1,count.g>target?low.g:mid.g+1,count.b>target?low.b:mid.b+1);
                 high=uint3(count.r>target?mid.r:high.r,count.g>target?mid.g:high.g,count.b>target?mid.b:high.b);

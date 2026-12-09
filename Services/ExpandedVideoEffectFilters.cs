@@ -41,9 +41,9 @@ internal static class ExpandedVideoEffectFilters
             StackEffectKind.DirectionalMotionBlur =>
                 Rgb(depth, c => Directional(c, a * pixelScale, P(1))),
             StackEffectKind.Glow => Diffusion(a, P(1) * pixelScale, name, depth, false),
-            StackEffectKind.FilmGrain => Grain(a, Math.Max(1, P(1) * pixelScale), "0", depth),
+            StackEffectKind.FilmGrain => Grain(a, Math.Max(1, P(1) * pixelScale), "0", depth, effect.GrainHashVersion),
             StackEffectKind.AnimatedFilmGrain => Grain(a, Math.Max(1, P(1) * pixelScale),
-                "floor((T+" + Precise(timeOffset) + ")*" + N(P(2)) + "+0.00001)", depth),
+                "floor((T+" + Precise(timeOffset) + ")*" + N(P(2)) + "+0.00001)", depth, effect.GrainHashVersion),
             StackEffectKind.ChromaticAberration => Chromatic(a * pixelScale, P(1), depth),
             StackEffectKind.RadialBlur => Rgb(depth, c => Radial(c, a, P(1), P(2))),
             StackEffectKind.Vignette => Rgb(depth, c =>
@@ -105,7 +105,7 @@ internal static class ExpandedVideoEffectFilters
         })) + ")/5";
     }
 
-    private static string Grain(double strength, double size, string clock, int depth)
+    private static string Grain(double strength, double size, string clock, int depth,int version)
     {
         // Stateless hash of integer grain cells and clip-local grain time;
         // no RNG reset, frame-number dependence, or thread-local state.
@@ -113,6 +113,15 @@ internal static class ExpandedVideoEffectFilters
         var hash = "sin((floor(X/" + scale + ")*12.9898+floor(Y/" + scale +
             ")*78.233+(" + clock + ")*37.719))*43758.5453";
         var noise = "(2*((" + hash + ")-floor(" + hash + "))-1)";
+        if(version==1)
+        {
+            // Integer operations fit both HLSL uint32 and exact FFmpeg
+            // double integer arithmetic. Preserve old projects' sine noise.
+            var cell=Pixels(size);
+            var initial=$"mod(floor(X/{cell})*257+floor(Y/{cell})*911+mod({clock},65521)*3571,65521)";
+            var mixed=$"mod(({initial})*({initial})+12345,65521)";
+            noise=$"(2*mod(({mixed})*25173+13849,65521)/65521-1)";
+        }
         var max = depth == 10 ? 1023 : 255;
         return Rgb(depth, c => "clip(" + c + "(X,Y)+" + N(strength / 100) +
             "*" + N(max) + "*" + noise + ",0," + N(max) + ")", nearest: true);

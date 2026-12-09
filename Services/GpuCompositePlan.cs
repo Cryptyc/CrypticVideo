@@ -201,6 +201,8 @@ internal sealed class GpuCompositePlan
                 throw new NotSupportedException("Invalid native effect parameters.");
             if (stack.Length > StackEffectRules.MaxPerClip || stack.Any(e => !NativeEffect(e.Kind)))
                 throw new NotSupportedException("Native GPU supports up to 32 stack effects.");
+            if(stack.Any(e=>(e.Kind is StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain) && e.GrainHashVersion!=1))
+                throw new NotSupportedException("Legacy sine grain retains its original software appearance.");
             int temporalCount = stack.Count(e => StackEffectRules.IsTemporal(e.Kind));
             if (temporalCount != 0 && (!clockEffects || adjustment || clip.IsStillImage ||
                 temporalCount != 1 || !StackEffectRules.IsTemporal(stack[0].Kind) || ++temporalStages > 1))
@@ -660,7 +662,7 @@ internal sealed class GpuCompositePlan
                 var descriptor = new GpuOrderedEffect();
                 if (endpointAnimation)
                 {
-                    // Each unmasked animated slot owns two spare polygon vectors.
+                    // Dedicated descriptors keep mask geometry independent.
                     // Store endpoint ranges; current values are the blend coordinates.
                     (float Low,float High,float Current) Axis(int slot)
                     {

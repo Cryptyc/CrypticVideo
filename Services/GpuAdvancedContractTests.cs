@@ -225,6 +225,15 @@ internal static class GpuAdvancedContractTests
             if (extraKinds[i] == StackEffectKind.ColourLook)
                 Require(Math.Abs(candidateFrame.OrderedStack[0].First.X-.25f)<1e-5, "Colour Look grade packing.");
         }
+        var legacyGrain=StackEffectRules.Create(StackEffectKind.FilmGrain) with { GrainHashVersion=0 };
+        Require(StackEffectFilterBuilder.Video(new[]{legacyGrain}).Contains("sin("),"Legacy grain appearance retained.");
+        var newGrain=StackEffectRules.Create(StackEffectKind.FilmGrain);
+        Require(newGrain.GrainHashVersion==1 && StackEffectFilterBuilder.Video(new[]{newGrain}).Contains("65521"),
+            "New grain uses shared integer hash.");
+        bool legacyRejected=false;
+        try { GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with { EffectStack=new[]{legacyGrain} }}),Array.Empty<MediaAsset>()); }
+        catch(NotSupportedException){legacyRejected=true;}
+        Require(legacyRejected,"Legacy grain must not silently change appearance on GPU.");
         var secondary=StackEffectRules.Create(StackEffectKind.Vignette) with {
             Parameter1Keys=new[]{new StackAmountKeyframe(0,.2),new StackAmountKeyframe(4,.8)},
             Parameter2Keys=new[]{new StackAmountKeyframe(0,.3),new StackAmountKeyframe(4,.7)} };

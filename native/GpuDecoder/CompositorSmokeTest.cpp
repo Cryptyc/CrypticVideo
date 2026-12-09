@@ -223,15 +223,15 @@ static bool TestDecoderPool(const wchar_t* path) {
 }
 
 int wmain(int argc, wchar_t** argv) {
-    if(argc<2 || argc>3) {
-        std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4]\n",stderr);
+    if(argc<2 || argc>4) {
+        std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4] [optional-exact-30fps-fixture.mp4]\n",stderr);
         return 2;
     }
     if(cv_composite_abi()!=19) {
         std::fputs("Phase 7 fidelity capture compositor ABI mismatch.\n",stderr);
         return 3;
     }
-    const wchar_t* paths[]={argv[1],argc==3?argv[2]:argv[1]};
+    const wchar_t* paths[]={argv[1],argc>=3?argv[2]:argv[1]};
     void* compositor=nullptr;
     if(cv_composite_open(paths,2,960,540,&compositor)!=0) {
         std::fwprintf(stderr,L"Cannot create GPU HLSL compositor: %ls\n",
@@ -377,6 +377,34 @@ int wmain(int argc, wchar_t** argv) {
     }
     cv_composite_close(compositor);
 
+    if(result==0 && argc==4) {
+        const wchar_t* exactPaths[]={argv[3]};
+        void* exact=nullptr;
+        if(cv_composite_open(exactPaths,1,960,540,&exact)!=0)result=51;
+        else {
+            LayerConstants p{};
+            p.transform={0,0,1,0};p.colour={1,0,1,1};p.colour2={1,0,0,0};
+            p.transition={0,1,1,0};p.advancedColour.w=1;p.additional.w=1;
+            p.ordered[0].value={28,.8f,1.f/30.f,0};
+            const auto capture=[&](int frame,std::vector<unsigned char>& pixels) {
+                double time=frame/30.0;
+                p.ordered[0].value.w=static_cast<float>(std::min(frame,4));
+                int active=0;
+                return cv_composite_render(exact,&time,&p,0,&active)==0 && active==1 &&
+                    cv_composite_capture(exact,0,pixels.data(),static_cast<int>(pixels.size()))==0;
+            };
+            std::vector<unsigned char> warm(960u*540u*4u),cold(warm.size()),temporary(warm.size());
+            bool pass=true;
+            for(int frame=0;frame<=12 && pass;frame++)pass=capture(frame,warm);
+            uint64_t evictions=0;
+            pass=pass && cv_composite_trim_paused(exact,&evictions)==0 && capture(12,cold) && warm==cold &&
+                capture(5,temporary) && capture(12,cold) && warm==cold;
+            cv_composite_close(exact);
+            if(!pass){std::fputs("Temporal GPU cache/cold/random seek parity failed.\n",stderr);result=51;}
+            else std::puts("Temporal GPU exact cache, trim and backward seek parity PASSED.");
+        }
+    }
+
     if(result==0) {
         // Independently construct a known image. Check exact corners in BGRA
         // order after GPU readback, twice on the same output slot. Invalid
@@ -503,10 +531,10 @@ int wmain(int argc, wchar_t** argv) {
                     if(result==0) {
                         LayerConstants p=neutral;
                         p.advancedColour.w=1;
-                        p.ordered[0]={{10,.7f,.5f,.5f},{.7f,.7f,.2f,.8f},{.5f,.5f,0,0},{1,0,0,0}};
+                        p.ordered[31]={{10,.7f,.5f,.5f},{.7f,.7f,.2f,.8f},{.5f,.5f,0,0},{1,0,0,0}};
                         std::vector<unsigned char> lo(bgra.size()),hi(bgra.size()),mid(bgra.size());
                         const auto capture=[&](float centre,std::vector<unsigned char>& pixels) {
-                            p.ordered[0].value.z=centre;
+                            p.ordered[31].value.z=centre;
                             int active=0;
                             return cv_composite_render(known,sourceTime,&p,0,&active)==0 &&
                                 active==1 && cv_composite_capture(known,0,pixels.data(),
