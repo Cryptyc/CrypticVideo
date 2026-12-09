@@ -17,22 +17,70 @@ internal static class MediaLibraryService
 {
     public static IReadOnlyList<MediaAsset> Filter(EditorProject project,
         IEnumerable<MediaAsset> candidates, string query,
-        IReadOnlySet<string>? duplicateIds = null)
+        IReadOnlySet<string>? duplicateIds = null,
+        IReadOnlyDictionary<string, IntelligentMediaSearch.TagSummary>? generatedTags = null)
     {
-        var terms = Regex.Matches(query ?? "", "\"[^\"]*\"|\\S+")
-            .Select(hit => hit.Value.Trim().Trim('"'))
+        return FilterSnapshot(candidates, Terms(query), UsedMedia(project), duplicateIds, generatedTags);
+    }
+
+    internal static string[] Terms(string query) =>
+Regex.Matches(query ?? "", "(?:[^\\s\"]+:\"[^\"]*\"|\"[^\"]*\"|\\S+)")
+            .Select(hit => hit.Value.Trim().Replace("\"", ""))
             .Where(term => term.Length > 0).Take(32).ToArray();
-        var used = project.Sequences
+
+    internal static IReadOnlySet<string> UsedMedia(EditorProject project) =>
+        project.Sequences
             .SelectMany(sequence => sequence.Clips)
             .Where(clip => !string.IsNullOrEmpty(clip.MediaId))
             .Select(clip => clip.MediaId)
             .ToHashSet(StringComparer.Ordinal);
-        return candidates.Where(asset => terms.All(term =>
-            Matches(asset, term, used, duplicateIds))).ToArray();
+
+    internal static IReadOnlyList<MediaAsset> FilterSnapshot(IEnumerable<MediaAsset> candidates,
+        string[] terms, IReadOnlySet<string> used, IReadOnlySet<string>? duplicates,
+        IReadOnlyDictionary<string, IntelligentMediaSearch.TagSummary>? generatedTags = null) =>
+        candidates.Where(asset => terms.All(term => Matches(asset, term, used, duplicates, generatedTags))).ToArray();
+
+    // Capture mutable metadata on the dispatcher. Source settings are immutable
+    // records replaced by source transactions; no project collections reach workers.
+    internal static MediaAsset Snapshot(MediaAsset a) => new()
+    {
+        Id = a.Id, FilePath = a.FilePath, OriginalFilePath = a.OriginalFilePath,
+        ConformedFilePath = a.ConformedFilePath, DurationSeconds = a.DurationSeconds,
+        HasVideo = a.HasVideo, HasAudio = a.HasAudio, Width = a.Width, Height = a.Height,
+        FramesPerSecond = a.FramesPerSecond, NominalFramesPerSecond = a.NominalFramesPerSecond,
+        VideoCodec = a.VideoCodec, AudioCodec = a.AudioCodec, PixelFormat = a.PixelFormat,
+        AudioSampleRate = a.AudioSampleRate, AudioChannelLayout = a.AudioChannelLayout,
+        RotationDegrees = a.RotationDegrees, SourceTimecode = a.SourceTimecode,
+        SourceSettings = a.SourceSettings, SourceGeneration = a.SourceGeneration, Camera = a.Camera,
+        ColourInfo = a.ColourInfo, BinId = a.BinId, Tags = a.Tags, Rating = a.Rating, Notes = a.Notes,
+        ContentSha256 = a.ContentSha256, FingerprintSize = a.FingerprintSize, FingerprintWriteTicks = a.FingerprintWriteTicks
+    };
+
+    internal static async Task<string[]> FilterAsync(MediaAsset[] candidates, MediaAsset[] all,
+        string[] terms, IReadOnlySet<string> used, CancellationToken token)
+    {
+        using var lease = await GlobalResourceManager.Shared.AcquireAsync(GlobalResourceManager.Priority.Normal,
+            1, 1, token, "Filter media library").ConfigureAwait(false);
+        token = lease.Token;
+        var duplicates = terms.Any(t => t.Equals("duplicate", StringComparison.OrdinalIgnoreCase) ||
+            t.Equals("duplicates", StringComparison.OrdinalIgnoreCase)) ? DuplicateIds(all) : null;
+        bool dialogue = terms.Any(t => t.StartsWith("dialogue:", StringComparison.OrdinalIgnoreCase));
+        bool tags = terms.Any(t => new[] { "visual:", "audio:", "scene:" }.Any(p => t.StartsWith(p, StringComparison.OrdinalIgnoreCase)));
+        var found = new List<MediaAsset>();
+        foreach (var asset in candidates)
+        {
+            token.ThrowIfCancellationRequested();
+            IReadOnlyDictionary<string, IntelligentMediaSearch.TagSummary>? summary = null;
+            if ((tags || dialogue) && await IntelligentMediaSearch.ReadTagsAsync(asset, dialogue, token).ConfigureAwait(false) is { } item)
+                summary = new Dictionary<string, IntelligentMediaSearch.TagSummary> { [asset.Id] = item };
+            if (terms.All(term => Matches(asset, term, used, duplicates, summary))) found.Add(asset);
+        }
+        return found.OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase).Select(a => a.Id).ToArray();
     }
 
     private static bool Matches(MediaAsset asset, string token,
-        IReadOnlySet<string> used, IReadOnlySet<string>? duplicates)
+        IReadOnlySet<string> used, IReadOnlySet<string>? duplicates,
+        IReadOnlyDictionary<string, IntelligentMediaSearch.TagSummary>? generatedTags)
     {
         bool Has(string text, string search) =>
             text.Contains(search, StringComparison.OrdinalIgnoreCase);
@@ -54,6 +102,11 @@ internal static class MediaLibraryService
         if (token.StartsWith("bitdepth>=", StringComparison.OrdinalIgnoreCase) &&
             int.TryParse(token[10..], out var bitDepth))
             return asset.ColourInfo.BitDepth >= bitDepth;
+        foreach (var kind in new[] { "visual", "audio", "scene" })
+            if (token.StartsWith(kind + ":", StringComparison.OrdinalIgnoreCase))
+                return IntelligentMediaSearch.TagMatches(asset, kind, token[(kind.Length + 1)..], generatedTags);
+        if (token.StartsWith("dialogue:", StringComparison.OrdinalIgnoreCase))
+            return IntelligentMediaSearch.DialogueMatches(asset, token[9..], generatedTags);
         if (token.StartsWith("tag:", StringComparison.OrdinalIgnoreCase))
             return asset.Tags.Split(',').Any(tag =>
                 Has(tag.Trim(), token[4..]));

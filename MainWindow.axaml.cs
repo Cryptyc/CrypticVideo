@@ -422,6 +422,8 @@ public partial class MainWindow : Window
         Timeline.Refresh();
         _proxies.Queue(_project.Media);
         MarkDirty();
+        if (!_replayingEdit && e.Action == NotifyCollectionChangedAction.Add && e.NewItems is not null)
+            QueueAutomaticMediaSearch(e.NewItems.OfType<MediaAsset>());
     }
 
     private void MarkDocumentDirty()
@@ -630,6 +632,7 @@ public partial class MainWindow : Window
     // rather than acquiring a fresh project token at process launch.
     private void CancelProjectResourceJobs()
     {
+        CancelIntelligentMediaJobs();
         _matchFrameCancel?.Cancel();
         _captionTranscription?.Cancel();
         _professionalTranscriptCancellation?.Cancel();
@@ -895,7 +898,7 @@ public partial class MainWindow : Window
 
     private async void RelinkMedia_Click(object? sender, RoutedEventArgs e)
     {
-        var original = _mediaList?.SelectedItem as MediaAsset;
+        var original = SelectedCurrentMedia();
         if (original is null || !original.IsMissing)
         {
             SetStatus("Select a missing (orange) media item to relink.");
@@ -1516,7 +1519,7 @@ public partial class MainWindow : Window
 
     private void AddSelectedMediaToTimeline()
     {
-        var asset = _mediaList?.SelectedItem as MediaAsset;
+        var asset = SelectedCurrentMedia();
         if (asset is null) { SetStatus("Choose a media file in the bin first."); return; }
         var track = asset.IsStillImage ? 0 :
             asset.HasVideo ? _project.VideoTrackCount - 1 : _project.FirstAudioTrack;
@@ -2007,7 +2010,7 @@ public partial class MainWindow : Window
 
     private void MediaPointerPressed(MediaAsset asset, Control row, PointerPressedEventArgs e)
     {
-        if (!e.GetCurrentPoint(row).Properties.IsLeftButtonPressed) return;
+        if (_mediaFilterPending || !_project.Media.Contains(asset) || !e.GetCurrentPoint(row).Properties.IsLeftButtonPressed) return;
         _mediaDragAsset = asset;
         _mediaDragOrigin = e.GetPosition(row);
         _mediaDragPress = e;
@@ -2015,6 +2018,7 @@ public partial class MainWindow : Window
 
     private async void MediaPointerMoved(MediaAsset asset, Control row, PointerEventArgs e)
     {
+        if (_mediaFilterPending || !_project.Media.Contains(asset)) { ResetMediaDrag(); return; }
         if (_mediaDragAsset != asset || _mediaDragPress is null) return;
         if (!e.GetCurrentPoint(row).Properties.IsLeftButtonPressed)
         {
