@@ -583,7 +583,8 @@ internal static class RenderingFidelityV2
                 report["NativeAudit"] = audit;
                 report["NativeStatus"] = audit.Status;
                 nativePassed = audit.Status == "Passed" && audit.SoftwarePassed &&
-                    audit.NativeCompared && audit.NativePassed && audit.MediaFingerprint == sourceHash &&
+                    audit.NativeCompared && audit.NativePassed && audit.NativeAdapter is not null &&
+                    audit.MediaFingerprint == sourceHash &&
                     audit.RequestedFrames == scene.Frames.Length &&
                     audit.Frames.Select(f => f.Frame).SequenceEqual(scene.Frames);
             }

@@ -27,7 +27,7 @@ if (-not $SoftwareOnly) {
     if (-not $NativeDirectory) { $NativeDirectory = Join-Path $appOut 'gpu-native' }
     $NativeDirectory = (Resolve-Path $NativeDirectory).Path
     if (-not (Test-Path -LiteralPath (Join-Path $NativeDirectory 'CrypticVideo.GpuDecode.dll') -PathType Leaf)) {
-        throw 'Build the native GPU decoder first; no hardware acceptance was performed.'
+        throw 'Build the current native GPU decoder (including adapter diagnostics) first; no hardware acceptance was performed.'
     }
     $nativeOut = Join-Path $repo 'tests\PlaybackEffectsChecks\bin\Debug\net10.0\gpu-native'
     if ($NativeDirectory -ne $nativeOut) {

@@ -73,6 +73,10 @@ internal sealed class NativeGpuCompositor : IDisposable
         _handle == IntPtr.Zero ? FrameMetrics.Unavailable :
             _api.Metrics(_handle);
 
+    internal sealed record AdapterIdentity(string Description, uint VendorId, uint DeviceId, string? DxgiDriverVersion);
+    internal AdapterIdentity? ReadAdapterIdentity() =>
+        _handle == IntPtr.Zero ? null : _api.AdapterIdentityOf(_handle);
+
     internal double? ReadInputWaitMs() =>
         _handle == IntPtr.Zero ? null : _api.InputWaitMs(_handle);
 
@@ -357,6 +361,21 @@ internal sealed class NativeGpuCompositor : IDisposable
         public bool ReadScopes(IntPtr handle, IntPtr output, int capacity) =>
             HasScopes && _scopeRead!(handle, output, capacity) == 0;
         private readonly MetricsDelegate? _metrics;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
+        private delegate int AdapterInfoDelegate(IntPtr handle,
+            [Out] System.Text.StringBuilder name, int capacity, out uint vendor, out uint device, out ulong driver);
+        private readonly AdapterInfoDelegate? _adapterInfo;
+        internal AdapterIdentity? AdapterIdentityOf(IntPtr handle)
+        {
+            if (_adapterInfo is null) return null;
+            var name = new System.Text.StringBuilder(128);
+            if (_adapterInfo(handle,name,name.Capacity,out var vendor,out var device,out var driver) != 0)
+                return null;
+            string? version = driver == 0 ? null : string.Join(".",
+                (driver >> 48) & 65535, (driver >> 32) & 65535,
+                (driver >> 16) & 65535, driver & 65535);
+            return new AdapterIdentity(name.ToString(),vendor,device,version);
+        }
         private readonly MaskStatsDelegate? _maskStats;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int MaskStatsDelegate(IntPtr handle,out MaskCacheStats stats);
@@ -460,6 +479,8 @@ internal sealed class NativeGpuCompositor : IDisposable
             }
             if (NativeLibrary.TryGetExport(dll, "cv_composite_close_unpooled", out var unpooled))
                 _closeUnpooled = Marshal.GetDelegateForFunctionPointer<CloseDelegate>(unpooled);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_adapter_info", out var adapterInfo))
+                _adapterInfo = Marshal.GetDelegateForFunctionPointer<AdapterInfoDelegate>(adapterInfo);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_metrics", out var metrics))
                 _metrics = Marshal.GetDelegateForFunctionPointer<MetricsDelegate>(metrics);
             if(NativeLibrary.TryGetExport(dll,"cv_composite_mask_cache_stats",out var maskStats))

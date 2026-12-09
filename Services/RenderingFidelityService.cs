@@ -57,6 +57,7 @@ internal static class RenderingFidelityService
             "conversion. Not full-resolution, HDR, encoded delivery, monitor " +
             "ICC/display output or complete-timeline certification.";
         public string DeliveryFormatGraphSha256 { get; init; } = "";
+        public NativeGpuCompositor.AdapterIdentity? NativeAdapter { get; init; }
     }
 
     internal static Difference Compare(
@@ -442,6 +443,7 @@ internal static class RenderingFidelityService
         string? gpuError = null;
         var gpuAttempted = false;
         NativeGpuCompositor? native = null;
+        NativeGpuCompositor.AdapterIdentity? nativeAdapter = null;
         GpuCompositePlan? plan = null;
         if (!OperatingSystem.IsWindows() || !NativeGpuDecoder.IsInstalled)
             gpuError = "The optional native D3D11VA/HLSL module is unavailable.";
@@ -451,6 +453,7 @@ internal static class RenderingFidelityService
             {
                 plan = GpuCompositePlan.Build(snapshot, media);
                 native = NativeGpuCompositor.Open(plan, Width, Height);
+                nativeAdapter = native.ReadAdapterIdentity();
             }
             catch (Exception ex) when (
                 ex is NotSupportedException or InvalidOperationException or
@@ -529,7 +532,8 @@ internal static class RenderingFidelityService
             "display-ICC, encoded-delivery or all-frame certification.")
         {
             FfmpegSha256 = ffmpegSha256,
-            DeliveryFormatGraphSha256 = formatGraphSha256
+            DeliveryFormatGraphSha256 = formatGraphSha256,
+            NativeAdapter = nativeAdapter
         };
     }
 
