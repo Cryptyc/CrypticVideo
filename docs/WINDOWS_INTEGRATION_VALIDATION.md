@@ -24,7 +24,7 @@ SDR fidelity matrix, native H.264/HEVC export (no fallback), and the
 Windows audio endpoint smoke. Run on a physical test system; native
 encoding requires an eligible GPU/driver. A failed hardware check is a
 failure, not a pass on fallback. The compositor smoke has a conditional
-decoder-pool reuse branch; inspect its log for skipped subcoverage.
+decoder-pool reuse branch; a skip is recorded as IncompleteCoverage and prevents the automated gate passing.
 An optional trusted ONNX model and source video enable the existing
 subject-isolation inference smoke via -SubjectModel and -SubjectVideo.
 No model download is initiated by the runner itself.
@@ -35,13 +35,20 @@ stdout/stderr logs, stress JSON reports and GPU fidelity JSON. Keep
 reports outside the Git checkout. The existing verified FFmpeg download
 caches are reused. The script checks checkout identity before and after.
 Allow substantial disk space and time, especially for long profiles.
-Ordinary test steps have deadlines; a timeout aborts the run rather than
-assuming process cleanup. Stress workers additionally use their existing
-Windows job containment. Do not treat these as full machine isolation.
-Review any leftover process after interrupted runs.
+Every stage starts suspended in a kill-on-close Windows job, and verifies zero
+remaining job processes. A timeout, leaked descendant or oversized log aborts
+the run; the helper drains its job first. A startup self-test exercises
+argument quoting, descendant cleanup and timeout. Nested stress jobs retain
+their existing checks; stress reports must also match the expected scenario
+receipts, seed, round counts and zero remaining job processes. Build servers
+and shared compilation are disabled to avoid persistent compiler processes.
+Logs are capped by a 64 MiB per-stream watchdog (polling, not a strict byte cap).
+This is process containment, not full machine isolation. Ctrl+C during a
+native call may wait for its bounded deadline; killing the runner closes jobs.
 
 report.json is replaced atomically after each stage. Passed, Failed,
-Blocked, NotRun, TimedOut, and CleanupFailed are distinct. Interrupted
+Blocked, NotRun, TimedOut, CleanupFailed, LeakedProcesses, LogLimitExceeded,
+and IncompleteCoverage are distinct. Interrupted
 reports are incomplete; process exit zero alone is not release acceptance.
 The final status AutomatedChecksPassedManualAcceptanceOutstanding means
 only the attempted automated stages passed. Nonzero exit means a failed

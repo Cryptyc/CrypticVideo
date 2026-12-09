@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <initializer_list>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -13,7 +14,7 @@ using Microsoft::WRL::ComPtr;
 static std::string ReadShader(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     if (!input) throw std::runtime_error("Cannot open shader source file");
-    const std::string text((std::istreambuf_iterator<char>(input)), {});
+    const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
     const std::string begin = "R\"HLSL(";
     const std::string end = ")HLSL\"";
     auto start = text.find(begin);

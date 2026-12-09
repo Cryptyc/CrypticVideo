@@ -1,0 +1,212 @@
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Microsoft.Win32.SafeHandles;
+
+namespace CrypticVideoValidation
+{
+    public static class WindowsStep
+    {
+        public sealed class Result
+        {
+            public string Status = "Failed";
+            public string Detail = "";
+            public long? ExitCode;
+            public uint? Remaining;
+        }
+
+        const uint Suspended = 4, NoWindow = 0x08000000, UseStdHandles = 0x100;
+        const uint KillOnClose = 0x2000, WaitObject = 0, WaitTimeout = 258;
+        const long LogLimit = 64L * 1024 * 1024;
+
+        // Inverse of CommandLineToArgvW/MSVC argument decoding, including
+        // trailing backslashes in quoted paths and embedded quotation marks.
+        static string Quote(string value)
+        {
+            var b = new StringBuilder("\"");
+            int slashes = 0;
+            foreach (char c in value)
+            {
+                if (c == '\\') { slashes++; continue; }
+                b.Append('\\', c == '"' ? slashes * 2 + 1 : slashes);
+                b.Append(c);
+                slashes = 0;
+            }
+            return b.Append('\\', slashes * 2).Append('"').ToString();
+        }
+
+        public static Result Run(string exe, string[] args, string directory, string stdout, string stderr, int seconds)
+        {
+            var result = new Result();
+            SafeFileHandle job = null, output = null, error = null, input = null;
+            IntPtr process = IntPtr.Zero, thread = IntPtr.Zero;
+            bool assigned = false;
+            try
+            {
+                if (seconds < 1) throw new ArgumentOutOfRangeException(nameof(seconds));
+                job = CreateJobObject(IntPtr.Zero, null);
+                if (job.IsInvalid) throw Error("CreateJobObject");
+                var limits = new Extended { Basic = new Basic { Flags = KillOnClose } };
+                if (!SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf<Extended>()))
+                    throw Error("SetInformationJobObject");
+                var security = new Security { Length = (uint)Marshal.SizeOf<Security>(), Inherit = true };
+                output = OpenFile(stdout, 0x40000000, 1, ref security, 1, 0x80, IntPtr.Zero);
+                error = OpenFile(stderr, 0x40000000, 1, ref security, 1, 0x80, IntPtr.Zero);
+                input = OpenFile("NUL", 0x80000000, 3, ref security, 3, 0x80, IntPtr.Zero);
+                if (output.IsInvalid || error.IsInvalid || input.IsInvalid) throw Error("Open standard handles");
+                var si = new Startup { Size = (uint)Marshal.SizeOf<Startup>(), Flags = UseStdHandles,
+                    Input = input.DangerousGetHandle(), Output = output.DangerousGetHandle(), Error = error.DangerousGetHandle() };
+                var command = new StringBuilder(Quote(exe));
+                foreach (string arg in args) command.Append(' ').Append(Quote(arg));
+                if (!CreateProcess(exe, command, IntPtr.Zero, IntPtr.Zero, true, Suspended | NoWindow,
+                    IntPtr.Zero, directory, ref si, out var pi)) throw Error("CreateProcess");
+                process = pi.Process; thread = pi.Thread;
+                // No user code can run or spawn helpers until assignment.
+                if (!AssignProcessToJobObject(job, process)) throw Error("AssignProcessToJobObject");
+                assigned = true;
+                if (ResumeThread(thread) == uint.MaxValue) throw Error("ResumeThread");
+                var timer = Stopwatch.StartNew();
+                while (true)
+                {
+                    uint wait = WaitForSingleObject(process, 100);
+                    if (wait == WaitObject) break;
+                    if (wait != WaitTimeout) throw Error("WaitForSingleObject");
+                    if (new FileInfo(stdout).Length > LogLimit || new FileInfo(stderr).Length > LogLimit)
+                    {
+                        result.Status = "LogLimitExceeded"; result.Detail = "Log exceeded 64 MiB."; break;
+                    }
+                    if (timer.Elapsed.TotalSeconds >= seconds)
+                    {
+                        result.Status = "TimedOut"; result.Detail = "Exceeded stage deadline."; break;
+                    }
+                }
+                if (result.Status != "TimedOut" && result.Status != "LogLimitExceeded")
+                {
+                    if (!GetExitCodeProcess(process, out uint exit)) throw Error("GetExitCodeProcess");
+                    result.ExitCode = exit;
+                    // The kernel may update job accounting just after the root
+                    // signals. Allow short normal descendant shutdown only.
+                    var settle = Stopwatch.StartNew();
+                    while (Active(job) != 0 && settle.ElapsedMilliseconds < 2000) Thread.Sleep(25);
+                    if (Active(job) != 0)
+                    {
+                        result.Status = "LeakedProcesses"; result.Detail = "Root exited with active job descendants.";
+                    }
+                    else if (new FileInfo(stdout).Length > LogLimit || new FileInfo(stderr).Length > LogLimit)
+                    {
+                        result.Status = "LogLimitExceeded"; result.Detail = "Log exceeded 64 MiB.";
+                    }
+                    else
+                    {
+                        result.Status = exit == 0 ? "Passed" : "Failed";
+                        result.Detail = exit == 0 ? "" : "Exit code " + exit;
+                    }
+                }
+            }
+            catch (Exception ex) { result.Status = "Failed"; result.Detail = ex.Message; }
+            finally
+            {
+                try
+                {
+                    // An unassigned suspended child never executed. Terminate
+                    // it explicitly; all assigned processes use job cleanup.
+                    if (process != IntPtr.Zero && !assigned)
+                    {
+                        if (!TerminateProcess(process, 1) || WaitForSingleObject(process, 30000) != WaitObject)
+                            throw Error("Terminate unassigned suspended process");
+                    }
+                    if (job != null && !job.IsInvalid)
+                    {
+                        if (Active(job) != 0 && !TerminateJobObject(job, 1)) throw Error("TerminateJobObject");
+                        var drain = Stopwatch.StartNew();
+                        while (Active(job) != 0 && drain.ElapsedMilliseconds < 30000) Thread.Sleep(25);
+                        result.Remaining = Active(job);
+                        if (result.Remaining != 0) throw new InvalidOperationException("Job did not drain.");
+                    }
+                    if (result.Status == "Passed" && result.Remaining != 0)
+                        throw new InvalidOperationException("Missing verified job cleanup.");
+                }
+                catch (Exception ex)
+                {
+                    result.Status = "CleanupFailed";
+                    result.Detail += " Cleanup: " + ex.Message;
+                }
+                finally
+                {
+                    if (thread != IntPtr.Zero) CloseHandle(thread);
+                    if (process != IntPtr.Zero) CloseHandle(process);
+                    if (job != null) job.Dispose();
+                    if (output != null) output.Dispose();
+                    if (error != null) error.Dispose();
+                    if (input != null) input.Dispose();
+                }
+            }
+            return result;
+        }
+
+        static Win32Exception Error(string action)
+        {
+            int code = Marshal.GetLastWin32Error();
+            return new Win32Exception(code, action + ": " + new Win32Exception(code).Message);
+        }
+        static uint Active(SafeFileHandle job)
+        {
+            if (!QueryInformationJobObject(job, 1, out var info, (uint)Marshal.SizeOf<Accounting>(), IntPtr.Zero))
+                throw Error("QueryInformationJobObject");
+            return info.Active;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Security { public uint Length; public IntPtr Descriptor; [MarshalAs(UnmanagedType.Bool)] public bool Inherit; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Startup
+        {
+            public uint Size;
+            public IntPtr Reserved, Desktop, Title;
+            public uint X, Y, XSize, YSize, XCount, YCount, Fill, Flags;
+            public ushort Show, ReservedSize;
+            public IntPtr Reserved2, Input, Output, Error;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct ProcessInfo { public IntPtr Process, Thread; public uint ProcessId, ThreadId; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Basic
+        {
+            public long PerProcess, PerJob;
+            public uint Flags;
+            public UIntPtr MinWorkingSet, MaxWorkingSet;
+            public uint ActiveLimit;
+            public UIntPtr Affinity;
+            public uint Priority, Scheduling;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Io { public ulong ReadOps, WriteOps, OtherOps, Read, Write, Other; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Extended { public Basic Basic; public Io Io; public UIntPtr ProcessLimit, JobLimit, PeakProcess, PeakJob; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct Accounting { public long TotalUser, TotalKernel, PeriodUser, PeriodKernel; public uint Faults, Total, Active, Terminated; }
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle CreateJobObject(IntPtr attributes, string name);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool SetInformationJobObject(SafeFileHandle job, int type, ref Extended info, uint size);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool QueryInformationJobObject(SafeFileHandle job, int type, out Accounting info, uint size, IntPtr returned);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
+        [DllImport("kernel32.dll", SetLastError = true)]
+        static extern bool TerminateJobObject(SafeFileHandle job, uint code);
+        [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern SafeFileHandle OpenFile(string name, uint access, uint share, ref Security security, uint disposition, uint flags, IntPtr template);
+        [DllImport("kernel32.dll", EntryPoint = "CreateProcessW", CharSet = CharSet.Unicode, SetLastError = true)]
+        static extern bool CreateProcess(string exe, StringBuilder command, IntPtr processAttributes, IntPtr threadAttributes,
+            bool inherit, uint flags, IntPtr environment, string directory, ref Startup startup, out ProcessInfo info);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern uint ResumeThread(IntPtr thread);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern uint WaitForSingleObject(IntPtr handle, uint ms);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetExitCodeProcess(IntPtr process, out uint code);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr process, uint code);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool CloseHandle(IntPtr handle);
+    }
+}
