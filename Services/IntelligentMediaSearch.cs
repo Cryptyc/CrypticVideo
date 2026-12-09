@@ -327,9 +327,9 @@ internal static class IntelligentMediaSearch
                 {
                     var item = header.Items[i];
                     var score = TextScore(item.Text, query);
-                    if (semantic is { } sem && vectors is not null)
+                    if (semantic.HasValue && vectors is not null)
                     {
-                        var similarity = Similarity(vectors[i], sem.Vector);
+                        var similarity = Similarity(vectors[i], semantic.Value.Vector);
                         if (similarity >= .20) score = Math.Max(score, similarity);
                     }
                     Add(new Hit(asset, item.Time, item.Kind, item.Text, score, stamp));

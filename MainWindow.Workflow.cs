@@ -22,7 +22,8 @@ public partial class MainWindow
             _sourceWindow.Activate();
             return;
         }
-        var selected = _mediaList?.SelectedItem as MediaAsset;
+        if (_mediaFilterPending) { SetStatus("Wait for media search results."); return; }
+        var selected = SelectedCurrentMedia();
         _sourceWindow = new SourceRecordWindow(
             () => _project, PlaceFromSource, selected, SourceAnnotationsChanged);
         _sourceWindow.Closed += (_, _) => _sourceWindow = null;

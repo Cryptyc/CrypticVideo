@@ -285,87 +285,100 @@ public partial class MainWindow
         return _mediaDropFrame;
     }
 
+    private bool _mediaFilterPending;
+    private HashSet<string> _pendingMediaSelection = new(StringComparer.Ordinal);
+    private EditorProject? _pendingMediaProject;
+
     private async void RefreshAdvancedMediaBin(string? query = null)
     {
         if (_mediaList is null || _closing) return;
+        var list = _mediaList;
         _generatedTagSearch?.Cancel();
         _generatedTagSearch = null;
-        _mediaList.IsEnabled = true;
         _mediaSearch = query ?? _mediaSearch;
-        var previouslySelected = _mediaList.SelectedItems?
-            .OfType<MediaAsset>().Select(asset => asset.Id)
-            .ToHashSet(StringComparer.Ordinal) ??
-            new HashSet<string>(StringComparer.Ordinal);
+        var project = _project;
+        var selected = _mediaFilterPending && ReferenceEquals(_pendingMediaProject, project)
+            ? _pendingMediaSelection
+            : list.SelectedItems?.OfType<MediaAsset>().Where(project.Media.Contains)
+                .Select(a => a.Id).ToHashSet(StringComparer.Ordinal) ?? new HashSet<string>(StringComparer.Ordinal);
         RefreshMediaViewOptions();
         var view = _mediaViewPicker?.SelectedItem as MediaViewOption;
-        IEnumerable<MediaAsset> media = _project.Media;
+        IEnumerable<MediaAsset> media = project.Media;
         if (view is { Kind: MediaViewKind.Folder })
         {
-            var descendants = MediaOrganization.Descendants(_project.MediaBins,
-                view.Id);
+            var descendants = MediaOrganization.Descendants(project.MediaBins, view.Id);
             media = media.Where(asset => descendants.Contains(asset.BinId));
         }
         else if (view is { Kind: MediaViewKind.Unsorted })
             media = media.Where(asset => asset.BinId.Length == 0);
-        var duplicateQuery = (_mediaSearch + " " + view?.Query)
-            .Contains("duplicate", StringComparison.OrdinalIgnoreCase);
-        var duplicates = duplicateQuery
-            ? MediaLibraryService.DuplicateIds(_project.Media) : null;
-        var filter = string.Join(" ", new[] { view?.Query, _mediaSearch }
-            .Where(s => !string.IsNullOrWhiteSpace(s)));
-        var project = _project;
+        var filter = string.Join(" ", new[] { view?.Query, _mediaSearch }.Where(s => !string.IsNullOrWhiteSpace(s)));
+        var terms = MediaLibraryService.Terms(filter);
         var candidates = media.ToArray();
-        IReadOnlyDictionary<string, IntelligentMediaSearch.TagSummary>? tags = null;
-        if (System.Text.RegularExpressions.Regex.IsMatch(filter, @"\b(visual|audio|scene):",
-                System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+        void Publish(MediaAsset[] found)
         {
-            using var cts = new CancellationTokenSource();
-            _generatedTagSearch = cts;
-            _mediaList.IsEnabled = false;
-            if (_mediaCount is not null) _mediaCount.Text = "Searching…";
-            try
-            {
-                await Task.Delay(120, cts.Token);
-                tags = await Task.Run(() => IntelligentMediaSearch.ReadTagsAsync(candidates, cts.Token), cts.Token);
-                if (cts.IsCancellationRequested || !ReferenceEquals(_generatedTagSearch, cts) ||
-                    !ReferenceEquals(project, _project) || _closing) return;
-            }
-            catch (OperationCanceledException) { return; }
-            catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
-            {
-                if (!ReferenceEquals(_generatedTagSearch, cts) || _closing) return;
-                SetStatus("Generated media tag search failed: " + ex.Message);
-            }
-            finally
-            {
-                if (ReferenceEquals(_generatedTagSearch, cts))
-                {
-                    _generatedTagSearch = null;
-                    if (_mediaList is not null && !_closing) _mediaList.IsEnabled = true;
-                }
-            }
+            _mediaFilterPending = false;
+            _pendingMediaProject = null;
+            _pendingMediaSelection = new(StringComparer.Ordinal);
+            list.SelectedItems?.Clear();
+            list.ItemsSource = found;
+            list.IsEnabled = true;
+            foreach (var item in found.Where(asset => selected.Contains(asset.Id))) list.SelectedItems?.Add(item);
+            if (_mediaCount is not null) _mediaCount.Text = $"{found.Length}/{project.Media.Count}";
+            UpdateMediaDetails();
         }
-        var found = MediaLibraryService.Filter(project, candidates, filter, duplicates, tags)
-            .OrderBy(asset => asset.Name, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-        _mediaList.SelectedItems?.Clear();
-        _mediaList.ItemsSource = found;
-        // A multi-selection is not preserved across replacement ItemsSource
-        // assignments by Avalonia; restore by stable asset IDs.
-        foreach (var item in found.Where(asset => previouslySelected.Contains(asset.Id)))
-            _mediaList.SelectedItems?.Add(item);
-        if (_mediaCount is not null)
-            _mediaCount.Text = $"{found.Length}/{_project.Media.Count}";
+        if (terms.Length == 0)
+        {
+            Publish(candidates.OrderBy(a => a.Name, StringComparer.OrdinalIgnoreCase).ToArray());
+            return;
+        }
+
+        // Clear both items and selections before yielding; commands cannot act
+        // on a previous filter or a previous project's asset while matching.
+        _pendingMediaProject = project;
+        _pendingMediaSelection = selected;
+        _mediaFilterPending = true;
+        list.IsEnabled = false;
+        list.SelectedItems?.Clear();
+        list.ItemsSource = Array.Empty<MediaAsset>();
         UpdateMediaDetails();
+        if (_mediaCount is not null) _mediaCount.Text = "Searching…";
+        using var cts = new CancellationTokenSource();
+        _generatedTagSearch = cts;
+        bool Current() => ReferenceEquals(_generatedTagSearch, cts) && ReferenceEquals(project, _project) &&
+            ReferenceEquals(list, _mediaList) && !_closing;
+        try
+        {
+            var snapshots = candidates.Select(MediaLibraryService.Snapshot).ToArray();
+            var all = terms.Any(t => t.Equals("duplicates", StringComparison.OrdinalIgnoreCase) ||
+                t.Equals("duplicate", StringComparison.OrdinalIgnoreCase))
+                ? project.Media.Select(MediaLibraryService.Snapshot).ToArray() : snapshots;
+            var used = MediaLibraryService.UsedMedia(project);
+            await Task.Delay(120, cts.Token);
+            var ids = await Task.Run(() => MediaLibraryService.FilterAsync(snapshots, all, terms, used, cts.Token), cts.Token);
+            if (!Current() || cts.IsCancellationRequested) return;
+            var byId = candidates.Where(project.Media.Contains).ToDictionary(a => a.Id, StringComparer.Ordinal);
+            Publish(ids.Where(byId.ContainsKey).Select(id => byId[id]).ToArray());
+        }
+        catch (OperationCanceledException) { if (Current()) Publish(Array.Empty<MediaAsset>()); }
+        catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
+        {
+            if (Current()) { Publish(Array.Empty<MediaAsset>()); SetStatus("Media search failed: " + ex.Message); }
+        }
+        finally { if (ReferenceEquals(_generatedTagSearch, cts)) _generatedTagSearch = null; }
     }
 
     private IReadOnlyList<MediaAsset> SelectedMediaAssets()
     {
-        var multiple = _mediaList?.SelectedItems?.OfType<MediaAsset>().ToArray();
+        if (_mediaFilterPending || _closing || _loadingProject) return Array.Empty<MediaAsset>();
+        var multiple = _mediaList?.SelectedItems?.OfType<MediaAsset>().Where(_project.Media.Contains).ToArray();
         return multiple is { Length: > 0 } ? multiple :
-            _mediaList?.SelectedItem is MediaAsset single
+            _mediaList?.SelectedItem is MediaAsset single && _project.Media.Contains(single)
                 ? new[] { single } : Array.Empty<MediaAsset>();
     }
+
+    private MediaAsset? SelectedCurrentMedia() =>
+        !_mediaFilterPending && !_closing && !_loadingProject &&
+        _mediaList?.SelectedItem is MediaAsset asset && _project.Media.Contains(asset) ? asset : null;
 
     private void UpdateMediaDetails()
     {

@@ -13,6 +13,7 @@ public partial class MainWindow
     private readonly SemaphoreSlim _mediaAnalysisGate = new(1, 1);
     private readonly Queue<(EditorProject Project, MediaAsset Asset, MediaSearchSettings Settings)> _mediaAnalysisQueue = new();
     private CancellationTokenSource? _backgroundMediaSearch, _manualMediaSearch, _generatedTagSearch;
+    private (EditorProject Project, MediaAsset Asset, MediaSearchSettings Settings)? _activeAutomaticMedia;
 
     private void CancelIntelligentMediaJobs()
     {
@@ -43,7 +44,7 @@ public partial class MainWindow
 
     private void StartAutomaticMediaSearch()
     {
-        if (_closing || _backgroundMediaSearch is not null || _mediaAnalysisQueue.Count == 0) return;
+        if (_closing || _backgroundMediaSearch is not null || _manualMediaSearch is not null || _mediaAnalysisQueue.Count == 0) return;
         _ = RunAutomaticMediaSearchAsync();
     }
 
@@ -62,7 +63,8 @@ public partial class MainWindow
                 if (!SearchSourceCurrent(project, asset)) continue;
                 try
                 {
-                    await AnalyzeIntelligentAssetAsync(project, asset, settings, false, cts.Token);
+                    _activeAutomaticMedia = (project, asset, settings);
+                    await AnalyzeIntelligentAssetAsync(project, asset, settings, false, cts.Token, background: true);
                 }
                 catch (OperationCanceledException) when (cts.IsCancellationRequested) { throw; }
                 catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
@@ -70,6 +72,7 @@ public partial class MainWindow
                     DiagnosticsLog.Write("Automatic media analysis: " + asset.Name, ex);
                     if (SearchSourceCurrent(project, asset)) SetStatus("Media analysis incomplete: " + asset.Name + " — " + ex.Message);
                 }
+                finally { _activeAutomaticMedia = null; }
                 if (SearchSourceCurrent(project, asset)) RefreshMediaBin();
             }
         }
@@ -82,7 +85,7 @@ public partial class MainWindow
     }
 
     private async Task AnalyzeIntelligentAssetAsync(EditorProject project, MediaAsset asset,
-        MediaSearchSettings settings, bool rebuild, CancellationToken token)
+        MediaSearchSettings settings, bool rebuild, CancellationToken token, bool background = false)
     {
         await _mediaAnalysisGate.WaitAsync(token);
         try
@@ -98,7 +101,7 @@ public partial class MainWindow
                 {
                     await Task.Run(() => IntelligentMediaSearch.AnalyzeAsync(asset, settings.Python,
                         settings.HasModels ? settings.Visual : "", settings.HasModels ? settings.Audio : "",
-                        token, rebuild, settings.Scenes), token);
+                        token, rebuild, settings.Scenes, background), token);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException && !UiErrorGuard.IsFatal(ex))
                 { errors.Add(ex.Message); }
@@ -110,24 +113,9 @@ public partial class MainWindow
             {
                 try
                 {
-                    var stamp = MediaSourceFileStamp.Capture(asset.FilePath);
-                    var clip = new TimelineClip { MediaId = asset.Id, Duration = asset.DurationSeconds, IsAudio = true };
-                    var transcript = await Task.Run(async () =>
-                    {
-                        var cues = await LocalTranscriptionService.TranscribeAsync(clip, asset, settings.Whisper,
-                            settings.WhisperModel, null, token, wordCues: true, background: true);
-                        return TranscriptEditingService.Import(asset, cues, joinWordCues: true, trustSingleWordCues: false);
-                    }, token);
-                    token.ThrowIfCancellationRequested();
-                    // Do not interrupt an active edit gesture just to publish derived speech.
-                    while (SearchSourceCurrent(project, asset) && (_pendingEdit is not null || _replayingEdit))
-                        await Task.Delay(250, token);
-                    if (SearchSourceCurrent(project, asset) && asset.SourceSettings.Transcript is null &&
-                        stamp.Matches(asset.FilePath))
-                        CommitSourceSettings(asset, asset.SourceSettings with
-                        {
-                            Transcript = transcript with { RecordingStamp = new(stamp.Size, stamp.LastWriteTicks) }
-                        }, "Automatic source transcript");
+                    var snapshot = MediaLibraryService.Snapshot(asset);
+                    await Task.Run(() => IntelligentMediaSearch.AnalyzeSpeechAsync(snapshot, settings,
+                        rebuild, background, token), token);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException && !UiErrorGuard.IsFatal(ex))
                 { errors.Add(ex.Message); }
@@ -146,7 +134,7 @@ public partial class MainWindow
         var root = new Grid { RowDefinitions = new RowDefinitions("Auto,Auto,Auto,*,Auto,Auto"), Margin = new Thickness(14) };
         var settings = new StackPanel { Spacing = 5 };
         var saved = MediaSearchPreferences.Load();
-        var status = new TextBlock { Text = "Search metadata, source dialogue, scene boundaries and generated tags.",
+        var status = new TextBlock { Text = "Search metadata, source dialogue, scene boundaries and generated tags. Generated speech stays local until explicitly adopted.",
             TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 6) };
         settings.Children.Add(new TextBlock { Text = "Scene detection needs only bundled FFmpeg. Optional local models run offline. " +
             "Install PyTorch, Transformers, Pillow and NumPy in a trusted Python environment; select CLIP or AST AudioSet safetensors folders. " +
@@ -232,7 +220,8 @@ public partial class MainWindow
         Grid.SetRow(status, 4); root.Children.Add(status);
         var select = new Button { Content = "Locate in Media Bin", IsEnabled = false };
         var seek = new Button { Content = "Open source monitor at result", IsEnabled = false };
-        var navigation = new WrapPanel { Orientation = Orientation.Horizontal, Children = { select, seek } };
+        var adopt = new Button { Content = "Adopt generated transcript for editing", IsEnabled = false };
+        var navigation = new WrapPanel { Orientation = Orientation.Horizontal, Children = { select, seek, adopt } };
         Grid.SetRow(navigation, 5); root.Children.Add(navigation);
         window.Content = root;
         CancellationTokenSource? active = null;
@@ -242,6 +231,7 @@ public partial class MainWindow
         void EnableNavigation()
         {
             select.IsEnabled = active is null && results.SelectedItem is IntelligentMediaSearch.Hit;
+            adopt.IsEnabled = active is null && results.SelectedItem is IntelligentMediaSearch.Hit { GeneratedDialogue: true };
             seek.IsEnabled = active is null && results.SelectedItem is IntelligentMediaSearch.Hit h &&
                 !h.Asset.IsMissing && (h.Asset.HasVideo || h.Asset.HasAudio);
         }
@@ -261,7 +251,14 @@ public partial class MainWindow
             if (active is not null || !Current()) return;
             using var cts = new CancellationTokenSource();
             active = _manualMediaSearch = cts;
-            analyze.IsEnabled = analyzeSelected.IsEnabled = search.IsEnabled = select.IsEnabled = seek.IsEnabled = false;
+            // Preempt background work rather than waiting behind a low-priority lease.
+            if (_backgroundMediaSearch is { IsCancellationRequested: false } backgroundJob)
+            {
+                if (_activeAutomaticMedia is { } pending && SearchSourceCurrent(pending.Project, pending.Asset))
+                    _mediaAnalysisQueue.Enqueue(pending);
+                backgroundJob.Cancel();
+            }
+            analyze.IsEnabled = analyzeSelected.IsEnabled = search.IsEnabled = select.IsEnabled = seek.IsEnabled = adopt.IsEnabled = false;
             settings.IsEnabled = false;
             query.IsEnabled = kinds.IsEnabled = semantic.IsEnabled = force.IsEnabled = false;
             cancel.IsEnabled = true;
@@ -272,6 +269,7 @@ public partial class MainWindow
             {
                 active = null;
                 if (ReferenceEquals(_manualMediaSearch, cts)) _manualMediaSearch = null;
+                StartAutomaticMediaSearch();
                 if (Current())
                 {
                     analyze.IsEnabled = search.IsEnabled = true;
@@ -293,7 +291,7 @@ public partial class MainWindow
             {
                 token.ThrowIfCancellationRequested();
                 if (!Current()) return;
-                status.Text = $"Analyzing {completed + failed + 1}/{candidates.Length}: {asset.Name} (low priority)";
+                status.Text = $"Analyzing {completed + failed + 1}/{candidates.Length}: {asset.Name} (manual priority)";
                 try
                 {
                     await AnalyzeIntelligentAssetAsync(project, asset, configuration, rebuild, token);
@@ -306,6 +304,23 @@ public partial class MainWindow
             if (Current()) status.Text = $"Analyzed {completed}/{candidates.Length}; {failed} incomplete." +
                 (failed > 0 ? " Last error: " + lastError : "") + " Search to refresh results.";
         }
+        adopt.Click += async (_, _) => await Run(async token =>
+        {
+            if (results.SelectedItem is not IntelligentMediaSearch.Hit { GeneratedDialogue: true } h ||
+                !SearchSourceCurrent(project, h.Asset) || h.Asset.SourceSettings.Transcript is not null) return;
+            var snapshot = MediaLibraryService.Snapshot(h.Asset);
+            var transcript = await Task.Run(() => IntelligentMediaSearch.GeneratedTranscriptAsync(snapshot, token), token);
+            token.ThrowIfCancellationRequested();
+            if (transcript is null || !Current() || !SearchSourceCurrent(project, h.Asset) ||
+                h.Asset.SourceSettings.Transcript is not null || !IntelligentMediaSearch.HitCurrent(h) ||
+                _pendingEdit is not null)
+            { status.Text = "Source or edit changed. Search again before adopting."; return; }
+            // Explicit user action, not background indexing: normal undo/redo
+            // semantics and project size validation intentionally apply.
+            CommitSourceSettings(h.Asset, h.Asset.SourceSettings with { Transcript = transcript }, "Adopt generated transcript");
+            results.ItemsSource = null;
+            status.Text = "Transcript adopted. Open Professional Transcript to correct or edit it.";
+        });
         analyze.Click += async (_, _) => await Run(t => Analyze(project.Media.ToArray(), t));
         analyzeSelected.Click += async (_, _) => await Run(t => Analyze(selected, t));
         async Task Search(CancellationToken token)
@@ -314,7 +329,8 @@ public partial class MainWindow
             var kind = kinds.SelectedItem as string ?? "all";
             if (q.Length == 0 && kind == "scene") q = "scene";
             if (q.Length == 0) { results.ItemsSource = null; status.Text = "Enter a search phrase."; return; }
-            var assets = project.Media.ToArray();
+            var originals = project.Media.ToDictionary(a => a.Id, StringComparer.Ordinal);
+            var assets = originals.Values.Select(MediaLibraryService.Snapshot).ToArray();
             var configuration = ReadSettings();
             (string Key, float[] Vector)? embedding = null;
             results.ItemsSource = null;
@@ -323,7 +339,9 @@ public partial class MainWindow
                 embedding = await Task.Run(() => IntelligentMediaSearch.EmbedAsync(configuration.Python, configuration.Visual, q, token), token);
             var found = await Task.Run(() => IntelligentMediaSearch.SearchAsync(assets, q, kind, embedding, token), token);
             if (!Current()) return;
-            results.ItemsSource = found.Where(h => project.Media.Contains(h.Asset) && IntelligentMediaSearch.HitCurrent(h)).ToArray();
+            results.ItemsSource = found.Where(h => originals.TryGetValue(h.Asset.Id, out var a) && project.Media.Contains(a) &&
+                ReferenceEquals(a.SourceSettings, h.Asset.SourceSettings))
+                .Select(h => h with { Asset = originals[h.Asset.Id] }).ToArray();
             status.Text = $"{((IntelligentMediaSearch.Hit[])results.ItemsSource).Length} results (maximum 500). Source times and model labels are approximate.";
         }
         search.Click += async (_, _) => await Run(Search);
