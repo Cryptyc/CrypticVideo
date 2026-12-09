@@ -468,7 +468,7 @@ int wmain(int argc, wchar_t** argv) {
                         // admission, on the deterministic quadrant PNG.
                         const Float4 cases[]={
                             {19,12,1,0},{20,12,1,48},{21,.3f,0,0},
-                            {22,4,0,0},{23,63,0,0},{24,1,0,0},
+                            {22,2,0,0},{23,63,0,0},{24,1,0,0},
                             {25,.65f,.5f,.2f},{26,.5f,0,0},{27,1,0,0}
                         };
                         std::vector<unsigned char> clean(bgra.size()), filtered(bgra.size()), repeat(bgra.size());

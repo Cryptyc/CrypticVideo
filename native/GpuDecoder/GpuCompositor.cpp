@@ -410,17 +410,24 @@ float ShadowAlpha(float2 uv,float2 texel) {
     if(any(uv<.5*texel)||any(uv>1-.5*texel))return 0;
     return LayerImage.Sample(LinearSampler,uv).a;
 }
+// Discrete, normalized Gaussian with bilinear pairing of adjacent taps.
+// Sampling actual raster texels avoids the old sparse reference-pixel kernel.
 float4 DiffusionSample(float2 uv,float2 axis,float sigma) {
-    float stepSize=max(1.0,sigma*.5);
-    float4 sum=0;
-    float total=0;
-    [unroll] for(int j=-6;j<=6;j++) {
-        float distance=j*stepSize;
-        float weight=exp(-.5*distance*distance/(sigma*sigma));
-        sum+=LayerImage.Sample(LinearSampler,uv+axis*distance)*weight;
-        total+=weight;
+    if(sigma<.15)return LayerImage.Sample(LinearSampler,uv);
+    int radius=min(384,(int)ceil(3*sigma));
+    float4 sum=LayerImage.Sample(LinearSampler,uv);
+    float total=1;
+    [loop] for(int k=1;k<=radius;k+=2) {
+        float x=(float)k;
+        float w0=exp(-.5*x*x/(sigma*sigma));
+        float w1=k<radius?exp(-.5*(x+1)*(x+1)/(sigma*sigma)):0;
+        float w=w0+w1;
+        float offset=x+w1/max(w,1e-12);
+        sum+=(LayerImage.SampleLevel(LinearSampler,uv+axis*offset,0)+
+              LayerImage.SampleLevel(LinearSampler,uv-axis*offset,0))*w;
+        total+=2*w;
     }
-    return sum/max(total,.000001);
+    return sum/total;
 }
 float4 PSStack(VSOut i):SV_TARGET {
     float2 uv=i.uv;
@@ -442,7 +449,8 @@ float4 PSStack(VSOut i):SV_TARGET {
     }
     if(kind==8 || kind==17 || kind==18 || kind==25) {
         float sigma=kind==25?10.0:(kind==8?max(.001,amount):clamp(effect.z,1.0,32.0));
-        float2 kernelTexel=kind==8?texel:referenceTexel;
+        if(kind!=8)sigma*=MaskControl.z/960.0;
+        float2 kernelTexel=texel;
         if(Operation.w<1.5) {
             float4 horizontal=DiffusionSample(uv,float2(kernelTexel.x,0),sigma);
             if(kind!=8)horizontal.a=original.a;
@@ -512,17 +520,33 @@ float4 PSStack(VSOut i):SV_TARGET {
         return LayerImage.Sample(LinearSampler,pos);
     }
     if(kind==23) {
-        float block=max(1.0,floor(amount*MaskControl.z/960.0+.5));
+        int block=max(1,(int)floor(amount*MaskControl.z/960.0+.5));
         if(block<=1)return original;
-        float2 start=floor((i.position.xy-.5)/block)*block;
-        float2 extent=min(float2(block,block),MaskControl.zw-start);
-        float3 average=0;
-        [unroll] for(int y0=0;y0<4;y0++)
-            [unroll] for(int x0=0;x0<4;x0++) {
-                float2 p=start+extent*(float2(x0,y0)+.5)/4;
-                average+=LayerImage.Sample(LinearSampler,p*texel).rgb;
-            }
-        original.rgb=average/16;
+        int2 p=int2(i.position.xy);
+        int2 size=int2(MaskControl.zw);
+        int2 blocks=(size+block-1)/block;
+        // Compact horizontal means in the first columns, then compact
+        // vertical means in the first rows. Only grid cells do reduction.
+        if(Operation.w<1.5) {
+            if(p.x>=blocks.x)return 0;
+            int x=p.x*block;
+            int width=min(block,size.x-x);
+            float3 sum=0;
+            [loop] for(int k=0;k<width;k++)
+                sum+=LayerImage.Load(int3(x+k,p.y,0)).rgb;
+            return float4(sum/width,1);
+        }
+        if(Operation.w<2.5) {
+            if(any(p>=blocks))return 0;
+            int y=p.y*block;
+            int height=min(block,size.y-y);
+            float3 sum=0;
+            [loop] for(int k=0;k<height;k++)
+                sum+=LayerImage.Load(int3(p.x,y+k,0)).rgb;
+            return float4(sum/height,1);
+        }
+        return float4(LayerImage.Load(int3(p/block,0)).rgb,
+            BaseImage.Load(int3(p,0)).a);
     }
     if(kind==22 || kind==24 || kind==26 || kind==9) {
         float radius=kind==22?max(1.0,floor(amount*MaskControl.z/960.0+.5)):1;
@@ -535,10 +559,29 @@ float4 PSStack(VSOut i):SV_TARGET {
         float3 g=LayerImage.Sample(LinearSampler,uv+float2(-step.x,step.y)).rgb;
         float3 h0=LayerImage.Sample(LinearSampler,uv+float2(0,step.y)).rgb;
         float3 j=LayerImage.Sample(LinearSampler,uv+float2(step.x,step.y)).rgb;
-        if(kind==22) {
+        if(kind==22 && radius>1) {
+            // Exact per-channel order statistic on the quantized raster.
+            // Binary search needs no large dynamically indexed arrays.
+            int r=(int)radius;
+            int target=(2*r+1)*(2*r+1)/2;
+            int2 centre=int2(i.position.xy), edge=int2(MaskControl.zw)-1;
+            uint3 low=0,high=255;
+            [loop] for(int bit=0;bit<8;bit++) {
+                uint3 mid=(low+high)/2;
+                uint3 count=0;
+                [loop] for(int dy=-r;dy<=r;dy++)
+                    [loop] for(int dx=-r;dx<=r;dx++) {
+                        uint3 sample=(uint3)round(saturate(LayerImage.Load(int3(clamp(centre+int2(dx,dy),0,edge),0)).rgb)*255);
+                        count+=uint3(sample.r<=mid.r?1:0,sample.g<=mid.g?1:0,sample.b<=mid.b?1:0);
+                    }
+                low=uint3(count.r>target?low.r:mid.r+1,count.g>target?low.g:mid.g+1,count.b>target?low.b:mid.b+1);
+                high=uint3(count.r>target?mid.r:high.r,count.g>target?mid.g:high.g,count.b>target?mid.b:high.b);
+            }
+            original.rgb=float3(low)/255;
+        }
+        if(kind==22 && radius==1) {
             float3 values[9]={a,b,c,d0,original.rgb,f,g,h0,j};
-            // Component-wise median of nine sparse samples. Larger radii
-            // deliberately remain a bounded approximation to FFmpeg median.
+            // Exact 3x3 component-wise median, using constant-index sorting.
             // Constant indices avoid FXC nested-loop unroll failures on SM4.
             { float3 low=min(values[0],values[1]); values[1]=max(values[0],values[1]); values[0]=low; }
             { float3 low=min(values[0],values[2]); values[2]=max(values[0],values[2]); values[0]=low; }
@@ -587,8 +630,18 @@ float4 PSStack(VSOut i):SV_TARGET {
             float3 mean=(b+d0+f+h0)*.25;
             float3 lo=min(original.rgb,min(min(b,d0),min(f,h0)));
             float3 hi=max(original.rgb,max(max(b,d0),max(f,h0)));
-            float3 gain=kind==9?amount.xxx:amount*saturate(1-(hi-lo));
-            original.rgb+=gain*(original.rgb-mean);
+            if(kind==9)original.rgb+=amount*(original.rgb-mean);
+            else {
+                // Contrast-adaptive negative cross weights, with extrema
+                // from the cross and its diagonal neighbourhood. Normalize
+                // code values before applying the adaptive amplitude.
+                float3 allLo=min(lo,min(min(a,c),min(g,j)));
+                float3 allHi=max(hi,max(max(a,c),max(g,j)));
+                float3 lower=lo+allLo,upper=hi+allHi;
+                float3 amplitude=sqrt(saturate(min(lower,511.0/255.0-upper)/max(upper,1e-8)));
+                float3 w=-amplitude/lerp(16.0,4.01,amount);
+                original.rgb=(original.rgb+4*mean*w)/(1+4*w);
+            }
         }
     }
     if(kind==27) {
@@ -1613,7 +1666,7 @@ class Compositor {
                 (entry.flags.x!=0 && entry.flags.x!=1))
                 throw std::runtime_error("Unsupported ordered GPU effect.");
             if(entry.flags.x==1)required=4;
-            if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25)required=std::max(required,3);
+            if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==23 || effect.x==25)required=std::max(required,3);
         }
         const uint64_t bytes=uint64_t(_width)*_height*4*required;
         if(bytes>128ull*1024*1024)
@@ -1636,8 +1689,23 @@ class Compositor {
         auto renderEffect=[&](ID3D11ShaderResourceView* src,const Float4& effect,
             const Float4& look,const Float4& extra,int slot,ID3D11ShaderResourceView* protectedView) -> ID3D11ShaderResourceView* {
             if(effect.x==0 || (effect.x!=5 && std::abs(effect.y)<.000001f))return src;
+            if(effect.x==22) {
+                const int radius=std::max(1,static_cast<int>(std::floor(effect.y*_width/960.0f+.5f)));
+                const uint64_t samples=uint64_t(_width)*_height*(2*radius+1)*(2*radius+1)*8;
+                if(radius>1 && samples>350000000ull)
+                    throw std::runtime_error("Exact GPU median exceeds bounded sampling workload; use software median.");
+            }
+            if(effect.x==23 && std::floor(effect.y*_width/960.0f+.5f)<=1)return src;
             int next=freeSlot(src,protectedView);
-            if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25) {
+            if(effect.x==23) {
+                DrawStackPass(src,nullptr,_effectScratch[next],effect,1,look,extra);
+                auto* horizontal=_effectScratch[next].view.Get();
+                next=freeSlot(src,horizontal,protectedView);
+                DrawStackPass(horizontal,nullptr,_effectScratch[next],effect,2,look,extra);
+                auto* compact=_effectScratch[next].view.Get();
+                next=freeSlot(src,compact,protectedView);
+                DrawStackPass(compact,src,_effectScratch[next],effect,3,look,extra);
+            } else if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25) {
                 DrawStackPass(src,nullptr,_effectScratch[next],effect,1,look,extra);
                 auto* horizontal=_effectScratch[next].view.Get();
                 next=freeSlot(src,horizontal,protectedView);

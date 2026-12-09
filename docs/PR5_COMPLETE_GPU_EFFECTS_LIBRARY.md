@@ -23,3 +23,6 @@ ABI 19 appends 32 independent effect descriptors to the wire layout (60,640 byte
 
 ## P2 temporal decode reuse
 A four-frame, GPU-resident exact timestamp LRU (up to 128 MiB, optional under projected device budget) caches verified raw source frames, not temporal results. The current frame is published only after its fence, and cache entries are invalidated on source change, pressure, pause and idle eviction. Sequential rendering avoids backwards decoder seeks after warmup; cache misses retain deterministic strict-PTS reconstruction. No measured throughput claim until Windows validation.
+
+## P2 kernel fidelity
+Mosaic uses compact horizontal/vertical reduction over every block pixel, then expands while preserving original alpha (intermediate 8-bit rounding remains). Median uses exact 3x3 sorting and full-window byte-domain order statistics for larger supported radii, with a bounded sampling workload that falls back to FFmpeg for expensive cases. Diffusion uses normalized discrete Gaussian taps at raster resolution with adjacent-tap pairing; adaptive sharpen uses a neighbourhood-extrema contrast-adaptive weight. FFmpeg's recursive Gaussian, YUV/RGB grade conversion, legacy grain and rounding still require measured parity. The contrast-adaptive weight formulation was checked against FFmpeg vf_cas.c.
