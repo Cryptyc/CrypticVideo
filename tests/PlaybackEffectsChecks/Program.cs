@@ -153,6 +153,60 @@ Check("source transcript mapping, precise words, persistence and transactional c
     Expect(gaps.Count == 2 && gaps[0].Start == 0 && gaps[1].End == 3, "silence complement");
 });
 
+Check("nested and speed transcript projection, speaker turns and neural speech gaps", () =>
+{
+    var project = new EditorProject();
+    var media = new MediaAsset { HasAudio = true, DurationSeconds = 30,
+        FilePath = "dialogue.wav", SourceGeneration = "recording" };
+    project.Media.Add(media);
+    var transcript = TranscriptEditingService.ImportJson(media,
+        """{"segments":[{"start":4,"end":8,"text":"one two","speaker":"A","words":[{"word":"one","start":4,"end":5,"speaker":"A"},{"word":"two","start":6,"end":8,"speaker":"B"}]}],"speech_regions":[{"start":4,"end":5},{"start":6,"end":8}]}""");
+    media.SourceSettings = media.SourceSettings with { Transcript = transcript };
+    var child = project.CreateSequence("Child");
+    child.Clips.Add(new TimelineClip { MediaId = media.Id, IsAudio = true, TrackIndex = child.VideoTrackCount,
+        Start = 2, SourceIn = 2, Duration = 6,
+        TimeRemap = new ClipTimeRemap(Enabled: true, Points: new[] { new SpeedRampPoint(0, 2) }) });
+    var parent = project.ActiveSequence;
+    var nest = new TimelineClip { SourceSequenceId = child.Id, IsAudio = true, TrackIndex = parent.VideoTrackCount,
+        Start = 10, SourceIn = 2, Duration = 5 };
+    parent.Clips.Add(nest);
+    var rows = TranscriptEditingService.Rows(project, true);
+    Expect(rows.Length == 2 && rows[1].Speaker == "B", "nested speaker projection");
+    Near(rows[0].Start, 11, "nested constant speed start");
+    Near(rows[1].End, 13, "nested constant speed end");
+    Expect(rows.All(r => r.ClipId == nest.Id && TranscriptEditingService.Current(project, r)), "nested row ownership");
+    var gaps = TranscriptProjection.NonSpeech(project, .1, 0);
+    Expect(gaps.Length == 2, "union protects ASR passage even between VAD regions");
+    Near(gaps[0].Start, 10, "leading speech gap");
+    Near(gaps[0].End, 11, "leading gap end");
+    Near(gaps[1].Start, 13, "trailing gap start");
+    nest.Start = 12;
+    Expect(!TranscriptEditingService.Current(project, rows[0]), "stale nested selection");
+    nest.Start = 10;
+    var selected = Array.Empty<string>();
+    var before = TimelineState.Capture(project, selected);
+    Expect(TimelineEditTransaction.TryApply(project, before, () => selected,
+        () => TranscriptEditingService.Ripple(project, new[] { rows[0] }),
+        out _, out _, out _), "parent transcript ripple failed");
+    Expect(child.Clips.Count == 1 && child.Clips[0].Duration == 6, "nested source was edited");
+    before.Restore(project);
+    var old = media.SourceSettings;
+    media.SourceSettings = old with { Transcript = transcript with { SpeechRegions = null } };
+    var refused = false;
+    try { TranscriptProjection.NonSpeech(project, .1, 0); }
+    catch (InvalidOperationException) { refused = true; }
+    Expect(refused, "unknown speech coverage treated as silence");
+    media.SourceSettings = old;
+    child.Clips[0].TimeRemap = new ClipTimeRemap(Enabled: true, Reverse: true);
+    Expect(TranscriptEditingService.Rows(project, true).Length == 0, "muted reverse speech projected");
+    var fixedTranscript = TranscriptEditingService.RefineWord(media, transcript, 0, 1, 6.1, 7.9, "Edited");
+    Expect(fixedTranscript.Passages[0].Words[1].Speaker == "Edited", "word speaker correction missing");
+    Near(fixedTranscript.Passages[0].Words[1].Start, 6.1, "word refinement");
+    Expect(SourceTranscript.Valid(fixedTranscript, media.DurationSeconds, true), "refined transcript invalid");
+    var silent = TranscriptEditingService.ImportJson(media, """{"segments":[],"speech_regions":[]}""");
+    Expect(silent.SpeechRegions is { Count: 0 }, "valid silent analysis rejected");
+});
+
 Check("advanced mask curves, animated feather and ordered coverage", () =>
 {
     var mask = ClipMask.CreatePolygon("curve");
