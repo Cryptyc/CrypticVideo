@@ -187,6 +187,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             { _scopeTicket=null; _scopePoll.Stop(); return; }
             if (!_pausedQuality || _rendering || _compositor is not { } renderer) return;
             _rendering=true;
+            _renderStarted=Stopwatch.GetTimestamp();
             _worker=PollScopeAsync(renderer,ticket);
         };
         _idleTrim.Tick += (_, _) =>
@@ -606,7 +607,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             { _scopeTicket=null; _scopePoll.Stop(); ScopesReady?.Invoke(sample); }
         }
         catch (Exception ex) { DiagnosticsLog.LogIgnored("GPU scope poll",ex); _scopeTicket=null; }
-        finally { if(ticket.Generation==_generation) _rendering=false; }
+        finally { if(ticket.Generation==_generation) { _rendering=false; _renderStarted=0; } }
     }
 
     private async Task RenderAndPresentAsync(NativeGpuCompositor renderer,

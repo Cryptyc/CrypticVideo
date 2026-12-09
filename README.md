@@ -77,6 +77,8 @@ To compile and run the optional native decoder/compositor smoke tests on a real 
 .\scripts\Build-GpuDecoder.ps1 -TargetDirectory .\bin\Debug\net10.0 -SmokeTest -SmokeVideo "C:\Videos\sample.mp4"
 ```
 
+Experimental native HDR: after rebuilding the optional DLL, choose a PQ or HLG working space with matching original tagged 10-bit video and click **Native HDR monitor**. Enable Windows HDR on the destination monitor. The main viewer stays SDR; supported native HDR timelines display in a separate DXGI HDR10 confidence window with GPU nits scopes. For opt-in Main10 native export set both `CRYPTICVIDEO_EXPERIMENTAL_NATIVE_GPU_EXPORT=1` and `CRYPTICVIDEO_EXPERIMENTAL_NATIVE_HDR_EXPORT=1` before starting the editor. Unsupported or failed validation paths retain FFmpeg. See [PR 17 HDR implementation and limitations](docs/PR17_NATIVE_HDR_GPU_SCOPES.md).
+
 For the implementation details, supported features and limitations, see [GPU rendering Phase 3](docs/GPU_RENDERING_PHASE3.md), [Phase 4](docs/GPU_RENDERING_PHASE4.md) and [Phase 5](docs/GPU_RENDERING_PHASE5.md).
 
 ## Publish (Windows x64)

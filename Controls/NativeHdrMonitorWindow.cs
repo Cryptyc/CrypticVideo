@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
@@ -16,7 +17,7 @@ internal sealed class NativeHdrMonitorWindow : Window
     private sealed class HdrHost : NativeControlHost
     {
         public IntPtr Handle { get; private set; }
-        [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling=true, SetLastError = true)]
         private static extern IntPtr CreateWindowExW(uint exStyle, string className,
             string name, uint style, int x, int y, int w, int h, IntPtr parent,
             IntPtr menu, IntPtr instance, IntPtr parameter);
@@ -38,10 +39,23 @@ internal sealed class NativeHdrMonitorWindow : Window
         }
     }
 
+    // NativeControlHost must receive a real 16:9 HWND layout, not an
+    // Avalonia render transform, because the swapchain scales to the HWND.
+    private sealed class AspectPanel : Panel
+    {
+        protected override Size ArrangeOverride(Size finalSize)
+        {
+            var width=Math.Min(finalSize.Width,finalSize.Height*16/9);
+            var height=width*9/16;
+            foreach(var child in Children)
+                child.Arrange(new Rect((finalSize.Width-width)/2,(finalSize.Height-height)/2,width,height));
+            return finalSize;
+        }
+    }
     private readonly HdrHost _host = new();
     private readonly VideoScopesView _scopes = new() { Mode = ScopeDisplayMode.Waveform, HdrNits = true, MinHeight = 170 };
     private readonly TextBlock _status = new() { Text = "Waiting for HDR display…", TextWrapping = Avalonia.Media.TextWrapping.Wrap };
-    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(100) };
+    private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(16) };
     private readonly GpuCompositePlan _plan;
     private readonly ColourManagementSettings _colour;
     private readonly Func<double?> _time;
@@ -51,6 +65,8 @@ internal sealed class NativeHdrMonitorWindow : Window
     private double _last = double.NaN;
     private double _lastScopeTime=double.NaN;
     private bool _waitingScope;
+    private double _pendingScopeTime=double.NaN;
+    private long _lastScopeRequestAt, _lastDisplayCheckAt;
 
     internal NativeHdrMonitorWindow(GpuCompositePlan plan, ColourManagementSettings colour,
         Func<double?> time)
@@ -59,7 +75,7 @@ internal sealed class NativeHdrMonitorWindow : Window
         Title = "Native HDR10 confidence monitor (experimental)";
         Width = 1000; Height = 850; MinWidth = 520; MinHeight = 420;
         var grid = new Grid { RowDefinitions = new RowDefinitions("*,Auto,200,Auto"), Margin = new Thickness(10) };
-        grid.Children.Add(_host);
+        var aspect=new AspectPanel(); aspect.Children.Add(_host); grid.Children.Add(aspect);
         var picker = new ComboBox
         {
             ItemsSource = new[] { "Luminance waveform (nits)", "PQ RGB histogram", "Rec.2020 vectorscope", "PQ RGB parade" },
@@ -82,12 +98,16 @@ internal sealed class NativeHdrMonitorWindow : Window
             if (next is null) { Close(); return; }
             // Same playhead is still revalidated periodically: moving the
             // window to an SDR monitor must not keep a stale HDR display.
-            if (_last == next.Value && _renderer is not null)
+            var fps=_plan.Graph.Snapshot.FrameRate.Value;
+            var time=Math.Floor(Math.Max(0,next.Value)*fps+1e-6)/fps;
+            if (_last == time && _renderer is not null)
             {
-                _work = CheckDisplayAsync();
+                if (_waitingScope || _lastDisplayCheckAt==0 ||
+                    Stopwatch.GetElapsedTime(_lastDisplayCheckAt)>=TimeSpan.FromMilliseconds(250))
+                    _work = CheckDisplayAsync();
                 return;
             }
-            _work = RenderAsync(next.Value, _host.Handle);
+            _work = RenderAsync(time, _host.Handle);
         };
         Closing += async (_, args) =>
         {
@@ -96,12 +116,9 @@ internal sealed class NativeHdrMonitorWindow : Window
             if (_stopping) return;
             _stopping = true;
             _timer.Stop();
-            await _work;
-            var renderer = _renderer;
-            _renderer = null;
-            if (renderer is not null) await Task.Run(renderer.DisposeUnpooled);
-            _closeAllowed = true;
-            Close();
+            try { await _work; await ReleaseRendererAsync(); }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("HDR monitor teardown",ex); }
+            finally { _closeAllowed = true; Close(); }
         };
     }
 
@@ -112,11 +129,22 @@ internal sealed class NativeHdrMonitorWindow : Window
             var renderer = _renderer;
             if (renderer is not null)
             {
-                var sample=await Task.Run(() => { renderer.ValidateHdrDisplay(); return _waitingScope?renderer.ReadScopes():null; });
-                if (!_stopping && sample is not null) { _scopes.Update(sample); _waitingScope=false; _lastScopeTime=_last; UpdateStatus(); }
+                var poll=_waitingScope;
+                var validate=_lastDisplayCheckAt==0 ||
+                    Stopwatch.GetElapsedTime(_lastDisplayCheckAt)>=TimeSpan.FromMilliseconds(250);
+                if(validate) _lastDisplayCheckAt=Stopwatch.GetTimestamp();
+                var sample=await Task.Run(() => { if(validate) renderer.ValidateHdrDisplay(); return poll?renderer.ReadScopes():null; });
+                if (!_stopping && sample is not null)
+                {
+                    _waitingScope=false;
+                    if(Math.Abs(_last-_pendingScopeTime)<=.25)
+                    { _scopes.Update(sample); _lastScopeTime=_pendingScopeTime; UpdateStatus(); }
+                }
+                if (_waitingScope && Stopwatch.GetElapsedTime(_lastScopeRequestAt)>TimeSpan.FromMilliseconds(500))
+                    _waitingScope=false;
             }
         }
-        catch (Exception ex) { Fail(ex); }
+        catch (Exception ex) { await FailAsync(ex); }
     }
 
     private async Task RenderAsync(double time, IntPtr hwnd)
@@ -142,44 +170,57 @@ internal sealed class NativeHdrMonitorWindow : Window
                 if (_stopping) return;
             }
             var (times, layers) = _plan.Evaluate(time);
-            var pendingTime=_last;
+            var pendingTime=_pendingScopeTime;
             var pollPrevious=_waitingScope;
+            var requestScopes=_lastScopeRequestAt==0 || Math.Abs(time-_last)>.25 ||
+                Stopwatch.GetElapsedTime(_lastScopeRequestAt)>=TimeSpan.FromMilliseconds(100);
+            if(requestScopes) _lastScopeRequestAt=Stopwatch.GetTimestamp();
             var result = await Task.Run(() =>
             {
                 var prior=pollPrevious?renderer.ReadScopes():null;
-                renderer.RequestScopes(true);
+                renderer.RequestScopes(requestScopes);
                 if (renderer.Render(times, layers, 0, out _) == NativeGpuCompositor.FrameStatus.Busy)
                     return (Presented: false, Sample: (ColorScopeSample?)null, Prior:prior);
                 if(!renderer.PresentHdr(0)) return (Presented:false,Sample:(ColorScopeSample?)null,Prior:prior);
-                return (Presented: true, Sample: renderer.ReadScopes(),Prior:prior);
+                return (Presented: true, Sample: requestScopes?renderer.ReadScopes():null,Prior:prior);
             });
             if (_stopping) return;
-            _waitingScope=false;
+            if(requestScopes || result.Prior is not null) _waitingScope=false;
             if (result.Presented)
             {
                 _last = time;
                 if (result.Sample is { } sample) { _scopes.Update(sample); _lastScopeTime=time; }
                 else
                 {
-                    _waitingScope=true;
+                    if(requestScopes) { _waitingScope=true; _pendingScopeTime=time; }
                     if (result.Prior is { } prior && Math.Abs(time-pendingTime)<=.25)
                     { _scopes.Update(prior); _lastScopeTime=pendingTime; }
-                    else { _scopes.Reset(); _lastScopeTime=double.NaN; }
+                    else if(Math.Abs(time-_lastScopeTime)>.25)
+                    { _scopes.Reset(); _lastScopeTime=double.NaN; }
                 }
                 UpdateStatus();
             }
         }
-        catch (Exception ex) { Fail(ex); }
+        catch (Exception ex) { await FailAsync(ex); }
     }
 
     private void UpdateStatus() => _status.Text = $"HDR10 PQ · 1920×1080 · {_last:0.000}s · display-adaptive highlights · " +
         (double.IsFinite(_lastScopeTime)?$"Pre-display scopes {_lastScopeTime:0.000}s · ":"Waiting for pre-display scopes · ") +
-        "Rec.2020 luminance, PQ-spaced nits · confidence monitor (up to 10 Hz)";
+        "Rec.2020 luminance, PQ-spaced nits · confidence monitor · scopes up to 10 Hz";
 
-    private void Fail(Exception ex)
+    private async Task ReleaseRendererAsync()
+    {
+        var renderer=_renderer;
+        _renderer=null;
+        if(renderer is not null) await Task.Run(renderer.DisposeUnpooled);
+    }
+
+    private async Task FailAsync(Exception ex)
     {
         if (_stopping) return;
         _timer.Stop();
+        try { await ReleaseRendererAsync(); }
+        catch (Exception cleanup) { DiagnosticsLog.LogIgnored("HDR monitor failure cleanup",cleanup); }
         _host.IsVisible = false;
         _scopes.Reset();
         _status.Text = "Native HDR unavailable: " + ex.Message + " Main SDR viewer is unchanged. Close and reopen to retry.";

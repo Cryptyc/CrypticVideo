@@ -103,8 +103,8 @@ public partial class MainWindow
         panel.Children.Add(new TextBlock
         {
             Text = "Overrides are project metadata, not changes to the " +
-                "source file. The on-screen monitor and scopes remain " +
-                "tone-mapped SDR; they cannot measure HDR peak luminance. " +
+                "source file. The main viewer remains tone-mapped SDR. " +
+                "For compatible HDR footage, Native HDR monitor opens a separate HDR10 confidence viewer and nits scopes. " +
                 "For a 1080p SDR GPU reference use HDR → GPU SDR in the Viewer.",
             FontSize = 10, TextWrapping = TextWrapping.Wrap,
             Foreground = Brush.Parse("#AFC4DD")

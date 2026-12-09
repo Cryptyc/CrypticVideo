@@ -345,7 +345,7 @@ internal sealed class NativeGpuCompositor : IDisposable
                 ? $" · reported peak {max:0} nits" : "";
             if (float.IsFinite(full) && full > 0) luminance += $" · full-field {full:0} nits";
             if (float.IsFinite(min) && min > 0) luminance += $" · minimum {min:0.####} nits";
-            return $"{signal} · {bits} bits/channel{luminance}. Editor presentation remains SDR BGRA8.";
+            return $"{signal} · {bits} bits/channel{luminance}. Main editor presentation remains SDR BGRA8; separate HDR monitor is opt-in.";
         }
         private readonly ScopeRequestDelegate? _scopeRequest;
         private readonly ScopeReadDelegate? _scopeRead;
