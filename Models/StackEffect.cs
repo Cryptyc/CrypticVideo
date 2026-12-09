@@ -178,6 +178,13 @@ internal static class StackEffectRules
     public static bool HasParameterKeys(StackEffect effect) =>
         effect.Parameter1Keys is { Count: > 0 } || effect.Parameter2Keys is { Count: > 0 };
     public static bool HasKeys(StackEffect effect) => effect.AmountKeys is { Count: > 0 } || HasParameterKeys(effect);
+    public static int EndpointBranches(StackEffect effect)
+    {
+        int branches=1;
+        foreach(var keys in new[]{effect.AmountKeys,effect.Parameter1Keys,effect.Parameter2Keys})
+            if(keys is { Count: > 1 } && keys.Max(k=>k.Amount)-keys.Min(k=>k.Amount)>=1e-6)branches*=2;
+        return branches;
+    }
 
     public static bool IsTemporal(StackEffectKind kind) =>
         kind is StackEffectKind.MotionTrails or StackEffectKind.TemporalShutterBlur;

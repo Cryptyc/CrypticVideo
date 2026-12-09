@@ -80,7 +80,10 @@ internal static class TemporalVideoHistory
             foreach (var effect in (clip.SoftwareEffectStack ?? clip.Effects.EffectStack) ??
                 Array.Empty<StackEffect>())
             {
-                if (!effect.Enabled || !StackEffectRules.IsTemporal(effect.Kind)) continue;
+                if (!effect.Enabled)continue;
+                if(StackEffectRules.HasParameterKeys(effect))
+                    total=checked(total+(long)w*h*bytesPerPixel*3*StackEffectRules.EndpointBranches(effect));
+                if (!StackEffectRules.IsTemporal(effect.Kind)) continue;
                 var slots = effect.Kind == StackEffectKind.MotionTrails ? 7 : 5;
                 var branches = 0;
                 if (effect.AmountKeys is { Count: > 0 } keys)
@@ -106,7 +109,7 @@ internal static class TemporalVideoHistory
         var estimate = EstimateBufferBytes(sequence, width, height);
         if (estimate > budget)
             throw new InvalidOperationException(
-                $"Temporal effects need approximately {estimate / (1024 * 1024)} MiB of frame history. " +
+                $"Temporal/animated effects need approximately {estimate / (1024 * 1024)} MiB of frame history. " +
                 $"The safe per-render budget is {budget / (1024 * 1024)} MiB. " +
                 "Reduce the number of active temporal filters or render at a lower resolution.");
     }

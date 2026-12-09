@@ -173,7 +173,7 @@ float MaskCoverage(float2 uv) {
 }
 // Same normalized coverage equations as ClipMaskFilterBuilder.
 // Keep the old single-mask slots only for native diagnostic clients using
-// ABI 17; managed rendering always sends the bank count for active masks.
+// ABI 18; managed rendering always sends the bank count for active masks.
 float BankMaskCoverage(float2 uv,int index,int offset) {
     float4 header=MaskBank[offset+index];
     int kind=(int)header.x;
@@ -429,6 +429,7 @@ float4 PSStack(VSOut i):SV_TARGET {
     int kind=(int)effect.x;
     float amount=effect.y;
     float4 original=LayerImage.Sample(LinearSampler,uv);
+    if(kind==31)return lerp(BaseImage.Sample(LinearSampler,uv),original,amount);
     if(kind==30) {
         // Internal history accumulation: running weighted mean in FP16.
         if(amount>=1)return original;
@@ -1010,7 +1011,7 @@ class Compositor {
     ComPtr<ID3D11Texture2D> _staging;
     std::vector<std::unique_ptr<Source>> _sources;
     std::array<RenderTexture, 2> _pingpong;
-    std::array<RenderTexture, 3> _effectScratch;
+    std::array<RenderTexture, 4> _effectScratch;
     std::array<RenderTexture, 2> _historyScratch;
     ID3D11ShaderResourceView* _historyView{};
     unsigned _historyIdle{};
@@ -1474,7 +1475,12 @@ class Compositor {
         const LayerConstants& params) {
         if(_hdrProfile || !input || !_stackPs || params.operation.y<0)
             throw std::runtime_error("Invalid ordered SDR effect stage.");
-        int required=params.spatialEffects.x>0?3:2;
+        if(!std::isfinite(params.advancedColour.w) || params.advancedColour.w<1 ||
+            params.advancedColour.w>16 || params.advancedColour.w!=std::floor(params.advancedColour.w))
+            throw std::runtime_error("Invalid ordered GPU animation flags.");
+        const int animated=static_cast<int>(params.advancedColour.w)-1;
+        if(animated && params.operation.z!=0)throw std::runtime_error("Masked endpoint animation unsupported.");
+        int required=animated?4:(params.spatialEffects.x>0?3:2);
         for(int mask=0;mask<std::clamp(static_cast<int>(params.operation.z),0,4);mask++)
             if(static_cast<int>(params.maskBank[mask].z)>1)
                 throw std::runtime_error("Ordered GPU corner pin unsupported.");
@@ -1486,7 +1492,7 @@ class Compositor {
                 throw std::runtime_error("Unsupported ordered GPU effect.");
             if(effect.x==27 && params.operation.z!=0)
                 throw std::runtime_error("Masked native Colour Look unsupported.");
-            if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25) required=3;
+            if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25) required=std::max(required,3);
         }
         const uint64_t bytes=uint64_t(_width)*_height*4*required;
         if(bytes>128ull*1024*1024 || MemoryPressured())
@@ -1494,26 +1500,31 @@ class Compositor {
         for(int k=0;k<required;k++)
             if(!_effectScratch[k].texture) InitTarget(_effectScratch[k],false);
         _effectScratchUsed=true;
-        auto freeSlot=[&](ID3D11ShaderResourceView* first,ID3D11ShaderResourceView* second) {
+        auto freeSlot=[&](ID3D11ShaderResourceView* first,ID3D11ShaderResourceView* second,
+            ID3D11ShaderResourceView* third=nullptr) {
             for(int k=0;k<required;k++) {
                 auto* view=_effectScratch[k].view.Get();
-                if(view!=first && view!=second) return k;
+                if(view!=first && view!=second && view!=third) return k;
             }
             throw std::runtime_error("No free GPU effect scratch texture.");
         };
-        auto runEffect=[&](const Float4& effect,const Float4& look,const Float4& extra,int slot) {
-            if(effect.x==0 || (effect.x!=5 && std::abs(effect.y)<.000001f))return;
-            int next=freeSlot(input,nullptr);
+        auto renderEffect=[&](ID3D11ShaderResourceView* src,const Float4& effect,
+            const Float4& look,const Float4& extra,int slot,ID3D11ShaderResourceView* protectedView) -> ID3D11ShaderResourceView* {
+            if(effect.x==0 || (effect.x!=5 && std::abs(effect.y)<.000001f))return src;
+            int next=freeSlot(src,protectedView);
             if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25) {
-                DrawStackPass(input,nullptr,_effectScratch[next],effect,1,look,extra);
+                DrawStackPass(src,nullptr,_effectScratch[next],effect,1,look,extra);
                 auto* horizontal=_effectScratch[next].view.Get();
-                next=freeSlot(input,horizontal);
-                DrawStackPass(horizontal,input,_effectScratch[next],effect,2,look,extra);
+                next=freeSlot(src,horizontal,protectedView);
+                DrawStackPass(horizontal,src,_effectScratch[next],effect,2,look,extra);
             } else if(effect.x==28 || effect.x==29) {
                 if(slot!=0 || !_historyView) throw std::runtime_error("Missing exact GPU temporal history.");
-                DrawStackPass(input,_historyView,_effectScratch[next],effect,0,look,extra);
-            } else DrawStackPass(input,nullptr,_effectScratch[next],effect,0,look,extra);
-            input=_effectScratch[next].view.Get();
+                DrawStackPass(src,_historyView,_effectScratch[next],effect,0,look,extra);
+            } else DrawStackPass(src,nullptr,_effectScratch[next],effect,0,look,extra);
+            return _effectScratch[next].view.Get();
+        };
+        auto runEffect=[&](const Float4& effect,const Float4& look,const Float4& extra,int slot) {
+            input=renderEffect(input,effect,look,extra,slot,nullptr);
         };
         // Mirror production ordering: preset, base grade, then stack.
         // Neutral values skip their passes; temporal admission rejects any
@@ -1532,7 +1543,50 @@ class Compositor {
             const auto& effect=params.effects[slot];
             const Float4 look=effect.x==27?params.polygon[slot*2]:Float4{};
             const Float4 extra=effect.x==27?params.polygon[slot*2+1]:Float4{};
-            runEffect(effect,look,extra,slot);
+            if(!(animated&(1<<slot))) {
+                runEffect(effect,look,extra,slot);
+                continue;
+            }
+            if(effect.x==0 || effect.x==27 || effect.x>=28)
+                throw std::runtime_error("Unsupported animated native opcode.");
+            const auto& first=params.polygon[slot*2];
+            const auto& second=params.polygon[slot*2+1];
+            const float lo[]={first.x,first.z,second.x};
+            const float hi[]={first.y,first.w,second.y};
+            const float value[]={effect.y,effect.z,effect.w};
+            float fraction[3]{};
+            for(int axis=0;axis<3;axis++) {
+                if(!std::isfinite(lo[axis]) || !std::isfinite(hi[axis]) || hi[axis]<lo[axis])
+                    throw std::runtime_error("Invalid GPU effect endpoint range.");
+                if(hi[axis]-lo[axis]>1e-6f)
+                    fraction[axis]=std::clamp((value[axis]-lo[axis])/(hi[axis]-lo[axis]),0.0f,1.0f);
+            }
+            // Evaluate each corner of the appearance cube from the SAME
+            // preceding raster, accumulating a normalized trilinear blend.
+            // Four reusable targets suffice even for a two-pass diffusion
+            // corner while retaining both input and previous accumulation.
+            auto* original=input;
+            ID3D11ShaderResourceView* accumulated=nullptr;
+            float total=0;
+            for(int corner=0;corner<8;corner++) {
+                float weight=1;
+                for(int axis=0;axis<3;axis++)
+                    weight*=corner&(1<<axis)?fraction[axis]:1-fraction[axis];
+                if(weight<=0)continue;
+                Float4 variant{effect.x,corner&1?hi[0]:lo[0],corner&2?hi[1]:lo[1],corner&4?hi[2]:lo[2]};
+                if(effect.x==20)variant.w=corner&4?second.w:second.z;
+                auto* rendered=renderEffect(original,variant,Float4{},Float4{},slot,accumulated);
+                if(!accumulated) accumulated=rendered;
+                else if(accumulated!=rendered) {
+                    int target=freeSlot(original,accumulated,rendered);
+                    DrawStackPass(rendered,accumulated,_effectScratch[target],
+                        Float4{31,weight/(total+weight),0,0},0,Float4{},Float4{});
+                    accumulated=_effectScratch[target].view.Get();
+                }
+                total+=weight;
+            }
+            if(!accumulated)throw std::runtime_error("No GPU effect endpoint evaluated.");
+            input=accumulated;
         }
         return input;
     }
@@ -2349,7 +2403,7 @@ __declspec(dllexport) int __cdecl cv_composite_hdr_present(void* handle,int slot
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 12 adds explicit ring successor indices to mask vertices.
     // ABI 15 adds ordered raster effect opcodes and the AdvancedColour.w flag.
-    return 17;
+    return 18;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result) noexcept {
     if(!result) return -1;

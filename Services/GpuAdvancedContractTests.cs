@@ -232,6 +232,12 @@ internal static class GpuAdvancedContractTests
             Math.Abs(StackEffectAutomation.Evaluate(secondary,2,1)-.5)<1e-6 &&
             Math.Abs(StackEffectAutomation.Evaluate(StackEffectAutomation.Rebase(secondary,1,2),1,2)-.5)<1e-6,
             "Secondary keyframe range, evaluation and trim.");
+        var secondaryPlan=GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with {
+            EffectStack=new[]{secondary} }}),Array.Empty<MediaAsset>());
+        var secondaryFrame=secondaryPlan.Evaluate(2).Layers[0];
+        Require(secondaryFrame.AdvancedColour.W==2 && Math.Abs(secondaryFrame.Effect0.Z-.5f)<1e-6 &&
+            Math.Abs(secondaryFrame.Polygon0.Z-.2f)<1e-6 && Math.Abs(secondaryFrame.Polygon1.Y-.7f)<1e-6,
+            "GPU secondary endpoint ranges and animation flags.");
         var secondaryGraph=StackEffectFilterBuilder.Video(new[]{secondary});
         Require(secondaryGraph.Contains("blend=all_expr") && secondaryGraph.Contains("pa0_0"),
             "Secondary keyframes must build endpoint appearance branches.");

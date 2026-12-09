@@ -226,7 +226,7 @@ int wmain(int argc, wchar_t** argv) {
         std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4]\n",stderr);
         return 2;
     }
-    if(cv_composite_abi()!=17) {
+    if(cv_composite_abi()!=18) {
         std::fputs("Phase 7 fidelity capture compositor ABI mismatch.\n",stderr);
         return 3;
     }
@@ -498,6 +498,25 @@ int wmain(int argc, wchar_t** argv) {
                             std::fputs("Expanded GPU raster kernel or deterministic grain smoke failed.\n",stderr);
                             result=49;
                         }
+                    }
+                    if(result==0) {
+                        LayerConstants p=neutral;
+                        p.advancedColour.w=2; // ordered + animated slot 0
+                        p.effects[0]={10,.7f,.5f,.5f};
+                        p.polygon[0]={.7f,.7f,.2f,.8f};
+                        p.polygon[1]={.5f,.5f,0,0};
+                        std::vector<unsigned char> lo(bgra.size()),hi(bgra.size()),mid(bgra.size());
+                        const auto capture=[&](float centre,std::vector<unsigned char>& pixels) {
+                            p.effects[0].z=centre;
+                            int active=0;
+                            return cv_composite_render(known,sourceTime,&p,0,&active)==0 &&
+                                active==1 && cv_composite_capture(known,0,pixels.data(),
+                                    static_cast<int>(pixels.size()))==0;
+                        };
+                        bool pass=capture(.2f,lo) && capture(.8f,hi) && capture(.5f,mid) && lo!=hi;
+                        if(pass)for(size_t i=0;i<mid.size();i++)
+                            if(std::abs(int(mid[i])-(int(lo[i])+int(hi[i]))*.5)>2) {pass=false;break;}
+                        if(!pass){std::fputs("GPU endpoint animation blend failed.\n",stderr);result=50;}
                     }
                     if(result==0) {
                         // The exact same native GPU pixel shader must support
