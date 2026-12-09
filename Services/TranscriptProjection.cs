@@ -102,11 +102,15 @@ internal static class TranscriptProjection
         var coverage = new List<(double Start, double End)>();
         var speech = new List<(double Start, double End)>();
         var work = 0;
+        var trustedSources = new Dictionary<string, bool>();
         foreach (var window in windows)
         {
             var transcript = Transcript(window);
-            if (transcript?.SpeechRegions is not { } regions)
-                throw new InvalidOperationException($"Run aligned speech analysis on '{window.Media.Name}' before reviewing sequence speech gaps.");
+            if (transcript?.SpeechRegions is not { } regions || transcript.AnalyzedThroughSeconds is not { } through ||
+                through + .00001 < window.SourceEnd || window.Media.SourceSettings.AudioMapping != SourceAudioMapping.Original ||
+                !(trustedSources.TryGetValue(window.Media.Id, out var trusted) ? trusted :
+                    trustedSources[window.Media.Id] = TranscriptEditingService.RecordingCurrent(window.Media, transcript)))
+                throw new InvalidOperationException($"Run aligned speech analysis on the current recording '{window.Media.Name}' with complete audio coverage and original channel mapping before reviewing sequence speech gaps.");
             coverage.Add((window.At(window.SourceStart), window.At(window.SourceEnd)));
             void Protect(double start, double end)
             {

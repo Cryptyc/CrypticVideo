@@ -12,6 +12,21 @@ internal static class TranscriptEditingService
             $"{Start:0.000}–{End:0.000}  {Speaker}  {Text}" + (Estimated ? " [estimated]" : "");
     }
 
+    internal static TranscriptRecordingStamp? CaptureStamp(MediaAsset media)
+    {
+        try
+        {
+            var stamp = MediaSourceFileStamp.Capture(media.FilePath);
+            return stamp.Size > 0 ? new(stamp.Size, stamp.LastWriteTicks) : null;
+        }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+    }
+
+    internal static bool RecordingCurrent(MediaAsset media, SourceTranscript transcript) =>
+        media.SourceGeneration == transcript.Generation &&
+        transcript.RecordingStamp is { } expected && CaptureStamp(media) == expected;
+
     internal static SourceTranscript Import(MediaAsset media, IReadOnlyList<CaptionCue> cues,
         bool joinWordCues = false)
     {
@@ -48,7 +63,7 @@ internal static class TranscriptEditingService
             }
             passages.Add(next);
         }
-        var result = new SourceTranscript(media.SourceGeneration, passages.ToArray());
+        var result = new SourceTranscript(media.SourceGeneration, passages.ToArray(), RecordingStamp: CaptureStamp(media));
         if (!SourceTranscript.Valid(result, media.DurationSeconds, media.HasAudio))
             throw new InvalidDataException("Transcript is too large, overlapping or malformed.");
         return result;
@@ -61,6 +76,7 @@ internal static class TranscriptEditingService
         using var document = System.Text.Json.JsonDocument.Parse(json);
         var segments = document.RootElement.GetProperty("segments");
         IReadOnlyList<TranscriptSpeechRegion>? speech = null;
+        double? analyzedThrough = document.RootElement.TryGetProperty("analyzed_through_seconds", out var coverage) ? coverage.GetDouble() : null;
         if (document.RootElement.TryGetProperty("speech_regions", out var regions))
         {
             if (regions.ValueKind != System.Text.Json.JsonValueKind.Array || regions.GetArrayLength() > 100000)
@@ -137,7 +153,7 @@ internal static class TranscriptEditingService
                     Words = p.Words.Select(w => w with { Estimated = true }).ToArray() }));
             }
         }
-        var result = new SourceTranscript(media.SourceGeneration, passages.OrderBy(p => p.Start).ToArray(), speech);
+        var result = new SourceTranscript(media.SourceGeneration, passages.OrderBy(p => p.Start).ToArray(), speech, CaptureStamp(media), analyzedThrough);
         if ((result.Passages.Count == 0 && result.SpeechRegions is null) || !SourceTranscript.Valid(result, media.DurationSeconds, media.HasAudio))
             throw new InvalidDataException("Invalid or overlapping timed transcript JSON.");
         return result;
@@ -209,7 +225,10 @@ internal static class TranscriptEditingService
     {
         if (rows.Count == 0) return false;
         var windows = TranscriptProjection.Windows(project).ToDictionary(w => w.Path, StringComparer.Ordinal);
-        return rows.All(row => windows.TryGetValue(row.Instance, out var window) && Current(window, row));
+        var checkedSources = new Dictionary<string, bool>();
+        return rows.All(row => windows.TryGetValue(row.Instance, out var window) &&
+            Current(window, row) && (checkedSources.TryGetValue(window.Media.Id, out var ok) ? ok :
+                checkedSources[window.Media.Id] = RecordingCurrent(window.Media, row.Transcript)));
     }
 
     private static bool Current(TranscriptProjection.Window window, Row row)
@@ -222,6 +241,8 @@ internal static class TranscriptEditingService
         var b = row.Word < 0 ? p.End : p.Words[row.Word].End;
         var start = Math.Max(a, window.SourceStart);
         var end = Math.Min(b, window.SourceEnd);
+        var estimated = (row.Word >= 0 && p.Words[row.Word].Estimated) || start > a + 1e-7 || end < b - 1e-7;
+        if (estimated != row.Estimated) return false;
         return (end > start || (row.Estimated && a == b && a >= window.SourceStart && a < window.SourceEnd)) && Math.Abs(window.At(start) - row.Start) < 1e-7 &&
             Math.Abs(window.At(end) - row.End) < 1e-7;
     }
@@ -238,7 +259,7 @@ internal static class TranscriptEditingService
         words[word] = words[word] with { Start = start, End = end, Estimated = false, Speaker = speaker };
         passages[passage] = p with { Words = words };
         var result = transcript with { Passages = passages };
-        if (transcript.Generation != media.SourceGeneration || !SourceTranscript.Valid(result, media.DurationSeconds, media.HasAudio))
+        if (!RecordingCurrent(media, transcript) || !SourceTranscript.Valid(result, media.DurationSeconds, media.HasAudio))
             throw new ArgumentException("Word bounds must be ordered, non-overlapping and inside the source passage.");
         return result;
     }
@@ -269,11 +290,18 @@ internal static class TranscriptEditingService
             else merged.Add((a, b));
         }
         if (merged.Count == 0 || merged.Count > 500) return false;
+        // Each interval can split every overlapping clip. Bound work and
+        // the persisted clip count before potentially allocating huge histories.
+        var clipCount = project.Sequences.Sum(s => (long)s.Clips.Count);
+        if ((long)project.Clips.Count * merged.Count > 2000000) return false;
+        var addedUpperBound = merged.Sum(r => (long)project.Clips.Count(c => c.Start < r.Start && c.Start + c.Duration > r.End));
+        if (clipCount + addedUpperBound > 100000) return false;
         // Explicit all-track operation: never leave an unshifted sync-off lane.
         var tracks = Enumerable.Range(0, project.Tracks.Count).ToHashSet();
         foreach (var range in merged.AsEnumerable().Reverse())
             if (!(closeGap ? TimelineEditing.RippleDeleteRange(project, range.Start, range.End, tracks) :
                 LiftRange(project, range.Start, range.End))) return false;
+        if (project.Sequences.Sum(s => (long)s.Clips.Count) > 100000) return false;
         return true;
     }
 

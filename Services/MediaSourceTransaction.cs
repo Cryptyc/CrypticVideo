@@ -14,7 +14,10 @@ internal static class MediaSourceTransaction
     {
         if (!project.Media.Contains(current) || target.Id != current.Id)
             return "The source changed before commit.";
-        if (!SourceEditHistory.SameSettings(current.SourceSettings, target.SourceSettings) ||
+        var changed = RecordingChanged(current, target);
+        var expectedSettings = changed ? current.SourceSettings with { Transcript = target.SourceSettings.Transcript } : current.SourceSettings;
+        if (!SourceEditHistory.SameSettings(expectedSettings, target.SourceSettings) ||
+            (changed && target.SourceSettings.Transcript is { } transcript && transcript.Generation != target.SourceGeneration) ||
             !SourceMediaSettings.IsValid(target.SourceSettings, target.DurationSeconds,
                 target.HasVideo, target.HasAudio, target.AudioChannelLayout))
             return "The current source annotations or settings do not fit the target.";
@@ -24,7 +27,6 @@ internal static class MediaSourceTransaction
             MediaLibraryService.HasConflictingPath(project, current, target.FilePath))
             return "The target has incompatible streams, source ranges or a conflicting media path.";
 
-        var changed = RecordingChanged(current, target);
         foreach (var sequence in project.Sequences)
         foreach (var clip in sequence.Clips.Where(c => c.MediaId == current.Id))
         {

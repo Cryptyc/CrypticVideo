@@ -109,8 +109,9 @@ void Near(double actual, double expected, string message) =>
 Check("source transcript mapping, precise words, persistence and transactional cuts", () =>
 {
     var project = new EditorProject();
+    using var recording = new TranscriptTestRecording();
     var media = new MediaAsset { HasAudio = true, HasVideo = true, DurationSeconds = 12,
-        FilePath = "transcript-test.mp4", SourceGeneration = "source" };
+        FilePath = recording.Path, SourceGeneration = "source" };
     project.Media.Add(media);
     var transcript = TranscriptEditingService.Import(media, new CaptionCue[] {
         new(2, 3, "[Alice] Um"), new(4, 5, "two words"), new(7, 8, "End.") });
@@ -156,11 +157,12 @@ Check("source transcript mapping, precise words, persistence and transactional c
 Check("nested and speed transcript projection, speaker turns and neural speech gaps", () =>
 {
     var project = new EditorProject();
+    using var recording = new TranscriptTestRecording();
     var media = new MediaAsset { HasAudio = true, DurationSeconds = 30,
-        FilePath = "dialogue.wav", SourceGeneration = "recording" };
+        FilePath = recording.Path, SourceGeneration = "recording" };
     project.Media.Add(media);
     var transcript = TranscriptEditingService.ImportJson(media,
-        """{"segments":[{"start":4,"end":8,"text":"one two","speaker":"A","words":[{"word":"one","start":4,"end":5,"speaker":"A"},{"word":"two","start":6,"end":8,"speaker":"B"}]}],"speech_regions":[{"start":4,"end":5},{"start":6,"end":8}]}""");
+        """{"segments":[{"start":4,"end":8,"text":"one two","speaker":"A","words":[{"word":"one","start":4,"end":5,"speaker":"A"},{"word":"two","start":6,"end":8,"speaker":"B"}]}],"speech_regions":[{"start":4,"end":5},{"start":6,"end":8}],"analyzed_through_seconds":30}""");
     media.SourceSettings = media.SourceSettings with { Transcript = transcript };
     var child = project.CreateSequence("Child");
     child.Clips.Add(new TimelineClip { MediaId = media.Id, IsAudio = true, TrackIndex = child.VideoTrackCount,
@@ -196,6 +198,11 @@ Check("nested and speed transcript projection, speaker turns and neural speech g
     try { TranscriptProjection.NonSpeech(project, .1, 0); }
     catch (InvalidOperationException) { refused = true; }
     Expect(refused, "unknown speech coverage treated as silence");
+    media.SourceSettings = old with { Transcript = transcript with { AnalyzedThroughSeconds = 8 } };
+    refused = false;
+    try { TranscriptProjection.NonSpeech(project, .1, 0); }
+    catch (InvalidOperationException) { refused = true; }
+    Expect(refused, "partial decoded audio treated as full coverage");
     media.SourceSettings = old;
     child.Clips[0].TimeRemap = new ClipTimeRemap(Enabled: true, Reverse: true);
     Expect(TranscriptEditingService.Rows(project, true).Length == 0, "muted reverse speech projected");
@@ -210,14 +217,16 @@ Check("nested and speed transcript projection, speaker turns and neural speech g
 Check("unaligned tokens, multicam master audio and mixed speech protection", () =>
 {
     var project = new EditorProject();
-    var master = new MediaAsset { HasAudio = true, HasVideo = true, DurationSeconds = 20, FilePath = "master.mp4" };
-    var other = new MediaAsset { HasAudio = true, HasVideo = true, DurationSeconds = 20, FilePath = "camera.mp4" };
+    using var recording = new TranscriptTestRecording();
+    using var camera = new TranscriptTestRecording();
+    var master = new MediaAsset { HasAudio = true, HasVideo = true, DurationSeconds = 20, FilePath = recording.Path };
+    var other = new MediaAsset { HasAudio = true, HasVideo = true, DurationSeconds = 20, FilePath = camera.Path };
     project.Media.Add(master); project.Media.Add(other);
     var masterTranscript = TranscriptEditingService.ImportJson(master,
-        """{"segments":[{"start":4,"end":6,"text":"one x two","words":[{"word":"one","start":4,"end":5},{"word":"x"},{"word":"two","start":5,"end":6}]}],"speech_regions":[{"start":4,"end":6}]}""");
+        """{"segments":[{"start":4,"end":6,"text":"one x two","words":[{"word":"one","start":4,"end":5},{"word":"x"},{"word":"two","start":5,"end":6}]}],"speech_regions":[{"start":4,"end":6}],"analyzed_through_seconds":20}""");
     master.SourceSettings = master.SourceSettings with { Transcript = masterTranscript };
     other.SourceSettings = other.SourceSettings with { Transcript = TranscriptEditingService.ImportJson(other,
-        """{"segments":[{"start":3,"end":4,"text":"camera","words":[{"word":"camera","start":3,"end":4}]}],"speech_regions":[{"start":3,"end":4}]}""") };
+        """{"segments":[{"start":3,"end":4,"text":"camera","words":[{"word":"camera","start":3,"end":4}]}],"speech_regions":[{"start":3,"end":4}],"analyzed_through_seconds":20}""") };
     var video = new TimelineClip { MediaId = other.Id, TrackIndex = 0, Start = 10, SourceIn = 2,
         Duration = 8, MulticamGroupId = "group", MulticamAngleId = "camera" };
     var audio = new TimelineClip { MediaId = master.Id, IsAudio = true, TrackIndex = project.FirstAudioTrack,
@@ -236,6 +245,13 @@ Check("unaligned tokens, multicam master audio and mixed speech protection", () 
     project.AudioTracks[project.FirstAudioTrack] = project.AudioTracks[project.FirstAudioTrack] with { Mute = true };
     Expect(TranscriptEditingService.Rows(project, true).Length == 0, "muted master projected");
     Expect(TranscriptProjection.NonSpeech(project, .1, 0).Length == 0, "muted audio produced gap suggestions");
+    project.AudioTracks[project.FirstAudioTrack] = project.AudioTracks[project.FirstAudioTrack] with { Mute = false };
+    File.AppendAllText(recording.Path, "changed recording");
+    Expect(!TranscriptEditingService.Current(project, rows[0]), "modified recording accepted for cut");
+    var refused = false;
+    try { TranscriptProjection.NonSpeech(project, .1, 0); }
+    catch (InvalidOperationException) { refused = true; }
+    Expect(refused, "stale source used for speech gaps");
 });
 
 Check("advanced mask curves, animated feather and ordered coverage", () =>

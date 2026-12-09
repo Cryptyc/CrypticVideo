@@ -6,14 +6,18 @@ public sealed record TranscriptWord(string Text, double Start, double End, bool 
 public sealed record TranscriptPassage(string Text, double Start, double End,
     string Speaker, IReadOnlyList<TranscriptWord> Words);
 public sealed record TranscriptSpeechRegion(double Start, double End);
+public sealed record TranscriptRecordingStamp(long Size, long LastWriteTicks);
 public sealed record SourceTranscript(string Generation, IReadOnlyList<TranscriptPassage> Passages,
-    IReadOnlyList<TranscriptSpeechRegion>? SpeechRegions = null)
+    IReadOnlyList<TranscriptSpeechRegion>? SpeechRegions = null,
+    TranscriptRecordingStamp? RecordingStamp = null, double? AnalyzedThroughSeconds = null)
 {
     public static bool Valid(SourceTranscript? transcript, double duration, bool audio)
     {
         if (transcript is null) return true;
         if (!audio || !double.IsFinite(duration) || duration <= 0 || transcript.Generation is null || transcript.Generation.Length > 128 ||
-            transcript.Passages is null || transcript.Passages.Count > 50000) return false;
+            transcript.Passages is null || transcript.Passages.Count > 50000 ||
+            transcript.RecordingStamp is { Size: <= 0 } or { LastWriteTicks: <= 0 } ||
+            transcript.AnalyzedThroughSeconds is { } through && (!double.IsFinite(through) || through < 0 || through > duration + .05)) return false;
         var last = 0d;
         var words = 0;
         foreach (var p in transcript.Passages)
@@ -21,7 +25,7 @@ public sealed record SourceTranscript(string Generation, IReadOnlyList<Transcrip
             if (p is null || string.IsNullOrWhiteSpace(p.Text) || p.Text.Length > 4096 ||
                 p.Speaker is null || p.Speaker.Length > 128 ||
                 !double.IsFinite(p.Start) || !double.IsFinite(p.End) ||
-                p.Start < last - 1e-7 || p.End <= p.Start || p.End > duration + 1e-7 ||
+                p.Start < 0 || p.Start < last - 1e-7 || p.End <= p.Start || p.End > duration + 1e-7 ||
                 p.Words is null || p.Words.Count > 500) return false;
             last = p.Start;
             words += p.Words.Count;
@@ -43,7 +47,8 @@ public sealed record SourceTranscript(string Generation, IReadOnlyList<Transcrip
             foreach (var region in speech)
             {
                 if (region is null || !double.IsFinite(region.Start) || !double.IsFinite(region.End) ||
-                    region.Start < previousEnd - 1e-7 || region.End <= region.Start || region.End > duration + 1e-7)
+                    region.Start < previousEnd - 1e-7 || region.End <= region.Start || region.End > duration + 1e-7 ||
+                    (transcript.AnalyzedThroughSeconds is { } analyzed && region.End > analyzed + 1e-7))
                     return false;
                 previousEnd = region.End;
             }

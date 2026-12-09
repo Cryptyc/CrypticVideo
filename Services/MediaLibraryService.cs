@@ -340,7 +340,7 @@ internal static class MediaLibraryService
         if (probe.HasVideo != original.HasVideo ||
             probe.HasAudio != original.HasAudio ||
             probe.DurationSeconds + .05 < requiredEnd ||
-            !SourceMediaSettings.IsValid(original.SourceSettings, probe.DurationSeconds,
+            !SourceMediaSettings.IsValid(original.SourceSettings with { Transcript = null }, probe.DurationSeconds,
                 probe.HasVideo, probe.HasAudio, probe.AudioChannelLayout))
             return false;
         if (original.Width > 0 && probe.Width != original.Width ||

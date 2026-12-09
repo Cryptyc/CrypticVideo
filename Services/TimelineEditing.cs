@@ -60,7 +60,7 @@ internal static class TimelineEditing
             if (!string.IsNullOrEmpty(clip.LinkGroupId))
                 right.LinkGroupId = rightGroups[clip.LinkGroupId];
             clip.Duration = offset;
-            project.Clips.Add(right);
+            project.Clips.Insert(project.Clips.IndexOf(clip) + 1, right);
         }
         return true;
     }
@@ -103,7 +103,7 @@ internal static class TimelineEditing
             else if (marker.Time > from + 1e-7)
                 project.Markers.RemoveAt(index);
         }
-        var additions = new List<TimelineClip>();
+        var additions = new List<(TimelineClip Original, TimelineClip Tail)>();
         var removed = new List<TimelineClip>();
         var newGroups = new Dictionary<string, string>(StringComparer.Ordinal);
 
@@ -139,7 +139,7 @@ internal static class TimelineEditing
                         newGroups[clip.LinkGroupId] = newGroup = Guid.NewGuid().ToString("N");
                     tail.LinkGroupId = newGroup;
                 }
-                additions.Add(tail);
+                additions.Add((clip, tail));
                 clip.Duration = from - start;
             }
             else if (start < from)
@@ -171,7 +171,7 @@ internal static class TimelineEditing
         }
 
         foreach (var clip in removed) project.Clips.Remove(clip);
-        foreach (var clip in additions) project.Clips.Add(clip);
+        foreach (var (original, tail) in additions) project.Clips.Insert(project.Clips.IndexOf(original) + 1, tail);
         return true;
     }
 

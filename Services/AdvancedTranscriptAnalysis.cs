@@ -11,18 +11,21 @@ internal static class AdvancedTranscriptAnalysis
     // Use actual sample counts, not rounded VAD timestamps. Credentials are
     // obtained by huggingface_hub from its cache/environment, never argv.
     private const string Script = """
-        import sys, json, wave, gc
+        import sys, json, wave, gc, math, os
         import numpy as np
         import torch
         import whisperx
         from silero_vad import load_silero_vad, get_speech_timestamps
 
         wav, output, model_name, diarize = sys.argv[1:5]
+        os.environ['HF_HUB_DISABLE_TELEMETRY'] = '1'
         torch.set_num_threads(2)
         with wave.open(wav, 'rb') as stream:
             if (stream.getframerate(), stream.getnchannels(), stream.getsampwidth()) != (16000, 1, 2):
                 raise ValueError("Expected 16 kHz mono signed PCM")
             audio = np.frombuffer(stream.readframes(stream.getnframes()), dtype='<i2').astype(np.float32) / 32768.0
+        if audio.size == 0:
+            raise ValueError('Decoded audio is empty')
         vad = load_silero_vad()
         speech = get_speech_timestamps(torch.from_numpy(audio), vad, sampling_rate=16000,
                                       min_silence_duration_ms=300, speech_pad_ms=100)
@@ -37,7 +40,7 @@ internal static class AdvancedTranscriptAnalysis
             if result.get("segments"):
                 aligner, metadata = whisperx.load_align_model(language_code=result["language"], device="cpu")
                 result = whisperx.align(result["segments"], aligner, metadata, audio, "cpu",
-                                        return_char_alignments=False)
+                                        interpolate_method="ignore", return_char_alignments=False)
                 del aligner
                 gc.collect()
                 if diarize == "1":
@@ -56,11 +59,12 @@ internal static class AdvancedTranscriptAnalysis
                 continue
             entry = {key: segment[key] for key in ("start", "end", "text", "speaker") if key in segment}
             if "words" in segment:
-                entry["words"] = [{key: word[key] for key in ("word", "start", "end", "speaker") if key in word}
+                entry["words"] = [{key: word[key] for key in ("word", "start", "end", "speaker") if key in word and
+                                   (key not in ("start", "end") or (word[key] is not None and math.isfinite(float(word[key]))))}
                                   for word in segment["words"]]
             segments.append(entry)
         with open(output, "w", encoding="utf-8") as stream:
-            json.dump({"segments": segments, "speech_regions": regions}, stream, ensure_ascii=False, allow_nan=False,
+            json.dump({"segments": segments, "speech_regions": regions, "analyzed_through_seconds": len(audio) / 16000.0}, stream, ensure_ascii=False, allow_nan=False,
                       default=lambda value: value.item())
         """;
 

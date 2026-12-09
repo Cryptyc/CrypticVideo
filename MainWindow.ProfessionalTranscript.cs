@@ -37,10 +37,11 @@ public partial class MainWindow
         var sourceButtons = new WrapPanel();
         var import = new Button { Content = "Import source SRT…" };
         var importJson = new Button { Content = "Import timed JSON…" };
+        var clearTranscript = new Button { Content = "Clear source transcript…" };
         var transcribe = new Button { Content = "Transcribe full source…" };
         var aligned = new Button { Content = "Aligned speech analysis…" };
         var cancel = new Button { Content = "Cancel analysis", IsEnabled = false };
-        foreach (var control in new Control[] { sources, import, importJson, transcribe, aligned, cancel }) sourceButtons.Children.Add(control);
+        foreach (var control in new Control[] { sources, import, importJson, transcribe, aligned, clearTranscript, cancel }) sourceButtons.Children.Add(control);
         toolbar.Children.Add(sourceButtons);
         toolbar.Children.Add(new TextBlock { Text = "Source timestamps start at zero. Single-word cues are timed; multi-word SRT cues have estimated word boundaries. Aligned analysis detects speaker turns and speech activity. Estimated or clipped words cannot drive cuts. Ripple removes time from ALL tracks, including overlays and music.", TextWrapping = TextWrapping.Wrap });
         var words = new CheckBox { Content = "Word view" };
@@ -74,7 +75,7 @@ public partial class MainWindow
         long documentRevision = -1;
         var closed = false;
         var busy = false;
-        bool Current() => !closed && ReferenceEquals(origin, _project);
+        bool Current() => !closed && !_closing && !_loadingProject && ReferenceEquals(origin, _project);
         TranscriptEditingService.Row[] Selected() => list.SelectedItems?.OfType<TranscriptEditingService.Row>().ToArray() ?? Array.Empty<TranscriptEditingService.Row>();
         void Filter()
         {
@@ -107,7 +108,7 @@ public partial class MainWindow
         }
         bool SelectionCurrent(TranscriptEditingService.Row[] selected)
         {
-            if (!Current() || origin.ActiveSequenceId != sequence || documentRevision != _documentRevision || selected.Length == 0) return false;
+            if (!Current() || _pendingEdit is not null || origin.ActiveSequenceId != sequence || documentRevision != _documentRevision || selected.Length == 0) return false;
             try { return TranscriptEditingService.CurrentRows(origin, selected); }
             catch (Exception ex) when (!UiErrorGuard.IsFatal(ex)) { status.Text = ex.Message; return false; }
         }
@@ -125,7 +126,7 @@ public partial class MainWindow
         {
             if (busy || !Current()) return;
             busy = true;
-            import.IsEnabled = importJson.IsEnabled = transcribe.IsEnabled = aligned.IsEnabled = speechGaps.IsEnabled = silence.IsEnabled = ripple.IsEnabled = saveText.IsEnabled = refine.IsEnabled = false;
+            clearTranscript.IsEnabled = import.IsEnabled = importJson.IsEnabled = transcribe.IsEnabled = aligned.IsEnabled = speechGaps.IsEnabled = silence.IsEnabled = ripple.IsEnabled = saveText.IsEnabled = refine.IsEnabled = false;
             cancel.IsEnabled = true;
             using var cts = new CancellationTokenSource();
             _professionalTranscriptCancellation = cts;
@@ -136,7 +137,7 @@ public partial class MainWindow
             {
                 if (ReferenceEquals(_professionalTranscriptCancellation, cts)) _professionalTranscriptCancellation = null;
                 busy = false;
-                import.IsEnabled = importJson.IsEnabled = transcribe.IsEnabled = aligned.IsEnabled = speechGaps.IsEnabled = silence.IsEnabled = ripple.IsEnabled = saveText.IsEnabled = refine.IsEnabled = true;
+                clearTranscript.IsEnabled = import.IsEnabled = importJson.IsEnabled = transcribe.IsEnabled = aligned.IsEnabled = speechGaps.IsEnabled = silence.IsEnabled = ripple.IsEnabled = saveText.IsEnabled = refine.IsEnabled = true;
                 cancel.IsEnabled = false;
             }
         }
@@ -144,7 +145,8 @@ public partial class MainWindow
         {
             if (!Current() || !origin.Media.Contains(media) || !ReferenceEquals(before, media.SourceSettings) ||
                 !stamp.Matches(media.FilePath)) throw new InvalidOperationException("Source or project changed during analysis.");
-            CommitSourceSettings(media, before with { Transcript = transcript }, "Source transcript");
+            CommitSourceSettings(media, before with { Transcript = transcript with {
+                RecordingStamp = new TranscriptRecordingStamp(stamp.Size, stamp.LastWriteTicks) } }, "Source transcript");
             Refresh();
         }
         import.Click += async (_, _) => await Analyze(async token =>
@@ -221,6 +223,17 @@ public partial class MainWindow
             Publish(media, before, stamp, result);
             status.Text = $"Aligned {result.Passages.Count} passages; {result.SpeechRegions?.Count ?? 0} speech regions. Review timings and speaker labels.";
         });
+        clearTranscript.Click += async (_, _) => await Analyze(async token =>
+        {
+            if (sources.SelectedItem is not MediaAsset media || media.SourceSettings.Transcript is null) return;
+            var before = media.SourceSettings;
+            var answer = await AskAsync("Clear source transcript?", "Remove this recording's transcript and speech analysis? Timeline clips are unchanged; undo restores the transcript.", "Clear", "Cancel");
+            token.ThrowIfCancellationRequested();
+            if (answer != "Clear" || !Current() || !origin.Media.Contains(media) ||
+                !ReferenceEquals(before, media.SourceSettings)) return;
+            CommitSourceSettings(media, before with { Transcript = null }, "Clear source transcript");
+            Refresh();
+        });
         cancel.Click += (_, _) => _professionalTranscriptCancellation?.Cancel();
         refresh.Click += (_, _) => Refresh();
         words.IsCheckedChanged += (_, _) => Refresh();
@@ -276,7 +289,7 @@ public partial class MainWindow
                 CommitSourceSettings(media, media.SourceSettings with { Transcript = row.Transcript with { Passages = passages } }, "Correct transcript passage");
                 Refresh();
             }
-            catch (Exception ex) { status.Text = ex.Message; }
+            catch (Exception ex) when (!UiErrorGuard.IsFatal(ex)) { status.Text = ex.Message; }
         };
         refine.Click += async (_, _) => await Analyze(async token =>
         {
@@ -314,7 +327,7 @@ public partial class MainWindow
             CommitSourceSettings(media, before with { Transcript = result }, "Refine source word");
             Refresh();
         });
-        ripple.Click += async (_, _) =>
+        ripple.Click += async (_, _) => await Analyze(async token =>
         {
             var selected = Selected();
             if (!SelectionCurrent(selected) || selected.Any(r => r.Estimated) || selected.Length > 500)
@@ -328,6 +341,7 @@ public partial class MainWindow
                 (doRipple ? "Later clips move left. " : "Leave gaps; later clips stay in place. ") +
                 "Locked or incompatible linked clips reject the entire edit. Source transcripts and files remain unchanged.",
                 verb, "Cancel");
+            token.ThrowIfCancellationRequested();
             if (answer != verb || editRevision != _documentRevision || editSequence != origin.ActiveSequenceId || !SelectionCurrent(selected)) return;
             PausePlayback();
             var changed = TryTimelineEdit(() =>
@@ -340,7 +354,7 @@ public partial class MainWindow
             if (changed) QueueStillPreview();
             Refresh();
             status.Text = changed ? "Transcript edit applied. Undo restores the timeline." : error ?? "Edit rejected; no edits applied.";
-        };
+        });
         async Task ReviewGaps(TranscriptGapChoice[] gaps, Func<bool> valid, CancellationToken token, string title)
         {
             if (gaps.Length == 0) { status.Text = "No eligible intervals found."; return; }
@@ -393,7 +407,13 @@ public partial class MainWindow
             // suggest gaps that are at least 450 ms after that padding.
             var gaps = TranscriptProjection.NonSpeech(origin, .45, .12)
                 .Select(g => new TranscriptGapChoice(g.Start, g.End, g.Label)).ToArray();
-            await ReviewGaps(gaps, () => Current() && origin.ActiveSequenceId == seq && _documentRevision == revision,
+            bool Valid()
+            {
+                if (!Current() || _pendingEdit is not null || origin.ActiveSequenceId != seq || _documentRevision != revision) return false;
+                return TranscriptProjection.NonSpeech(origin, .45, .12)
+                    .Select(g => new TranscriptGapChoice(g.Start, g.End, g.Label)).SequenceEqual(gaps);
+            }
+            await ReviewGaps(gaps, Valid,
                 token, "Neural speech gaps — review before deleting");
         });
         silence.Click += async (_, _) => await Analyze(async token =>
@@ -409,7 +429,7 @@ public partial class MainWindow
             var voiced = await SmartEditingService.DetectSilenceAsync(frozen, media, -35, .45, .12, fps, token);
             var gaps = TranscriptEditingService.SilenceGaps(voiced, length, .2);
             token.ThrowIfCancellationRequested();
-            bool Valid() => Current() && origin.ActiveSequenceId == seq && origin.FrameRate == fps && _documentRevision == revision &&
+            bool Valid() => Current() && _pendingEdit is null && origin.ActiveSequenceId == seq && origin.FrameRate == fps && _documentRevision == revision &&
                 origin.Clips.Contains(clip) && origin.Media.Contains(media) && stamp.Matches(media.FilePath) &&
                 clip.Start == start && clip.Duration == length && clip.SourceIn == sourceIn && TranscriptEditingService.Eligible(origin, clip);
             if (!Valid()) throw new InvalidOperationException("Timeline changed during silence analysis.");
@@ -420,7 +440,7 @@ public partial class MainWindow
         timer.Tick += (_, _) =>
         {
             if (!Current()) { window.Close(); return; }
-            if (origin.ActiveSequenceId != sequence || documentRevision != _documentRevision) Refresh();
+            if (!busy && _pendingEdit is null && (origin.ActiveSequenceId != sequence || documentRevision != _documentRevision)) Refresh();
             var time = origin.PlayheadSeconds;
             var hit = wordRows.FirstOrDefault(r => r.Start <= time && r.End > time);
             active.Text = hit is null ? $"Playhead {time:0.000}s" :

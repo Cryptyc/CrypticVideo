@@ -377,6 +377,8 @@ internal static partial class ProjectFileService
                 item.HasVideo, item.HasAudio, item.AudioChannelLayout))
             item.SourceSettings = SourceMediaSettings.Repair(item.SourceSettings, item.DurationSeconds,
                 item.HasVideo, item.HasAudio, item.AudioChannelLayout, Fix);
+        if (item.SourceSettings?.Transcript is { } transcript && transcript.Generation != item.SourceGeneration)
+        { item.SourceSettings = item.SourceSettings with { Transcript = null }; Fix("stale source transcript"); }
         if (item.Camera is not { IsValid: true }) { item.Camera = new(); Fix("camera metadata"); }
         if (!MediaColourInfo.IsValid(item.ColourInfo)) { item.ColourInfo = new MediaColourInfo(); Fix("colour information"); }
         if (item.BinId is null || (item.BinId.Length > 0 && !folderIds.Contains(item.BinId))) { item.BinId = ""; Fix("bin"); }
