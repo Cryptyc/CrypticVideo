@@ -121,8 +121,7 @@ internal static class RenderingFidelityService
             !double.IsFinite(sequence.DurationSeconds) ||
             sequence.DurationSeconds <= 0)
             throw new ArgumentOutOfRangeException(nameof(start));
-        var last = Math.Max(0L,
-            (long)Math.Ceiling(sequence.DurationSeconds * fps - 1e-7) - 1);
+        var last = SequenceTimecode.LastExclusive(sequence.DurationSeconds, sequence.FrameRate) - 1;
         var first = Math.Clamp(SequenceTimecode.FrameAt(start,
             sequence.FrameRate), 0, last);
         var ordered = new List<long>(samples);
@@ -183,7 +182,8 @@ internal static class RenderingFidelityService
         bool deliveryFormat)
     {
         if (frames.Count == 0 || frames.Count > MaximumSamples ||
-            frames.Any(frame => frame < 0) ||
+            frames.Any(frame => frame < 0 || frame >= SequenceTimecode.LastExclusive(
+                sequence.DurationSeconds, sequence.FrameRate)) ||
             !frames.SequenceEqual(frames.Distinct().OrderBy(frame => frame)))
             throw new ArgumentException(
                 "Reference sample frame numbers must be unique, ordered and bounded.");
@@ -203,7 +203,7 @@ internal static class RenderingFidelityService
             "*TB),format=bgra[vout]";
     }
 
-    private static async Task<IReadOnlyDictionary<long, byte[]>>
+    internal static async Task<IReadOnlyDictionary<long, byte[]>>
         RenderFullReferenceAsync(RenderSequence sequence,
         IReadOnlyList<long> frames, bool deliveryFormat,
         CancellationToken cancellation)
@@ -379,11 +379,13 @@ internal static class RenderingFidelityService
     internal static async Task<Report> RunAsync(
         RenderSequence snapshot, IReadOnlyList<MediaAsset> media,
         double at, int samples, IProgress<string>? progress,
-        CancellationToken cancellation)
+        CancellationToken cancellation, IReadOnlyList<long>? frameIndices = null)
     {
         if (samples is < 1 or > MaximumSamples)
             throw new ArgumentOutOfRangeException(nameof(samples));
-        var frames = SelectFrames(snapshot, at, samples);
+        var frames = frameIndices?.ToArray() ?? SelectFrames(snapshot, at, samples);
+        if (frames.Count != samples && frameIndices is not null)
+            throw new ArgumentException("Explicit fidelity samples must match the requested count.", nameof(frameIndices));
         if (frames.Count == 0)
             throw new InvalidOperationException("No frames remain to validate.");
 

@@ -10,6 +10,24 @@ if (NativeExportWorker.IsMode(args))
     return;
 }
 
+// Opt-in real-media fidelity matrix; dispatch before the ordinary checks.
+if (args.Length > 0 && args[0] == "--fidelity-v2")
+{
+    try
+    {
+        if (args.Length is < 2 or > 3 || (args.Length == 3 && args[2] != "--software-only"))
+            throw new ArgumentException("Usage: --fidelity-v2 <report-directory> [--software-only]");
+        Environment.ExitCode = await CrypticVideo.Tests.RenderingFidelityV2.RunAsync(
+            args[1], requireNative: args.Length == 2);
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine("FAIL Rendering Fidelity 2.0: " + ex);
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
 // Dispatch isolated stress workers before running the ordinary regression suite.
 if (ReliabilityStress.IsMode(args))
 {
