@@ -55,6 +55,7 @@
               <MenuItem Header="Paste overwrite" Click="PasteOverwrite_Click"/>
               <MenuItem Header="Precise trim…" Click="PreciseTrim_Click"/>
               <MenuItem Header="AI-Assisted Editing…" Click="SmartEditing_Click"/>
+              <MenuItem Header="Professional Transcript Editing…" Click="ProfessionalTranscript_Click"/>
       <MenuItem Header="Dialogue Cleanup…" Click="DialogueCleanup_Click"/>
               <MenuItem Header="Add Adjustment Layer…" Click="AddAdjustmentLayer_Click"/>
               <MenuItem Header="Effect Presets…" Click="EffectPresets_Click"/>

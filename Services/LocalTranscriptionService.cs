@@ -12,7 +12,7 @@ internal static class LocalTranscriptionService
 {
     internal static async Task<IReadOnlyList<CaptionCue>> TranscribeAsync(
         TimelineClip clip, MediaAsset media, string whisperExecutable,
-        string modelPath, IProgress<string>? progress, CancellationToken token)
+        string modelPath, IProgress<string>? progress, CancellationToken token, bool wordCues = false)
     {
         if (clip.Title is not null || clip.SourceSequenceId is not null ||
             clip.TimeRemap.Enabled || !media.HasAudio ||
@@ -46,10 +46,11 @@ internal static class LocalTranscriptionService
             }, token);
             progress?.Report("Transcribing locally with whisper.cpp. " +
                 "This can take time on CPU-only systems…");
-            await RunAsync(whisperExecutable, new[]
-            {
-                "-m", modelPath, "-f", wav, "-osrt", "-of", outputPrefix
-            }, token);
+            var whisperArgs = new List<string> { "-m", modelPath, "-f", wav, "-osrt", "-of", outputPrefix };
+            // whisper.cpp's split-on-word mode requests short timed segments.
+            // The transcript importer still labels multi-word cue timing as estimated.
+            if (wordCues) whisperArgs.AddRange(new[] { "-ml", "1", "-sow" });
+            await RunAsync(whisperExecutable, whisperArgs, token);
             var srt = outputPrefix + ".srt";
             if (!File.Exists(srt))
                 throw new InvalidDataException(

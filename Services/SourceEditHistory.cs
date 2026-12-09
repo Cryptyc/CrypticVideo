@@ -65,7 +65,7 @@ internal sealed class SourceEditHistory
     public static bool SameSettings(SourceMediaSettings a, SourceMediaSettings b) =>
         a.Correction == b.Correction && a.AudioMapping == b.AudioMapping &&
         a.MarkerList.SequenceEqual(b.MarkerList) && a.SubclipList.SequenceEqual(b.SubclipList) &&
-        a.EffectList.SequenceEqual(b.EffectList);
+        a.EffectList.SequenceEqual(b.EffectList) && a.Transcript == b.Transcript;
 }
 
 /// <summary>Never restore ranges or source-dependent analysis from an old
