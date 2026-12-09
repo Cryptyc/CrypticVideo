@@ -204,11 +204,13 @@ public partial class MainWindow
                 var playhead = _project.PlayheadSeconds;
                 EnsureCachePredictionSequence();
                 var tiles = Math.Max(1, (int)Math.Ceiling(
-                    snapshot.DurationSeconds * snapshot.FramesPerSecond /
-                        BackgroundPreviewCache.SegmentFrames));
+                    SequenceTimecode.LastExclusive(snapshot.DurationSeconds, snapshot.FrameRate) /
+                        (double)BackgroundPreviewCache.SegmentFrames));
+                var pressured = AdaptivePreviewPolicy.HighMemoryPressure();
+                _renderCache.SetManualMemoryPressure(pressured);
                 var hints = _cacheNavigation.Hints(
                     _playingRequested,
-                    AdaptivePreviewPolicy.HighMemoryPressure(), tiles,
+                    pressured, tiles,
                     framesPerSecond: snapshot.FramesPerSecond,
                     tileRenderSeconds: _renderCache.EstimatedTileRenderSeconds);
                 // The completion of an older snapshot must not resume the

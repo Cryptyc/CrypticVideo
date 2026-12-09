@@ -205,8 +205,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             video = _videoCancellation;
             process = _video;
         }
-        try { video?.Cancel(); }
-        catch (ObjectDisposedException) { }
+        CancelPlaybackSafely(video, "Video graph replacement cancellation");
         FfmpegMediaService.Kill(process);
         return true;
     }
@@ -306,11 +305,17 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             _vst3LiveControls = null;
             _audioHandoff = null;
         }
-        try { cancellation?.Cancel(); }
-        catch (ObjectDisposedException) { }
+        CancelPlaybackSafely(cancellation, "Timeline playback cancellation");
         FfmpegMediaService.Kill(video);
         foreach (var process in audio) FfmpegMediaService.Kill(process);
         try { output?.Stop(); } catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline audio device stop", ex); }
+    }
+
+    internal static void CancelPlaybackSafely(CancellationTokenSource? source, string operation)
+    {
+        try { source?.Cancel(); }
+        catch (ObjectDisposedException) { }
+        catch (Exception ex) { DiagnosticsLog.LogIgnored(operation, ex); }
     }
 
     private bool RememberVideo(Process process, int generation)
@@ -673,7 +678,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     // conversion, source processing and the production colour pipeline.
     internal static async Task<byte[]> DecodeSourcePreviewAsync(RenderSequence window, int frame, CancellationToken token)
     {
-        if (frame < 0 || frame >= Math.Ceiling(window.DurationSeconds * window.FramesPerSecond))
+        if (frame < 0 || frame >= SequenceTimecode.LastExclusive(window.DurationSeconds, window.FrameRate))
             throw new ArgumentOutOfRangeException(nameof(frame));
         var graph = TimelinePreviewGraph.VideoFilter(window);
         const string pad = "[vout]";
@@ -862,8 +867,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
         var frameWindow = TimelinePreviewGraph.ForVideo(
             TimelinePreviewGraph.Slice(sequence, position,
                 requestedFrames / (double)sequence.FramesPerSecond));
-        var count = Math.Min(requestedFrames, Math.Max(1,
-            (int)Math.Ceiling(frameWindow.DurationSeconds * sequence.FramesPerSecond - .0001)));
+        var count = Math.Min(requestedFrames, SequenceTimecode.VideoFrameCount(frameWindow.DurationSeconds, frameWindow.FrameRate));
 
         // Serve ready lossless tiles even when this scrub window crosses
         // a 180-frame FFV1 segment boundary. Every chunk is indexed against
@@ -917,9 +921,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             frameWindow = TimelinePreviewGraph.ForVideo(
                 TimelinePreviewGraph.Slice(sequence, remainingTime,
                     remainingCount / (double)sequence.FramesPerSecond));
-            count = Math.Min(remainingCount, Math.Max(1,
-                (int)Math.Ceiling(frameWindow.DurationSeconds *
-                    sequence.FramesPerSecond - .0001)));
+            count = Math.Min(remainingCount, SequenceTimecode.VideoFrameCount(frameWindow.DurationSeconds, frameWindow.FrameRate));
         }
 
         // Suppress stale cache/UI frames across both render paths with the

@@ -121,20 +121,22 @@ public partial class MainWindow
             // has reached the UI; otherwise a slow source could lose the
             // first visible low-res frame when refinement begins. Active
             // pointer motion cancels this refiner before it takes the slot.
-            await Dispatcher.UIThread.InvokeAsync(() =>
+            var eligible = await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 token.ThrowIfCancellationRequested();
                 if (_closing || _playingRequested || !_refinement.IsCurrent(cancellation) ||
                     revision != _revision || PreviewFrameConsistency.FrameAt(_project.PlayheadSeconds,
-                        _project.SequenceSettings.FrameRate) != frame) return;
-                if (_scrubDecoderSession is not { } scrub) return;
+                        _project.SequenceSettings.FrameRate) != frame) return false;
+                if (_scrubDecoderSession is not { } scrub) return true;
                 // Register even if the 960x540 frame is not ready at the
                 // end of the 220 ms debounce. MarkPresented() will close
                 // its stream immediately once that exact frame appears.
                 // Without this handoff the refiner waits for all lookahead
                 // or an additional 650 ms idle expiry.
                 scrub.RequestRefinerYield(frame);
+                return true;
             });
+            if (!eligible) return;
             await _stillDecodeGate.WaitAsync(token);
             try
             {
@@ -216,9 +218,9 @@ public partial class MainWindow
         finally
         {
             if (pixels is not null) ArrayPool<byte>.Shared.Return(pixels);
-            // Keep the operation current until the already-posted UI
-            // diagnostic has had its chance to run.
-            Dispatcher.UIThread.Post(() => _refinement.Complete(cancellation));
+            // Thread-safe completion must not depend on the dispatcher
+            // continuing to pump after window shutdown.
+            _refinement.Complete(cancellation);
         }
     }
 }

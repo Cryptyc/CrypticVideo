@@ -126,6 +126,9 @@ Check("latest operation ownership rejects replaced and cancelled results", () =>
     var owner = new LatestOperation();
     var first = owner.Start();
     var next = owner.Start();
+    var foreign = new LatestOperation();
+    foreign.Complete(next);
+    Expect(owner.IsCurrent(next) && !foreign.IsCurrent(next), "foreign owner retired a live lease");
     var published = 0;
     Expect(first.Token.IsCancellationRequested && !owner.IsCurrent(first),
         "replacement did not withdraw ownership");
@@ -161,9 +164,15 @@ Check("cache planner cannot commit a superseded snapshot", () =>
     owner.Complete(lease);
     Expect(attempted && cache.Ranges.Count == 0, "superseded planner committed a tile");
     var next = owner.Start();
-    cache.Schedule(scene, 0, next.Token, publishPlan: commit => owner.TryPublish(next, commit));
+    cache.Schedule(scene, 0, next.Token, publishPlan: commit =>
+    {
+        // Independent live pressure must survive a stale low-pressure hint.
+        cache.SetManualMemoryPressure(true);
+        return owner.TryPublish(next, commit);
+    });
     owner.Complete(next);
     Expect(cache.Ranges.Count > 0, "current planner did not publish");
+    Expect(cache.ManualMemoryPressure, "planner overwrote newer live pressure");
 });
 
 Check("concurrent audio retirement joins producer even after callback failure", () =>
@@ -190,6 +199,50 @@ Check("concurrent audio retirement joins producer even after callback failure", 
     Expect(admission.Snapshot.Graphs == 0, "retirement leaked admission");
 });
 
+Check("PNG sequence publication rejects gaps, wrong names and empty frames", () =>
+{
+    var folder = Path.Combine(Path.GetTempPath(), "cv-png-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(folder);
+    try
+    {
+        void Write(int i, byte[] bytes) => File.WriteAllBytes(Path.Combine(folder, $"frame_{i:D6}.png"), bytes);
+        bool Rejected()
+        {
+            try { ProfessionalRenderService.ValidatePngSequence(folder, 3, CancellationToken.None); return false; }
+            catch (IOException) { return true; }
+        }
+        Write(1, new byte[] { 1 }); Write(3, new byte[] { 1 });
+        Expect(Rejected(), "gap accepted");
+        Write(2, Array.Empty<byte>());
+        Expect(Rejected(), "empty frame accepted");
+        Write(2, new byte[] { 1 });
+        ProfessionalRenderService.ValidatePngSequence(folder, 3, CancellationToken.None);
+        Write(4, new byte[] { 1 });
+        Expect(Rejected(), "extra frame accepted");
+    }
+    finally { Directory.Delete(folder, true); }
+});
+
+Check("audio handoff disposal joins and cancellation failure is contained", () =>
+{
+    var source = new CancellationTokenSource();
+    using var registration = source.Token.Register(() => throw new InvalidOperationException("test"));
+    FfmpegTimelinePreviewPlayer.CancelPlaybackSafely(source, "test cancellation");
+    Expect(source.IsCancellationRequested, "failed callback prevented cancellation");
+    source.Dispose();
+    var worker = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var pcm = new NAudio.Wave.BufferedWaveProvider(new NAudio.Wave.WaveFormat(48000, 16, 2));
+    var output = new RealtimeAudioOutputProvider(new[] { pcm }, null, 0, 1);
+    var graph = new AudioGraphLease(output, new[] { pcm }, null, null,
+        new CancellationTokenSource(), worker.Task, true);
+    var handoff = new AudioGraphHandoff(graph, 0, 1, 30, CancellationToken.None, _ => { });
+    var a = handoff.DisposeAsync().AsTask();
+    var b = handoff.DisposeAsync().AsTask();
+    try { Expect(ReferenceEquals(a, b) && !b.IsCompleted, "disposal did not join"); }
+    finally { worker.TrySetResult(true); }
+    a.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+});
+
 Check("shared rational duration bound preserves frame-aligned and partial durations", () =>
 {
     foreach (var rate in SequenceFrameRate.Standard)
@@ -203,6 +256,10 @@ Check("shared rational duration bound preserves frame-aligned and partial durati
                 "partial frame was lost");
             Expect(GpuFirstFrameSchedule.LastExclusive(seconds, rate) == frame,
                 "GPU frame count diverged");
+            var partial = seconds + .001 / rate.Value;
+            Expect(SequenceTimecode.VideoFrameCount(partial, rate) == frame + 1 &&
+                SequenceTimecode.LastExclusive(SequenceTimecode.VideoDuration(partial, rate), rate) == frame + 1,
+                "software and GPU frame bounds diverged on partial duration");
         }
         Expect(SequenceTimecode.LastExclusive(0, rate) == 0 &&
             SequenceTimecode.LastExclusive(double.NaN, rate) == 0,
@@ -224,6 +281,9 @@ Check("project history coordinator trims across source and sequence domains", ()
         "source", Array.Empty<SourceCleanupChange>());
     source.Record(entry);
     IProjectHistory[] histories = { source, timeline };
+    var choices = new (string? Id, IProjectHistory History)[] { (null, source), ("seq", timeline) };
+    Expect(ReferenceEquals(ProjectHistoryCoordinator.Next(choices, false).History, source),
+        "cross-domain undo selection did not choose newest edit");
     ProjectHistoryCoordinator.Trim(histories, source.EstimatedBytes);
     Expect(timeline.Order(false) == 0 && source.Order(false) > 0,
         "budget did not evict oldest global edit");
@@ -3512,12 +3572,8 @@ Check("background cache preemption honours graph hash and short frame steps", ()
         "nearby one-frame seek destroyed relevant tile or sustained drag failed to cancel it");
 });
 
-Check("cache planning generation and GPU hang checks retain recovery ownership", () =>
+Check("GPU hang checks retain recovery ownership", () =>
 {
-    Expect(PreviewSchedulingPolicy.CurrentCachePlan(8, 8, cancelled: false) &&
-        !PreviewSchedulingPolicy.CurrentCachePlan(7, 8, cancelled: false) &&
-        !PreviewSchedulingPolicy.CurrentCachePlan(8, 8, cancelled: true),
-        "obsolete cache snapshot could resume worker during a new seek");
     Expect(!PreviewSchedulingPolicy.StalledGpuRender(
             rendering: false, TimeSpan.FromSeconds(12)) &&
         !PreviewSchedulingPolicy.StalledGpuRender(

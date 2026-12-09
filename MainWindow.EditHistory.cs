@@ -17,23 +17,17 @@ public partial class MainWindow
     private void TrimProjectHistory() =>
         ProjectHistoryCoordinator.Trim(ProjectHistories().ToArray(), 128L * 1024 * 1024);
 
-    private (string? Id, TimelineEditHistory? History, long Order) NextTimelineHistory(bool redo)
-    {
-        (string? Id, TimelineEditHistory? History, long Order) best = (null,null,0);
-        foreach (var h in TimelineHistories())
-        {
-            var order = h.History.Order(redo);
-            if (EditHistoryOrder.Prefer(order,best.Order,redo)) best=(h.Id,h.History,order);
-        }
-        return best;
-    }
+    private (string? Id, TimelineEditHistory? History, long Order) NextTimelineHistory(bool redo) =>
+        ProjectHistoryCoordinator.Next(TimelineHistories().Select(h => ((string?)h.Id, h.History)), redo);
 
     private void ReplayProjectHistory(bool redo, bool sourceOnly = false)
     {
         CommitEdit();
-        var timeline = NextTimelineHistory(redo);
+        var next = ProjectHistoryCoordinator.Next(
+            TimelineHistories().Select(h => ((string?)h.Id, (IProjectHistory)h.History))
+                .Prepend((null, (IProjectHistory)_sourceHistory)), redo);
         var sourceOrder = _sourceHistory.Order(redo);
-        if (EditHistoryOrder.Prefer(sourceOrder,timeline.Order,redo))
+        if (ReferenceEquals(next.History, _sourceHistory))
         {
             ReplaySourceEdit(redo);
             return;
@@ -44,10 +38,10 @@ public partial class MainWindow
                 "A timeline edit comes first. Use Undo/Redo to preserve project edit order.");
             return;
         }
-        if (timeline.History is null || timeline.Id is null)
+        if (next.History is not TimelineEditHistory timeline || next.Id is null)
         { SetStatus(redo ? "Nothing to redo." : "Nothing to undo."); return; }
-        if (timeline.Id != _project.ActiveSequenceId) SwitchToSequence(timeline.Id);
-        if (!ReferenceEquals(timeline.History,_editHistory))
+        if (next.Id != _project.ActiveSequenceId) SwitchToSequence(next.Id);
+        if (!ReferenceEquals(timeline,_editHistory))
         { SetStatus("The selected history is no longer available."); return; }
         ReplayTimelineHistory(redo);
     }

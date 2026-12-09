@@ -145,8 +145,18 @@ public static class SequenceTimecode
         var frames = duration * rate.Value;
         if (!double.IsFinite(frames) || frames >= long.MaxValue)
             throw new ArgumentOutOfRangeException(nameof(duration));
-        return Math.Max(0L, (long)Math.Ceiling(frames - 1e-8));
+        // Account for rational timestamp round-trip error at long durations.
+        var tolerance = Math.Max(1e-8, 2 * (Math.BitIncrement(frames) - frames));
+        return Math.Max(1L, checked((long)Math.Ceiling(frames - tolerance)));
     }
+
+    /// <summary>Bounded decoders and tiles use the same exclusive end as
+    /// transport/export; reject counts that cannot fit their integer APIs.</summary>
+    internal static int VideoFrameCount(double duration, SequenceFrameRate rate) =>
+        checked((int)LastExclusive(duration, rate));
+
+    internal static double VideoDuration(double duration, SequenceFrameRate rate, int prerollFrames = 0) =>
+        SecondsAt(checked(LastExclusive(duration, rate) + prerollFrames), rate);
 
     public static double SnapSeconds(double seconds, SequenceFrameRate rate) =>
         SecondsAt(FrameAt(seconds, rate), rate);

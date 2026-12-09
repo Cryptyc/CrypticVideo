@@ -1,24 +1,25 @@
 namespace CrypticVideo.Services;
 
-/// <summary>
-/// Owns a replaceable asynchronous operation, not its result. Replacement
-/// withdraws publication rights before requesting cancellation. The worker
-/// completes its own lease; cancellation callbacks finish before its source
-/// is disposed. Publication and replacement are serialized by the same gate.
-/// Keep publication callbacks short and do not synchronously wait for workers.
-/// </summary>
+/// <summary>Owns replaceable asynchronous work. The worker holds only a
+/// token-bearing identity; only its owner can cancel, publish or retire it.
+/// Publication and replacement serialize on one gate; callbacks and disposal
+/// are outside it. Keep publication actions short.</summary>
 internal sealed class LatestOperation
 {
     private readonly object _gate = new();
     private Lease? _current;
+    private readonly Dictionary<Lease, State> _operations = new();
 
     internal sealed class Lease
     {
+        internal CancellationToken Token { get; }
+        internal Lease(CancellationToken token) => Token = token;
+    }
+
+    private sealed class State
+    {
         internal readonly CancellationTokenSource Source = new();
         internal Task? Cancellation;
-        internal bool Completed;
-        internal CancellationToken Token { get; }
-        internal Lease() => Token = Source.Token;
     }
 
     internal bool IsActive { get { lock (_gate) return _current is not null; } }
@@ -28,7 +29,10 @@ internal sealed class LatestOperation
         lock (_gate)
         {
             CancelLocked();
-            return _current = new Lease();
+            var state = new State();
+            var lease = new Lease(state.Source.Token);
+            _operations.Add(lease, state);
+            return _current = lease;
         }
     }
 
@@ -41,9 +45,9 @@ internal sealed class LatestOperation
     {
         if (_current is not { } previous) return;
         _current = null;
-        // CancelAsync marks the token cancelled immediately, but does not
-        // execute arbitrary callbacks under the publication lock.
-        previous.Cancellation = previous.Source.CancelAsync();
+        var state = _operations[previous];
+        // Marks cancellation synchronously without invoking callbacks here.
+        state.Cancellation = state.Source.CancelAsync();
     }
 
     internal bool IsCurrent(Lease lease)
@@ -65,16 +69,15 @@ internal sealed class LatestOperation
 
     internal void Complete(Lease lease)
     {
-        Task? cancellation;
+        State? state;
         lock (_gate)
         {
-            if (lease.Completed) return;
-            lease.Completed = true;
+            // Foreign, forged and already retired leases have no authority.
+            if (!_operations.Remove(lease, out state)) return;
             if (ReferenceEquals(_current, lease)) _current = null;
-            cancellation = lease.Cancellation;
         }
-        if (cancellation is null) lease.Source.Dispose();
-        else _ = DisposeAfterCancellationAsync(lease.Source, cancellation);
+        if (state.Cancellation is null) state.Source.Dispose();
+        else _ = DisposeAfterCancellationAsync(state.Source, state.Cancellation);
     }
 
     private static async Task DisposeAfterCancellationAsync(CancellationTokenSource source, Task cancellation)

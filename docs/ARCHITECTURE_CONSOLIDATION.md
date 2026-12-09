@@ -40,3 +40,22 @@ Audio retirement callers join one teardown task, and cancellation callback
 exceptions no longer bypass the handoff or continuous playback cleanup.
 Added deterministic cache publication and audio retirement regression checks.
 These have not been executed; Windows validation is still required.
+
+
+## Second review — P1/P2 fixes
+
+PNG image delivery uses only an integer output frame limit, video-only FFmpeg
+canvas durations align to that frame count, and publication requires contiguous,
+nonempty numbered frames. Cache/preview/transport now share the rational frame
+bound, including a positive partial final frame; mixed audio/video export keeps
+its original sample duration. Playback advances by emitted frame boundaries.
+Live memory pressure is set by the UI, never restored by a planner snapshot.
+Queue preparation/readiness inspection is outside the publication gate; the
+worker rechecks readiness before rendering. Active cache cancellation is
+asynchronous and its callback task is joined before source disposal. Latest
+operation tokens are immutable and foreign completion is rejected. Stale
+refinement exits before taking the decode gate; completion needs no dispatcher.
+Playback stop and video replacement contain cancellation exceptions. Handoff
+shutdown is joinable. The shared history coordinator selects replay order as
+well as trimming, and obsolete conditional compilation/generation checks are
+removed. Headless regressions added; Windows build and runtime parity unverified.

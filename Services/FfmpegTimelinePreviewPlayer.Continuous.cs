@@ -584,9 +584,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
     {
         try
         {
-            var position = start;
+            var rate = sequence.FrameRate;
+            var endFrame = SequenceTimecode.LastExclusive(playbackEnd, rate);
+            var position = SequenceTimecode.SnapSeconds(start, rate);
             while (!token.IsCancellationRequested &&
-                   position < playbackEnd - .25 / sequence.FramesPerSecond)
+                   SequenceTimecode.FrameAt(position, rate) < endFrame)
             {
                 // Cached tiles are frame-accurate, lossless FFV1. Prefer
                 // them to rebuilding FFmpeg's full multi-input effect graph.
@@ -596,16 +598,14 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         out var frameOffset) && segment is not null)
                 {
                     var frames = Math.Min(segment.FrameCount - frameOffset,
-                        Math.Max(1, (int)Math.Ceiling(
-                            (playbackEnd - position) * sequence.FramesPerSecond - .0001)));
+                        checked((int)Math.Min(int.MaxValue, endFrame - SequenceTimecode.FrameAt(position, rate))));
                     RendererProfiler.CacheHit();
                     var played = await ProduceCachedFramesAsync(cache,
                         segment, frameOffset, position, frames, generation,
                         writer, token);
                     if (played > 0)
-                        position = Math.Round((position + played / (double)sequence.FramesPerSecond)
-                            * sequence.FramesPerSecond) / sequence.FramesPerSecond;
-                    if (played == frames || position >= playbackEnd - .25 / sequence.FramesPerSecond) continue;
+                        position = SequenceTimecode.SecondsAt(SequenceTimecode.FrameAt(position, rate) + played, rate);
+                    if (played == frames || SequenceTimecode.FrameAt(position, rate) >= endFrame) continue;
                     // Any usable prefix was already sent to the audio-clock
                     // queue; pick up at exactly the next uncached frame.
                 }
@@ -619,8 +619,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         sequence, position, windowSeconds);
                 var window = TimelinePreviewGraph.Slice(sequence, position,
                     Math.Min(windowSeconds, playbackEnd - position));
-                var expectedFrames = Math.Max(1,
-                    (int)Math.Ceiling(window.DurationSeconds * sequence.FramesPerSecond - .0001));
+                var expectedFrames = SequenceTimecode.VideoFrameCount(window.DurationSeconds, rate);
                 var frameIndex = 0;
                 var cuda = mode == PreviewDecodeMode.Auto &&
                     GpuCompositingSupport.CanTry(window);
@@ -727,7 +726,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         if (token.IsCancellationRequested) return;
                         await process.WaitForExitAsync(token);
                         if (process.ExitCode != 0 || frameIndex == currentIndex ||
-                            frameIndex < expectedFrames - 1)
+                            frameIndex < expectedFrames)
                             throw new InvalidOperationException(
                                 $"FFmpeg composite {backend} decoder failed at frame " +
                                 $"{frameIndex}/{expectedFrames}: " +
@@ -770,7 +769,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         Delete(script);
                     }
                 }
-                position = Math.Round((position + window.DurationSeconds) * sequence.FramesPerSecond) / sequence.FramesPerSecond;
+                position = SequenceTimecode.SecondsAt(
+                    SequenceTimecode.FrameAt(position, rate) + expectedFrames, rate);
             }
             writer.TryComplete();
         }

@@ -180,7 +180,7 @@ internal static class TimelinePreviewGraph
         var start = Math.Max(0, Math.Round(position * sequence.FramesPerSecond) /
             sequence.FramesPerSecond);
         var duration = Math.Min(windowSeconds, sequence.DurationSeconds - start);
-        if (duration < frame * .25)
+        if (duration <= 0 || !videoClock && duration < frame * .25)
             throw new InvalidOperationException("Playback is already at the end of the timeline.");
 
         var end = start + duration;

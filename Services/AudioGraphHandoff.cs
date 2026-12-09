@@ -225,6 +225,7 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
     private readonly Action<string> _failed;
     private RenderSequence? _requested;
     private Task? _worker;
+    private Task? _disposal;
     private bool _running;
     private bool _disposed;
     private string? _failure;
@@ -383,16 +384,22 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        Task? work;
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_disposal is not null) return new ValueTask(_disposal);
             _disposed = true;
             _requested = null;
-            work = _worker;
+            var work = _worker;
+            // Do not run cleanup inline under the coordinator gate.
+            _disposal = Task.Run(() => DisposeCoreAsync(work));
+            return new ValueTask(_disposal);
         }
+    }
+
+    private async Task DisposeCoreAsync(Task? work)
+    {
         try
         {
             try { await _cancel.CancelAsync().ConfigureAwait(false); }

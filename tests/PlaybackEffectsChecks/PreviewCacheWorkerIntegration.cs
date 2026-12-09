@@ -152,10 +152,12 @@ internal static class PreviewCacheWorkerIntegration
             cache.SetManualRange(ManualPrerenderRange.Create(0, .2, .2,
                 shortScene.FrameRate, 0, 1920));
             var ordinaryEstimate = cache.EstimatedTileRenderSeconds;
+            cache.SetManualMemoryPressure(true);
             cache.Schedule(shortScene, 0, token,
                 new PreviewSchedulingPolicy.CacheHints(HighMemoryPressure: true));
             if (!cache.ManualNeedsPlanning || cache.ManualStatus.Ready != 0)
                 throw new InvalidOperationException("Manual request did not defer under memory pressure.");
+            cache.SetManualMemoryPressure(false);
             cache.Schedule(shortScene, 0, token);
             using (var hdDeadline = CancellationTokenSource.CreateLinkedTokenSource(token))
             {

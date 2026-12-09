@@ -15,6 +15,20 @@ internal interface IProjectHistory
 
 internal static class ProjectHistoryCoordinator
 {
+    internal static (string? Id, THistory? History, long Order) Next<THistory>(
+        IEnumerable<(string? Id, THistory History)> histories, bool redo)
+        where THistory : class, IProjectHistory
+    {
+        (string? Id, THistory? History, long Order) best = (null, null, 0);
+        foreach (var item in histories)
+        {
+            var order = item.History.Order(redo);
+            if (EditHistoryOrder.Prefer(order, best.Order, redo))
+                best = (item.Id, item.History, order);
+        }
+        return best;
+    }
+
     internal static void ClearRedo(IEnumerable<IProjectHistory> histories)
     {
         foreach (var history in histories) history.ClearRedo();
