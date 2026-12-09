@@ -12,67 +12,25 @@ namespace CrypticVideo.Services;
 internal static class IntelligentMediaSearch
 {
     internal sealed record Observation(double Time, string Kind, string Text, float[]? Vector = null);
-    internal sealed record Index(int Version, MediaSourceFileStamp Stamp, string Generation,
-        string VisualModel, string AudioModel, Observation[] Items, bool Scenes = false);
-    internal sealed record Hit(MediaAsset Asset, double? Time, string Kind, string Text, double Score, MediaSourceFileStamp? Stamp = null, SourceTranscript? Transcript = null)
+    internal sealed record Hit(MediaAsset Asset, double? Time, string Kind, string Text, double Score,
+        MediaSourceFileStamp? Stamp = null, SourceTranscript? Transcript = null, bool GeneratedDialogue = false)
     {
         public override string ToString() => Asset.Name + (Time is double t ? $"  @ {t:0.000}s" : "") +
-            $"  [{Kind}]  {Text}";
+            $"  [{(GeneratedDialogue ? "generated dialogue" : Kind)}]  {Text}";
     }
 
-    private const int Version = 2, MaxBytes = 8 * 1024 * 1024;
+    private const int MaxBytes = 8 * 1024 * 1024;
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
     internal static string CacheDirectory => Path.Combine(Environment.GetFolderPath(
-        Environment.SpecialFolder.LocalApplicationData), "CrypticVideo", "MediaSearch", "v2");
-    private static string Key(MediaAsset asset) => Convert.ToHexString(SHA256.HashData(
-        Encoding.UTF8.GetBytes(Path.GetFullPath(asset.FilePath).ToUpperInvariant() + "\n" + asset.SourceGeneration)));
-    private static string CachePath(MediaAsset asset) => Path.Combine(CacheDirectory, Key(asset) + ".json");
-
-    internal static bool Valid(Index? index, MediaAsset asset) =>
-        index is not null && index.Version == Version && index.Generation == asset.SourceGeneration &&
-        index.Stamp.Matches(asset.FilePath) && index.VisualModel is { Length: <= 128 } &&
-        index.AudioModel is { Length: <= 128 } && index.Items is { Length: <= 512 } &&
-        index.Items.All(item => item is not null && double.IsFinite(item.Time) && item.Time >= 0 &&
-            item.Time <= Math.Max(0, asset.DurationSeconds) + .05 &&
-            (item.Kind is "visual" or "audio" or "scene") && item.Text is { Length: <= 2048 } &&
-            (item.Vector is null || (item.Kind == "visual" && ValidVector(item.Vector))));
-
-    private static bool ValidVector(float[] vector) => vector.Length is > 0 and <= 2048 &&
+        Environment.SpecialFolder.LocalApplicationData), "CrypticVideo", "MediaSearch", "v3");
+    internal static bool ValidVector(float[] vector) => vector.Length is > 0 and <= 2048 &&
         vector.All(float.IsFinite) && vector.Sum(x => (double)x * x) is > .90 and < 1.10;
 
-    internal static async Task<Index?> ReadAsync(MediaAsset asset, CancellationToken token)
+    internal static MediaSourceFileStamp? TryStamp(MediaAsset asset)
     {
-        try
-        {
-            var path = CachePath(asset);
-            var info = new FileInfo(path);
-            if (!info.Exists || info.Length > MaxBytes) return null;
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
-                32768, FileOptions.Asynchronous | FileOptions.SequentialScan);
-            if (stream.Length > MaxBytes) return null;
-            var result = await JsonSerializer.DeserializeAsync<Index>(stream, Json, token).ConfigureAwait(false);
-            return Valid(result, asset) ? result : null;
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException
-            or NotSupportedException) { return null; }
-    }
-
-    private static async Task WriteAsync(MediaAsset asset, Index index, CancellationToken token)
-    {
-        if (!Valid(index, asset)) throw new InvalidDataException("Media changed or analysis is invalid.");
-        Directory.CreateDirectory(CacheDirectory);
-        var destination = CachePath(asset);
-        var temp = destination + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        try
-        {
-            var data = JsonSerializer.SerializeToUtf8Bytes(index);
-            if (data.Length > MaxBytes) throw new InvalidDataException("Index exceeds 8 MiB.");
-            await File.WriteAllBytesAsync(temp, data, token).ConfigureAwait(false);
-            token.ThrowIfCancellationRequested();
-            if (!Valid(index, asset)) throw new InvalidDataException("Media changed during indexing.");
-            File.Move(temp, destination, overwrite: true);
-        }
-        finally { try { File.Delete(temp); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
+        try { return MediaSourceFileStamp.Capture(asset.FilePath); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        { return null; }
     }
 
     // Model identity covers local model directory, including configuration and weight
@@ -94,34 +52,89 @@ internal static class IntelligentMediaSearch
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(builder.ToString())));
     }
 
-    internal static async Task<Index> AnalyzeAsync(MediaAsset asset, string python, string visual,
-        string audio, CancellationToken token, bool force = false, bool scenes = false)
+    internal static async Task AnalyzeAsync(MediaAsset asset, string python, string visual,
+        string audio, CancellationToken token, bool force = false, bool scenes = false,
+        bool background = true)
     {
         var stamp = MediaSourceFileStamp.Capture(asset.FilePath);
-        visual = asset.HasVideo || asset.IsStillImage ? visual : "";
-        audio = asset.HasAudio ? audio : "";
-        var vk = ModelKey(visual); var ak = ModelKey(audio);
-        scenes = scenes && asset.HasVideo && !asset.IsStillImage && asset.DurationSeconds > 0;
-        if (vk.Length == 0 && ak.Length == 0 && !scenes) throw new InvalidOperationException("No applicable analysis selected.");
-        var existing = await ReadAsync(asset, token).ConfigureAwait(false);
-        if (!force && existing is not null && existing.VisualModel == vk && existing.AudioModel == ak && existing.Scenes == scenes)
-            return existing;
-        var cuts = scenes ? await DetectScenesAsync(asset, token).ConfigureAwait(false) : Array.Empty<Observation>();
-        var items = vk.Length > 0 || ak.Length > 0
-            ? await RunAsync<Observation[]>(python, new[] { "index", FfmpegMediaService.FindTool("ffmpeg"),
+        var store = MediaSearchIndexStore.Shared;
+        var priority = background ? GlobalResourceManager.Priority.Low : GlobalResourceManager.Priority.Normal;
+        var errors = new List<string>();
+        async Task Stage(string kind, Func<Task<string>> modelKey,
+            Func<CancellationToken, Task<Observation[]>> run)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                var key = await modelKey().ConfigureAwait(false);
+                var existing = await store.ReadHeaderAsync(asset, kind, stamp, token).ConfigureAwait(false);
+                if (!force && existing?.Model == key &&
+                    (kind != "visual" || await store.ReadAsync(asset, kind, stamp, token).ConfigureAwait(false) is not null)) return;
+                var items = await run(token).ConfigureAwait(false);
+                if (key != await modelKey().ConfigureAwait(false))
+                    throw new InvalidDataException("Model changed during analysis.");
+                await store.PublishAsync(asset, MediaSearchIndexStore.Create(asset, stamp, kind, key, items), token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception ex) when (!UiErrorGuard.IsFatal(ex)) { errors.Add(kind + ": " + ex.Message); }
+        }
+        if (scenes && asset.HasVideo && !asset.IsStillImage && asset.DurationSeconds > 0)
+            await Stage("scene", () => Task.FromResult("ffmpeg-scene-035-v1"),
+                t => DetectScenesAsync(asset, t, priority)).ConfigureAwait(false);
+
+        async Task<Observation[]> Model(string kind, string folder, CancellationToken t)
+        {
+            var cutHeader = kind == "visual" ? await store.ReadHeaderAsync(asset, "scene", stamp, t).ConfigureAwait(false) : null;
+            var cuts = cutHeader?.Items ?? Array.Empty<Observation>();
+            return await RunAsync<Observation[]>(python, new[] { "index", FfmpegMediaService.FindTool("ffmpeg"),
                 asset.FilePath, Math.Max(0, asset.DurationSeconds).ToString("R", CultureInfo.InvariantCulture),
-                asset.IsStillImage ? "1" : "0", visual, audio,
-                string.Join(",", cuts.Select(c => c.Time.ToString("R", CultureInfo.InvariantCulture))) }, token).ConfigureAwait(false)
-            : Array.Empty<Observation>();
-        if (items is null) throw new InvalidDataException("No analysis output.");
-        if (vk != ModelKey(visual) || ak != ModelKey(audio)) throw new InvalidDataException("Model changed during analysis.");
-        var index = new Index(Version, stamp, asset.SourceGeneration, vk, ak, items.Concat(cuts).ToArray(), scenes);
-        await WriteAsync(asset, index, token).ConfigureAwait(false);
-        return index;
+                asset.IsStillImage ? "1" : "0", kind == "visual" ? folder : "", kind == "audio" ? folder : "",
+                string.Join(",", cuts.Select(c => c.Time.ToString("R", CultureInfo.InvariantCulture))) }, t, priority).ConfigureAwait(false)
+                ?? throw new InvalidDataException("No analysis output.");
+        }
+        if (visual.Length > 0 && (asset.HasVideo || asset.IsStillImage))
+            await Stage("visual", () => Task.FromResult(ModelKey(visual)), t => Model("visual", visual, t)).ConfigureAwait(false);
+        if (audio.Length > 0 && asset.HasAudio)
+            await Stage("audio", () => Task.FromResult(ModelKey(audio)), t => Model("audio", audio, t)).ConfigureAwait(false);
+        if (errors.Count > 0) throw new InvalidOperationException(string.Join("; ", errors));
+    }
+
+    internal static async Task AnalyzeSpeechAsync(MediaAsset asset, MediaSearchSettings settings,
+        bool force, bool background, CancellationToken token)
+    {
+        var stamp = MediaSourceFileStamp.Capture(asset.FilePath);
+        var store = MediaSearchIndexStore.Shared;
+        string Identity()
+        {
+            var exe = MediaSourceFileStamp.Capture(settings.Whisper);
+            var model = MediaSourceFileStamp.Capture(settings.WhisperModel);
+            return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+                $"whisper-v1\n{exe}\n{model}")));
+        }
+        var key = Identity();
+        var existing = await store.ReadHeaderAsync(asset, "dialogue", stamp, token).ConfigureAwait(false);
+        if (!force && existing?.Model == key &&
+            await store.ReadAsync(asset, "dialogue", stamp, token).ConfigureAwait(false) is not null) return;
+        var clip = new TimelineClip { MediaId = asset.Id, Duration = asset.DurationSeconds, IsAudio = true };
+        var cues = await LocalTranscriptionService.TranscribeAsync(clip, asset, settings.Whisper,
+            settings.WhisperModel, null, token, wordCues: true, background: background, constrained: true).ConfigureAwait(false);
+        var transcript = TranscriptEditingService.Import(asset, cues, joinWordCues: true, trustSingleWordCues: false)
+            with { RecordingStamp = new(stamp.Size, stamp.LastWriteTicks) };
+        if (key != Identity()) throw new InvalidDataException("Whisper model changed during analysis.");
+        await store.PublishAsync(asset, MediaSearchIndexStore.Create(asset, stamp, "dialogue", key,
+            Array.Empty<Observation>(), transcript), token).ConfigureAwait(false);
+    }
+
+    internal static async Task<SourceTranscript?> GeneratedTranscriptAsync(MediaAsset asset, CancellationToken token)
+    {
+        if (TryStamp(asset) is not { } stamp) return null;
+        var c = await MediaSearchIndexStore.Shared.ReadAsync(asset, "dialogue", stamp, token).ConfigureAwait(false);
+        return c?.Payload.Transcript;
     }
 
     // Decode consecutive frames with FFmpeg's scene score.
-    internal static async Task<Observation[]> DetectScenesAsync(MediaAsset asset, CancellationToken token)
+    internal static async Task<Observation[]> DetectScenesAsync(MediaAsset asset, CancellationToken token,
+        GlobalResourceManager.Priority priority = GlobalResourceManager.Priority.Normal)
     {
         var info = new ProcessStartInfo { FileName = FfmpegMediaService.FindTool("ffmpeg"),
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
@@ -131,7 +144,7 @@ internal static class IntelligentMediaSearch
             "-vf", @"scale=320:-2,select=gt(scene\,0.35),metadata=print:key=lavfi.scene_score:file=-",
             "-fps_mode", "passthrough", "-frames:v", "192", "-f", "null", "NUL" }) info.ArgumentList.Add(arg);
         await using var child = await ChildProcess.StartScheduledAsync(info, "Detect scene boundaries", token,
-            GlobalResourceManager.Priority.Low, executionLimit: TimeSpan.FromMinutes(30)).ConfigureAwait(false);
+            priority, executionLimit: TimeSpan.FromMinutes(30)).ConfigureAwait(false);
         var execution = child.ExecutionToken;
         var cuts = new List<Observation>();
         while (await child.Process.StandardOutput.ReadLineAsync(execution).ConfigureAwait(false) is { } line)
@@ -151,23 +164,23 @@ internal static class IntelligentMediaSearch
     }
 
     internal sealed record TagSummary(MediaSourceFileStamp Stamp, string Generation,
-        IReadOnlyList<Observation> Items);
-    internal static async Task<IReadOnlyDictionary<string, TagSummary>> ReadTagsAsync(
-        IReadOnlyList<MediaAsset> assets, CancellationToken token)
+        IReadOnlyList<Observation> Items, SourceTranscript? GeneratedTranscript = null);
+
+    internal static async Task<TagSummary?> ReadTagsAsync(MediaAsset asset, bool includeDialogue, CancellationToken token)
     {
-        using var lease = await GlobalResourceManager.Shared.AcquireAsync(GlobalResourceManager.Priority.Normal,
-            1, 1, token, "Load generated media tags").ConfigureAwait(false);
-        token = lease.Token;
-        var results = new Dictionary<string, TagSummary>(StringComparer.Ordinal);
-        foreach (var asset in assets)
+        if (TryStamp(asset) is not { } stamp) return null;
+        var items = new List<Observation>();
+        foreach (var kind in new[] { "visual", "audio", "scene" })
         {
-            token.ThrowIfCancellationRequested();
-            var index = await ReadAsync(asset, token).ConfigureAwait(false);
-            if (index is not null) results[asset.Id] = new(index.Stamp, index.Generation,
-                index.Items.Select(i => i with { Vector = null }).ToArray());
+            var header = await MediaSearchIndexStore.Shared.ReadHeaderAsync(asset, kind, stamp, token).ConfigureAwait(false);
+            if (header is not null) items.AddRange(header.Items);
         }
-        return results;
+        var speech = includeDialogue && asset.SourceSettings.Transcript is null
+            ? (await MediaSearchIndexStore.Shared.ReadAsync(asset, "dialogue", stamp, token).ConfigureAwait(false))?.Payload.Transcript
+            : null;
+        return new(stamp, asset.SourceGeneration, items, speech);
     }
+
     internal static bool TagMatches(MediaAsset asset, string kind, string query,
         IReadOnlyDictionary<string, TagSummary>? tags) =>
         query.Length > 0 && tags is not null && tags.TryGetValue(asset.Id, out var tag) &&
@@ -176,7 +189,8 @@ internal static class IntelligentMediaSearch
 
     internal static bool HitCurrent(Hit hit) =>
         (hit.Stamp is null || hit.Stamp.Value.Matches(hit.Asset.FilePath)) &&
-        (hit.Transcript is null || (ReferenceEquals(hit.Transcript, hit.Asset.SourceSettings.Transcript) &&
+        (hit.GeneratedDialogue ? hit.Asset.SourceSettings.Transcript is null :
+            hit.Transcript is null || (ReferenceEquals(hit.Transcript, hit.Asset.SourceSettings.Transcript) &&
             TranscriptEditingService.RecordingCurrent(hit.Asset, hit.Transcript)));
 
     internal static async Task<(string Key, float[] Vector)> EmbedAsync(string python, string model,
@@ -184,13 +198,13 @@ internal static class IntelligentMediaSearch
     {
         var key = ModelKey(model);
         if (key.Length == 0 || query.Length is < 1 or > 512) throw new ArgumentException("Choose a CLIP model and query.");
-        var vector = await RunAsync<float[]>(python, new[] { "query", model, query }, token).ConfigureAwait(false);
+        var vector = await RunAsync<float[]>(python, new[] { "query", model, query }, token, GlobalResourceManager.Priority.Visible).ConfigureAwait(false);
         if (vector is null || !ValidVector(vector) || key != ModelKey(model))
             throw new InvalidDataException("Invalid text embedding or changed model.");
         return (key, vector);
     }
 
-    private static async Task<T?> RunAsync<T>(string python, string[] args, CancellationToken token)
+    private static async Task<T?> RunAsync<T>(string python, string[] args, CancellationToken token, GlobalResourceManager.Priority priority)
     {
         if (!File.Exists(python)) throw new FileNotFoundException("Choose a trusted Python executable.", python);
         var dir = Path.Combine(Path.GetTempPath(), "CrypticVideo-media-search-" + Guid.NewGuid().ToString("N"));
@@ -206,10 +220,11 @@ internal static class IntelligentMediaSearch
             info.Environment["TRANSFORMERS_OFFLINE"] = "1";
             info.Environment["OMP_NUM_THREADS"] = "1";
             info.Environment["MKL_NUM_THREADS"] = "1";
+            info.Environment["CUDA_VISIBLE_DEVICES"] = "";
             info.ArgumentList.Add("-I"); info.ArgumentList.Add(script); info.ArgumentList.Add(output);
             foreach (var arg in args) info.ArgumentList.Add(arg);
             await using var child = await ChildProcess.StartScheduledAsync(info, "Local media analysis", token,
-                GlobalResourceManager.Priority.Low, cpu: 1, disk: 1,
+                priority, cpu: 1, disk: 1,
                 executionLimit: TimeSpan.FromMinutes(30)).ConfigureAwait(false);
             var execution = child.ExecutionToken;
             var drain = child.Process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, execution);
@@ -226,10 +241,15 @@ internal static class IntelligentMediaSearch
         finally { try { Directory.Delete(dir, true); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     }
 
-    internal static bool DialogueMatches(MediaAsset asset, string query) =>
-        query.Length > 0 && asset.SourceSettings.Transcript is { } t &&
-        t.Generation == asset.SourceGeneration && TranscriptEditingService.RecordingCurrent(asset, t) &&
-        t.Passages.Any(p => Contains(p.Text + " " + p.Speaker, query));
+    internal static bool DialogueMatches(MediaAsset asset, string query, IReadOnlyDictionary<string, TagSummary>? tags = null)
+    {
+        var t = asset.SourceSettings.Transcript;
+        if (t is null && tags is not null && tags.TryGetValue(asset.Id, out var generated) &&
+            generated.Generation == asset.SourceGeneration && generated.Stamp.Matches(asset.FilePath))
+            t = generated.GeneratedTranscript;
+        return query.Length > 0 && t is not null && TranscriptEditingService.RecordingCurrent(asset, t) &&
+            t.Passages.Any(p => Contains(p.Text + " " + p.Speaker, query));
+    }
 
     private static bool Contains(string text, string query) =>
         text.Contains(query, StringComparison.OrdinalIgnoreCase);
@@ -277,27 +297,42 @@ internal static class IntelligentMediaSearch
                 var metadata = string.Join(" ", asset.Name, asset.Tags, asset.Notes, asset.Kind);
                 Add(new Hit(asset, null, "metadata", metadata, TextScore(metadata, query)));
             }
-            if ((kind is "all" or "dialogue") && asset.SourceSettings.Transcript is { } transcript &&
-                transcript.Generation == asset.SourceGeneration && TranscriptEditingService.RecordingCurrent(asset, transcript))
-                foreach (var p in transcript.Passages)
-                {
-                    token.ThrowIfCancellationRequested();
-                    Add(new Hit(asset, p.Start, "dialogue", p.Text, TextScore(p.Text + " " + p.Speaker, query), Transcript: transcript));
-                }
-            if (kind is "all" or "visual" or "audio" or "scene")
+            if (TryStamp(asset) is not { } stamp) continue;
+            if (kind is "all" or "dialogue")
             {
-                var index = await ReadAsync(asset, token).ConfigureAwait(false);
-                if (index is null) continue;
-                foreach (var item in index.Items)
-                {
-                    if (kind != "all" && kind != item.Kind) continue;
-                    var score = TextScore(item.Text, query);
-                    if (semantic is { } s && item.Kind == "visual" && s.Key == index.VisualModel)
+                var transcript = asset.SourceSettings.Transcript;
+                bool generated = transcript is null;
+                if (generated) transcript = (await MediaSearchIndexStore.Shared.ReadAsync(asset, "dialogue", stamp, token)
+                    .ConfigureAwait(false))?.Payload.Transcript;
+                if (transcript is not null && TranscriptEditingService.RecordingCurrent(asset, transcript))
+                    foreach (var p in transcript.Passages)
                     {
-                        var similarity = Similarity(item.Vector, s.Vector);
+                        token.ThrowIfCancellationRequested();
+                        Add(new Hit(asset, p.Start, "dialogue", p.Text, TextScore(p.Text + " " + p.Speaker, query),
+                            stamp, generated ? null : transcript, generated));
+                    }
+            }
+            foreach (var componentKind in new[] { "visual", "audio", "scene" })
+            {
+                if (kind != "all" && kind != componentKind) continue;
+                var header = await MediaSearchIndexStore.Shared.ReadHeaderAsync(asset, componentKind, stamp, token).ConfigureAwait(false);
+                if (header is null) continue;
+                float[]?[]? vectors = null;
+                if (semantic is { } sem && componentKind == "visual" && sem.Key == header.Model)
+                {
+                    var full = await MediaSearchIndexStore.Shared.ReadAsync(asset, componentKind, stamp, token).ConfigureAwait(false);
+                    if (full is not null) { header = full.Header; if (header.Model == sem.Key) vectors = full.Payload.Vectors; }
+                }
+                for (int i = 0; i < header.Items.Length; i++)
+                {
+                    var item = header.Items[i];
+                    var score = TextScore(item.Text, query);
+                    if (semantic is { } sem && vectors is not null)
+                    {
+                        var similarity = Similarity(vectors[i], sem.Vector);
                         if (similarity >= .20) score = Math.Max(score, similarity);
                     }
-                    Add(new Hit(asset, item.Time, item.Kind, item.Text, score, index.Stamp));
+                    Add(new Hit(asset, item.Time, item.Kind, item.Text, score, stamp));
                 }
             }
         }
@@ -336,7 +371,7 @@ with torch.inference_mode():
             return [duration * i / count for i in range(count)]
         def ffmpeg(t, extra):
             cmd = [ff, "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1",
-                   "-ss", format(t, ".6f"), "-i", source] + extra
+                   "-filter_threads", "1", "-ss", format(t, ".6f"), "-i", source, "-threads", "1"] + extra
             return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=90).stdout
         result = []
         if visual:
