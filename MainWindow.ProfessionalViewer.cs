@@ -15,12 +15,15 @@ namespace CrypticVideo;
 /// </summary>
 public partial class MainWindow
 {
+    private NativeHdrMonitorWindow? _nativeHdrMonitor;
     private ProfessionalViewerOverlay? _professionalViewerOverlay;
     private Button? _professionalGuidesButton, _professionalSignalButton,
         _professionalZebraButton, _professionalHdrButton;
     private TextBlock? _professionalMonitorStatus;
     private TextBlock? _professionalScopesNote;
     private bool _professionalGpuScopesSuspended;
+    private bool _nativeScopeSampleAvailable;
+    private ViewerSignalMode _scopeSignalMode;
     private ViewerGuideMode _professionalGuide = ViewerGuideMode.Off;
     private ViewerSignalMode _professionalSignal = ViewerSignalMode.Clean;
     private double _professionalZebraThreshold = .90;
@@ -131,6 +134,62 @@ public partial class MainWindow
             "The source HDR working space and final HDR export remain intact. " +
             "Requires an eligible 16:9 sequence no longer than five minutes.");
         tools.Children.Add(_professionalHdrButton);
+        var nativeHdr = new Button
+        {
+            Content = "Native HDR monitor", Classes = { "ghost" },
+            Padding = new Avalonia.Thickness(9, 5), FontSize = 11
+        };
+        ToolTip.SetTip(nativeHdr, "Experimental independent HDR10 monitor. Requires Windows HDR and matching original 10-bit tagged PQ/HLG video. Unsupported edits retain the SDR viewer.");
+        nativeHdr.Click += (_, _) =>
+        {
+            try
+            {
+                if (_nativeHdrMonitor is not null) { _nativeHdrMonitor.Activate(); return; }
+                var project = _project;
+                var sequence = project.ActiveSequenceId;
+                var revision = _revision;
+                var proxies = _proxies.Revision;
+                // Confidence monitoring must not inherit the main viewer's effect bypass/proxy substitution.
+                var snapshot = TimelineRenderService.Capture(project);
+                var plan = GpuCompositePlan.Build(snapshot, project.Media.ToArray(), nativeHdr: true);
+                var window = new NativeHdrMonitorWindow(plan, project.ColourSettings, () =>
+                    !_closing && ReferenceEquals(project, _project) &&
+                    sequence == project.ActiveSequenceId && revision == _revision &&
+                    proxies == _proxies.Revision ? project.PlayheadSeconds : null);
+                _nativeHdrMonitor = window;
+                window.Closed += (_, _) => { if (ReferenceEquals(_nativeHdrMonitor, window)) _nativeHdrMonitor = null; };
+                window.Show(this);
+            }
+            catch (Exception ex) { _nativeHdrMonitor = null; SetStatus("Native HDR monitor unavailable: " + ex.Message); }
+        };
+        tools.Children.Add(nativeHdr);
+        var inspectDisplay = new Button
+        {
+            Content = "Inspect display", Classes = { "ghost" }, FontSize = 11,
+            Padding = new Avalonia.Thickness(9, 5)
+        };
+        ToolTip.SetTip(inspectDisplay,
+            "Query the current Windows DXGI output; this does not enable HDR presentation.");
+        inspectDisplay.Click += async (_, _) =>
+        {
+            var window = TryGetPlatformHandle()?.Handle ?? IntPtr.Zero;
+            inspectDisplay.IsEnabled = false;
+            try
+            {
+                var description = await Task.Run(() => NativeGpuCompositor.InspectDisplay(window));
+                if (!_closing)
+                {
+                    SetStatus(description);
+                    ToolTip.SetTip(inspectDisplay, description);
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!_closing) SetStatus("DXGI display inspection failed: " + ex.Message);
+            }
+            finally { if (!_closing) inspectDisplay.IsEnabled = true; }
+        };
+        tools.Children.Add(inspectDisplay);
         _professionalMonitorStatus = new TextBlock
         {
             Text = "Rec.709 monitor", FontSize = 10,
@@ -147,19 +206,24 @@ public partial class MainWindow
     {
         if (_professionalScopesNote is null) return;
         var gpuDisplay = ProfessionalGpuDisplayActive();
-        if (gpuDisplay != _professionalGpuScopesSuspended)
+        if (gpuDisplay != _professionalGpuScopesSuspended || _scopeSignalMode != _professionalSignal)
         {
             // No CPU BGRA frame exists for the native presentation path.
             // Clear old plots rather than presenting stale SDR scopes as
             // if they described the live GPU/HDR monitor.
             _videoScopes?.Reset();
             _lastScopeFrame = -1;
+            _nativeScopeSampleAvailable = false;
         }
         _professionalGpuScopesSuspended = gpuDisplay;
+        _scopeSignalMode = _professionalSignal;
         SetProfessionalText(_professionalScopesNote, gpuDisplay
-            ? "GPU monitor active: software scopes are unavailable for " +
-              "this output (no GPU readback). Zebra/false colour analyse " +
-              "the display-referred GPU signal; not calibrated HDR nits."
+            ? _professionalSignal != ViewerSignalMode.Clean
+                ? "GPU scopes paused while zebra/false colour overlays are active. Select Clean."
+                : _nativeScopeSampleAvailable
+                    ? "GPU-computed Rec.709 SDR scopes · compact bin readback · not HDR nits."
+                    : "Waiting for GPU scope sample (requires rebuilt native DLL; may skip under load)."
+
             : "Analysing composited SDR BGRA8 preview (Rec.709 chroma " +
               "approximation), up to 10×/s. Not HDR mastering scopes.");
     }

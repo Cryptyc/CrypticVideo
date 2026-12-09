@@ -992,6 +992,21 @@ Check("native delivery validator fails closed on wrong timing, colour, streams o
     Reject(valid.Replace("\"channels\":2,\"start_time\":\"0.000000\"", "\"channels\":2,\"start_time\":\"0.200000\""));
     Reject(valid.Replace("\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"10.010000\"", "\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"11.010000\""));
     Reject(valid, audio: false);
+    var hdrSettings=settings with { Codec=ExportVideoCodec.Hevc, OutputColour=VideoColourSpace.Rec2020Pq };
+    var hdr=valid.Replace("h264","hevc").Replace("yuv420p","yuv420p10le")
+        .Replace("\"width\":1920", "\"profile\":\"Main 10\",\"chroma_location\":\"left\",\"width\":1920")
+        .Replace("\"color_space\":\"bt709\"","\"color_space\":\"bt2020nc\"")
+        .Replace("\"color_transfer\":\"bt709\"","\"color_transfer\":\"smpte2084\"")
+        .Replace("\"color_primaries\":\"bt709\"","\"color_primaries\":\"bt2020\"");
+    NativeGpuExportService.ValidateMetadata(hdr,hdrSettings,rate,300,true);
+    foreach(var bad in new[]{hdr.Replace("Main 10","Main"),hdr.Replace("\"left\"","\"center\""),
+        hdr.Replace("smpte2084","bt709"),hdr.Replace("yuv420p10le","yuv420p")})
+    {
+        bool rejected=false;
+        try { NativeGpuExportService.ValidateMetadata(bad,hdrSettings,rate,300,true); }
+        catch(InvalidOperationException) { rejected=true; }
+        Expect(rejected,"HDR delivery with wrong profile, siting or transfer was accepted");
+    }
 });
 
 Check("isolated native worker protocol is bounded, preserves uniforms and rejects bad handshakes", () =>

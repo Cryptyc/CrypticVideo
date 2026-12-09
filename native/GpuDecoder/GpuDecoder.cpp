@@ -18,7 +18,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -236,6 +236,7 @@ struct Decoder {
     bool hwFormatChosen{false};
     std::wstring error;
     int width{}, height{};
+    int hdrProfile{}; // 0=SDR, 1=PQ, 2=HLG; HDR outputs full-range Rec.2020 PQ RGB10
     int sourceWidth{}, sourceHeight{};
     ComPtr<ID3D11Device> device;
     ComPtr<ID3D11DeviceContext> context;
@@ -290,7 +291,9 @@ struct Decoder {
     }
 
     void Open(const std::wstring& path, int targetWidth, int targetHeight,
-        unsigned int slots=kOutputs) {
+        unsigned int slots=kOutputs, int profile=0) {
+        hdrProfile=profile;
+        if(profile<0 || profile>2 || (profile && slots!=1)) Fail("Invalid HDR decoder mode.");
         if(slots!=1 && slots!=kOutputs) Fail("Invalid decoder output count.");
         outputCount=slots;
         if (path.empty() || targetWidth < 2 || targetHeight < 2 ||
@@ -379,11 +382,12 @@ struct Decoder {
         CheckHr(videoDevice->CreateVideoProcessorEnumerator(
             &desc, &enumerator), "Cannot create D3D11 video processor");
         UINT supportedFormats{};
+        const auto outputFormat=hdrProfile?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM;
         CheckHr(enumerator->CheckVideoProcessorFormat(
-            DXGI_FORMAT_B8G8R8A8_UNORM, &supportedFormats),
+            outputFormat, &supportedFormats),
             "D3D11 output format query failed");
         if (!(supportedFormats & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT))
-            Fail("D3D11 driver cannot convert video into BGRA8.");
+            Fail("D3D11 driver cannot convert video into the requested RGB output.");
         CheckHr(videoDevice->CreateVideoProcessor(enumerator.Get(), 0,
             &processor), "Cannot create D3D11 colour converter");
         D3D11_QUERY_DESC fenceDesc{};
@@ -403,6 +407,23 @@ struct Decoder {
         outputColour.YCbCr_Matrix = 1;
         videoContext->VideoProcessorSetOutputColorSpace(
             processor.Get(), &outputColour);
+        if(hdrProfile) {
+            ComPtr<ID3D11VideoContext1> explicitContext;
+            ComPtr<ID3D11VideoProcessorEnumerator1> explicitEnumerator;
+            CheckHr(videoContext.As(&explicitContext),"HDR requires video context 1");
+            CheckHr(enumerator.As(&explicitEnumerator),"HDR requires video enumerator 1");
+            const auto inputSpace=hdrProfile==1?
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020:
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020;
+            const auto outputSpace=DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+            BOOL supported=FALSE;
+            CheckHr(explicitEnumerator->CheckVideoProcessorFormatConversion(
+                DXGI_FORMAT_P010,inputSpace,outputFormat,outputSpace,&supported),
+                "Query P010 HDR colour conversion");
+            if(!supported) Fail("Driver does not support explicit P010 to Rec.2020 PQ RGB10.");
+            explicitContext->VideoProcessorSetStreamColorSpace1(processor.Get(),0,inputSpace);
+            explicitContext->VideoProcessorSetOutputColorSpace1(processor.Get(),outputSpace);
+        }
         videoContext->VideoProcessorSetStreamFrameFormat(
             processor.Get(), 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         videoContext->VideoProcessorSetStreamAutoProcessingMode(
@@ -426,7 +447,7 @@ struct Decoder {
             tex.Height = static_cast<UINT>(height);
             tex.MipLevels = 1;
             tex.ArraySize = 1;
-            tex.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            tex.Format = outputFormat;
             tex.SampleDesc.Count = 1;
             tex.Usage = D3D11_USAGE_DEFAULT;
             tex.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
@@ -461,6 +482,13 @@ struct Decoder {
         // 10-bit SDR P010 and 8-bit SDR NV12 are supported. PQ/HLG HDR
         // requires the later FP16/colour-managed renderer: never display
         // it with an incorrect SDR transfer function.
+        if(hdrProfile) {
+            if(frame->color_trc!=(hdrProfile==1?AVCOL_TRC_SMPTE2084:AVCOL_TRC_ARIB_STD_B67) ||
+               frame->color_primaries!=AVCOL_PRI_BT2020 || frame->colorspace!=AVCOL_SPC_BT2020_NCL ||
+               frame->color_range!=AVCOL_RANGE_MPEG ||
+               frame->chroma_location!=(hdrProfile==1?AVCHROMA_LOC_LEFT:AVCHROMA_LOC_TOPLEFT))
+                Fail("HDR source must carry matching explicit transfer, Rec.2020, limited range and chroma siting.");
+        } else {
         if (frame->color_trc == AVCOL_TRC_SMPTE2084 ||
             frame->color_trc == AVCOL_TRC_ARIB_STD_B67 ||
             frame->color_primaries == AVCOL_PRI_BT2020 ||
@@ -471,6 +499,7 @@ struct Decoder {
             Fail("Non-Rec.709 YCbCr requires the established colour-managed FFmpeg renderer.");
         if (frame->color_range == AVCOL_RANGE_JPEG)
             Fail("Full-range YCbCr needs the colour-managed FFmpeg renderer.");
+        }
         if (frame->sample_aspect_ratio.num > 0 &&
             frame->sample_aspect_ratio.den > 0 &&
             frame->sample_aspect_ratio.num != frame->sample_aspect_ratio.den)
@@ -483,6 +512,7 @@ struct Decoder {
         if (description.Format != DXGI_FORMAT_NV12 &&
             description.Format != DXGI_FORMAT_P010)
             Fail("D3D11 hardware frame is not NV12 or P010.");
+        if(hdrProfile && description.Format!=DXGI_FORMAT_P010) Fail("HDR requires a P010 hardware surface.");
         if (arraySlice >= description.ArraySize)
             Fail("Invalid D3D11VA decoded frame array index.");
         UINT formats{};
@@ -784,13 +814,13 @@ extern "C" {
 __declspec(dllexport) unsigned int __cdecl cv_gpu_abi() noexcept { return 3; }
 static int OpenDecoderWithSlots(
     const wchar_t* path, int width, int height, void** result,
-    unsigned int slots) noexcept {
+    unsigned int slots,int profile=0) noexcept {
     if (!result) return -1;
     *result = nullptr;
     try {
         if (!path) Error("No video source path provided.");
         auto instance = std::make_unique<Decoder>();
-        instance->Open(path, width, height, slots);
+        instance->Open(path, width, height, slots,profile);
         *result = instance.release();
         lastError.clear();
         return 0;
@@ -809,6 +839,9 @@ __declspec(dllexport) int __cdecl cv_gpu_open(
 int __cdecl cv_gpu_open_compositor(
     const wchar_t* path,int width,int height,void** result) noexcept {
     return OpenDecoderWithSlots(path,width,height,result,1);
+}
+int __cdecl cv_gpu_open_hdr_compositor(const wchar_t* path,int width,int height,int profile,void** result) noexcept {
+    return OpenDecoderWithSlots(path,width,height,result,1,profile);
 }
 __declspec(dllexport) int __cdecl cv_gpu_decode(
     void* handle, double seconds, int slot, double* pts, int* depth) noexcept {

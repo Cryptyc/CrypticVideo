@@ -993,6 +993,7 @@ public partial class MainWindow : Window
         return await window.ShowDialog<string>(this) ?? "Cancel";
     }
 
+    private bool _waitingForHdrShutdown;
     private async void MainWindow_Closing(object? sender, WindowClosingEventArgs e)
     {
         CancelVoiceoverTake();
@@ -1002,6 +1003,16 @@ public partial class MainWindow : Window
             // owned floating windows, so the detached timeline's Closed
             // handler cannot reattach controls during owner teardown.
             _closing = true;
+            if (_nativeHdrMonitor is { } hdr)
+            {
+                e.Cancel=true;
+                if (_waitingForHdrShutdown) return;
+                _waitingForHdrShutdown=true;
+                try { await hdr.ShutdownAsync(); }
+                finally { _waitingForHdrShutdown=false; }
+                _allowClose=true;
+                Close();
+            }
             return;
         }
         e.Cancel = true;

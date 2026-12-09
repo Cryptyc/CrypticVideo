@@ -15,6 +15,7 @@ internal static class NativeGpuExportService
 {
     internal const string OptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_GPU_EXPORT";
     internal const int MaximumParitySamples = 32;
+    internal const string HdrOptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_NATIVE_HDR_EXPORT";
     private static readonly SemaphoreSlim NativeSession = new(1, 1);
 
     internal static bool Enabled => string.Equals(
@@ -26,11 +27,14 @@ internal static class NativeGpuExportService
     internal static bool SupportsSettings(RenderSequence sequence, ExportSettings settings,
         bool background)
     {
+        var working = sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709;
+        var hdr = VideoColourManagement.Hdr(working);
+        if (hdr && (!string.Equals(Environment.GetEnvironmentVariable(HdrOptInVariable), "1", StringComparison.Ordinal) ||
+            settings.Codec != ExportVideoCodec.Hevc || settings.OutputColour != working)) return false;
         if (background || settings.AudioLayout != AudioDeliveryLayout.Stereo || settings.Format != ProfessionalExportFormat.Mp4 ||
             settings.Mode is not (ExportEncoderMode.Automatic or ExportEncoderMode.HardwareOnly) ||
             settings.Codec is not (ExportVideoCodec.H264 or ExportVideoCodec.Hevc) ||
-            settings.OutputColour != VideoColourSpace.Rec709 || settings.SdrPreview ||
-            (sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) != VideoColourSpace.Rec709 ||
+            settings.OutputColour != working || settings.SdrPreview ||
             settings.TwoPass || settings.SubtitleFile is not null || settings.SubtitleSrtText is not null ||
             settings.CaptionDelivery != SubtitleDeliveryMode.BurnIn ||
             settings.Width is < 128 or > 3840 || settings.Height is < 128 or > 2160 ||
@@ -40,9 +44,10 @@ internal static class NativeGpuExportService
             !sequence.FrameRate.IsValid ||
             sequence.Clips.Any(c => c.NestedSequence is not null || c.PreviewVideoPath is not null ||
                 (!c.IsAudio && !c.IsAdjustmentLayer &&
-                    c.ColourInfo is { } colour && (colour.BitDepth != 8 ||
-                        colour.Profile != VideoColourSpace.Rec709 ||
-                        (!c.IsStillImage && (colour.FullRange || colour.Rgb))))))
+                    ((hdr && (c.IsStillImage || c.ColourInfo is not { BitDepth: 10, Override: SourceColourOverride.Auto })) ||
+                    c.ColourInfo is { } colour && (colour.BitDepth != (hdr ? 10 : 8) ||
+                        colour.Profile != working ||
+                        (!c.IsStillImage && (colour.FullRange || colour.Rgb)))))))
             return false;
 
         var frames = sequence.DurationSeconds * sequence.FramesPerSecond;
@@ -173,6 +178,7 @@ internal static class NativeGpuExportService
         {
             progress?.Report(new RenderProgress(0, "Checking native GPU export sources…"));
             var samples = ParityFrames(sequence);
+            var hdr = VideoColourManagement.Hdr(settings.OutputColour);
             using var sourceLease = new SourceReadLease(sequence, token);
             // Probe originals rather than using UI media/proxy metadata or
             // inventing dimensions from the sequence canvas.
@@ -183,9 +189,9 @@ internal static class NativeGpuExportService
             {
                 token.ThrowIfCancellationRequested();
                 var asset = await FfmpegMediaService.ProbeAsync(source, token).ConfigureAwait(false);
-                if (!asset.HasVideo || asset.ColourInfo is not
-                    { BitDepth: 8, Profile: VideoColourSpace.Rec709, FullRange: false, Rgb: false } ||
-                    asset.PixelFormat is not ("yuv420p" or "nv12") ||
+                if (!asset.HasVideo || asset.ColourInfo is not { FullRange: false, Rgb: false } info ||
+                    info.BitDepth != (hdr ? 10 : 8) || info.Profile != settings.OutputColour ||
+                    (hdr ? asset.PixelFormat is not ("yuv420p10le" or "p010le") : asset.PixelFormat is not ("yuv420p" or "nv12")) ||
                     asset.RotationDegrees != 0 ||
                     !double.IsFinite(asset.FramesPerSecond) ||
                     !double.IsFinite(asset.NominalFramesPerSecond) ||
@@ -213,7 +219,7 @@ internal static class NativeGpuExportService
             }
             if (media.Count == 0)
                 throw new NotSupportedException("Native export requires at least one video source.");
-            var plan = GpuCompositePlan.Build(sequence, media);
+            var plan = GpuCompositePlan.Build(sequence, media,nativeHdr:hdr);
             if (plan.PreparedByFfmpeg ||
                 !plan.Layers.Any(l => !l.IsAdjustment && !l.Clip.IsStillImage &&
                     l.Clip.Start <= 0 && l.Clip.Start + l.Clip.Duration > 0))
@@ -237,6 +243,8 @@ internal static class NativeGpuExportService
                 await MuxAsync(sequence, settings, video, output, script, token).ConfigureAwait(false);
                 progress?.Report(new RenderProgress(.94, "Checking native export frame count and colour…"));
                 await ValidateContainerAsync(sequence, settings, output, count, token).ConfigureAwait(false);
+                if (settings.OutputColour == VideoColourSpace.Rec2020Pq)
+                    await ValidateHdrLightAsync(sequence,output,token).ConfigureAwait(false);
                 progress?.Report(new RenderProgress(.97, "Comparing decoded delivery against FFmpeg reference…"));
                 await ValidateParityAsync(sequence, settings, output, script,
                     samples, token).ConfigureAwait(false);
@@ -340,12 +348,30 @@ internal static class NativeGpuExportService
     {
         var info = Tool("ffprobe");
         Add(info, "-v", "error", "-show_entries",
-            "stream=codec_name,codec_type,width,height,pix_fmt,avg_frame_rate,nb_frames,start_time,duration,color_range,color_space,color_transfer,color_primaries,sample_rate,channels",
+            "stream=codec_name,codec_type,width,height,pix_fmt,profile,chroma_location,avg_frame_rate,nb_frames,start_time,duration,color_range,color_space,color_transfer,color_primaries,sample_rate,channels",
             "-of", "json", output);
         var json = await RunTextAsync(info, "Native delivery metadata validation", token,
             TimeSpan.FromSeconds(45)).ConfigureAwait(false);
         ValidateMetadata(json, settings, sequence.FrameRate, count,
             TimelineRenderService.HasAudio(sequence));
+    }
+
+    private static async Task ValidateHdrLightAsync(RenderSequence sequence,string path,CancellationToken token)
+    {
+        var colour=sequence.ColourSettings ?? new ColourManagementSettings();
+        if (colour.ExportMaxCll==0 && colour.ExportMaxFall==0) return;
+        var info=Tool("ffprobe");
+        Add(info,"-v","error","-read_intervals","%+#32","-select_streams","v:0","-show_frames","-of","json",path);
+        var json=await RunTextAsync(info,"HDR10 content light validation",token,TimeSpan.FromSeconds(45)).ConfigureAwait(false);
+        using var doc=JsonDocument.Parse(json);
+        if (doc.RootElement.TryGetProperty("frames",out var frames))
+            foreach (var frame in frames.EnumerateArray())
+                if (frame.TryGetProperty("side_data_list",out var data))
+                    foreach (var item in data.EnumerateArray())
+                        if (item.TryGetProperty("max_content",out var cll) && item.TryGetProperty("max_average",out var fall) &&
+                            cll.ToString()==colour.ExportMaxCll.ToString(CultureInfo.InvariantCulture) &&
+                            fall.ToString()==colour.ExportMaxFall.ToString(CultureInfo.InvariantCulture)) return;
+        throw new InvalidOperationException("Native encoder did not preserve requested HDR10 MaxCLL/MaxFALL; falling back.");
     }
 
     internal static void ValidateMetadata(string json, ExportSettings settings,
@@ -372,16 +398,20 @@ internal static class NativeGpuExportService
             int.TryParse(rational[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var n) &&
             int.TryParse(rational[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out var d) &&
             n > 0 && d > 0 && (long)n * rate.Denominator == (long)d * rate.Numerator;
+        var hdr=VideoColourManagement.Hdr(settings.OutputColour);
         var duration = Real(v, "duration");
         var start = Real(v, "start_time");
         if (Value(v, "codec_name") != (settings.Codec == ExportVideoCodec.Hevc ? "hevc" : "h264") ||
             Integer(v, "width") != settings.Width || Integer(v, "height") != settings.Height ||
-            Value(v, "pix_fmt") != "yuv420p" || !correctRate || Integer(v, "nb_frames") != count ||
+            Value(v, "pix_fmt") != (hdr ? "yuv420p10le" : "yuv420p") ||
+            (hdr && (Value(v,"profile")!="Main 10" || Value(v,"chroma_location") !=
+                (settings.OutputColour==VideoColourSpace.Rec2020Hlg?"topleft":"left"))) || !correctRate || Integer(v, "nb_frames") != count ||
             !double.IsFinite(duration) || Math.Abs(duration - count / rate.Value) > .001 ||
             !double.IsFinite(start) || Math.Abs(start) > .001 ||
-            Value(v, "color_range") != "tv" || Value(v, "color_space") != "bt709" ||
-            Value(v, "color_transfer") != "bt709" || Value(v, "color_primaries") != "bt709")
-            throw new InvalidOperationException("Native delivery failed frame/timebase/Rec.709 validation.");
+            Value(v, "color_range") != "tv" || Value(v, "color_space") != VideoColourManagement.MatrixTag(settings.OutputColour) ||
+            Value(v, "color_transfer") != VideoColourManagement.TransferTag(settings.OutputColour) ||
+            Value(v, "color_primaries") != VideoColourManagement.PrimariesTag(settings.OutputColour))
+            throw new InvalidOperationException("Native delivery failed frame/timebase/colour validation.");
         if (hasAudio && (Value(audios[0], "codec_name") != "aac" ||
             Integer(audios[0], "sample_rate") != 48000 || Integer(audios[0], "channels") != 2 ||
             !double.IsFinite(Real(audios[0], "start_time")) ||
@@ -392,15 +422,17 @@ internal static class NativeGpuExportService
             throw new InvalidOperationException("Native delivery failed audio stream validation.");
     }
 
-    private static string Select(IReadOnlyList<long> frames, SequenceFrameRate rate) =>
+    private static string Select(IReadOnlyList<long> frames, SequenceFrameRate rate,string format) =>
         "select='" + string.Join("+", frames.Select(n => "eq(n\\," +
             n.ToString(CultureInfo.InvariantCulture) + ")")) +
-        "',setpts=N/(" + rate.Ffmpeg + "*TB),format=bgra";
+        "',setpts=N/(" + rate.Ffmpeg + "*TB),format=" + format;
 
     private static async Task ValidateParityAsync(RenderSequence sequence, ExportSettings settings,
         string output, string script, IReadOnlyList<long> frames, CancellationToken token)
     {
-        var select = Select(frames, sequence.FrameRate);
+        var hdr=VideoColourManagement.Hdr(settings.OutputColour);
+        var format=hdr?"yuv420p10le":"bgra";
+        var select = Select(frames, sequence.FrameRate,format);
         // Reference is the production output graph at the requested delivery
         // resolution and YUV420p, not the 960x540 viewer or a rebased slice.
         var graph = TimelineRenderService.BuildFilterGraph(sequence, settings,
@@ -417,8 +449,8 @@ internal static class NativeGpuExportService
         foreach (var info in new[] { reference, actual })
             Add(info, "-an", "-frames:v", frames.Count.ToString(CultureInfo.InvariantCulture),
                 "-fps_mode", "passthrough", "-c:v", "rawvideo", "-threads:v", "1",
-                "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1");
-        var bytes = checked(settings.Width * settings.Height * 4);
+                "-pix_fmt", format, "-f", "rawvideo", "pipe:1");
+        var bytes = checked(settings.Width * settings.Height * (hdr?3:4));
         // Keep only two full-resolution frames in memory, even at 4K.
         // Serialize reference samples on disk; don't hold competing global
         // resource leases for two simultaneous FFmpeg processes.
@@ -432,6 +464,12 @@ internal static class NativeGpuExportService
         await ReadSamplesAsync(actual, "Native encoded samples", frames.Count, bytes, (index, pixels) =>
         {
             expected.ReadExactly(referencePixels);
+            if (hdr)
+            {
+                if (!HdrScopeMath.PassesTenBitYuv420Parity(referencePixels,pixels,settings.Width,settings.Height))
+                    throw new InvalidOperationException($"Native HDR delivery differs from 10-bit FFmpeg reference at frame {frames[index]}.");
+                return;
+            }
             var difference = RenderingFidelityService.Compare(referencePixels, pixels,
                 RenderingFidelityService.Limits.Native);
             if (!difference.Passed)

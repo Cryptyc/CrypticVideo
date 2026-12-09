@@ -306,7 +306,7 @@ public partial class MainWindow
         var picker = new ComboBox
         {
             ItemsSource = new[] { "All scopes", "RGB histogram",
-                "Luma waveform", "Vectorscope (UV)" },
+                "Luma waveform", "Vectorscope (UV)", "RGB parade" },
             SelectedIndex = 0, Margin = new Thickness(10, 9)
         };
         picker.SelectionChanged += (_, _) =>

@@ -35,12 +35,31 @@ public partial class MainWindow
     {
         var control = new NativeGpuCompositingSurface();
         _gpuCompositeSurface = control;
+        control.ScopesRequested = () => !_closing && _colourWorkspaceVisible &&
+            _videoScopes is not null && ProfessionalGpuDisplayActive();
+        control.ScopesInvalidated += () =>
+        {
+            _nativeScopeSampleAvailable=false;
+            if (ProfessionalGpuDisplayActive()) _videoScopes?.Reset();
+            RefreshProfessionalScopesStatus();
+        };
+        control.ScopesReady += sample =>
+        {
+            if (_closing || !_colourWorkspaceVisible || !ProfessionalGpuDisplayActive() ||
+                _professionalSignal != ViewerSignalMode.Clean) return;
+            RefreshProfessionalScopesStatus();
+            _videoScopes?.Update(sample);
+            _nativeScopeSampleAvailable = true;
+            RefreshProfessionalScopesStatus();
+        };
         control.ConfigureMonitoring(_professionalSignal,
             _professionalZebraThreshold);
 
         control.Ready += device =>
         {
             if (_closing) return;
+            _nativeScopeSampleAvailable = false;
+            _videoScopes?.Reset();
             if (_gpuCompositeNotice is { } notice)
             {
                 notice.IsVisible = true;

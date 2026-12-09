@@ -25,7 +25,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <d3dcompiler.h>
-#include <dxgi1_4.h>
+#include <dxgi1_6.h>
 #include <chrono>
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -42,9 +42,11 @@
 #include <vector>
 using Microsoft::WRL::ComPtr;
 #include "GpuExportEncoder.h"
+#include "GpuScopes.h"
 
 extern "C" {
 int __cdecl cv_gpu_open_compositor(const wchar_t*, int, int, void**) noexcept;
+int __cdecl cv_gpu_open_hdr_compositor(const wchar_t*,int,int,int,void**) noexcept;
 int __cdecl cv_gpu_decode(void*, double, int, double*, int*) noexcept;
 int __cdecl cv_gpu_decode_export(void*, double, int, double*, int*) noexcept;
 void* __cdecl cv_gpu_shared_handle(void*, int) noexcept;
@@ -431,6 +433,59 @@ float2 PSMask(VSOut i) : SV_TARGET {
     uv=(i.position.xy-.5)/MaskControl.zw;
     return float2(MaskGroup(uv,0),MaskGroup(uv,1));
 }
+// HDR sources are driver-converted to full-range PQ Rec.2020 RGB10.
+// Linear units are 10,000 nits; FP16 scratch preserves fractional light.
+float3 PqLinear(float3 pq) {
+    float3 p=pow(saturate(pq),1.0/(2523.0/32.0));
+    return pow(max(p-3424.0/4096.0,0)/max(2413.0/128.0-2392.0/128.0*p,1e-6),1.0/(2610.0/16384.0));
+}
+float3 LinearPq(float3 linearLight) {
+    float3 p=pow(saturate(linearLight),2610.0/16384.0);
+    return pow((3424.0/4096.0+2413.0/128.0*p)/(1+2392.0/128.0*p),2523.0/32.0);
+}
+float4 PSHdr(VSOut i):SV_TARGET {
+    float2 uv=i.uv;
+    float3 base=BaseImage.Sample(LinearSampler,uv).rgb;
+    float2 offset=uv-.5-Transform.xy;
+    float s=sin(Transform.w),c=cos(Transform.w);
+    float2 sourceUV=float2(c*offset.x+s*offset.y,-s*offset.x+c*offset.y)/max(.0001,Transform.z)+.5;
+    float3 result=base;
+    if(all(sourceUV>=0)&&all(sourceUV<=1)) {
+        // Decode each of four neighbours before interpolating; never
+        // interpolate PQ code values as if they were linear light.
+        uint w,h; LayerImage.GetDimensions(w,h);
+        float2 position=sourceUV*float2(w,h)-.5;
+        int2 origin=int2(floor(position)); float2 fraction=frac(position);
+        int2 edge=int2(w,h)-1;
+        float3 a=PqLinear(LayerImage.Load(int3(clamp(origin,0,edge),0)).rgb);
+        float3 b=PqLinear(LayerImage.Load(int3(clamp(origin+int2(1,0),0,edge),0)).rgb);
+        float3 c0=PqLinear(LayerImage.Load(int3(clamp(origin+int2(0,1),0,edge),0)).rgb);
+        float3 d=PqLinear(LayerImage.Load(int3(clamp(origin+1,0,edge),0)).rgb);
+        float3 top=lerp(lerp(a,b,fraction.x),lerp(c0,d,fraction.x),fraction.y);
+        float weight=saturate(Grade.x)*TransitionCoverage(uv);
+        result=lerp(base,top,weight);
+    }
+    return float4(Additional.z>.5?LinearPq(result):result,1);
+}
+// Viewer-only shoulder on absolute linear Rec.2020 light. Preserve RGB
+// ratios; scope and export textures remain untouched. Use the reported
+// display peak only when the driver supplies a credible value.
+float4 PSHdrDisplay(VSOut i):SV_TARGET {
+    float3 rgb=PqLinear(BaseImage.Load(int3(int2(i.position.xy),0)).rgb);
+    float peak=max(rgb.r,max(rgb.g,rgb.b));
+    float target=Additional.x, source=Additional.y;
+    if(target<1.0) {
+        // No unnecessary shoulder across the declared mastering range
+        // on a capable display. Compress only outlying highlights there.
+        float knee=source>target?target*.70:min(source,target*.95);
+        if(peak>knee) {
+            float span=max(target-knee,.00001);
+            float mapped=knee+span*(1-exp(-(peak-knee)/span));
+            rgb*=mapped/max(peak,.000001);
+        }
+    }
+    return float4(LinearPq(rgb),1);
+}
 float4 PSMain(VSOut i) : SV_TARGET {
     float2 uv=i.uv;
     float4 base=BaseImage.Sample(LinearSampler,uv);
@@ -765,6 +820,12 @@ class Compositor {
     ComPtr<ID3D11DeviceContext> _context;
     ComPtr<ID3D11VertexShader> _vs;
     ComPtr<ID3D11PixelShader> _ps, _maskPs;
+    int _hdrProfile{};
+    ComPtr<IDXGISwapChain4> _hdrSwap;
+    HWND _hdrWindow{};
+    HMONITOR _hdrMonitor{};
+    ComPtr<ID3D11PixelShader> _hdrDisplayPs;
+    float _hdrDisplayPeak=1.0f,_hdrSourcePeak=1.0f;
     ComPtr<ID3D11Buffer> _maskGeometry;
     ComPtr<ID3D11ShaderResourceView> _maskGeometryView;
     std::array<MaskCacheEntry,4> _maskCache;
@@ -783,6 +844,11 @@ class Compositor {
     ComPtr<ID3D11Texture2D> _staging;
     std::vector<std::unique_ptr<Source>> _sources;
     std::array<RenderTexture, 2> _pingpong;
+    GpuScopes _scopes;
+    RenderTexture _scopeSnapshot;
+    bool _scopeRequested{},_scopeSnapshotReady{};
+    DXGI_FORMAT _scratchFormat=DXGI_FORMAT_B8G8R8A8_UNORM;
+    bool _scratchFormatChosen{};
     std::array<unsigned,2> _scratchIdle{};
     std::chrono::steady_clock::time_point _lastCapture{};
     uint64_t _textureEvictions{};
@@ -884,6 +950,10 @@ class Compositor {
             __uuidof(ID3D11Texture2D),
             reinterpret_cast<void**>(source.texture.GetAddressOf())),
             "Decoder and GPU compositor devices cannot share D3D11 textures");
+        D3D11_TEXTURE2D_DESC desc{}; source.texture->GetDesc(&desc);
+        if(desc.Format!=(_hdrProfile?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM) ||
+           desc.Width!=static_cast<UINT>(_width) || desc.Height!=static_cast<UINT>(_height))
+            throw std::runtime_error("Decoder output format or dimensions do not match compositor.");
         Check(source.texture.As(&source.mutex),"D3D11VA layer has no keyed mutex");
         Check(_device->CreateShaderResourceView(source.texture.Get(),
             nullptr,&source.view),"Decoder source texture cannot be shader sampled");
@@ -898,7 +968,7 @@ class Compositor {
     void OpenDecoder(Source& source) {
         VerifySource(source);
         const DecoderKey key{Identify(source.path),_adapterId,_width,_height};
-        if(_hasAdapterId && _poolHealthy && !MemoryPressured()) {
+        if(!_hdrProfile && _hasAdapterId && _poolHealthy && !MemoryPressured()) {
             source.decoder=gDecoderPool.Take(key,_poolEpoch);
             if(source.decoder) {
                 try {
@@ -914,12 +984,13 @@ class Compositor {
                 CloseDecoder(source);
             }
         }
-        if(cv_gpu_open_compositor(source.path.c_str(),_width,_height,&source.decoder)!=0)
+        if((_hdrProfile?cv_gpu_open_hdr_compositor(source.path.c_str(),_width,_height,_hdrProfile,&source.decoder):
+            cv_gpu_open_compositor(source.path.c_str(),_width,_height,&source.decoder))!=0)
             throw std::runtime_error(
-                "Cannot create persistent D3D11VA decoder for GPU layer.");
+                "Cannot create persistent D3D11VA decoder for GPU layer (check source tags, codec and driver support).");
         BindDecoder(source);
         VerifySource(source);
-        if(_hasAdapterId && key.file.Matches(Identify(source.path)))
+        if(!_hdrProfile && _hasAdapterId && key.file.Matches(Identify(source.path)))
             source.decoderKey=key;
     }
 
@@ -1203,7 +1274,7 @@ class Compositor {
         header[5].w=static_cast<float>(_height);
         for(int mask=0;mask<count;++mask)
             if(static_cast<int>(params.maskBank[mask].z)==1)header[5].y=1;
-        auto* coverage=PrepareMask(params,header,count);
+        auto* coverage=_hdrProfile?nullptr:PrepareMask(params,header,count);
         header[9].w=coverage?1.0f:0.0f;
         _context->OMSetRenderTargets(1,output.target.GetAddressOf(),nullptr);
         _context->PSSetShader(_ps.Get(),nullptr,0);
@@ -1224,7 +1295,8 @@ class Compositor {
 
 public:
     explicit Compositor(const wchar_t* const* paths,int count,
-        int width,int height):_width(width),_height(height) {
+        int width,int height,int profile=0):_width(width),_height(height),_hdrProfile(profile) {
+        if(profile<0 || profile>2) throw std::runtime_error("Invalid HDR profile");
         if(!paths || count<1 || count>kMaxStages ||
             width<2 ||height<2 ||width>3840 ||height>2160 ||
             (width&1)||(height&1))
@@ -1251,6 +1323,8 @@ public:
                 throw std::runtime_error("GPU render plan contains null source path.");
             auto source=std::make_unique<Source>();
             std::wstring path(paths[i]);
+            if(_hdrProfile && (path.empty() || (path.size()>=4 && _wcsicmp(path.c_str()+path.size()-4,L".png")==0)))
+                throw std::runtime_error("HDR compositor accepts tagged video only.");
             if(path.empty()) {
                 // Source-free adjustment clip. Shader uses accumulated
                 // image as its input. No decoder, no texture allocation.
@@ -1291,12 +1365,18 @@ public:
         };
         static const auto vertexBytecode=compile("VSMain","vs_4_0");
         static const auto pixelBytecode=compile("PSMain","ps_4_0");
+        auto selectedBytecode=_hdrProfile?compile("PSHdr","ps_4_0"):pixelBytecode;
         Check(_device->CreateVertexShader(vertexBytecode->GetBufferPointer(),
             vertexBytecode->GetBufferSize(),nullptr,&_vs),
             "Cannot create HLSL vertex shader");
-        Check(_device->CreatePixelShader(pixelBytecode->GetBufferPointer(),
-            pixelBytecode->GetBufferSize(),nullptr,&_ps),
+        Check(_device->CreatePixelShader(selectedBytecode->GetBufferPointer(),
+            selectedBytecode->GetBufferSize(),nullptr,&_ps),
             "Cannot create HLSL composite shader");
+        if(_hdrProfile) {
+            auto displayBytecode=compile("PSHdrDisplay","ps_4_0");
+            Check(_device->CreatePixelShader(displayBytecode->GetBufferPointer(),
+                displayBytecode->GetBufferSize(),nullptr,&_hdrDisplayPs),"Create HDR display shader");
+        }
         D3D11_BUFFER_DESC cb{};
         cb.ByteWidth=kHeaderBytes;
         cb.Usage=D3D11_USAGE_DEFAULT;
@@ -1340,7 +1420,7 @@ public:
         // Scratch textures are allocated on demand for actual layer
         // count, not on open. The imported three-slot ring stays fixed.
         for(auto& surface:_outputs) {
-            InitTarget(surface,true);
+            InitTarget(surface,true,_hdrProfile?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM);
             Check(surface.texture.As(&surface.mutex),
                 "Cannot create output keyed mutex");
             ComPtr<IDXGIResource> dxgi;
@@ -1357,7 +1437,7 @@ public:
         // imported outputs. Native diagnostic callers follow the same
         // single-owner contract. A failed render/device is never pooled.
         SampleMemory();
-        if(!_poolHealthy || !_hasAdapterId || MemoryPressured() ||
+        if(_hdrProfile || !_poolHealthy || !_hasAdapterId || MemoryPressured() ||
             _device->GetDeviceRemovedReason()!=S_OK) {
             gDecoderPool.Trim(false);
             return; // Source destructors close the sessions.
@@ -1376,11 +1456,129 @@ public:
         }
     }
 
-    void StartExport(const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps) {
+    void OpenHdrWindow(HWND window,int peak,int cll,int fall) {
+        if(!_hdrProfile || !IsWindow(window) || peak<400 || peak>10000 ||
+           cll<0 || cll>10000 || fall<0 || fall>cll)
+            throw std::runtime_error("Invalid HDR monitor settings.");
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIFactory2> factory;
+        Check(_device.As(&dxgi),"HDR DXGI device");
+        Check(dxgi->GetAdapter(&adapter),"HDR adapter");
+        Check(adapter->GetParent(IID_PPV_ARGS(&factory)),"HDR swapchain factory");
+        DXGI_SWAP_CHAIN_DESC1 desc{};
+        desc.Width=_width; desc.Height=_height;
+        desc.Format=DXGI_FORMAT_R10G10B10A2_UNORM;
+        desc.SampleDesc.Count=1; desc.BufferUsage=DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        desc.BufferCount=2; desc.Scaling=DXGI_SCALING_STRETCH;
+        desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_DISCARD;
+        desc.AlphaMode=DXGI_ALPHA_MODE_IGNORE;
+        ComPtr<IDXGISwapChain1> chain;
+        Check(factory->CreateSwapChainForHwnd(_device.Get(),window,&desc,nullptr,nullptr,&chain),
+            "Create native HDR10 swapchain");
+        Check(chain.As(&_hdrSwap),"HDR swapchain 4 unavailable");
+        _hdrWindow=window;
+        _hdrSourcePeak=peak/10000.0f;
+        ValidateHdrOutput();
+        // User-configured mastering target, not measured display/source metadata.
+        DXGI_HDR_METADATA_HDR10 metadata{};
+        metadata.RedPrimary[0]=35400; metadata.RedPrimary[1]=14600;
+        metadata.GreenPrimary[0]=8500; metadata.GreenPrimary[1]=39850;
+        metadata.BluePrimary[0]=6550; metadata.BluePrimary[1]=2300;
+        metadata.WhitePoint[0]=15635; metadata.WhitePoint[1]=16450;
+        metadata.MaxMasteringLuminance=static_cast<UINT>(peak); // DXGI uses whole nits
+        metadata.MaxContentLightLevel=static_cast<UINT16>(cll);
+        metadata.MaxFrameAverageLightLevel=static_cast<UINT16>(fall);
+        Check(_hdrSwap->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10,sizeof(metadata),&metadata),"Set HDR10 metadata");
+    }
+    bool ValidateHdrOutput() {
+        if(!_hdrSwap || !IsWindow(_hdrWindow)) throw std::runtime_error("HDR monitor closed.");
+        ComPtr<IDXGIOutput> output;
+        ComPtr<IDXGIOutput6> modern;
+        DXGI_OUTPUT_DESC1 desc{};
+        Check(_hdrSwap->GetContainingOutput(&output),"Locate HDR output");
+        DXGI_OUTPUT_DESC baseDesc{};
+        Check(output->GetDesc(&baseDesc),"Read HDR output identity");
+        if(baseDesc.Monitor!=MonitorFromWindow(_hdrWindow,MONITOR_DEFAULTTONULL))
+            throw std::runtime_error("HDR window moved to an incompatible adapter/output; reopen monitor.");
+        Check(output.As(&modern),"HDR output 6 unavailable");
+        Check(modern->GetDesc1(&desc),"Read HDR output state");
+        if(desc.ColorSpace!=DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || desc.BitsPerColor<10)
+            throw std::runtime_error("Enable Windows HDR on a 10-bit HDR display.");
+        const float peak=std::isfinite(desc.MaxLuminance) && desc.MaxLuminance>=100 && desc.MaxLuminance<=10000
+            ? desc.MaxLuminance/10000.0f : 1.0f;
+        const bool changed=_hdrMonitor!=desc.Monitor || std::abs(_hdrDisplayPeak-peak)>.00001f;
+        if(changed) {
+            UINT support{};
+            Check(_hdrSwap->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,&support),"Recheck HDR10 presentation");
+            if(!(support&DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
+                throw std::runtime_error("HDR10 presentation is unavailable on the current output.");
+            Check(_hdrSwap->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020),"Reapply HDR10 colour space");
+        }
+        _hdrMonitor=desc.Monitor; _hdrDisplayPeak=peak;
+        return changed;
+    }
+    bool PresentHdr(int slot) {
+        if(slot<0 || slot>=kPoolSize) throw std::runtime_error("Invalid HDR slot.");
+        if(!_poolHealthy) throw std::runtime_error("HDR compositor is no longer reusable.");
+        ValidateHdrOutput();
+        auto& dest=_outputs[slot];
+        if(dest.mutex->AcquireSync(1,kGpuTimeoutMs)!=S_OK)
+            throw std::runtime_error("HDR output unavailable.");
+        bool submitted=false, released=false;
+        try {
+        ComPtr<ID3D11Texture2D> buffer;
+        Check(_hdrSwap->GetBuffer(0,IID_PPV_ARGS(&buffer)),"HDR swapchain back buffer");
+        ComPtr<ID3D11RenderTargetView> target;
+        Check(_device->CreateRenderTargetView(buffer.Get(),nullptr,&target),"HDR swapchain target");
+        D3D11_VIEWPORT viewport{};
+        viewport.Width=static_cast<float>(_width); viewport.Height=static_cast<float>(_height); viewport.MaxDepth=1;
+        _context->RSSetViewports(1,&viewport);
+        _context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        _context->VSSetShader(_vs.Get(),nullptr,0);
+        _context->PSSetShader(_hdrDisplayPs.Get(),nullptr,0);
+        std::array<Float4,22> header{};
+        header[8].x=_hdrDisplayPeak; header[8].y=_hdrSourcePeak;
+        _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
+        _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
+        _context->PSSetShaderResources(0,1,dest.view.GetAddressOf());
+        _context->OMSetRenderTargets(1,target.GetAddressOf(),nullptr);
+        submitted=true;
+        _context->Draw(3,0);
+        ID3D11ShaderResourceView* noSource=nullptr;
+        ID3D11RenderTargetView* noTarget=nullptr;
+        _context->PSSetShaderResources(0,1,&noSource);
+        _context->OMSetRenderTargets(1,&noTarget,nullptr);
+        WaitFence();
+        Check(dest.mutex->ReleaseSync(0),"Recycle HDR output");
+        released=true;
+        // No wait for vertical blank on the editor worker. Drop busy presents.
+        auto hr=_hdrSwap->Present(0,DXGI_PRESENT_DO_NOT_WAIT);
+        if(hr==DXGI_ERROR_WAS_STILL_DRAWING || hr==DXGI_STATUS_OCCLUDED) {
+            _scopeSnapshotReady=false;
+            return false;
+        }
+        Check(hr,"Present HDR10");
+        SubmitScopeSnapshot();
+        return true;
+        } catch(...) {
+            // A submitted draw with uncertain fence completion must never
+            // hand the texture back to another consumer. Retire the device.
+            if(!submitted && !released) dest.mutex->ReleaseSync(0);
+            _poolHealthy=false;
+            throw;
+        }
+    }
+    void StartExport(const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps,int cll=0,int fall=0) {
         if(!_poolHealthy || _exportEncoder)
             throw std::runtime_error("Invalid native export session.");
+        if(!_hdrProfile) {
+            for(size_t i=0;i<_pingpong.size();++i) DropScratch(i);
+            _scratchFormat=DXGI_FORMAT_B8G8R8A8_UNORM;
+            _scratchFormatChosen=true;
+        }
         _exportEncoder=std::make_unique<cvexport::Encoder>(_device.Get(),
-            _context.Get(),_width,_height,path,hevc,rateNum,rateDen,kbps);
+            _context.Get(),_width,_height,path,hevc,rateNum,rateDen,kbps,_hdrProfile,cll,fall);
     }
     void EncodeExportFrame(int slot,int64_t frameIndex) {
         if(!_poolHealthy || !_exportEncoder || slot<0 || slot>=kPoolSize)
@@ -1433,6 +1631,7 @@ public:
             static_cast<int64_t>(capacity)>=static_cast<int64_t>(_width)*_height*4;
     }
     void Capture(int slot,uint8_t* pixels,int capacity) {
+        if(_hdrProfile) throw std::runtime_error("BGRA capture is invalid for HDR.");
         if(!ValidCapture(slot,pixels,capacity))
             throw std::runtime_error("Invalid GPU parity capture buffer.");
         if(!_poolHealthy) throw std::runtime_error("GPU compositor is no longer reusable.");
@@ -1487,6 +1686,8 @@ public:
         Check(_device->GetDeviceRemovedReason(),"GPU device removed before idle trim");
         const auto before=_textureEvictions;
         DropStaging();
+        _scopes.Reset();
+        _scopeSnapshot=RenderTexture{}; _scopeSnapshotReady=false;
         for(auto& entry:_maskCache) DropMask(entry);
         _maskRasterUnavailable=false;
         for(size_t i=0;i<_pingpong.size();++i) DropScratch(i);
@@ -1521,8 +1722,22 @@ public:
     }
 
     // Returns 0 if frame was written, 1 if hardware source/pool is busy.
+    void RequestScopes(bool enabled) noexcept { _scopeRequested=enabled; }
+    void SubmitScopeSnapshot() noexcept {
+        if(!_scopeSnapshotReady) return;
+        _scopeSnapshotReady=false;
+        _scopes.Submit(_device.Get(),_context.Get(),_scopeSnapshot.view.Get(),
+            _width,_height,_hdrProfile!=0);
+        // Submit without waiting. Scope queries and the UI poll own readback.
+        _context->Flush();
+    }
+    bool ReadScopes(UINT* bins,int capacity) noexcept { return _scopes.Read(_context.Get(),bins,capacity); }
     int Render(const double* times,const LayerConstants* layers,
         int slot,int* convertedCount) {
+        const bool scopeRequested=_scopeRequested;
+        _scopeRequested=false;
+        _scopeSnapshotReady=false;
+        if(scopeRequested) _scopes.Invalidate();
         _metrics=FrameMetrics{};
         _inputWaitMs=-1;
         if(!_poolHealthy) throw std::runtime_error("GPU compositor is no longer reusable.");
@@ -1587,16 +1802,39 @@ public:
                 if(acquire!=S_OK)
                     throw std::runtime_error("D3D11VA source mutex was abandoned or unavailable.");
                 source.acquired=true;
-                if(_exportEncoder && bits!=8)
-                    throw std::runtime_error("Native export source changed from 8-bit precision.");
+                if(_exportEncoder && bits!=(_hdrProfile?10:8))
+                    throw std::runtime_error("Native export source changed from the required bit depth.");
                 active[i]=true;
                 count++;
             }
             _metrics.decodeMs=std::chrono::duration<double,std::milli>(
                 std::chrono::steady_clock::now()-decodeStart).count();
             // Allocate only needed scratch targets before GPU timestamps.
-            for(int i=0;i<std::min(count,2);++i)
-                if(!_pingpong[i].texture) InitTarget(_pingpong[i],false);
+            // Preserve fractional values between SDR shader passes. The
+            // final shared texture remains BGRA8 for the Avalonia ABI.
+            const bool initialPrecision=!_scratchFormatChosen;
+            if(initialPrecision) {
+                UINT formatSupport{};
+                constexpr UINT needed=D3D11_FORMAT_SUPPORT_RENDER_TARGET |
+                    D3D11_FORMAT_SUPPORT_SHADER_SAMPLE | D3D11_FORMAT_SUPPORT_TEXTURE2D;
+                if((_hdrProfile || !MemoryPressured()) && SUCCEEDED(_device->CheckFormatSupport(
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,&formatSupport)) && (formatSupport&needed)==needed)
+                    _scratchFormat=DXGI_FORMAT_R16G16B16A16_FLOAT;
+                else if(_hdrProfile)
+                    throw std::runtime_error("HDR requires FP16 scratch targets.");
+            }
+            try {
+                for(int i=0;i<std::min(count,2);++i)
+                    if(!_pingpong[i].texture) InitTarget(_pingpong[i],false,_scratchFormat);
+            } catch(...) {
+                if(!initialPrecision || _hdrProfile || _scratchFormat==DXGI_FORMAT_B8G8R8A8_UNORM) throw;
+                for(size_t k=0;k<_pingpong.size();++k) DropScratch(k);
+                _scratchFormat=DXGI_FORMAT_B8G8R8A8_UNORM;
+                for(int k=0;k<std::min(count,2);++k)
+                    InitTarget(_pingpong[k],false,_scratchFormat);
+            }
+            // Gaps do not lock in a precision before allocation has been tested.
+            if(count) _scratchFormatChosen=true;
             ++_maskClock;
             BeginTiming();
             timing=true;
@@ -1611,16 +1849,33 @@ public:
                 int remaining=count;
                 for(int i=0;i<Count();i++) {
                     if(!active[i])continue;
-                    // Identical HLSL and BGRA8 target format, without a
+                    // Identical HLSL, with a BGRA8 presentation target, without a
                     // redundant final full-frame CopyResource.
-                    if(--remaining==0)
-                        Draw(*_sources[i],layers[i],_pingpong[current],dest);
+                    if(--remaining==0) {
+                        auto final=layers[i];
+                        if(_hdrProfile) final.additional.z=1;
+                        Draw(*_sources[i],final,_pingpong[current],dest);
+                    }
                     else {
-                        Draw(*_sources[i],layers[i],
+                        auto intermediate=layers[i];
+                        if(_hdrProfile) intermediate.additional.z=0;
+                        Draw(*_sources[i],intermediate,
                             _pingpong[current],_pingpong[1-current]);
                         current=1-current;
                     }
                 }
+            }
+            if(scopeRequested && !MemoryPressured()) {
+                // Copy on GPU while holding the output key. Only this copy
+                // (not histogram atomics, queries or readback) is fenced
+                // with composition. At most one private 4-byte/pixel image.
+                try {
+                    if(!_scopeSnapshot.texture)
+                        InitTarget(_scopeSnapshot,false,_hdrProfile?
+                            DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM);
+                    _context->CopyResource(_scopeSnapshot.texture.Get(),dest.texture.Get());
+                    _scopeSnapshotReady=true;
+                } catch(...) { _scopeSnapshot=RenderTexture{}; _scopeSnapshotReady=false; }
             }
             EndTiming();
             timing=false;
@@ -1636,6 +1891,9 @@ public:
             Check(dest.mutex->ReleaseSync(1),
                 "Cannot release composed output to Avalonia");
             outputOwned=false;
+            if(MemoryPressured()) { _scopeSnapshotReady=false; _scopeSnapshot=RenderTexture{}; _scopes.Reset(); }
+            else if(!_hdrProfile) SubmitScopeSnapshot();
+            // HDR monitor dispatches only after its own presentation fence.
             if(convertedCount)*convertedCount=count;
             return 0;
         }
@@ -1666,17 +1924,73 @@ public:
 } // namespace
 
 extern "C" {
+// Query the output containing the largest part of this window. This is
+// diagnostics only: output colour space is NOT the app's swapchain space.
+__declspec(dllexport) int __cdecl cv_query_hdr_output(
+    HWND window,int* bits,int* space,float* minNits,float* maxNits,float* fullNits) noexcept {
+    if(!window || !bits || !space || !minNits || !maxNits || !fullNits) return -1;
+    HMONITOR monitor=MonitorFromWindow(window,MONITOR_DEFAULTTONULL);
+    if(!monitor) return 1;
+    ComPtr<IDXGIFactory1> factory;
+    if(FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return 1;
+    for(UINT i=0;;++i) {
+        ComPtr<IDXGIAdapter1> adapter;
+        if(factory->EnumAdapters1(i,&adapter)!=S_OK) break;
+        for(UINT j=0;;++j) {
+            ComPtr<IDXGIOutput> output;
+            if(adapter->EnumOutputs(j,&output)!=S_OK) break;
+            DXGI_OUTPUT_DESC desc{};
+            if(FAILED(output->GetDesc(&desc)) || desc.Monitor!=monitor) continue;
+            ComPtr<IDXGIOutput6> modern;
+            DXGI_OUTPUT_DESC1 advanced{};
+            if(FAILED(output.As(&modern)) || FAILED(modern->GetDesc1(&advanced))) return 1;
+            *bits=static_cast<int>(advanced.BitsPerColor);
+            *space=static_cast<int>(advanced.ColorSpace);
+            *minNits=advanced.MinLuminance;
+            *maxNits=advanced.MaxLuminance;
+            *fullNits=advanced.MaxFullFrameLuminance;
+            return 0;
+        }
+    }
+    return 1;
+}
+// Optional additive ABI: legacy preview/export clients remain compatible.
+__declspec(dllexport) void __cdecl cv_composite_request_scopes(void* handle,int enabled) noexcept {
+    if(handle) reinterpret_cast<Compositor*>(handle)->RequestScopes(enabled!=0);
+}
+__declspec(dllexport) int __cdecl cv_composite_read_scopes(void* handle,UINT* output,int capacity) noexcept {
+    return handle && reinterpret_cast<Compositor*>(handle)->ReadScopes(output,capacity) ? 0 : 1;
+}
+__declspec(dllexport) int __cdecl cv_composite_hdr_window(void* handle,HWND window,int peak,int cll,int fall) noexcept {
+    if(!handle) return -1;
+    auto* c=reinterpret_cast<Compositor*>(handle);
+    try {c->OpenHdrWindow(window,peak,cll,fall);return 0;}
+    catch(const std::exception& e){c->SetError(e);return -1;}
+    catch(...){return -1;}
+}
+__declspec(dllexport) int __cdecl cv_composite_hdr_validate(void* handle) noexcept {
+    if(!handle) return -1;
+    auto* c=reinterpret_cast<Compositor*>(handle);
+    try {return c->ValidateHdrOutput()?1:0;}
+    catch(const std::exception& e){c->SetError(e);return -1;}
+    catch(...){return -1;}
+}
+__declspec(dllexport) int __cdecl cv_composite_hdr_present(void* handle,int slot) noexcept {
+    if(!handle) return -1;
+    auto* c=reinterpret_cast<Compositor*>(handle);
+    try {return c->PresentHdr(slot)?0:1;}
+    catch(const std::exception& e){c->InvalidatePool();c->SetError(e);return -1;}
+    catch(...){c->InvalidatePool();return -1;}
+}
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 12 adds explicit ring successor indices to mask vertices.
     return 14;
 }
-__declspec(dllexport) int __cdecl cv_composite_open(
-    const wchar_t* const* paths,int count,int width,int height,
-    void** result) noexcept {
+static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result) noexcept {
     if(!result) return -1;
     *result=nullptr;
     try {
-        auto context=std::make_unique<Compositor>(paths,count,width,height);
+        auto context=std::make_unique<Compositor>(paths,count,width,height,profile);
         *result=context.release();
         gOpenFailure.clear();
         return 0;
@@ -1695,6 +2009,13 @@ __declspec(dllexport) int __cdecl cv_composite_open(
         gOpenFailure=L"Unexpected GPU compositor initialization failure.";
         return -1;
     }
+}
+__declspec(dllexport) int __cdecl cv_composite_open(const wchar_t* const* paths,int count,int width,int height,void** result) noexcept {
+    return OpenComposite(paths,count,width,height,0,result);
+}
+__declspec(dllexport) int __cdecl cv_composite_open_hdr(const wchar_t* const* paths,int count,int width,int height,int profile,void** result) noexcept {
+    if(profile<1 || profile>2) { if(result) *result=nullptr; return -1; }
+    return OpenComposite(paths,count,width,height,profile,result);
 }
 __declspec(dllexport) int __cdecl cv_composite_render(
     void* handle,const double* times,const LayerConstants* params,
@@ -1787,6 +2108,14 @@ __declspec(dllexport) int __cdecl cv_composite_surface_count(
     return handle?kPoolSize:0;
 }
 // Additive export ABI; preview does not require any of these entry points.
+__declspec(dllexport) int __cdecl cv_composite_export_open_hdr(
+    void* handle,const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps,int cll,int fall) noexcept {
+    if(!handle) return -1;
+    auto* compositor=reinterpret_cast<Compositor*>(handle);
+    try {compositor->StartExport(path,hevc,rateNum,rateDen,kbps,cll,fall);return 0;}
+    catch(const std::exception& ex) {compositor->SetError(ex);return -1;}
+    catch(...) {return -1;}
+}
 __declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 2; }
 __declspec(dllexport) int __cdecl cv_composite_export_open(
     void* handle,const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps) noexcept {

@@ -10,6 +10,7 @@ extern "C" {
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_d3d11va.h>
 #include <libavutil/opt.h>
+#include <libavutil/mastering_display_metadata.h>
 }
 
 namespace cvexport {
@@ -69,6 +70,7 @@ struct Api {
     CV_EXPORT_BIND(util, av_frame_alloc);
     CV_EXPORT_BIND(util, av_frame_unref);
     CV_EXPORT_BIND(util, av_frame_free);
+    CV_EXPORT_BIND(util, av_content_light_metadata_create_side_data);
     CV_EXPORT_BIND(util, av_opt_set);
     CV_EXPORT_BIND(codec, avcodec_find_encoder_by_name);
     CV_EXPORT_BIND(codec, avcodec_alloc_context3);
@@ -122,7 +124,7 @@ class Encoder {
     ComPtr<ID3D11VideoContext1> context;
     ComPtr<ID3D11VideoProcessorEnumerator> enumerator;
     ComPtr<ID3D11VideoProcessor> processor;
-    int width{}, height{};
+    int width{}, height{}, profile{}, maxCll{}, maxFall{};
     int64_t submitted{}, written{};
     bool finished{};
     void Release() noexcept {
@@ -168,10 +170,12 @@ class Encoder {
     }
 public:
     Encoder(ID3D11Device* device, ID3D11DeviceContext* immediate,
-        int w, int h, const wchar_t* path, int hevc, int rateNum, int rateDen, int kbps)
-        : width(w), height(h) {
+        int w, int h, const wchar_t* path, int hevc, int rateNum, int rateDen, int kbps,
+        int hdrProfile=0,int cll=0,int fall=0)
+        : width(w), height(h), profile(hdrProfile), maxCll(cll), maxFall(fall) {
         try {
-            if (rateNum <= 0 || rateDen <= 0 || kbps <= 0 || (hevc != 0 && hevc != 1))
+            if (rateNum <= 0 || rateDen <= 0 || kbps <= 0 || (hevc != 0 && hevc != 1) ||
+                profile<0 || profile>2 || (profile && !hevc) || cll<0 || cll>10000 || fall<0 || fall>cll)
                 throw std::runtime_error("Invalid native export settings.");
             // The video processor explicitly converts full-range RGB Rec.709
             // to limited-range NV12 Rec.709. No staging texture or Map.
@@ -189,20 +193,22 @@ public:
             ComPtr<ID3D11VideoProcessorEnumerator1> colour;
             Hr(enumerator.As(&colour), "Query explicit colour conversion support");
             BOOL supported = FALSE;
-            Hr(colour->CheckVideoProcessorFormatConversion(
-                DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-                DXGI_FORMAT_NV12, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
-                &supported), "Check Rec.709 conversion");
-            if (!supported) throw std::runtime_error("GPU cannot convert BGRA to Rec.709 NV12.");
+            const auto rgbFormat=profile?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM;
+            const auto yuvFormat=profile?DXGI_FORMAT_P010:DXGI_FORMAT_NV12;
+            const auto rgbSpace=profile?DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020:DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+            const auto yuvSpace=profile==2?DXGI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020:
+                profile==1?DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020:DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+            Hr(colour->CheckVideoProcessorFormatConversion(rgbFormat,rgbSpace,yuvFormat,yuvSpace,
+                &supported), "Check explicit export colour conversion");
+            if (!supported) throw std::runtime_error("GPU cannot convert to requested export YUV format/colour space.");
             Hr(video->CreateVideoProcessor(enumerator.Get(), 0, &processor),
                 "Create export video processor");
             context->VideoProcessorSetStreamFrameFormat(processor.Get(), 0,
                 D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             context->VideoProcessorSetStreamAutoProcessingMode(processor.Get(), 0, FALSE);
             context->VideoProcessorSetStreamColorSpace1(processor.Get(), 0,
-                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
-            context->VideoProcessorSetOutputColorSpace1(processor.Get(),
-                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+                rgbSpace);
+            context->VideoProcessorSetOutputColorSpace1(processor.Get(),yuvSpace);
             const RECT rect{0, 0, w, h};
             context->VideoProcessorSetStreamSourceRect(processor.Get(), 0, TRUE, &rect);
             context->VideoProcessorSetStreamDestRect(processor.Get(), 0, TRUE, &rect);
@@ -221,7 +227,7 @@ public:
             if (!hwFrames) throw std::runtime_error("Cannot allocate D3D11 encoder frame context.");
             auto* frames = reinterpret_cast<AVHWFramesContext*>(hwFrames->data);
             frames->format = AV_PIX_FMT_D3D11;
-            frames->sw_format = AV_PIX_FMT_NV12;
+            frames->sw_format = profile?AV_PIX_FMT_P010LE:AV_PIX_FMT_NV12;
             frames->width = w;
             frames->height = h;
             // Independent NV12 surfaces: NVENC can retain references until
@@ -251,11 +257,12 @@ public:
             codec->gop_size = (std::max)(1, static_cast<int>(std::lround(
                 2.0 * rateNum / rateDen)));
             codec->max_b_frames = 0;
-            codec->color_primaries = AVCOL_PRI_BT709;
-            codec->color_trc = AVCOL_TRC_BT709;
-            codec->colorspace = AVCOL_SPC_BT709;
+            codec->color_primaries = profile?AVCOL_PRI_BT2020:AVCOL_PRI_BT709;
+            codec->color_trc = profile==2?AVCOL_TRC_ARIB_STD_B67:profile==1?AVCOL_TRC_SMPTE2084:AVCOL_TRC_BT709;
+            codec->colorspace = profile?AVCOL_SPC_BT2020_NCL:AVCOL_SPC_BT709;
             codec->color_range = AVCOL_RANGE_MPEG;
-            codec->chroma_sample_location = AVCHROMA_LOC_LEFT;
+            codec->chroma_sample_location = profile==2?AVCHROMA_LOC_TOPLEFT:AVCHROMA_LOC_LEFT;
+            if(profile) Av(api.av_opt_set(codec->priv_data,"profile","main10",0),"Select HEVC Main10");
             if (mux->oformat->flags & AVFMT_GLOBALHEADER) codec->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
             Av(api.av_opt_set(codec->priv_data, "surfaces", "8", 0), "Bound NVENC surfaces");
             Av(api.av_opt_set(codec->priv_data, "rc-lookahead", "0", 0), "Disable NVENC lookahead");
@@ -307,10 +314,16 @@ public:
         frame->pts = index;
         frame->duration = 1;
         frame->color_range = AVCOL_RANGE_MPEG;
-        frame->color_primaries = AVCOL_PRI_BT709;
-        frame->color_trc = AVCOL_TRC_BT709;
-        frame->colorspace = AVCOL_SPC_BT709;
-        frame->chroma_location = AVCHROMA_LOC_LEFT;
+        frame->color_primaries = codec->color_primaries;
+        frame->color_trc = codec->color_trc;
+        frame->colorspace = codec->colorspace;
+        frame->chroma_location = codec->chroma_sample_location;
+        if(profile==1 && (maxCll || maxFall)) {
+            auto* light=api.av_content_light_metadata_create_side_data(frame);
+            if(!light) throw std::runtime_error("Cannot attach HDR10 content light metadata.");
+            light->MaxCLL=static_cast<unsigned>(maxCll);
+            light->MaxFALL=static_cast<unsigned>(maxFall);
+        }
         Av(api.avcodec_send_frame(codec, frame), "Submit GPU frame to NVENC");
         api.av_frame_unref(frame);
         ++submitted;
