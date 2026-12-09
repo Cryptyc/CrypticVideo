@@ -31,7 +31,9 @@ internal static class RenderingFidelityV2
         string PreviewSha256, string ReloadSha256, string DeliverySha256,
         RenderingFidelityService.Difference PreviewVsReference,
         RenderingFidelityService.Difference DeliveryVsReference,
-        RenderingFidelityService.Difference PreviewVsDelivery, bool ReloadExact);
+        RenderingFidelityService.Difference PreviewVsDelivery, bool ReloadExact,
+        FidelityRegionMetrics.Result PreviewRegions, FidelityRegionMetrics.Result DeliveryRegions,
+        FidelityRegionMetrics.Result PreviewDeliveryRegions, double PreviewMilliseconds);
 
     private static void Require(bool condition, string message)
     {
@@ -71,27 +73,36 @@ internal static class RenderingFidelityV2
     }
 
     private static async Task<MediaAsset> FixtureAsync(string folder, string name,
-        int rate, VideoColourSpace profile, bool audio, CancellationToken token)
+        SequenceFrameRate rate, VideoColourSpace profile, bool audio, CancellationToken token,
+        string? pattern = null)
     {
         var hdr = VideoColourManagement.Hdr(profile);
         var path = Path.Combine(folder, name + (hdr ? ".mkv" : ".mp4"));
+        // Directly author 10-bit code values rather than expanding SDR.
+        // Top half: legal-range grayscale ramp including HDR highlights.
+        // Bottom half: moving high-luminance patches and wide-gamut chroma.
+        var source = pattern ?? (hdr
+            ? $"nullsrc=size={Width}x{Height}:rate={rate.Ffmpeg}:duration=4,format=yuv420p10le," +
+                "geq=lum='if(lt(Y,H/2),64+876*X/(W-1),if(lt(mod(X+N*11,W),W/3),920,480))':" +
+                "cb='if(lt(Y,H/2),512,if(lt(X,W/2),640,384))':" +
+                "cr='if(lt(Y,H/2),512,if(lt(X,W/2),384,640))'," +
+                "setparams=range=limited:color_primaries=bt2020:color_trc=" +
+                VideoColourManagement.TransferTag(profile) + ":colorspace=bt2020nc"
+            : $"testsrc2=size={Width}x{Height}:rate={rate.Ffmpeg}:duration=4");
         var args = new List<string> { "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-filter_threads", "2", "-f", "lavfi", "-i",
-            $"testsrc2=size={Width}x{Height}:rate={rate}:duration=4" };
+            "-filter_threads", "2", "-f", "lavfi", "-i", source };
         if (audio)
-            args.AddRange(new[] { "-f", "lavfi", "-i", "sine=frequency=997:sample_rate=48000:duration=4",
+            args.AddRange(new[] { "-f", "lavfi", "-i", "aevalsrc='0.12*sin(2*PI*997*t)*between(t,0.25,2.25)|" +
+                "0.09*sin(2*PI*1703*t)*between(t,0.75,2.75)':s=48000:d=4",
                 "-map", "0:v:0", "-map", "1:a:0", "-c:a", "aac", "-b:a", "192k" });
         else args.Add("-an");
         if (hdr)
-            args.AddRange(new[] { "-vf", "zscale=pin=bt709:tin=bt709:min=bt709:rin=limited:" +
-                "p=bt2020:t=" + VideoColourManagement.TransferTag(profile) +
-                ":m=bt2020nc:r=limited:npl=203,format=yuv420p10le",
-                "-c:v", "ffv1", "-pix_fmt", "yuv420p10le" });
+            args.AddRange(new[] { "-c:v", "ffv1", "-pix_fmt", "yuv420p10le" });
         else
         {
             // Make the incoming 60 fps clip visually distinguishable at cuts and
             // mask boundaries, not just the same pattern sampled at a new rate.
-            if (rate == 60) args.AddRange(new[] { "-vf", "hflip,hue=h=60" });
+            if (rate == SequenceFrameRate.Fps60 && pattern is null) args.AddRange(new[] { "-vf", "hflip,hue=h=60" });
             args.AddRange(new[] { "-c:v", "libx264", "-preset", "fast", "-crf", "15", "-pix_fmt", "yuv420p" });
         }
         args.AddRange(new[] { "-threads", "2", "-color_primaries", VideoColourManagement.PrimariesTag(profile),
@@ -101,7 +112,7 @@ internal static class RenderingFidelityV2
         var asset = await FfmpegMediaService.ProbeAsync(path, token);
         Require(asset.HasVideo && asset.HasAudio == audio &&
             asset.Width == Width && asset.Height == Height &&
-            Math.Abs(asset.FramesPerSecond - rate) < .001 &&
+            Math.Abs(asset.FramesPerSecond - rate.Value) < .001 &&
             asset.ColourInfo.Profile == profile && asset.ColourInfo.BitDepth == (hdr ? 10 : 8),
             "Generated fixture metadata is incorrect: " + name);
         return asset;
@@ -130,11 +141,17 @@ internal static class RenderingFidelityV2
 
     private static async Task<Scene[]> ScenesAsync(string folder, CancellationToken token)
     {
-        var a = await FixtureAsync(folder, "sdr30-audio", 30, VideoColourSpace.Rec709, true, token);
-        var b = await FixtureAsync(folder, "sdr24", 24, VideoColourSpace.Rec709, false, token);
-        var c = await FixtureAsync(folder, "sdr60", 60, VideoColourSpace.Rec709, false, token);
-        var pq = await FixtureAsync(folder, "pq24", 24, VideoColourSpace.Rec2020Pq, false, token);
-        var hlg = await FixtureAsync(folder, "hlg30", 30, VideoColourSpace.Rec2020Hlg, false, token);
+        var a = await FixtureAsync(folder, "sdr30-audio", SequenceFrameRate.Fps30, VideoColourSpace.Rec709, true, token);
+        var b = await FixtureAsync(folder, "sdr24", SequenceFrameRate.Fps24, VideoColourSpace.Rec709, false, token);
+        var c = await FixtureAsync(folder, "sdr60", SequenceFrameRate.Fps60, VideoColourSpace.Rec709, false, token);
+        var pq = await FixtureAsync(folder, "pq24", SequenceFrameRate.Fps24, VideoColourSpace.Rec2020Pq, false, token);
+        var hlg = await FixtureAsync(folder, "hlg30", SequenceFrameRate.Fps30, VideoColourSpace.Rec2020Hlg, false, token);
+        var ntsc24 = await FixtureAsync(folder, "sdr23976", SequenceFrameRate.Fps23_976, VideoColourSpace.Rec709, false, token);
+        var ntsc30 = await FixtureAsync(folder, "sdr2997", SequenceFrameRate.Fps29_97, VideoColourSpace.Rec709, false, token);
+        var dark = await FixtureAsync(folder, "known-dark", SequenceFrameRate.Fps30, VideoColourSpace.Rec709, false, token,
+            $"color=c=0x202020:s={Width}x{Height}:r=30:d=4,drawbox=x=0:y=0:w=96:h=54:color=0x606060:t=fill");
+        var white = await FixtureAsync(folder, "known-white", SequenceFrameRate.Fps30, VideoColourSpace.Rec709, false, token,
+            $"color=c=white:s={Width}x{Height}:r=30:d=4");
         var sdr = VideoColourSpace.Rec709;
         var fps = SequenceFrameRate.Fps30;
         var samples = new long[] { 0, 1, 29, 30, 31, 59, 60, 89 };
@@ -165,6 +182,29 @@ internal static class RenderingFidelityV2
         nestedClip.Duration = SequenceTimecode.SecondsAt(90, nested.SequenceSettings.FrameRate);
         Add(nested, c, 1, 30, 30).Opacity = .6;
 
+        var fractional = Project(SequenceFrameRate.Fps59_94, sdr, ntsc24, ntsc30);
+        Add(fractional, ntsc24, 2, 0, 90).SourceIn = .25;
+        Add(fractional, ntsc30, 2, 90, 90).SourceIn = .125;
+        var downsample = Project(SequenceFrameRate.Fps23_976, sdr, ntsc30);
+        Add(downsample, ntsc30, 2, 0, 72).SourceIn = .25;
+        var mixedNested = Project(SequenceFrameRate.Fps29_97, sdr, ntsc24);
+        Add(mixedNested, ntsc24, 2, 0, 90);
+        var mixedChild = mixedNested.ActiveSequence;
+        var mixedParent = mixedNested.CreateSequence("Fractional parent",
+            mixedNested.SequenceSettings with { FrameRate = SequenceFrameRate.Fps59_94 });
+        mixedNested.SelectSequence(mixedParent.Id);
+        mixedNested.AddSequenceToTimeline(mixedChild, 2, 0).Duration =
+            SequenceTimecode.SecondsAt(180, SequenceFrameRate.Fps59_94);
+
+        var known = Project(fps, sdr, dark, white);
+        Add(known, dark, 2, 0, 90);
+        var knownOverlay = Add(known, white, 1, 15, 60);
+        knownOverlay.Masks.Add(new ClipMask("known ellipse", ClipMaskShape.Ellipse, Width: .35, Height: .5,
+            Track: new[] { new MaskTrackPoint(0, .25, .5), new MaskTrackPoint(2, .75, .5) }));
+        knownOverlay.VideoTransition = VideoTransitionKind.WipeLeft;
+        knownOverlay.VideoFadeIn = .5;
+        knownOverlay.VideoFadeOut = .5;
+
         var pqProject = Project(SequenceFrameRate.Fps29_97, VideoColourSpace.Rec2020Pq, pq, c);
         Add(pqProject, pq, 2, 0, 90);
         Add(pqProject, c, 1, 30, 30).Opacity = .55;
@@ -178,6 +218,14 @@ internal static class RenderingFidelityV2
             new Scene("tracked-mask-wipe", mask, new long[] { 14, 15, 16, 22, 29, 60, 74, 75 }, sdr, false, false),
             new Scene("mixed-24-60-to-5994", mixed, new long[] { 0, 1, 58, 59, 60, 61, 120, 179 }, sdr, false, false),
             new Scene("nested-2997", nested, samples, sdr, false, false),
+            new Scene("fractional-23976-2997-to-5994", fractional,
+                new long[] { 0, 1, 2, 89, 90, 91, 120, 179 }, sdr, false, false),
+            new Scene("fractional-2997-to-23976", downsample,
+                new long[] { 0, 1, 2, 23, 24, 25, 48, 71 }, sdr, false, false),
+            new Scene("nested-2997-to-5994", mixedNested,
+                new long[] { 0, 1, 2, 59, 60, 61, 120, 179 }, sdr, false, false),
+            new Scene("known-mask-wipe", known,
+                new long[] { 14, 15, 16, 30, 45, 60, 74, 75 }, sdr, false, false),
             new Scene("pq-mixed-hdr-sdr", pqProject, samples, VideoColourSpace.Rec2020Pq, false, false),
             new Scene("hlg-mixed-hdr-sdr", hlgProject, samples, VideoColourSpace.Rec2020Hlg, false, false)
         };
@@ -251,6 +299,12 @@ internal static class RenderingFidelityV2
         const int luma = Width * Height * 2, chroma = Width * Height / 2;
         var gold = await ReadRawAsync(reference, scene.Frames.Length, "yuv420p10le", luma + 2 * chroma, token);
         var actual = await ReadRawAsync(delivery, scene.Frames.Length, "yuv420p10le", luma + 2 * chroma, token);
+        // Frame zero precedes the SDR overlay. Check the authored 10-bit
+        // ramp against its independently specified code values, not just
+        // another output of the same compositor.
+        Require(scene.Frames[0] == 0, "HDR fixture must sample the initial ramp");
+        FidelityRegionMetrics.CheckHdrRamp(gold[0]);
+        FidelityRegionMetrics.CheckHdrRamp(actual[0]);
         return scene.Frames.Select((frame, i) => new HdrSample(frame,
             ComparePlane(gold[i].AsSpan(0, luma), actual[i].AsSpan(0, luma)),
             ComparePlane(gold[i].AsSpan(luma, chroma), actual[i].AsSpan(luma, chroma)),
@@ -442,6 +496,12 @@ internal static class RenderingFidelityV2
                 !exported.UsedGpuCompositing && !exported.UsedNativeGpuCompositing &&
                 !exported.FellBack, "Delivery did not use the requested software encoder/compositor");
             report["Delivery"] = await InspectDeliveryAsync(output, scene, snapshot, token);
+            if (scene.Audio)
+            {
+                report["Stage"] = "independent stereo signal and synchronisation";
+                var sourceAudio = scene.Project.Media.Single(m => m.HasAudio).FilePath;
+                report["AudioSignal"] = await FidelityRegionMetrics.CheckAudioAsync(sourceAudio, output, token);
+            }
             var decoded = await ReadDeliveryAsync(output, scene, snapshot, token);
             var hdrPassed = true;
             if (hdr)
@@ -459,18 +519,30 @@ internal static class RenderingFidelityV2
             {
                 int i = step % 2 == 0 ? scene.Frames.Length - 1 - step / 2 : step / 2;
                 var frame = scene.Frames[i];
+                var watch = Stopwatch.StartNew();
                 var preview = await PreviewAsync(snapshot, frame, token);
+                var elapsed = watch.Elapsed.TotalMilliseconds;
                 var reload = await PreviewAsync(reloaded, frame, token);
                 var gold = reference[frame];
                 Require(HasFixtureContent(gold) && HasFixtureContent(preview) &&
                     HasFixtureContent(reload) && HasFixtureContent(decoded[i]),
                     "Missing or flat fixture content at frame " + frame);
+                if (scene.Name == "known-mask-wipe")
+                    foreach (var pixels in new[] { gold, preview, reload, decoded[i] })
+                        FidelityRegionMetrics.CheckKnownMask(frame, pixels);
+                var previewRegions = FidelityRegionMetrics.Compare(gold, preview, RenderingFidelityService.Limits.Software);
+                var deliveryRegions = FidelityRegionMetrics.Compare(gold, decoded[i], EncodedLimits);
+                var previewDeliveryRegions = FidelityRegionMetrics.Compare(preview, decoded[i], EncodedLimits);
+                if (!previewRegions.Passed) FidelityRegionMetrics.WriteDiff(Path.Combine(path, $"frame-{frame}-preview.ppm"), gold, preview);
+                if (!deliveryRegions.Passed) FidelityRegionMetrics.WriteDiff(Path.Combine(path, $"frame-{frame}-delivery.ppm"), gold, decoded[i]);
+                if (!previewDeliveryRegions.Passed) FidelityRegionMetrics.WriteDiff(Path.Combine(path, $"frame-{frame}-preview-delivery.ppm"), preview, decoded[i]);
                 samples.Add(new Sample(frame, SequenceTimecode.SecondsAt(frame, snapshot.FrameRate),
                     Hash(gold), Hash(preview), Hash(reload), Hash(decoded[i]),
                     RenderingFidelityService.Compare(gold, preview, RenderingFidelityService.Limits.Software),
                     RenderingFidelityService.Compare(gold, decoded[i], EncodedLimits),
                     RenderingFidelityService.Compare(preview, decoded[i], EncodedLimits),
-                    preview.AsSpan().SequenceEqual(reload)));
+                    preview.AsSpan().SequenceEqual(reload), previewRegions, deliveryRegions,
+                    previewDeliveryRegions, elapsed));
             }
             samples.Sort((a, b) => a.Frame.CompareTo(b.Frame));
             // All test patterns move. Identical nonblack frames across all
@@ -480,6 +552,28 @@ internal static class RenderingFidelityV2
                 samples.Select(s => s.ReloadSha256).Distinct().Count() > 1 &&
                 samples.Select(s => s.DeliverySha256).Distinct().Count() > 1;
             report["MotionPresent"] = motionPresent;
+            report["ColdStillMilliseconds"] = new { Median = samples.Select(s => s.PreviewMilliseconds).OrderBy(x => x).ElementAt(samples.Count / 2),
+                Maximum = samples.Max(s => s.PreviewMilliseconds) };
+            // Exercise the existing bounded burst decoder used by scrub sessions.
+            // A single process serves neighbouring frames, not a fresh lead-in
+            // decode for each request. Compare every returned sample to a cold seek.
+            if (scene.Name == "fractional-23976-2997-to-5994")
+            {
+                report["Stage"] = "bounded scrub burst benchmark";
+                report["ScrubBurst"] = await CheckBurstAsync(snapshot, 117, token);
+            }
+            if (scene.Name == "temporal-history")
+            {
+                report["Stage"] = "independent effect activation";
+                var plain = snapshot with { Clips = snapshot.Clips.Select(c => c with
+                    { Effects = c.Effects with { EffectStack = Array.Empty<StackEffect>() },
+                      SoftwareEffectStack = null }).ToArray() };
+                var noEffect = await RenderingFidelityService.RenderFullReferenceAsync(plain, scene.Frames, false, token);
+                var effectDelta = scene.Frames.Select(f =>
+                    RenderingFidelityService.Compare(reference[f], noEffect[f], RenderingFidelityService.Limits.Software).MeanAbsoluteError).Max();
+                report["TemporalEffectMaxMeanDelta"] = effectDelta;
+                Require(effectDelta > .05, "Temporal effects did not change any sampled pixels");
+            }
             report["Stage"] = "native parity";
             var nativePassed = true;
             if (scene.Native && requireNative)
@@ -499,7 +593,8 @@ internal static class RenderingFidelityV2
             report["InputsUnchanged"] = unchanged;
             var pass = unchanged && graphExact && reloadInputsExact && nativePassed && hdrPassed && motionPresent && samples.Count == scene.Frames.Length &&
                 samples.All(s => s.ReloadExact && s.PreviewVsReference.Passed &&
-                    s.DeliveryVsReference.Passed && s.PreviewVsDelivery.Passed);
+                    s.DeliveryVsReference.Passed && s.PreviewVsDelivery.Passed &&
+                    s.PreviewRegions.Passed && s.DeliveryRegions.Passed && s.PreviewDeliveryRegions.Passed);
             report["Status"] = pass ? (scene.Native && requireNative ? "PassedNativeAndSoftware" : "PassedSoftware") : "Failed";
             report["Stage"] = "complete";
             return pass;
@@ -517,6 +612,34 @@ internal static class RenderingFidelityV2
         }
     }
 
+    private static async Task<object> CheckBurstAsync(RenderSequence sequence, long first, CancellationToken token)
+    {
+        const int count = 8;
+        var frames = new Dictionary<int, byte[]>();
+        var watch = Stopwatch.StartNew();
+        double? firstMs = null;
+        await FfmpegTimelinePreviewPlayer.DecodeStillBurstAsync(sequence,
+            SequenceTimecode.SecondsAt(first, sequence.FrameRate), count, PreviewDecodeMode.Software,
+            (i, pixels) =>
+            {
+                firstMs ??= watch.Elapsed.TotalMilliseconds;
+                Require(frames.TryAdd(i, pixels), "Duplicate scrub frame");
+                return Task.CompletedTask;
+            }, token, resolution: PreviewResolutionMode.Full);
+        var burstMs = watch.Elapsed.TotalMilliseconds;
+        Require(frames.Count == count, "Incomplete bounded scrub burst");
+        watch.Restart();
+        for (int i = 0; i < count; i++)
+        {
+            var cold = await PreviewAsync(sequence, first + i, token);
+            Require(frames.TryGetValue(i, out var warm) &&
+                RenderingFidelityService.Compare(cold, warm, RenderingFidelityService.Limits.Software).Passed,
+                "Scrub burst differs from cold seek at " + (first + i));
+        }
+        return new { FirstFrame = first, Frames = count, FirstFrameMilliseconds = firstMs,
+            BurstMilliseconds = burstMs, ColdSeekMilliseconds = watch.Elapsed.TotalMilliseconds };
+    }
+
     internal static async Task<int> RunAsync(string output, bool requireNative)
     {
         var folder = Path.Combine(Path.GetFullPath(output), "fidelity-v2-" + Guid.NewGuid().ToString("N"));
@@ -530,7 +653,7 @@ internal static class RenderingFidelityV2
             ["HdrCodeValueLimits"] = new { MeanAbsoluteError = 12, P95 = 50 },
             ["ThresholdsProvisional"] = true
         };
-        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(45));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(100));
         var token = deadline.Token;
         Console.WriteLine("Fidelity 2.0 reports: " + folder);
         try
@@ -539,6 +662,12 @@ internal static class RenderingFidelityV2
                 summary["FfmpegSha256"] = Convert.ToHexString(await SHA256.HashDataAsync(ffmpeg, token));
             await using (var ffprobe = File.OpenRead(FfmpegMediaService.FindTool("ffprobe")))
                 summary["FfprobeSha256"] = Convert.ToHexString(await SHA256.HashDataAsync(ffprobe, token));
+            summary["ProcessArchitecture"] = System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture.ToString();
+            summary["RendererConfiguration"] = new { Width, Height, Preview = "Full", Decode = "Software",
+                NativeBaseline = requireNative, Encoder = "Manual libx264/libx265", Proxy = false };
+            summary["AppSha256"] = await FidelityRegionMetrics.FileHashAsync(typeof(TimelineRenderService).Assembly.Location, token);
+            summary["NativeRuntimeHashes"] = await FidelityRegionMetrics.NativeHashesAsync(token);
+            summary["WindowsGpuInventory"] = FidelityRegionMetrics.GpuInventory();
             var scenes = await ScenesAsync(folder, token);
             var results = new Dictionary<string, bool>();
             summary["Scenes"] = results;
@@ -546,7 +675,7 @@ internal static class RenderingFidelityV2
             {
                 token.ThrowIfCancellationRequested();
                 using var sceneDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-                sceneDeadline.CancelAfter(TimeSpan.FromMinutes(8));
+                sceneDeadline.CancelAfter(TimeSpan.FromMinutes(12));
                 results[scene.Name] = await RunSceneAsync(scene, folder, requireNative, sceneDeadline.Token);
             }
             var pass = results.Count == scenes.Length && results.Values.All(p => p);

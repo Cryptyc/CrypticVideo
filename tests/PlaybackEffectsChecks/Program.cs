@@ -4082,6 +4082,9 @@ Check("fidelity fixture gate rejects matching blank output", () =>
         "nonuniform fixture rejected");
 });
 
+Check("fidelity local tile metrics reject hidden regional damage", () =>
+    CrypticVideo.Tests.FidelityRegionMetrics.CheckRegionContract());
+
 Check("fidelity 2.0 HDR code-value metric retains full precision", () =>
     CrypticVideo.Tests.RenderingFidelityV2.CheckHdrMetricContract());
 
