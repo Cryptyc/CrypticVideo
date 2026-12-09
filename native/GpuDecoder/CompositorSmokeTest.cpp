@@ -435,6 +435,34 @@ int wmain(int argc, wchar_t** argv) {
                         }
                     }
                     if(result==0) {
+                        // Ordered effects must be applied to the preceding
+                        // raster, not all sampled from the original image.
+                        // Test diffusion + vignette in both orders, repeat
+                        // after pause trim, then restore the neutral path.
+                        LayerConstants ordered=neutral;
+                        ordered.advancedColour.w=1;
+                        ordered.effects[0]={10,.8f,.5f,.5f};
+                        ordered.effects[1]={17,.9f,8,0};
+                        std::vector<unsigned char> forward(bgra.size()), reverse(bgra.size()), again(bgra.size());
+                        const auto capture=[&](const LayerConstants& params,std::vector<unsigned char>& pixels) {
+                            int active=0;
+                            return cv_composite_render(known,sourceTime,&params,0,&active)==0 &&
+                                active==1 && cv_composite_capture(known,0,pixels.data(),
+                                    static_cast<int>(pixels.size()))==0;
+                        };
+                        bool pass=capture(ordered,forward);
+                        std::swap(ordered.effects[0],ordered.effects[1]);
+                        pass=pass && capture(ordered,reverse) && forward!=reverse;
+                        uint64_t evictions=0;
+                        pass=pass && cv_composite_trim_paused(known,&evictions)==0 &&
+                            evictions>=3 && capture(ordered,again) && again==reverse &&
+                            capture(neutral,bgra) && PatternPixelsMatch(bgra);
+                        if(!pass) {
+                            std::fputs("Ordered GPU effects, texture trim or neutral restoration failed.\n",stderr);
+                            result=48;
+                        } else std::puts("Ordered GPU effects: non-commuting passes, trim/rebuild and neutral restoration PASSED.");
+                    }
+                    if(result==0) {
                         // The exact same native GPU pixel shader must support
                         // display-only false colour and zebras without an
                         // ABI change or another render target. Clean-mode
