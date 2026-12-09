@@ -101,6 +101,7 @@ internal static class TranscriptProjection
         var windows = Windows(project);
         var coverage = new List<(double Start, double End)>();
         var speech = new List<(double Start, double End)>();
+        var work = 0;
         foreach (var window in windows)
         {
             var transcript = Transcript(window);
@@ -113,9 +114,19 @@ internal static class TranscriptProjection
                 var b = Math.Min(window.SourceEnd, end);
                 if (b > a) speech.Add((window.At(a) - handles, window.At(b) + handles));
             }
-            foreach (var region in regions) Protect(region.Start, region.End);
+            foreach (var region in regions)
+            {
+                if (++work > 2000000) throw new InvalidOperationException("Speech gap analysis is too complex; use a shorter sequence.");
+                if (region.Start >= window.SourceEnd) break;
+                Protect(region.Start, region.End);
+            }
             // ASR evidence also protects speech that the neural VAD missed.
-            foreach (var p in transcript.Passages) Protect(p.Start, p.End);
+            foreach (var p in transcript.Passages)
+            {
+                if (++work > 2000000) throw new InvalidOperationException("Speech gap analysis is too complex; use a shorter sequence.");
+                if (p.Start >= window.SourceEnd) break;
+                Protect(p.Start, p.End);
+            }
         }
         static List<(double Start, double End)> Union(IEnumerable<(double Start, double End)> input)
         {

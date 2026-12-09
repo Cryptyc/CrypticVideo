@@ -42,7 +42,7 @@ public partial class MainWindow
         var cancel = new Button { Content = "Cancel analysis", IsEnabled = false };
         foreach (var control in new Control[] { sources, import, importJson, transcribe, aligned, cancel }) sourceButtons.Children.Add(control);
         toolbar.Children.Add(sourceButtons);
-        toolbar.Children.Add(new TextBlock { Text = "Source timestamps start at zero. Single-word cues are timed; multi-word SRT cues have estimated word boundaries. Estimated or clipped words cannot drive cuts. Ripple removes time from ALL tracks, including overlays and music.", TextWrapping = TextWrapping.Wrap });
+        toolbar.Children.Add(new TextBlock { Text = "Source timestamps start at zero. Single-word cues are timed; multi-word SRT cues have estimated word boundaries. Aligned analysis detects speaker turns and speech activity. Estimated or clipped words cannot drive cuts. Ripple removes time from ALL tracks, including overlays and music.", TextWrapping = TextWrapping.Wrap });
         var words = new CheckBox { Content = "Word view" };
         var query = new TextBox { Watermark = "Search transcript" };
         var list = new ListBox { SelectionMode = SelectionMode.Multiple };
@@ -108,7 +108,7 @@ public partial class MainWindow
         bool SelectionCurrent(TranscriptEditingService.Row[] selected)
         {
             if (!Current() || origin.ActiveSequenceId != sequence || documentRevision != _documentRevision || selected.Length == 0) return false;
-            try { return selected.All(r => TranscriptEditingService.Current(origin, r)); }
+            try { return TranscriptEditingService.CurrentRows(origin, selected); }
             catch (Exception ex) when (!UiErrorGuard.IsFatal(ex)) { status.Text = ex.Message; return false; }
         }
 

@@ -79,18 +79,49 @@ internal static class TranscriptEditingService
                 ? label.GetString() ?? "" : "";
             if (segment.TryGetProperty("words", out var list) && list.ValueKind == System.Text.Json.JsonValueKind.Array)
             {
-                var words = new List<TranscriptWord>();
                 if (list.GetArrayLength() > 500) throw new InvalidDataException("Too many words in one segment.");
+                var candidates = new List<(string Text, string Speaker, double? Start, double? End)>();
                 foreach (var word in list.EnumerateArray())
                 {
-                    if (words.Count >= 500) throw new InvalidDataException("Too many words in one segment.");
-                    if (!word.TryGetProperty("start", out var a) || !word.TryGetProperty("end", out var b) ||
-                        a.ValueKind != System.Text.Json.JsonValueKind.Number || b.ValueKind != System.Text.Json.JsonValueKind.Number)
-                        continue;
                     var value = word.GetProperty("word").GetString()?.Trim() ?? "";
+                    if (value.Length == 0) continue;
                     var wordSpeaker = word.TryGetProperty("speaker", out var ws) && ws.ValueKind == System.Text.Json.JsonValueKind.String ? ws.GetString() ?? "" : "";
-                    if (value.Length > 0 && b.GetDouble() > a.GetDouble())
-                        words.Add(new(value, Math.Max(start, a.GetDouble()), Math.Min(end, b.GetDouble()), false, wordSpeaker));
+                    double? a = word.TryGetProperty("start", out var from) && from.ValueKind == System.Text.Json.JsonValueKind.Number ? from.GetDouble() : null;
+                    double? b = word.TryGetProperty("end", out var to) && to.ValueKind == System.Text.Json.JsonValueKind.Number ? to.GetDouble() : null;
+                    candidates.Add((value, wordSpeaker, a, b));
+                }
+                var words = new List<TranscriptWord>();
+                var cursor = start;
+                for (var i = 0; i < candidates.Count;)
+                {
+                    var word = candidates[i];
+                    bool Timed((string Text, string Speaker, double? Start, double? End) w) =>
+                        w.Start.HasValue && w.End.HasValue && double.IsFinite(w.Start.Value) &&
+                        double.IsFinite(w.End.Value) && w.Start.Value >= start - 1e-7 &&
+                        w.End.Value <= end + .0001 && w.End.Value > w.Start.Value;
+                    if (Timed(word))
+                    {
+                        var from = Math.Max(start, word.Start!.Value);
+                        var to = Math.Min(end, word.End!.Value);
+                        if (from < cursor - 1e-7 || to <= from)
+                            throw new InvalidDataException("Overlapping or invalid aligned words.");
+                        words.Add(new(word.Text, from, to, false, word.Speaker));
+                        cursor = to; i++; continue;
+                    }
+                    var next = i + 1;
+                    while (next < candidates.Count && !Timed(candidates[next])) next++;
+                    var limit = next == candidates.Count ? end : Math.Max(cursor, candidates[next].Start!.Value);
+                    // Preserve unaligned tokens, even when the neighbouring
+                    // aligned words leave no free time. They stay non-cuttable.
+                    for (var j = i; j < next; j++)
+                    {
+                        var missing = candidates[j];
+                        words.Add(new(missing.Text,
+                            cursor + (limit - cursor) * (j - i) / (next - i),
+                            cursor + (limit - cursor) * (j - i + 1) / (next - i),
+                            true, missing.Speaker));
+                    }
+                    cursor = limit; i = next;
                 }
                 if (words.Count == 0)
                 {
@@ -121,11 +152,28 @@ internal static class TranscriptEditingService
     internal static Row[] Rows(EditorProject project, bool words)
     {
         var rows = new List<Row>();
+        var indices = new Dictionary<SourceTranscript, double[]>(ReferenceEqualityComparer.Instance);
+        var work = 0;
         foreach (var window in TranscriptProjection.Windows(project))
         {
             if (TranscriptProjection.Transcript(window) is not { } transcript) continue;
-            for (var i = 0; i < transcript.Passages.Count; i++)
+            if (!indices.TryGetValue(transcript, out var maxEnds))
             {
+                maxEnds = new double[transcript.Passages.Count];
+                for (var j = 0; j < maxEnds.Length; j++)
+                    maxEnds[j] = Math.Max(j == 0 ? 0 : maxEnds[j - 1], transcript.Passages[j].End);
+                indices.Add(transcript, maxEnds);
+            }
+            var first = 0; var last = maxEnds.Length;
+            while (first < last)
+            {
+                var mid = first + (last - first) / 2;
+                if (maxEnds[mid] <= window.SourceStart) first = mid + 1;
+                else last = mid;
+            }
+            for (var i = first; i < transcript.Passages.Count; i++)
+            {
+                if (++work > 2000000) throw new InvalidOperationException("Transcript projection is too complex; use a shorter sequence.");
                 var p = transcript.Passages[i];
                 if (p.Start >= window.SourceEnd) break;
                 if (p.End <= window.SourceStart) continue;
@@ -133,7 +181,7 @@ internal static class TranscriptEditingService
                 {
                     var a = Math.Max(start, window.SourceStart);
                     var b = Math.Min(end, window.SourceEnd);
-                    if (b <= a) return;
+                    if (b < a || (b == a && (!estimated || start != end || start < window.SourceStart || start >= window.SourceEnd))) return;
                     if (rows.Count >= 200000) throw new InvalidOperationException("Transcript view exceeds 200,000 rows; use a shorter sequence.");
                     rows.Add(new Row(window.RootClipId, window.Media.Id, transcript, i, word,
                         window.At(a), window.At(b), text, speaker,
@@ -155,11 +203,18 @@ internal static class TranscriptEditingService
         Regex.IsMatch(row.Text.Trim().Trim(',', '.', '!', '?', ';', ':'),
             @"^(um+|uh+|erm+|er+|ah+|hmm+)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
-    internal static bool Current(EditorProject project, Row row)
+    internal static bool Current(EditorProject project, Row row) => CurrentRows(project, new[] { row });
+
+    internal static bool CurrentRows(EditorProject project, IReadOnlyList<Row> rows)
     {
-        var window = TranscriptProjection.Windows(project, row.ClipId)
-            .FirstOrDefault(w => w.Path == row.Instance && w.Media.Id == row.MediaId);
-        if (window is null || !ReferenceEquals(TranscriptProjection.Transcript(window), row.Transcript) ||
+        if (rows.Count == 0) return false;
+        var windows = TranscriptProjection.Windows(project).ToDictionary(w => w.Path, StringComparer.Ordinal);
+        return rows.All(row => windows.TryGetValue(row.Instance, out var window) && Current(window, row));
+    }
+
+    private static bool Current(TranscriptProjection.Window window, Row row)
+    {
+        if (window.RootClipId != row.ClipId || window.Media.Id != row.MediaId || !ReferenceEquals(TranscriptProjection.Transcript(window), row.Transcript) ||
             row.Passage < 0 || row.Passage >= row.Transcript.Passages.Count) return false;
         var p = row.Transcript.Passages[row.Passage];
         if (row.Word < -1 || row.Word >= p.Words.Count) return false;
@@ -167,14 +222,14 @@ internal static class TranscriptEditingService
         var b = row.Word < 0 ? p.End : p.Words[row.Word].End;
         var start = Math.Max(a, window.SourceStart);
         var end = Math.Min(b, window.SourceEnd);
-        return end > start && Math.Abs(window.At(start) - row.Start) < 1e-7 &&
+        return (end > start || (row.Estimated && a == b && a >= window.SourceStart && a < window.SourceEnd)) && Math.Abs(window.At(start) - row.Start) < 1e-7 &&
             Math.Abs(window.At(end) - row.End) < 1e-7;
     }
 
     internal static SourceTranscript RefineWord(MediaAsset media, SourceTranscript transcript,
         int passage, int word, double start, double end, string speaker)
     {
-        if (passage < 0 || passage >= transcript.Passages.Count ||
+        if (!double.IsFinite(start) || !double.IsFinite(end) || end <= start || passage < 0 || passage >= transcript.Passages.Count ||
             word < 0 || word >= transcript.Passages[passage].Words.Count)
             throw new ArgumentException("Select one source word.");
         var passages = transcript.Passages.ToArray();
@@ -192,7 +247,7 @@ internal static class TranscriptEditingService
     // rejects the entire batch. Reverse order preserves earlier coordinates.
     internal static bool Ripple(EditorProject project, IReadOnlyList<Row> selected, bool closeGap = true)
     {
-        if (selected.Count == 0 || selected.Count > 500 || selected.Any(r => r.Estimated || !Current(project, r)))
+        if (selected.Count == 0 || selected.Count > 500 || selected.Any(r => r.Estimated) || !CurrentRows(project, selected))
             return false;
         return RippleRanges(project, selected.Select(r => (r.Start, r.End)), closeGap);
     }

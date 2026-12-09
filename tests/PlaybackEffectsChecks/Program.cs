@@ -207,6 +207,37 @@ Check("nested and speed transcript projection, speaker turns and neural speech g
     Expect(silent.SpeechRegions is { Count: 0 }, "valid silent analysis rejected");
 });
 
+Check("unaligned tokens, multicam master audio and mixed speech protection", () =>
+{
+    var project = new EditorProject();
+    var master = new MediaAsset { HasAudio = true, HasVideo = true, DurationSeconds = 20, FilePath = "master.mp4" };
+    var other = new MediaAsset { HasAudio = true, HasVideo = true, DurationSeconds = 20, FilePath = "camera.mp4" };
+    project.Media.Add(master); project.Media.Add(other);
+    var masterTranscript = TranscriptEditingService.ImportJson(master,
+        """{"segments":[{"start":4,"end":6,"text":"one x two","words":[{"word":"one","start":4,"end":5},{"word":"x"},{"word":"two","start":5,"end":6}]}],"speech_regions":[{"start":4,"end":6}]}""");
+    master.SourceSettings = master.SourceSettings with { Transcript = masterTranscript };
+    other.SourceSettings = other.SourceSettings with { Transcript = TranscriptEditingService.ImportJson(other,
+        """{"segments":[{"start":3,"end":4,"text":"camera","words":[{"word":"camera","start":3,"end":4}]}],"speech_regions":[{"start":3,"end":4}]}""") };
+    var video = new TimelineClip { MediaId = other.Id, TrackIndex = 0, Start = 10, SourceIn = 2,
+        Duration = 8, MulticamGroupId = "group", MulticamAngleId = "camera" };
+    var audio = new TimelineClip { MediaId = master.Id, IsAudio = true, TrackIndex = project.FirstAudioTrack,
+        Start = 10, SourceIn = 3, Duration = 8 };
+    project.Clips.Add(video); project.Clips.Add(audio);
+    var rows = TranscriptEditingService.Rows(project, true);
+    Expect(rows.Length == 3 && rows.All(r => r.ClipId == audio.Id), "multicam duplicated camera audio");
+    Expect(rows[1].Estimated && rows[1].Text == "x" && TranscriptEditingService.Current(project, rows[1]), "unaligned token lost");
+    Expect(!TranscriptEditingService.Ripple(project, new[] { rows[1] }), "unaligned token accepted for cut");
+    Near(rows[0].Start, 11, "multicam master offset");
+    // Independent overlapping dialogue protects a gap in master audio.
+    project.Clips.Add(new TimelineClip { MediaId = other.Id, IsAudio = true, TrackIndex = project.FirstAudioTrack,
+        Start = 14, SourceIn = 3, Duration = 2 });
+    var gaps = TranscriptProjection.NonSpeech(project, .1, 0);
+    Expect(gaps.All(g => !(g.Start < 15 && g.End > 14)), "gap crosses second speaker");
+    project.AudioTracks[project.FirstAudioTrack] = project.AudioTracks[project.FirstAudioTrack] with { Mute = true };
+    Expect(TranscriptEditingService.Rows(project, true).Length == 0, "muted master projected");
+    Expect(TranscriptProjection.NonSpeech(project, .1, 0).Length == 0, "muted audio produced gap suggestions");
+});
+
 Check("advanced mask curves, animated feather and ordered coverage", () =>
 {
     var mask = ClipMask.CreatePolygon("curve");

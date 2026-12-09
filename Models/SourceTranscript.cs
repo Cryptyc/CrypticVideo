@@ -31,7 +31,7 @@ public sealed record SourceTranscript(string Generation, IReadOnlyList<Transcrip
             {
                 if (w is null || string.IsNullOrWhiteSpace(w.Text) || w.Text.Length > 256 || w.Speaker is null || w.Speaker.Length > 128 ||
                     !double.IsFinite(w.Start) || !double.IsFinite(w.End) ||
-                    w.Start < previous - 1e-7 || w.End <= w.Start || w.End > p.End + 1e-7)
+                    w.Start < previous - 1e-7 || w.End < w.Start || (!w.Estimated && w.End <= w.Start) || w.End > p.End + 1e-7)
                     return false;
                 previous = w.End;
             }
