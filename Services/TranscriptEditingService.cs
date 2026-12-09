@@ -54,6 +54,48 @@ internal static class TranscriptEditingService
         return result;
     }
 
+    // Import a conventional Whisper/WhisperX-style segments JSON file.
+    // A word without both boundaries is not considered precisely timed.
+    internal static SourceTranscript ImportJson(MediaAsset media, string json)
+    {
+        using var document = System.Text.Json.JsonDocument.Parse(json);
+        var segments = document.RootElement.GetProperty("segments");
+        var passages = new List<TranscriptPassage>();
+        foreach (var segment in segments.EnumerateArray())
+        {
+            if (passages.Count >= 50000) throw new InvalidDataException("Too many transcript segments.");
+            var start = segment.GetProperty("start").GetDouble();
+            var end = segment.GetProperty("end").GetDouble();
+            var text = segment.GetProperty("text").GetString()?.Trim() ?? "";
+            var speaker = segment.TryGetProperty("speaker", out var label) && label.ValueKind == System.Text.Json.JsonValueKind.String
+                ? label.GetString() ?? "" : "";
+            if (segment.TryGetProperty("words", out var list) && list.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                var words = new List<TranscriptWord>();
+                foreach (var word in list.EnumerateArray())
+                {
+                    if (words.Count >= 500) throw new InvalidDataException("Too many words in one segment.");
+                    if (!word.TryGetProperty("start", out var a) || !word.TryGetProperty("end", out var b) ||
+                        a.ValueKind != System.Text.Json.JsonValueKind.Number || b.ValueKind != System.Text.Json.JsonValueKind.Number)
+                        continue;
+                    var value = word.GetProperty("word").GetString()?.Trim() ?? "";
+                    if (value.Length > 0) words.Add(new(value, a.GetDouble(), b.GetDouble(), false));
+                }
+                passages.Add(new(text, start, end, speaker, words.ToArray()));
+            }
+            else
+            {
+                var estimated = Import(media, new[] { new CaptionCue(start, end, text, Speaker: speaker) });
+                passages.AddRange(estimated.Passages.Select(p => p with {
+                    Words = p.Words.Select(w => w with { Estimated = true }).ToArray() }));
+            }
+        }
+        var result = new SourceTranscript(media.SourceGeneration, passages.OrderBy(p => p.Start).ToArray());
+        if (result.Passages.Count == 0 || !SourceTranscript.Valid(result, media.DurationSeconds, media.HasAudio))
+            throw new InvalidDataException("Invalid or overlapping timed transcript JSON.");
+        return result;
+    }
+
     internal static bool Eligible(EditorProject project, TimelineClip clip)
     {
         if (clip.Title is not null || clip.IsAdjustmentLayer || clip.TimeRemap.Enabled ||
@@ -121,14 +163,14 @@ internal static class TranscriptEditingService
 
     // Must be called inside the shared timeline transaction: any failed range
     // rejects the entire batch. Reverse order preserves earlier coordinates.
-    internal static bool Ripple(EditorProject project, IReadOnlyList<Row> selected)
+    internal static bool Ripple(EditorProject project, IReadOnlyList<Row> selected, bool closeGap = true)
     {
         if (selected.Count == 0 || selected.Count > 500 || selected.Any(r => r.Estimated || !Current(project, r)))
             return false;
-        return RippleRanges(project, selected.Select(r => (r.Start, r.End)));
+        return RippleRanges(project, selected.Select(r => (r.Start, r.End)), closeGap);
     }
 
-    internal static bool RippleRanges(EditorProject project, IEnumerable<(double Start, double End)> ranges)
+    internal static bool RippleRanges(EditorProject project, IEnumerable<(double Start, double End)> ranges, bool closeGap = true)
     {
         var fps = project.FrameRate;
         if (!double.IsFinite(fps) || fps <= 0) return false;
@@ -148,9 +190,36 @@ internal static class TranscriptEditingService
         // Explicit all-track operation: never leave an unshifted sync-off lane.
         var tracks = Enumerable.Range(0, project.Tracks.Count).ToHashSet();
         foreach (var range in merged.AsEnumerable().Reverse())
-            if (!TimelineEditing.RippleDeleteRange(project, range.Start, range.End, tracks))
-                return false;
+            if (!(closeGap ? TimelineEditing.RippleDeleteRange(project, range.Start, range.End, tracks) :
+                LiftRange(project, range.Start, range.End))) return false;
         return true;
+    }
+
+    // Lift leaves the gap and markers in place. Require aligned linked
+    // geometry at both boundaries before calling the existing split/delete code.
+    private static bool LiftRange(EditorProject project, double start, double end)
+    {
+        var affected = project.Clips.Where(c => c.Start < end - 1e-7 &&
+            c.Start + c.Duration > start + 1e-7).ToArray();
+        if (affected.Length == 0 || !ProfessionalTrimEditing.CanRipple(project, affected,
+            c => ProfessionalTrimEditing.DeleteAction(c, start, end))) return false;
+        foreach (var boundary in new[] { end, start })
+        {
+            var crossing = project.Clips.Where(c => c.Start < boundary - 1e-7 &&
+                c.Start + c.Duration > boundary + 1e-7).ToArray();
+            if (crossing.Length == 0) continue;
+            // Reject sub-frame fragments, and groups that would split only one side.
+            var ids = crossing.Select(c => c.Id).ToHashSet();
+            if (crossing.Any(c => boundary - c.Start <= TimelineEditing.Frame(project) * .5 ||
+                    c.Start + c.Duration - boundary <= TimelineEditing.Frame(project) * .5) ||
+                TimelineEditing.WithLinkedClips(project, ids).Any(c => !ids.Contains(c.Id)) ||
+                !TimelineEditing.Split(project, ids, boundary)) return false;
+        }
+        var inside = project.Clips.Where(c => c.Start >= start - 1e-7 &&
+            c.Start + c.Duration <= end + 1e-7 && c.Start < end - 1e-7).Select(c => c.Id).ToHashSet();
+        if (inside.Count == 0 || TimelineEditing.WithLinkedClips(project, inside).Any(c => !inside.Contains(c.Id)))
+            return false;
+        return TimelineEditing.Delete(project, inside);
     }
 
     // Complement the existing padded voiced intervals; silence is advisory.

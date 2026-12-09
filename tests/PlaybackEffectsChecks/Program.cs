@@ -106,6 +106,53 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("source transcript mapping, precise words, persistence and transactional cuts", () =>
+{
+    var project = new EditorProject();
+    var media = new MediaAsset { HasAudio = true, HasVideo = true, DurationSeconds = 12,
+        FilePath = "transcript-test.mp4", SourceGeneration = "source" };
+    project.Media.Add(media);
+    var transcript = TranscriptEditingService.Import(media, new CaptionCue[] {
+        new(2, 3, "[Alice] Um"), new(4, 5, "two words"), new(7, 8, "End.") });
+    media.SourceSettings = media.SourceSettings with { Transcript = transcript };
+    var clip = new TimelineClip { MediaId = media.Id, IsAudio = true, TrackIndex = project.FirstAudioTrack,
+        Start = 10, SourceIn = 1, Duration = 9 };
+    project.Clips.Add(clip);
+    var rows = TranscriptEditingService.Rows(project, true);
+    Expect(rows.Length == 4 && rows[0].Speaker == "Alice" && TranscriptEditingService.Filler(rows[0]), "word/speaker import");
+    Near(rows[0].Start, 11, "mapped source timestamp");
+    Expect(rows[1].Estimated && rows[2].Estimated, "invented precise timestamps");
+    Expect(!TranscriptEditingService.Ripple(project, new[] { rows[1] }), "estimated word accepted");
+    var json = JsonSerializer.Serialize(media.SourceSettings);
+    var loaded = JsonSerializer.Deserialize<SourceMediaSettings>(json)!;
+    Expect(loaded.Transcript?.Passages[0].Speaker == "Alice" &&
+        SourceMediaSettings.IsValid(loaded, 12, true, true, ""), "serialized transcript invalid");
+    var imported = TranscriptEditingService.ImportJson(media,
+        """{"segments":[{"start":1,"end":2,"text":"hello world","speaker":"SPEAKER_00","words":[{"word":"hello","start":1,"end":1.4},{"word":"world","start":1.5,"end":2}]}]}""");
+    Near(imported.Passages[0].Words[1].Start, 1.5, "precise JSON word timestamp");
+    Expect(!imported.Passages[0].Words[1].Estimated, "precise import flagged estimated");
+    var selected = Array.Empty<string>();
+    var before = TimelineState.Capture(project, selected);
+    Expect(TimelineEditTransaction.TryApply(project, before, () => selected,
+        () => TranscriptEditingService.Ripple(project, new[] { rows[0], rows[^1] }),
+        out _, out _, out _), "ripple failed");
+    Near(project.ActiveSequence.DurationSeconds, 17, "two disjoint ripple ranges");
+    Expect(ReferenceEquals(media.SourceSettings.Transcript, transcript), "source transcript mutated");
+    before.Restore(project);
+    Near(project.ActiveSequence.DurationSeconds, 19, "undo restore");
+    var restoredRows = TranscriptEditingService.Rows(project, true);
+    Expect(TimelineEditTransaction.TryApply(project, before, () => selected,
+        () => TranscriptEditingService.Ripple(project, new[] { restoredRows[0] }, closeGap: false),
+        out _, out _, out _), "lift failed");
+    Near(project.ActiveSequence.DurationSeconds, 19, "lift moved downstream footage");
+    before.Restore(project);
+    project.LockedTracks[project.FirstAudioTrack] = true;
+    Expect(!TranscriptEditingService.Ripple(project, new[] { TranscriptEditingService.Rows(project, true)[0] }),
+        "locked track ripple accepted");
+    var gaps = TranscriptEditingService.SilenceGaps(new[] { new SmartEditRange(1, 2, "speech") }, 3, .2);
+    Expect(gaps.Count == 2 && gaps[0].Start == 0 && gaps[1].End == 3, "silence complement");
+});
+
 Check("advanced mask curves, animated feather and ordered coverage", () =>
 {
     var mask = ClipMask.CreatePolygon("curve");

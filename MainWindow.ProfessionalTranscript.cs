@@ -32,9 +32,10 @@ public partial class MainWindow
         var sources = new ComboBox { MinWidth = 280 };
         var sourceButtons = new WrapPanel();
         var import = new Button { Content = "Import source SRT…" };
+        var importJson = new Button { Content = "Import timed JSON…" };
         var transcribe = new Button { Content = "Transcribe full source…" };
         var cancel = new Button { Content = "Cancel analysis", IsEnabled = false };
-        foreach (var control in new Control[] { sources, import, transcribe, cancel }) sourceButtons.Children.Add(control);
+        foreach (var control in new Control[] { sources, import, importJson, transcribe, cancel }) sourceButtons.Children.Add(control);
         toolbar.Children.Add(sourceButtons);
         toolbar.Children.Add(new TextBlock { Text = "Source timestamps start at zero. Single-word cues are timed; multi-word SRT cues have estimated word boundaries. Estimated or clipped words cannot drive cuts. Ripple removes time from ALL tracks, including overlays and music.", TextWrapping = TextWrapping.Wrap });
         var words = new CheckBox { Content = "Word view" };
@@ -44,9 +45,10 @@ public partial class MainWindow
         var refresh = new Button { Content = "Refresh sequence" };
         var seek = new Button { Content = "Seek to selection" };
         var fillers = new Button { Content = "Select timed fillers" };
-        var ripple = new Button { Content = "Ripple delete selection…" };
+        var ripple = new Button { Content = "Delete selection…" };
+        var closeGap = new CheckBox { Content = "Ripple (close gap)", IsChecked = true };
         var silence = new Button { Content = "Review clip silence…" };
-        foreach (var c in new Control[] { words, refresh, seek, fillers, ripple, silence }) commands.Children.Add(c);
+        foreach (var c in new Control[] { words, refresh, seek, fillers, closeGap, ripple, silence }) commands.Children.Add(c);
         toolbar.Children.Add(commands);
         toolbar.Children.Add(query);
         var editRow = new WrapPanel();
@@ -62,6 +64,7 @@ public partial class MainWindow
         var rows = Array.Empty<TranscriptEditingService.Row>();
         var wordRows = Array.Empty<TranscriptEditingService.Row>();
         var sequence = "";
+        long documentRevision = -1;
         var closed = false;
         var busy = false;
         bool Current() => !closed && ReferenceEquals(origin, _project);
@@ -77,6 +80,7 @@ public partial class MainWindow
         {
             if (!Current()) { window.Close(); return; }
             sequence = origin.ActiveSequenceId;
+            documentRevision = _documentRevision;
             var previous = sources.SelectedItem as MediaAsset;
             var available = origin.Media.Where(m => m.HasAudio && !m.IsMissing).ToArray();
             sources.ItemsSource = available;
@@ -103,7 +107,7 @@ public partial class MainWindow
         {
             if (busy || !Current()) return;
             busy = true;
-            import.IsEnabled = transcribe.IsEnabled = silence.IsEnabled = ripple.IsEnabled = saveText.IsEnabled = false;
+            import.IsEnabled = importJson.IsEnabled = transcribe.IsEnabled = silence.IsEnabled = ripple.IsEnabled = saveText.IsEnabled = false;
             cancel.IsEnabled = true;
             using var cts = new CancellationTokenSource();
             _professionalTranscriptCancellation = cts;
@@ -114,7 +118,7 @@ public partial class MainWindow
             {
                 _professionalTranscriptCancellation = null;
                 busy = false;
-                import.IsEnabled = transcribe.IsEnabled = silence.IsEnabled = ripple.IsEnabled = saveText.IsEnabled = true;
+                import.IsEnabled = importJson.IsEnabled = transcribe.IsEnabled = silence.IsEnabled = ripple.IsEnabled = saveText.IsEnabled = true;
                 cancel.IsEnabled = false;
             }
         }
@@ -137,6 +141,19 @@ public partial class MainWindow
             token.ThrowIfCancellationRequested();
             if (cues.Count == 0) throw new InvalidDataException("No timed cues found.");
             Publish(media, before, stamp, TranscriptEditingService.Import(media, cues));
+        });
+        importJson.Click += async (_, _) => await Analyze(async token =>
+        {
+            if (sources.SelectedItem is not MediaAsset media) return;
+            var before = media.SourceSettings;
+            var stamp = MediaSourceFileStamp.Capture(media.FilePath);
+            var path = await Pick("Timed Whisper / WhisperX JSON", "*.json");
+            if (path is null) return;
+            if (new FileInfo(path).Length > 32 * 1024 * 1024) throw new InvalidDataException("JSON exceeds 32 MiB.");
+            var json = await File.ReadAllTextAsync(path, token);
+            var transcript = await Task.Run(() => TranscriptEditingService.ImportJson(media, json), token);
+            token.ThrowIfCancellationRequested();
+            Publish(media, before, stamp, transcript);
         });
         transcribe.Click += async (_, _) => await Analyze(async token =>
         {
@@ -215,21 +232,25 @@ public partial class MainWindow
             var selected = Selected();
             if (!SelectionCurrent(selected) || selected.Any(r => r.Estimated) || selected.Length > 500)
             { status.Text = "Select 1–500 current, precisely timed rows. Refresh after timeline changes."; return; }
-            var answer = await AskAsync("Ripple delete transcript?",
-                "Remove the selected time intervals from ALL tracks in the active sequence, including other audio and overlays? Locked or incompatible linked clips reject the entire edit. Source transcripts and files remain unchanged.",
-                "Ripple delete", "Cancel");
-            if (answer != "Ripple delete" || !SelectionCurrent(selected)) return;
+            var doRipple = closeGap.IsChecked == true;
+            var verb = doRipple ? "Ripple delete" : "Lift";
+            var answer = await AskAsync(verb + " transcript?",
+                "Remove the selected time intervals from ALL tracks in the active sequence, including other audio and overlays? " +
+                (doRipple ? "Later clips move left. " : "Leave gaps; later clips stay in place. ") +
+                "Locked or incompatible linked clips reject the entire edit. Source transcripts and files remain unchanged.",
+                verb, "Cancel");
+            if (answer != verb || !SelectionCurrent(selected)) return;
             PausePlayback();
             var changed = TryTimelineEdit(() =>
             {
-                if (!TranscriptEditingService.Ripple(origin, selected)) return false;
+                if (!TranscriptEditingService.Ripple(origin, selected, doRipple)) return false;
                 Timeline.ClearSelection();
                 origin.PlayheadSeconds = Math.Min(selected.Min(r => r.Start), origin.ActiveSequence.DurationSeconds);
                 return true;
             }, out var error);
             if (changed) QueueStillPreview();
             Refresh();
-            status.Text = changed ? "Transcript ripple applied. Undo restores the timeline." : error ?? "Ripple rejected; no edits applied.";
+            status.Text = changed ? "Transcript edit applied. Undo restores the timeline." : error ?? "Edit rejected; no edits applied.";
         };
         silence.Click += async (_, _) => await Analyze(async token =>
         {
@@ -275,7 +296,7 @@ public partial class MainWindow
         timer.Tick += (_, _) =>
         {
             if (!Current()) { window.Close(); return; }
-            if (origin.ActiveSequenceId != sequence) Refresh();
+            if (origin.ActiveSequenceId != sequence || documentRevision != _documentRevision) Refresh();
             var time = origin.PlayheadSeconds;
             var hit = wordRows.FirstOrDefault(r => r.Start <= time && r.End > time && TranscriptEditingService.Current(origin, r));
             active.Text = hit is null ? $"Playhead {time:0.000}s" :
