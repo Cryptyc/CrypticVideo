@@ -24,6 +24,8 @@ internal sealed class NativeGpuCompositor : IDisposable
             DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
         { return "DXGI display information unavailable; rebuild the optional native DLL."; }
     }
+    internal void OpenHdrWindow(IntPtr window, int peak, int cll, int fall) => _api.OpenHdrWindow(_handle,window,peak,cll,fall);
+    internal void PresentHdr(int slot) => _api.PresentHdr(_handle,slot);
     internal void RequestScopes(bool enabled) => _api.RequestScopes(_handle, enabled);
     internal ColorScopeSample? ReadScopes()
     {
@@ -80,12 +82,12 @@ internal sealed class NativeGpuCompositor : IDisposable
     }
 
     public static NativeGpuCompositor Open(GpuCompositePlan plan, int width,
-        int height) => OpenPaths(plan.SourcePaths, width, height);
+        int height) => OpenPaths(plan.SourcePaths, width, height, (int)plan.NativeHdrProfile);
 
     // The isolated export worker receives only source paths and evaluated
     // frame uniforms, not a live project or serialized render graph.
     internal static NativeGpuCompositor OpenPaths(IReadOnlyList<string> paths,
-        int width, int height)
+        int width, int height, int hdrProfile = 0)
     {
         if (!NativeGpuDecoder.IsInstalled)
             throw new NotSupportedException(
@@ -116,7 +118,7 @@ internal sealed class NativeGpuCompositor : IDisposable
                 strings.Add(Marshal.StringToHGlobalUni(path));
             pointerArray = Marshal.AllocHGlobal(IntPtr.Size * strings.Count);
             Marshal.Copy(strings.ToArray(), 0, pointerArray, strings.Count);
-            var result = api.Open(pointerArray, strings.Count, width, height,
+            var result = api.Open(pointerArray, strings.Count, width, height, hdrProfile,
                 out var handle);
             if (result != 0 || handle == IntPtr.Zero)
                 throw new NotSupportedException(
@@ -288,6 +290,15 @@ internal sealed class NativeGpuCompositor : IDisposable
             new(OpenExports, LazyThreadSafetyMode.ExecutionAndPublication);
         private readonly AbiDelegate _abi;
         private readonly OpenDelegate _open;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int HdrOpenDelegate(IntPtr paths,int count,int width,int height,int profile,out IntPtr handle);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int HdrWindowDelegate(IntPtr handle,IntPtr window,int peak,int cll,int fall);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int HdrPresentDelegate(IntPtr handle,int slot);
+        private readonly HdrOpenDelegate? _hdrOpen;
+        private readonly HdrWindowDelegate? _hdrWindow;
+        private readonly HdrPresentDelegate? _hdrPresent;
         private readonly FrameDelegate _frame;
         private readonly DiscardDelegate _discard;
         private readonly CaptureDelegate _capture;
@@ -403,6 +414,14 @@ internal sealed class NativeGpuCompositor : IDisposable
                     "GPU compositor ABI mismatch. Rebuild the advanced-mask " +
                     "live-update DLL with -p:BuildNativeGpuDecoder=true.");
             _open = Get<OpenDelegate>("cv_composite_open");
+            if (NativeLibrary.TryGetExport(dll,"cv_composite_open_hdr",out var hdrOpen) &&
+                NativeLibrary.TryGetExport(dll,"cv_composite_hdr_window",out var hdrWindow) &&
+                NativeLibrary.TryGetExport(dll,"cv_composite_hdr_present",out var hdrPresent))
+            {
+                _hdrOpen=Marshal.GetDelegateForFunctionPointer<HdrOpenDelegate>(hdrOpen);
+                _hdrWindow=Marshal.GetDelegateForFunctionPointer<HdrWindowDelegate>(hdrWindow);
+                _hdrPresent=Marshal.GetDelegateForFunctionPointer<HdrPresentDelegate>(hdrPresent);
+            }
             _frame = Get<FrameDelegate>("cv_composite_render");
             _discard = Get<DiscardDelegate>("cv_composite_discard");
             _capture = Get<CaptureDelegate>("cv_composite_capture");
@@ -518,10 +537,25 @@ internal sealed class NativeGpuCompositor : IDisposable
         }
 
         public uint Abi() => _abi();
-        public int Open(IntPtr paths, int count, int width, int height,
+        public void OpenHdrWindow(IntPtr handle,IntPtr window,int peak,int cll,int fall)
+        {
+            if (_hdrWindow is null || _hdrWindow(handle,window,peak,cll,fall)!=0)
+                throw new InvalidOperationException("Native HDR window failed: "+Error(handle));
+        }
+        public void PresentHdr(IntPtr handle,int slot)
+        {
+            if (_hdrPresent is null || _hdrPresent(handle,slot)!=0)
+                throw new InvalidOperationException("Native HDR presentation failed: "+Error(handle));
+        }
+        public int Open(IntPtr paths, int count, int width, int height, int hdrProfile,
             out IntPtr handle)
         {
             using var measurement = RendererProfiler.Measure("Native compositor open");
+            if (hdrProfile != 0)
+            {
+                if (_hdrOpen is null) throw new NotSupportedException("Rebuild native DLL for HDR.");
+                return _hdrOpen(paths,count,width,height,hdrProfile,out handle);
+            }
             return _open(paths, count, width, height, out handle);
         }
         public int Render(IntPtr handle, IntPtr times, IntPtr parameters,

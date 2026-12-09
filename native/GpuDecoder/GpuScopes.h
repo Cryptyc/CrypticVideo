@@ -3,7 +3,7 @@
 // The shared image is still owned by the compositor while the compute pass reads it.
 class GpuScopes {
     static constexpr UINT bins=96, cells=bins*bins, words=1024+5*cells+1;
-    ComPtr<ID3D11ComputeShader> shader;
+    ComPtr<ID3D11ComputeShader> shader, hdrShader;
     ComPtr<ID3D11Buffer> counts, staging;
     ComPtr<ID3D11UnorderedAccessView> uav;
     bool pending=false, unavailable=false;
@@ -16,11 +16,22 @@ void main(uint3 tid:SV_DispatchThreadID) {
     uint x=tid.x*max(1u,w/240u), y=tid.y*max(1u,h/135u);
     if(x>=w || y>=h) return;
     uint3 rgb=(uint3)round(saturate(frame.Load(int3(x,y,0)).rgb)*255.0);
+#ifdef HDR
+    float3 p=pow(saturate(frame.Load(int3(x,y,0)).rgb),1.0/(2523.0/32.0));
+    float3 linear=pow(max(p-3424.0/4096.0,0)/max(2413.0/128.0-2392.0/128.0*p,1e-6),1.0/(2610.0/16384.0));
+    float lum=dot(linear,float3(.2627,.6780,.0593));
+    float q=pow(saturate(lum),2610.0/16384.0);
+    uint l=(uint)round(saturate(pow((3424.0/4096.0+2413.0/128.0*q)/(1+2392.0/128.0*q),2523.0/32.0))*255);
+    float encodedLuma=dot(float3(rgb),float3(.2627,.6780,.0593));
+    float u=(float(rgb.b)-encodedLuma)/1.8814/255.0;
+    float v=(float(rgb.r)-encodedLuma)/1.4746/255.0;
+#else
     uint l=(uint)round(dot(float3(rgb),float3(.2126,.7152,.0722)));
-    uint wx=min(95u,x*96u/w);
-    uint wy=95u-l*96u/256u;
     float u=(float(rgb.b)-float(l))/1.8556/255.0;
     float v=(float(rgb.r)-float(l))/1.5748/255.0;
+#endif
+    uint wx=min(95u,x*96u/w);
+    uint wy=95u-l*96u/256u;
     uint vx=(uint)clamp((u+.5)*96.0,0.0,95.0);
     uint vy=(uint)clamp((.5-v)*96.0,0.0,95.0);
     InterlockedAdd(counts[rgb.r],1);
@@ -35,9 +46,15 @@ void main(uint3 tid:SV_DispatchThreadID) {
     InterlockedAdd(counts[1024+5*9216],1);
 }
 )HLSL";
-    bool Initialize(ID3D11Device* device) noexcept {
+    bool Initialize(ID3D11Device* device,bool hdr) noexcept {
         if(unavailable) return false;
-        if(shader) return true;
+        if(shader) {
+            if(!hdr || hdrShader) return true;
+            ComPtr<ID3DBlob> bc,err;
+            const D3D_SHADER_MACRO defines[]={{"HDR","1"},{nullptr,nullptr}};
+            return SUCCEEDED(D3DCompile(code,std::strlen(code),nullptr,defines,nullptr,"main","cs_5_0",0,0,&bc,&err)) &&
+                SUCCEEDED(device->CreateComputeShader(bc->GetBufferPointer(),bc->GetBufferSize(),nullptr,&hdrShader));
+        }
         ComPtr<ID3DBlob> bytecode, errors;
         D3D11_BUFFER_DESC d{};
         d.ByteWidth=words*sizeof(UINT);
@@ -63,20 +80,20 @@ void main(uint3 tid:SV_DispatchThreadID) {
                 bytecode->GetBufferSize(),nullptr,&shader))) {
             Reset(); unavailable=true; return false;
         }
-        return true;
+        return !hdr || Initialize(device,true);
     }
 public:
     void Reset() noexcept {
-        pending=false; shader.Reset(); counts.Reset(); staging.Reset(); uav.Reset();
+        pending=false; shader.Reset(); hdrShader.Reset(); counts.Reset(); staging.Reset(); uav.Reset();
     }
     void Invalidate() noexcept { pending=false; }
     void Submit(ID3D11Device* device,ID3D11DeviceContext* context,
-        ID3D11ShaderResourceView* input,UINT width,UINT height) noexcept {
+        ID3D11ShaderResourceView* input,UINT width,UINT height,bool hdr=false) noexcept {
         pending=false;
-        if(!Initialize(device)) return;
+        if(!Initialize(device,hdr)) return;
         const UINT zeros[4]{};
         context->ClearUnorderedAccessViewUint(uav.Get(),zeros);
-        context->CSSetShader(shader.Get(),nullptr,0);
+        context->CSSetShader(hdr?hdrShader.Get():shader.Get(),nullptr,0);
         context->CSSetShaderResources(0,1,&input);
         context->CSSetUnorderedAccessViews(0,1,uav.GetAddressOf(),nullptr);
         const UINT sx=std::max(1u,width/240), sy=std::max(1u,height/135);

@@ -49,9 +49,10 @@ internal sealed class GpuCompositePlan
     /// <summary>True only when the entire complex timeline was explicitly
     /// pre-rendered by FFmpeg to SDR before GPU playback. Not native parity.</summary>
     public bool PreparedByFfmpeg { get; }
+    public VideoColourSpace NativeHdrProfile { get; }
 
     private GpuCompositePlan(IReadOnlyList<GpuCompositeLayer> layers,
-        RenderExecutionGraph graph, bool preparedByFfmpeg)
+        RenderExecutionGraph graph, bool preparedByFfmpeg, VideoColourSpace nativeHdrProfile)
     {
         Layers = Array.AsReadOnly(layers.ToArray());
         SourcePaths = Array.AsReadOnly(layers.Select(l =>
@@ -59,17 +60,20 @@ internal sealed class GpuCompositePlan
         Graph = graph;
         VideoOutputNode = graph.VideoOutput ?? throw new InvalidOperationException("Typed graph video output is absent.");
         PreparedByFfmpeg = preparedByFfmpeg;
+        NativeHdrProfile = nativeHdrProfile;
     }
 
     public static GpuCompositePlan Build(RenderSequence sequence,
         IReadOnlyList<MediaAsset> media, bool preparedByFfmpeg = false,
-        GpuCompositePlan? previous = null)
+        GpuCompositePlan? previous = null, bool nativeHdr = false)
     {
         using var timing = RendererProfiler.Measure("GPU native advanced graph planning");
         if (sequence.VideoPrerollFrames != 0)
             throw new NotSupportedException("Pre-rolled video windows require the software timeline clock.");
-        if ((sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) !=
-            VideoColourSpace.Rec709)
+        var working = sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709;
+        if (nativeHdr && (working == VideoColourSpace.Rec709 || preparedByFfmpeg))
+            throw new NotSupportedException("Native HDR requires an original PQ or HLG sequence.");
+        if (!nativeHdr && working != VideoColourSpace.Rec709)
             throw new NotSupportedException(
                 "PQ/HLG/Rec.2020 requires explicit FFmpeg tone-mapped preparation " +
                 "before SDR D3D11VA display; raw HDR must not be converted as Rec.709.");
@@ -78,7 +82,7 @@ internal sealed class GpuCompositePlan
                 "Native phase 5 hardware compositing currently uses a 16:9 canvas.");
 
         var graph = RenderExecutionGraphBuilder.Build(sequence,
-            new RenderGraphRequest(960, 540, VideoColourSpace.Rec709,
+            new RenderGraphRequest(960, 540, working,
                 IncludeVideo: true, IncludeAudio: false),
             previous?.PreparedByFfmpeg == false && !preparedByFfmpeg ? previous.Graph : null);
         var nodes = graph.Nodes.Where(node => node.Stage is
@@ -129,7 +133,19 @@ internal sealed class GpuCompositePlan
                     "This timeline contains video effects not safely executable " +
                     "by the Phase 5 HLSL backend. Use explicit FFmpeg preparation.");
 
-            if (clip.ColourInfo is { Profile: not VideoColourSpace.Rec709 } ||
+            if (nativeHdr && (adjustment || clip.IsStillImage ||
+                clip.ColourInfo is not { BitDepth: 10, FullRange: false, Rgb: false, Override: SourceColourOverride.Auto } info ||
+                info.Profile != working || clip.BlendMode != ClipBlendMode.Normal ||
+                fx.Grade is { Enabled: true, IsNeutral: false } ||
+                fx.EffectPreset != ClipEffectPreset.None ||
+                fx.EffectStack?.Any(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) == true ||
+                fx.Masks?.Any(m => m.Enabled) == true ||
+                clip.SoftwareEffectStack is not null ||
+                clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve) ||
+                (clip.VideoTransition == VideoTransitionKind.None &&
+                    (clip.VideoFadeIn != 0 || clip.VideoFadeOut != 0))))
+                throw new NotSupportedException("Native HDR currently supports matching original 10-bit tagged video, normal blend, transforms, opacity and dissolves only.");
+            if ((!nativeHdr && clip.ColourInfo is { Profile: not VideoColourSpace.Rec709 }) ||
                 clip.ColourInfo?.FullRange == true || clip.ColourInfo?.Rgb == true)
                 throw new NotSupportedException(
                     "Non-Rec.709 or full-range media needs colour-managed preparation.");
@@ -290,7 +306,7 @@ internal sealed class GpuCompositePlan
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
         RendererProfiler.Observe("Incremental graph reused subtrees", graph.ReusedSubtrees);
         RendererProfiler.Observe("Incremental graph dirty nodes", graph.Delta.DirtyNodes.Count);
-        return new GpuCompositePlan(list, graph, preparedByFfmpeg);
+        return new GpuCompositePlan(list, graph, preparedByFfmpeg, nativeHdr ? working : VideoColourSpace.Rec709);
     }
 
     private static bool ExpandedSpatial(StackEffectKind kind) =>
