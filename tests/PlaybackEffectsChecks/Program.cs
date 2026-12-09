@@ -115,6 +115,8 @@ Check("source transcript mapping, precise words, persistence and transactional c
     project.Media.Add(media);
     var transcript = TranscriptEditingService.Import(media, new CaptionCue[] {
         new(2, 3, "[Alice] Um"), new(4, 5, "two words"), new(7, 8, "End.") });
+    var approximate = TranscriptEditingService.Import(media, new[] { new CaptionCue(2, 3, "Um") }, trustSingleWordCues: false);
+    Expect(approximate.Passages[0].Words[0].Estimated, "Whisper cue treated as measured alignment");
     media.SourceSettings = media.SourceSettings with { Transcript = transcript };
     var clip = new TimelineClip { MediaId = media.Id, IsAudio = true, TrackIndex = project.FirstAudioTrack,
         Start = 10, SourceIn = 1, Duration = 9 };
@@ -252,6 +254,9 @@ Check("unaligned tokens, multicam master audio and mixed speech protection", () 
     try { TranscriptProjection.NonSpeech(project, .1, 0); }
     catch (InvalidOperationException) { refused = true; }
     Expect(refused, "stale source used for speech gaps");
+    var proposed = new MediaAsset { Id = master.Id, HasAudio = true, HasVideo = true, DurationSeconds = 20,
+        FilePath = camera.Path, SourceGeneration = "different", SourceSettings = master.SourceSettings };
+    Expect(MediaSourceTransaction.Problem(project, master, proposed) is not null, "stale transcript retained through source switch");
 });
 
 Check("advanced mask curves, animated feather and ordered coverage", () =>

@@ -127,6 +127,13 @@ internal static partial class ProjectFileService
         JsonSerializer.Serialize(counter, document, JsonOptions);
     }
 
+    internal static void ValidateTranscriptTimelineSize(EditorProject project)
+    {
+        var document = Capture(project, UntitledAutosavePath, false, 250, 250);
+        using var counter = new BoundedProjectWriteStream(Stream.Null, MaximumProjectBytes - 1024 * 1024);
+        JsonSerializer.Serialize(counter, document, JsonOptions);
+    }
+
     private static ColorGrade? PortableGrade(ColorGrade? grade, string directory)
     {
         if (grade?.CubeLutPath is not { Length: > 0 } path) return grade;

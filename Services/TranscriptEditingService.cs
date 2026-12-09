@@ -28,7 +28,7 @@ internal static class TranscriptEditingService
         transcript.RecordingStamp is { } expected && CaptureStamp(media) == expected;
 
     internal static SourceTranscript Import(MediaAsset media, IReadOnlyList<CaptionCue> cues,
-        bool joinWordCues = false)
+        bool joinWordCues = false, bool trustSingleWordCues = true)
     {
         var passages = new List<TranscriptPassage>();
         foreach (var cue in cues.OrderBy(c => c.Start))
@@ -47,7 +47,7 @@ internal static class TranscriptEditingService
             if (tokens.Length == 0) continue;
             var words = tokens.Select((w, i) => new TranscriptWord(w,
                 start + (end - start) * i / tokens.Length,
-                start + (end - start) * (i + 1) / tokens.Length, tokens.Length != 1)).ToArray();
+                start + (end - start) * (i + 1) / tokens.Length, tokens.Length != 1 || !trustSingleWordCues)).ToArray();
             var next = new TranscriptPassage(text, start, end, speaker, words);
             if (joinWordCues && passages.Count > 0 && tokens.Length == 1)
             {
@@ -104,6 +104,8 @@ internal static class TranscriptEditingService
                     var wordSpeaker = word.TryGetProperty("speaker", out var ws) && ws.ValueKind == System.Text.Json.JsonValueKind.String ? ws.GetString() ?? "" : "";
                     double? a = word.TryGetProperty("start", out var from) && from.ValueKind == System.Text.Json.JsonValueKind.Number ? from.GetDouble() : null;
                     double? b = word.TryGetProperty("end", out var to) && to.ValueKind == System.Text.Json.JsonValueKind.Number ? to.GetDouble() : null;
+                    if (word.TryGetProperty("estimated", out var estimate) && estimate.ValueKind == System.Text.Json.JsonValueKind.True)
+                        a = b = null;
                     candidates.Add((value, wordSpeaker, a, b));
                 }
                 var words = new List<TranscriptWord>();
@@ -302,6 +304,7 @@ internal static class TranscriptEditingService
             if (!(closeGap ? TimelineEditing.RippleDeleteRange(project, range.Start, range.End, tracks) :
                 LiftRange(project, range.Start, range.End))) return false;
         if (project.Sequences.Sum(s => (long)s.Clips.Count) > 100000) return false;
+        ProjectFileService.ValidateTranscriptTimelineSize(project);
         return true;
     }
 

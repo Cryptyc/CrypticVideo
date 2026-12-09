@@ -90,7 +90,7 @@ public partial class MainWindow
             sequence = origin.ActiveSequenceId;
             documentRevision = _documentRevision;
             var previous = sources.SelectedItem as MediaAsset;
-            var available = origin.Media.Where(m => m.HasAudio && !m.IsMissing).ToArray();
+            var available = origin.Media.Where(m => m.HasAudio && (!m.IsMissing || m.SourceSettings.Transcript is not null)).ToArray();
             sources.ItemsSource = available;
             sources.SelectedItem = available.Contains(previous) ? previous : available.FirstOrDefault();
             try
@@ -98,7 +98,7 @@ public partial class MainWindow
                 rows = TranscriptEditingService.Rows(origin, words.IsChecked == true);
                 wordRows = words.IsChecked == true ? rows : TranscriptEditingService.Rows(origin, true);
                 Filter();
-                status.Text = $"{rows.Length} transcript rows in active sequence. Select rows to seek or edit.";
+                status.Text = $"{rows.Length} transcript rows in active sequence. Select rows to seek or edit. Stale/offline recordings require reimport or analysis before cuts.";
             }
             catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
             {
@@ -190,7 +190,8 @@ public partial class MainWindow
                 new Progress<string>(s => { if (Current()) status.Text = s; }), token, wordCues: true);
             token.ThrowIfCancellationRequested();
             if (cues.Count == 0) throw new InvalidDataException("No speech recognized.");
-            Publish(media, before, stamp, TranscriptEditingService.Import(media, cues, joinWordCues: true));
+            Publish(media, before, stamp, TranscriptEditingService.Import(media, cues, joinWordCues: true, trustSingleWordCues: false));
+            status.Text = "Whisper.cpp cue boundaries are approximate; use aligned analysis or confirm measured word timing before individual cuts.";
         });
         aligned.Click += async (_, _) => await Analyze(async token =>
         {

@@ -56,6 +56,8 @@ internal static class LocalTranscriptionService
                 throw new InvalidDataException(
                     "whisper.cpp completed without writing an SRT transcript. " +
                     "Use a whisper.cpp whisper-cli build that supports -osrt and -of.");
+            if (new FileInfo(srt).Length > 8L * 1024 * 1024)
+                throw new InvalidDataException("Transcription output exceeds 8 MiB. Transcribe a shorter source.");
             var result = CaptionService.ParseSrt(await File.ReadAllTextAsync(srt, token));
             progress?.Report($"Recognized {result.Count} subtitle cues.");
             return result;

@@ -15,6 +15,9 @@ internal static class MediaSourceTransaction
         if (!project.Media.Contains(current) || target.Id != current.Id)
             return "The source changed before commit.";
         var changed = RecordingChanged(current, target);
+        if (changed && current.SourceSettings.Transcript is not null &&
+            target.SourceSettings.Transcript is { } stale && stale.Generation != target.SourceGeneration)
+            return "Clear the source transcript explicitly before switching to an unverified recording.";
         var expectedSettings = changed ? current.SourceSettings with { Transcript = target.SourceSettings.Transcript } : current.SourceSettings;
         if (!SourceEditHistory.SameSettings(expectedSettings, target.SourceSettings) ||
             (changed && target.SourceSettings.Transcript is { } transcript && transcript.Generation != target.SourceGeneration) ||

@@ -145,7 +145,8 @@ public partial class MainWindow
         if (_mediaList is not null) _mediaList.SelectedItem = target;
         RefreshClipViews();
         QueueStillPreview();
-        SetStatus("Source switched: " + target.Name + "." + SourceSwitchNotice(removed, result.InvalidatedAudio));
+        SetStatus("Source switched: " + target.Name + "." + SourceSwitchNotice(removed, result.InvalidatedAudio) +
+            (current.SourceSettings.Transcript is not null && target.SourceSettings.Transcript is null ? " Previous transcript cleared; undo restores it." : ""));
     }
 
     // All four workflows use this commit path after workflow-specific probe
@@ -153,8 +154,8 @@ public partial class MainWindow
     private (int RemovedHistory, int InvalidatedAudio) PublishMediaSourceSwitch(
         MediaAsset current, MediaAsset target, bool preserveSourceHistory = false)
     {
-        if (!preserveSourceHistory && MediaSourceTransaction.RecordingChanged(current, target))
-            target.SourceSettings = target.SourceSettings with { Transcript = null };
+        if (!preserveSourceHistory && MediaSourceTransaction.RecordingChanged(current, target) && current.SourceSettings.Transcript is not null)
+            throw new InvalidOperationException("Clear the source transcript explicitly before conforming or relinking an unverified recording. Verified identical relinks retain it.");
         if (MediaSourceTransaction.Problem(_project, current, target) is { } problem)
             throw new InvalidOperationException(problem);
         PausePlayback();
@@ -174,8 +175,6 @@ public partial class MainWindow
         if (changed && _attributeClipboard is { } attributes && attributes.Values.MediaId == current.Id)
             _attributeClipboard = attributes.WithoutSourceAnalysis();
         var invalidated = MediaSourceTransaction.InvalidateAudioAnalysis(_project, current, target);
-        if (changed && current.SourceSettings.Transcript is not null && target.SourceSettings.Transcript is null)
-            SetStatus("Source recording changed; its transcript must be analyzed again.");
         _applyingSourceReplacement = preserveSourceHistory;
         try { _project.Media[_project.Media.IndexOf(current)] = target; }
         finally { _applyingSourceReplacement = false; }
