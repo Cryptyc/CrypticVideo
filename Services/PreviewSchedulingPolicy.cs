@@ -117,12 +117,6 @@ internal static class PreviewSchedulingPolicy
         int lastSubmittedFrame, bool samePlan) =>
         samePlan && frame >= 0 && frame == lastSubmittedFrame;
 
-    /// <summary>A timer belongs to the latest immutable cache snapshot
-    /// only while its generation is unchanged and it is not cancelled.</summary>
-    internal static bool CurrentCachePlan(long planned, long latest,
-        bool cancelled) =>
-        !cancelled && planned == latest;
-
     /// <summary>Never hide the five-second native render watchdog behind
     /// duplicate deadline coalescing. Only an in-flight operation can hang.</summary>
     internal static bool StalledGpuRender(bool rendering, TimeSpan elapsed) =>

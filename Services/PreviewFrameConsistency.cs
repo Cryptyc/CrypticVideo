@@ -37,8 +37,7 @@ internal static class PreviewFrameConsistency
     // Permit the sequence's end-of-timeline cursor to sit on the first frame
     // AFTER the last playable frame. Never seek before zero or beyond that.
     private static long LastCursorFrame(double duration, SequenceFrameRate rate) =>
-        (long)Math.Ceiling(Math.Max(0, double.IsFinite(duration) ? duration : 0)
-            * rate.Value - 1e-8);
+        SequenceTimecode.LastExclusive(duration, rate);
 
     internal static double Snap(double seconds, double duration,
         SequenceFrameRate rate)

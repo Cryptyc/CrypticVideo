@@ -16,7 +16,8 @@ internal sealed class AudioGraphLease
     public Task Worker { get; }
     private readonly bool _ownsCancel;
     private readonly AudioGraphAdmission.Lease? _admission;
-    private int _disposed;
+    private readonly object _retirementGate = new();
+    private Task? _retirement;
 
     public AudioGraphLease(RealtimeAudioOutputProvider output, BufferedWaveProvider[] buffers,
         RealtimeAudioMix? managed, Vst3LiveControls? plugins, CancellationTokenSource cancel,
@@ -29,13 +30,21 @@ internal sealed class AudioGraphLease
     public double QueueMs => Buffers.Min(b =>
         b.BufferedBytes * 1000d / b.WaveFormat.AverageBytesPerSecond);
 
-    public async Task RetireAsync()
+    public Task RetireAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        // All retirement callers join the same teardown, not just the first.
+        lock (_retirementGate) return _retirement ??= RetireCoreAsync();
+    }
+
+    private async Task RetireCoreAsync()
+    {
         try
         {
-            Cancel.Cancel();
-            try { await Worker; }
+            // A throwing cancellation callback must not skip worker
+            // teardown or release admission while native producers run.
+            try { await Cancel.CancelAsync().ConfigureAwait(false); }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Audio graph cancellation", ex); }
+            try { await Worker.ConfigureAwait(false); }
             catch (OperationCanceledException) when (Cancel.IsCancellationRequested) { }
             catch (Exception ex) { DiagnosticsLog.LogIgnored("Retired audio graph", ex); }
         }
@@ -216,6 +225,7 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
     private readonly Action<string> _failed;
     private RenderSequence? _requested;
     private Task? _worker;
+    private Task? _disposal;
     private bool _running;
     private bool _disposed;
     private string? _failure;
@@ -374,18 +384,28 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        Task? work;
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_disposal is not null) return new ValueTask(_disposal);
             _disposed = true;
             _requested = null;
-            work = _worker;
+            var work = _worker;
+            // Do not run cleanup inline under the coordinator gate.
+            _disposal = Task.Run(() => DisposeCoreAsync(work));
+            return new ValueTask(_disposal);
         }
-        _cancel.Cancel();
-        try { if (work is not null) await work; }
+    }
+
+    private async Task DisposeCoreAsync(Task? work)
+    {
+        try
+        {
+            try { await _cancel.CancelAsync().ConfigureAwait(false); }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Audio handoff cancellation", ex); }
+            if (work is not null) await work.ConfigureAwait(false);
+        }
         finally
         {
             if (_switch.TakeRetired() is { } retired) await retired.RetireAsync();

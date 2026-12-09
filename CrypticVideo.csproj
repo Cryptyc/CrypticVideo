@@ -13,11 +13,6 @@
     <!-- Embed the neon artwork into the Windows .exe and its taskbar identity. -->
     <ApplicationIcon>Assets/CrypticVideo.ico</ApplicationIcon>
   </PropertyGroup>
-  <!-- PR #126 is independently mergeable. Enable its nonblocking pressure
-       bridge only when the finite-helper manager is present in this tree. -->
-  <PropertyGroup Condition="Exists('$(MSBuildProjectDirectory)/Services/GlobalResourceManager.cs')">
-    <DefineConstants>$(DefineConstants);CRYPTICVIDEO_GLOBAL_RESOURCES</DefineConstants>
-  </PropertyGroup>
   <ItemGroup>
     <!-- Independent console regression checks must not be compiled into the GUI app. -->
     <Compile Remove="tests/**/*.cs" />

@@ -9,66 +9,25 @@ public partial class MainWindow
         _sequenceHistories.Where(p => p.Key != _project.ActiveSequenceId)
             .Select(p => (p.Key,p.Value)).Append((_project.ActiveSequenceId,_editHistory));
 
-    private void ClearProjectRedo()
-    {
-        foreach (var item in TimelineHistories()) item.History.ClearRedo();
-        _sourceHistory.ClearRedo();
-    }
+    private IEnumerable<IProjectHistory> ProjectHistories() =>
+        TimelineHistories().Select(h => (IProjectHistory)h.History).Prepend(_sourceHistory);
 
-    private void TrimProjectHistory()
-    {
-        const long budget = 128L * 1024 * 1024;
-        var histories = TimelineHistories().ToArray();
-        // A local budget/prune can otherwise create a hole in the global
-        // command order. Withdraw older undo/farther redo from every domain.
-        foreach (var redo in new[] { false,true })
-        {
-            var boundary = _sourceHistory.TakeEviction(redo);
-            foreach (var h in histories)
-            {
-                var order=h.History.TakeEviction(redo);
-                if (EditHistoryOrder.Prefer(order,boundary,redo)) boundary=order;
-            }
-            if (boundary==0) continue;
-            foreach (var h in histories) h.History.DiscardBeyond(redo,boundary);
-            _sourceHistory.DiscardBeyond(redo,boundary);
-        }
-        while (histories.Sum(h => h.History.EstimatedBytes) + _sourceHistory.EstimatedBytes > budget)
-        {
-            // Remove only the farthest entry of a stack; prefer the oldest
-            // undo globally, then the farthest redo globally.
-            bool redo = !histories.Any(h => h.History.Order(false)>0) && _sourceHistory.Order(false)==0;
-            var order = _sourceHistory.OldestOrder(redo);
-            TimelineEditHistory? target = null;
-            foreach (var h in histories)
-            {
-                var candidate = h.History.OldestOrder(redo);
-                if (candidate > 0 && (order == 0 || (redo ? candidate > order : candidate < order)))
-                { order=candidate; target=h.History; }
-            }
-            if (order == 0) break;
-            if (target is null) _sourceHistory.EvictOldest(redo);
-            else target.EvictOldest(redo);
-        }
-    }
+    private void ClearProjectRedo() => ProjectHistoryCoordinator.ClearRedo(ProjectHistories());
 
-    private (string? Id, TimelineEditHistory? History, long Order) NextTimelineHistory(bool redo)
-    {
-        (string? Id, TimelineEditHistory? History, long Order) best = (null,null,0);
-        foreach (var h in TimelineHistories())
-        {
-            var order = h.History.Order(redo);
-            if (EditHistoryOrder.Prefer(order,best.Order,redo)) best=(h.Id,h.History,order);
-        }
-        return best;
-    }
+    private void TrimProjectHistory() =>
+        ProjectHistoryCoordinator.Trim(ProjectHistories().ToArray(), 128L * 1024 * 1024);
+
+    private (string? Id, TimelineEditHistory? History, long Order) NextTimelineHistory(bool redo) =>
+        ProjectHistoryCoordinator.Next(TimelineHistories().Select(h => ((string?)h.Id, h.History)), redo);
 
     private void ReplayProjectHistory(bool redo, bool sourceOnly = false)
     {
         CommitEdit();
-        var timeline = NextTimelineHistory(redo);
+        var next = ProjectHistoryCoordinator.Next(
+            TimelineHistories().Select(h => ((string?)h.Id, (IProjectHistory)h.History))
+                .Prepend((null, (IProjectHistory)_sourceHistory)), redo);
         var sourceOrder = _sourceHistory.Order(redo);
-        if (EditHistoryOrder.Prefer(sourceOrder,timeline.Order,redo))
+        if (ReferenceEquals(next.History, _sourceHistory))
         {
             ReplaySourceEdit(redo);
             return;
@@ -79,10 +38,10 @@ public partial class MainWindow
                 "A timeline edit comes first. Use Undo/Redo to preserve project edit order.");
             return;
         }
-        if (timeline.History is null || timeline.Id is null)
+        if (next.History is not TimelineEditHistory timeline || next.Id is null)
         { SetStatus(redo ? "Nothing to redo." : "Nothing to undo."); return; }
-        if (timeline.Id != _project.ActiveSequenceId) SwitchToSequence(timeline.Id);
-        if (!ReferenceEquals(timeline.History,_editHistory))
+        if (next.Id != _project.ActiveSequenceId) SwitchToSequence(next.Id);
+        if (!ReferenceEquals(timeline,_editHistory))
         { SetStatus("The selected history is no longer available."); return; }
         ReplayTimelineHistory(redo);
     }

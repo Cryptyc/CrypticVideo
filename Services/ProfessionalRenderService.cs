@@ -109,6 +109,8 @@ internal static class ProfessionalRenderService
         var outputFolder = Path.GetDirectoryName(target)!;
         Directory.CreateDirectory(outputFolder);
         var isSequence = settings.Format == ProfessionalExportFormat.PngSequence;
+        var expectedPngFrames = isSequence ? SequenceTimecode.LastExclusive(sequence.DurationSeconds, sequence.FrameRate) : 0;
+        if (isSequence && expectedPngFrames <= 0) throw new ArgumentException("Image sequence has no frames.");
         // Image delivery uses a new directory, never individual files scattered
         // into the media folder or an existing directory whose files we might
         // accidentally overwrite.
@@ -201,8 +203,8 @@ internal static class ProfessionalRenderService
             token.ThrowIfCancellationRequested();
             if (isSequence)
             {
-                if (!Directory.EnumerateFiles(temporary, "frame_*.png").Any())
-                    throw new InvalidOperationException("FFmpeg produced no PNG frames.");
+                ValidatePngSequence(temporary, expectedPngFrames, token);
+                token.ThrowIfCancellationRequested();
                 // The destination folder is required to be new; a failed
                 // render never alters a previously delivered image sequence.
                 Directory.Move(temporary, frameFolder);
@@ -278,8 +280,11 @@ internal static class ProfessionalRenderService
                 "-metadata:s:s:0", "language=und");
 
         Add("-c:v", encoder, "-pix_fmt", VideoFormat(settings),
-            "-r", sequence.FrameRate.Ffmpeg,
-            "-t", Number(sequence.DurationSeconds));
+            "-r", sequence.FrameRate.Ffmpeg);
+        // Image sequences have one authoritative integer output bound.
+        // An independent -t can round down a partial final frame.
+        if (settings.Format != ProfessionalExportFormat.PngSequence)
+            Add("-t", Number(sequence.DurationSeconds));
         if (settings.Format == ProfessionalExportFormat.MovProRes)
         {
             var profiles = settings.MasterProfile switch
@@ -299,8 +304,8 @@ internal static class ProfessionalRenderService
         else if (settings.Format == ProfessionalExportFormat.PngSequence)
         {
             Add("-start_number", "1", "-frames:v",
-                Math.Max(1, (int)Math.Ceiling(sequence.DurationSeconds *
-                    sequence.FramesPerSecond)).ToString(CultureInfo.InvariantCulture));
+                SequenceTimecode.LastExclusive(sequence.DurationSeconds,
+                    sequence.FrameRate).ToString(CultureInfo.InvariantCulture));
         }
         else
         {
@@ -365,6 +370,27 @@ internal static class ProfessionalRenderService
                 $"Pass {pass}/{passes}: {clock:hh\\:mm\\:ss} / " +
                 $"{TimeSpan.FromSeconds(duration):hh\\:mm\\:ss}"));
         }
+    }
+
+    internal static void ValidatePngSequence(string folder, long expected, CancellationToken token)
+    {
+        if (expected <= 0) throw new ArgumentOutOfRangeException(nameof(expected));
+        long count = 0;
+        foreach (var path in Directory.EnumerateFiles(folder, "frame_*.png"))
+        {
+            token.ThrowIfCancellationRequested();
+            var name = Path.GetFileNameWithoutExtension(path);
+            if (!long.TryParse(name.AsSpan(6), NumberStyles.None, CultureInfo.InvariantCulture, out var index) ||
+                index < 1 || index > expected ||
+                name != "frame_" + index.ToString("D6", CultureInfo.InvariantCulture) ||
+                new FileInfo(path).Length == 0)
+                throw new IOException("Invalid or empty image sequence frame: " + name);
+            count++;
+        }
+        // Canonical unique filenames in [1, expected] and equal count
+        // prove contiguous numbering without allocating a large index.
+        if (count != expected)
+            throw new IOException($"Incomplete image sequence: expected {expected} frames, found {count}.");
     }
 
     private static string Number(double n) =>

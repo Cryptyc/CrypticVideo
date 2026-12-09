@@ -25,9 +25,9 @@ public sealed record ManualPrerenderRange(int FirstFrame, int EndFrame,
             duration * fps >= int.MaxValue - 1000 || handles is < 0 or > 600 ||
             width is not (960 or 1920 or 3840))
             throw new ArgumentException("Enter a valid timeline range, quality and 0–600 handle frames.");
-        var total = Math.Max(1, (int)Math.Ceiling(duration * fps - .0001));
+        var total = SequenceTimecode.VideoFrameCount(duration, rate);
         var first = Math.Clamp((int)Math.Floor(start * fps + .0001) - handles, 0, total - 1);
-        var last = Math.Clamp((int)Math.Ceiling(end * fps - .0001) + handles, first + 1, total);
+        var last = Math.Clamp(SequenceTimecode.VideoFrameCount(end, rate) + handles, first + 1, total);
         var range = new ManualPrerenderRange(first, last, rate, width, width * 9 / 16);
         if (range.LastTile - range.FirstTile + 1 > 32)
             throw new ArgumentException("Render at most 32 cache tiles at a time. Choose a shorter range.");
@@ -47,7 +47,7 @@ public sealed record ManualPrerenderRange(int FirstFrame, int EndFrame,
         if (!double.IsFinite(duration) || duration <= 0 || rate is null ||
             !double.IsFinite(rate.Value) || rate.Value <= 0 || duration * rate.Value >= int.MaxValue - 1000)
             return result.ToArray();
-        var total = Math.Max(1, (int)Math.Ceiling(duration * rate.Value - .0001));
+        var total = SequenceTimecode.VideoFrameCount(duration, rate);
         var tiles = 0;
         foreach (var range in ranges ?? Array.Empty<ManualPrerenderRange>())
         {
@@ -126,6 +126,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
     private string? _captureFailure;
     private bool _clearing;
     private bool _manualMemoryPressure;
+    internal bool ManualMemoryPressure { get { lock (_gate) return _manualMemoryPressure; } }
     private bool _manualViewerBypass;
     private long _manualContentRevision;
     private readonly Dictionary<int, double> _manualTileSeconds = new();
@@ -174,7 +175,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         {
             if (_disposed || _manualMemoryPressure == pressured) return;
             _manualMemoryPressure = pressured;
-            if (pressured && _activeManual) _activeCancellation?.Cancel();
+            if (pressured && _activeManual) CancelActiveLocked();
             if (!pressured && !SuspendedLocked()) Wake();
         }
     }
@@ -202,7 +203,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             if (_manualRanges.Length == 0 || generation != _manualGeneration || _disposed) return;
             _captureFailure = message;
             _pending.RemoveAll(s => s.Manual);
-            if (_activeManual) _activeCancellation?.Cancel();
+            if (_activeManual) CancelActiveLocked();
             foreach (var index in _known.Where(p => p.Value.Manual).Select(p => p.Key).ToArray())
                 _known.Remove(index);
             _inspection.Clear();
@@ -308,7 +309,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             // Preserve independent regions, including their completed tiles
             // and in-flight jobs. Only removed/retried regions lose ownership.
             if (_activeManual && !retained.Contains(_activeTileIndex))
-                _activeCancellation?.Cancel();
+                CancelActiveLocked();
             _pending.RemoveAll(s => s.Manual && !retained.Contains(s.StartFrame / SegmentFrames));
             foreach (var index in _known.Where(p => p.Value.Manual && !retained.Contains(p.Key))
                 .Select(p => p.Key).ToArray())
@@ -349,7 +350,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             // Ready tiles are still checked against the fresh graph identity
             // at lookup. This only preserves unaffected ownership/planning.
             _captureFailure = null;
-            if (_activeManual && Affected(_activeTileIndex)) _activeCancellation?.Cancel();
+            if (_activeManual && Affected(_activeTileIndex)) CancelActiveLocked();
             _pending.RemoveAll(s => s.Manual && Affected(s.StartFrame / SegmentFrames));
             foreach (var index in _known.Where(p => p.Value.Manual && Affected(p.Key))
                 .Select(p => p.Key).ToArray()) _known.Remove(index);
@@ -361,6 +362,15 @@ internal sealed class BackgroundPreviewCache : IDisposable
     private Dictionary<int, Segment> _known = new();
     private readonly HashSet<string> _failed = new(StringComparer.Ordinal);
     private CancellationTokenSource? _activeCancellation;
+    private Task? _activeCancellationTask;
+
+    // Called only under _gate. Mark cancelled immediately; callbacks run
+    // outside both the cache and publication gates. Worker owns disposal.
+    private void CancelActiveLocked()
+    {
+        if (_activeCancellation is { IsCancellationRequested: false } active)
+            _activeCancellationTask = active.CancelAsync();
+    }
     private Task? _activeTask;
     private string? _activeKey;
     private int _activeTileIndex = -1;
@@ -432,9 +442,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 PreviewSchedulingPolicy.PreemptForForeground(
                     _activeTileIndex, foregroundTile, sustainedScrub);
             if (SuspendedLocked() && preempt &&
-                _activeCancellation is { IsCancellationRequested: false } active)
+                _activeCancellation is { IsCancellationRequested: false })
             {
-                active.Cancel();
+                CancelActiveLocked();
                 RendererProfiler.Observe("Cache foreground preemptions", 1);
             }
             if (!SuspendedLocked() && wasSuspended) Wake();
@@ -451,7 +461,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             var wasSuspended = SuspendedLocked();
             _pressureThrottled = throttled;
             if (SuspendedLocked() && !wasSuspended)
-                _activeCancellation?.Cancel();
+                CancelActiveLocked();
             else if (!SuspendedLocked() && wasSuspended)
                 Wake();
         }
@@ -479,7 +489,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 ClearManualPlanningLocked();
                 _pending.Clear();
                 _known.Clear();
-                _activeCancellation?.Cancel();
+                CancelActiveLocked();
             }
             else
             {
@@ -502,7 +512,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
     public void Schedule(RenderSequence sequence, double playhead,
         CancellationToken token = default,
         PreviewSchedulingPolicy.CacheHints hints = default, long? requestGeneration = null,
-        RenderSequence? canonicalSequence = null)
+        RenderSequence? canonicalSequence = null, Func<Action, bool>? publishPlan = null)
     {
         token.ThrowIfCancellationRequested();
         if (!Enabled || sequence.DurationSeconds <= 0) return;
@@ -527,8 +537,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             if (_disposed || !_enabled || _clearing ||
                 requestGeneration is { } requestedGeneration && requestedGeneration != _manualGeneration)
                 return;
-            _manualMemoryPressure = hints.HighMemoryPressure;
-            if (_manualMemoryPressure && _activeManual) _activeCancellation?.Cancel();
+            // Planning is read-only until its owner authorizes publication.
             manuals = _manualRanges.ToArray();
             manualGeneration = _manualGeneration;
             older = _known.Keys.ToArray();
@@ -562,6 +571,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         foreach (var index in batch)
         {
             token.ThrowIfCancellationRequested();
+            if (ManualMemoryPressure) break;
             try
             {
                 var playback = Describe(canonicalSequence, index, 960);
@@ -594,56 +604,69 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 or NotSupportedException) { }
         }
 
+        // Build the complete queue and inspect readiness outside the
+        // publication gate. Worker rechecks readiness/failure before
+        // opening any process, including files changed since this snapshot.
+        var candidates = manualTiles.Concat(priority).Distinct().Where(planned.ContainsKey)
+            .Select(i => planned[i]).Concat(inspections.Values)
+            .DistinctBy(segment => segment.Key).ToList();
+        var readyKeys = candidates.Where(Ready).Select(segment => segment.Key)
+            .ToHashSet(StringComparer.Ordinal);
         token.ThrowIfCancellationRequested();
-        lock (_gate)
+        var committed = false;
+        void CommitPlan()
         {
-            token.ThrowIfCancellationRequested();
-            if (_disposed || !_enabled || _clearing || manualGeneration != _manualGeneration) return;
-            if (!_manualRanges.SequenceEqual(manuals))
+            lock (_gate)
             {
-                _manualRanges = manuals;
-                ++_manualGeneration;
-                if (_activeManual) _activeCancellation?.Cancel();
+                token.ThrowIfCancellationRequested();
+                if (_disposed || !_enabled || _clearing || manualGeneration != _manualGeneration) return;
+                if (!_manualRanges.SequenceEqual(manuals))
+                {
+                    _manualRanges = manuals;
+                    ++_manualGeneration;
+                    if (_activeManual) CancelActiveLocked();
+                }
+                // A changed content digest (even with identical file metadata)
+                // withdraws the old identity and invalidates foreground stills.
+                if (previousManual.Any(p => planned.TryGetValue(p.Key, out var next) &&
+                        p.Value.Key != next.Key || planningFailures.ContainsKey(p.Key)) ||
+                    previousInspection.Any(p => inspections.TryGetValue(p.Key, out var next) &&
+                        p.Value.Key != next.Key || planningFailures.ContainsKey(p.Key)))
+                    ++_manualContentRevision;
+                _known = planned;
+                _inspection.Clear();
+                foreach (var pair in inspections) _inspection.Add(pair.Key, pair.Value);
+                _planningFailures.Clear();
+                foreach (var pair in planningFailures) _planningFailures.Add(pair.Key, pair.Value);
+                _captureFailure = null;
+                _pending = candidates;
+                // Do not preempt an ordinary job for an already-ready manual
+                // tile. Quarantine and failure state are checked at commit;
+                // the worker also revalidates every queued candidate.
+                if (!_activeManual && _activeKey is not null && !_manualMemoryPressure &&
+                    _pending.Any(s => s.Manual && !_failed.Contains(s.Key) &&
+                        (!readyKeys.Contains(s.Key) || _quarantined.Contains(s.Key))))
+                    CancelActiveLocked();
+                if (_activeKey is not null &&
+                    !(_activeManual && KnownSegmentsLocked().Any(s => s.Manual && s.Key == _activeKey)) &&
+                    PreviewSchedulingPolicy.PreemptChangedCacheJob(
+                        _activeTileIndex, center, _activeKey,
+                        planned.TryGetValue(_activeTileIndex, out var expected)
+                            ? expected.Key : null))
+                {
+                    CancelActiveLocked();
+                    RendererProfiler.Observe("Cache obsolete graph preemptions", 1);
+                }
+                if (!SuspendedLocked()) Wake();
+                committed = true;
             }
-            // A changed content digest (even with identical file metadata)
-            // withdraws the old identity and invalidates foreground stills.
-            if (previousManual.Any(p => planned.TryGetValue(p.Key, out var next) &&
-                    p.Value.Key != next.Key || planningFailures.ContainsKey(p.Key)) ||
-                previousInspection.Any(p => inspections.TryGetValue(p.Key, out var next) &&
-                    p.Value.Key != next.Key || planningFailures.ContainsKey(p.Key)))
-                ++_manualContentRevision;
-            _known = planned;
-            _inspection.Clear();
-            foreach (var pair in inspections) _inspection.Add(pair.Key, pair.Value);
-            _planningFailures.Clear();
-            foreach (var pair in planningFailures) _planningFailures.Add(pair.Key, pair.Value);
-            _captureFailure = null;
-            _pending = manualTiles.Concat(priority).Distinct().Where(planned.ContainsKey)
-                .Select(i => planned[i]).Concat(inspections.Values)
-                // Keep even the currently active key in the pending
-                // plan: a foreground seek or pressure change can cancel
-                // that FFmpeg render while its old active key is still
-                // registered. The single worker will retry after cleanup.
-                // If the active job succeeds, Ready() skips it instead.
-                .Where(segment => !Ready(segment) && !_failed.Contains(segment.Key))
-                .DistinctBy(segment => segment.Key).ToList();
-            // A speculative tile waiting for global admission must not
-            // hide a newly queued explicit range behind the single worker.
-            if (!_activeManual && _activeKey is not null && _pending.Any(s => s.Manual))
-                _activeCancellation?.Cancel();
-            if (_activeKey is not null &&
-                !(_activeManual && KnownSegmentsLocked().Any(s => s.Manual && s.Key == _activeKey)) &&
-                PreviewSchedulingPolicy.PreemptChangedCacheJob(
-                    _activeTileIndex, center, _activeKey,
-                    planned.TryGetValue(_activeTileIndex, out var expected)
-                        ? expected.Key : null))
-            {
-                _activeCancellation?.Cancel();
-                RendererProfiler.Observe("Cache obsolete graph preemptions", 1);
-            }
-            if (!SuspendedLocked()) Wake();
         }
-        NotifyChanged();
+        // The owner gate must be acquired before the cache gate. Taking it
+        // only after Schedule returned left a check-to-commit race inside
+        // the cache itself. Expensive hashing remains outside both locks.
+        if (publishPlan is null) CommitPlan();
+        else if (!publishPlan(CommitPlan)) return;
+        if (committed) NotifyChanged();
     }
 
     public IReadOnlyList<PreviewCacheRange> Ranges
@@ -827,7 +850,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             _manualRanges = Array.Empty<ManualPrerenderRange>();
             ++_manualGeneration;
             ClearManualPlanningLocked();
-            _activeCancellation?.Cancel();
+            CancelActiveLocked();
         }
         NotifyChanged();
     }
@@ -847,7 +870,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             _known.Clear();
             _failed.Clear();
             _failureDetails.Clear();
-            _activeCancellation?.Cancel();
+            CancelActiveLocked();
             active = _activeTask;
         }
         try
@@ -874,8 +897,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
     }
 
     private static int TotalFrames(RenderSequence sequence) =>
-        Math.Max(1, (int)Math.Ceiling(
-            sequence.DurationSeconds * sequence.FramesPerSecond - .0001));
+        SequenceTimecode.VideoFrameCount(sequence.DurationSeconds, sequence.FrameRate);
 
     private Segment Describe(RenderSequence sequence, int index, int quality = 0)
     {
@@ -1030,6 +1052,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                             cancellation = CancellationTokenSource.CreateLinkedTokenSource(
                                 _shutdown.Token);
                             _activeCancellation = cancellation;
+                            _activeCancellationTask = null;
                             _activeKey = job.Key;
                             _activeManual = job.Manual;
                             _activeTileIndex = job.StartFrame / SegmentFrames;
@@ -1110,6 +1133,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 }
                 finally
                 {
+                    Task? cancellationTask;
                     lock (_gate)
                     {
                         // Foreground preemption pauses, rather than loses,
@@ -1128,8 +1152,15 @@ internal sealed class BackgroundPreviewCache : IDisposable
                         _activeKey = null;
                         _activeManual = false;
                         _activeTileIndex = -1;
+                        cancellationTask = _activeCancellationTask;
+                        _activeCancellationTask = null;
                         _activeCancellation = null;
                         _activeTask = null;
+                    }
+                    if (cancellationTask is not null)
+                    {
+                        try { await cancellationTask.ConfigureAwait(false); }
+                        catch (Exception ex) { DiagnosticsLog.LogIgnored("Cache cancellation callback", ex); }
                     }
                     cancellation.Dispose();
                     NotifyChanged();
@@ -1405,7 +1436,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             _disposed = true;
             _enabled = false;
             _pending.Clear();
-            _activeCancellation?.Cancel();
+            CancelActiveLocked();
             _shutdown.Cancel();
             Wake();
         }

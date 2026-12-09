@@ -7,9 +7,7 @@ namespace CrypticVideo;
 
 public partial class MainWindow
 {
-    private readonly object _cachePlanningGate = new();
-    private CancellationTokenSource? _cachePlanningCancel;
-    private long _cachePlanGeneration;
+    private readonly LatestOperation _cachePlanning = new();
     private long _observedManualContentRevision;
     private readonly DispatcherTimer _manualCachePoll = new()
         { Interval = TimeSpan.FromSeconds(2) };
@@ -134,15 +132,7 @@ public partial class MainWindow
             throttle ? 1 : 0);
     }
 
-    private void CancelRenderCachePlanning()
-    {
-        lock (_cachePlanningGate)
-        {
-            ++_cachePlanGeneration;
-            _cachePlanningCancel?.Cancel();
-            _cachePlanningCancel = null;
-        }
-    }
+    private void CancelRenderCachePlanning() => _cachePlanning.Cancel();
 
     private void InvalidateRenderCacheStills()
     {
@@ -167,8 +157,7 @@ public partial class MainWindow
             if (_playingRequested || pressured) return;
             // Continue incremental batches without pointer motion; never
             // cancel an already-running planner just to poll its progress.
-            lock (_cachePlanningGate)
-                if (_cachePlanningCancel is not null || _renderCacheDebounce.IsEnabled) return;
+            if (_cachePlanning.IsActive || _renderCacheDebounce.IsEnabled) return;
             if (_renderCache.ManualNeedsPlanning) RequestRenderCacheSchedule();
         };
         _manualCachePoll.Start();
@@ -215,42 +204,29 @@ public partial class MainWindow
                 var playhead = _project.PlayheadSeconds;
                 EnsureCachePredictionSequence();
                 var tiles = Math.Max(1, (int)Math.Ceiling(
-                    snapshot.DurationSeconds * snapshot.FramesPerSecond /
-                        BackgroundPreviewCache.SegmentFrames));
+                    SequenceTimecode.LastExclusive(snapshot.DurationSeconds, snapshot.FrameRate) /
+                        (double)BackgroundPreviewCache.SegmentFrames));
+                var pressured = AdaptivePreviewPolicy.HighMemoryPressure();
+                _renderCache.SetManualMemoryPressure(pressured);
                 var hints = _cacheNavigation.Hints(
                     _playingRequested,
-                    AdaptivePreviewPolicy.HighMemoryPressure(), tiles,
+                    pressured, tiles,
                     framesPerSecond: snapshot.FramesPerSecond,
                     tileRenderSeconds: _renderCache.EstimatedTileRenderSeconds);
-                CancellationTokenSource cancellation;
-                long generation;
                 // The completion of an older snapshot must not resume the
                 // worker or change GPU-first status after a newer seek.
                 var gpuFirstPlayback = _playingRequested &&
                     _activeGpuFirstPlayback;
-                lock (_cachePlanningGate)
-                {
-                    _cachePlanningCancel?.Cancel();
-                    generation = ++_cachePlanGeneration;
-                    cancellation = new CancellationTokenSource();
-                    _cachePlanningCancel = cancellation;
-                }
+                var cancellation = _cachePlanning.Start();
                 _ = Task.Run(() =>
                 {
                     try
                     {
                         _renderCache.Schedule(snapshot, playhead,
-                            cancellation.Token, hints, manualGeneration, canonical);
-                        lock (_cachePlanningGate)
-                        {
-                            if (PreviewSchedulingPolicy.CurrentCachePlan(
-                                    generation, _cachePlanGeneration,
-                                    cancellation.IsCancellationRequested) &&
-                                ReferenceEquals(_cachePlanningCancel,
-                                    cancellation))
-                                _renderCache.SetForegroundDemand(false,
-                                    gpuFirstPlayback);
-                        }
+                            cancellation.Token, hints, manualGeneration, canonical,
+                            publishPlan: commit => _cachePlanning.TryPublish(cancellation, commit));
+                        _cachePlanning.TryPublish(cancellation, () =>
+                            _renderCache.SetForegroundDemand(false, gpuFirstPlayback));
                     }
                     catch (OperationCanceledException) { }
                     catch (Exception ex)
@@ -258,27 +234,15 @@ public partial class MainWindow
                         DiagnosticsLog.LogIgnored("Background cache scheduling", ex);
                         // Recover from a planning exception; avoid leaving
                         // cache rendering suspended until another gesture.
-                        lock (_cachePlanningGate)
+                        _cachePlanning.TryPublish(cancellation, () =>
                         {
-                            if (PreviewSchedulingPolicy.CurrentCachePlan(
-                                    generation, _cachePlanGeneration,
-                                    cancellation.IsCancellationRequested) &&
-                                ReferenceEquals(_cachePlanningCancel,
-                                    cancellation))
-                            {
-                                _renderCache.ReportManualPlanningFailure(manualGeneration, ex.Message);
-                                _renderCache.SetForegroundDemand(false, gpuFirstPlayback);
-                            }
-                        }
+                            _renderCache.ReportManualPlanningFailure(manualGeneration, ex.Message);
+                            _renderCache.SetForegroundDemand(false, gpuFirstPlayback);
+                        });
                     }
                     finally
                     {
-                        lock (_cachePlanningGate)
-                        {
-                            if (ReferenceEquals(_cachePlanningCancel, cancellation))
-                                _cachePlanningCancel = null;
-                        }
-                        cancellation.Dispose();
+                        _cachePlanning.Complete(cancellation);
                     }
                 });
             }

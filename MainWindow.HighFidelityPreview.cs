@@ -16,7 +16,7 @@ namespace CrypticVideo;
 /// </summary>
 public partial class MainWindow
 {
-    private CancellationTokenSource? _refineCancellation;
+    private readonly LatestOperation _refinement = new();
     private WriteableBitmap? _refinedPreviewBitmap;
     // The last refined bitmap, kept after a seek so the next refinement of
     // the same size reuses it instead of allocating another 33 MB at 4K.
@@ -28,8 +28,7 @@ public partial class MainWindow
     /// when the GPU takes over paused frames, and on close.</param>
     private void ClearHighFidelityStill(bool releaseMemory = false)
     {
-        _refineCancellation?.Cancel();
-        _refineCancellation = null;
+        _refinement.Cancel();
         if (_viewerImage is not null && ReferenceEquals(
             _viewerImage.Source, _refinedPreviewBitmap))
             _viewerImage.Source = _previewBitmap;
@@ -89,20 +88,19 @@ public partial class MainWindow
         var (width, height) = HighFidelityPreviewPolicy.StillResolution(
             _project.SequenceSettings.Width, _project.SequenceSettings.Height,
             _previewResolutionMode);
-        var cancellation = new CancellationTokenSource();
-        _refineCancellation = cancellation;
+        var cancellation = _refinement.Start();
         _ = RefinePausedFrameAsync(frame, frameTime, revision,
             width, height, cancellation);
     }
 
     private async Task RefinePausedFrameAsync(int frame, double frameTime,
-        long revision, int width, int height, CancellationTokenSource cancellation)
+        long revision, int width, int height, LatestOperation.Lease cancellation)
     {
         var token = cancellation.Token;
-        var length = checked(width * height * 4);
         byte[]? pixels = null;
         try
         {
+            var length = checked(width * height * 4);
             // Fast cached/seek preview appears first. A settled cursor gets
             // exactly one original-media high-quality render.
             await Task.Delay(220, token);
@@ -110,7 +108,9 @@ public partial class MainWindow
             var sequence = await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 token.ThrowIfCancellationRequested();
-                return revision == _revision
+                return !_closing && !_playingRequested && _refinement.IsCurrent(cancellation) &&
+                    revision == _revision && PreviewFrameConsistency.FrameAt(_project.PlayheadSeconds,
+                        _project.SequenceSettings.FrameRate) == frame
                     ? ApplyViewerEffectBypass(TimelineRenderService.Capture(_project))
                     : null;
             });
@@ -121,15 +121,22 @@ public partial class MainWindow
             // has reached the UI; otherwise a slow source could lose the
             // first visible low-res frame when refinement begins. Active
             // pointer motion cancels this refiner before it takes the slot.
-            if (_scrubDecoderSession is { } scrub)
+            var eligible = await Dispatcher.UIThread.InvokeAsync(() =>
             {
+                token.ThrowIfCancellationRequested();
+                if (_closing || _playingRequested || !_refinement.IsCurrent(cancellation) ||
+                    revision != _revision || PreviewFrameConsistency.FrameAt(_project.PlayheadSeconds,
+                        _project.SequenceSettings.FrameRate) != frame) return false;
+                if (_scrubDecoderSession is not { } scrub) return true;
                 // Register even if the 960x540 frame is not ready at the
                 // end of the 220 ms debounce. MarkPresented() will close
                 // its stream immediately once that exact frame appears.
                 // Without this handoff the refiner waits for all lookahead
                 // or an additional 650 ms idle expiry.
                 scrub.RequestRefinerYield(frame);
-            }
+                return true;
+            });
+            if (!eligible) return;
             await _stillDecodeGate.WaitAsync(token);
             try
             {
@@ -148,7 +155,7 @@ public partial class MainWindow
                 // The refined frame reads original media only, so a proxy
                 // finishing in the background does not make it stale.
                 if (_closing || _playingRequested || token.IsCancellationRequested ||
-                    !ReferenceEquals(_refineCancellation, cancellation) ||
+                    !_refinement.IsCurrent(cancellation) ||
                     revision != _revision ||
                     PreviewFrameConsistency.FrameAt(_project.PlayheadSeconds,
                         _project.SequenceSettings.FrameRate) != frame)
@@ -201,22 +208,17 @@ public partial class MainWindow
         catch (Exception ex)
         {
             // The low-resolution preview remains valid and visible.
-            Dispatcher.UIThread.Post(() =>
-            {
-                if (!_closing && !token.IsCancellationRequested &&
-                    ReferenceEquals(_refineCancellation, cancellation))
-                    DiagnosticsLog.Write("High-quality still refinement failed", ex);
-            });
+            // Log while the operation still owns the request; a posted
+            // callback would run after the thread-safe completion below.
+            if (!token.IsCancellationRequested && _refinement.IsCurrent(cancellation))
+                DiagnosticsLog.Write("High-quality still refinement failed", ex);
         }
         finally
         {
             if (pixels is not null) ArrayPool<byte>.Shared.Return(pixels);
-            Dispatcher.UIThread.Post(() =>
-            {
-                if (ReferenceEquals(_refineCancellation, cancellation))
-                    _refineCancellation = null;
-                cancellation.Dispose();
-            });
+            // Thread-safe completion must not depend on the dispatcher
+            // continuing to pump after window shutdown.
+            _refinement.Complete(cancellation);
         }
     }
 }

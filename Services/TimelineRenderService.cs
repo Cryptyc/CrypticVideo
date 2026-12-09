@@ -526,8 +526,13 @@ internal static class TimelineRenderService
         var output = new StringBuilder();
         if (includeAudio && sequence.VideoPrerollFrames > 0)
             throw new InvalidOperationException("Video history windows must be rendered separately from audio.");
-        var seconds = Number(sequence.DurationSeconds +
-            sequence.VideoPrerollFrames / sequence.FramesPerSecond);
+        // Video-only graphs have an integer frame contract. Round the
+        // canvas duration UP to that exact rational frame boundary so FFmpeg's
+        // duration-to-frame conversion cannot omit the last partial frame.
+        // Mixed audio/video delivery retains its original sample duration.
+        var seconds = Number(includeVideo && !includeAudio
+            ? SequenceTimecode.VideoDuration(sequence.DurationSeconds, sequence.FrameRate, sequence.VideoPrerollFrames)
+            : sequence.DurationSeconds + sequence.VideoPrerollFrames / sequence.FramesPerSecond);
         var colour = sequence.ColourSettings ?? new ColourManagementSettings();
         var working = colour.WorkingSpace;
         if (cudaCompositing && VideoColourManagement.Hdr(working))

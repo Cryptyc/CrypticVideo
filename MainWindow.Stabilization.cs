@@ -44,7 +44,8 @@ public partial class MainWindow
         {
             Dispatcher.UIThread.Post(() =>
             {
-                if (_closing || !ReferenceEquals(cancellation,
+                if (_closing || cancellation.IsCancellationRequested ||
+                    !ReferenceEquals(project, _project) || !ReferenceEquals(cancellation,
                         _stabilizationCancellation)) return;
                 _inspector?.Stabilization.ShowProgress(status.Fraction);
                 SetStatus($"Stabilising {clip.Name}: {status.Fraction:P0} — {status.Detail}");
@@ -57,7 +58,9 @@ public partial class MainWindow
                 cancellation.Token);
             // The output is useful for other clips with the same source and
             // recipe, even if this clip was subsequently removed/trimmed.
-            if (_closing || !ReferenceEquals(project, _project)) return;
+            if (_closing || cancellation.IsCancellationRequested ||
+                !ReferenceEquals(project, _project) ||
+                !ReferenceEquals(cancellation, _stabilizationCancellation)) return;
             // The project revision does not change when a disposable
             // intermediate becomes ready. Stop the current seek burst or
             // QueueStillPreview would keep returning old source frames.
@@ -72,11 +75,13 @@ public partial class MainWindow
         }
         catch (OperationCanceledException)
         {
-            if (!_closing) SetStatus("Video stabilisation cancelled.");
+            if (!_closing && ReferenceEquals(project, _project) &&
+                ReferenceEquals(cancellation, _stabilizationCancellation)) SetStatus("Video stabilisation cancelled.");
         }
         catch (Exception ex)
         {
-            if (!_closing) SetStatus("Video stabilisation failed: " + ex.Message);
+            if (!_closing && ReferenceEquals(project, _project) &&
+                ReferenceEquals(cancellation, _stabilizationCancellation)) SetStatus("Video stabilisation failed: " + ex.Message);
         }
         finally
         {
