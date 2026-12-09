@@ -221,7 +221,8 @@ public partial class MainWindow
                     try
                     {
                         _renderCache.Schedule(snapshot, playhead,
-                            cancellation.Token, hints, manualGeneration, canonical);
+                            cancellation.Token, hints, manualGeneration, canonical,
+                            publishPlan: commit => _cachePlanning.TryPublish(cancellation, commit));
                         _cachePlanning.TryPublish(cancellation, () =>
                             _renderCache.SetForegroundDemand(false, gpuFirstPlayback));
                     }

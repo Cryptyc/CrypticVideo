@@ -27,3 +27,16 @@ counts, GPU resource stability and vendor parity still require PR 136's
 validation procedure. Remaining consolidation: other UI async owners, software
 decoder window rounding and additional render/audio graph duplication after
 runtime evidence. No CI workflows changed.
+
+
+## P1 review hardening
+
+The actual cache descriptor commit now runs under the latest-operation gate,
+not merely its post-planning callback. A cancelled plan cannot overwrite the
+current descriptors or modify manual pressure during snapshot capture.
+Full-fidelity refinement checks its owner and frame on the UI thread before
+requesting a scrub-session yield; stale workers cannot stop a newer scrub.
+Audio retirement callers join one teardown task, and cancellation callback
+exceptions no longer bypass the handoff or continuous playback cleanup.
+Added deterministic cache publication and audio retirement regression checks.
+These have not been executed; Windows validation is still required.

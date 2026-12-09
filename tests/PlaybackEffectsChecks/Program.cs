@@ -141,6 +141,55 @@ Check("latest operation ownership rejects replaced and cancelled results", () =>
     Expect(!owner.IsActive && published == 1, "operation retirement was inconsistent");
 });
 
+Check("cache planner cannot commit a superseded snapshot", () =>
+{
+    var folder = Path.Combine(Path.GetTempPath(), "cv-ownership-" + Guid.NewGuid().ToString("N"));
+    using var cache = new BackgroundPreviewCache(folder: folder);
+    cache.SetForegroundDemand(true, false);
+    var owner = new LatestOperation();
+    var lease = owner.Start();
+    var scene = new RenderSequence(Array.Empty<RenderClip>(), 10, SequenceSettings.Default);
+    var attempted = false;
+    cache.Schedule(scene, 0, lease.Token, publishPlan: commit =>
+    {
+        attempted = true;
+        // Supersede at the last possible point, after hashing and before
+        // acquiring the cache gate. No stale descriptors may be published.
+        owner.Cancel();
+        return owner.TryPublish(lease, commit);
+    });
+    owner.Complete(lease);
+    Expect(attempted && cache.Ranges.Count == 0, "superseded planner committed a tile");
+    var next = owner.Start();
+    cache.Schedule(scene, 0, next.Token, publishPlan: commit => owner.TryPublish(next, commit));
+    owner.Complete(next);
+    Expect(cache.Ranges.Count > 0, "current planner did not publish");
+});
+
+Check("concurrent audio retirement joins producer even after callback failure", () =>
+{
+    var admission = new AudioGraphAdmission(12);
+    var reservation = admission.AcquirePrimaryAsync(2, CancellationToken.None).GetAwaiter().GetResult();
+    var cancel = new CancellationTokenSource();
+    using var registration = cancel.Token.Register(() => throw new InvalidOperationException("test callback"));
+    var worker = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var pcm = new NAudio.Wave.BufferedWaveProvider(new NAudio.Wave.WaveFormat(48000, 16, 2))
+        { ReadFully = false };
+    var output = new RealtimeAudioOutputProvider(new[] { pcm }, null, 0, 1);
+    var lease = new AudioGraphLease(output, new[] { pcm }, null, null, cancel,
+        worker.Task, true, reservation);
+    var first = lease.RetireAsync();
+    var second = lease.RetireAsync();
+    try
+    {
+        Expect(ReferenceEquals(first, second) && !second.IsCompleted &&
+            admission.Snapshot.Graphs == 1, "retirement returned or released admission before producer exit");
+    }
+    finally { worker.TrySetResult(true); }
+    first.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+    Expect(admission.Snapshot.Graphs == 0, "retirement leaked admission");
+});
+
 Check("shared rational duration bound preserves frame-aligned and partial durations", () =>
 {
     foreach (var rate in SequenceFrameRate.Standard)

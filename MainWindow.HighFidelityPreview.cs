@@ -97,10 +97,10 @@ public partial class MainWindow
         long revision, int width, int height, LatestOperation.Lease cancellation)
     {
         var token = cancellation.Token;
-        var length = checked(width * height * 4);
         byte[]? pixels = null;
         try
         {
+            var length = checked(width * height * 4);
             // Fast cached/seek preview appears first. A settled cursor gets
             // exactly one original-media high-quality render.
             await Task.Delay(220, token);
@@ -108,7 +108,9 @@ public partial class MainWindow
             var sequence = await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 token.ThrowIfCancellationRequested();
-                return revision == _revision
+                return !_closing && !_playingRequested && _refinement.IsCurrent(cancellation) &&
+                    revision == _revision && PreviewFrameConsistency.FrameAt(_project.PlayheadSeconds,
+                        _project.SequenceSettings.FrameRate) == frame
                     ? ApplyViewerEffectBypass(TimelineRenderService.Capture(_project))
                     : null;
             });
@@ -119,15 +121,20 @@ public partial class MainWindow
             // has reached the UI; otherwise a slow source could lose the
             // first visible low-res frame when refinement begins. Active
             // pointer motion cancels this refiner before it takes the slot.
-            if (_scrubDecoderSession is { } scrub)
+            await Dispatcher.UIThread.InvokeAsync(() =>
             {
+                token.ThrowIfCancellationRequested();
+                if (_closing || _playingRequested || !_refinement.IsCurrent(cancellation) ||
+                    revision != _revision || PreviewFrameConsistency.FrameAt(_project.PlayheadSeconds,
+                        _project.SequenceSettings.FrameRate) != frame) return;
+                if (_scrubDecoderSession is not { } scrub) return;
                 // Register even if the 960x540 frame is not ready at the
                 // end of the 220 ms debounce. MarkPresented() will close
                 // its stream immediately once that exact frame appears.
                 // Without this handoff the refiner waits for all lookahead
                 // or an additional 650 ms idle expiry.
                 scrub.RequestRefinerYield(frame);
-            }
+            });
             await _stillDecodeGate.WaitAsync(token);
             try
             {

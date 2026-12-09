@@ -502,7 +502,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
     public void Schedule(RenderSequence sequence, double playhead,
         CancellationToken token = default,
         PreviewSchedulingPolicy.CacheHints hints = default, long? requestGeneration = null,
-        RenderSequence? canonicalSequence = null)
+        RenderSequence? canonicalSequence = null, Func<Action, bool>? publishPlan = null)
     {
         token.ThrowIfCancellationRequested();
         if (!Enabled || sequence.DurationSeconds <= 0) return;
@@ -527,8 +527,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             if (_disposed || !_enabled || _clearing ||
                 requestGeneration is { } requestedGeneration && requestedGeneration != _manualGeneration)
                 return;
-            _manualMemoryPressure = hints.HighMemoryPressure;
-            if (_manualMemoryPressure && _activeManual) _activeCancellation?.Cancel();
+            // Planning is read-only until its owner authorizes publication.
             manuals = _manualRanges.ToArray();
             manualGeneration = _manualGeneration;
             older = _known.Keys.ToArray();
@@ -595,55 +594,67 @@ internal sealed class BackgroundPreviewCache : IDisposable
         }
 
         token.ThrowIfCancellationRequested();
-        lock (_gate)
+        var committed = false;
+        void CommitPlan()
         {
-            token.ThrowIfCancellationRequested();
-            if (_disposed || !_enabled || _clearing || manualGeneration != _manualGeneration) return;
-            if (!_manualRanges.SequenceEqual(manuals))
+            lock (_gate)
             {
-                _manualRanges = manuals;
-                ++_manualGeneration;
-                if (_activeManual) _activeCancellation?.Cancel();
+                token.ThrowIfCancellationRequested();
+                if (_disposed || !_enabled || _clearing || manualGeneration != _manualGeneration) return;
+                _manualMemoryPressure = hints.HighMemoryPressure;
+                if (_manualMemoryPressure && _activeManual) _activeCancellation?.Cancel();
+                if (!_manualRanges.SequenceEqual(manuals))
+                {
+                    _manualRanges = manuals;
+                    ++_manualGeneration;
+                    if (_activeManual) _activeCancellation?.Cancel();
+                }
+                // A changed content digest (even with identical file metadata)
+                // withdraws the old identity and invalidates foreground stills.
+                if (previousManual.Any(p => planned.TryGetValue(p.Key, out var next) &&
+                        p.Value.Key != next.Key || planningFailures.ContainsKey(p.Key)) ||
+                    previousInspection.Any(p => inspections.TryGetValue(p.Key, out var next) &&
+                        p.Value.Key != next.Key || planningFailures.ContainsKey(p.Key)))
+                    ++_manualContentRevision;
+                _known = planned;
+                _inspection.Clear();
+                foreach (var pair in inspections) _inspection.Add(pair.Key, pair.Value);
+                _planningFailures.Clear();
+                foreach (var pair in planningFailures) _planningFailures.Add(pair.Key, pair.Value);
+                _captureFailure = null;
+                _pending = manualTiles.Concat(priority).Distinct().Where(planned.ContainsKey)
+                    .Select(i => planned[i]).Concat(inspections.Values)
+                    // Keep even the currently active key in the pending
+                    // plan: a foreground seek or pressure change can cancel
+                    // that FFmpeg render while its old active key is still
+                    // registered. The single worker will retry after cleanup.
+                    // If the active job succeeds, Ready() skips it instead.
+                    .Where(segment => !Ready(segment) && !_failed.Contains(segment.Key))
+                    .DistinctBy(segment => segment.Key).ToList();
+                // A speculative tile waiting for global admission must not
+                // hide a newly queued explicit range behind the single worker.
+                if (!_activeManual && _activeKey is not null && _pending.Any(s => s.Manual))
+                    _activeCancellation?.Cancel();
+                if (_activeKey is not null &&
+                    !(_activeManual && KnownSegmentsLocked().Any(s => s.Manual && s.Key == _activeKey)) &&
+                    PreviewSchedulingPolicy.PreemptChangedCacheJob(
+                        _activeTileIndex, center, _activeKey,
+                        planned.TryGetValue(_activeTileIndex, out var expected)
+                            ? expected.Key : null))
+                {
+                    _activeCancellation?.Cancel();
+                    RendererProfiler.Observe("Cache obsolete graph preemptions", 1);
+                }
+                if (!SuspendedLocked()) Wake();
+                committed = true;
             }
-            // A changed content digest (even with identical file metadata)
-            // withdraws the old identity and invalidates foreground stills.
-            if (previousManual.Any(p => planned.TryGetValue(p.Key, out var next) &&
-                    p.Value.Key != next.Key || planningFailures.ContainsKey(p.Key)) ||
-                previousInspection.Any(p => inspections.TryGetValue(p.Key, out var next) &&
-                    p.Value.Key != next.Key || planningFailures.ContainsKey(p.Key)))
-                ++_manualContentRevision;
-            _known = planned;
-            _inspection.Clear();
-            foreach (var pair in inspections) _inspection.Add(pair.Key, pair.Value);
-            _planningFailures.Clear();
-            foreach (var pair in planningFailures) _planningFailures.Add(pair.Key, pair.Value);
-            _captureFailure = null;
-            _pending = manualTiles.Concat(priority).Distinct().Where(planned.ContainsKey)
-                .Select(i => planned[i]).Concat(inspections.Values)
-                // Keep even the currently active key in the pending
-                // plan: a foreground seek or pressure change can cancel
-                // that FFmpeg render while its old active key is still
-                // registered. The single worker will retry after cleanup.
-                // If the active job succeeds, Ready() skips it instead.
-                .Where(segment => !Ready(segment) && !_failed.Contains(segment.Key))
-                .DistinctBy(segment => segment.Key).ToList();
-            // A speculative tile waiting for global admission must not
-            // hide a newly queued explicit range behind the single worker.
-            if (!_activeManual && _activeKey is not null && _pending.Any(s => s.Manual))
-                _activeCancellation?.Cancel();
-            if (_activeKey is not null &&
-                !(_activeManual && KnownSegmentsLocked().Any(s => s.Manual && s.Key == _activeKey)) &&
-                PreviewSchedulingPolicy.PreemptChangedCacheJob(
-                    _activeTileIndex, center, _activeKey,
-                    planned.TryGetValue(_activeTileIndex, out var expected)
-                        ? expected.Key : null))
-            {
-                _activeCancellation?.Cancel();
-                RendererProfiler.Observe("Cache obsolete graph preemptions", 1);
-            }
-            if (!SuspendedLocked()) Wake();
         }
-        NotifyChanged();
+        // The owner gate must be acquired before the cache gate. Taking it
+        // only after Schedule returned left a check-to-commit race inside
+        // the cache itself. Expensive hashing remains outside both locks.
+        if (publishPlan is null) CommitPlan();
+        else if (!publishPlan(CommitPlan)) return;
+        if (committed) NotifyChanged();
     }
 
     public IReadOnlyList<PreviewCacheRange> Ranges

@@ -419,8 +419,12 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
         }
         finally
         {
-            workersCancel.Cancel();
-            audioCancel.Cancel();
+            // Cancellation callbacks can throw (including linked children).
+            // Never skip endpoint stop, producer joins or lease retirement.
+            try { await workersCancel.CancelAsync().ConfigureAwait(false); }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline worker cancellation", ex); }
+            try { await audioCancel.CancelAsync().ConfigureAwait(false); }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline audio cancellation", ex); }
             // End callback reads before retiring graph leases.
             try { output?.Stop(); }
             catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline audio device stop", ex); }

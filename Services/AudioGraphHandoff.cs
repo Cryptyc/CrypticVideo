@@ -16,7 +16,8 @@ internal sealed class AudioGraphLease
     public Task Worker { get; }
     private readonly bool _ownsCancel;
     private readonly AudioGraphAdmission.Lease? _admission;
-    private int _disposed;
+    private readonly object _retirementGate = new();
+    private Task? _retirement;
 
     public AudioGraphLease(RealtimeAudioOutputProvider output, BufferedWaveProvider[] buffers,
         RealtimeAudioMix? managed, Vst3LiveControls? plugins, CancellationTokenSource cancel,
@@ -29,9 +30,14 @@ internal sealed class AudioGraphLease
     public double QueueMs => Buffers.Min(b =>
         b.BufferedBytes * 1000d / b.WaveFormat.AverageBytesPerSecond);
 
-    public async Task RetireAsync()
+    public Task RetireAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        // All retirement callers join the same teardown, not just the first.
+        lock (_retirementGate) return _retirement ??= RetireCoreAsync();
+    }
+
+    private async Task RetireCoreAsync()
+    {
         try
         {
             // A throwing cancellation callback must not skip worker
@@ -387,8 +393,12 @@ internal sealed class AudioGraphHandoff : IAsyncDisposable
             _requested = null;
             work = _worker;
         }
-        _cancel.Cancel();
-        try { if (work is not null) await work; }
+        try
+        {
+            try { await _cancel.CancelAsync().ConfigureAwait(false); }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Audio handoff cancellation", ex); }
+            if (work is not null) await work.ConfigureAwait(false);
+        }
         finally
         {
             if (_switch.TakeRetired() is { } retired) await retired.RetireAsync();
