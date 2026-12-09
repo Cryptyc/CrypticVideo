@@ -92,7 +92,7 @@ public partial class MainWindow
         };
         _mediaSearchBox = new TextBox
         {
-            Watermark = "Search names, tag:, rating>=4, type:, usage:…",
+            Watermark = "Search tag:, dialogue:, visual:, audio:, scene:…",
             Margin = new Thickness(10, 8, 10, 3),
             FontSize = 11
         };
@@ -285,9 +285,11 @@ public partial class MainWindow
         return _mediaDropFrame;
     }
 
-    private void RefreshAdvancedMediaBin(string? query = null)
+    private async void RefreshAdvancedMediaBin(string? query = null)
     {
-        if (_mediaList is null) return;
+        if (_mediaList is null || _closing) return;
+        _generatedTagSearch?.Cancel();
+        _generatedTagSearch = null;
         _mediaSearch = query ?? _mediaSearch;
         var previouslySelected = _mediaList.SelectedItems?
             .OfType<MediaAsset>().Select(asset => asset.Id)
@@ -310,7 +312,31 @@ public partial class MainWindow
             ? MediaLibraryService.DuplicateIds(_project.Media) : null;
         var filter = string.Join(" ", new[] { view?.Query, _mediaSearch }
             .Where(s => !string.IsNullOrWhiteSpace(s)));
-        var found = MediaLibraryService.Filter(_project, media, filter, duplicates)
+        var project = _project;
+        var candidates = media.ToArray();
+        IReadOnlyDictionary<string, IntelligentMediaSearch.TagSummary>? tags = null;
+        if (System.Text.RegularExpressions.Regex.IsMatch(filter, @"\b(visual|audio|scene):",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+        {
+            using var cts = new CancellationTokenSource();
+            _generatedTagSearch = cts;
+            if (_mediaCount is not null) _mediaCount.Text = "Searching…";
+            try
+            {
+                await Task.Delay(120, cts.Token);
+                tags = await Task.Run(() => IntelligentMediaSearch.ReadTagsAsync(candidates, cts.Token), cts.Token);
+                if (cts.IsCancellationRequested || !ReferenceEquals(_generatedTagSearch, cts) ||
+                    !ReferenceEquals(project, _project) || _closing) return;
+            }
+            catch (OperationCanceledException) { return; }
+            catch (Exception ex) when (!UiErrorGuard.IsFatal(ex))
+            {
+                if (!ReferenceEquals(_generatedTagSearch, cts) || _closing) return;
+                SetStatus("Generated media tag search failed: " + ex.Message);
+            }
+            finally { if (ReferenceEquals(_generatedTagSearch, cts)) _generatedTagSearch = null; }
+        }
+        var found = MediaLibraryService.Filter(project, candidates, filter, duplicates, tags)
             .OrderBy(asset => asset.Name, StringComparer.OrdinalIgnoreCase)
             .ToArray();
         _mediaList.SelectedItems?.Clear();
@@ -523,7 +549,7 @@ public partial class MainWindow
             "Smart Collection", 100);
         if (name is null || !ReferenceEquals(project, _project)) return;
         var query = await AskMediaTextAsync("Saved search criteria",
-            "Query — examples: tag:interview rating>=4 type:video status:online",
+            "Query — examples: visual:beach audio:applause dialogue:\"hello\" scene:* rating>=4",
             _mediaSearch.Length > 0 ? _mediaSearch : "rating>=4", 512);
         if (query is null || !ReferenceEquals(project, _project)) return;
         var smart = new MediaSmartCollection(Guid.NewGuid().ToString("N"),

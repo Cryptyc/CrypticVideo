@@ -123,7 +123,7 @@ Check("intelligent media search ranking, source stamps and dialogue query", () =
         "incompatible vectors compared");
     Expect(MediaLibraryService.Filter(project, project.Media, "dialogue:\"hello world\"").Count == 1,
         "quoted dialogue query failed");
-    var index = new IntelligentMediaSearch.Index(1, MediaSourceFileStamp.Capture(asset.FilePath), "test",
+    var index = new IntelligentMediaSearch.Index(2, MediaSourceFileStamp.Capture(asset.FilePath), "test",
         "visual", "", new[] { new IntelligentMediaSearch.Observation(1, "visual", "dog", new float[] { 1, 0 }) });
     Expect(IntelligentMediaSearch.Valid(index, asset), "valid index rejected");
     Expect(!IntelligentMediaSearch.Valid(index with { Items = new[] {
@@ -133,7 +133,21 @@ Check("intelligent media search ranking, source stamps and dialogue query", () =
     var results = IntelligentMediaSearch.SearchAsync(project.Media.ToArray(), "hello world", "dialogue", null,
         CancellationToken.None).GetAwaiter().GetResult();
     Expect(results.Length == 1 && results[0].Time == 1, "source dialogue result or timestamp missing");
+    var tagData = new Dictionary<string, IntelligentMediaSearch.TagSummary> {
+        [asset.Id] = new(index.Stamp, index.Generation, new[] {
+            new IntelligentMediaSearch.Observation(1, "visual", "dog on beach"),
+            new IntelligentMediaSearch.Observation(2, "audio", "applause"),
+            new IntelligentMediaSearch.Observation(3, "scene", "Scene change") }) };
+    Expect(MediaLibraryService.Filter(project, project.Media, "visual:dog audio:applause scene:*",
+        generatedTags: tagData).Count == 1, "generated smart collection failed");
+    Expect(MediaLibraryService.Filter(project, project.Media, "visual:cat", generatedTags: tagData).Count == 0,
+        "unrelated generated tag matched");
+    Expect(MediaSearchPreferences.Valid(new MediaSearchSettings()), "default search preferences invalid");
+    Expect(!MediaSearchPreferences.Valid(new MediaSearchSettings(Python: "relative.exe")), "relative executable allowed");
     File.AppendAllText(recording.Path, "changed");
+    Expect(!IntelligentMediaSearch.HitCurrent(results[0]), "stale hit accepted");
+    Expect(MediaLibraryService.Filter(project, project.Media, "visual:dog", generatedTags: tagData).Count == 0,
+        "stale generated tag matched");
     Expect(!IntelligentMediaSearch.Valid(index, asset), "stale index accepted");
     Expect(MediaLibraryService.Filter(project, project.Media, "dialogue:\"hello world\"").Count == 0, "stale dialogue matched");
 });

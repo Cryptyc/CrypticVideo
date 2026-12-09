@@ -422,6 +422,8 @@ public partial class MainWindow : Window
         Timeline.Refresh();
         _proxies.Queue(_project.Media);
         MarkDirty();
+        if (!_replayingEdit && e.Action == NotifyCollectionChangedAction.Add && e.NewItems is not null)
+            QueueAutomaticMediaSearch(e.NewItems.OfType<MediaAsset>());
     }
 
     private void MarkDocumentDirty()
@@ -630,6 +632,7 @@ public partial class MainWindow : Window
     // rather than acquiring a fresh project token at process launch.
     private void CancelProjectResourceJobs()
     {
+        CancelIntelligentMediaJobs();
         _matchFrameCancel?.Cancel();
         _captionTranscription?.Cancel();
         _professionalTranscriptCancellation?.Cancel();
