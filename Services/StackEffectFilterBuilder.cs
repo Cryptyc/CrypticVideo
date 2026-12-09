@@ -30,6 +30,12 @@ internal static class StackEffectFilterBuilder
                 throw new ArgumentException("Invalid video effect stack.");
             if (!effect.Enabled) { index++; continue; }
             var name = labelPrefix + layer + "_" + index;
+            if (StackEffectRules.HasParameterKeys(effect))
+            {
+                filters += AnimatedParameters(effect,name,timeOffset,bitDepth,pixelScale);
+                index++;
+                continue;
+            }
             if (effect.AmountKeys is not { Count: > 0 } keys)
             {
                 filters += StaticVideo(effect, effect.Amount, name, timeOffset, bitDepth, pixelScale);
@@ -58,6 +64,30 @@ internal static class StackEffectFilterBuilder
             index++;
         }
         return filters;
+    }
+
+    // At most three animation axes, eight endpoint appearances.
+    private static string AnimatedParameters(StackEffect effect,string name,double timeOffset,
+        int bitDepth,double pixelScale)
+    {
+        var clock=timeOffset==0?"T":$"(T+{N(timeOffset)})";
+        string Build(StackEffect item,int slot,string label)
+        {
+            if(slot==3)return StaticVideo(item,item.Amount,label,timeOffset,bitDepth,pixelScale);
+            var keys=StackEffectAutomation.Keys(effect,slot);
+            if(keys is not { Count: > 0 })return Build(item,slot+1,label);
+            var min=keys.Min(k=>k.Amount); var max=keys.Max(k=>k.Amount);
+            var low=StackEffectAutomation.WithValue(item,slot,min);
+            if(max-min<1e-6)return Build(low,slot+1,label);
+            var high=StackEffectAutomation.WithValue(item,slot,max);
+            var curve=StackEffectAutomation.Curve(effect,clock,slot);
+            var fraction=$"(({curve}-{N(min)})/{N(max-min)})";
+            return $",split=2[pa{label}lo][pa{label}hi];"+
+                $"[pa{label}lo]null{Build(low,slot+1,label+"l")}[pa{label}lr];"+
+                $"[pa{label}hi]null{Build(high,slot+1,label+"h")}[pa{label}hr];"+
+                $"[pa{label}lr][pa{label}hr]blend=all_expr='A*(1-({fraction}))+B*({fraction})'[pa{label}out];[pa{label}out]null";
+        }
+        return Build(effect,0,name);
     }
 
     private static string StaticVideo(StackEffect effect, double a, string name,

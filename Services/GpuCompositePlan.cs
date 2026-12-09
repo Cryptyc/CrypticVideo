@@ -185,6 +185,8 @@ internal sealed class GpuCompositePlan
 
             var stack = fx.EffectStack?.Where(e => e.Enabled).ToArray() ??
                 Array.Empty<StackEffect>();
+            if (stack.Any(StackEffectRules.HasParameterKeys))
+                throw new NotSupportedException("Secondary parameter endpoint animation requires the FFmpeg graph.");
             if (stack.Any(e => !StackEffectRules.IsValid(e, isAudio: false)))
                 throw new NotSupportedException("Invalid native effect parameters.");
             if (stack.Length > 4 || stack.Any(e => !NativeEffect(e.Kind)))

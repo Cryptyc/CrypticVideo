@@ -225,6 +225,18 @@ internal static class GpuAdvancedContractTests
             if (extraKinds[i] == StackEffectKind.ColourLook)
                 Require(Math.Abs(candidateFrame.Polygon0.X-.25f)<1e-5, "Colour Look grade packing.");
         }
+        var secondary=StackEffectRules.Create(StackEffectKind.Vignette) with {
+            Parameter1Keys=new[]{new StackAmountKeyframe(0,.2),new StackAmountKeyframe(4,.8)},
+            Parameter2Keys=new[]{new StackAmountKeyframe(0,.3),new StackAmountKeyframe(4,.7)} };
+        Require(StackEffectRules.IsValid(secondary,false) &&
+            Math.Abs(StackEffectAutomation.Evaluate(secondary,2,1)-.5)<1e-6 &&
+            Math.Abs(StackEffectAutomation.Evaluate(StackEffectAutomation.Rebase(secondary,1,2),1,2)-.5)<1e-6,
+            "Secondary keyframe range, evaluation and trim.");
+        var secondaryGraph=StackEffectFilterBuilder.Video(new[]{secondary});
+        Require(secondaryGraph.Contains("blend=all_expr") && secondaryGraph.Contains("pa0_0"),
+            "Secondary keyframes must build endpoint appearance branches.");
+        Require(!StackEffectRules.IsValid(secondary with { Kind=StackEffectKind.Blur },false),
+            "Unsupported secondary keyframe slot must be rejected.");
         var temporalRejected = false;
         try
         {

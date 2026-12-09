@@ -535,7 +535,7 @@ internal sealed class EffectStackPanel : UserControl
             controls.Children.Add(LookDetails(id,
                 editable && effect.GroupEnabledBeforeBypass is null, colour));
 
-        var keyCount = effect.AmountKeys?.Count ?? 0;
+        var keyCount = (effect.AmountKeys?.Count ?? 0)+(effect.Parameter1Keys?.Count ?? 0)+(effect.Parameter2Keys?.Count ?? 0);
         var details = new Expander
         {
             Header = keyCount == 0 ? "Edit parameters · STATIC" :
@@ -657,7 +657,7 @@ internal sealed class EffectStackPanel : UserControl
             var slider = new Slider
             {
                 Minimum = range.Min, Maximum = range.Max,
-                Value = StackEffectRules.ParameterValue(effect, slot),
+                Value = StackEffectAutomation.Evaluate(effect,PlayheadInSelection(),slot),
                 TickFrequency = range.Max - range.Min > 20 ? 1 : .01,
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 IsEnabled = editable
@@ -681,10 +681,36 @@ internal sealed class EffectStackPanel : UserControl
             slider.ValueChanged += (_, _) =>
             {
                 value.Text = DisplayValue(slider.Value, range.Unit);
-                ChangeBySlider(effect.Id, item => slot == 1
-                    ? item with { Parameter1 = slider.Value }
-                    : item with { Parameter2 = slider.Value });
+                ChangeBySlider(effect.Id, item => StackEffectAutomation.Keys(item,slot) is { Count: > 0 }
+                    ? StackEffectAutomation.WithKeys(item,slot,StackEffectAutomation.Set(item,PlayheadInSelection(),slider.Value,_host.Project.FrameRate,slot))
+                    : StackEffectAutomation.WithValue(item,slot,slider.Value));
             };
+            var keys=StackEffectAutomation.Keys(effect,slot) ?? Array.Empty<StackAmountKeyframe>();
+            var keyRow=new StackPanel { Orientation=Orientation.Horizontal,Spacing=5 };
+            var add=new Button { Content="◆ Set key", IsEnabled=editable };
+            var remove=new Button { Content="− Remove", IsEnabled=editable && keys.Count>0 };
+            add.Click+=(_,_)=>Change(effect.Id,item=> {
+                if(_host.SelectedClip is null)return item;
+                var at=PlayheadInSelection(); var fps=_host.Project.FrameRate;
+                var existing=StackEffectAutomation.Keys(item,slot) ?? Array.Empty<StackAmountKeyframe>();
+                if(existing.Count==0 && at>1d/fps)
+                    existing=new[]{new StackAmountKeyframe(0,StackEffectAutomation.BaseValue(item,slot))};
+                var seeded=StackEffectAutomation.WithKeys(item,slot,existing);
+                return StackEffectAutomation.WithKeys(item,slot,StackEffectAutomation.Set(seeded,at,
+                    StackEffectAutomation.Evaluate(item,at,slot),fps,slot));
+            });
+            remove.Click+=(_,_)=>Change(effect.Id,item=> {
+                if(_host.SelectedClip is null)return item;
+                var at=PlayheadInSelection();
+                var remaining=StackEffectAutomation.RemoveAt(item,at,_host.Project.FrameRate,slot);
+                var updated=remaining.Count==0?StackEffectAutomation.WithValue(item,slot,
+                    StackEffectAutomation.Evaluate(item,at,slot)):item;
+                return StackEffectAutomation.WithKeys(updated,slot,remaining);
+            });
+            keyRow.Children.Add(add); keyRow.Children.Add(remove);
+            keyRow.Children.Add(new TextBlock { Text=$"{keys.Count} key(s)",FontSize=10,
+                VerticalAlignment=VerticalAlignment.Center, Foreground=Brush.Parse("#B5D6F4") });
+            controls.Children.Add(keyRow);
         }
     }
 

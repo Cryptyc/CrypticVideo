@@ -12,6 +12,34 @@ internal static class StackEffectAutomation
 {
     private static string N(double value) => ClipEffectFilterBuilder.Number(value);
 
+    internal static IReadOnlyList<StackAmountKeyframe>? Keys(StackEffect effect,int slot) => slot switch
+    { 0=>effect.AmountKeys, 1=>effect.Parameter1Keys, 2=>effect.Parameter2Keys,
+        _=>throw new ArgumentOutOfRangeException(nameof(slot)) };
+    internal static StackEffect WithKeys(StackEffect effect,int slot,IReadOnlyList<StackAmountKeyframe>? keys) => slot switch
+    { 0=>effect with { AmountKeys=keys }, 1=>effect with { Parameter1Keys=keys },
+        2=>effect with { Parameter2Keys=keys }, _=>throw new ArgumentOutOfRangeException(nameof(slot)) };
+    internal static StackEffect WithValue(StackEffect effect,int slot,double value) => slot switch
+    { 0=>effect with { Amount=value }, 1=>effect with { Parameter1=value },
+        2=>effect with { Parameter2=value }, _=>throw new ArgumentOutOfRangeException(nameof(slot)) };
+    internal static double BaseValue(StackEffect effect,int slot) => slot==0?effect.Amount:StackEffectRules.ParameterValue(effect,slot);
+    internal static StackEffect Detach(StackEffect effect) => effect with {
+        AmountKeys=effect.AmountKeys?.ToArray(), Parameter1Keys=effect.Parameter1Keys?.ToArray(),
+        Parameter2Keys=effect.Parameter2Keys?.ToArray() };
+    private static StackEffect AsAmount(StackEffect effect,int slot) =>
+        slot==0?effect:effect with { Amount=BaseValue(effect,slot), AmountKeys=Keys(effect,slot) };
+    public static double Evaluate(StackEffect effect,double time,int slot) => Evaluate(AsAmount(effect,slot),time);
+    public static string Curve(StackEffect effect,string clock,int slot) => Curve(AsAmount(effect,slot),clock);
+    public static IReadOnlyList<StackAmountKeyframe> RemoveAt(StackEffect effect,double time,double fps,int slot) =>
+        RemoveAt(AsAmount(effect,slot),time,fps);
+    public static IReadOnlyList<StackAmountKeyframe> Set(StackEffect effect,double time,double amount,double fps,int slot)
+    {
+        if(slot==0)return Set(effect,time,amount,fps);
+        if(StackEffectRules.Parameter(effect.Kind,slot) is not { } range ||
+            !double.IsFinite(time) || time<0 || time>24*3600 || !double.IsFinite(amount) ||
+            amount<range.Min || amount>range.Max)throw new ArgumentOutOfRangeException(nameof(amount));
+        return SetCore(AsAmount(effect,slot),time,amount,fps);
+    }
+
     public static double Evaluate(StackEffect effect, double time)
     {
         var keys = effect.AmountKeys;
@@ -38,6 +66,11 @@ internal static class StackEffectAutomation
         if (!double.IsFinite(time) || time < 0 || time > 24 * 3600 ||
             !double.IsFinite(amount) || amount < range.Min || amount > range.Max)
             throw new ArgumentOutOfRangeException(nameof(amount));
+        return SetCore(effect,time,amount,fps);
+    }
+
+    private static IReadOnlyList<StackAmountKeyframe> SetCore(StackEffect effect,double time,double amount,double fps)
+    {
         var at = Math.Round(time * Math.Max(1, fps)) / Math.Max(1, fps);
         var existing = effect.AmountKeys ?? Array.Empty<StackAmountKeyframe>();
         var old = existing.FirstOrDefault(k => Math.Abs(k.Time - at) <
@@ -86,8 +119,17 @@ internal static class StackEffectAutomation
         return $"if(lt({clock}\\,{N(points[0].Time)})\\,{N(points[0].Amount)}\\,{expression})";
     }
 
-    public static StackEffect Rebase(StackEffect effect, double from,
-        double duration, double fps = 30)
+    public static StackEffect Rebase(StackEffect effect,double from,double duration,double fps=30)
+    {
+        var result=RebaseAmount(effect,from,duration,fps);
+        for(int slot=1;slot<=2;slot++)
+            if(Keys(effect,slot) is { Count: > 0 })
+                result=WithKeys(result,slot,RebaseAmount(AsAmount(effect,slot),from,duration,fps).AmountKeys);
+        return result;
+    }
+
+    private static StackEffect RebaseAmount(StackEffect effect, double from,
+        double duration, double fps)
     {
         var keys = effect.AmountKeys;
         if (keys is not { Count: > 0 }) return effect;
@@ -129,10 +171,19 @@ internal static class StackEffectAutomation
             .Select(g => g.First()).ToArray();
         // JSON project validation caps animation at 64 keyframes.
         return effect with { AmountKeys = ordered.Length <= 64
-            ? ordered : ordered.Where((_, i) => i % 2 == 0).Take(64).ToArray() };
+            ? ordered : Enumerable.Range(0,64).Select(i=>ordered[(int)Math.Round(i*(ordered.Length-1)/63d)]).ToArray() };
     }
 
-    public static StackEffect FitToDuration(StackEffect effect, double duration)
+    public static StackEffect FitToDuration(StackEffect effect,double duration)
+    {
+        var result=FitAmount(effect,duration);
+        for(int slot=1;slot<=2;slot++)
+            if(Keys(effect,slot) is { Count: > 0 })
+                result=WithKeys(result,slot,FitAmount(AsAmount(effect,slot),duration).AmountKeys);
+        return result;
+    }
+
+    private static StackEffect FitAmount(StackEffect effect, double duration)
     {
         if (effect.AmountKeys is not { Count: > 0 } keys)
             return effect with { AmountKeys = Array.Empty<StackAmountKeyframe>() };

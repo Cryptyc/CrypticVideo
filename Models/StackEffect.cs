@@ -46,7 +46,9 @@ public sealed record StackEffect(
     string GroupId = "", string GroupName = "",
     bool? GroupEnabledBeforeBypass = null,
     // Optional immutable per-kind controls; null preserves older project defaults.
-    double? Parameter1 = null, double? Parameter2 = null);
+    double? Parameter1 = null, double? Parameter2 = null,
+    IReadOnlyList<StackAmountKeyframe>? Parameter1Keys = null,
+    IReadOnlyList<StackAmountKeyframe>? Parameter2Keys = null);
 
 /// <summary>Single source for slider limits, initial settings and validation.</summary>
 internal static class StackEffectRules
@@ -173,6 +175,10 @@ internal static class StackEffectRules
         !value.HasValue || (Parameter(kind, slot) is { } range &&
             double.IsFinite(value.Value) && value.Value >= range.Min && value.Value <= range.Max);
 
+    public static bool HasParameterKeys(StackEffect effect) =>
+        effect.Parameter1Keys is { Count: > 0 } || effect.Parameter2Keys is { Count: > 0 };
+    public static bool HasKeys(StackEffect effect) => effect.AmountKeys is { Count: > 0 } || HasParameterKeys(effect);
+
     public static bool IsTemporal(StackEffectKind kind) =>
         kind is StackEffectKind.MotionTrails or StackEffectKind.TemporalShutterBlur;
 
@@ -217,6 +223,15 @@ internal static class StackEffectRules
                 keys.Zip(keys.Skip(1)).Any(pair =>
                     pair.Second.Time - pair.First.Time < 1e-5))
                 return false;
+        }
+        for(int slot=1;slot<=2;slot++)
+        {
+            var parameterKeys=slot==1?effect.Parameter1Keys:effect.Parameter2Keys;
+            if(parameterKeys is not { Count: > 0 })continue;
+            if(isAudio || Parameter(effect.Kind,slot) is not { } range || parameterKeys.Count>64 ||
+                parameterKeys.Any(k=>k is null || !double.IsFinite(k.Time) || k.Time<0 || k.Time>24*3600 ||
+                    !double.IsFinite(k.Amount) || k.Amount<range.Min || k.Amount>range.Max || !Enum.IsDefined(k.Easing)) ||
+                parameterKeys.Zip(parameterKeys.Skip(1)).Any(pair=>pair.Second.Time-pair.First.Time<1e-5))return false;
         }
         return effect.Kind == StackEffectKind.ColourLook
             ? ColorGrade.IsValid(effect.Grade)

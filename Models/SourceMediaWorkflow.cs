@@ -135,7 +135,7 @@ public sealed record SourceMediaSettings(SourceCorrection? Correction = null,
             StackEffectRules.CanApplyToSource(e.Kind) &&
             (StackEffectRules.IsAudio(e.Kind) ? audio : video) &&
             StackEffectRules.IsValid(e, StackEffectRules.IsAudio(e.Kind)) &&
-            e.AmountKeys is not { Count: > 0 } &&
+            !StackEffectRules.HasKeys(e) &&
             string.IsNullOrEmpty(e.GroupId) && ids.Add(e.Id));
     }
 

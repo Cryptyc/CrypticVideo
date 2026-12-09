@@ -61,9 +61,11 @@ internal sealed class TimelinePayloadCache
         _captions.Capture(c.CaptionWords.ToArray(), (a,b) => Same(a,b), a => a);
     public string Effects(TimelineClip c) => c.EffectStack.Count == 0 ? _effects.Empty() :
         _effects.Capture(c.EffectStack.ToArray(), (a,b) => Same(a,b, (x,y) =>
-            (x with { AmountKeys = null }) == (y with { AmountKeys = null }) &&
-            Same(x.AmountKeys,y.AmountKeys)),
-            a => a.Select(x => x with { AmountKeys = x.AmountKeys?.ToArray() }).ToArray());
+            (x with { AmountKeys = null, Parameter1Keys=null, Parameter2Keys=null }) ==
+            (y with { AmountKeys = null, Parameter1Keys=null, Parameter2Keys=null }) &&
+            Same(x.AmountKeys,y.AmountKeys) && Same(x.Parameter1Keys,y.Parameter1Keys) &&
+            Same(x.Parameter2Keys,y.Parameter2Keys)),
+            a => a.Select(StackEffectAutomation.Detach).ToArray());
     public string Masks(TimelineClip c) => c.Masks.Count == 0 ? _masks.Empty() :
         _masks.Capture(c.Masks.ToArray(), (a,b) => Same(a,b, (x,y) =>
             (x with { Track = null, PolygonVertices = null, PolygonKeys = null,PolygonRingCounts=null }) ==
