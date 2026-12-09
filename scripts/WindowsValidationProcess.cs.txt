@@ -1,3 +1,5 @@
+// P/Invoke output structures are populated by the Windows kernel.
+#pragma warning disable 0649
 using System;
 using System.ComponentModel;
 using System.Diagnostics;
@@ -198,9 +200,9 @@ namespace CrypticVideoValidation
         static extern bool AssignProcessToJobObject(SafeFileHandle job, IntPtr process);
         [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool TerminateJobObject(SafeFileHandle job, uint code);
-        [DllImport("kernel32.dll", EntryPoint = "CreateFileW", CharSet = CharSet.Unicode, SetLastError = true)]
+        [DllImport("kernel32.dll", EntryPoint = "CreateFileW", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
         static extern SafeFileHandle OpenFile(string name, uint access, uint share, ref Security security, uint disposition, uint flags, IntPtr template);
-        [DllImport("kernel32.dll", EntryPoint = "CreateProcessW", CharSet = CharSet.Unicode, SetLastError = true)]
+        [DllImport("kernel32.dll", EntryPoint = "CreateProcessW", ExactSpelling = true, CharSet = CharSet.Unicode, SetLastError = true)]
         static extern bool CreateProcess(string exe, StringBuilder command, IntPtr processAttributes, IntPtr threadAttributes,
             bool inherit, uint flags, IntPtr environment, string directory, ref Startup startup, out ProcessInfo info);
         [DllImport("kernel32.dll", SetLastError = true)] static extern uint ResumeThread(IntPtr thread);

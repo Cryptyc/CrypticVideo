@@ -18,9 +18,12 @@ pwsh -NoProfile -File scripts/Test-WindowsIntegration.ps1 -Profile extended -Har
 ~~~
 
 The default profile is standard. The first command includes native C++
-and all seven native shader variants even without hardware. The second
+and all seven native shader variants even without hardware. Both CLI
+executables must report the pinned 9.0.2 release. The second
 also requires real D3D11VA decoding, compositor smoke, the eight-scene
-SDR fidelity matrix, native H.264/HEVC export (no fallback), and the
+SDR fidelity matrix (eight reports, five distinct native and software
+pixel comparisons per scene), native H.264/HEVC export using a tagged
+Rec.709 fixture (no fallback), and the
 Windows audio endpoint smoke. Run on a physical test system; native
 encoding requires an eligible GPU/driver. A failed hardware check is a
 failure, not a pass on fallback. The compositor smoke has a conditional
@@ -32,8 +35,11 @@ No model download is initiated by the runner itself.
 Each invocation creates an isolated directory under the temporary folder
 (or -ReportRoot), with Release binaries, native build, generated media,
 stdout/stderr logs, stress JSON reports and GPU fidelity JSON. Keep
-reports outside the Git checkout. The existing verified FFmpeg download
-caches are reused. The script checks checkout identity before and after.
+reports outside the Git checkout. The tracked Git revision is archived and
+extracted into a fresh source directory; no existing build intermediates or
+extracted SDK files are trusted. Existing pinned FFmpeg ZIPs may be copied,
+but are reverified and extracted by the production installers. The script
+checks original checkout identity before and after.
 Allow substantial disk space and time, especially for long profiles.
 Every stage starts suspended in a kill-on-close Windows job, and verifies zero
 remaining job processes. A timeout, leaked descendant or oversized log aborts

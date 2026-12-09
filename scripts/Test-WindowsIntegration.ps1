@@ -29,7 +29,8 @@ if ($SubjectModel) {
     $SubjectModel = (Resolve-Path -LiteralPath $SubjectModel).Path
     $SubjectVideo = (Resolve-Path -LiteralPath $SubjectVideo).Path
 }
-$repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$checkout = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$repo = $checkout
 $git = (Get-Command git.exe -ErrorAction Stop).Source
 $commit = (& $git -C $repo rev-parse HEAD | Out-String).Trim()
 if ($LASTEXITCODE -ne 0 -or $commit -notmatch '^[a-f0-9]{40}$') { throw 'Cannot resolve Git HEAD.' }
@@ -169,6 +170,29 @@ try {
     if (-not ($steps | Where-Object { $_.name -eq 'containment-self-test' -and $_.status -eq 'Passed' })) {
         throw 'Containment self-test failed.'
     }
+    # Build only the recorded commit, never untracked/ignored generated
+    # source, stale obj files, extracted SDK headers or concurrent builds.
+    $archive = Join-Path $root 'source.zip'
+    Invoke-Step 'source-archive' $git @('-C',$checkout,'archive','--format=zip',("--output=" + $archive),$commit)
+    if (-not ($steps | Where-Object { $_.name -eq 'source-archive' -and $_.status -eq 'Passed' })) {
+        throw 'Unable to archive exact source revision.'
+    }
+    $snapshot = Join-Path $root 'source'
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $snapshot)
+    $repo = $snapshot
+    $sourceScripts = Join-Path $repo 'scripts'
+    # Copy only immutable archive candidates. Both production installers
+    # verify the pinned SHA-256 before fresh extraction in the snapshot.
+    foreach ($relative in @('obj\ffmpeg-cache\ffmpeg-9.0.2-full_build.zip',
+                            'obj\ffmpeg-gpu-native-cache\ffmpeg-9.0.2-full_build-shared.zip')) {
+        $cached = Join-Path $checkout $relative
+        if (Test-Path -LiteralPath $cached -PathType Leaf) {
+            $dest = Join-Path $repo $relative
+            $null = New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force
+            Copy-Item -LiteralPath $cached -Destination $dest
+        }
+    }
+    Add-Step 'source-isolation' 'Passed' 'Extracted exact tracked revision; no existing intermediate outputs or extracted SDK reused.'
     $dotnet = (Get-Command dotnet.exe -ErrorAction Stop).Source
     $legacy = (Get-Command powershell.exe -ErrorAction Stop).Source
     Invoke-Step 'dotnet-info' $dotnet @('--info')
@@ -178,11 +202,11 @@ try {
     $ffmpeg = Join-Path $ffdir 'ffmpeg.exe'
     $ffprobe = Join-Path $ffdir 'ffprobe.exe'
     $env:CRYPTICVIDEO_FFMPEG_DIR = $ffdir
-    Invoke-Step 'ffmpeg-version' $ffmpeg @('-version') -Needs @('managed-app-build')
-    Invoke-Step 'ffprobe-version' $ffprobe @('-version') -Needs @('managed-app-build')
-    Invoke-Step 'native-build' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'Build-GpuDecoder.ps1'),'-TargetDirectory',$app,'-BuildDirectory',$nativeBuild,'-SmokeTest') -TimeoutSeconds 3600
+    Invoke-Step 'ffmpeg-version' $ffmpeg @('-version') -Needs @('managed-app-build') -PassPattern '^ffmpeg version 9\.0\.2(?:[-\s]|$)'
+    Invoke-Step 'ffprobe-version' $ffprobe @('-version') -Needs @('managed-app-build') -PassPattern '^ffprobe version 9\.0\.2(?:[-\s]|$)'
+    Invoke-Step 'native-build' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $sourceScripts 'Build-GpuDecoder.ps1'),'-TargetDirectory',$app,'-BuildDirectory',$nativeBuild,'-SmokeTest') -TimeoutSeconds 3600
     Invoke-Step 'shader-compile' (Join-Path $nativeBuild 'Release/CrypticVideo.ShaderCompileSmoke.exe') @((Join-Path $repo 'native/GpuDecoder')) -Needs @('native-build')
-    Invoke-Step 'vst3-worker-build' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'Build-Vst3Worker.ps1'),'-TargetDirectory',$app) -TimeoutSeconds 3600
+    Invoke-Step 'vst3-worker-build' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $sourceScripts 'Build-Vst3Worker.ps1'),'-TargetDirectory',$app) -TimeoutSeconds 3600
     try {
         if (($steps | Where-Object { $_.name -eq 'native-build' -and $_.status -eq 'Passed' }) -and
             ($steps | Where-Object { $_.name -eq 'managed-check-build' -and $_.status -eq 'Passed' })) {
@@ -207,7 +231,7 @@ try {
     $mediaNeeds = @('managed-check-build','ffmpeg-version','ffprobe-version')
     Run-Checks 'generated-integration' @('--reliability-integration','142027',"$integrationRounds",$integrationRoot,'--integration-timeout',"$integrationDeadline") -Needs $mediaNeeds -TimeoutSeconds ($integrationDeadline+300)
     Confirm-StressReport 'generated-integration' $integrationRoot 142027 $integrationRounds @('integration')
-    Invoke-Step 'benchmark-fixtures' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'Generate-RenderBenchmarkMedia.ps1'),'-Output',$media,'-Ffmpeg',$ffmpeg) -Needs @('ffmpeg-version')
+    Invoke-Step 'benchmark-fixtures' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $sourceScripts 'Generate-RenderBenchmarkMedia.ps1'),'-Output',$media,'-Ffmpeg',$ffmpeg) -Needs @('ffmpeg-version')
     $a = Join-Path $media 'phase0-a-1080p30.mp4'
     $b = Join-Path $media 'phase0-b-1080p30.mp4'
     $trim = Join-Path $media 'trim.mkv'
@@ -230,10 +254,33 @@ try {
         # Dedicated tagged SDR fixture avoids undefined colour metadata and
         # makes the no-fallback export check exercise an eligible source.
         $exportFixture = Join-Path $media 'native-export-rec709.mp4'
-        Invoke-Step 'native-export-fixture' $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i','testsrc2=size=1920x1080:rate=30','-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-t','4','-map','0:v:0','-map','1:a:0','-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-color_range','tv','-colorspace','bt709','-color_trc','bt709','-color_primaries','bt709','-c:a','aac',$exportFixture) -Needs @('ffmpeg-version')
+        Invoke-Step 'native-export-fixture' $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i','testsrc2=size=1920x1080:rate=30','-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-t','4','-map','0:v:0','-map','1:a:0','-vf','setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709','-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-color_range','tv','-colorspace','bt709','-color_trc','bt709','-color_primaries','bt709','-c:a','aac','-movflags','+write_colr',$exportFixture) -Needs @('ffmpeg-version')
         Invoke-Step 'gpu-decode' (Join-Path $app 'gpu-native/CrypticVideo.GpuDecodeSmoke.exe') @($a) -Needs $gpuNeeds -PassPattern 'GPU-native decoder smoke test PASSED'
         Invoke-Step 'gpu-composite' (Join-Path $app 'gpu-native/CrypticVideo.GpuCompositeSmoke.exe') @($a,$b) -Needs $gpuNeeds -PassPattern 'GPU compositor shaders and fixed output pool PASSED' -SkipPattern 'SKIPPED'
-        Run-Checks 'gpu-fidelity' @('--fidelity-matrix',$a,$b,(Join-Path $root 'fidelity')) -Needs ($mediaNeeds+$gpuNeeds) -TimeoutSeconds 1800
+        $fidelity = Join-Path $root 'fidelity'
+        Run-Checks 'gpu-fidelity' @('--fidelity-matrix',$a,$b,$fidelity) -Needs ($mediaNeeds+$gpuNeeds) -TimeoutSeconds 1800
+        if ($steps | Where-Object { $_.name -eq 'gpu-fidelity' -and $_.status -eq 'Passed' }) {
+            try {
+                $expected = @('baseline','transform-keyframes','basic-colour','stacked-colour','opacity-overlay','wipe-fade','tracked-mask','spatial-blur')
+                $reports = @(Get-ChildItem -LiteralPath $fidelity -File -Filter 'parity-*.json')
+                if ($reports.Count -ne $expected.Count) { throw 'Incomplete fidelity report set.' }
+                $hash = (Get-FileHash -LiteralPath $ffmpeg -Algorithm SHA256).Hash
+                foreach ($scene in $expected) {
+                    $data = Get-Content -LiteralPath (Join-Path $fidelity "parity-$scene.json") -Raw | ConvertFrom-Json
+                    if ($data.Status -ne 'Passed' -or -not $data.SoftwarePassed -or
+                        -not $data.NativeAttempted -or -not $data.NativeCompared -or -not $data.NativePassed -or
+                        $data.FfmpegSha256 -ne $hash -or $data.RequestedFrames -ne 5 -or @($data.Frames).Count -ne 5) {
+                        throw "Incomplete GPU/FFmpeg evidence: $scene"
+                    }
+                    if (@($data.Frames.Frame | Sort-Object -Unique).Count -ne 5) { throw "Duplicate frame IDs: $scene" }
+                    foreach ($frame in $data.Frames) {
+                        if ($frame.SoftwareVsExport.Passed -ne $true -or $null -eq $frame.NativeVsExport -or
+                            $frame.NativeVsExport.Passed -ne $true) { throw "Missing native pixel parity: $scene" }
+                    }
+                }
+                Add-Step 'gpu-fidelity-evidence' 'Passed' 'All eight scenes contain five unique software/native parity frames using the pinned FFmpeg binary.'
+            } catch { Add-Step 'gpu-fidelity-evidence' 'Failed' $_.Exception.Message }
+        }
         Run-Checks 'native-export' @('--native-export-smoke',$exportFixture) -Needs ($mediaNeeds+$gpuNeeds+@('native-export-fixture')) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 1800
         Run-Checks 'audio-device' @('--audio-device-smoke') -Needs $mediaNeeds -PassPattern 'PASS persistent audio integration'
     } else {
@@ -241,9 +288,9 @@ try {
             Add-Step $name 'NotRun' 'Hardware suite not requested.'
         }
     }
-    $endCommit = (& $git -C $repo rev-parse HEAD | Out-String).Trim()
+    $endCommit = (& $git -C $checkout rev-parse HEAD | Out-String).Trim()
     $commitExit = $LASTEXITCODE
-    $endDirty = & $git -C $repo status --porcelain --untracked-files=normal
+    $endDirty = & $git -C $checkout status --porcelain --untracked-files=normal
     if ($commitExit -ne 0 -or $LASTEXITCODE -ne 0 -or $endCommit -ne $commit -or $endDirty) {
         Add-Step 'source-integrity' 'Failed' 'Source revision or checkout cleanliness changed during validation.'
     } else { Add-Step 'source-integrity' 'Passed' 'Source checkout still clean at recorded commit.' }
