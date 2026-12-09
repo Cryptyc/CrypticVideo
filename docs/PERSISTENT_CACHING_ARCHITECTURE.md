@@ -21,13 +21,22 @@ in this lock and should not write the same cache concurrently.
 Timeline products are raw BGRA frames or little-endian float peaks, not
 serialized Avalonia objects. Keys include the actual decoder source path
 (original or proxy), file size and UTC write timestamp, request type,
-chunk/trim position, dimensions or waveform parameters and schema version.
+chunk/trim position, dimensions or waveform parameters, recording generation
+and schema version.
 The stored key digest and SHA-256 payload digest, strict lengths and finite
 peak ranges reject corrupt or incompatible entries. Missing, corrupt or
 inaccessible entries fall back to normal decoding. The source stamp is
-rechecked after decoding and immediately before publication; an in-memory
-key also incorporates the project's media source generation. Existing
+rechecked after decoding and immediately before publication; both memory
+and disk keys incorporate the project's media source generation. Existing
 generation cancellation and UI-thread bitmap creation/disposal are preserved.
+
+Production timeline jobs return decoded results without waiting for quota
+enumeration, cross-process locking or disk flush. At most eight payloads
+(under 4 MiB of retained envelope data) can await low-priority global
+resource admission. Each has a five-second cancellation deadline; when
+admission or storage is unavailable, publication is best-effort and may be
+skipped. Oversized entries also bypass persistence. A staged publication is
+validated before evicting unrelated entries to limit cancellation churn.
 
 Fast filesystem stamps are not full content hashes: replacing a recording
 with a different file of identical size and timestamp can evade detection.
@@ -55,5 +64,6 @@ Run the normal headless suite on the .NET 10 SDK:
 The new test covers reopening, exact waveform and frame reuse, source and
 trim identity, corrupt bytes, mixed-cache eviction, cancellation, stale
 publication, concurrent owners, abandoned staging recovery, unrelated-file
-protection, and cache failure fallback. Real media and Windows UI behavior
+protection, oversized entries, recording-generation changes, staged-write
+cancellation, nonblocking publication and cache failure fallback. Real media and Windows UI behavior
 still require a Windows integration run.

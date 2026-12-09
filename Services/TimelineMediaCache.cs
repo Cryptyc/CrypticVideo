@@ -159,13 +159,15 @@ internal sealed class TimelineMediaCache : IDisposable
                     key.SingleFrameMilliseconds, async ct => key.SingleFrameMilliseconds >= 0
                         ? new[] { await TimelineMediaDecoder.ReadVideoFrameAsync(
                             key.Path, key.SingleFrameMilliseconds / 1000d, ct) }
-                        : await TimelineMediaDecoder.ReadVideoChunkAsync(key.Path, key.Chunk, ct), token);
+                        : await TimelineMediaDecoder.ReadVideoChunkAsync(key.Path, key.Chunk, ct), token,
+                    sourceGeneration: key.SourceGeneration);
                 Dispatcher.UIThread.Post(() => CompleteVideo(key, generation, pixels));
             }
             else
             {
                 var peaks = await TimelineDerivedCache.Shared.AudioAsync(key.Path, key.Chunk,
-                    ct => TimelineMediaDecoder.ReadAudioChunkAsync(key.Path, key.Chunk, ct), token);
+                    ct => TimelineMediaDecoder.ReadAudioChunkAsync(key.Path, key.Chunk, ct), token,
+                    sourceGeneration: key.SourceGeneration);
                 var pyramid = new WaveformPeakPyramid(peaks);
                 Dispatcher.UIThread.Post(() => CompleteAudio(key, generation, peaks, pyramid));
             }

@@ -44,6 +44,13 @@ internal static class PersistentCacheChecks
             await reopened.AudioAsync(source, 0, Audio, token);
             Require(audioCalls == 3, "changed source reused old waveform");
 
+            // The filesystem stamp alone is not sufficient: an explicit
+            // recording replacement can preserve path, size and timestamp.
+            await reopened.AudioAsync(source, 0, Audio, token, sourceGeneration: "replacement");
+            Require(audioCalls == 4, "recording generation reused old waveform");
+            await store.AudioAsync(source, 0, Audio, token, sourceGeneration: "replacement");
+            Require(audioCalls == 4, "recording generation was not persisted");
+
             var videoCalls = 0;
             Task<byte[][]> Video(CancellationToken ct)
             {
@@ -60,6 +67,8 @@ internal static class PersistentCacheChecks
             Require(videoCalls == 2, "distinct trim positions collided");
             await reopened.VideoAsync(source, 0, -1, Video, token);
             Require(videoCalls == 3, "filmstrip collided with single frame");
+            await reopened.VideoAsync(source, 0, 100, Video, token, sourceGeneration: "replacement");
+            Require(videoCalls == 4, "recording generation reused old thumbnail");
 
             var unknown = Path.Combine(timeline, "do-not-delete.txt");
             File.WriteAllText(unknown, "user data");
@@ -67,10 +76,11 @@ internal static class PersistentCacheChecks
                 new string('a', 64) + ".wave.v1.bin." + Guid.NewGuid().ToString("N") + ".cvstage");
             File.WriteAllText(orphan, "incomplete publication");
             var analysisPath = Path.Combine(analysis, new string('b', 64) + ".scene.jsonl");
+            var beforeEviction = Directory.GetFiles(timeline, "*.bin").Length;
             await budget.PublishAsync(analysisPath, new byte[140_000], () => true, token);
             Require(File.Exists(analysisPath) && File.Exists(unknown) && !File.Exists(orphan),
                 "shared eviction or interrupted publication recovery failed");
-            Require(Directory.GetFiles(timeline, "*.bin").Length <= 1,
+            Require(Directory.GetFiles(timeline, "*.bin").Length < beforeEviction,
                 "analysis publication did not evict timeline data");
             var total = Directory.GetFiles(timeline, "*.bin").Concat(Directory.GetFiles(analysis, "*.jsonl"))
                 .Sum(path => new FileInfo(path).Length);
@@ -111,6 +121,63 @@ internal static class PersistentCacheChecks
             var result = await unavailable.AudioAsync(source, 99, Audio, token);
             Require(result.Length == TimelineMediaDecoder.PeaksPerChunk,
                 "unavailable cache prevented decode");
+
+            // An oversized optional cache product must never turn a
+            // successful decode into an error.
+            var tinyRoot = Path.Combine(root, "tiny");
+            var tiny = new TimelineDerivedCache(tinyRoot, new PersistentCacheBudget(tinyRoot, 128));
+            var oversized = await tiny.AudioAsync(source, 0, Audio, token);
+            Require(oversized.Length == TimelineMediaDecoder.PeaksPerChunk &&
+                !Directory.Exists(tinyRoot), "oversized optional cache entry blocked decode");
+
+            // A publication superseded while staging must not evict valid
+            // unrelated entries to make room for its abandoned payload.
+            var stageRoot = Path.Combine(root, "stage");
+            var stageBudget = new PersistentCacheBudget(stageRoot, 100);
+            var keep = Path.Combine(stageRoot, new string('e', 64) + ".wave.v1.bin");
+            var stale = Path.Combine(stageRoot, new string('f', 64) + ".wave.v1.bin");
+            await stageBudget.PublishAsync(keep, new byte[100], () => true, token);
+            int checks = 0;
+            try
+            {
+                await stageBudget.PublishAsync(stale, new byte[100], () => ++checks == 1, token);
+                throw new Exception("superseded staged write succeeded");
+            }
+            catch (InvalidDataException) { }
+            Require(File.Exists(keep) && !File.Exists(stale) &&
+                Directory.GetFiles(stageRoot, "*.cvstage").Length == 0,
+                "stale staged write evicted valid cache data");
+
+            // Production mode must deliver a cold decoded result without
+            // acquiring the publication lock, even when another editor
+            // holds it. Cancellation retires queued work before publication.
+            var asyncRoot = Path.Combine(root, "background");
+            Directory.CreateDirectory(asyncRoot);
+            var asyncStore = new TimelineDerivedCache(asyncRoot,
+                new PersistentCacheBudget(asyncRoot), backgroundWrites: true);
+            using (var stop = new CancellationTokenSource())
+            using (var heldLock = new FileStream(Path.Combine(asyncRoot, ".publish.lock"),
+                FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            {
+                try
+                {
+                    var decoded = await asyncStore.AudioAsync(source, 0, Audio, stop.Token)
+                        .WaitAsync(TimeSpan.FromSeconds(5));
+                    Require(decoded.Length == TimelineMediaDecoder.PeaksPerChunk &&
+                        asyncStore.PendingWrites > 0, "visible decode waited for cache publication");
+                    Require(Directory.GetFiles(asyncRoot, "*.bin").Length == 0,
+                        "background writer ignored exclusive publication lock");
+                }
+                finally
+                {
+                    stop.Cancel();
+                    var deadline = System.Diagnostics.Stopwatch.StartNew();
+                    while (asyncStore.PendingWrites != 0 && deadline.Elapsed < TimeSpan.FromSeconds(10))
+                        await Task.Delay(10);
+                    Require(asyncStore.PendingWrites == 0, "cancelled background writer retained a slot");
+                }
+            }
+            Require(Directory.GetFiles(asyncRoot, "*.bin").Length == 0, "cancelled cache writer published");
 
             // A source replaced during decode cannot poison the old identity.
             try

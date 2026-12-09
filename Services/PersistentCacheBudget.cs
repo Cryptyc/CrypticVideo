@@ -37,6 +37,8 @@ internal sealed class PersistentCacheBudget
         _entries = entries;
     }
 
+    internal bool CanFit(long bytes) => bytes > 0 && bytes <= _bytes;
+
     internal static bool Recoverable(Exception ex) =>
         ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException
             or System.Security.SecurityException;
@@ -103,7 +105,7 @@ internal sealed class PersistentCacheBudget
         if (!Owned(Path.GetFileName(destination)) ||
             !_directories.Any(d => Same(d, Path.GetDirectoryName(destination)!)))
             throw new ArgumentException("Not an owned derived cache path.", nameof(destination));
-        if (data.Length == 0 || data.LongLength > _bytes)
+        if (!CanFit(data.LongLength))
             throw new InvalidDataException("Derived cache entry exceeds the budget.");
 
         using var lease = await AcquireAsync(token).ConfigureAwait(false);
@@ -111,22 +113,6 @@ internal sealed class PersistentCacheBudget
         if (!current()) throw new InvalidDataException("Source changed before cache publication.");
         Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
         var files = EnumerateAndRecover(token);
-        // Account for replacement only once in the final committed budget.
-        // The bounded staging file may temporarily add one entry's bytes.
-        var candidates = files.Where(f => !Same(f.FullName, destination)).ToArray();
-        long total = candidates.Sum(f => f.Length);
-        int count = candidates.Length;
-        foreach (var file in candidates.OrderBy(f => f.LastAccessTimeUtc)
-                     .ThenBy(f => f.LastWriteTimeUtc).ThenBy(f => f.FullName, StringComparer.Ordinal))
-        {
-            if (total <= _bytes - data.LongLength && count < _entries) break;
-            token.ThrowIfCancellationRequested();
-            var length = file.Length;
-            if (TryDelete(file.FullName)) { total -= length; count--; }
-        }
-        if (total > _bytes - data.LongLength || count >= _entries)
-            throw new IOException("Derived cache budget is full or files are locked.");
-
         var temporary = destination + "." + Guid.NewGuid().ToString("N") + ".cvstage";
         try
         {
@@ -139,6 +125,23 @@ internal sealed class PersistentCacheBudget
             }
             token.ThrowIfCancellationRequested();
             if (!current()) throw new InvalidDataException("Source changed during cache publication.");
+            // Account for replacement only once in the final committed budget.
+            // The bounded staging file may temporarily add one entry's bytes.
+            var candidates = files.Where(f => !Same(f.FullName, destination)).ToArray();
+            long total = candidates.Sum(f => f.Length);
+            int count = candidates.Length;
+            foreach (var file in candidates.OrderBy(f => f.LastAccessTimeUtc)
+                         .ThenBy(f => f.LastWriteTimeUtc).ThenBy(f => f.FullName, StringComparer.Ordinal))
+            {
+                if (total <= _bytes - data.LongLength && count < _entries) break;
+                token.ThrowIfCancellationRequested();
+                var length = file.Length;
+                if (TryDelete(file.FullName)) { total -= length; count--; }
+            }
+            if (total > _bytes - data.LongLength || count >= _entries)
+                throw new IOException("Derived cache budget is full or files are locked.");
+            token.ThrowIfCancellationRequested();
+            if (!current()) throw new InvalidDataException("Source changed before cache commit.");
             File.Move(temporary, destination, overwrite: true);
             Touch(destination);
         }
