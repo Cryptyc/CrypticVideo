@@ -77,6 +77,7 @@ internal sealed class MediaSearchIndexStore
     internal async Task<Header?> ReadHeaderAsync(MediaAsset asset, string kind,
         MediaSourceFileStamp stamp, CancellationToken token)
     {
+        bool hit = false;
         try
         {
             token.ThrowIfCancellationRequested();
@@ -90,7 +91,8 @@ internal sealed class MediaSearchIndexStore
                     HeaderValid(r.Header, asset, kind, stamp))
                 {
                     _resident[path] = r with { Access = ++_access };
-                    PersistentCacheBudget.Touch(path);
+                    hit = true;
+                    _budget.Hit(path);
                     return r.Header;
                 }
             }
@@ -111,15 +113,18 @@ internal sealed class MediaSearchIndexStore
                         _resident.Remove(_resident.MinBy(x => x.Value.Access).Key);
                 }
             }
-            PersistentCacheBudget.Touch(path);
+            hit = true;
+            _budget.Hit(path);
             return h;
         }
         catch (Exception ex) when (Recoverable(ex)) { return null; }
+        finally { if (!hit && !token.IsCancellationRequested) _budget.Miss(); }
     }
 
     internal async Task<Component?> ReadAsync(MediaAsset asset, string kind,
         MediaSourceFileStamp stamp, CancellationToken token)
     {
+        bool hit = false;
         try
         {
             token.ThrowIfCancellationRequested();
@@ -136,10 +141,12 @@ internal sealed class MediaSearchIndexStore
             var data = JsonSerializer.Deserialize<Payload>(payload);
             var c = data is null ? null : new Component(h!, data);
             if (!ComponentValid(c, asset, kind, stamp)) return null;
-            PersistentCacheBudget.Touch(path);
+            hit = true;
+            _budget.Hit(path);
             return c;
         }
         catch (Exception ex) when (Recoverable(ex)) { return null; }
+        finally { if (!hit && !token.IsCancellationRequested) _budget.Miss(); }
     }
 
     internal async Task PublishAsync(MediaAsset asset, Component c, CancellationToken token)

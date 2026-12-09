@@ -21,14 +21,13 @@ internal static class IntelligentMediaSearch
 
     private const int MaxBytes = 8 * 1024 * 1024;
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
-    internal static string CacheDirectory => Path.Combine(Environment.GetFolderPath(
-        Environment.SpecialFolder.LocalApplicationData), "CrypticVideo", "MediaSearch", "v3");
+    internal static string CacheDirectory => PersistentCacheBudget.AnalysisDirectory;
     internal static bool ValidVector(float[] vector) => vector.Length is > 0 and <= 2048 &&
         vector.All(float.IsFinite) && vector.Sum(x => (double)x * x) is > .90 and < 1.10;
 
     internal static MediaSourceFileStamp? TryStamp(MediaAsset asset)
     {
-        try { return MediaSourceFileStamp.Capture(asset.FilePath); }
+        try { return MediaSourceFileStamp.CapturePersistent(asset.FilePath); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         { return null; }
     }
@@ -56,7 +55,7 @@ internal static class IntelligentMediaSearch
         string audio, CancellationToken token, bool force = false, bool scenes = false,
         bool background = true)
     {
-        var stamp = MediaSourceFileStamp.Capture(asset.FilePath);
+        var stamp = MediaSourceFileStamp.CapturePersistent(asset.FilePath);
         var store = MediaSearchIndexStore.Shared;
         var priority = background ? GlobalResourceManager.Priority.Low : GlobalResourceManager.Priority.Normal;
         var errors = new List<string>();
@@ -103,7 +102,7 @@ internal static class IntelligentMediaSearch
     internal static async Task AnalyzeSpeechAsync(MediaAsset asset, MediaSearchSettings settings,
         bool force, bool background, CancellationToken token)
     {
-        var stamp = MediaSourceFileStamp.Capture(asset.FilePath);
+        var stamp = MediaSourceFileStamp.CapturePersistent(asset.FilePath);
         var store = MediaSearchIndexStore.Shared;
         string Identity()
         {

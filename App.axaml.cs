@@ -15,7 +15,10 @@ public partial class App : Application
         // Before any window exists, so no UI action can fail unguarded.
         UiErrorGuard.Install(Dispatcher.UIThread);
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
+        {
+            PersistentCacheBudget.StartMaintenance();
             desktop.MainWindow = new MainWindow();
+        }
         base.OnFrameworkInitializationCompleted();
     }
 }

@@ -17,6 +17,8 @@ internal sealed class TimelineDerivedCache
     private readonly string _directory;
     private readonly PersistentCacheBudget _budget;
     private readonly bool _backgroundWrites;
+    private readonly CacheSingleFlight<float[]> _audioFlights = new();
+    private readonly CacheSingleFlight<byte[][]> _videoFlights = new();
     private const int MaxPendingWrites = 8;
     private readonly SemaphoreSlim _writeSlots = new(MaxPendingWrites, MaxPendingWrites);
     internal int PendingWrites => MaxPendingWrites - _writeSlots.CurrentCount;
@@ -28,7 +30,7 @@ internal sealed class TimelineDerivedCache
     internal Task<float[]> AudioAsync(string path, int chunk,
         Func<CancellationToken, Task<float[]>> decode, CancellationToken token,
         string sourceGeneration = "") =>
-        ReadOrDecodeAsync(path, sourceGeneration, FormattableString.Invariant(
+        ReadOrDecodeAsync(_audioFlights, path, sourceGeneration, FormattableString.Invariant(
             $"audio:{chunk}:{TimelineMediaDecoder.WaveformSampleRate}:{TimelineMediaDecoder.PeaksPerSecond}:{TimelineMediaDecoder.WaveformChunkSeconds}"),
             ".wave.v1.bin", TimelineMediaDecoder.PeaksPerChunk * sizeof(float),
             DecodePeaks, EncodePeaks, decode, token);
@@ -38,38 +40,53 @@ internal sealed class TimelineDerivedCache
         string sourceGeneration = "")
     {
         var count = milliseconds >= 0 ? 1 : TimelineMediaDecoder.ThumbnailsPerChunk;
-        return ReadOrDecodeAsync(path, sourceGeneration, FormattableString.Invariant(
+        return ReadOrDecodeAsync(_videoFlights, path, sourceGeneration, FormattableString.Invariant(
             $"video:{chunk}:{milliseconds}:{TimelineMediaDecoder.ThumbnailWidth}:{TimelineMediaDecoder.ThumbnailHeight}:{TimelineMediaDecoder.ThumbnailSeconds}:{count}"),
             ".thumb.v1.bin", TimelineMediaDecoder.ThumbnailFrameBytes * count,
             bytes => DecodeFrames(bytes, count, milliseconds >= 0), EncodeFrames, decode, token);
     }
 
-    private async Task<T> ReadOrDecodeAsync<T>(string path, string sourceGeneration, string request, string suffix,
+    private async Task<T> ReadOrDecodeAsync<T>(CacheSingleFlight<T> flights, string path, string sourceGeneration, string request, string suffix,
         int limit, Func<byte[], T?> unpack, Func<T, byte[]> pack,
         Func<CancellationToken, Task<T>> decode, CancellationToken token) where T : class
     {
         token.ThrowIfCancellationRequested();
         MediaSourceFileStamp stamp;
-        try { stamp = MediaSourceFileStamp.Capture(path); }
+        try { stamp = MediaSourceFileStamp.CapturePersistent(path); }
         catch (Exception ex) when (PersistentCacheBudget.Recoverable(ex))
         {
             // Cache availability must not decide whether FFmpeg can decode.
+            _budget.Miss();
+            _budget.Skip();
             return await decode(token).ConfigureAwait(false);
         }
         var identity = FormattableString.Invariant(
-            $"{Version}\n{stamp.Size}\n{stamp.LastWriteTicks}\n{request}\n{sourceGeneration.Length}:{sourceGeneration}\n{stamp.Path}");
+            $"{Version}\n{stamp.Size}\n{stamp.LastWriteTicks}\n{request}\n{sourceGeneration.Length}:{sourceGeneration}\n{stamp.SampleHash}\n{stamp.Path}");
         var key = SHA256.HashData(Encoding.UTF8.GetBytes(identity));
         var destination = Path.Combine(_directory, Convert.ToHexString(key) + suffix);
+        var value = await flights.RunAsync(destination, ct => ReadOrDecodeCoreAsync(
+            path, stamp, destination, key, limit, unpack, pack, decode, ct, token), token)
+            .ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        if (!stamp.Matches(path)) throw new IOException("Source changed before timeline data was returned.");
+        return value;
+    }
+
+    private async Task<T> ReadOrDecodeCoreAsync<T>(string path, MediaSourceFileStamp stamp,
+        string destination, byte[] key, int limit, Func<byte[], T?> unpack, Func<T, byte[]> pack,
+        Func<CancellationToken, Task<T>> decode, CancellationToken token, CancellationToken publicationToken) where T : class
+    {
         var cached = await ReadAsync(destination, key, limit, token).ConfigureAwait(false);
         if (cached is not null && unpack(cached) is { } value)
         {
             token.ThrowIfCancellationRequested();
             if (!stamp.Matches(path)) throw new IOException("Source changed while reading its cached timeline data.");
-            PersistentCacheBudget.Touch(destination);
+            _budget.Hit(destination);
             RendererProfiler.CacheHit();
             return value;
         }
 
+        _budget.Miss();
         var result = await decode(token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         if (!stamp.Matches(path)) throw new IOException("Source changed while decoding timeline data.");
@@ -81,12 +98,12 @@ internal sealed class TimelineDerivedCache
             SHA256.HashData(payload).CopyTo(envelope, DigestBytes);
             payload.CopyTo(envelope, HeaderBytes);
             if (_backgroundWrites)
-                QueueWrite(destination, envelope, stamp, token);
+                QueueWrite(destination, envelope, stamp, publicationToken);
             else
                 await TryPublishAsync(destination, envelope, stamp, token).ConfigureAwait(false);
         }
+        else _budget.Skip();
         token.ThrowIfCancellationRequested();
-        if (!stamp.Matches(path)) throw new IOException("Source changed before timeline data was returned.");
         return result;
     }
 
@@ -97,7 +114,7 @@ internal sealed class TimelineDerivedCache
     private void QueueWrite(string destination, byte[] envelope, MediaSourceFileStamp stamp,
         CancellationToken token)
     {
-        if (token.IsCancellationRequested || !_writeSlots.Wait(0)) return;
+        if (token.IsCancellationRequested || !_writeSlots.Wait(0)) { _budget.Skip(); return; }
         _ = Task.Run(async () =>
         {
             try
@@ -109,8 +126,8 @@ internal sealed class TimelineDerivedCache
                     .ConfigureAwait(false);
                 await TryPublishAsync(destination, envelope, stamp, lease.Token).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) { }
-            catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline cache publication", ex); }
+            catch (OperationCanceledException) { _budget.Skip(); }
+            catch (Exception ex) { _budget.Skip(); DiagnosticsLog.LogIgnored("Timeline cache publication", ex); }
             finally { _writeSlots.Release(); }
         });
     }
@@ -123,7 +140,7 @@ internal sealed class TimelineDerivedCache
             await _budget.PublishAsync(destination, envelope, () => stamp.Matches(stamp.Path), token)
                 .ConfigureAwait(false);
         }
-        catch (Exception ex) when (PersistentCacheBudget.Recoverable(ex) || ex is InvalidDataException) { }
+        catch (Exception ex) when (PersistentCacheBudget.Recoverable(ex) || ex is InvalidDataException) { _budget.Skip(); }
     }
 
     private static async Task<byte[]?> ReadAsync(string path, byte[] key, int limit,
