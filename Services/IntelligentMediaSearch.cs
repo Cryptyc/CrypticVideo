@@ -126,10 +126,10 @@ internal static class IntelligentMediaSearch
         var info = new ProcessStartInfo { FileName = FfmpegMediaService.FindTool("ffmpeg"),
             UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
         foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "1",
-            "-filter_threads", "1", "-i", asset.FilePath, "-map", "0:v:0", "-an", "-sn",
-            "-t", Math.Min(asset.DurationSeconds, 4 * 3600).ToString("R", CultureInfo.InvariantCulture),
+            "-filter_threads", "1", "-t", Math.Min(asset.DurationSeconds, 4 * 3600).ToString("R", CultureInfo.InvariantCulture),
+            "-i", asset.FilePath, "-map", "0:v:0", "-an", "-sn",
             "-vf", @"scale=320:-2,select=gt(scene\,0.35),metadata=print:key=lavfi.scene_score:file=-",
-            "-frames:v", "192", "-f", "null", "NUL" }) info.ArgumentList.Add(arg);
+            "-fps_mode", "passthrough", "-frames:v", "192", "-f", "null", "NUL" }) info.ArgumentList.Add(arg);
         await using var child = await ChildProcess.StartScheduledAsync(info, "Detect scene boundaries", token,
             GlobalResourceManager.Priority.Low, executionLimit: TimeSpan.FromMinutes(30)).ConfigureAwait(false);
         var execution = child.ExecutionToken;

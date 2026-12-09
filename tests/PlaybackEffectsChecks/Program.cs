@@ -17,6 +17,21 @@ if (ReliabilityStress.IsMode(args))
     return;
 }
 
+if (args.Length > 0 && args[0] == "--media-search-scene-smoke")
+{
+    try
+    {
+        if (args.Length != 2) throw new ArgumentException("Usage: --media-search-scene-smoke <two-shot video with cut at 1s>");
+        var asset = await FfmpegMediaService.ProbeAsync(Path.GetFullPath(args[1]));
+        var cuts = await IntelligentMediaSearch.DetectScenesAsync(asset, CancellationToken.None);
+        if (cuts.Length != 1 || Math.Abs(cuts[0].Time - 1) > .05)
+            throw new InvalidOperationException("Expected one scene change at 1s.");
+        Console.WriteLine("PASS FFmpeg scene detection");
+    }
+    catch (Exception ex) { Console.Error.WriteLine(ex); Environment.ExitCode = 1; }
+    return;
+}
+
 if (args.Length > 0 && args[0] == "--native-export-smoke")
 {
     try

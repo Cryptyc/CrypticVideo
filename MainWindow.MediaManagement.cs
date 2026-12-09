@@ -290,6 +290,7 @@ public partial class MainWindow
         if (_mediaList is null || _closing) return;
         _generatedTagSearch?.Cancel();
         _generatedTagSearch = null;
+        _mediaList.IsEnabled = true;
         _mediaSearch = query ?? _mediaSearch;
         var previouslySelected = _mediaList.SelectedItems?
             .OfType<MediaAsset>().Select(asset => asset.Id)
@@ -320,6 +321,7 @@ public partial class MainWindow
         {
             using var cts = new CancellationTokenSource();
             _generatedTagSearch = cts;
+            _mediaList.IsEnabled = false;
             if (_mediaCount is not null) _mediaCount.Text = "Searching…";
             try
             {
@@ -334,7 +336,14 @@ public partial class MainWindow
                 if (!ReferenceEquals(_generatedTagSearch, cts) || _closing) return;
                 SetStatus("Generated media tag search failed: " + ex.Message);
             }
-            finally { if (ReferenceEquals(_generatedTagSearch, cts)) _generatedTagSearch = null; }
+            finally
+            {
+                if (ReferenceEquals(_generatedTagSearch, cts))
+                {
+                    _generatedTagSearch = null;
+                    if (_mediaList is not null && !_closing) _mediaList.IsEnabled = true;
+                }
+            }
         }
         var found = MediaLibraryService.Filter(project, candidates, filter, duplicates, tags)
             .OrderBy(asset => asset.Name, StringComparer.OrdinalIgnoreCase)
