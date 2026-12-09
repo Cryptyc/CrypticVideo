@@ -473,6 +473,13 @@ internal static class RenderingFidelityV2
                     preview.AsSpan().SequenceEqual(reload)));
             }
             samples.Sort((a, b) => a.Frame.CompareTo(b.Frame));
+            // All test patterns move. Identical nonblack frames across all
+            // sampled times also indicate a frozen clock or reused buffer.
+            var motionPresent = samples.Select(s => s.ReferenceSha256).Distinct().Count() > 1 &&
+                samples.Select(s => s.PreviewSha256).Distinct().Count() > 1 &&
+                samples.Select(s => s.ReloadSha256).Distinct().Count() > 1 &&
+                samples.Select(s => s.DeliverySha256).Distinct().Count() > 1;
+            report["MotionPresent"] = motionPresent;
             report["Stage"] = "native parity";
             var nativePassed = true;
             if (scene.Native && requireNative)
@@ -490,7 +497,7 @@ internal static class RenderingFidelityV2
             report["Stage"] = "identity";
             var unchanged = await RenderingFidelitySourceIdentity.InputsUnchangedAsync(snapshot, sourceHash, token);
             report["InputsUnchanged"] = unchanged;
-            var pass = unchanged && graphExact && reloadInputsExact && nativePassed && hdrPassed && samples.Count == scene.Frames.Length &&
+            var pass = unchanged && graphExact && reloadInputsExact && nativePassed && hdrPassed && motionPresent && samples.Count == scene.Frames.Length &&
                 samples.All(s => s.ReloadExact && s.PreviewVsReference.Passed &&
                     s.DeliveryVsReference.Passed && s.PreviewVsDelivery.Passed);
             report["Status"] = pass ? (scene.Native && requireNative ? "PassedNativeAndSoftware" : "PassedSoftware") : "Failed";
