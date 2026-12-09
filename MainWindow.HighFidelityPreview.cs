@@ -16,7 +16,7 @@ namespace CrypticVideo;
 /// </summary>
 public partial class MainWindow
 {
-    private CancellationTokenSource? _refineCancellation;
+    private readonly LatestOperation _refinement = new();
     private WriteableBitmap? _refinedPreviewBitmap;
     // The last refined bitmap, kept after a seek so the next refinement of
     // the same size reuses it instead of allocating another 33 MB at 4K.
@@ -28,8 +28,7 @@ public partial class MainWindow
     /// when the GPU takes over paused frames, and on close.</param>
     private void ClearHighFidelityStill(bool releaseMemory = false)
     {
-        _refineCancellation?.Cancel();
-        _refineCancellation = null;
+        _refinement.Cancel();
         if (_viewerImage is not null && ReferenceEquals(
             _viewerImage.Source, _refinedPreviewBitmap))
             _viewerImage.Source = _previewBitmap;
@@ -89,14 +88,13 @@ public partial class MainWindow
         var (width, height) = HighFidelityPreviewPolicy.StillResolution(
             _project.SequenceSettings.Width, _project.SequenceSettings.Height,
             _previewResolutionMode);
-        var cancellation = new CancellationTokenSource();
-        _refineCancellation = cancellation;
+        var cancellation = _refinement.Start();
         _ = RefinePausedFrameAsync(frame, frameTime, revision,
             width, height, cancellation);
     }
 
     private async Task RefinePausedFrameAsync(int frame, double frameTime,
-        long revision, int width, int height, CancellationTokenSource cancellation)
+        long revision, int width, int height, LatestOperation.Lease cancellation)
     {
         var token = cancellation.Token;
         var length = checked(width * height * 4);
@@ -148,7 +146,7 @@ public partial class MainWindow
                 // The refined frame reads original media only, so a proxy
                 // finishing in the background does not make it stale.
                 if (_closing || _playingRequested || token.IsCancellationRequested ||
-                    !ReferenceEquals(_refineCancellation, cancellation) ||
+                    !_refinement.IsCurrent(cancellation) ||
                     revision != _revision ||
                     PreviewFrameConsistency.FrameAt(_project.PlayheadSeconds,
                         _project.SequenceSettings.FrameRate) != frame)
@@ -204,19 +202,16 @@ public partial class MainWindow
             Dispatcher.UIThread.Post(() =>
             {
                 if (!_closing && !token.IsCancellationRequested &&
-                    ReferenceEquals(_refineCancellation, cancellation))
+                    _refinement.IsCurrent(cancellation))
                     DiagnosticsLog.Write("High-quality still refinement failed", ex);
             });
         }
         finally
         {
             if (pixels is not null) ArrayPool<byte>.Shared.Return(pixels);
-            Dispatcher.UIThread.Post(() =>
-            {
-                if (ReferenceEquals(_refineCancellation, cancellation))
-                    _refineCancellation = null;
-                cancellation.Dispose();
-            });
+            // Keep the operation current until the already-posted UI
+            // diagnostic has had its chance to run.
+            Dispatcher.UIThread.Post(() => _refinement.Complete(cancellation));
         }
     }
 }

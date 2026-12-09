@@ -299,8 +299,8 @@ internal static class ProfessionalRenderService
         else if (settings.Format == ProfessionalExportFormat.PngSequence)
         {
             Add("-start_number", "1", "-frames:v",
-                Math.Max(1, (int)Math.Ceiling(sequence.DurationSeconds *
-                    sequence.FramesPerSecond)).ToString(CultureInfo.InvariantCulture));
+                Math.Max(1L, SequenceTimecode.LastExclusive(sequence.DurationSeconds,
+                    sequence.FrameRate)).ToString(CultureInfo.InvariantCulture));
         }
         else
         {

@@ -17,7 +17,7 @@ internal sealed record SourceEdit(MediaAsset BeforeAsset, MediaAsset AfterAsset,
 /// <summary>Project-scoped source edits are independent of sequence-local
 /// timeline histories. An external relink/removal invalidates only that asset's
 /// entries. Failed replays leave both stacks unchanged.</summary>
-internal sealed class SourceEditHistory
+internal sealed class SourceEditHistory : IProjectHistory
 {
     private readonly BoundedEditStack<SourceEdit> _undo = new(32L*1024*1024);
     private readonly BoundedEditStack<SourceEdit> _redo = new(32L*1024*1024);

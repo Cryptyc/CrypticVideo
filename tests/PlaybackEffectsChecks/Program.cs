@@ -121,6 +121,68 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("latest operation ownership rejects replaced and cancelled results", () =>
+{
+    var owner = new LatestOperation();
+    var first = owner.Start();
+    var next = owner.Start();
+    var published = 0;
+    Expect(first.Token.IsCancellationRequested && !owner.IsCurrent(first),
+        "replacement did not withdraw ownership");
+    Expect(!owner.TryPublish(first, () => published++), "superseded operation published");
+    owner.Complete(first);
+    Expect(owner.IsActive && owner.TryPublish(next, () => published++),
+        "old completion cleared replacement");
+    owner.Cancel();
+    Expect(next.Token.IsCancellationRequested && !owner.TryPublish(next, () => published++),
+        "cancelled operation published");
+    owner.Complete(next);
+    owner.Complete(next);
+    Expect(!owner.IsActive && published == 1, "operation retirement was inconsistent");
+});
+
+Check("shared rational duration bound preserves frame-aligned and partial durations", () =>
+{
+    foreach (var rate in SequenceFrameRate.Standard)
+    {
+        foreach (var frame in new long[] { 1, 30, 1000, 432000 })
+        {
+            var seconds = SequenceTimecode.SecondsAt(frame, rate);
+            Expect(SequenceTimecode.LastExclusive(seconds, rate) == frame,
+                "aligned duration gained or lost a frame");
+            Expect(SequenceTimecode.LastExclusive(seconds + .25 / rate.Value, rate) == frame + 1,
+                "partial frame was lost");
+            Expect(GpuFirstFrameSchedule.LastExclusive(seconds, rate) == frame,
+                "GPU frame count diverged");
+        }
+        Expect(SequenceTimecode.LastExclusive(0, rate) == 0 &&
+            SequenceTimecode.LastExclusive(double.NaN, rate) == 0,
+            "empty or invalid duration emitted frames");
+    }
+});
+
+Check("project history coordinator trims across source and sequence domains", () =>
+{
+    var project = new EditorProject();
+    var before = TimelineState.Capture(project, Array.Empty<string>());
+    project.Markers.Add(new TimelineMarker("consolidated", 1, "marker"));
+    var after = TimelineState.Capture(project, Array.Empty<string>());
+    var timeline = new TimelineEditHistory();
+    Expect(timeline.Record(before, after), "timeline edit not recorded");
+    var asset = new MediaAsset { FilePath = "consolidated.mov", HasVideo = true, DurationSeconds = 5 };
+    var source = new SourceEditHistory();
+    var entry = new SourceEdit(asset, asset, new SourceMediaSettings(), new SourceMediaSettings(),
+        "source", Array.Empty<SourceCleanupChange>());
+    source.Record(entry);
+    IProjectHistory[] histories = { source, timeline };
+    ProjectHistoryCoordinator.Trim(histories, source.EstimatedBytes);
+    Expect(timeline.Order(false) == 0 && source.Order(false) > 0,
+        "budget did not evict oldest global edit");
+    source.Complete(false, entry);
+    ProjectHistoryCoordinator.ClearRedo(histories);
+    Expect(source.Order(true) == 0, "shared redo invalidation failed");
+});
+
 Check("intelligent media search ranking, source stamps and dialogue query", () =>
 {
     using var recording = new TranscriptTestRecording();

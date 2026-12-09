@@ -34,8 +34,11 @@ internal sealed class AudioGraphLease
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         try
         {
-            Cancel.Cancel();
-            try { await Worker; }
+            // A throwing cancellation callback must not skip worker
+            // teardown or release admission while native producers run.
+            try { await Cancel.CancelAsync().ConfigureAwait(false); }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Audio graph cancellation", ex); }
+            try { await Worker.ConfigureAwait(false); }
             catch (OperationCanceledException) when (Cancel.IsCancellationRequested) { }
             catch (Exception ex) { DiagnosticsLog.LogIgnored("Retired audio graph", ex); }
         }

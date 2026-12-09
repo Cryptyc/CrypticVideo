@@ -722,7 +722,7 @@ internal static class TimelineEditTransaction
 }
 
 /// <summary>Bounded one-step-per-edit undo/redo stack.</summary>
-internal sealed class TimelineEditHistory
+internal sealed class TimelineEditHistory : IProjectHistory
 {
     private readonly BoundedEditStack<TimelineState> _undo;
     private readonly BoundedEditStack<TimelineState> _redo;

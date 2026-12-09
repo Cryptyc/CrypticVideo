@@ -79,7 +79,7 @@ internal static class NativeGpuExportService
         Enabled && NativeGpuDecoder.IsInstalled && SupportsSettings(sequence, settings, background);
 
     internal static long FrameCount(RenderSequence sequence) =>
-        checked((long)Math.Round(sequence.DurationSeconds * sequence.FramesPerSecond));
+        SequenceTimecode.FrameAt(sequence.DurationSeconds, sequence.FrameRate);
 
     // Cover the entire timeline, both sides of each edit boundary and
     // animated effect/transition points. Never silently truncate coverage

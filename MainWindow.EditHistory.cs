@@ -9,48 +9,13 @@ public partial class MainWindow
         _sequenceHistories.Where(p => p.Key != _project.ActiveSequenceId)
             .Select(p => (p.Key,p.Value)).Append((_project.ActiveSequenceId,_editHistory));
 
-    private void ClearProjectRedo()
-    {
-        foreach (var item in TimelineHistories()) item.History.ClearRedo();
-        _sourceHistory.ClearRedo();
-    }
+    private IEnumerable<IProjectHistory> ProjectHistories() =>
+        TimelineHistories().Select(h => (IProjectHistory)h.History).Prepend(_sourceHistory);
 
-    private void TrimProjectHistory()
-    {
-        const long budget = 128L * 1024 * 1024;
-        var histories = TimelineHistories().ToArray();
-        // A local budget/prune can otherwise create a hole in the global
-        // command order. Withdraw older undo/farther redo from every domain.
-        foreach (var redo in new[] { false,true })
-        {
-            var boundary = _sourceHistory.TakeEviction(redo);
-            foreach (var h in histories)
-            {
-                var order=h.History.TakeEviction(redo);
-                if (EditHistoryOrder.Prefer(order,boundary,redo)) boundary=order;
-            }
-            if (boundary==0) continue;
-            foreach (var h in histories) h.History.DiscardBeyond(redo,boundary);
-            _sourceHistory.DiscardBeyond(redo,boundary);
-        }
-        while (histories.Sum(h => h.History.EstimatedBytes) + _sourceHistory.EstimatedBytes > budget)
-        {
-            // Remove only the farthest entry of a stack; prefer the oldest
-            // undo globally, then the farthest redo globally.
-            bool redo = !histories.Any(h => h.History.Order(false)>0) && _sourceHistory.Order(false)==0;
-            var order = _sourceHistory.OldestOrder(redo);
-            TimelineEditHistory? target = null;
-            foreach (var h in histories)
-            {
-                var candidate = h.History.OldestOrder(redo);
-                if (candidate > 0 && (order == 0 || (redo ? candidate > order : candidate < order)))
-                { order=candidate; target=h.History; }
-            }
-            if (order == 0) break;
-            if (target is null) _sourceHistory.EvictOldest(redo);
-            else target.EvictOldest(redo);
-        }
-    }
+    private void ClearProjectRedo() => ProjectHistoryCoordinator.ClearRedo(ProjectHistories());
+
+    private void TrimProjectHistory() =>
+        ProjectHistoryCoordinator.Trim(ProjectHistories().ToArray(), 128L * 1024 * 1024);
 
     private (string? Id, TimelineEditHistory? History, long Order) NextTimelineHistory(bool redo)
     {

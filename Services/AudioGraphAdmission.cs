@@ -18,28 +18,23 @@ internal sealed class AudioGraphAdmission
 
     /// <summary>Keep the finite-helper scheduler informed of persistent
     /// playback without taking a finite job lease or waiting on its queue.
-    /// PR #126 enables this bridge when the manager lands; the independent
-    /// audio bound is always in effect.</summary>
+    /// The independent audio bound remains in effect.</summary>
     internal static void ObservePlayback()
     {
-#if CRYPTICVIDEO_GLOBAL_RESOURCES
         var now = Stopwatch.GetTimestamp();
         var previous = Interlocked.Read(ref _lastInteractiveStamp);
         if (previous != 0 && Stopwatch.GetElapsedTime(previous, now).TotalMilliseconds < 250)
             return;
         if (Interlocked.CompareExchange(ref _lastInteractiveStamp, now, previous) == previous)
             GlobalResourceManager.Shared.ObserveInteractive();
-#endif
     }
 
     internal static bool SpeculativePressure()
     {
         if (AdaptivePreviewPolicy.HighMemoryPressure()) return true;
-#if CRYPTICVIDEO_GLOBAL_RESOURCES
         var host = GlobalResourceManager.Shared.GetSnapshot();
         if (host.CpuInUse >= host.CpuLimit || host.DiskInUse >= host.DiskLimit)
             return true;
-#endif
         return false;
     }
     private readonly int _budget;

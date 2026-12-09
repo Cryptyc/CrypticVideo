@@ -136,6 +136,18 @@ public static class SequenceTimecode
     public static double SecondsAt(long frame, SequenceFrameRate rate) =>
         Math.Max(0, frame) * (double)rate.Denominator / rate.Numerator;
 
+    /// <summary>Exclusive frame bound for a nonnegative duration, including a
+    /// partial final frame. The tiny tolerance removes round-trip floating
+    /// error on frame-aligned rational timestamps.</summary>
+    public static long LastExclusive(double duration, SequenceFrameRate rate)
+    {
+        if (!double.IsFinite(duration) || duration <= 0) return 0;
+        var frames = duration * rate.Value;
+        if (!double.IsFinite(frames) || frames >= long.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(duration));
+        return Math.Max(0L, (long)Math.Ceiling(frames - 1e-8));
+    }
+
     public static double SnapSeconds(double seconds, SequenceFrameRate rate) =>
         SecondsAt(FrameAt(seconds, rate), rate);
 
