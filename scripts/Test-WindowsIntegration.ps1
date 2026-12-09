@@ -164,9 +164,12 @@ try {
     $env:DOTNET_CLI_USE_MSBUILD_SERVER = '0'
     $env:UseSharedCompilation = 'false'
     $self = [Environment]::ProcessPath
-    # Exercise quoting, root exit with live descendants and timeout before builds.
     $probe = Join-Path $PSScriptRoot 'Test-WindowsValidationProcess.ps1'
-    Invoke-Step 'containment-self-test' $self @('-NoProfile','-File',$probe,'-Scratch',$root) -PassPattern '^PASS containment self-test = (Get-Command dotnet.exe -ErrorAction Stop).Source
+    Invoke-Step 'containment-self-test' $self @('-NoProfile','-File',$probe,'-Scratch',$root) -PassPattern '^PASS containment self-test$'
+    if (-not ($steps | Where-Object { $_.name -eq 'containment-self-test' -and $_.status -eq 'Passed' })) {
+        throw 'Containment self-test failed.'
+    }
+    $dotnet = (Get-Command dotnet.exe -ErrorAction Stop).Source
     $legacy = (Get-Command powershell.exe -ErrorAction Stop).Source
     Invoke-Step 'dotnet-info' $dotnet @('--info')
     Invoke-Step 'managed-app-build' $dotnet @('build',(Join-Path $repo 'CrypticVideo.csproj'),'-c','Release','--no-incremental','--disable-build-servers','-p:UseSharedCompilation=false','-o',$app,'-p:BundleFFmpeg=true') -TimeoutSeconds 3600
@@ -187,7 +190,10 @@ try {
             Add-Step 'native-stage' 'Passed' 'Staged whole shared FFmpeg/native runtime beside test executable.'
         } else { Add-Step 'native-stage' 'Blocked' 'Native or managed build failed.' }
     } catch { Add-Step 'native-stage' 'Failed' $_.Exception.Message }
-    Run-Checks 'managed-regression' -PassPattern '^Playback/GPU-first/inspector/interchange/voiceover checks: ([1-9][0-9]*)/\1 passed\.
+    Run-Checks 'managed-regression' -PassPattern '^Playback/GPU-first/inspector/interchange/voiceover checks: ([1-9][0-9]*)/\1 passed\.$'
+    $stressRoot = Join-Path $root 'managed-stress-reports'
+    $integrationRoot = Join-Path $root 'integration-reports'
+    $null = New-Item -ItemType Directory -Path $stressRoot,$integrationRoot
     $rounds = @{short=10;standard=100;extended=500;overnight=2000}[$Profile]
     $stressTimeout = @{short=7200;standard=14400;extended=57600;overnight=216000}[$Profile]
     if ($Profile -eq 'standard') {
@@ -258,260 +264,6 @@ try {
     $env:MSBUILDDISABLENODEREUSE = $priorMsbuild
     $env:DOTNET_CLI_USE_MSBUILD_SERVER = $priorBuildServer
     $env:UseSharedCompilation = $priorSharedCompilation
-    $report.finishedUtc = [DateTime]::UtcNow.ToString('o')
-    Save-Report
-    Write-Host "Validation report: $reportPath"
-}
-if (-not $report.complete -or $report.status -ne 'AutomatedChecksPassedManualAcceptanceOutstanding') { exit 1 }
-exit 0
-
-    if (-not ($steps | Where-Object { $_.name -eq 'containment-self-test' -and $_.status -eq 'Passed' })) {
-        throw 'Containment self-test failed.'
-    }
-    $dotnet = (Get-Command dotnet.exe -ErrorAction Stop).Source
-    $legacy = (Get-Command powershell.exe -ErrorAction Stop).Source
-    Invoke-Step 'dotnet-info' $dotnet @('--info')
-    Invoke-Step 'managed-app-build' $dotnet @('build',(Join-Path $repo 'CrypticVideo.csproj'),'-c','Release','--no-incremental','-o',$app,'-p:BundleFFmpeg=true') -TimeoutSeconds 3600
-    Invoke-Step 'managed-check-build' $dotnet @('build',(Join-Path $repo 'tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj'),'-c','Release','--no-incremental','-o',$checks,'-p:BundleFFmpeg=false') -TimeoutSeconds 1800
-    $ffdir = Join-Path $app 'ffmpeg'
-    $ffmpeg = Join-Path $ffdir 'ffmpeg.exe'
-    $ffprobe = Join-Path $ffdir 'ffprobe.exe'
-    $env:CRYPTICVIDEO_FFMPEG_DIR = $ffdir
-    Invoke-Step 'ffmpeg-version' $ffmpeg @('-version') -Needs @('managed-app-build')
-    Invoke-Step 'ffprobe-version' $ffprobe @('-version') -Needs @('managed-app-build')
-    Invoke-Step 'native-build' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'Build-GpuDecoder.ps1'),'-TargetDirectory',$app,'-BuildDirectory',$nativeBuild,'-SmokeTest') -TimeoutSeconds 3600
-    Invoke-Step 'shader-compile' (Join-Path $nativeBuild 'Release/CrypticVideo.ShaderCompileSmoke.exe') @((Join-Path $repo 'native/GpuDecoder')) -Needs @('native-build')
-    Invoke-Step 'vst3-worker-build' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'Build-Vst3Worker.ps1'),'-TargetDirectory',$app) -TimeoutSeconds 3600
-    try {
-        if (($steps | Where-Object { $_.name -eq 'native-build' -and $_.status -eq 'Passed' }) -and
-            ($steps | Where-Object { $_.name -eq 'managed-check-build' -and $_.status -eq 'Passed' })) {
-            Copy-Item -LiteralPath (Join-Path $app 'gpu-native') -Destination $checks -Recurse -Force
-            Add-Step 'native-stage' 'Passed' 'Staged whole shared FFmpeg/native runtime beside test executable.'
-        } else { Add-Step 'native-stage' 'Blocked' 'Native or managed build failed.' }
-    } catch { Add-Step 'native-stage' 'Failed' $_.Exception.Message }
-    Run-Checks 'managed-regression' -PassPattern 'checks: [1-9][0-9]*/[1-9][0-9]* passed\.'
-    $rounds = @{short=10;standard=100;extended=500;overnight=2000}[$Profile]
-    $stressTimeout = @{short=7200;standard=14400;extended=57600;overnight=216000}[$Profile]
-    if ($Profile -eq 'standard') {
-        Run-Checks 'managed-stress' @('--reliability-stress','142026',"$rounds",$root) -TimeoutSeconds $stressTimeout
-    } else {
-        Run-Checks 'managed-stress' @('--reliability-stress','142026',"$rounds",$root,'--profile',$Profile) -TimeoutSeconds $stressTimeout
-    }
-    $integrationRounds = if ($Profile -eq 'short') { 3 } elseif ($Profile -eq 'standard') { 20 } else { 100 }
-    $integrationDeadline = if ($Profile -eq 'overnight') { 28800 } elseif ($Profile -eq 'extended') { 7200 } else { 1800 }
-    $mediaNeeds = @('managed-check-build','ffmpeg-version','ffprobe-version')
-    Run-Checks 'generated-integration' @('--reliability-integration','142027',"$integrationRounds",$root,'--integration-timeout',"$integrationDeadline") -Needs $mediaNeeds -TimeoutSeconds ($integrationDeadline+300)
-    Invoke-Step 'benchmark-fixtures' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'Generate-RenderBenchmarkMedia.ps1'),'-Output',$media,'-Ffmpeg',$ffmpeg) -Needs @('ffmpeg-version')
-    $a = Join-Path $media 'phase0-a-1080p30.mp4'
-    $b = Join-Path $media 'phase0-b-1080p30.mp4'
-    $trim = Join-Path $media 'trim.mkv'
-    $cuts = Join-Path $media 'cuts.mkv'
-    Invoke-Step 'trim-fixture' $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i','testsrc2=size=320x180:rate=30000/1001','-t','5','-c:v','ffv1',$trim) -Needs @('ffmpeg-version')
-    Invoke-Step 'scene-fixture' $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i','color=black:s=320x180:r=25:d=1','-f','lavfi','-i','color=white:s=320x180:r=25:d=1','-filter_complex','[0:v][1:v]concat=n=2:v=1:a=0[v]','-map','[v]','-c:v','ffv1',$cuts) -Needs @('ffmpeg-version')
-    Run-Checks 'trim' @('--trim-smoke',$trim) -Needs ($mediaNeeds+@('trim-fixture')) -PassPattern 'PASS verified source PTS'
-    Run-Checks 'scrub' @('--scrub-smoke',$a) -Needs ($mediaNeeds+@('benchmark-fixtures')) -PassPattern 'PASS real FFmpeg'
-    Run-Checks 'cache-worker' @('--cache-worker-smoke',$a) -Needs ($mediaNeeds+@('benchmark-fixtures'))
-    Run-Checks 'source-workflow' @('--source-workflow-smoke') -Needs $mediaNeeds -PassPattern 'PASS real source workflow'
-    Run-Checks 'expanded-effects' @('--expanded-effects-smoke',$ffmpeg) -Needs $mediaNeeds -PassPattern 'PASS expanded video effect'
-    Run-Checks 'scene-detection' @('--media-search-scene-smoke',$cuts) -Needs ($mediaNeeds+@('scene-fixture')) -PassPattern 'PASS FFmpeg scene detection'
-    Run-Checks 'audio-streaming' @('--audio-stream-integration') -Needs $mediaNeeds -PassPattern 'PASS persistent audio integration' -TimeoutSeconds 1800
-    Run-Checks 'vst3-routing' @('--vst3-stream-smoke') -Needs $mediaNeeds -PassPattern 'PASS streaming VST3'
-    if ($SubjectModel) {
-        Run-Checks 'subject-inference' @('--subject-model-smoke',$SubjectModel,$SubjectVideo) -Needs $mediaNeeds -PassPattern 'PASS local model validation'
-    } else { Add-Step 'subject-inference' 'NotRun' 'Provide a trusted ONNX model and subject video.' }
-    if ($Hardware) {
-        $gpuNeeds = @('native-stage','benchmark-fixtures')
-        Invoke-Step 'gpu-decode' (Join-Path $app 'gpu-native/CrypticVideo.GpuDecodeSmoke.exe') @($a) -Needs $gpuNeeds -PassPattern 'GPU-native decoder smoke test PASSED'
-        Invoke-Step 'gpu-composite' (Join-Path $app 'gpu-native/CrypticVideo.GpuCompositeSmoke.exe') @($a,$b) -Needs $gpuNeeds -PassPattern 'GPU compositor shaders and fixed output pool PASSED'
-        Run-Checks 'gpu-fidelity' @('--fidelity-matrix',$a,$b,(Join-Path $root 'fidelity')) -Needs ($mediaNeeds+$gpuNeeds) -TimeoutSeconds 1800
-        Run-Checks 'native-export' @('--native-export-smoke',$a) -Needs ($mediaNeeds+$gpuNeeds) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 1800
-        Run-Checks 'audio-device' @('--audio-device-smoke') -Needs $mediaNeeds -PassPattern 'PASS persistent audio integration'
-    } else {
-        foreach ($name in @('gpu-decode','gpu-composite','gpu-fidelity','native-export','audio-device')) {
-            Add-Step $name 'NotRun' 'Hardware suite not requested.'
-        }
-    }
-    $endCommit = (& $git -C $repo rev-parse HEAD | Out-String).Trim()
-    $endDirty = & $git -C $repo status --porcelain --untracked-files=normal
-    if ($LASTEXITCODE -ne 0 -or $endCommit -ne $commit -or $endDirty) {
-        Add-Step 'source-integrity' 'Failed' 'Source revision or checkout cleanliness changed during validation.'
-    } else { Add-Step 'source-integrity' 'Passed' 'Source checkout still clean at recorded commit.' }
-    $report.complete = $true
-    if ($steps | Where-Object { $_.status -in @('Failed','Blocked','TimedOut','CleanupFailed','Running') }) {
-        $report.status = 'Failed'
-    } elseif ($RequireHardware -and ($steps | Where-Object { $_.name -in @('gpu-decode','gpu-composite','gpu-fidelity','native-export','audio-device') -and $_.status -ne 'Passed' })) {
-        $report.status = 'Failed'
-    } else {
-        # The human acceptance matrix is never certified by an automated run.
-        $report.status = 'AutomatedChecksPassedManualAcceptanceOutstanding'
-    }
-} catch {
-    Add-Step 'runner' 'Failed' $_.Exception.Message
-    $report.status = 'Incomplete'
-} finally {
-    $env:CRYPTICVIDEO_FFMPEG_DIR = $priorFfmpeg
-    $report.finishedUtc = [DateTime]::UtcNow.ToString('o')
-    Save-Report
-    Write-Host "Validation report: $reportPath"
-}
-if (-not $report.complete -or $report.status -ne 'AutomatedChecksPassedManualAcceptanceOutstanding') { exit 1 }
-exit 0
-
-    $stressRoot = Join-Path $root 'managed-stress-reports'
-    $integrationRoot = Join-Path $root 'integration-reports'
-    $null = New-Item -ItemType Directory -Path $stressRoot,$integrationRoot
-    $rounds = @{short=10;standard=100;extended=500;overnight=2000}[$Profile]
-    $stressTimeout = @{short=7200;standard=14400;extended=57600;overnight=216000}[$Profile]
-    if ($Profile -eq 'standard') {
-        Run-Checks 'managed-stress' @('--reliability-stress','142026',"$rounds",$root) -TimeoutSeconds $stressTimeout
-    } else {
-        Run-Checks 'managed-stress' @('--reliability-stress','142026',"$rounds",$root,'--profile',$Profile) -TimeoutSeconds $stressTimeout
-    }
-    $integrationRounds = if ($Profile -eq 'short') { 3 } elseif ($Profile -eq 'standard') { 20 } else { 100 }
-    $integrationDeadline = if ($Profile -eq 'overnight') { 28800 } elseif ($Profile -eq 'extended') { 7200 } else { 1800 }
-    $mediaNeeds = @('managed-check-build','ffmpeg-version','ffprobe-version')
-    Run-Checks 'generated-integration' @('--reliability-integration','142027',"$integrationRounds",$root,'--integration-timeout',"$integrationDeadline") -Needs $mediaNeeds -TimeoutSeconds ($integrationDeadline+300)
-    Invoke-Step 'benchmark-fixtures' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'Generate-RenderBenchmarkMedia.ps1'),'-Output',$media,'-Ffmpeg',$ffmpeg) -Needs @('ffmpeg-version')
-    $a = Join-Path $media 'phase0-a-1080p30.mp4'
-    $b = Join-Path $media 'phase0-b-1080p30.mp4'
-    $trim = Join-Path $media 'trim.mkv'
-    $cuts = Join-Path $media 'cuts.mkv'
-    Invoke-Step 'trim-fixture' $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i','testsrc2=size=320x180:rate=30000/1001','-t','5','-c:v','ffv1',$trim) -Needs @('ffmpeg-version')
-    Invoke-Step 'scene-fixture' $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i','color=black:s=320x180:r=25:d=1','-f','lavfi','-i','color=white:s=320x180:r=25:d=1','-filter_complex','[0:v][1:v]concat=n=2:v=1:a=0[v]','-map','[v]','-c:v','ffv1',$cuts) -Needs @('ffmpeg-version')
-    Run-Checks 'trim' @('--trim-smoke',$trim) -Needs ($mediaNeeds+@('trim-fixture')) -PassPattern 'PASS verified source PTS'
-    Run-Checks 'scrub' @('--scrub-smoke',$a) -Needs ($mediaNeeds+@('benchmark-fixtures')) -PassPattern 'PASS real FFmpeg'
-    Run-Checks 'cache-worker' @('--cache-worker-smoke',$a) -Needs ($mediaNeeds+@('benchmark-fixtures'))
-    Run-Checks 'source-workflow' @('--source-workflow-smoke') -Needs $mediaNeeds -PassPattern 'PASS real source workflow'
-    Run-Checks 'expanded-effects' @('--expanded-effects-smoke',$ffmpeg) -Needs $mediaNeeds -PassPattern 'PASS expanded video effect'
-    Run-Checks 'scene-detection' @('--media-search-scene-smoke',$cuts) -Needs ($mediaNeeds+@('scene-fixture')) -PassPattern 'PASS FFmpeg scene detection'
-    Run-Checks 'audio-streaming' @('--audio-stream-integration') -Needs $mediaNeeds -PassPattern 'PASS persistent audio integration' -TimeoutSeconds 1800
-    Run-Checks 'vst3-routing' @('--vst3-stream-smoke') -Needs $mediaNeeds -PassPattern 'PASS streaming VST3'
-    if ($SubjectModel) {
-        Run-Checks 'subject-inference' @('--subject-model-smoke',$SubjectModel,$SubjectVideo) -Needs $mediaNeeds -PassPattern 'PASS local model validation'
-    } else { Add-Step 'subject-inference' 'NotRun' 'Provide a trusted ONNX model and subject video.' }
-    if ($Hardware) {
-        $gpuNeeds = @('native-stage','benchmark-fixtures')
-        Invoke-Step 'gpu-decode' (Join-Path $app 'gpu-native/CrypticVideo.GpuDecodeSmoke.exe') @($a) -Needs $gpuNeeds -PassPattern 'GPU-native decoder smoke test PASSED'
-        Invoke-Step 'gpu-composite' (Join-Path $app 'gpu-native/CrypticVideo.GpuCompositeSmoke.exe') @($a,$b) -Needs $gpuNeeds -PassPattern 'GPU compositor shaders and fixed output pool PASSED'
-        Run-Checks 'gpu-fidelity' @('--fidelity-matrix',$a,$b,(Join-Path $root 'fidelity')) -Needs ($mediaNeeds+$gpuNeeds) -TimeoutSeconds 1800
-        Run-Checks 'native-export' @('--native-export-smoke',$a) -Needs ($mediaNeeds+$gpuNeeds) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 1800
-        Run-Checks 'audio-device' @('--audio-device-smoke') -Needs $mediaNeeds -PassPattern 'PASS persistent audio integration'
-    } else {
-        foreach ($name in @('gpu-decode','gpu-composite','gpu-fidelity','native-export','audio-device')) {
-            Add-Step $name 'NotRun' 'Hardware suite not requested.'
-        }
-    }
-    $endCommit = (& $git -C $repo rev-parse HEAD | Out-String).Trim()
-    $endDirty = & $git -C $repo status --porcelain --untracked-files=normal
-    if ($LASTEXITCODE -ne 0 -or $endCommit -ne $commit -or $endDirty) {
-        Add-Step 'source-integrity' 'Failed' 'Source revision or checkout cleanliness changed during validation.'
-    } else { Add-Step 'source-integrity' 'Passed' 'Source checkout still clean at recorded commit.' }
-    $report.complete = $true
-    if ($steps | Where-Object { $_.status -in @('Failed','Blocked','TimedOut','CleanupFailed','Running') }) {
-        $report.status = 'Failed'
-    } elseif ($RequireHardware -and ($steps | Where-Object { $_.name -in @('gpu-decode','gpu-composite','gpu-fidelity','native-export','audio-device') -and $_.status -ne 'Passed' })) {
-        $report.status = 'Failed'
-    } else {
-        # The human acceptance matrix is never certified by an automated run.
-        $report.status = 'AutomatedChecksPassedManualAcceptanceOutstanding'
-    }
-} catch {
-    Add-Step 'runner' 'Failed' $_.Exception.Message
-    $report.status = 'Incomplete'
-} finally {
-    $env:CRYPTICVIDEO_FFMPEG_DIR = $priorFfmpeg
-    $report.finishedUtc = [DateTime]::UtcNow.ToString('o')
-    Save-Report
-    Write-Host "Validation report: $reportPath"
-}
-if (-not $report.complete -or $report.status -ne 'AutomatedChecksPassedManualAcceptanceOutstanding') { exit 1 }
-exit 0
-
-    if (-not ($steps | Where-Object { $_.name -eq 'containment-self-test' -and $_.status -eq 'Passed' })) {
-        throw 'Containment self-test failed.'
-    }
-    $dotnet = (Get-Command dotnet.exe -ErrorAction Stop).Source
-    $legacy = (Get-Command powershell.exe -ErrorAction Stop).Source
-    Invoke-Step 'dotnet-info' $dotnet @('--info')
-    Invoke-Step 'managed-app-build' $dotnet @('build',(Join-Path $repo 'CrypticVideo.csproj'),'-c','Release','--no-incremental','-o',$app,'-p:BundleFFmpeg=true') -TimeoutSeconds 3600
-    Invoke-Step 'managed-check-build' $dotnet @('build',(Join-Path $repo 'tests/PlaybackEffectsChecks/PlaybackEffectsChecks.csproj'),'-c','Release','--no-incremental','-o',$checks,'-p:BundleFFmpeg=false') -TimeoutSeconds 1800
-    $ffdir = Join-Path $app 'ffmpeg'
-    $ffmpeg = Join-Path $ffdir 'ffmpeg.exe'
-    $ffprobe = Join-Path $ffdir 'ffprobe.exe'
-    $env:CRYPTICVIDEO_FFMPEG_DIR = $ffdir
-    Invoke-Step 'ffmpeg-version' $ffmpeg @('-version') -Needs @('managed-app-build')
-    Invoke-Step 'ffprobe-version' $ffprobe @('-version') -Needs @('managed-app-build')
-    Invoke-Step 'native-build' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'Build-GpuDecoder.ps1'),'-TargetDirectory',$app,'-BuildDirectory',$nativeBuild,'-SmokeTest') -TimeoutSeconds 3600
-    Invoke-Step 'shader-compile' (Join-Path $nativeBuild 'Release/CrypticVideo.ShaderCompileSmoke.exe') @((Join-Path $repo 'native/GpuDecoder')) -Needs @('native-build')
-    Invoke-Step 'vst3-worker-build' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'Build-Vst3Worker.ps1'),'-TargetDirectory',$app) -TimeoutSeconds 3600
-    try {
-        if (($steps | Where-Object { $_.name -eq 'native-build' -and $_.status -eq 'Passed' }) -and
-            ($steps | Where-Object { $_.name -eq 'managed-check-build' -and $_.status -eq 'Passed' })) {
-            Copy-Item -LiteralPath (Join-Path $app 'gpu-native') -Destination $checks -Recurse -Force
-            Add-Step 'native-stage' 'Passed' 'Staged whole shared FFmpeg/native runtime beside test executable.'
-        } else { Add-Step 'native-stage' 'Blocked' 'Native or managed build failed.' }
-    } catch { Add-Step 'native-stage' 'Failed' $_.Exception.Message }
-    Run-Checks 'managed-regression' -PassPattern 'checks: [1-9][0-9]*/[1-9][0-9]* passed\.'
-    $rounds = @{short=10;standard=100;extended=500;overnight=2000}[$Profile]
-    $stressTimeout = @{short=7200;standard=14400;extended=57600;overnight=216000}[$Profile]
-    if ($Profile -eq 'standard') {
-        Run-Checks 'managed-stress' @('--reliability-stress','142026',"$rounds",$root) -TimeoutSeconds $stressTimeout
-    } else {
-        Run-Checks 'managed-stress' @('--reliability-stress','142026',"$rounds",$root,'--profile',$Profile) -TimeoutSeconds $stressTimeout
-    }
-    $integrationRounds = if ($Profile -eq 'short') { 3 } elseif ($Profile -eq 'standard') { 20 } else { 100 }
-    $integrationDeadline = if ($Profile -eq 'overnight') { 28800 } elseif ($Profile -eq 'extended') { 7200 } else { 1800 }
-    $mediaNeeds = @('managed-check-build','ffmpeg-version','ffprobe-version')
-    Run-Checks 'generated-integration' @('--reliability-integration','142027',"$integrationRounds",$root,'--integration-timeout',"$integrationDeadline") -Needs $mediaNeeds -TimeoutSeconds ($integrationDeadline+300)
-    Invoke-Step 'benchmark-fixtures' $legacy @('-NoProfile','-ExecutionPolicy','Bypass','-File',(Join-Path $PSScriptRoot 'Generate-RenderBenchmarkMedia.ps1'),'-Output',$media,'-Ffmpeg',$ffmpeg) -Needs @('ffmpeg-version')
-    $a = Join-Path $media 'phase0-a-1080p30.mp4'
-    $b = Join-Path $media 'phase0-b-1080p30.mp4'
-    $trim = Join-Path $media 'trim.mkv'
-    $cuts = Join-Path $media 'cuts.mkv'
-    Invoke-Step 'trim-fixture' $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i','testsrc2=size=320x180:rate=30000/1001','-t','5','-c:v','ffv1',$trim) -Needs @('ffmpeg-version')
-    Invoke-Step 'scene-fixture' $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i','color=black:s=320x180:r=25:d=1','-f','lavfi','-i','color=white:s=320x180:r=25:d=1','-filter_complex','[0:v][1:v]concat=n=2:v=1:a=0[v]','-map','[v]','-c:v','ffv1',$cuts) -Needs @('ffmpeg-version')
-    Run-Checks 'trim' @('--trim-smoke',$trim) -Needs ($mediaNeeds+@('trim-fixture')) -PassPattern 'PASS verified source PTS'
-    Run-Checks 'scrub' @('--scrub-smoke',$a) -Needs ($mediaNeeds+@('benchmark-fixtures')) -PassPattern 'PASS real FFmpeg'
-    Run-Checks 'cache-worker' @('--cache-worker-smoke',$a) -Needs ($mediaNeeds+@('benchmark-fixtures'))
-    Run-Checks 'source-workflow' @('--source-workflow-smoke') -Needs $mediaNeeds -PassPattern 'PASS real source workflow'
-    Run-Checks 'expanded-effects' @('--expanded-effects-smoke',$ffmpeg) -Needs $mediaNeeds -PassPattern 'PASS expanded video effect'
-    Run-Checks 'scene-detection' @('--media-search-scene-smoke',$cuts) -Needs ($mediaNeeds+@('scene-fixture')) -PassPattern 'PASS FFmpeg scene detection'
-    Run-Checks 'audio-streaming' @('--audio-stream-integration') -Needs $mediaNeeds -PassPattern 'PASS persistent audio integration' -TimeoutSeconds 1800
-    Run-Checks 'vst3-routing' @('--vst3-stream-smoke') -Needs $mediaNeeds -PassPattern 'PASS streaming VST3'
-    if ($SubjectModel) {
-        Run-Checks 'subject-inference' @('--subject-model-smoke',$SubjectModel,$SubjectVideo) -Needs $mediaNeeds -PassPattern 'PASS local model validation'
-    } else { Add-Step 'subject-inference' 'NotRun' 'Provide a trusted ONNX model and subject video.' }
-    if ($Hardware) {
-        $gpuNeeds = @('native-stage','benchmark-fixtures')
-        Invoke-Step 'gpu-decode' (Join-Path $app 'gpu-native/CrypticVideo.GpuDecodeSmoke.exe') @($a) -Needs $gpuNeeds -PassPattern 'GPU-native decoder smoke test PASSED'
-        Invoke-Step 'gpu-composite' (Join-Path $app 'gpu-native/CrypticVideo.GpuCompositeSmoke.exe') @($a,$b) -Needs $gpuNeeds -PassPattern 'GPU compositor shaders and fixed output pool PASSED'
-        Run-Checks 'gpu-fidelity' @('--fidelity-matrix',$a,$b,(Join-Path $root 'fidelity')) -Needs ($mediaNeeds+$gpuNeeds) -TimeoutSeconds 1800
-        Run-Checks 'native-export' @('--native-export-smoke',$a) -Needs ($mediaNeeds+$gpuNeeds) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 1800
-        Run-Checks 'audio-device' @('--audio-device-smoke') -Needs $mediaNeeds -PassPattern 'PASS persistent audio integration'
-    } else {
-        foreach ($name in @('gpu-decode','gpu-composite','gpu-fidelity','native-export','audio-device')) {
-            Add-Step $name 'NotRun' 'Hardware suite not requested.'
-        }
-    }
-    $endCommit = (& $git -C $repo rev-parse HEAD | Out-String).Trim()
-    $endDirty = & $git -C $repo status --porcelain --untracked-files=normal
-    if ($LASTEXITCODE -ne 0 -or $endCommit -ne $commit -or $endDirty) {
-        Add-Step 'source-integrity' 'Failed' 'Source revision or checkout cleanliness changed during validation.'
-    } else { Add-Step 'source-integrity' 'Passed' 'Source checkout still clean at recorded commit.' }
-    $report.complete = $true
-    if ($steps | Where-Object { $_.status -in @('Failed','Blocked','TimedOut','CleanupFailed','Running') }) {
-        $report.status = 'Failed'
-    } elseif ($RequireHardware -and ($steps | Where-Object { $_.name -in @('gpu-decode','gpu-composite','gpu-fidelity','native-export','audio-device') -and $_.status -ne 'Passed' })) {
-        $report.status = 'Failed'
-    } else {
-        # The human acceptance matrix is never certified by an automated run.
-        $report.status = 'AutomatedChecksPassedManualAcceptanceOutstanding'
-    }
-} catch {
-    Add-Step 'runner' 'Failed' $_.Exception.Message
-    $report.status = 'Incomplete'
-} finally {
-    $env:CRYPTICVIDEO_FFMPEG_DIR = $priorFfmpeg
     $report.finishedUtc = [DateTime]::UtcNow.ToString('o')
     Save-Report
     Write-Host "Validation report: $reportPath"
