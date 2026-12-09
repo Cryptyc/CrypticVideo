@@ -106,6 +106,38 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("intelligent media search ranking, source stamps and dialogue query", () =>
+{
+    using var recording = new TranscriptTestRecording();
+    var project = new EditorProject();
+    var asset = new MediaAsset { FilePath = recording.Path, HasAudio = true, HasVideo = true,
+        DurationSeconds = 10, SourceGeneration = "test" };
+    project.Media.Add(asset);
+    asset.SourceSettings = asset.SourceSettings with { Transcript = TranscriptEditingService.Import(asset,
+        new[] { new CaptionCue(1, 2, "Hello world"), new CaptionCue(3, 4, "Another sentence") }) };
+    Expect(IntelligentMediaSearch.TextScore("dog on a beach", "dog on a beach") >
+        IntelligentMediaSearch.TextScore("dog", "dog on a beach"), "exact phrase did not rank first");
+    Expect(IntelligentMediaSearch.TextScore("cat", "dog") == 0, "unrelated label matched");
+    Near(IntelligentMediaSearch.Similarity(new float[] { 1, 0 }, new float[] { 1, 0 }), 1, "semantic similarity");
+    Expect(IntelligentMediaSearch.Similarity(new float[] { 1 }, new float[] { 1, 0 }) == -1,
+        "incompatible vectors compared");
+    Expect(MediaLibraryService.Filter(project, project.Media, "dialogue:\"hello world\"").Count == 1,
+        "quoted dialogue query failed");
+    var index = new IntelligentMediaSearch.Index(1, MediaSourceFileStamp.Capture(asset.FilePath), "test",
+        "visual", "", new[] { new IntelligentMediaSearch.Observation(1, "visual", "dog", new float[] { 1, 0 }) });
+    Expect(IntelligentMediaSearch.Valid(index, asset), "valid index rejected");
+    Expect(!IntelligentMediaSearch.Valid(index with { Items = new[] {
+        new IntelligentMediaSearch.Observation(11, "visual", "dog") } }, asset), "out-of-range timestamp accepted");
+    Expect(!IntelligentMediaSearch.Valid(index with { Items = new[] {
+        new IntelligentMediaSearch.Observation(1, "visual", "dog", new[] { float.NaN }) } }, asset), "invalid vector accepted");
+    var results = IntelligentMediaSearch.SearchAsync(project.Media.ToArray(), "hello world", "dialogue", null,
+        CancellationToken.None).GetAwaiter().GetResult();
+    Expect(results.Length == 1 && results[0].Time == 1, "source dialogue result or timestamp missing");
+    File.AppendAllText(recording.Path, "changed");
+    Expect(!IntelligentMediaSearch.Valid(index, asset), "stale index accepted");
+    Expect(MediaLibraryService.Filter(project, project.Media, "dialogue:\"hello world\"").Count == 0, "stale dialogue matched");
+});
+
 Check("source transcript mapping, precise words, persistence and transactional cuts", () =>
 {
     var project = new EditorProject();

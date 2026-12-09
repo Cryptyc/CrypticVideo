@@ -16,7 +16,7 @@ internal static class IntelligentMediaSearch
         string VisualModel, string AudioModel, Observation[] Items);
     internal sealed record Hit(MediaAsset Asset, double? Time, string Kind, string Text, double Score)
     {
-        public override string ToString() => Asset.Name + (Time is double t ? $"  @ {TimeSpan.FromSeconds(t):hh\:mm\:ss\.fff}" : "") +
+        public override string ToString() => Asset.Name + (Time is double t ? $"  @ {t:0.000}s" : "") +
             $"  [{Kind}]  {Text}";
     }
 
@@ -34,7 +34,7 @@ internal static class IntelligentMediaSearch
         index.AudioModel is { Length: <= 128 } && index.Items is { Length: <= 512 } &&
         index.Items.All(item => item is not null && double.IsFinite(item.Time) && item.Time >= 0 &&
             item.Time <= Math.Max(0, asset.DurationSeconds) + .05 &&
-            item.Kind is "visual" or "audio" && item.Text is { Length: <= 2048 } &&
+            (item.Kind is "visual" or "audio") && item.Text is { Length: <= 2048 } &&
             (item.Vector is null || (item.Kind == "visual" && ValidVector(item.Vector))));
 
     private static bool ValidVector(float[] vector) => vector.Length is > 0 and <= 2048 &&
@@ -83,7 +83,9 @@ internal static class IntelligentMediaSearch
         var full = Path.GetFullPath(folder);
         if (!Directory.Exists(full)) throw new DirectoryNotFoundException(full);
         var builder = new StringBuilder(full.ToUpperInvariant());
-        foreach (var f in Directory.EnumerateFiles(full).OrderBy(p => p, StringComparer.Ordinal).Take(257))
+        var modelFiles = Directory.EnumerateFiles(full).Take(257).ToArray();
+        if (modelFiles.Length > 256) throw new InvalidDataException("Model folder contains too many files.");
+        foreach (var f in modelFiles.OrderBy(p => p, StringComparer.Ordinal))
         {
             var info = new FileInfo(f);
             builder.Append('\n').Append(info.Name).Append(':').Append(info.Length)
