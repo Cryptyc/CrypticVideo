@@ -32,8 +32,8 @@ internal static class RenderingFidelityV2
         RenderingFidelityService.Difference PreviewVsReference,
         RenderingFidelityService.Difference DeliveryVsReference,
         RenderingFidelityService.Difference PreviewVsDelivery, bool ReloadExact,
-        FidelityRegionMetrics.Result PreviewRegions, FidelityRegionMetrics.Result DeliveryRegions,
-        FidelityRegionMetrics.Result PreviewDeliveryRegions, double PreviewMilliseconds);
+        RenderingFidelityRegions.Result PreviewRegions, RenderingFidelityRegions.Result DeliveryRegions,
+        RenderingFidelityRegions.Result PreviewDeliveryRegions, double PreviewMilliseconds);
 
     private static void Require(bool condition, string message)
     {
@@ -530,12 +530,12 @@ internal static class RenderingFidelityV2
                 if (scene.Name == "known-mask-wipe")
                     foreach (var pixels in new[] { gold, preview, reload, decoded[i] })
                         FidelityRegionMetrics.CheckKnownMask(frame, pixels);
-                var previewRegions = FidelityRegionMetrics.Compare(gold, preview, RenderingFidelityService.Limits.Software);
-                var deliveryRegions = FidelityRegionMetrics.Compare(gold, decoded[i], EncodedLimits);
-                var previewDeliveryRegions = FidelityRegionMetrics.Compare(preview, decoded[i], EncodedLimits);
-                if (!previewRegions.Passed) FidelityRegionMetrics.WriteDiff(Path.Combine(path, $"frame-{frame}-preview.ppm"), gold, preview);
-                if (!deliveryRegions.Passed) FidelityRegionMetrics.WriteDiff(Path.Combine(path, $"frame-{frame}-delivery.ppm"), gold, decoded[i]);
-                if (!previewDeliveryRegions.Passed) FidelityRegionMetrics.WriteDiff(Path.Combine(path, $"frame-{frame}-preview-delivery.ppm"), preview, decoded[i]);
+                var previewRegions = RenderingFidelityRegions.Compare(gold, preview, RenderingFidelityService.Limits.Software);
+                var deliveryRegions = RenderingFidelityRegions.Compare(gold, decoded[i], EncodedLimits);
+                var previewDeliveryRegions = RenderingFidelityRegions.Compare(preview, decoded[i], EncodedLimits);
+                if (!previewRegions.Passed) RenderingFidelityRegions.WriteDiff(Path.Combine(path, $"frame-{frame}-preview.ppm"), gold, preview);
+                if (!deliveryRegions.Passed) RenderingFidelityRegions.WriteDiff(Path.Combine(path, $"frame-{frame}-delivery.ppm"), gold, decoded[i]);
+                if (!previewDeliveryRegions.Passed) RenderingFidelityRegions.WriteDiff(Path.Combine(path, $"frame-{frame}-preview-delivery.ppm"), preview, decoded[i]);
                 samples.Add(new Sample(frame, SequenceTimecode.SecondsAt(frame, snapshot.FrameRate),
                     Hash(gold), Hash(preview), Hash(reload), Hash(decoded[i]),
                     RenderingFidelityService.Compare(gold, preview, RenderingFidelityService.Limits.Software),
@@ -579,14 +579,18 @@ internal static class RenderingFidelityV2
             if (scene.Native && requireNative)
             {
                 var audit = await RenderingFidelityService.RunAsync(snapshot, scene.Project.Media.ToArray(),
-                    0, scene.Frames.Length, null, token, frameIndices: scene.Frames);
+                    0, scene.Frames.Length, null, token, frameIndices: scene.Frames,
+                    spatialReportDirectory: path);
                 report["NativeAudit"] = audit;
-                report["NativeStatus"] = audit.Status;
+                report["NativeStatus"] = audit.NativeCompared && audit.NativeAdapter is null
+                    ? "MissingAdapterIdentity (rebuild native module)" : audit.Status;
                 nativePassed = audit.Status == "Passed" && audit.SoftwarePassed &&
                     audit.NativeCompared && audit.NativePassed && audit.NativeAdapter is not null &&
                     audit.MediaFingerprint == sourceHash &&
                     audit.RequestedFrames == scene.Frames.Length &&
-                    audit.Frames.Select(f => f.Frame).SequenceEqual(scene.Frames);
+                    audit.Frames.Select(f => f.Frame).SequenceEqual(scene.Frames) &&
+                    audit.Frames.All(f => f.NativeRegions?.Passed == true &&
+                        f.NativePreviewRegions?.Passed == true && f.SoftwareRegions?.Passed == true);
             }
 
             report["Stage"] = "identity";

@@ -90,10 +90,10 @@ internal static class MediaIngestService
             issues.Add("HDR footage: preserve source bit depth and colour metadata.");
         if(asset.ColourInfo.BitDepth>8)
             issues.Add("High-bit-depth footage needs a colour-preserving workflow.");
-        if (asset.HasVideo && asset.NominalFramesPerSecond > 0 &&
+        if (asset.HasVideo && (asset.VariableFrameCadence == true || (asset.NominalFramesPerSecond > 0 &&
             asset.FramesPerSecond > 0 &&
             Math.Abs(asset.NominalFramesPerSecond-asset.FramesPerSecond) /
-                asset.NominalFramesPerSecond > .012)
+                asset.NominalFramesPerSecond > .012)))
             issues.Add("Nominal and average frame rate differ; inspect for VFR timestamps.");
         if (asset.HasAudio && asset.AudioSampleRate is > 0 and not 48000)
             issues.Add("Non-48 kHz audio: resampling may improve sync compatibility.");

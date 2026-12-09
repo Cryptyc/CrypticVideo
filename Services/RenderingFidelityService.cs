@@ -40,7 +40,12 @@ internal static class RenderingFidelityService
         long Frame, double TimeSeconds,
         Difference SoftwareVsExport,
         Difference? NativeVsExport, Difference? NativeVsSoftware,
-        Difference? DeliveryFormatDelta = null);
+        Difference? DeliveryFormatDelta = null)
+    {
+        public RenderingFidelityRegions.Result? NativeRegions { get; init; }
+        public RenderingFidelityRegions.Result? NativePreviewRegions { get; init; }
+        public RenderingFidelityRegions.Result? SoftwareRegions { get; init; }
+    }
 
     internal sealed record Report(
         string Status, string GraphSha256, string MediaFingerprint,
@@ -402,7 +407,8 @@ internal static class RenderingFidelityService
     internal static async Task<Report> RunAsync(
         RenderSequence snapshot, IReadOnlyList<MediaAsset> media,
         double at, int samples, IProgress<string>? progress,
-        CancellationToken cancellation, IReadOnlyList<long>? frameIndices = null)
+        CancellationToken cancellation, IReadOnlyList<long>? frameIndices = null,
+        string? spatialReportDirectory = null)
     {
         if (samples is < 1 or > MaximumSamples)
             throw new ArgumentOutOfRangeException(nameof(samples));
@@ -480,6 +486,17 @@ internal static class RenderingFidelityService
                 var preview = await RenderPreviewAsync(
                     snapshot, time, cancellation);
                 var softwareDiff = Compare(reference, preview, Limits.Software);
+                RenderingFidelityRegions.Result? softwareRegions = null, nativeRegions = null, nativePreviewRegions = null;
+                if (spatialReportDirectory is not null)
+                {
+                    softwareRegions = RenderingFidelityRegions.Compare(reference, preview, Limits.Software);
+                    if (!softwareRegions.Passed)
+                    {
+                        softwareDiff = softwareDiff with { Passed = false };
+                        RenderingFidelityRegions.WriteDiff(Path.Combine(spatialReportDirectory,
+                            $"frame-{frame}-audit-software.ppm"), reference, preview);
+                    }
+                }
                 var formatDelta = Compare(reference, delivery[frame],
                     Limits.Software); // informational only: YUV420p is lossy.
                 Difference? nativeExport = null, nativePreview = null;
@@ -492,6 +509,23 @@ internal static class RenderingFidelityService
                             cancellation);
                         nativeExport = Compare(reference, gpuPixels, Limits.Native);
                         nativePreview = Compare(preview, gpuPixels, Limits.Native);
+                        if (spatialReportDirectory is not null)
+                        {
+                            nativeRegions = RenderingFidelityRegions.Compare(reference, gpuPixels, Limits.Native);
+                            nativePreviewRegions = RenderingFidelityRegions.Compare(preview, gpuPixels, Limits.Native);
+                            if (!nativeRegions.Passed)
+                            {
+                                nativeExport = nativeExport with { Passed = false };
+                                RenderingFidelityRegions.WriteDiff(Path.Combine(spatialReportDirectory,
+                                    $"frame-{frame}-native-reference.ppm"), reference, gpuPixels);
+                            }
+                            if (!nativePreviewRegions.Passed)
+                            {
+                                nativePreview = nativePreview with { Passed = false };
+                                RenderingFidelityRegions.WriteDiff(Path.Combine(spatialReportDirectory,
+                                    $"frame-{frame}-native-preview.ppm"), preview, gpuPixels);
+                            }
+                        }
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (Exception ex)
@@ -505,7 +539,9 @@ internal static class RenderingFidelityService
                     }
                 }
                 results.Add(new FrameResult(frame, time, softwareDiff,
-                    nativeExport, nativePreview, formatDelta));
+                    nativeExport, nativePreview, formatDelta)
+                { SoftwareRegions = softwareRegions, NativeRegions = nativeRegions,
+                    NativePreviewRegions = nativePreviewRegions });
             }
         }
         finally { native?.Dispose(); }
