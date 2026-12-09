@@ -229,21 +229,24 @@ internal sealed class GpuCompositePlan
             bool legacySpatialConflict =
                 stack.Skip(1).Any(e => e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen) ||
                 stack.Count(e => e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen) > 1;
+            bool expandedKind = stack.Any(e => ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind) ||
+                e.Kind is StackEffectKind.Vignette or StackEffectKind.LensFlare);
             bool orderedEffects = stack.Any(e => NewRasterEffect(e.Kind)) ||
+                (expandedKind && (!grade.IsNeutral || fx.EffectPreset != ClipEffectPreset.None)) ||
                 legacySpatialConflict ||
                 (stack.Length > 1 && stack.Any(e => ExpandedSpatial(e.Kind)) && masks.Length == 0) ||
                 (stack.Any(e => e.Kind is StackEffectKind.Vignette or StackEffectKind.LensFlare) &&
                     stack.Any(e => e.Kind is not (StackEffectKind.Vignette or StackEffectKind.LensFlare)));
-            bool expanded = orderedEffects || stack.Any(e => ExpandedSpatial(e.Kind) ||
-                e.Kind is StackEffectKind.Vignette or StackEffectKind.LensFlare);
-            if (expanded && (fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral ||
-                clip.ColourInfo?.BitDepth > 8 || clip.SoftwareEffectStack is not null ||
+            bool expanded = orderedEffects || expandedKind;
+            if (expanded && (clip.ColourInfo?.BitDepth > 8 || clip.SoftwareEffectStack is not null ||
                 Math.Abs(clip.SoftwareEffectTimeOffset) > 1e-8))
-                throw new NotSupportedException("Expanded native effects need a neutral, original SDR stack.");
-            if (orderedEffects && (activeMasks.Any(m => m.Application is MaskApplication.Effects or MaskApplication.CornerPin) ||
+                throw new NotSupportedException("Expanded native effects need an original SDR stack.");
+            if (temporalCount != 0 && (!grade.IsNeutral || fx.EffectPreset != ClipEffectPreset.None))
+                throw new NotSupportedException("Temporal history requires neutral source pixels before the first stack pass.");
+            if (orderedEffects && (activeMasks.Any(m => m.Application == MaskApplication.CornerPin) ||
                 (activeMasks.Length != 0 && stack.Any(e => e.Kind == StackEffectKind.ColourLook)) ||
                 (adjustment && stack.Any(e => e.Kind == StackEffectKind.DropShadow))))
-                throw new NotSupportedException("Ordered GPU supports visibility masks, but not effect masks, masked Colour Look or adjustment shadow.");
+                throw new NotSupportedException("Ordered GPU supports effect and visibility masks, but not corner pin, masked Colour Look or adjustment shadow.");
             if (stack.Any(e => ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind)) || orderedEffects)
             {
                 if ((!orderedEffects && (stack.Count(e => ExpandedSpatial(e.Kind)) != 1 ||
@@ -253,12 +256,16 @@ internal sealed class GpuCompositePlan
                     stack.Any(e => (ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind) ||
                         e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen) &&
                         !StackEffectRules.IsTemporal(e.Kind) && e.AmountKeys is { Count: > 0 }) ||
-                    Math.Abs(fx.Zoom - 1) > 1e-6 || Math.Abs(fx.RotationDegrees) > 1e-6 ||
-                    Math.Abs(fx.PositionX) > 1e-6 || Math.Abs(fx.PositionY) > 1e-6 ||
-                    clip.Keyframes.Any(k => k.Property is ClipKeyframeProperty.Zoom or
-                        ClipKeyframeProperty.Rotation or ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY) ||
+                    Math.Abs(fx.RotationDegrees) > 1e-6 ||
+                    clip.Keyframes.Any(k => k.Property == ClipKeyframeProperty.Rotation) ||
+                    (!orderedEffects && (Math.Abs(fx.Zoom - 1) > 1e-6 ||
+                        Math.Abs(fx.PositionX) > 1e-6 || Math.Abs(fx.PositionY) > 1e-6 ||
+                        clip.Keyframes.Any(k => k.Property is ClipKeyframeProperty.Zoom or
+                            ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY))) ||
+                    (adjustment && clip.Keyframes.Any(k => k.Property is ClipKeyframeProperty.Zoom or
+                        ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY)) ||
                     clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve))
-                    throw new NotSupportedException("Native raster effects require static spatial amounts and identity transforms.");
+                    throw new NotSupportedException("Native raster effects require supported amount animation, no rotation, and supported transform/transition order.");
             }
             if (!orderedEffects && (fx.EffectPreset is ClipEffectPreset.Blur or ClipEffectPreset.Sharpen) &&
                 stack.Any(e => e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen))
@@ -377,10 +384,11 @@ internal sealed class GpuCompositePlan
     private (double[] Times, GpuLayerConstants[] Layers) EvaluateCore(
         double timelineTime, long? exportIndex, SequenceFrameRate? exportRate)
     {
-        if (exportIndex is null && Layers.Any(l => l.ExactClock))
+        if (exportIndex is null && timelineTime >= 0 && Layers.Any(l => l.ExactClock))
         {
             var frameRate = Graph.Snapshot.FrameRate;
-            timelineTime = SequenceTimecode.SecondsAt((long)Math.Floor(timelineTime * frameRate.Value + 1e-7), frameRate);
+            exportIndex = (long)Math.Floor(timelineTime * frameRate.Value + 1e-7);
+            exportRate = frameRate;
         }
         var times = new double[Layers.Count];
         var output = new GpuLayerConstants[Layers.Count];
@@ -404,13 +412,6 @@ internal sealed class GpuCompositePlan
                         sourceTime = SequenceTimecode.SecondsAt(
                             (long)Math.Round(clip.SourceIn * rate.Value) + localFrame, rate);
                 }
-            }
-            if (active && l.ExactClock && exportIndex is null)
-            {
-                var rate = Graph.Snapshot.FrameRate;
-                var frame = (long)Math.Round(local * rate.Value);
-                local = SequenceTimecode.SecondsAt(frame, rate);
-                sourceTime = SequenceTimecode.SecondsAt((long)Math.Round(clip.SourceIn * rate.Value) + frame, rate);
             }
             times[i] = active
                 ? l.IsAdjustment || clip.IsStillImage ? 0 : sourceTime
@@ -470,7 +471,7 @@ internal sealed class GpuCompositePlan
                     Key(ClipKeyframeProperty.Rotation) * MathF.PI / 180f),
                 Colour = new Vector4((float)opacity, (float)grade.Exposure,
                     (float)grade.Contrast,
-                    l.Grayscale ? 0f : (float)grade.Saturation),
+                    l.Grayscale && !l.OrderedEffects ? 0f : (float)grade.Saturation),
                 Colour2 = new Vector4((float)grade.Gamma,
                     (float)(int)clip.BlendMode,
                     mask?.Shape switch
@@ -629,10 +630,10 @@ internal sealed class GpuCompositePlan
                     : new Vector4(kind, amount, 0, 0);
                 if (kind is 28 or 29)
                 {
-                    var rate = Graph.Snapshot.FrameRate;
+                    var historyRate = Graph.Snapshot.FrameRate;
                     var prior = kind == 28 ? 4 : 2;
-                    effectValue.Z = (float)(1 / rate.Value);
-                    effectValue.W = (float)Math.Clamp(Math.Round(local * rate.Value), 0, prior);
+                    effectValue.Z = (float)(1 / historyRate.Value);
+                    effectValue.W = (float)Math.Clamp(Math.Round(local * historyRate.Value), 0, prior);
                 }
                 if (kind == 20)
                     effectValue.W = (float)Math.Floor(local * StackEffectRules.ParameterValue(effect, 2) + .00001);

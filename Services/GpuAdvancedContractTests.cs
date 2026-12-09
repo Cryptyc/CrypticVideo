@@ -194,11 +194,15 @@ internal static class GpuAdvancedContractTests
             orderedFrame.Effect0.X == 10 && orderedFrame.Effect1.X == 17 &&
             orderedFrame.Effect1.Z == 8 && orderedFrame.Effect2.X == 15 &&
             orderedFrame.Effect3.X == 18, "Ordered native effect passes preserve stack order and radius.");
-        var maskedOrderedRejected = false;
-        try { GpuCompositePlan.Build(Sequence(ordered with { Effects = ordered.Effects with {
-            Masks = new[] { new ClipMask("fx", Application: MaskApplication.Effects) } } }), Array.Empty<MediaAsset>()); }
-        catch (NotSupportedException) { maskedOrderedRejected = true; }
-        Require(maskedOrderedRejected, "Ordered raster path must reject unsupported mask combinations.");
+        var effectMasked=ordered with { Effects=ordered.Effects with {
+            Masks=new[]{new ClipMask("fx", Application:MaskApplication.Effects)} }};
+        Require(GpuCompositePlan.Build(Sequence(effectMasked),Array.Empty<MediaAsset>()).Layers[0].OrderedEffects,
+            "Ordered effects mask uses original unfiltered source and filtered raster.");
+        var graded=ordered with { Effects=ordered.Effects with {
+            Grade=new ColorGrade(Enabled:true,Exposure:.25), EffectPreset=ClipEffectPreset.Grayscale }};
+        var gradedFrame=GpuCompositePlan.Build(Sequence(graded),Array.Empty<MediaAsset>()).Evaluate(2).Layers[0];
+        Require(gradedFrame.SpatialEffects.Z==1 && gradedFrame.Colour.W==1 &&
+            Math.Abs(gradedFrame.Colour.Y-.25f)<1e-5,"Ordered preset and grade prepass constants.");
         var visibility = ordered with { Effects = ordered.Effects with { Masks = analytic.Effects.Masks }};
         Require(GpuCompositePlan.Build(Sequence(visibility), Array.Empty<MediaAsset>()).Layers[0].OrderedEffects,
             "Visibility masks must remain available after ordered raster processing.");

@@ -463,6 +463,43 @@ int wmain(int argc, wchar_t** argv) {
                         } else std::puts("Ordered GPU effects: non-commuting passes, trim/rebuild and neutral restoration PASSED.");
                     }
                     if(result==0) {
+                        // Check the real shader kernels, not merely opcode
+                        // admission, on the deterministic quadrant PNG.
+                        const Float4 cases[]={
+                            {19,12,1,0},{20,12,1,48},{21,.3f,0,0},
+                            {22,4,0,0},{23,63,0,0},{24,1,0,0},
+                            {25,.65f,.5f,.2f},{26,.5f,0,0},{27,1,0,0}
+                        };
+                        std::vector<unsigned char> clean(bgra.size()), filtered(bgra.size()), repeat(bgra.size());
+                        const auto capture=[&](const LayerConstants& p,std::vector<unsigned char>& pixels) {
+                            int active=0;
+                            return cv_composite_render(known,sourceTime,&p,0,&active)==0 &&
+                                active==1 && cv_composite_capture(known,0,pixels.data(),
+                                    static_cast<int>(pixels.size()))==0;
+                        };
+                        bool pass=capture(neutral,clean);
+                        for(auto fx:cases) {
+                            LayerConstants p=neutral;
+                            p.advancedColour.w=1;
+                            p.effects[0]=fx;
+                            if(fx.x==27) p.polygon[0]={-.5f,1,1,1};
+                            pass=pass && capture(p,filtered) && capture(p,repeat) && filtered==repeat;
+                            // Median and adaptive sharpen may be neutral on
+                            // uniform quadrants, so don't assert changed pixels there.
+                            if(fx.x!=22 && fx.x!=26) pass=pass && filtered!=clean;
+                            if(fx.x==20) {
+                                p.effects[0].w+=1;
+                                pass=pass && capture(p,repeat) && filtered!=repeat;
+                                p.effects[0].w-=1;
+                                pass=pass && capture(p,repeat) && filtered==repeat;
+                            }
+                        }
+                        if(!pass) {
+                            std::fputs("Expanded GPU raster kernel or deterministic grain smoke failed.\n",stderr);
+                            result=49;
+                        }
+                    }
+                    if(result==0) {
                         // The exact same native GPU pixel shader must support
                         // display-only false colour and zebras without an
                         // ABI change or another render target. Clean-mode

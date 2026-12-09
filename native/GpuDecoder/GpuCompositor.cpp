@@ -85,6 +85,7 @@ constexpr char kShader[] = R"HLSL(
 Texture2D BaseImage  : register(t0);
 Texture2D LayerImage : register(t1);
 Texture2D<float2> MaskImage : register(t2);
+Texture2D OriginalImage : register(t4);
 Buffer<float4> MaskBank : register(t3);
 SamplerState LinearSampler : register(s0);
 cbuffer Params : register(b0) {
@@ -683,7 +684,7 @@ float4 PSMain(VSOut i) : SV_TARGET {
 
     bool ordered=AdvancedColour.w>.5;
     float4 image=adjust && !ordered?base:LayerImage.Sample(LinearSampler,adjust?uv:sourceUV);
-    float4 unfiltered=image;
+    float4 unfiltered=ordered?(adjust?base:OriginalImage.Sample(LinearSampler,sourceUV)):image;
     float blur=SpatialEffects.x;
     float sharp=SpatialEffects.y;
     [unroll] for(int k=0;k<4;k++) {
@@ -1473,10 +1474,10 @@ class Compositor {
         const LayerConstants& params) {
         if(_hdrProfile || !input || !_stackPs || params.operation.y<0)
             throw std::runtime_error("Invalid ordered SDR effect stage.");
-        int required=2;
+        int required=params.spatialEffects.x>0?3:2;
         for(int mask=0;mask<std::clamp(static_cast<int>(params.operation.z),0,4);mask++)
-            if(static_cast<int>(params.maskBank[mask].z)!=0)
-                throw std::runtime_error("Ordered GPU effect masks unsupported.");
+            if(static_cast<int>(params.maskBank[mask].z)>1)
+                throw std::runtime_error("Ordered GPU corner pin unsupported.");
         for(const auto& effect:params.effects) {
             if(effect.x==0) continue;
             if(effect.x<1 || effect.x>29 || !std::isfinite(effect.x) ||
@@ -1500,11 +1501,8 @@ class Compositor {
             }
             throw std::runtime_error("No free GPU effect scratch texture.");
         };
-        for(int slot=0;slot<4;slot++) {
-            const auto& effect=params.effects[slot];
-            if(effect.x==0 || (effect.x!=5 && std::abs(effect.y)<.000001f))continue;
-            const Float4 look=effect.x==27?params.polygon[slot*2]:Float4{};
-            const Float4 extra=effect.x==27?params.polygon[slot*2+1]:Float4{};
+        auto runEffect=[&](const Float4& effect,const Float4& look,const Float4& extra,int slot) {
+            if(effect.x==0 || (effect.x!=5 && std::abs(effect.y)<.000001f))return;
             int next=freeSlot(input,nullptr);
             if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25) {
                 DrawStackPass(input,nullptr,_effectScratch[next],effect,1,look,extra);
@@ -1516,6 +1514,25 @@ class Compositor {
                 DrawStackPass(input,_historyView,_effectScratch[next],effect,0,look,extra);
             } else DrawStackPass(input,nullptr,_effectScratch[next],effect,0,look,extra);
             input=_effectScratch[next].view.Get();
+        };
+        // Mirror production ordering: preset, base grade, then stack.
+        // Neutral values skip their passes; temporal admission rejects any
+        // non-neutral prepass because prior frames are decoded unfiltered.
+        if(params.spatialEffects.x>0)runEffect(Float4{8,params.spatialEffects.x,0,0},Float4{},Float4{},-1);
+        if(params.spatialEffects.y>0)runEffect(Float4{9,params.spatialEffects.y,0,0},Float4{},Float4{},-1);
+        if(params.spatialEffects.z>.5f)runEffect(Float4{1,1,0,0},Float4{},Float4{},-1);
+        if(params.spatialEffects.w>.5f)runEffect(Float4{2,1,0,0},Float4{},Float4{},-1);
+        if(std::abs(params.colour.y)>1e-6f || std::abs(params.colour.z-1)>1e-6f ||
+            std::abs(params.colour.w-1)>1e-6f || std::abs(params.colour2.x-1)>1e-6f ||
+            std::abs(params.advancedColour.x)>1e-6f || std::abs(params.advancedColour.y)>1e-6f ||
+            std::abs(params.advancedColour.z)>1e-6f)
+            runEffect(Float4{27,1,0,0},Float4{params.colour.y,params.colour.z,params.colour.w,params.colour2.x},
+                Float4{params.advancedColour.x,params.advancedColour.y,params.advancedColour.z,0},-1);
+        for(int slot=0;slot<4;slot++) {
+            const auto& effect=params.effects[slot];
+            const Float4 look=effect.x==27?params.polygon[slot*2]:Float4{};
+            const Float4 extra=effect.x==27?params.polygon[slot*2+1]:Float4{};
+            runEffect(effect,look,extra,slot);
         }
         return input;
     }
@@ -1553,11 +1570,12 @@ class Compositor {
         _context->PSSetSamplers(0,1,_sampler.GetAddressOf());
         ID3D11ShaderResourceView* resources[]={
             below.view.Get(),layerView,coverage,
-            count && !coverage?_maskGeometryView.Get():nullptr};
-        _context->PSSetShaderResources(0,4,resources);
+            count && !coverage?_maskGeometryView.Get():nullptr,
+            params.advancedColour.w>.5f && !source.adjustment?source.view.Get():nullptr};
+        _context->PSSetShaderResources(0,5,resources);
         _context->Draw(3,0);
-        ID3D11ShaderResourceView* nulls[]={nullptr,nullptr,nullptr,nullptr};
-        _context->PSSetShaderResources(0,4,nulls);
+        ID3D11ShaderResourceView* nulls[]={nullptr,nullptr,nullptr,nullptr,nullptr};
+        _context->PSSetShaderResources(0,5,nulls);
         ID3D11RenderTargetView* nullTarget=nullptr;
         _context->OMSetRenderTargets(1,&nullTarget,nullptr);
     }
@@ -2113,8 +2131,12 @@ public:
                             Float4{30,static_cast<float>(weight)/total,0,0},0,Float4{},Float4{});
                         fenceAttempted=true;
                         WaitFence(); fenceComplete=true;
-                        Check(source.mutex->ReleaseSync(0),"Release GPU temporal history source");
+                        const auto release=source.mutex->ReleaseSync(0);
                         source.acquired=false;
+                        if(release!=S_OK) {
+                            _poolHealthy=false;
+                            throw std::runtime_error("Release GPU temporal history source failed.");
+                        }
                         submitted=false; fenceAttempted=false; fenceComplete=false;
                         _historyView=_historyScratch[k%2].view.Get();
                     }
