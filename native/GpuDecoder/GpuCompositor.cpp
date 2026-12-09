@@ -75,9 +75,10 @@ struct alignas(16) LayerConstants {
     Float4 polygon[8];
     Float4 effects[4];
     Float4 maskBank[3640];
+    struct OrderedEffect { Float4 value,first,second,flags; } ordered[32];
 };
-static_assert(sizeof(LayerConstants) == 58592,
-    "Managed GpuLayerConstants / HLSL constant buffer must both be 58592 bytes");
+static_assert(sizeof(LayerConstants) == 60640,
+    "Managed GpuLayerConstants must match 60640-byte native wire layout");
 
 // All shaders are assembled from literals, never user-controlled filter text.
 // Source images and output textures are GPU-resident throughout this path.
@@ -173,7 +174,7 @@ float MaskCoverage(float2 uv) {
 }
 // Same normalized coverage equations as ClipMaskFilterBuilder.
 // Keep the old single-mask slots only for native diagnostic clients using
-// ABI 18; managed rendering always sends the bank count for active masks.
+// ABI 19; managed rendering always sends the bank count for active masks.
 float BankMaskCoverage(float2 uv,int index,int offset) {
     float4 header=MaskBank[offset+index];
     int kind=(int)header.x;
@@ -1546,24 +1547,21 @@ class Compositor {
         if(_hdrProfile || !input || params.operation.y<0)
             throw std::runtime_error("Invalid ordered SDR effect stage.");
         EnsureStackShader();
-        if(!std::isfinite(params.advancedColour.w) || params.advancedColour.w<1 ||
-            params.advancedColour.w>16 || params.advancedColour.w!=std::floor(params.advancedColour.w))
-            throw std::runtime_error("Invalid ordered GPU animation flags.");
-        const int animated=static_cast<int>(params.advancedColour.w)-1;
-        if(animated && params.operation.z!=0)throw std::runtime_error("Masked endpoint animation unsupported.");
-        int required=animated?4:(params.spatialEffects.x>0?3:2);
+        if(params.advancedColour.w!=1)throw std::runtime_error("Invalid ordered GPU flag.");
+        int required=params.spatialEffects.x>0?3:2;
         for(int mask=0;mask<std::clamp(static_cast<int>(params.operation.z),0,4);mask++)
             if(static_cast<int>(params.maskBank[mask].z)>1)
                 throw std::runtime_error("Ordered GPU corner pin unsupported.");
-        for(const auto& effect:params.effects) {
-            if(effect.x==0) continue;
+        for(const auto& entry:params.ordered) {
+            const auto& effect=entry.value;
+            if(effect.x==0)continue;
             if(effect.x<1 || effect.x>29 || !std::isfinite(effect.x) ||
                 effect.x!=std::floor(effect.x) || !std::isfinite(effect.y) ||
-                !std::isfinite(effect.z) || !std::isfinite(effect.w))
+                !std::isfinite(effect.z) || !std::isfinite(effect.w) ||
+                (entry.flags.x!=0 && entry.flags.x!=1))
                 throw std::runtime_error("Unsupported ordered GPU effect.");
-            if(effect.x==27 && params.operation.z!=0)
-                throw std::runtime_error("Masked native Colour Look unsupported.");
-            if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25) required=std::max(required,3);
+            if(entry.flags.x==1)required=4;
+            if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25)required=std::max(required,3);
         }
         const uint64_t bytes=uint64_t(_width)*_height*4*required;
         if(bytes>128ull*1024*1024)
@@ -1614,20 +1612,21 @@ class Compositor {
             std::abs(params.advancedColour.z)>1e-6f)
             runEffect(Float4{27,1,0,0},Float4{params.colour.y,params.colour.z,params.colour.w,params.colour2.x},
                 Float4{params.advancedColour.x,params.advancedColour.y,params.advancedColour.z,0},-1);
-        for(int slot=0;slot<4;slot++) {
-            const auto& effect=params.effects[slot];
-            const Float4 look=effect.x==27?params.polygon[slot*2]:Float4{};
-            const Float4 extra=effect.x==27?params.polygon[slot*2+1]:Float4{};
-            if(!(animated&(1<<slot))) {
+        for(int slot=0;slot<32;slot++) {
+            const auto& entry=params.ordered[slot];
+            const auto& effect=entry.value;
+            const Float4 look=effect.x==27?entry.first:Float4{};
+            const Float4 extra=effect.x==27?entry.second:Float4{};
+            if(entry.flags.x==0) {
                 runEffect(effect,look,extra,slot);
                 continue;
             }
-            if(effect.x==0 || effect.x==27 || effect.x>=28)
+            if(effect.x==0 || effect.x>=28)
                 throw std::runtime_error("Unsupported animated native opcode.");
-            const auto& first=params.polygon[slot*2];
-            const auto& second=params.polygon[slot*2+1];
-            const float lo[]={first.x,first.z,second.x};
-            const float hi[]={first.y,first.w,second.y};
+            const auto& first=entry.first;
+            const auto& second=entry.second;
+            const float lo[]={effect.x==27?entry.flags.y:first.x,effect.x==27?0:first.z,effect.x==27?0:second.x};
+            const float hi[]={effect.x==27?entry.flags.z:first.y,effect.x==27?0:first.w,effect.x==27?0:second.y};
             const float value[]={effect.y,effect.z,effect.w};
             float fraction[3]{};
             for(int axis=0;axis<3;axis++) {
@@ -1650,7 +1649,7 @@ class Compositor {
                 if(weight<=0)continue;
                 Float4 variant{effect.x,corner&1?hi[0]:lo[0],corner&2?hi[1]:lo[1],corner&4?hi[2]:lo[2]};
                 if(effect.x==20)variant.w=corner&4?second.w:second.z;
-                auto* rendered=renderEffect(original,variant,Float4{},Float4{},slot,accumulated);
+                auto* rendered=renderEffect(original,variant,look,extra,slot,accumulated);
                 if(!accumulated) accumulated=rendered;
                 else if(accumulated!=rendered) {
                     int target=freeSlot(original,accumulated,rendered);
@@ -2206,7 +2205,7 @@ public:
                 double pts{};
                 int bits{};
                 if(!_sources[i]->decoder) OpenDecoder(*_sources[i]);
-                auto& temporal=layers[i].effects[0];
+                const auto& temporal=layers[i].ordered[0].value;
                 if((temporal.x==28 || temporal.x==29) && temporal.y>0.000001f) {
                     auto& source=*_sources[i];
                     if(_historyView || _hdrProfile || layers[i].additional.w!=1 ||
@@ -2466,7 +2465,7 @@ __declspec(dllexport) int __cdecl cv_composite_hdr_present(void* handle,int slot
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 12 adds explicit ring successor indices to mask vertices.
     // ABI 15 adds ordered raster effect opcodes and the AdvancedColour.w flag.
-    return 18;
+    return 19;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result) noexcept {
     if(!result) return -1;

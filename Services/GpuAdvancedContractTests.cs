@@ -59,7 +59,7 @@ internal static class GpuAdvancedContractTests
     {
         _cases = 0;
         Require(Marshal.SizeOf<GpuLayerConstants>() == GpuLayerConstants.AbiBytes,
-            "Managed native/HLSL shader uniform ABI must be 58592 bytes.");
+            "Managed native/HLSL shader uniform ABI must be 60640 bytes.");
 
         // Same compact ABI layout as the native compute shader. Validate
         // each plane, reject incomplete or invalid samples, and check RGB
@@ -177,7 +177,7 @@ internal static class GpuAdvancedContractTests
                 } }), Array.Empty<MediaAsset>());
             }
             catch (NotSupportedException) { spatialRejected = true; }
-            Require(spatialRejected, "Nonlinear animated spatial endpoints need software parity.");
+            Require(!spatialRejected, "Ordered animated spatial endpoints can coexist with mask geometry.");
         }
         var ordered = analytic with { Effects = analytic.Effects with {
             Masks = Array.Empty<ClipMask>(),
@@ -223,7 +223,7 @@ internal static class GpuAdvancedContractTests
             if (extraKinds[i] == StackEffectKind.AnimatedFilmGrain)
                 Require(candidateFrame.Effect0.W == 48, "Animated grain clock must use clip-local time.");
             if (extraKinds[i] == StackEffectKind.ColourLook)
-                Require(Math.Abs(candidateFrame.Polygon0.X-.25f)<1e-5, "Colour Look grade packing.");
+                Require(Math.Abs(candidateFrame.OrderedStack[0].First.X-.25f)<1e-5, "Colour Look grade packing.");
         }
         var secondary=StackEffectRules.Create(StackEffectKind.Vignette) with {
             Parameter1Keys=new[]{new StackAmountKeyframe(0,.2),new StackAmountKeyframe(4,.8)},
@@ -235,8 +235,8 @@ internal static class GpuAdvancedContractTests
         var secondaryPlan=GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with {
             EffectStack=new[]{secondary} }}),Array.Empty<MediaAsset>());
         var secondaryFrame=secondaryPlan.Evaluate(2).Layers[0];
-        Require(secondaryFrame.AdvancedColour.W==2 && Math.Abs(secondaryFrame.Effect0.Z-.5f)<1e-6 &&
-            Math.Abs(secondaryFrame.Polygon0.Z-.2f)<1e-6 && Math.Abs(secondaryFrame.Polygon1.Y-.7f)<1e-6,
+        Require(secondaryFrame.AdvancedColour.W==1 && secondaryFrame.OrderedStack[0].Flags.X==1 && Math.Abs(secondaryFrame.Effect0.Z-.5f)<1e-6 &&
+            Math.Abs(secondaryFrame.OrderedStack[0].First.Z-.2f)<1e-6 && Math.Abs(secondaryFrame.OrderedStack[0].Second.Y-.7f)<1e-6,
             "GPU secondary endpoint ranges and animation flags.");
         var cropped=StackEffectAutomation.Rebase(secondary,1,2);
         Require(cropped.Parameter1Endpoints is { Low:.2,High:.8 } && cropped.Parameter2Endpoints is { Low:.3,High:.7 } &&
@@ -246,15 +246,23 @@ internal static class GpuAdvancedContractTests
         Require(Math.Abs(StackEffectAutomation.Evaluate(held,2.9,1)-.2)<1e-6 &&
             Math.Abs(StackEffectAutomation.Evaluate(held,3,1)-.8)<1e-6,"Trimmed hold key must not become a ramp.");
         var croppedPlan=GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with { EffectStack=new[]{cropped} }}),Array.Empty<MediaAsset>());
-        Require(Math.Abs(croppedPlan.Evaluate(1).Layers[0].Polygon0.Z-.2f)<1e-6,"GPU retains cropped endpoint basis.");
+        Require(Math.Abs(croppedPlan.Evaluate(1).Layers[0].OrderedStack[0].First.Z-.2f)<1e-6,"GPU retains cropped endpoint basis.");
         var exposure=StackEffectRules.Create(StackEffectKind.Exposure) with {
             AmountKeys=new[]{new StackAmountKeyframe(0,-2),new StackAmountKeyframe(4,2)} };
         var exposurePlan=GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with {
             EffectStack=new[]{exposure} }}),Array.Empty<MediaAsset>());
         var exposureFrame=exposurePlan.Evaluate(2).Layers[0];
-        Require(exposureFrame.AdvancedColour.W==2 && exposureFrame.Effect0.Y==0 &&
-            exposureFrame.Polygon0.X==-2 && exposureFrame.Polygon0.Y==2,
+        Require(exposureFrame.AdvancedColour.W==1 && exposureFrame.OrderedStack[0].Flags.X==1 && exposureFrame.Effect0.Y==0 &&
+            exposureFrame.OrderedStack[0].First.X==-2 && exposureFrame.OrderedStack[0].First.Y==2,
             "Nonlinear exposure animation must blend endpoint appearances, not evaluate zero stops at its midpoint.");
+        var longStack=Enumerable.Range(0,StackEffectRules.MaxPerClip).Select(i=>
+            StackEffectRules.Create(StackEffectKind.Vignette) with { Id="long"+i }).ToArray();
+        longStack[^1]=secondary;
+        var longPlan=GpuCompositePlan.Build(Sequence(ordered with { Effects=ordered.Effects with {
+            EffectStack=longStack, Masks=analytic.Effects.Masks }}),Array.Empty<MediaAsset>());
+        var longFrame=longPlan.Evaluate(2).Layers[0];
+        Require(longFrame.OrderedStack[31].Value.X==10 && longFrame.OrderedStack[31].Flags.X==1 &&
+            longFrame.Operation.Z>0,"Full 32-entry stack and independent animated mask constants.");
         var secondaryGraph=StackEffectFilterBuilder.Video(new[]{secondary});
         Require(secondaryGraph.Contains("blend=all_expr") && secondaryGraph.Contains("pa0_0"),
             "Secondary keyframes must build endpoint appearance branches.");

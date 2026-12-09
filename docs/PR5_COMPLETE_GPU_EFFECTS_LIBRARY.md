@@ -17,3 +17,6 @@ Run PlaybackEffectsChecks for managed ABI, effect opcodes, deterministic clock, 
 - Trim/crop retains original appearance endpoints and hold/easing semantics; native delivery parity samples effect key boundaries, interval midpoints and temporal warm-up.
 - Legacy blur uses actual raster pixels and filters alpha; masked adjustment overlays respect filtered alpha. Optional stack shader compilation is isolated from ordinary GPU timelines. Projected memory budget and decoded depth are checked before the new path runs.
 - Nonlinear basic grade animation (exposure, gamma, contrast, saturation and vibrance) uses bounded endpoint blending instead of incorrect direct parameter interpolation. Secondary-key edits have explicit graph-invalidation regression coverage.
+
+## P2 stack and combinations
+ABI 19 appends 32 independent effect descriptors to the wire layout (60,640 bytes); the existing shader header and mask bank offsets do not change. Full model capacity is supported in ordered SDR mode, including masked endpoint animation and masked/basic animated Colour Look. Shader header slots no longer double as effect metadata. Remaining unsupported combinations still fail closed.

@@ -29,8 +29,9 @@ struct alignas(16) LayerConstants {
     Float4 advancedColour, spatialEffects, additional, operation;
     Float4 polygon[8], effects[4];
     Float4 maskBank[3640];
+    struct OrderedEffect { Float4 value,first,second,flags; } ordered[32];
 };
-static_assert(sizeof(LayerConstants)==58592, "HLSL parameter layout must be stable");
+static_assert(sizeof(LayerConstants)==60640, "HLSL parameter layout must be stable");
 struct FrameMetrics {
     double gpuMs, decodeMs;
     uint64_t usageBytes, budgetBytes;
@@ -226,7 +227,7 @@ int wmain(int argc, wchar_t** argv) {
         std::fputs("Usage: CrypticVideo.GpuCompositeSmoke.exe sourceA.mp4 [optional-title.png-or-video.mp4]\n",stderr);
         return 2;
     }
-    if(cv_composite_abi()!=18) {
+    if(cv_composite_abi()!=19) {
         std::fputs("Phase 7 fidelity capture compositor ABI mismatch.\n",stderr);
         return 3;
     }
@@ -441,8 +442,8 @@ int wmain(int argc, wchar_t** argv) {
                         // after pause trim, then restore the neutral path.
                         LayerConstants ordered=neutral;
                         ordered.advancedColour.w=1;
-                        ordered.effects[0]={10,.8f,.5f,.5f};
-                        ordered.effects[1]={17,.9f,8,0};
+                        ordered.ordered[0].value={10,.8f,.5f,.5f};
+                        ordered.ordered[1].value={17,.9f,8,0};
                         std::vector<unsigned char> forward(bgra.size()), reverse(bgra.size()), again(bgra.size());
                         const auto capture=[&](const LayerConstants& params,std::vector<unsigned char>& pixels) {
                             int active=0;
@@ -451,7 +452,7 @@ int wmain(int argc, wchar_t** argv) {
                                     static_cast<int>(pixels.size()))==0;
                         };
                         bool pass=capture(ordered,forward);
-                        std::swap(ordered.effects[0],ordered.effects[1]);
+                        std::swap(ordered.ordered[0],ordered.ordered[1]);
                         pass=pass && capture(ordered,reverse) && forward!=reverse;
                         uint64_t evictions=0;
                         pass=pass && cv_composite_trim_paused(known,&evictions)==0 &&
@@ -481,16 +482,16 @@ int wmain(int argc, wchar_t** argv) {
                         for(auto fx:cases) {
                             LayerConstants p=neutral;
                             p.advancedColour.w=1;
-                            p.effects[0]=fx;
-                            if(fx.x==27) p.polygon[0]={-.5f,1,1,1};
+                            p.ordered[0].value=fx;
+                            if(fx.x==27) p.ordered[0].first={-.5f,1,1,1};
                             pass=pass && capture(p,filtered) && capture(p,repeat) && filtered==repeat;
                             // Median and adaptive sharpen may be neutral on
                             // uniform quadrants, so don't assert changed pixels there.
                             if(fx.x!=22 && fx.x!=26) pass=pass && filtered!=clean;
                             if(fx.x==20) {
-                                p.effects[0].w+=1;
+                                p.ordered[0].value.w+=1;
                                 pass=pass && capture(p,repeat) && filtered!=repeat;
-                                p.effects[0].w-=1;
+                                p.ordered[0].value.w-=1;
                                 pass=pass && capture(p,repeat) && filtered==repeat;
                             }
                         }
@@ -501,13 +502,11 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     if(result==0) {
                         LayerConstants p=neutral;
-                        p.advancedColour.w=2; // ordered + animated slot 0
-                        p.effects[0]={10,.7f,.5f,.5f};
-                        p.polygon[0]={.7f,.7f,.2f,.8f};
-                        p.polygon[1]={.5f,.5f,0,0};
+                        p.advancedColour.w=1;
+                        p.ordered[0]={{10,.7f,.5f,.5f},{.7f,.7f,.2f,.8f},{.5f,.5f,0,0},{1,0,0,0}};
                         std::vector<unsigned char> lo(bgra.size()),hi(bgra.size()),mid(bgra.size());
                         const auto capture=[&](float centre,std::vector<unsigned char>& pixels) {
-                            p.effects[0].z=centre;
+                            p.ordered[0].value.z=centre;
                             int active=0;
                             return cv_composite_render(known,sourceTime,&p,0,&active)==0 &&
                                 active==1 && cv_composite_capture(known,0,pixels.data(),
