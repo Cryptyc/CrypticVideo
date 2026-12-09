@@ -467,6 +467,23 @@ float4 PSHdr(VSOut i):SV_TARGET {
     }
     return float4(Additional.z>.5?LinearPq(result):result,1);
 }
+// Viewer-only shoulder on absolute linear Rec.2020 light. Preserve RGB
+// ratios; scope and export textures remain untouched. Use the reported
+// display peak only when the driver supplies a credible value.
+float4 PSHdrDisplay(VSOut i):SV_TARGET {
+    float3 rgb=PqLinear(BaseImage.Load(int3(int2(i.position.xy),0)).rgb);
+    float peak=max(rgb.r,max(rgb.g,rgb.b));
+    float target=Additional.x, source=Additional.y;
+    if(target<source || peak>target) {
+        float knee=target*.70;
+        if(peak>knee) {
+            float span=max(target-knee,.00001);
+            float mapped=knee+span*(1-exp(-(peak-knee)/span));
+            rgb*=mapped/max(peak,.000001);
+        }
+    }
+    return float4(LinearPq(rgb),1);
+}
 float4 PSMain(VSOut i) : SV_TARGET {
     float2 uv=i.uv;
     float4 base=BaseImage.Sample(LinearSampler,uv);
@@ -804,6 +821,8 @@ class Compositor {
     int _hdrProfile{};
     ComPtr<IDXGISwapChain4> _hdrSwap;
     HWND _hdrWindow{};
+    ComPtr<ID3D11PixelShader> _hdrDisplayPs;
+    float _hdrDisplayPeak=1.0f,_hdrSourcePeak=1.0f;
     ComPtr<ID3D11Buffer> _maskGeometry;
     ComPtr<ID3D11ShaderResourceView> _maskGeometryView;
     std::array<MaskCacheEntry,4> _maskCache;
@@ -823,7 +842,8 @@ class Compositor {
     std::vector<std::unique_ptr<Source>> _sources;
     std::array<RenderTexture, 2> _pingpong;
     GpuScopes _scopes;
-    bool _scopeRequested{};
+    RenderTexture _scopeSnapshot;
+    bool _scopeRequested{},_scopeSnapshotReady{};
     DXGI_FORMAT _scratchFormat=DXGI_FORMAT_B8G8R8A8_UNORM;
     std::array<unsigned,2> _scratchIdle{};
     std::chrono::steady_clock::time_point _lastCapture{};
@@ -1344,6 +1364,11 @@ public:
         Check(_device->CreatePixelShader(selectedBytecode->GetBufferPointer(),
             selectedBytecode->GetBufferSize(),nullptr,&_ps),
             "Cannot create HLSL composite shader");
+        if(_hdrProfile) {
+            auto displayBytecode=compile("PSHdrDisplay","ps_4_0");
+            Check(_device->CreatePixelShader(displayBytecode->GetBufferPointer(),
+                displayBytecode->GetBufferSize(),nullptr,&_hdrDisplayPs),"Create HDR display shader");
+        }
         D3D11_BUFFER_DESC cb{};
         cb.ByteWidth=kHeaderBytes;
         cb.Usage=D3D11_USAGE_DEFAULT;
@@ -1445,6 +1470,7 @@ public:
             "Create native HDR10 swapchain");
         Check(chain.As(&_hdrSwap),"HDR swapchain 4 unavailable");
         _hdrWindow=window;
+        _hdrSourcePeak=peak/10000.0f;
         ValidateHdrOutput();
         UINT support{};
         Check(_hdrSwap->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,&support),"Check HDR10 presentation");
@@ -1457,7 +1483,7 @@ public:
         metadata.GreenPrimary[0]=8500; metadata.GreenPrimary[1]=39850;
         metadata.BluePrimary[0]=6550; metadata.BluePrimary[1]=2300;
         metadata.WhitePoint[0]=15635; metadata.WhitePoint[1]=16450;
-        metadata.MaxMasteringLuminance=static_cast<UINT>(peak)*10000;
+        metadata.MaxMasteringLuminance=static_cast<UINT>(peak); // DXGI uses whole nits
         metadata.MaxContentLightLevel=static_cast<UINT16>(cll);
         metadata.MaxFrameAverageLightLevel=static_cast<UINT16>(fall);
         Check(_hdrSwap->SetHDRMetaData(DXGI_HDR_METADATA_TYPE_HDR10,sizeof(metadata),&metadata),"Set HDR10 metadata");
@@ -1472,8 +1498,10 @@ public:
         Check(modern->GetDesc1(&desc),"Read HDR output state");
         if(desc.ColorSpace!=DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 || desc.BitsPerColor<10)
             throw std::runtime_error("Enable Windows HDR on a 10-bit HDR display.");
+        _hdrDisplayPeak=std::isfinite(desc.MaxLuminance) && desc.MaxLuminance>=100 && desc.MaxLuminance<=10000
+            ? desc.MaxLuminance/10000.0f : 1.0f;
     }
-    void PresentHdr(int slot) {
+    bool PresentHdr(int slot) {
         if(slot<0 || slot>=kPoolSize) throw std::runtime_error("Invalid HDR slot.");
         ValidateHdrOutput();
         auto& dest=_outputs[slot];
@@ -1481,12 +1509,36 @@ public:
             throw std::runtime_error("HDR output unavailable.");
         ComPtr<ID3D11Texture2D> buffer;
         Check(_hdrSwap->GetBuffer(0,IID_PPV_ARGS(&buffer)),"HDR swapchain back buffer");
-        _context->CopyResource(buffer.Get(),dest.texture.Get());
+        ComPtr<ID3D11RenderTargetView> target;
+        Check(_device->CreateRenderTargetView(buffer.Get(),nullptr,&target),"HDR swapchain target");
+        D3D11_VIEWPORT viewport{};
+        viewport.Width=static_cast<float>(_width); viewport.Height=static_cast<float>(_height); viewport.MaxDepth=1;
+        _context->RSSetViewports(1,&viewport);
+        _context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        _context->VSSetShader(_vs.Get(),nullptr,0);
+        _context->PSSetShader(_hdrDisplayPs.Get(),nullptr,0);
+        std::array<Float4,22> header{};
+        header[8].x=_hdrDisplayPeak; header[8].y=_hdrSourcePeak;
+        _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
+        _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
+        _context->PSSetShaderResources(0,1,dest.view.GetAddressOf());
+        _context->OMSetRenderTargets(1,target.GetAddressOf(),nullptr);
+        _context->Draw(3,0);
+        ID3D11ShaderResourceView* noSource=nullptr;
+        ID3D11RenderTargetView* noTarget=nullptr;
+        _context->PSSetShaderResources(0,1,&noSource);
+        _context->OMSetRenderTargets(1,&noTarget,nullptr);
         WaitFence();
         Check(dest.mutex->ReleaseSync(0),"Recycle HDR output");
         // No wait for vertical blank on the editor worker. Drop busy presents.
         auto hr=_hdrSwap->Present(0,DXGI_PRESENT_DO_NOT_WAIT);
-        if(hr!=DXGI_ERROR_WAS_STILL_DRAWING) Check(hr,"Present HDR10");
+        if(hr==DXGI_ERROR_WAS_STILL_DRAWING || hr==DXGI_STATUS_OCCLUDED) {
+            _scopeSnapshotReady=false;
+            return false;
+        }
+        Check(hr,"Present HDR10");
+        SubmitScopeSnapshot();
+        return true;
     }
     void StartExport(const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps,int cll=0,int fall=0) {
         if(!_poolHealthy || _exportEncoder)
@@ -1601,6 +1653,7 @@ public:
         const auto before=_textureEvictions;
         DropStaging();
         _scopes.Reset();
+        _scopeSnapshot=RenderTexture{}; _scopeSnapshotReady=false;
         for(auto& entry:_maskCache) DropMask(entry);
         _maskRasterUnavailable=false;
         for(size_t i=0;i<_pingpong.size();++i) DropScratch(i);
@@ -1636,12 +1689,20 @@ public:
 
     // Returns 0 if frame was written, 1 if hardware source/pool is busy.
     void RequestScopes(bool enabled) noexcept { _scopeRequested=enabled; }
+    void SubmitScopeSnapshot() noexcept {
+        if(!_scopeSnapshotReady) return;
+        _scopeSnapshotReady=false;
+        _scopes.Submit(_device.Get(),_context.Get(),_scopeSnapshot.view.Get(),
+            _width,_height,_hdrProfile!=0);
+        // Submit without waiting. Scope queries and the UI poll own readback.
+        _context->Flush();
+    }
     bool ReadScopes(UINT* bins,int capacity) noexcept { return _scopes.Read(_context.Get(),bins,capacity); }
     int Render(const double* times,const LayerConstants* layers,
         int slot,int* convertedCount) {
         const bool scopeRequested=_scopeRequested;
         _scopeRequested=false;
-        _scopes.Invalidate();
+        if(scopeRequested) { _scopes.Invalidate(); _scopeSnapshotReady=false; }
         _metrics=FrameMetrics{};
         _inputWaitMs=-1;
         if(!_poolHealthy) throw std::runtime_error("GPU compositor is no longer reusable.");
@@ -1777,8 +1838,18 @@ public:
                     }
                 }
             }
-            if(scopeRequested && !MemoryPressured())
-                _scopes.Submit(_device.Get(),_context.Get(),dest.view.Get(),_width,_height,_hdrProfile!=0);
+            if(scopeRequested && !MemoryPressured()) {
+                // Copy on GPU while holding the output key. Only this copy
+                // (not histogram atomics, queries or readback) is fenced
+                // with composition. At most one private 4-byte/pixel image.
+                try {
+                    if(!_scopeSnapshot.texture)
+                        InitTarget(_scopeSnapshot,false,_hdrProfile?
+                            DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM);
+                    _context->CopyResource(_scopeSnapshot.texture.Get(),dest.texture.Get());
+                    _scopeSnapshotReady=true;
+                } catch(...) { _scopeSnapshot=RenderTexture{}; _scopeSnapshotReady=false; }
+            }
             EndTiming();
             timing=false;
             fenceAttempted=true;
@@ -1793,6 +1864,9 @@ public:
             Check(dest.mutex->ReleaseSync(1),
                 "Cannot release composed output to Avalonia");
             outputOwned=false;
+            if(MemoryPressured()) { _scopeSnapshotReady=false; _scopeSnapshot=RenderTexture{}; _scopes.Reset(); }
+            else if(!_hdrProfile) SubmitScopeSnapshot();
+            // HDR monitor dispatches only after its own presentation fence.
             if(convertedCount)*convertedCount=count;
             return 0;
         }
@@ -1884,7 +1958,7 @@ __declspec(dllexport) int __cdecl cv_composite_hdr_validate(void* handle) noexce
 __declspec(dllexport) int __cdecl cv_composite_hdr_present(void* handle,int slot) noexcept {
     if(!handle) return -1;
     auto* c=reinterpret_cast<Compositor*>(handle);
-    try {c->PresentHdr(slot);return 0;}
+    try {return c->PresentHdr(slot)?0:1;}
     catch(const std::exception& e){c->InvalidatePool();c->SetError(e);return -1;}
     catch(...){c->InvalidatePool();return -1;}
 }

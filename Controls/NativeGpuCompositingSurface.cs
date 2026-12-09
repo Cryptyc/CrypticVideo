@@ -43,6 +43,9 @@ internal sealed class NativeGpuCompositingSurface : Control
     private long _lastScopeRequestAt;
     private long _lastScopePlanEpoch = -1;
     private long _lastScopeStillEpoch = -1;
+    private sealed record ScopeTicket(int Generation,long Plan,long Still,long Monitor,long Started);
+    private ScopeTicket? _scopeTicket;
+    private readonly DispatcherTimer _scopePoll = new() { Interval = TimeSpan.FromMilliseconds(30) };
     private long _monitorEpoch;
     private long _lastSubmittedMonitorEpoch = -1;
     /// <summary>Viewer-only D3D11 shader monitoring, NEVER stored in the
@@ -178,6 +181,14 @@ internal sealed class NativeGpuCompositingSurface : Control
     {
         IsVisible = false;
         IsHitTestVisible = false;
+        _scopePoll.Tick += (_, _) =>
+        {
+            if (_scopeTicket is not { } ticket || !ScopeTicketCurrent(ticket))
+            { _scopeTicket=null; _scopePoll.Stop(); return; }
+            if (!_pausedQuality || _rendering || _compositor is not { } renderer) return;
+            _rendering=true;
+            _worker=PollScopeAsync(renderer,ticket);
+        };
         _idleTrim.Tick += (_, _) =>
         {
             if (!_ready || !_pausedQuality || _rendering || _trimmedSinceFrame ||
@@ -580,6 +591,24 @@ internal sealed class NativeGpuCompositingSurface : Control
         _stillRetry.Stop();
     }
 
+    private bool ScopeTicketCurrent(ScopeTicket ticket) => _ready &&
+        ticket.Generation==_generation && ticket.Plan==_planEpoch &&
+        ticket.Still==_stillRequestEpoch && ticket.Monitor==_monitorEpoch &&
+        ScopesRequested?.Invoke()==true && _signalMode==ViewerSignalMode.Clean &&
+        Stopwatch.GetElapsedTime(ticket.Started)<TimeSpan.FromMilliseconds(500);
+
+    private async Task PollScopeAsync(NativeGpuCompositor renderer,ScopeTicket ticket)
+    {
+        try
+        {
+            var sample=await Task.Run(renderer.ReadScopes);
+            if (ScopeTicketCurrent(ticket) && sample is not null)
+            { _scopeTicket=null; _scopePoll.Stop(); ScopesReady?.Invoke(sample); }
+        }
+        catch (Exception ex) { DiagnosticsLog.LogIgnored("GPU scope poll",ex); _scopeTicket=null; }
+        finally { if(ticket.Generation==_generation) _rendering=false; }
+    }
+
     private async Task RenderAndPresentAsync(NativeGpuCompositor renderer,
         int generation, long planEpoch, double timelineTime, int slot,
         double[] times, GpuLayerConstants[] parameters,
@@ -605,18 +634,24 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _lastScopeStillEpoch = stillEpoch;
                 _lastScopePlanEpoch = planEpoch;
             }
+            var previousTicket=_scopeTicket;
+            var pollPrevious=previousTicket is not null && ScopeTicketCurrent(previousTicket);
             var result = await Task.Run(() =>
             {
+                var previousSample=pollPrevious?renderer.ReadScopes():null;
                 renderer.RequestScopes(requestScopes);
                 var status = renderer.Render(times, parameters, slot,
                     out var activeLayers);
                 var scopes = requestScopes && status == NativeGpuCompositor.FrameStatus.Presented
                     ? renderer.ReadScopes() : null;
                 return (status, activeLayers, metrics: renderer.ReadMetrics(),
-                    inputWait: renderer.ReadInputWaitMs(), scopes);
+                    inputWait: renderer.ReadInputWaitMs(), scopes,previousSample);
             });
             if (generation != _generation || !_ready) return;
             var currentPlan = planEpoch == _planEpoch;
+            if (previousTicket is not null && ScopeTicketCurrent(previousTicket) && result.previousSample is { } oldSample)
+            { _scopeTicket=null; ScopesReady?.Invoke(oldSample); }
+            if(requestScopes) _scopeTicket=null;
             // Compatible live effects can swap while the previous frame
             // is in flight. An old-plan completion may still be displayed,
             // but it must NOT train the new shader graph's cost estimator.
@@ -750,8 +785,15 @@ internal sealed class NativeGpuCompositingSurface : Control
             FrameSubmitted?.Invoke(timelineTime, result.activeLayers,
                 ++_frames, currentPlan);
             if (currentPlan && scopeMonitorEpoch == _monitorEpoch &&
-                ScopesRequested?.Invoke() == true && result.scopes is { } sample)
-                ScopesReady?.Invoke(sample);
+                ScopesRequested?.Invoke() == true && requestScopes)
+            {
+                if(result.scopes is { } sample) ScopesReady?.Invoke(sample);
+                else
+                {
+                    _scopeTicket=new ScopeTicket(generation,planEpoch,stillEpoch,scopeMonitorEpoch,Stopwatch.GetTimestamp());
+                    _scopePoll.Start();
+                }
+            }
         }
         catch (Exception ex)
         {
@@ -812,6 +854,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         ++_generation;
         ++_planEpoch;
         _idleTrim.Stop();
+        _scopePoll.Stop(); _scopeTicket=null;
         _ready = false;
         _lastMemorySampleAt = 0;
         _gpuWorkload.ResetMemory();

@@ -49,6 +49,8 @@ internal sealed class NativeHdrMonitorWindow : Window
     private Task _work = Task.CompletedTask;
     private bool _stopping, _closeAllowed;
     private double _last = double.NaN;
+    private double _lastScopeTime=double.NaN;
+    private bool _waitingScope;
 
     internal NativeHdrMonitorWindow(GpuCompositePlan plan, ColourManagementSettings colour,
         Func<double?> time)
@@ -108,7 +110,11 @@ internal sealed class NativeHdrMonitorWindow : Window
         try
         {
             var renderer = _renderer;
-            if (renderer is not null) await Task.Run(renderer.ValidateHdrDisplay);
+            if (renderer is not null)
+            {
+                var sample=await Task.Run(() => { renderer.ValidateHdrDisplay(); return _waitingScope?renderer.ReadScopes():null; });
+                if (!_stopping && sample is not null) { _scopes.Update(sample); _waitingScope=false; _lastScopeTime=_last; UpdateStatus(); }
+            }
         }
         catch (Exception ex) { Fail(ex); }
     }
@@ -136,27 +142,39 @@ internal sealed class NativeHdrMonitorWindow : Window
                 if (_stopping) return;
             }
             var (times, layers) = _plan.Evaluate(time);
+            var pendingTime=_last;
+            var pollPrevious=_waitingScope;
             var result = await Task.Run(() =>
             {
+                var prior=pollPrevious?renderer.ReadScopes():null;
                 renderer.RequestScopes(true);
                 if (renderer.Render(times, layers, 0, out _) == NativeGpuCompositor.FrameStatus.Busy)
-                    return (Presented: false, Sample: (ColorScopeSample?)null);
-                var sample = renderer.ReadScopes();
-                renderer.PresentHdr(0);
-                return (Presented: true, Sample: sample);
+                    return (Presented: false, Sample: (ColorScopeSample?)null, Prior:prior);
+                if(!renderer.PresentHdr(0)) return (Presented:false,Sample:(ColorScopeSample?)null,Prior:prior);
+                return (Presented: true, Sample: renderer.ReadScopes(),Prior:prior);
             });
             if (_stopping) return;
+            _waitingScope=false;
             if (result.Presented)
             {
                 _last = time;
-                if (result.Sample is { } sample) _scopes.Update(sample);
-                else _scopes.Reset();
-                _status.Text = $"HDR10 PQ · 1920×1080 · {time:0.000}s · " +
-                    "Rec.2020 luminance, PQ-spaced nits · sampled confidence monitor (up to 10 Hz)";
+                if (result.Sample is { } sample) { _scopes.Update(sample); _lastScopeTime=time; }
+                else
+                {
+                    _waitingScope=true;
+                    if (result.Prior is { } prior && Math.Abs(time-pendingTime)<=.25)
+                    { _scopes.Update(prior); _lastScopeTime=pendingTime; }
+                    else { _scopes.Reset(); _lastScopeTime=double.NaN; }
+                }
+                UpdateStatus();
             }
         }
         catch (Exception ex) { Fail(ex); }
     }
+
+    private void UpdateStatus() => _status.Text = $"HDR10 PQ · 1920×1080 · {_last:0.000}s · display-adaptive highlights · " +
+        (double.IsFinite(_lastScopeTime)?$"Pre-display scopes {_lastScopeTime:0.000}s · ":"Waiting for pre-display scopes · ") +
+        "Rec.2020 luminance, PQ-spaced nits · confidence monitor (up to 10 Hz)";
 
     private void Fail(Exception ex)
     {

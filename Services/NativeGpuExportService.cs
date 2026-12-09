@@ -409,7 +409,7 @@ internal static class NativeGpuExportService
             Value(v, "color_range") != "tv" || Value(v, "color_space") != VideoColourManagement.MatrixTag(settings.OutputColour) ||
             Value(v, "color_transfer") != VideoColourManagement.TransferTag(settings.OutputColour) ||
             Value(v, "color_primaries") != VideoColourManagement.PrimariesTag(settings.OutputColour))
-            throw new InvalidOperationException("Native delivery failed frame/timebase/Rec.709 validation.");
+            throw new InvalidOperationException("Native delivery failed frame/timebase/colour validation.");
         if (hasAudio && (Value(audios[0], "codec_name") != "aac" ||
             Integer(audios[0], "sample_rate") != 48000 || Integer(audios[0], "channels") != 2 ||
             !double.IsFinite(Real(audios[0], "start_time")) ||
