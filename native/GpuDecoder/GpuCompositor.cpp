@@ -172,7 +172,7 @@ float MaskCoverage(float2 uv) {
 }
 // Same normalized coverage equations as ClipMaskFilterBuilder.
 // Keep the old single-mask slots only for native diagnostic clients using
-// ABI 15; managed rendering always sends the bank count for active masks.
+// ABI 16; managed rendering always sends the bank count for active masks.
 float BankMaskCoverage(float2 uv,int index,int offset) {
     float4 header=MaskBank[offset+index];
     int kind=(int)header.x;
@@ -428,17 +428,22 @@ float4 PSStack(VSOut i):SV_TARGET {
     int kind=(int)effect.x;
     float amount=effect.y;
     float4 original=LayerImage.Sample(LinearSampler,uv);
-    if(kind==17 || kind==18) {
-        float sigma=clamp(effect.z,1.0,32.0);
+    if(kind==8 || kind==17 || kind==18 || kind==25) {
+        float sigma=kind==25?10.0:(kind==8?max(.001,amount):clamp(effect.z,1.0,32.0));
         if(Operation.w<1.5)
             return float4(DiffusionSample(uv,float2(referenceTexel.x,0),sigma),original.a);
         float4 input=BaseImage.Sample(LinearSampler,uv);
         float3 blurred=DiffusionSample(uv,float2(0,referenceTexel.y),sigma);
+        if(kind==8)return float4(blurred,input.a);
+        if(kind==25) {
+            float weight=amount*saturate((abs(uv.y-.5*texel.y-effect.z)-effect.w*.5)/max(.05,.5-effect.w*.5));
+            return float4(lerp(input.rgb,blurred,weight),input.a);
+        }
         float3 screen=1-(1-input.rgb)*(1-blurred);
         float3 strength=kind==18?float3(amount,0,0):float3(amount,amount,amount);
         return float4(saturate(lerp(input.rgb,screen,strength)),input.a);
     }
-    if(abs(amount)<.000001)return original;
+    if(abs(amount)<.000001 && kind!=5)return original;
     if(kind>=12 && kind<=15)
         return ExpandedSpatialSample(uv,texel,false,effect);
     float2 d=uv-.5*texel-effect.zw;
@@ -459,6 +464,94 @@ float4 PSStack(VSOut i):SV_TARGET {
         float combined=original.a+amount*soft*(1-original.a);
         original.rgb*=original.a/max(1.0/255.0,combined);
         original.a=combined;
+    }
+    if(kind>=1 && kind<=7) {
+        float y=dot(original.rgb,float3(.2126,.7152,.0722));
+        if(kind==1)original.rgb=lerp(original.rgb,y.xxx,saturate(amount));
+        if(kind==2)original.rgb=lerp(original.rgb,Sepia(original.rgb),saturate(amount));
+        if(kind==3)original.rgb*=exp2(amount);
+        if(kind==4)original.rgb=(original.rgb-.5)*amount+.5;
+        if(kind==5)original.rgb=lerp(y.xxx,original.rgb,amount);
+        if(kind==6)original.rgb=pow(saturate(original.rgb),1/max(.01,amount));
+        if(kind==7)original.rgb=lerp(y.xxx,original.rgb,1+amount*.4);
+    }
+    if(kind==19 || kind==20) {
+        // Integer hash avoids large-angle sine precision and is stable
+        // across random-access seeks. Not the software sine hash.
+        float cell=max(1.0,effect.z/960.0*MaskControl.z);
+        uint2 xy=(uint2)floor((i.position.xy-.5)/cell);
+        uint h=xy.x*374761393u+xy.y*668265263u+(uint)max(0,effect.w)*2246822519u;
+        h=(h^(h>>13))*1274126177u;
+        h^=h>>16;
+        float noise=2.0*(float)(h&65535u)/65535.0-1.0;
+        original.rgb+=amount*.01*noise;
+    }
+    if(kind==21) {
+        float2 offset=uv-.5;
+        float2 pixel=offset*MaskControl.zw;
+        float radius2=dot(pixel,pixel)/max(1.0,dot(MaskControl.zw*.5,MaskControl.zw*.5));
+        float2 pos=.5+offset*(1+amount*radius2+effect.z*radius2*radius2);
+        if(any(pos<.5*texel)||any(pos>1-.5*texel))return float4(0,0,0,0);
+        return LayerImage.Sample(LinearSampler,pos);
+    }
+    if(kind==23) {
+        float block=max(1.0,floor(amount*MaskControl.z/960.0+.5));
+        float2 start=floor((i.position.xy-.5)/block)*block;
+        float2 extent=min(float2(block,block),MaskControl.zw-start);
+        float3 average=0;
+        [unroll] for(int y0=0;y0<4;y0++)
+            [unroll] for(int x0=0;x0<4;x0++) {
+                float2 p=start+extent*(float2(x0,y0)+.5)/4;
+                average+=LayerImage.Sample(LinearSampler,p*texel).rgb;
+            }
+        original.rgb=average/16;
+    }
+    if(kind==22 || kind==24 || kind==26 || kind==9) {
+        float radius=kind==22?max(1.0,floor(amount*MaskControl.z/960.0+.5)):1;
+        float2 step=texel*radius;
+        float3 a=LayerImage.Sample(LinearSampler,uv+float2(-step.x,-step.y)).rgb;
+        float3 b=LayerImage.Sample(LinearSampler,uv+float2(0,-step.y)).rgb;
+        float3 c=LayerImage.Sample(LinearSampler,uv+float2(step.x,-step.y)).rgb;
+        float3 d0=LayerImage.Sample(LinearSampler,uv+float2(-step.x,0)).rgb;
+        float3 f=LayerImage.Sample(LinearSampler,uv+float2(step.x,0)).rgb;
+        float3 g=LayerImage.Sample(LinearSampler,uv+float2(-step.x,step.y)).rgb;
+        float3 h0=LayerImage.Sample(LinearSampler,uv+float2(0,step.y)).rgb;
+        float3 j=LayerImage.Sample(LinearSampler,uv+float2(step.x,step.y)).rgb;
+        if(kind==22) {
+            float3 values[9]={a,b,c,d0,original.rgb,f,g,h0,j};
+            // Component-wise median of nine sparse samples. Larger radii
+            // deliberately remain a bounded approximation to FFmpeg median.
+            [unroll] for(int k=0;k<8;k++)
+                [unroll] for(int l=k+1;l<9;l++) {
+                    float3 low=min(values[k],values[l]);
+                    values[l]=max(values[k],values[l]); values[k]=low;
+                }
+            original.rgb=values[4];
+        }
+        if(kind==24) {
+            float3 gx=c+2*f+j-a-2*d0-g;
+            float3 gy=g+2*h0+j-a-2*b-c;
+            original.rgb=amount*sqrt(gx*gx+gy*gy);
+        }
+        if(kind==9 || kind==26) {
+            float3 mean=(b+d0+f+h0)*.25;
+            float3 lo=min(original.rgb,min(min(b,d0),min(f,h0)));
+            float3 hi=max(original.rgb,max(max(b,d0),max(f,h0)));
+            float3 gain=kind==9?amount.xxx:amount*saturate(1-(hi-lo));
+            original.rgb+=gain*(original.rgb-mean);
+        }
+    }
+    if(kind==27) {
+        float4 look=Polygon[0];
+        float4 extra=Polygon[1];
+        float3 rgb=original.rgb*exp2(look.x*amount);
+        rgb=(rgb-.5)*lerp(1,look.y,amount)+.5;
+        float lum=dot(rgb,float3(.2126,.7152,.0722));
+        rgb=lerp(lum.xxx,rgb,lerp(1,look.z,amount));
+        rgb=pow(saturate(rgb),1/max(.01,lerp(1,look.w,amount)));
+        rgb+=amount*float3(extra.x*.16,-extra.y*.13,-extra.x*.16);
+        lum=dot(rgb,float3(.2126,.7152,.0722));
+        original.rgb=lerp(lum.xxx,rgb,1+extra.z*amount*.4);
     }
     return saturate(original);
 }
@@ -1332,10 +1425,12 @@ class Compositor {
     }
 
     void DrawStackPass(ID3D11ShaderResourceView* input,ID3D11ShaderResourceView* original,
-        const RenderTexture& output,const Float4& effect,float mode) {
+        const RenderTexture& output,const Float4& effect,float mode,
+        const Float4& look,const Float4& extra) {
         std::array<Float4,22> header{};
         header[5].z=static_cast<float>(_width); header[5].w=static_cast<float>(_height);
         header[9].w=mode; header[18]=effect;
+        header[10]=look; header[11]=extra;
         _context->PSSetShader(_stackPs.Get(),nullptr,0);
         _context->UpdateSubresource(_constants.Get(),0,nullptr,header.data(),0,0);
         _context->PSSetConstantBuffers(0,1,_constants.GetAddressOf());
@@ -1352,15 +1447,21 @@ class Compositor {
 
     ID3D11ShaderResourceView* OrderedEffects(ID3D11ShaderResourceView* input,
         const LayerConstants& params) {
-        if(_hdrProfile || !input || !_stackPs || params.operation.z!=0 || params.operation.y<0)
+        if(_hdrProfile || !input || !_stackPs || params.operation.y<0)
             throw std::runtime_error("Invalid ordered SDR effect stage.");
         int required=2;
+        for(int mask=0;mask<std::clamp(static_cast<int>(params.operation.z),0,4);mask++)
+            if(static_cast<int>(params.maskBank[mask].z)!=0)
+                throw std::runtime_error("Ordered GPU effect masks unsupported.");
         for(const auto& effect:params.effects) {
             if(effect.x==0) continue;
-            if(effect.x<10 || effect.x>18 || !std::isfinite(effect.y) ||
+            if(effect.x<1 || effect.x>27 || !std::isfinite(effect.x) ||
+                effect.x!=std::floor(effect.x) || !std::isfinite(effect.y) ||
                 !std::isfinite(effect.z) || !std::isfinite(effect.w))
                 throw std::runtime_error("Unsupported ordered GPU effect.");
-            if(effect.x==17 || effect.x==18) required=3;
+            if(effect.x==27 && params.operation.z!=0)
+                throw std::runtime_error("Masked native Colour Look unsupported.");
+            if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25) required=3;
         }
         const uint64_t bytes=uint64_t(_width)*_height*4*required;
         if(bytes>128ull*1024*1024 || MemoryPressured())
@@ -1375,15 +1476,18 @@ class Compositor {
             }
             throw std::runtime_error("No free GPU effect scratch texture.");
         };
-        for(const auto& effect:params.effects) {
-            if(effect.x==0 || std::abs(effect.y)<.000001f)continue;
+        for(int slot=0;slot<4;slot++) {
+            const auto& effect=params.effects[slot];
+            if(effect.x==0 || (effect.x!=5 && std::abs(effect.y)<.000001f))continue;
+            const Float4 look=effect.x==27?params.polygon[slot*2]:Float4{};
+            const Float4 extra=effect.x==27?params.polygon[slot*2+1]:Float4{};
             int next=freeSlot(input,nullptr);
-            if(effect.x==17 || effect.x==18) {
-                DrawStackPass(input,nullptr,_effectScratch[next],effect,1);
+            if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==25) {
+                DrawStackPass(input,nullptr,_effectScratch[next],effect,1,look,extra);
                 auto* horizontal=_effectScratch[next].view.Get();
                 next=freeSlot(input,horizontal);
-                DrawStackPass(horizontal,input,_effectScratch[next],effect,2);
-            } else DrawStackPass(input,nullptr,_effectScratch[next],effect,0);
+                DrawStackPass(horizontal,input,_effectScratch[next],effect,2,look,extra);
+            } else DrawStackPass(input,nullptr,_effectScratch[next],effect,0,look,extra);
             input=_effectScratch[next].view.Get();
         }
         return input;
@@ -2150,7 +2254,7 @@ __declspec(dllexport) int __cdecl cv_composite_hdr_present(void* handle,int slot
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 12 adds explicit ring successor indices to mask vertices.
     // ABI 15 adds ordered raster effect opcodes and the AdvancedColour.w flag.
-    return 15;
+    return 16;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result) noexcept {
     if(!result) return -1;

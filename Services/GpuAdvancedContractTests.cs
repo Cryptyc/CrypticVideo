@@ -196,9 +196,31 @@ internal static class GpuAdvancedContractTests
             orderedFrame.Effect3.X == 18, "Ordered native effect passes preserve stack order and radius.");
         var maskedOrderedRejected = false;
         try { GpuCompositePlan.Build(Sequence(ordered with { Effects = ordered.Effects with {
-            Masks = analytic.Effects.Masks } }), Array.Empty<MediaAsset>()); }
+            Masks = new[] { new ClipMask("fx", Application: MaskApplication.Effects) } } }), Array.Empty<MediaAsset>()); }
         catch (NotSupportedException) { maskedOrderedRejected = true; }
         Require(maskedOrderedRejected, "Ordered raster path must reject unsupported mask combinations.");
+        var visibility = ordered with { Effects = ordered.Effects with { Masks = analytic.Effects.Masks }};
+        Require(GpuCompositePlan.Build(Sequence(visibility), Array.Empty<MediaAsset>()).Layers[0].OrderedEffects,
+            "Visibility masks must remain available after ordered raster processing.");
+        var extraKinds = new[] { StackEffectKind.FilmGrain, StackEffectKind.AnimatedFilmGrain,
+            StackEffectKind.LensDistortion, StackEffectKind.NoiseReduction, StackEffectKind.Pixelation,
+            StackEffectKind.EdgeDetection, StackEffectKind.TiltShift, StackEffectKind.AdaptiveSharpen,
+            StackEffectKind.ColourLook };
+        for (int i=0; i<extraKinds.Length; i++)
+        {
+            var effect = StackEffectRules.Create(extraKinds[i]);
+            if (extraKinds[i] == StackEffectKind.ColourLook)
+                effect = effect with { Grade = new ColorGrade(Enabled:true, Exposure:.25) };
+            var candidate = ordered with { Effects = ordered.Effects with { EffectStack = new[] { effect } } };
+            var candidatePlan = GpuCompositePlan.Build(Sequence(candidate), Array.Empty<MediaAsset>());
+            var candidateFrame = candidatePlan.Evaluate(2).Layers[0];
+            Require(candidatePlan.Layers[0].OrderedEffects && candidateFrame.Effect0.X == 19+i,
+                "New GPU effect opcode: " + extraKinds[i]);
+            if (extraKinds[i] == StackEffectKind.AnimatedFilmGrain)
+                Require(candidateFrame.Effect0.W == 48, "Animated grain clock must use clip-local time.");
+            if (extraKinds[i] == StackEffectKind.ColourLook)
+                Require(Math.Abs(candidateFrame.Polygon0.X-.25f)<1e-5, "Colour Look grade packing.");
+        }
         var temporalRejected = false;
         try
         {

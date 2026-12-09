@@ -178,28 +178,11 @@ internal sealed class GpuCompositePlan
                 Array.Empty<StackEffect>();
             if (stack.Any(e => !StackEffectRules.IsValid(e, isAudio: false)))
                 throw new NotSupportedException("Invalid native effect parameters.");
-            if (stack.Length > 4 ||
-                ((fx.EffectPreset == ClipEffectPreset.Blur ||
-                  fx.EffectPreset == ClipEffectPreset.Sharpen) &&
-                 stack.Any(e => e.Kind is StackEffectKind.Blur or
-                    StackEffectKind.Sharpen)) ||
-                stack.Skip(1).Any(e => e.Kind is
-                    StackEffectKind.Blur or StackEffectKind.Sharpen) ||
-                stack.Any(e => e.Kind is not
-                (StackEffectKind.Grayscale or StackEffectKind.Sepia or
-                 StackEffectKind.Blur or StackEffectKind.Sharpen or
-                 StackEffectKind.Exposure or StackEffectKind.Contrast or
-                 StackEffectKind.Saturation or StackEffectKind.Gamma or
-                 StackEffectKind.Vibrance or StackEffectKind.Vignette or
-                 StackEffectKind.LensFlare or StackEffectKind.DirectionalMotionBlur or
-                 StackEffectKind.ChromaticAberration or StackEffectKind.RadialBlur or
-                 StackEffectKind.Displacement or StackEffectKind.DropShadow or
-                 StackEffectKind.Glow or StackEffectKind.Halation)) ||
-                stack.Count(e => e.Kind is StackEffectKind.Blur or
-                    StackEffectKind.Sharpen) > 1)
-                throw new NotSupportedException(
-                    "HLSL supports up to four ordered colour effects, " +
-                    "including at most one spatial blur or sharpen pass.");
+            if (stack.Length > 4 || stack.Any(e => !NativeEffect(e.Kind)))
+                throw new NotSupportedException("Native GPU supports up to four non-temporal stack effects.");
+            if (stack.Any(e => e.Kind == StackEffectKind.ColourLook &&
+                (e.Grade is null || !SimpleGrade(e.Grade) || !e.Grade.Enabled)))
+                throw new NotSupportedException("Native Colour Look requires an enabled basic grade without LUTs, curves, wheels, shadows or highlights.");
 
             var activeMasks = fx.Masks?.Where(m => m.Enabled).ToArray() ??
                 Array.Empty<ClipMask>();
@@ -230,37 +213,43 @@ internal sealed class GpuCompositePlan
             // The ordered raster path is initially limited to original SDR,
             // neutral grade, canvas-relative expanded effects and no masks.
             // Retain the existing masked single-pass path where supported.
+            bool legacySpatialConflict =
+                stack.Skip(1).Any(e => e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen) ||
+                stack.Count(e => e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen) > 1;
             bool orderedEffects = stack.Any(e => NewRasterEffect(e.Kind)) ||
-                (stack.Length > 1 && stack.Any(e => ExpandedSpatial(e.Kind)) && masks.Length == 0);
-            if (orderedEffects && (activeMasks.Length != 0 ||
-                (adjustment && stack.Any(e => e.Kind == StackEffectKind.DropShadow)) ||
-                stack.Any(e => !ExpandedSpatial(e.Kind) && !NewRasterEffect(e.Kind) &&
-                    e.Kind is not (StackEffectKind.Vignette or StackEffectKind.LensFlare))))
-                throw new NotSupportedException("Ordered GPU effects require an unmasked expanded SDR stack; shadow requires a source layer.");
-            if (stack.Any(e => ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind) ||
-                e.Kind is StackEffectKind.Vignette or StackEffectKind.LensFlare) &&
-                (fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral ||
-                 stack.Any(e => !ExpandedSpatial(e.Kind) && !NewRasterEffect(e.Kind) &&
-                     e.Kind is not (StackEffectKind.Vignette or StackEffectKind.LensFlare)) ||
-                 clip.ColourInfo?.BitDepth > 8 ||
-                 clip.SoftwareEffectStack is not null ||
-                 Math.Abs(clip.SoftwareEffectTimeOffset) > 1e-8))
+                legacySpatialConflict ||
+                (stack.Length > 1 && stack.Any(e => ExpandedSpatial(e.Kind)) && masks.Length == 0) ||
+                (stack.Any(e => e.Kind is StackEffectKind.Vignette or StackEffectKind.LensFlare) &&
+                    stack.Any(e => e.Kind is not (StackEffectKind.Vignette or StackEffectKind.LensFlare)));
+            bool expanded = orderedEffects || stack.Any(e => ExpandedSpatial(e.Kind) ||
+                e.Kind is StackEffectKind.Vignette or StackEffectKind.LensFlare);
+            if (expanded && (fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral ||
+                clip.ColourInfo?.BitDepth > 8 || clip.SoftwareEffectStack is not null ||
+                Math.Abs(clip.SoftwareEffectTimeOffset) > 1e-8))
                 throw new NotSupportedException("Expanded native effects need a neutral, original SDR stack.");
-            if (stack.Any(e => ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind)) &&
-                ((!orderedEffects && (stack.Count(e => ExpandedSpatial(e.Kind)) != 1 ||
-                 !ExpandedSpatial(stack[0].Kind))) ||
-                 stack.Any(e => e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen) ||
-                 fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral ||
-                 // The software renderer blends nonlinear spatial endpoints, not
-                 // an interpolated sampling radius. Keep those animated graphs on CPU.
-                 stack.Any(e => (ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind)) &&
-                     e.AmountKeys is { Count: > 0 }) ||
-                 Math.Abs(fx.Zoom - 1) > 1e-6 || Math.Abs(fx.RotationDegrees) > 1e-6 ||
-                 Math.Abs(fx.PositionX) > 1e-6 || Math.Abs(fx.PositionY) > 1e-6 ||
-                 clip.Keyframes.Any(k => k.Property is ClipKeyframeProperty.Zoom or
-                     ClipKeyframeProperty.Rotation or ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY) ||
-                 clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve)))
-                throw new NotSupportedException("Native raster effects require static spatial amounts and identity transforms; unsupported masked stacks need a single first spatial pass.");
+            if (orderedEffects && (activeMasks.Any(m => m.Application is MaskApplication.Effects or MaskApplication.CornerPin) ||
+                (activeMasks.Length != 0 && stack.Any(e => e.Kind == StackEffectKind.ColourLook)) ||
+                (adjustment && stack.Any(e => e.Kind == StackEffectKind.DropShadow))))
+                throw new NotSupportedException("Ordered GPU supports visibility masks, but not effect masks, masked Colour Look or adjustment shadow.");
+            if (stack.Any(e => ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind)) || orderedEffects)
+            {
+                if ((!orderedEffects && (stack.Count(e => ExpandedSpatial(e.Kind)) != 1 ||
+                    !ExpandedSpatial(stack[0].Kind) ||
+                    stack.Any(e => !ExpandedSpatial(e.Kind) &&
+                        e.Kind is not (StackEffectKind.Vignette or StackEffectKind.LensFlare)))) ||
+                    stack.Any(e => (ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind) ||
+                        e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen) &&
+                        e.AmountKeys is { Count: > 0 }) ||
+                    Math.Abs(fx.Zoom - 1) > 1e-6 || Math.Abs(fx.RotationDegrees) > 1e-6 ||
+                    Math.Abs(fx.PositionX) > 1e-6 || Math.Abs(fx.PositionY) > 1e-6 ||
+                    clip.Keyframes.Any(k => k.Property is ClipKeyframeProperty.Zoom or
+                        ClipKeyframeProperty.Rotation or ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY) ||
+                    clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve))
+                    throw new NotSupportedException("Native raster effects require static spatial amounts and identity transforms.");
+            }
+            if (!orderedEffects && (fx.EffectPreset is ClipEffectPreset.Blur or ClipEffectPreset.Sharpen) &&
+                stack.Any(e => e.Kind is StackEffectKind.Blur or StackEffectKind.Sharpen))
+                throw new NotSupportedException("Combined legacy and stack spatial effects require software parity.");
             if (!SimpleGrade(grade))
                 throw new NotSupportedException(
                     "Complex LUTs, curves and three-way colour wheels " +
@@ -270,8 +259,7 @@ internal sealed class GpuCompositePlan
             {
                 // New analytic effects are defined on the fitted canvas.
                 // Non-16:9 PNGs cannot use the native approximation safely.
-                if (clip.IsStillImage && stack.Any(e => (e.Kind is
-                    StackEffectKind.Vignette or StackEffectKind.LensFlare) || ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind)))
+                if (clip.IsStillImage && expanded)
                 {
                     var still = media.FirstOrDefault(m => string.Equals(m.FilePath,
                         clip.SourcePath, StringComparison.OrdinalIgnoreCase));
@@ -335,7 +323,16 @@ internal sealed class GpuCompositePlan
             StackEffectKind.RadialBlur or StackEffectKind.Displacement;
 
     private static bool NewRasterEffect(StackEffectKind kind) =>
-        kind is StackEffectKind.DropShadow or StackEffectKind.Glow or StackEffectKind.Halation;
+        kind is StackEffectKind.DropShadow or StackEffectKind.Glow or StackEffectKind.Halation or
+            StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain or StackEffectKind.LensDistortion or
+            StackEffectKind.NoiseReduction or StackEffectKind.Pixelation or StackEffectKind.EdgeDetection or
+            StackEffectKind.TiltShift or StackEffectKind.AdaptiveSharpen or StackEffectKind.ColourLook;
+
+    private static bool NativeEffect(StackEffectKind kind) => NewRasterEffect(kind) || ExpandedSpatial(kind) ||
+        kind is StackEffectKind.Grayscale or StackEffectKind.Sepia or StackEffectKind.Exposure or
+            StackEffectKind.Contrast or StackEffectKind.Saturation or StackEffectKind.Gamma or
+            StackEffectKind.Vibrance or StackEffectKind.Blur or StackEffectKind.Sharpen or
+            StackEffectKind.Vignette or StackEffectKind.LensFlare;
 
     private static bool SimpleGrade(ColorGrade grade) =>
         !grade.Enabled || (
@@ -578,16 +575,44 @@ internal sealed class GpuCompositePlan
                     StackEffectKind.DropShadow => 16,
                     StackEffectKind.Glow => 17,
                     StackEffectKind.Halation => 18,
+                    StackEffectKind.FilmGrain => 19,
+                    StackEffectKind.AnimatedFilmGrain => 20,
+                    StackEffectKind.LensDistortion => 21,
+                    StackEffectKind.NoiseReduction => 22,
+                    StackEffectKind.Pixelation => 23,
+                    StackEffectKind.EdgeDetection => 24,
+                    StackEffectKind.TiltShift => 25,
+                    StackEffectKind.AdaptiveSharpen => 26,
+                    StackEffectKind.ColourLook => 27,
                     _ => 0
                 };
                 // Both additional controls fit the existing effect slots.
-                var effectValue = kind is >= 10 and <= 18
+                var effectValue = kind is >= 10 and <= 26
                     ? new Vector4(kind, amount,
                         StackEffectRules.Parameter(effect.Kind, 1) is null ? 0 :
                             (float)StackEffectRules.ParameterValue(effect, 1),
                         StackEffectRules.Parameter(effect.Kind, 2) is null ? 0 :
                             (float)StackEffectRules.ParameterValue(effect, 2))
                     : new Vector4(kind, amount, 0, 0);
+                if (kind == 20)
+                    effectValue.W = (float)Math.Floor(local * StackEffectRules.ParameterValue(effect, 2) + .00001);
+                if (kind == 27)
+                {
+                    var look = effect.Grade!;
+                    // Polygon slots are otherwise unused for unmasked,
+                    // non-projective Colour Look layers.
+                    var first = new Vector4((float)look.Exposure, (float)look.Contrast,
+                        (float)look.Saturation, (float)look.Gamma);
+                    var second = new Vector4((float)look.Temperature, (float)look.Tint,
+                        (float)look.Vibrance, 0);
+                    switch (j)
+                    {
+                        case 0: param.Polygon0=first; param.Polygon1=second; break;
+                        case 1: param.Polygon2=first; param.Polygon3=second; break;
+                        case 2: param.Polygon4=first; param.Polygon5=second; break;
+                        case 3: param.Polygon6=first; param.Polygon7=second; break;
+                    }
+                }
                 switch (j)
                 {
                     case 0: param.Effect0 = effectValue; break;
