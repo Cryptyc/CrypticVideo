@@ -429,7 +429,7 @@ public partial class MainWindow
             }
             if (Problem() is { } problem) throw new InvalidOperationException(problem);
             var answer = await AskAsync("Replace source media",
-                "Every instance of this asset will use the new file, keeping edits and source annotations. " +
+                "Every instance of this asset will use the new file, keeping edits and source annotations. An unverified recording replacement clears the old transcript; source undo restores it. " +
                 "The source file is not modified. Undo/redo source edits from the Edit menu. Timeline undo/redo stops at the first incompatible snapshot; unsafe clipboard entries are removed.",
                 "Replace", "Cancel");
             if (answer != "Replace" || !ReferenceEquals(project, _project) || !project.Media.Contains(asset)) return;

@@ -632,6 +632,7 @@ public partial class MainWindow : Window
     {
         _matchFrameCancel?.Cancel();
         _captionTranscription?.Cancel();
+        _professionalTranscriptCancellation?.Cancel();
         _dialogueAnalysisCancellation?.Cancel();
         _maskTrackingCancellation?.Cancel();
         _stabilizationCancellation?.Cancel();

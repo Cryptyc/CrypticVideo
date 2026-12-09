@@ -31,12 +31,18 @@ public partial class MainWindow
 
     private void CommitSourceSettings(MediaAsset asset, SourceMediaSettings next, string label)
     {
-        if (!_project.Media.Contains(asset) || !SourceMediaSettings.IsValid(next, asset.DurationSeconds,
+        if (_closing || _loadingProject || _replayingEdit || !_project.Media.Contains(asset) || !SourceMediaSettings.IsValid(next, asset.DurationSeconds,
             asset.HasVideo, asset.HasAudio, asset.AudioChannelLayout))
             throw new InvalidOperationException("Source changed or settings are invalid.");
         CommitEdit();
         var before = asset.SourceSettings;
         if (SourceEditHistory.SameSettings(before, next)) return;
+        if (before.Transcript != next.Transcript)
+        {
+            if (next.Transcript is { } t && !TranscriptEditingService.RecordingCurrent(asset, t))
+                throw new InvalidOperationException("Source recording changed; analyze again.");
+            ProjectFileService.ValidateTranscriptChange(_project, asset, next, _projectPath);
+        }
         var changes = new List<SourceCleanupChange>();
         var audioChanged = !SourceProcessingService.SameAudioProcessing(before, next);
         if (audioChanged)
@@ -107,6 +113,8 @@ public partial class MainWindow
 
     private void CommitSourceReplacement(MediaAsset before, MediaAsset after, MediaSourceFileStamp stamp)
     {
+        if (MediaSourceTransaction.RecordingChanged(before, after))
+            after.SourceSettings = after.SourceSettings with { Transcript = null };
         MediaSourceFileStamp? oldStamp = before.IsMissing ? null : MediaSourceFileStamp.Capture(before.FilePath);
         var edit = new SourceEdit(before, after, before.SourceSettings, after.SourceSettings,
             "Replace source media", Array.Empty<SourceCleanupChange>(), oldStamp, stamp);
@@ -137,7 +145,8 @@ public partial class MainWindow
         if (_mediaList is not null) _mediaList.SelectedItem = target;
         RefreshClipViews();
         QueueStillPreview();
-        SetStatus("Source switched: " + target.Name + "." + SourceSwitchNotice(removed, result.InvalidatedAudio));
+        SetStatus("Source switched: " + target.Name + "." + SourceSwitchNotice(removed, result.InvalidatedAudio) +
+            (current.SourceSettings.Transcript is not null && target.SourceSettings.Transcript is null ? " Previous transcript cleared; undo restores it." : ""));
     }
 
     // All four workflows use this commit path after workflow-specific probe
@@ -145,6 +154,8 @@ public partial class MainWindow
     private (int RemovedHistory, int InvalidatedAudio) PublishMediaSourceSwitch(
         MediaAsset current, MediaAsset target, bool preserveSourceHistory = false)
     {
+        if (!preserveSourceHistory && MediaSourceTransaction.RecordingChanged(current, target) && current.SourceSettings.Transcript is not null)
+            throw new InvalidOperationException("Clear the source transcript explicitly before conforming or relinking an unverified recording. Verified identical relinks retain it.");
         if (MediaSourceTransaction.Problem(_project, current, target) is { } problem)
             throw new InvalidOperationException(problem);
         PausePlayback();
@@ -186,7 +197,13 @@ public partial class MainWindow
         try
         {
             if (edit.IsReplacement) ApplySourceReplacement(edit, redo);
-            else ApplySourceSettings(edit, redo);
+            else
+            {
+                var targetSettings = redo ? edit.AfterSettings : edit.BeforeSettings;
+                if (targetSettings.Transcript != current.SourceSettings.Transcript)
+                    ProjectFileService.ValidateTranscriptChange(_project, current, targetSettings, _projectPath);
+                ApplySourceSettings(edit, redo);
+            }
             _sourceHistory.Complete(redo, edit);
             TrimProjectHistory();
             ReconcileSavedState();

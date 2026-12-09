@@ -141,6 +141,7 @@ internal static class ProjectArchiveService
                         g.Angles.Any(a => a.MediaId == entry.Id));
                 var canTrim = options.TrimUnusedMedia && assetClips.Length > 0 &&
                     !multicam && !GraphicOverlayService.IsImageFile(original) &&
+                    entry.SourceSettings?.Transcript is null &&
                     (entry.SourceSettings?.RequiredEnd ?? 0) == 0 &&
                     (entry.SourceSettings?.MarkerList.Count ?? 0) == 0 &&
                     (entry.SourceSettings?.AudioMapping ?? SourceAudioMapping.Original) == SourceAudioMapping.Original &&

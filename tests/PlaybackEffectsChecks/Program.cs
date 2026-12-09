@@ -106,6 +106,185 @@ void Near(double actual, double expected, string message) =>
     Expect(Math.Abs(actual - expected) < 1e-6,
         $"{message}: expected {expected}, observed {actual}");
 
+Check("source transcript mapping, precise words, persistence and transactional cuts", () =>
+{
+    var project = new EditorProject();
+    using var recording = new TranscriptTestRecording();
+    var media = new MediaAsset { HasAudio = true, HasVideo = true, DurationSeconds = 12,
+        FilePath = recording.Path, SourceGeneration = "source" };
+    project.Media.Add(media);
+    var transcript = TranscriptEditingService.Import(media, new CaptionCue[] {
+        new(2, 3, "[Alice] Um"), new(4, 5, "two words"), new(7, 8, "End.") });
+    var approximate = TranscriptEditingService.Import(media, new[] { new CaptionCue(2, 3, "Um") }, trustSingleWordCues: false);
+    Expect(approximate.Passages[0].Words[0].Estimated, "Whisper cue treated as measured alignment");
+    media.SourceSettings = media.SourceSettings with { Transcript = transcript };
+    var clip = new TimelineClip { MediaId = media.Id, IsAudio = true, TrackIndex = project.FirstAudioTrack,
+        Start = 10, SourceIn = 1, Duration = 9 };
+    project.Clips.Add(clip);
+    var rows = TranscriptEditingService.Rows(project, true);
+    Expect(rows.Length == 4 && rows[0].Speaker == "Alice" && TranscriptEditingService.Filler(rows[0]), "word/speaker import");
+    Near(rows[0].Start, 11, "mapped source timestamp");
+    Expect(rows[1].Estimated && rows[2].Estimated, "invented precise timestamps");
+    Expect(!TranscriptEditingService.Ripple(project, new[] { rows[1] }), "estimated word accepted");
+    var json = JsonSerializer.Serialize(media.SourceSettings);
+    var loaded = JsonSerializer.Deserialize<SourceMediaSettings>(json)!;
+    Expect(loaded.Transcript?.Passages[0].Speaker == "Alice" &&
+        SourceMediaSettings.IsValid(loaded, 12, true, true, ""), "serialized transcript invalid");
+    var imported = TranscriptEditingService.ImportJson(media,
+        """{"segments":[{"start":1,"end":2,"text":"hello world","speaker":"SPEAKER_00","words":[{"word":"hello","start":1,"end":1.4},{"word":"world","start":1.5,"end":2}]}]}""");
+    Near(imported.Passages[0].Words[1].Start, 1.5, "precise JSON word timestamp");
+    Expect(!imported.Passages[0].Words[1].Estimated, "precise import flagged estimated");
+    var selected = Array.Empty<string>();
+    var before = TimelineState.Capture(project, selected);
+    Expect(TimelineEditTransaction.TryApply(project, before, () => selected,
+        () => TranscriptEditingService.Ripple(project, new[] { rows[0], rows[^1] }),
+        out _, out _, out _), "ripple failed");
+    Near(project.ActiveSequence.DurationSeconds, 17, "two disjoint ripple ranges");
+    Expect(ReferenceEquals(media.SourceSettings.Transcript, transcript), "source transcript mutated");
+    before.Restore(project);
+    Near(project.ActiveSequence.DurationSeconds, 19, "undo restore");
+    var restoredRows = TranscriptEditingService.Rows(project, true);
+    Expect(TimelineEditTransaction.TryApply(project, before, () => selected,
+        () => TranscriptEditingService.Ripple(project, new[] { restoredRows[0] }, closeGap: false),
+        out _, out _, out _), "lift failed");
+    Near(project.ActiveSequence.DurationSeconds, 19, "lift moved downstream footage");
+    before.Restore(project);
+    project.LockedTracks[project.FirstAudioTrack] = true;
+    Expect(!TranscriptEditingService.Ripple(project, new[] { TranscriptEditingService.Rows(project, true)[0] }),
+        "locked track ripple accepted");
+    var gaps = TranscriptEditingService.SilenceGaps(new[] { new SmartEditRange(1, 2, "speech") }, 3, .2);
+    Expect(gaps.Count == 2 && gaps[0].Start == 0 && gaps[1].End == 3, "silence complement");
+});
+
+Check("nested and speed transcript projection, speaker turns and neural speech gaps", () =>
+{
+    var project = new EditorProject();
+    using var recording = new TranscriptTestRecording();
+    var media = new MediaAsset { HasAudio = true, DurationSeconds = 30,
+        FilePath = recording.Path, SourceGeneration = "recording" };
+    project.Media.Add(media);
+    var transcript = TranscriptEditingService.ImportJson(media,
+        """{"segments":[{"start":4,"end":8,"text":"one two","speaker":"A","words":[{"word":"one","start":4,"end":5,"speaker":"A"},{"word":"two","start":6,"end":8,"speaker":"B"}]}],"speech_regions":[{"start":4,"end":5},{"start":6,"end":8}],"analyzed_through_seconds":30}""");
+    media.SourceSettings = media.SourceSettings with { Transcript = transcript };
+    var child = project.CreateSequence("Child");
+    child.Clips.Add(new TimelineClip { MediaId = media.Id, IsAudio = true, TrackIndex = child.VideoTrackCount,
+        Start = 2, SourceIn = 2, Duration = 6,
+        TimeRemap = new ClipTimeRemap(Enabled: true, Points: new[] { new SpeedRampPoint(0, 2) }) });
+    var parent = project.ActiveSequence;
+    var nest = new TimelineClip { SourceSequenceId = child.Id, IsAudio = true, TrackIndex = parent.VideoTrackCount,
+        Start = 10, SourceIn = 2, Duration = 5 };
+    parent.Clips.Add(nest);
+    var rows = TranscriptEditingService.Rows(project, true);
+    Expect(rows.Length == 2 && rows[1].Speaker == "B", "nested speaker projection");
+    Near(rows[0].Start, 11, "nested constant speed start");
+    Near(rows[1].End, 13, "nested constant speed end");
+    Expect(rows.All(r => r.ClipId == nest.Id && TranscriptEditingService.Current(project, r)), "nested row ownership");
+    var gaps = TranscriptProjection.NonSpeech(project, .1, 0);
+    Expect(gaps.Length == 2, "union protects ASR passage even between VAD regions");
+    Near(gaps[0].Start, 10, "leading speech gap");
+    Near(gaps[0].End, 11, "leading gap end");
+    Near(gaps[1].Start, 13, "trailing gap start");
+    nest.Start = 12;
+    Expect(!TranscriptEditingService.Current(project, rows[0]), "stale nested selection");
+    nest.Start = 10;
+    var selected = Array.Empty<string>();
+    var before = TimelineState.Capture(project, selected);
+    Expect(TimelineEditTransaction.TryApply(project, before, () => selected,
+        () => TranscriptEditingService.Ripple(project, new[] { rows[0] }),
+        out _, out _, out _), "parent transcript ripple failed");
+    Expect(child.Clips.Count == 1 && child.Clips[0].Duration == 6, "nested source was edited");
+    before.Restore(project);
+    var old = media.SourceSettings;
+    media.SourceSettings = old with { Transcript = transcript with { SpeechRegions = null } };
+    var refused = false;
+    try { TranscriptProjection.NonSpeech(project, .1, 0); }
+    catch (InvalidOperationException) { refused = true; }
+    Expect(refused, "unknown speech coverage treated as silence");
+    media.SourceSettings = old with { Transcript = transcript with { AnalyzedThroughSeconds = 8 } };
+    refused = false;
+    try { TranscriptProjection.NonSpeech(project, .1, 0); }
+    catch (InvalidOperationException) { refused = true; }
+    Expect(refused, "partial decoded audio treated as full coverage");
+    media.SourceSettings = old;
+    child.Clips[0].TimeRemap = new ClipTimeRemap(Enabled: true, Reverse: true);
+    Expect(TranscriptEditingService.Rows(project, true).Length == 0, "muted reverse speech projected");
+    var fixedTranscript = TranscriptEditingService.RefineWord(media, transcript, 0, 1, 6.1, 7.9, "Edited");
+    Expect(fixedTranscript.Passages[0].Words[1].Speaker == "Edited", "word speaker correction missing");
+    Near(fixedTranscript.Passages[0].Words[1].Start, 6.1, "word refinement");
+    Expect(SourceTranscript.Valid(fixedTranscript, media.DurationSeconds, true), "refined transcript invalid");
+    var silent = TranscriptEditingService.ImportJson(media, """{"segments":[],"speech_regions":[]}""");
+    Expect(silent.SpeechRegions is { Count: 0 }, "valid silent analysis rejected");
+});
+
+Check("unaligned tokens, multicam master audio and mixed speech protection", () =>
+{
+    var project = new EditorProject();
+    using var recording = new TranscriptTestRecording();
+    using var camera = new TranscriptTestRecording();
+    var master = new MediaAsset { HasAudio = true, HasVideo = true, DurationSeconds = 20, FilePath = recording.Path };
+    var other = new MediaAsset { HasAudio = true, HasVideo = true, DurationSeconds = 20, FilePath = camera.Path };
+    project.Media.Add(master); project.Media.Add(other);
+    var masterTranscript = TranscriptEditingService.ImportJson(master,
+        """{"segments":[{"start":4,"end":6,"text":"one x two","words":[{"word":"one","start":4,"end":5},{"word":"x"},{"word":"two","start":5,"end":6}]}],"speech_regions":[{"start":4,"end":6}],"analyzed_through_seconds":20}""");
+    master.SourceSettings = master.SourceSettings with { Transcript = masterTranscript };
+    other.SourceSettings = other.SourceSettings with { Transcript = TranscriptEditingService.ImportJson(other,
+        """{"segments":[{"start":3,"end":4,"text":"camera","words":[{"word":"camera","start":3,"end":4}]}],"speech_regions":[{"start":3,"end":4}],"analyzed_through_seconds":20}""") };
+    var video = new TimelineClip { MediaId = other.Id, TrackIndex = 0, Start = 10, SourceIn = 2,
+        Duration = 8, MulticamGroupId = "group", MulticamAngleId = "camera" };
+    var audio = new TimelineClip { MediaId = master.Id, IsAudio = true, TrackIndex = project.FirstAudioTrack,
+        Start = 10, SourceIn = 3, Duration = 8 };
+    project.Clips.Add(video); project.Clips.Add(audio);
+    var rows = TranscriptEditingService.Rows(project, true);
+    Expect(rows.Length == 3 && rows.All(r => r.ClipId == audio.Id), "multicam duplicated camera audio");
+    Expect(rows[1].Estimated && rows[1].Text == "x" && TranscriptEditingService.Current(project, rows[1]), "unaligned token lost");
+    Expect(!TranscriptEditingService.Ripple(project, new[] { rows[1] }), "unaligned token accepted for cut");
+    Near(rows[0].Start, 11, "multicam master offset");
+    // Independent overlapping dialogue protects a gap in master audio.
+    project.Clips.Add(new TimelineClip { MediaId = other.Id, IsAudio = true, TrackIndex = project.FirstAudioTrack,
+        Start = 14, SourceIn = 3, Duration = 2 });
+    var gaps = TranscriptProjection.NonSpeech(project, .1, 0);
+    Expect(gaps.All(g => !(g.Start < 15 && g.End > 14)), "gap crosses second speaker");
+    project.AudioTracks[project.FirstAudioTrack] = project.AudioTracks[project.FirstAudioTrack] with { Mute = true };
+    Expect(TranscriptEditingService.Rows(project, true).Length == 0, "muted master projected");
+    Expect(TranscriptProjection.NonSpeech(project, .1, 0).Length == 0, "muted audio produced gap suggestions");
+    project.AudioTracks[project.FirstAudioTrack] = project.AudioTracks[project.FirstAudioTrack] with { Mute = false };
+    File.AppendAllText(recording.Path, "changed recording");
+    Expect(!TranscriptEditingService.Current(project, rows[0]), "modified recording accepted for cut");
+    var refused = false;
+    try { TranscriptProjection.NonSpeech(project, .1, 0); }
+    catch (InvalidOperationException) { refused = true; }
+    Expect(refused, "stale source used for speech gaps");
+    var proposed = new MediaAsset { Id = master.Id, HasAudio = true, HasVideo = true, DurationSeconds = 20,
+        FilePath = camera.Path, SourceGeneration = "different", SourceSettings = master.SourceSettings };
+    Expect(MediaSourceTransaction.Problem(project, master, proposed) is not null, "stale transcript retained through source switch");
+});
+
+Check("transcript range edits preserve compositing ties and roll back a partially applied batch", () =>
+{
+    var project = new EditorProject();
+    var top = new TimelineClip { Name = "Later foreground", Start = 2, Duration = 8, TrackIndex = 0 };
+    var bottom = new TimelineClip { Name = "Earlier background", Start = 0, Duration = 10, TrackIndex = 0 };
+    // Deliberately reverse collection order relative to the renderer's start-time order.
+    project.Clips.Add(top); project.Clips.Add(bottom);
+    var selection = Array.Empty<string>();
+    var before = TimelineState.Capture(project, selection);
+    Expect(TimelineEditTransaction.TryApply(project, before, () => selection,
+        () => TranscriptEditingService.RippleRanges(project, new[] { (Start: 4d, End: 5d) }),
+        out _, out _, out _), "overlap ripple rejected");
+    var tails = project.Clips.Where(c => c.Start == 4).ToArray();
+    Expect(tails.Length == 2 && tails[0].Name == bottom.Name && tails[1].Name == top.Name,
+        "compositing precedence reversed after cut");
+    before.Restore(project);
+    project.Clips.Add(new TimelineClip { Name = "Locked clip", Start = 0, Duration = 2, TrackIndex = 1 });
+    project.LockedTracks[1] = true;
+    before = TimelineState.Capture(project, selection);
+    var changed = TimelineEditTransaction.TryApply(project, before, () => selection,
+        () => TranscriptEditingService.RippleRanges(project, new[] { (Start: .5, End: 1d), (Start: 6d, End: 7d) }),
+        out _, out _, out var restored);
+    Expect(!changed && restored && before.SameClips(TimelineState.Capture(project, selection)),
+        "rejected earlier interval did not restore successful later interval");
+});
+
 Check("advanced mask curves, animated feather and ordered coverage", () =>
 {
     var mask = ClipMask.CreatePolygon("curve");

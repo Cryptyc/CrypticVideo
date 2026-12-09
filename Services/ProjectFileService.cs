@@ -12,7 +12,7 @@ namespace CrypticVideo.Services;
 internal static partial class ProjectFileService
 {
     public const string Extension = ".crypticvideo";
-    public const int CurrentVersion = 27;
+    public const int CurrentVersion = 28;
     internal const long MaximumProjectBytes = 32L * 1024 * 1024;
 
     private static readonly JsonSerializerOptions JsonOptions = new()
@@ -112,6 +112,26 @@ internal static partial class ProjectFileService
         using var counter=new BoundedProjectWriteStream(Stream.Null,MaximumProjectBytes);
         JsonSerializer.Serialize(counter,document,JsonOptions);
         return counter.Length;
+    }
+
+    // Validate the prospective full project without mutating the live model.
+    // Keep headroom for future edits, path changes and bounded source history.
+    internal static void ValidateTranscriptChange(EditorProject project, MediaAsset asset, SourceMediaSettings next, string? outputPath)
+    {
+        if (next.Transcript is null) return; // clearing must remain possible
+        using var transcriptSize = new BoundedProjectWriteStream(Stream.Null, 4L * 1024 * 1024);
+        JsonSerializer.Serialize(transcriptSize, next.Transcript, JsonOptions);
+        var document = Capture(project, outputPath ?? UntitledAutosavePath, false, 250, 250);
+        document.Media.Single(m => m.Id == asset.Id).SourceSettings = next;
+        using var counter = new BoundedProjectWriteStream(Stream.Null, MaximumProjectBytes - 1024 * 1024);
+        JsonSerializer.Serialize(counter, document, JsonOptions);
+    }
+
+    internal static void ValidateTranscriptTimelineSize(EditorProject project)
+    {
+        var document = Capture(project, UntitledAutosavePath, false, 250, 250);
+        using var counter = new BoundedProjectWriteStream(Stream.Null, MaximumProjectBytes - 1024 * 1024);
+        JsonSerializer.Serialize(counter, document, JsonOptions);
     }
 
     private static ColorGrade? PortableGrade(ColorGrade? grade, string directory)

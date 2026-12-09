@@ -12,7 +12,7 @@ internal static class LocalTranscriptionService
 {
     internal static async Task<IReadOnlyList<CaptionCue>> TranscribeAsync(
         TimelineClip clip, MediaAsset media, string whisperExecutable,
-        string modelPath, IProgress<string>? progress, CancellationToken token)
+        string modelPath, IProgress<string>? progress, CancellationToken token, bool wordCues = false)
     {
         if (clip.Title is not null || clip.SourceSequenceId is not null ||
             clip.TimeRemap.Enabled || !media.HasAudio ||
@@ -46,15 +46,18 @@ internal static class LocalTranscriptionService
             }, token);
             progress?.Report("Transcribing locally with whisper.cpp. " +
                 "This can take time on CPU-only systems…");
-            await RunAsync(whisperExecutable, new[]
-            {
-                "-m", modelPath, "-f", wav, "-osrt", "-of", outputPrefix
-            }, token);
+            var whisperArgs = new List<string> { "-m", modelPath, "-f", wav, "-osrt", "-of", outputPrefix };
+            // whisper.cpp's split-on-word mode requests short timed segments.
+            // The transcript importer still labels multi-word cue timing as estimated.
+            if (wordCues) whisperArgs.AddRange(new[] { "-ml", "1", "-sow" });
+            await RunAsync(whisperExecutable, whisperArgs, token);
             var srt = outputPrefix + ".srt";
             if (!File.Exists(srt))
                 throw new InvalidDataException(
                     "whisper.cpp completed without writing an SRT transcript. " +
                     "Use a whisper.cpp whisper-cli build that supports -osrt and -of.");
+            if (new FileInfo(srt).Length > 8L * 1024 * 1024)
+                throw new InvalidDataException("Transcription output exceeds 8 MiB. Transcribe a shorter source.");
             var result = CaptionService.ParseSrt(await File.ReadAllTextAsync(srt, token));
             progress?.Report($"Recognized {result.Count} subtitle cues.");
             return result;
@@ -67,7 +70,7 @@ internal static class LocalTranscriptionService
         }
     }
 
-    private static async Task RunAsync(string executable, IEnumerable<string> args,
+    internal static async Task RunAsync(string executable, IEnumerable<string> args,
         CancellationToken token)
     {
         var info = new ProcessStartInfo
@@ -83,7 +86,7 @@ internal static class LocalTranscriptionService
         token = child.ExecutionToken;
         var process = child.Process;
         // Keep stdout drained to prevent a full pipe blocking the process.
-        var outputTask = process.StandardOutput.ReadToEndAsync(token);
+        var outputTask = process.StandardOutput.BaseStream.CopyToAsync(Stream.Null, token);
         await process.WaitForExitAsync(token);
         var error = await child.Errors.WaitAsync(token);
         await outputTask;

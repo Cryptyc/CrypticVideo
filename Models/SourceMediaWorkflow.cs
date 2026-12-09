@@ -34,7 +34,7 @@ public sealed record CameraMetadata(string Make = "", string Model = "",
 public sealed record SourceMediaSettings(SourceCorrection? Correction = null,
     SourceAudioMapping AudioMapping = SourceAudioMapping.Original,
     IReadOnlyList<SourceMarker>? Markers = null, IReadOnlyList<SourceSubclip>? Subclips = null,
-    IReadOnlyList<StackEffect>? Effects = null)
+    IReadOnlyList<StackEffect>? Effects = null, SourceTranscript? Transcript = null)
 {
     public const int MaxAnnotations = 1024;
     [JsonIgnore] public IReadOnlyList<StackEffect> EffectList => Effects ?? Array.Empty<StackEffect>();
@@ -48,14 +48,15 @@ public sealed record SourceMediaSettings(SourceCorrection? Correction = null,
             (audio && string.Equals(layout, "stereo", StringComparison.OrdinalIgnoreCase)));
 
     public static bool IsValid(SourceMediaSettings? value, double duration, bool video,
-        bool audio, string? layout)
+        bool audio, string? layout, bool validateTranscript = true)
     {
         if (value is null || !double.IsFinite(duration) || duration <= 0 ||
             value.Correction is { IsValid: false } ||
             (!video && value.Correction is { IsNeutral: false }) ||
             !SupportsMapping(audio, layout, value.AudioMapping) ||
             value.MarkerList.Count > MaxAnnotations || value.SubclipList.Count > MaxAnnotations ||
-            !ValidEffects(value.EffectList, video, audio))
+            !ValidEffects(value.EffectList, video, audio) ||
+            (validateTranscript && !SourceTranscript.Valid(value.Transcript, duration, audio)))
             return false;
 
         var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -113,8 +114,12 @@ public sealed record SourceMediaSettings(SourceCorrection? Correction = null,
         }
         if (effects.Count != value.EffectList.Count)
             note($"{value.EffectList.Count - effects.Count} invalid or excess source effect(s)");
+        var transcript = value.Transcript;
+        if (!SourceTranscript.Valid(transcript, duration, audio))
+        { transcript = null; note("invalid source transcript"); }
         return value with
         {
+            Transcript = transcript,
             Correction = correction, AudioMapping = mapping,
             Markers = value.Markers is null ? null : markers.ToArray(),
             Subclips = value.Subclips is null ? null : subclips.ToArray(),

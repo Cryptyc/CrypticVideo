@@ -224,7 +224,7 @@ internal static class TimelineRenderService
                             $"Source media '{asset.Name}' is offline. Relink it before exporting.",
                             asset.FilePath);
                     if (validatedSources.Add(asset.Id) && !SourceMediaSettings.IsValid(asset.SourceSettings, asset.DurationSeconds,
-                        asset.HasVideo, asset.HasAudio, asset.AudioChannelLayout))
+                        asset.HasVideo, asset.HasAudio, asset.AudioChannelLayout, validateTranscript: false))
                         throw new InvalidOperationException($"Invalid source settings for '{asset.Name}'.");
                     still = asset.IsStillImage;
                     if (clip.TimeRemap.Enabled &&
