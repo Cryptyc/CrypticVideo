@@ -19,8 +19,8 @@ internal static class MediaLibraryService
         IEnumerable<MediaAsset> candidates, string query,
         IReadOnlySet<string>? duplicateIds = null)
     {
-        var terms = Regex.Matches(query ?? "", "\"[^\"]*\"|\\S+")
-            .Select(hit => hit.Value.Trim().Trim('"'))
+        var terms = Regex.Matches(query ?? "", "(?:[^\\s\"]+:\"[^\"]*\"|\"[^\"]*\"|\\S+)")
+            .Select(hit => hit.Value.Trim().Replace("\"", ""))
             .Where(term => term.Length > 0).Take(32).ToArray();
         var used = project.Sequences
             .SelectMany(sequence => sequence.Clips)
@@ -54,6 +54,8 @@ internal static class MediaLibraryService
         if (token.StartsWith("bitdepth>=", StringComparison.OrdinalIgnoreCase) &&
             int.TryParse(token[10..], out var bitDepth))
             return asset.ColourInfo.BitDepth >= bitDepth;
+        if (token.StartsWith("dialogue:", StringComparison.OrdinalIgnoreCase))
+            return IntelligentMediaSearch.DialogueMatches(asset, token[9..]);
         if (token.StartsWith("tag:", StringComparison.OrdinalIgnoreCase))
             return asset.Tags.Split(',').Any(tag =>
                 Has(tag.Trim(), token[4..]));

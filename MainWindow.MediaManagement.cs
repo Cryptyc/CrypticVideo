@@ -149,6 +149,7 @@ public partial class MainWindow
         Tool("Organize", () => _ = OrganizeMediaAsync());
         Tool("Find duplicates", () => _ = ScanMediaDuplicatesAsync());
         Tool("Find missing", () => _ = FindMissingMediaAsync());
+        Tool("Intelligent search…", () => _ = OpenIntelligentMediaSearchAsync());
         Grid.SetRow(tools, 2);
         root.Children.Add(tools);
 
