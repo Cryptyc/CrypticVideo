@@ -4044,6 +4044,12 @@ Check("mixed-rate source uses the original frame sampling phase", () =>
         false, false, false, false), "same-rate source unnecessarily expands input window");
     Expect(!TimelineRenderService.RequiresStableSourceClock(asset, rate, false, false, false, true),
         "speed-remapped source must retain its own clock");
+    var vfr = new MediaAsset { HasVideo = true, FramesPerSecond = 24, NominalFramesPerSecond = 30 };
+    Expect(TimelineRenderService.RequiresStableSourceClock(vfr, SequenceFrameRate.Fps24,
+        false, false, false, false), "nominal/average rate disagreement was ignored");
+    var unknown = new MediaAsset { HasVideo = true, FramesPerSecond = 0 };
+    Expect(TimelineRenderService.RequiresStableSourceClock(unknown, rate, false, false, false, false),
+        "unknown cadence must use the stable clock");
     var clip = new RenderClip("source", "original.mp4", 0, 0, 2, 0,
         new ClipEffects(), false, false, "", Array.Empty<ClipKeyframe>(),
         VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0,
@@ -4054,8 +4060,16 @@ Check("mixed-rate source uses the original frame sampling phase", () =>
     var slice = TimelinePreviewGraph.Slice(sequence, position, 1 / rate.Value).Clips.Single();
     var input = TimeRemapFilterBuilder.InputSpan(slice, rate.Value);
     Expect(input.Seek == 0 && input.Length > position &&
-        TimeRemapFilterBuilder.Video(slice, rate).Contains("fps=60000/1001:start_time=",
+        TimeRemapFilterBuilder.Video(slice, rate).Contains("settb=1001/60000,fps=60000/1001:start_time=",
             StringComparison.Ordinal), "one-frame preview reset the original source phase");
+    var child = sequence with { Settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps23_976 } };
+    Expect(TimelineRenderService.RequiresStableSourceClock(null, rate, false, false, false, false, child),
+        "mixed-rate nested source was ignored");
+    var proxy = TemporalVideoHistory.PrepareClock(sequence with
+    {
+        Clips = new[] { clip with { StableVideoClock = false, PreviewVideoPath = "proxy.mp4" } }
+    });
+    Expect(proxy.Clips.Single().StableVideoClock, "fixed-30fps proxy clock was ignored");
 });
 
 Check("fidelity fixture gate rejects matching blank output", () =>
