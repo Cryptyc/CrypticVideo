@@ -116,6 +116,11 @@ internal sealed class GpuCompositePlan
                 "The typed graph supplied an unexpected HLSL operation payload.");
 
             var fx = clip.Effects;
+            // Native timestamp requests do not implement the phase-preserving
+            // software resampling lattice. Prepared CFR media is the only
+            // exception: its frames have already been selected by FFmpeg.
+            if (!preparedByFfmpeg && clip.StableVideoClock)
+                throw new NotSupportedException("Source frame clock requires phase-preserving FFmpeg preparation.");
             if (clip.SourceCorrection is { IsNeutral: false } ||
                 clip.SourceEffects?.Any(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) == true ||
                 clip.IsAudio || clip.NestedSequence is not null ||
@@ -286,6 +291,10 @@ internal sealed class GpuCompositePlan
                     var asset = media.FirstOrDefault(m =>
                         string.Equals(m.FilePath, clip.SourcePath,
                             StringComparison.OrdinalIgnoreCase));
+                    if (!preparedByFfmpeg && asset is not null &&
+                        TimelineRenderService.RequiresStableSourceClock(asset, sequence.FrameRate,
+                            false, false, false, false))
+                        throw new NotSupportedException("Native preview requires matching source/sequence cadence.");
                     if (asset is null || asset.IsMissing ||
                         asset.Width <= 0 || asset.Height <= 0 ||
                         Math.Abs(asset.Width / (double)asset.Height - 16d / 9d) > .005 ||

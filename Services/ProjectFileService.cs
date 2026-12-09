@@ -66,6 +66,7 @@ internal static partial class ProjectFileService
                 Height = m.Height,
                 FramesPerSecond = m.FramesPerSecond,
                 NominalFramesPerSecond = m.NominalFramesPerSecond,
+                VariableFrameCadence = m.VariableFrameCadence,
                 VideoCodec = m.VideoCodec, AudioCodec = m.AudioCodec,
                 PixelFormat = m.PixelFormat, AudioSampleRate = m.AudioSampleRate,
                 AudioChannelLayout = m.AudioChannelLayout,
@@ -361,6 +362,7 @@ internal static partial class ProjectFileService
                 Height = item.Height,
                 FramesPerSecond = item.FramesPerSecond,
                 NominalFramesPerSecond = item.NominalFramesPerSecond,
+                VariableFrameCadence = item.VariableFrameCadence,
                 VideoCodec = item.VideoCodec ?? "", AudioCodec = item.AudioCodec ?? "",
                 PixelFormat = item.PixelFormat ?? "",
                 AudioSampleRate = item.AudioSampleRate,
@@ -550,6 +552,7 @@ internal sealed class MediaEntry
     public int Height { get; set; }
     public double FramesPerSecond { get; set; }
     public double NominalFramesPerSecond { get; set; }
+    public bool? VariableFrameCadence { get; set; }
     public string VideoCodec { get; set; } = "";
     public string AudioCodec { get; set; } = "";
     public string PixelFormat { get; set; } = "";

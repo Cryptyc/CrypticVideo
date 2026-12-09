@@ -10,6 +10,24 @@ if (NativeExportWorker.IsMode(args))
     return;
 }
 
+// Opt-in real-media fidelity matrix; dispatch before the ordinary checks.
+if (args.Length > 0 && args[0] == "--fidelity-v2")
+{
+    try
+    {
+        if (args.Length is < 2 or > 3 || (args.Length == 3 && args[2] != "--software-only"))
+            throw new ArgumentException("Usage: --fidelity-v2 <report-directory> [--software-only]");
+        Environment.ExitCode = await CrypticVideo.Tests.RenderingFidelityV2.RunAsync(
+            args[1], requireNative: args.Length == 2);
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine("FAIL Rendering Fidelity 2.0: " + ex);
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
 // Dispatch isolated stress workers before running the ordinary regression suite.
 if (ReliabilityStress.IsMode(args))
 {
@@ -3985,6 +4003,109 @@ Check("FFV1 cache boundary math preserves absolute frame identity", () =>
             "segment streaming skips/duplicates a cached scrub frame");
     }
 });
+
+Check("fidelity reference uses original export inputs and sparse timestamps", () =>
+{
+    var rate = SequenceFrameRate.Fps59_94;
+    var clip = new RenderClip("source", "original.mp4", 0, 0, 2, .25,
+        new ClipEffects(), false, false, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0,
+        PreviewVideoPath: "proxy.mp4");
+    var sequence = new RenderSequence(new[] { clip }, 2,
+        SequenceSettings.Default with { FrameRate = rate });
+    var arguments = RenderingFidelityService.FullReferenceProcessInfo(sequence,
+        "filter.txt", 3, "ffmpeg").ArgumentList.ToArray();
+    Expect(arguments.Contains("original.mp4") && !arguments.Contains("proxy.mp4"),
+        "export reference opened preview proxy instead of source");
+    int fpsMode = Array.IndexOf(arguments, "-fps_mode");
+    Expect(fpsMode >= 0 && arguments[fpsMode + 1] == "passthrough",
+        "sparse frame samples could be duplicated by CFR output");
+    var graph = RenderingFidelityService.BuildFullReferenceGraph(sequence,
+        new long[] { 0, 7, 99 }, false);
+    Expect(graph.Contains("select='eq(n\\,0)+eq(n\\,7)+eq(n\\,99)',format=bgra[vout]",
+        StringComparison.Ordinal), "reference rewrote or lost sparse frame identities");
+    bool rejected = false;
+    try
+    {
+        RenderingFidelityService.BuildFullReferenceGraph(sequence,
+            new[] { SequenceTimecode.LastExclusive(sequence.DurationSeconds, rate) }, false);
+    }
+    catch (ArgumentException) { rejected = true; }
+    Expect(rejected, "exclusive frame bound accepted as a playable sample");
+});
+
+Check("mixed-rate source uses the original frame sampling phase", () =>
+{
+    var rate = SequenceFrameRate.Fps59_94;
+    var asset = new MediaAsset { HasVideo = true, FramesPerSecond = 24 };
+    Expect(TimelineRenderService.RequiresStableSourceClock(asset, rate, false, false, false, false),
+        "24 fps input lost source phase on a 59.94 fps timeline");
+    Expect(!TimelineRenderService.RequiresStableSourceClock(asset, SequenceFrameRate.Fps24,
+        false, false, false, false), "same-rate source unnecessarily expands input window");
+    Expect(!TimelineRenderService.RequiresStableSourceClock(asset, rate, false, false, false, true),
+        "speed-remapped source must retain its own clock");
+    var vfr = new MediaAsset { HasVideo = true, FramesPerSecond = 24, NominalFramesPerSecond = 30 };
+    Expect(TimelineRenderService.RequiresStableSourceClock(vfr, SequenceFrameRate.Fps24,
+        false, false, false, false), "nominal/average rate disagreement was ignored");
+    var unknown = new MediaAsset { HasVideo = true, FramesPerSecond = 0 };
+    Expect(TimelineRenderService.RequiresStableSourceClock(unknown, rate, false, false, false, false),
+        "unknown cadence must use the stable clock");
+    var clip = new RenderClip("source", "original.mp4", 0, 0, 2, 0,
+        new ClipEffects(), false, false, "", Array.Empty<ClipKeyframe>(),
+        VideoTransitionKind.None, 0, 0, AudioTransitionKind.None, 0, 0,
+        StableVideoClock: true);
+    var sequence = new RenderSequence(new[] { clip }, 2,
+        SequenceSettings.Default with { FrameRate = rate });
+    var position = SequenceTimecode.SecondsAt(1, rate);
+    var slice = TimelinePreviewGraph.Slice(sequence, position, 1 / rate.Value).Clips.Single();
+    var input = TimeRemapFilterBuilder.InputSpan(slice, rate.Value);
+    Expect(input.Seek == 0 && input.Length > position &&
+        TimeRemapFilterBuilder.Video(slice, rate).Contains("settb=1001/60000,fps=60000/1001:start_time=",
+            StringComparison.Ordinal), "one-frame preview reset the original source phase");
+    var child = sequence with { Settings = SequenceSettings.Default with { FrameRate = SequenceFrameRate.Fps23_976 } };
+    Expect(TimelineRenderService.RequiresStableSourceClock(null, rate, false, false, false, false, child),
+        "mixed-rate nested source was ignored");
+    var proxy = TemporalVideoHistory.PrepareClock(sequence with
+    {
+        Clips = new[] { clip with { StableVideoClock = false, PreviewVideoPath = "proxy.mp4" } }
+    });
+    Expect(proxy.Clips.Single().StableVideoClock, "fixed-30fps proxy clock was ignored");
+    bool nativeRejected = false;
+    try { GpuCompositePlan.Build(sequence, new[] { asset }); }
+    catch (NotSupportedException ex) { nativeRejected = ex.Message.Contains("clock",StringComparison.OrdinalIgnoreCase); }
+    Expect(nativeRejected, "native compositor bypassed the required source clock");
+});
+
+Check("fidelity fixture gate rejects matching blank output", () =>
+{
+    var frame = new byte[RenderingFidelityService.FrameBytes];
+    Expect(!CrypticVideo.Tests.RenderingFidelityV2.HasFixtureContent(frame),
+        "black fixture accepted");
+    frame[0] = frame[1] = frame[2] = 255;
+    Expect(CrypticVideo.Tests.RenderingFidelityV2.HasFixtureContent(frame),
+        "nonuniform fixture rejected");
+});
+
+Check("sampled source cadence detects VFR even when metadata rates agree", () =>
+{
+    var uniform = Enumerable.Range(0, 30).Select(i => Math.Round(i * 1001d / 30) / 1000).ToArray();
+    Expect(FfmpegMediaService.VariableCadence(uniform, Array.Empty<double>(), 30000d/1001, .001) == false,
+        "container timebase quantisation was mistaken for VFR");
+    var variable = uniform.ToArray();
+    for (int i = 15; i < variable.Length; i++) variable[i] += .017;
+    Expect(FfmpegMediaService.VariableCadence(variable, Array.Empty<double>(), 30000d/1001, .001) == true,
+        "timestamp discontinuity was not detected");
+    var source = new MediaAsset { HasVideo = true, FramesPerSecond = 30, NominalFramesPerSecond = 30,
+        VariableFrameCadence = true };
+    Expect(TimelineRenderService.RequiresStableSourceClock(source, SequenceFrameRate.Fps30,
+        false,false,false,false), "VFR with matching metadata was admitted to ordinary clock");
+});
+
+Check("fidelity local tile metrics reject hidden regional damage", () =>
+    CrypticVideo.Tests.FidelityRegionMetrics.CheckRegionContract());
+
+Check("fidelity 2.0 HDR code-value metric retains full precision", () =>
+    CrypticVideo.Tests.RenderingFidelityV2.CheckHdrMetricContract());
 
 Check("parity measurements detect pixel errors and produce finite JSON", () =>
 {

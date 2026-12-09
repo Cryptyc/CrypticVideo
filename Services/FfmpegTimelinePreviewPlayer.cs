@@ -710,7 +710,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     }
 
     public static async Task<byte[]?> DecodeStillAsync(RenderSequence sequence,
-        double position, PreviewDecodeMode mode, CancellationToken token)
+        double position, PreviewDecodeMode mode, CancellationToken token,
+        PreviewResolutionMode resolution = PreviewResolutionMode.Adaptive)
     {
         byte[]? first = null;
         await DecodeStillBurstAsync(sequence, position, 1, mode,
@@ -718,7 +719,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             {
                 first = pixels;
                 return Task.CompletedTask;
-            }, token);
+            }, token, resolution: resolution);
         return first;
     }
 

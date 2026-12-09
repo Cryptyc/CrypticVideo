@@ -40,7 +40,12 @@ internal static class RenderingFidelityService
         long Frame, double TimeSeconds,
         Difference SoftwareVsExport,
         Difference? NativeVsExport, Difference? NativeVsSoftware,
-        Difference? DeliveryFormatDelta = null);
+        Difference? DeliveryFormatDelta = null)
+    {
+        public RenderingFidelityRegions.Result? NativeRegions { get; init; }
+        public RenderingFidelityRegions.Result? NativePreviewRegions { get; init; }
+        public RenderingFidelityRegions.Result? SoftwareRegions { get; init; }
+    }
 
     internal sealed record Report(
         string Status, string GraphSha256, string MediaFingerprint,
@@ -57,6 +62,7 @@ internal static class RenderingFidelityService
             "conversion. Not full-resolution, HDR, encoded delivery, monitor " +
             "ICC/display output or complete-timeline certification.";
         public string DeliveryFormatGraphSha256 { get; init; } = "";
+        public NativeGpuCompositor.AdapterIdentity? NativeAdapter { get; init; }
     }
 
     internal static Difference Compare(
@@ -121,8 +127,7 @@ internal static class RenderingFidelityService
             !double.IsFinite(sequence.DurationSeconds) ||
             sequence.DurationSeconds <= 0)
             throw new ArgumentOutOfRangeException(nameof(start));
-        var last = Math.Max(0L,
-            (long)Math.Ceiling(sequence.DurationSeconds * fps - 1e-7) - 1);
+        var last = SequenceTimecode.LastExclusive(sequence.DurationSeconds, sequence.FrameRate) - 1;
         var first = Math.Clamp(SequenceTimecode.FrameAt(start,
             sequence.FrameRate), 0, last);
         var ordered = new List<long>(samples);
@@ -183,7 +188,8 @@ internal static class RenderingFidelityService
         bool deliveryFormat)
     {
         if (frames.Count == 0 || frames.Count > MaximumSamples ||
-            frames.Any(frame => frame < 0) ||
+            frames.Any(frame => frame < 0 || frame >= SequenceTimecode.LastExclusive(
+                sequence.DurationSeconds, sequence.FrameRate)) ||
             !frames.SequenceEqual(frames.Distinct().OrderBy(frame => frame)))
             throw new ArgumentException(
                 "Reference sample frame numbers must be unique, ordered and bounded.");
@@ -195,15 +201,37 @@ internal static class RenderingFidelityService
                 "Unexpected production SDR export format; parity cannot " +
                 "safely bypass the output colour conversion.");
         var selection = string.Join("+", frames.Select(frame =>
-            $"eq(n\\,{frame})"));
+            "eq(n\\," + frame.ToString(System.Globalization.CultureInfo.InvariantCulture) + ")"));
         var conversion = deliveryFormat ? "format=yuv420p" : "format=bgra";
         return graph[..^output.Length] + conversion +
             "[cv_fidelity_full];[cv_fidelity_full]select='" + selection +
-            "',setpts=N/(" + sequence.FrameRate.Ffmpeg +
-            "*TB),format=bgra[vout]";
+            "',format=bgra[vout]";
     }
 
-    private static async Task<IReadOnlyDictionary<long, byte[]>>
+    // Export input assembly must not open preview proxies or use a
+    // preview-specific input span. Preserve selected frame timestamps and
+    // disable FFmpeg's CFR duplication of gaps between sparse samples.
+    internal static ProcessStartInfo FullReferenceProcessInfo(RenderSequence sequence,
+        string script, int samples, string executable)
+    {
+        if (samples is < 1 or > MaximumSamples)
+            throw new ArgumentOutOfRangeException(nameof(samples));
+        var info = new ProcessStartInfo
+        {
+            FileName = executable, UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin",
+            "-filter_complex_threads", "2" }) info.ArgumentList.Add(arg);
+        TimelineRenderService.AppendExportInputs(info, sequence);
+        foreach (var arg in new[] { "-/filter_complex", script, "-map", "[vout]",
+            "-an", "-fps_mode", "passthrough", "-pix_fmt", "bgra",
+            "-threads:v", "1", "-frames:v", samples.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            "-f", "rawvideo", "pipe:1" }) info.ArgumentList.Add(arg);
+        return info;
+    }
+
+    internal static async Task<IReadOnlyDictionary<long, byte[]>>
         RenderFullReferenceAsync(RenderSequence sequence,
         IReadOnlyList<long> frames, bool deliveryFormat,
         CancellationToken cancellation)
@@ -218,14 +246,14 @@ internal static class RenderingFidelityService
             await File.WriteAllTextAsync(script,
                 BuildFullReferenceGraph(sequence, frames, deliveryFormat),
                 cancellation);
-            // Selected frames are re-timestamped into a consecutive stream,
-            // so StartProcess may request exactly the sample count. This
-            // traverses the full production graph once per comparison mode.
-            child = await ChildProcess.StartScheduledTrackedAsync(
-                () => FfmpegTimelinePreviewPlayer.StartProcess(sequence, script,
-                    video: true, hardware: false, maxFrames: frames.Count),
+            // Preserve the source timebase; passthrough prevents sparse
+            // selections from being duplicated to fill their timestamp gaps.
+            // Stop once the last requested sample is emitted.
+            child = await ChildProcess.StartScheduledAsync(
+                FullReferenceProcessInfo(sequence, script, frames.Count,
+                    FfmpegMediaService.FindTool("ffmpeg")),
                 "Fidelity export reference", cancellation, GlobalResourceManager.Priority.Normal,
-                cpu: 2, disk: 2, drainErrors: false);
+                cpu: 2, disk: 2, drainErrors: false, executionLimit: TimeSpan.FromMinutes(3));
             process = child.Process;
             cancellation = child.ExecutionToken;
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
@@ -379,11 +407,16 @@ internal static class RenderingFidelityService
     internal static async Task<Report> RunAsync(
         RenderSequence snapshot, IReadOnlyList<MediaAsset> media,
         double at, int samples, IProgress<string>? progress,
-        CancellationToken cancellation)
+        CancellationToken cancellation, IReadOnlyList<long>? frameIndices = null,
+        string? spatialReportDirectory = null)
     {
         if (samples is < 1 or > MaximumSamples)
             throw new ArgumentOutOfRangeException(nameof(samples));
-        var frames = SelectFrames(snapshot, at, samples);
+        IReadOnlyList<long> frames = frameIndices?.ToArray() ?? SelectFrames(snapshot, at, samples);
+        if (TimelineNestedGraph.LeafInputs(snapshot).Any(c => !c.IsAudio && c.PreviewVideoPath is not null))
+            throw new ArgumentException("Fidelity audit requires an original-media snapshot.", nameof(snapshot));
+        if (frames.Count != samples && frameIndices is not null)
+            throw new ArgumentException("Explicit fidelity samples must match the requested count.", nameof(frameIndices));
         if (frames.Count == 0)
             throw new InvalidOperationException("No frames remain to validate.");
 
@@ -416,6 +449,7 @@ internal static class RenderingFidelityService
         string? gpuError = null;
         var gpuAttempted = false;
         NativeGpuCompositor? native = null;
+        NativeGpuCompositor.AdapterIdentity? nativeAdapter = null;
         GpuCompositePlan? plan = null;
         if (!OperatingSystem.IsWindows() || !NativeGpuDecoder.IsInstalled)
             gpuError = "The optional native D3D11VA/HLSL module is unavailable.";
@@ -425,6 +459,7 @@ internal static class RenderingFidelityService
             {
                 plan = GpuCompositePlan.Build(snapshot, media);
                 native = NativeGpuCompositor.Open(plan, Width, Height);
+                nativeAdapter = native.ReadAdapterIdentity();
             }
             catch (Exception ex) when (
                 ex is NotSupportedException or InvalidOperationException or
@@ -451,6 +486,17 @@ internal static class RenderingFidelityService
                 var preview = await RenderPreviewAsync(
                     snapshot, time, cancellation);
                 var softwareDiff = Compare(reference, preview, Limits.Software);
+                RenderingFidelityRegions.Result? softwareRegions = null, nativeRegions = null, nativePreviewRegions = null;
+                if (spatialReportDirectory is not null)
+                {
+                    softwareRegions = RenderingFidelityRegions.Compare(reference, preview, Limits.Software);
+                    if (!softwareRegions.Passed)
+                    {
+                        softwareDiff = softwareDiff with { Passed = false };
+                        RenderingFidelityRegions.WriteDiff(Path.Combine(spatialReportDirectory,
+                            $"frame-{frame}-audit-software.ppm"), reference, preview);
+                    }
+                }
                 var formatDelta = Compare(reference, delivery[frame],
                     Limits.Software); // informational only: YUV420p is lossy.
                 Difference? nativeExport = null, nativePreview = null;
@@ -463,6 +509,23 @@ internal static class RenderingFidelityService
                             cancellation);
                         nativeExport = Compare(reference, gpuPixels, Limits.Native);
                         nativePreview = Compare(preview, gpuPixels, Limits.Native);
+                        if (spatialReportDirectory is not null)
+                        {
+                            nativeRegions = RenderingFidelityRegions.Compare(reference, gpuPixels, Limits.Native);
+                            nativePreviewRegions = RenderingFidelityRegions.Compare(preview, gpuPixels, Limits.Native);
+                            if (!nativeRegions.Passed)
+                            {
+                                nativeExport = nativeExport with { Passed = false };
+                                RenderingFidelityRegions.WriteDiff(Path.Combine(spatialReportDirectory,
+                                    $"frame-{frame}-native-reference.ppm"), reference, gpuPixels);
+                            }
+                            if (!nativePreviewRegions.Passed)
+                            {
+                                nativePreview = nativePreview with { Passed = false };
+                                RenderingFidelityRegions.WriteDiff(Path.Combine(spatialReportDirectory,
+                                    $"frame-{frame}-native-preview.ppm"), preview, gpuPixels);
+                            }
+                        }
                     }
                     catch (OperationCanceledException) { throw; }
                     catch (Exception ex)
@@ -476,7 +539,9 @@ internal static class RenderingFidelityService
                     }
                 }
                 results.Add(new FrameResult(frame, time, softwareDiff,
-                    nativeExport, nativePreview, formatDelta));
+                    nativeExport, nativePreview, formatDelta)
+                { SoftwareRegions = softwareRegions, NativeRegions = nativeRegions,
+                    NativePreviewRegions = nativePreviewRegions });
             }
         }
         finally { native?.Dispose(); }
@@ -503,7 +568,8 @@ internal static class RenderingFidelityService
             "display-ICC, encoded-delivery or all-frame certification.")
         {
             FfmpegSha256 = ffmpegSha256,
-            DeliveryFormatGraphSha256 = formatGraphSha256
+            DeliveryFormatGraphSha256 = formatGraphSha256,
+            NativeAdapter = nativeAdapter
         };
     }
 

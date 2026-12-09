@@ -1701,6 +1701,26 @@ public:
             if(entry.raster.texture) stats.rasterBytes+=static_cast<uint64_t>(_width)*_height*4;
         return stats;
     }
+    // Diagnostic query on the actual device, not an enumeration that
+    // guesses which adapter D3D11 selected. Driver version is optional
+    // because CheckInterfaceSupport is unavailable on some WDDM drivers.
+    int AdapterInfo(wchar_t* name,int capacity,uint32_t* vendor,uint32_t* device,
+        uint64_t* driverVersion) noexcept {
+        if(!name || capacity<2 || !vendor || !device || !driverVersion) return -1;
+        ComPtr<IDXGIDevice> dxgi;
+        ComPtr<IDXGIAdapter> adapter;
+        DXGI_ADAPTER_DESC desc{};
+        if(FAILED(_device.As(&dxgi)) || FAILED(dxgi->GetAdapter(&adapter)) ||
+            FAILED(adapter->GetDesc(&desc))) return -1;
+        int i=0;
+        for(;i<capacity-1 && i<127 && desc.Description[i];++i)name[i]=desc.Description[i];
+        name[i]=0;
+        *vendor=desc.VendorId;*device=desc.DeviceId;*driverVersion=0;
+        LARGE_INTEGER version{};
+        if(SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice),&version)))
+            *driverVersion=static_cast<uint64_t>(version.QuadPart);
+        return 0;
+    }
     FrameMetrics Metrics() const noexcept {return _metrics;}
     double InputWaitMs() const noexcept {return _inputWaitMs;}
     int Count() const {return static_cast<int>(_sources.size());}
@@ -2056,6 +2076,12 @@ __declspec(dllexport) int __cdecl cv_composite_trim_paused(
 }
 __declspec(dllexport) double __cdecl cv_composite_input_wait_ms(void* handle) noexcept {
     return handle ? reinterpret_cast<Compositor*>(handle)->InputWaitMs() : -1;
+}
+__declspec(dllexport) int __cdecl cv_composite_adapter_info(
+    void* handle,wchar_t* name,int capacity,uint32_t* vendor,uint32_t* device,
+    uint64_t* driverVersion) noexcept {
+    return handle ? reinterpret_cast<Compositor*>(handle)->AdapterInfo(name,capacity,
+        vendor,device,driverVersion) : -1;
 }
 __declspec(dllexport) int __cdecl cv_composite_metrics(
     void* handle,FrameMetrics* metrics) noexcept {

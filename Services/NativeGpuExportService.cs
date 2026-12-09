@@ -192,7 +192,7 @@ internal static class NativeGpuExportService
                 if (!asset.HasVideo || asset.ColourInfo is not { FullRange: false, Rgb: false } info ||
                     info.BitDepth != (hdr ? 10 : 8) || info.Profile != settings.OutputColour ||
                     (hdr ? asset.PixelFormat is not ("yuv420p10le" or "p010le") : asset.PixelFormat is not ("yuv420p" or "nv12")) ||
-                    asset.RotationDegrees != 0 ||
+                    asset.RotationDegrees != 0 || asset.VariableFrameCadence == true ||
                     !double.IsFinite(asset.FramesPerSecond) ||
                     !double.IsFinite(asset.NominalFramesPerSecond) ||
                     Math.Abs(asset.FramesPerSecond - sequence.FramesPerSecond) > .001 ||

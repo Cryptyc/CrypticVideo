@@ -140,6 +140,27 @@ internal static class TimelineRenderService
             new HashSet<string>(StringComparer.Ordinal), requirePreparedStabilization));
     }
 
+    // Preserve the source sampling phase when the source and sequence
+    // clocks differ. A one-frame input seek otherwise resets fps conversion
+    // at the first decoded source frame, unlike the full export graph.
+    // Reuse the bounded lead/tail clock already used by temporal effects.
+    internal static bool RequiresStableSourceClock(MediaAsset? asset, SequenceFrameRate rate,
+        bool audio, bool still, bool adjustment, bool remapped, RenderSequence? nested = null)
+    {
+        if (audio || still || adjustment || remapped) return false;
+        if (nested is not null) return nested.FrameRate != rate;
+        if (asset is not { HasVideo: true }) return false;
+        var average = asset.FramesPerSecond;
+        var nominal = asset.NominalFramesPerSecond;
+        // Unknown or contradictory probe rates must not take the simple
+        // seek path. A nominal/average disagreement is a VFR warning, not
+        // proof that equal metadata implies constant frame duration.
+        return asset.VariableFrameCadence == true || !double.IsFinite(average) || average <= 0 ||
+            Math.Abs(average - rate.Value) > .001 ||
+            (double.IsFinite(nominal) && nominal > 0 &&
+                (Math.Abs(nominal - average) > .001 || Math.Abs(nominal - rate.Value) > .001));
+    }
+
     private static RenderSequence CaptureSequence(EditorProject project,
         EditorSequence sequence, HashSet<string> visiting,
         bool requirePreparedStabilization)
@@ -291,6 +312,8 @@ internal static class TimelineRenderService
                     SourceAudioMapping: asset?.SourceSettings.AudioMapping ?? SourceAudioMapping.Original,
                     SourceEffects: RenderSnapshotReuse.DetachStack(asset?.SourceSettings.Effects),
                     ClipId: clip.Id, SourceGeneration: asset?.SourceGeneration ?? "",
+                    StableVideoClock: RequiresStableSourceClock(asset, sequence.Settings.FrameRate,
+                        clip.IsAudio, still, clip.IsAdjustmentLayer, clip.TimeRemap.Enabled, nested),
                      MaskSourceAspect: nested?.Settings.AspectRatio??MaskGeometry.SourceAspect(asset,sequence.Settings.AspectRatio),
                     ColourInfo: asset?.ColourInfo ??
                         (nested is not null ? new MediaColourInfo(

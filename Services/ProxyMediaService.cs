@@ -22,6 +22,7 @@ internal sealed record ProxyUpdate(string Name, ProxyState State,
 /// </summary>
 internal sealed class ProxyMediaService : IDisposable
 {
+    internal const int ProxyFramesPerSecond = 30;
     private const string RecipeVersion = "mpeg4-960x540-30fps-v1";
     private const long MaxCacheBytes = 4L * 1024 * 1024 * 1024;
     private const long MinimumReadyBytes = 1024;
@@ -354,7 +355,7 @@ internal sealed class ProxyMediaService : IDisposable
                 "-stats_period", "1", "-progress", "pipe:1",
                 "-threads", "2", "-i", job.Source,
                 "-map", "0:v:0", "-an", "-sn", "-dn",
-                "-vf", "fps=30,scale=960:540:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+                "-vf", $"fps={ProxyFramesPerSecond},scale=960:540:force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
                 "-c:v", "mpeg4", "-q:v", "5", "-g", "30", "-bf", "0",
                 "-pix_fmt", "yuv420p", "-threads", "2",
                 "-movflags", "+faststart", "-y", staging

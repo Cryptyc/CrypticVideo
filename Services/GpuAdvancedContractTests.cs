@@ -295,11 +295,22 @@ internal static class GpuAdvancedContractTests
                     SourcePath=hdrPath,Effects=new ClipEffects(),Fit=CanvasFit.Fit,
                     VideoTransition=VideoTransitionKind.None,VideoFadeIn=0,VideoFadeOut=0,ColourInfo=info};
                 var asset=new MediaAsset {FilePath=hdrPath,HasVideo=true,Width=1920,Height=1080,
-                    ColourInfo=info,DurationSeconds=4};
+                    ColourInfo=info,DurationSeconds=4,
+                    FramesPerSecond=Sequence(clip).FrameRate.Value,
+                    NominalFramesPerSecond=Sequence(clip).FrameRate.Value,
+                    VariableFrameCadence=false};
                 var sequence=Sequence(clip) with {ColourSettings=new ColourManagementSettings(WorkingSpace:profile)};
                 var native=GpuCompositePlan.Build(sequence,new[]{asset},nativeHdr:true);
                 Require(native.NativeHdrProfile==profile && native.Layers.Count==1,
                     "explicit matching HDR plan admitted");
+                var wrongClock = sequence with
+                {
+                    Clips = new[] { clip with { StableVideoClock = true } }
+                };
+                bool clockRejected = false;
+                try { GpuCompositePlan.Build(wrongClock,new[]{asset},nativeHdr:true); }
+                catch (NotSupportedException) { clockRejected = true; }
+                Require(clockRejected,"native HDR plan bypassed the stable-source clock restriction");
                 foreach(var invalid in new[]{
                     clip with {ColourInfo=info with {BitDepth=8}},
                     clip with {ColourInfo=info with {Override=info.Detected}},

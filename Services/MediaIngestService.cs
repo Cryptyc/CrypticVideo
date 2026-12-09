@@ -90,7 +90,9 @@ internal static class MediaIngestService
             issues.Add("HDR footage: preserve source bit depth and colour metadata.");
         if(asset.ColourInfo.BitDepth>8)
             issues.Add("High-bit-depth footage needs a colour-preserving workflow.");
-        if (asset.HasVideo && asset.NominalFramesPerSecond > 0 &&
+        if (asset.HasVideo && asset.VariableFrameCadence == true)
+            issues.Add("Irregular or inconsistent source cadence detected; use phase-preserving software rendering or conform media.");
+        else if (asset.HasVideo && asset.NominalFramesPerSecond > 0 &&
             asset.FramesPerSecond > 0 &&
             Math.Abs(asset.NominalFramesPerSecond-asset.FramesPerSecond) /
                 asset.NominalFramesPerSecond > .012)
@@ -354,6 +356,7 @@ internal static class MediaIngestService
             HasAudio=probed.HasAudio,Width=probed.Width,Height=probed.Height,
             FramesPerSecond=probed.FramesPerSecond,
             NominalFramesPerSecond=probed.NominalFramesPerSecond,
+            VariableFrameCadence=probed.VariableFrameCadence,
             VideoCodec=probed.VideoCodec, AudioCodec=probed.AudioCodec,
             PixelFormat=probed.PixelFormat,
             AudioSampleRate=probed.AudioSampleRate,

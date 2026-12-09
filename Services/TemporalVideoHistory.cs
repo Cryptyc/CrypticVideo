@@ -44,13 +44,18 @@ internal static class TemporalVideoHistory
     {
         if (depth > 32)
             throw new InvalidOperationException("Nested temporal render graph exceeds its depth limit.");
-        if (!inherited && !NeedsClock(sequence)) return sequence;
+        var temporal = inherited || NeedsClock(sequence);
         var changed = false;
         var clips = sequence.Clips.Select(c =>
         {
-            var nested = c.NestedSequence is { } child ? PrepareClock(child, true, depth + 1) : null;
-            var stable = c.StableVideoClock || (!c.IsAudio && !c.IsStillImage &&
-                !c.IsAdjustmentLayer && !c.TimeRemap.Enabled);
+            var nested = c.NestedSequence is { } child ? PrepareClock(child, temporal, depth + 1) : null;
+            // The actual proxy stream is generated at a fixed cadence.
+            // Do not assume it retains the original's source frame rate.
+            var proxyClock = !string.IsNullOrEmpty(c.PreviewVideoPath) &&
+                Math.Abs(sequence.FramesPerSecond - ProxyMediaService.ProxyFramesPerSecond) > .001;
+            var nestedClock = nested is not null && nested.FrameRate != sequence.FrameRate;
+            var stable = c.StableVideoClock || ((temporal || proxyClock || nestedClock) &&
+                !c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer && !c.TimeRemap.Enabled);
             if (ReferenceEquals(nested, c.NestedSequence) && stable == c.StableVideoClock) return c;
             changed = true;
             return c with { NestedSequence = nested, StableVideoClock = stable };
@@ -107,7 +112,8 @@ internal static class TemporalVideoHistory
     }
 
     internal static bool HasClockEffects(RenderSequence sequence) => NeedsClock(sequence) ||
-        sequence.Clips.Any(c => c.StableVideoClock);
+        sequence.Clips.Any(c => c.StableVideoClock ||
+            c.NestedSequence is { } child && HasClockEffects(child));
 
     internal static bool HasEffects(RenderSequence sequence) =>
         sequence.Clips.Any(c => Visible(sequence, c) &&

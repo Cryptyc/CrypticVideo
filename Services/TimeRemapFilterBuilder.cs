@@ -63,9 +63,15 @@ internal static class TimeRemapFilterBuilder
             var origin = clip.SourceIn - clip.SoftwareEffectTimeOffset;
             // Do not reset to the first decoded frame: that would shift
             // the 24->30 (or VFR->CFR) sampling phase on every window.
-            // Round the offset on a common microsecond timebase before fps.
+            // Quantise absolute clip-local PTS onto the exact destination
+            // grid BEFORE fps. Otherwise fps rounds the input and output
+            // start_time offsets separately (e.g. 23.976 -> 59.94), and
+            // a sliced preview can cross a different rounding boundary.
+            // The destination TB makes both offsets integer frame units.
+            var grid = frameRate.Denominator.ToString(CultureInfo.InvariantCulture) + "/" +
+                frameRate.Numerator.ToString(CultureInfo.InvariantCulture);
             return $"trim=start={Precise(Math.Max(0, origin - stableSeek))},settb=AVTB," +
-                $"setpts=PTS+round(({Precise(stableSeek - origin)})/TB)," +
+                $"setpts=PTS+round(({Precise(stableSeek - origin)})/TB),settb={grid}," +
                 $"fps={rate}:start_time={Precise(clip.SoftwareEffectTimeOffset)}," +
                 $"trim=duration={duration},setpts=PTS-STARTPTS,";
         }
