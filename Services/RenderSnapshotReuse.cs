@@ -31,8 +31,9 @@ internal static class RenderSnapshotReuse
     }
 
     private static bool StackEqual(StackEffect a, StackEffect b) =>
-        (a with { AmountKeys = null }) == (b with { AmountKeys = null }) &&
-        Same(a.AmountKeys, b.AmountKeys);
+        (a with { AmountKeys = null, Parameter1Keys=null, Parameter2Keys=null }) ==
+        (b with { AmountKeys = null, Parameter1Keys=null, Parameter2Keys=null }) &&
+        Same(a.AmountKeys,b.AmountKeys) && Same(a.Parameter1Keys,b.Parameter1Keys) && Same(a.Parameter2Keys,b.Parameter2Keys);
 
     private static bool MaskEqual(ClipMask a, ClipMask b) =>
         (a with { Track = null, PolygonVertices = null, PolygonKeys = null, PolygonRingCounts = null }) ==
@@ -77,7 +78,7 @@ internal static class RenderSnapshotReuse
     // Capture detaches nested collection payloads before sharing them with
     // a later snapshot. Record equality alone cannot prove array contents.
     internal static IReadOnlyList<StackEffect>? DetachStack(IReadOnlyList<StackEffect>? stack) =>
-        stack?.Select(x => x with { AmountKeys = x.AmountKeys?.ToArray() }).ToArray();
+        stack?.Select(StackEffectAutomation.Detach).ToArray();
 
     internal static IReadOnlyList<Vst3EffectInstance>? DetachVst(IReadOnlyList<Vst3EffectInstance>? chain) =>
         chain?.Select(x => x with { Parameters = x.Parameters?.Select(p =>

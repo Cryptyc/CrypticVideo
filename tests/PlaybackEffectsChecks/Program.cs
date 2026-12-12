@@ -1443,6 +1443,13 @@ Check("native GPU export admission preserves software, HDR, professional and fra
     Expect(NativeGpuExportService.ParityFrames(sequence).SequenceEqual(
         new long[] { 0, 1, 30, 60, 89, 118, 119 }),
         "native parity samples do not cover the complete timeline");
+    var pulse=StackEffectRules.Create(StackEffectKind.Vignette) with {
+        Parameter1Keys=new[]{new StackAmountKeyframe(SequenceTimecode.SecondsAt(43,rate),.2),
+            new StackAmountKeyframe(SequenceTimecode.SecondsAt(46,rate),.8)} };
+    var effectSamples=NativeGpuExportService.ParityFrames(sequence with { Clips=new[]{clip with {
+        Effects=clip.Effects with { EffectStack=new[]{pulse} } }} });
+    Expect(new long[]{42,43,44,45,46,47}.All(effectSamples.Contains),
+        "native delivery proof omitted secondary effect keys");
     Expect(NativeGpuExportService.ParityFrames(sequence with {
         DurationSeconds = SequenceTimecode.SecondsAt(1, rate),
         Clips = new[] { clip with { Duration = SequenceTimecode.SecondsAt(1, rate) } }

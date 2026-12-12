@@ -10,7 +10,7 @@ namespace CrypticVideo.Services;
 internal static class NativeExportWorker
 {
     internal const string Argument = "--native-export-worker";
-    private const int Magic = 0x43564539; // CVE9: HDR profile and light metadata
+    private const int Magic = 0x43564541; // CVEA: extended ordered-effect descriptors
     private const byte Ack = 0xAC;
     private static readonly TimeSpan OperationLimit = TimeSpan.FromSeconds(45);
 

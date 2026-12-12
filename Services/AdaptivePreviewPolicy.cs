@@ -69,7 +69,7 @@ internal static class AdaptivePreviewPolicy
 
     private static int VideoEffectCost(IEnumerable<StackEffect>? effects) =>
         (effects ?? Array.Empty<StackEffect>()).Where(e => e.Enabled &&
-            !StackEffectRules.IsAudio(e.Kind)).Sum(e => e.Kind switch
+            !StackEffectRules.IsAudio(e.Kind)).Sum(e => StackEffectRules.EndpointBranches(e)*(e.Kind switch
         {
             // Expensive per-pixel expressions, multi-pass and history
             // filters are weighted for preview resolution/window policy.
@@ -82,7 +82,7 @@ internal static class AdaptivePreviewPolicy
             StackEffectKind.LensFlare or StackEffectKind.ChromaticAberration or
                 StackEffectKind.Displacement or StackEffectKind.LensDistortion => 2,
             _ => 1
-        });
+        }));
 
     internal static int EffectiveVideoEffects(RenderClip clip) =>
         (clip.SourceCorrection is { IsNeutral: false } ? 1 : 0) +

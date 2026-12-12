@@ -27,8 +27,7 @@ internal sealed record ClipAttributeSnapshot(string SourceName, TimelineClip Val
         // Record instances are immutable, but their automation collections
         // can be mutable. Snapshot those too, not just the outer list.
         copy.EffectStack.Clear();
-        copy.EffectStack.AddRange(source.EffectStack.Select(effect =>
-            effect with { AmountKeys = effect.AmountKeys?.ToArray() }));
+        copy.EffectStack.AddRange(source.EffectStack.Select(StackEffectAutomation.Detach));
         return new ClipAttributeSnapshot(source.Name, copy, asset?.SourceGeneration);
     }
 
@@ -189,7 +188,9 @@ internal static class ClipAttributeEditing
                     AmountKeys = effect.AmountKeys?.Select(key => key with
                     {
                         Time = Math.Clamp(key.Time * ratio, 0, target.Duration)
-                    }).ToArray()
+                    }).ToArray(),
+                    Parameter1Keys=effect.Parameter1Keys?.Select(key=>key with { Time=Math.Clamp(key.Time*ratio,0,target.Duration) }).ToArray(),
+                    Parameter2Keys=effect.Parameter2Keys?.Select(key=>key with { Time=Math.Clamp(key.Time*ratio,0,target.Duration) }).ToArray()
                 }).ToArray();
             if (effects.Length + target.EffectStack.Count(effect =>
                     StackEffectRules.IsAudio(effect.Kind) == video) >
@@ -303,7 +304,7 @@ internal static class ClipAttributeEditing
                     var next = effect with
                     {
                         Amount = amount,
-                        AmountKeys = Array.Empty<StackAmountKeyframe>()
+                        AmountKeys = Array.Empty<StackAmountKeyframe>(), AmountEndpoints=null
                     };
                     if (next == effect || (effect.Amount == amount &&
                         (effect.AmountKeys?.Count ?? 0) == 0)) continue;

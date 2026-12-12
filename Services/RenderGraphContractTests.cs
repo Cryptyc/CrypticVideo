@@ -185,6 +185,15 @@ internal static class RenderGraphContractTests
         var changed = RenderExecutionGraphBuilder.Build(Sequence(altered), request, same);
         Require(changed.Delta.DirtyNodes.Any(id => changed.Find(id).Stage == RenderStage.VideoEffects),
             "animated amount edit not invalidated");
+        RenderClip Secondary(double end) => a with { Effects=new ClipEffects(EffectStack:new[]{
+            StackEffectRules.Create(StackEffectKind.Vignette) with { Id="secondary-fx",
+                Parameter1Keys=new[]{new StackAmountKeyframe(0,.2),new StackAmountKeyframe(2,end)} }}) };
+        var secondary=RenderExecutionGraphBuilder.Build(Sequence(Secondary(.8)),request);
+        var secondarySame=RenderExecutionGraphBuilder.Build(Sequence(Secondary(.8)),request,secondary);
+        Require(secondarySame.Delta.DirtyNodes.Count==0,"Equal secondary keys invalidated graph.");
+        var secondaryChanged=RenderExecutionGraphBuilder.Build(Sequence(Secondary(.7)),request,secondarySame);
+        Require(secondaryChanged.Delta.DirtyNodes.Any(id=>secondaryChanged.Find(id).Stage==RenderStage.VideoEffects),
+            "Secondary key edit must invalidate effect stage.");
 
         var child = Clip("nested-leaf",1,false,false) with { ClipId = "child" };
         var nested = Clip("nested-ref",1,false,false) with

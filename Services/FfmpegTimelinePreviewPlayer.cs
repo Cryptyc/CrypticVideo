@@ -736,7 +736,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
             c.VideoTransition == VideoTransitionKind.None &&
             (c.Effects.Masks?.Count ?? 0) == 0 &&
             !(c.SoftwareEffectStack ?? c.Effects.EffectStack ?? Array.Empty<StackEffect>())
-                .Any(e => e.Enabled && e.AmountKeys is { Count: > 0 }) &&
+                .Any(e => e.Enabled && StackEffectRules.HasKeys(e)) &&
             (c.NestedSequence is null || InspectionTileSafe(c.NestedSequence)));
 
     public static async Task DecodeHighQualityStillAsync(

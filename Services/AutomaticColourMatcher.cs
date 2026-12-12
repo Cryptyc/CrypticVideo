@@ -56,7 +56,10 @@ internal static class AutomaticColourMatcher
             .Select(e => e with
             {
                 Amount = StackEffectAutomation.Evaluate(e, localTime),
-                AmountKeys = Array.Empty<StackAmountKeyframe>()
+                AmountKeys = Array.Empty<StackAmountKeyframe>(),
+                Parameter1 = e.Parameter1Keys is { Count: > 0 } ? StackEffectAutomation.Evaluate(e,localTime,1) : e.Parameter1,
+                Parameter2 = e.Parameter2Keys is { Count: > 0 } ? StackEffectAutomation.Evaluate(e,localTime,2) : e.Parameter2,
+                Parameter1Keys=null,Parameter2Keys=null
             }).ToArray());
 
     public static async Task<ColourMatchStatistics> SampleAsync(

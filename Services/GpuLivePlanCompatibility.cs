@@ -34,7 +34,7 @@ internal static class GpuLivePlanCompatibility
         {
             var before = current.Layers[index];
             var after = next.Layers[index];
-            if (before.IsAdjustment != after.IsAdjustment ||
+            if (before.IsAdjustment != after.IsAdjustment || before.ExactClock != after.ExactClock ||
                 !string.Equals(current.SourcePaths[index],
                     next.SourcePaths[index], StringComparison.OrdinalIgnoreCase))
                 return false;

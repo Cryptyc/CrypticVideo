@@ -49,7 +49,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto composite = ReadShader(root / "GpuCompositor.cpp");
         const auto scopes = ReadShader(root / "GpuScopes.h");
         bool pass = true;
-        for (const char* entry : {"PSMain", "PSHdr", "PSHdrDisplay", "PSMask"})
+        for (const char* entry : {"PSMain", "PSHdr", "PSHdrDisplay", "PSMask", "PSStack"})
             pass &= Compile(composite, "GpuComposite.hlsl", entry, "ps_4_0", D3DCOMPILE_ENABLE_STRICTNESS);
         pass &= Compile(composite, "GpuComposite.hlsl", "VSMain", "vs_4_0", D3DCOMPILE_ENABLE_STRICTNESS);
         pass &= Compile(scopes, "GpuScopes.h", "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3);

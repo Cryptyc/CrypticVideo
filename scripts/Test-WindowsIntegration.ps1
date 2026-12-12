@@ -256,7 +256,7 @@ try {
         $exportFixture = Join-Path $media 'native-export-rec709.mp4'
         Invoke-Step 'native-export-fixture' $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i','testsrc2=size=1920x1080:rate=30','-f','lavfi','-i','sine=frequency=440:sample_rate=48000','-t','4','-map','0:v:0','-map','1:a:0','-vf','setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709','-c:v','libx264','-preset','veryfast','-pix_fmt','yuv420p','-color_range','tv','-colorspace','bt709','-color_trc','bt709','-color_primaries','bt709','-c:a','aac','-movflags','+write_colr',$exportFixture) -Needs @('ffmpeg-version')
         Invoke-Step 'gpu-decode' (Join-Path $app 'gpu-native/CrypticVideo.GpuDecodeSmoke.exe') @($a) -Needs $gpuNeeds -PassPattern 'GPU-native decoder smoke test PASSED'
-        Invoke-Step 'gpu-composite' (Join-Path $app 'gpu-native/CrypticVideo.GpuCompositeSmoke.exe') @($a,$b) -Needs $gpuNeeds -PassPattern 'GPU compositor shaders and fixed output pool PASSED' -SkipPattern 'SKIPPED'
+        Invoke-Step 'gpu-composite' (Join-Path $app 'gpu-native/CrypticVideo.GpuCompositeSmoke.exe') @($a,$b,$exportFixture) -Needs ($gpuNeeds+@('native-export-fixture')) -PassPattern 'GPU compositor shaders and fixed output pool PASSED' -SkipPattern 'SKIPPED'
         $fidelity = Join-Path $root 'fidelity'
         Run-Checks 'gpu-fidelity' @('--fidelity-matrix',$a,$b,$fidelity) -Needs ($mediaNeeds+$gpuNeeds) -TimeoutSeconds 1800
         if ($steps | Where-Object { $_.name -eq 'gpu-fidelity' -and $_.status -eq 'Passed' }) {

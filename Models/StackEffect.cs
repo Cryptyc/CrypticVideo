@@ -37,6 +37,10 @@ public enum StackEffectKind
 public sealed record StackAmountKeyframe(
     double Time, double Amount, KeyframeEasing Easing = KeyframeEasing.Linear);
 
+// A crop retains the appearance basis of its original animation. A newly
+// authored envelope resets the basis; old projects derive it from their keys.
+public sealed record StackEndpointRange(double Low,double High);
+
 public sealed record StackEffect(
     string Id, StackEffectKind Kind, double Amount, bool Enabled = true,
     ColorGrade? Grade = null,
@@ -46,7 +50,13 @@ public sealed record StackEffect(
     string GroupId = "", string GroupName = "",
     bool? GroupEnabledBeforeBypass = null,
     // Optional immutable per-kind controls; null preserves older project defaults.
-    double? Parameter1 = null, double? Parameter2 = null);
+    double? Parameter1 = null, double? Parameter2 = null,
+    IReadOnlyList<StackAmountKeyframe>? Parameter1Keys = null,
+    IReadOnlyList<StackAmountKeyframe>? Parameter2Keys = null,
+    StackEndpointRange? AmountEndpoints = null,
+    StackEndpointRange? Parameter1Endpoints = null,
+    StackEndpointRange? Parameter2Endpoints = null,
+    int GrainHashVersion = 0);
 
 /// <summary>Single source for slider limits, initial settings and validation.</summary>
 internal static class StackEffectRules
@@ -173,6 +183,30 @@ internal static class StackEffectRules
         !value.HasValue || (Parameter(kind, slot) is { } range &&
             double.IsFinite(value.Value) && value.Value >= range.Min && value.Value <= range.Max);
 
+    public static bool HasParameterKeys(StackEffect effect) =>
+        effect.Parameter1Keys is { Count: > 0 } || effect.Parameter2Keys is { Count: > 0 };
+    public static bool HasKeys(StackEffect effect) => effect.AmountKeys is { Count: > 0 } || HasParameterKeys(effect);
+    public static StackEndpointRange? Endpoints(StackEffect effect,int slot)
+    {
+        var (keys,basis)=slot switch {
+            0=>(effect.AmountKeys,effect.AmountEndpoints),
+            1=>(effect.Parameter1Keys,effect.Parameter1Endpoints),
+            2=>(effect.Parameter2Keys,effect.Parameter2Endpoints),
+            _=>throw new ArgumentOutOfRangeException(nameof(slot))
+        };
+        if(keys is not { Count: > 0 })return null;
+        var low=keys.Min(k=>k.Amount);var high=keys.Max(k=>k.Amount);
+        return basis is null?new(low,high):new(Math.Min(low,basis.Low),Math.Max(high,basis.High));
+    }
+
+    public static int EndpointBranches(StackEffect effect)
+    {
+        int branches=1;
+        for(int slot=0;slot<=2;slot++)
+            if(Endpoints(effect,slot) is { } basis && basis.High-basis.Low>=1e-6)branches*=2;
+        return branches;
+    }
+
     public static bool IsTemporal(StackEffectKind kind) =>
         kind is StackEffectKind.MotionTrails or StackEffectKind.TemporalShutterBlur;
 
@@ -186,14 +220,21 @@ internal static class StackEffectRules
         var range = Range(kind);
         return new StackEffect(Guid.NewGuid().ToString("N"), kind, range.Default,
             Grade: kind == StackEffectKind.ColourLook ?
-                grade ?? ColorGrade.FromLook(ColorLook.Cinematic) : null);
+                grade ?? ColorGrade.FromLook(ColorLook.Cinematic) : null,
+            GrainHashVersion: kind is StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain ? 1 : 0);
     }
+
+    private static bool ValidBasis(StackEndpointRange? basis,double min,double max) =>
+        basis is null || (double.IsFinite(basis.Low) && double.IsFinite(basis.High) &&
+            basis.Low>=min && basis.High<=max && basis.Low<=basis.High);
 
     public static bool IsValid(StackEffect? effect, bool isAudio)
     {
         if (effect is null || !Enum.IsDefined(effect.Kind) ||
             string.IsNullOrWhiteSpace(effect.Id) || effect.Id.Length > 64 ||
             IsAudio(effect.Kind) != isAudio ||
+            (effect.GrainHashVersion != 0 && (effect.GrainHashVersion != 1 ||
+                effect.Kind is not (StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain))) ||
             !double.IsFinite(effect.Amount) ||
             !ValidParameter(effect.Kind, 1, effect.Parameter1) ||
             !ValidParameter(effect.Kind, 2, effect.Parameter2))
@@ -205,7 +246,7 @@ internal static class StackEffectRules
               effect.GroupEnabledBeforeBypass.HasValue)))
             return false;
         var (min, max, _, _) = Range(effect.Kind);
-        if (effect.Amount < min || effect.Amount > max) return false;
+        if (effect.Amount < min || effect.Amount > max || !ValidBasis(effect.AmountEndpoints,min,max)) return false;
         if (effect.AmountKeys is { } keys)
         {
             if (keys.Count > 64 ||
@@ -217,6 +258,18 @@ internal static class StackEffectRules
                 keys.Zip(keys.Skip(1)).Any(pair =>
                     pair.Second.Time - pair.First.Time < 1e-5))
                 return false;
+        }
+        for(int slot=1;slot<=2;slot++)
+        {
+            var parameterKeys=slot==1?effect.Parameter1Keys:effect.Parameter2Keys;
+            var basis=slot==1?effect.Parameter1Endpoints:effect.Parameter2Endpoints;
+            if(basis is not null && (isAudio || Parameter(effect.Kind,slot) is not { } bounds ||
+                !ValidBasis(basis,bounds.Min,bounds.Max)))return false;
+            if(parameterKeys is not { Count: > 0 })continue;
+            if(isAudio || Parameter(effect.Kind,slot) is not { } range || parameterKeys.Count>64 ||
+                parameterKeys.Any(k=>k is null || !double.IsFinite(k.Time) || k.Time<0 || k.Time>24*3600 ||
+                    !double.IsFinite(k.Amount) || k.Amount<range.Min || k.Amount>range.Max || !Enum.IsDefined(k.Easing)) ||
+                parameterKeys.Zip(parameterKeys.Skip(1)).Any(pair=>pair.Second.Time-pair.First.Time<1e-5))return false;
         }
         return effect.Kind == StackEffectKind.ColourLook
             ? ColorGrade.IsValid(effect.Grade)
