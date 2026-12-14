@@ -39,6 +39,8 @@ internal sealed class NativeGpuCompositingSurface : Control
     private GpuCompositePlan? _rollingTarget;
     private GpuCompositePlan? _warmedPlan;
     private Task _warmTask = Task.CompletedTask;
+    private CancellationTokenSource? _warmCancellation;
+    private long _warmRetryAt;
 
     internal void HideRollingFallback()
     {
@@ -54,27 +56,59 @@ internal sealed class NativeGpuCompositingSurface : Control
 
     private void PrepareUpcoming(double time, GpuCompositePlan? current)
     {
-        if (GpuMemoryPressured || !_warmTask.IsCompleted || UpcomingRollingPlan?.Invoke(time) is not { } next ||
+        if (GpuMemoryPressured || !_warmTask.IsCompleted ||
+            Stopwatch.GetTimestamp() < _warmRetryAt ||
+            UpcomingRollingPlan?.Invoke(time) is not { } next ||
             ReferenceEquals(next, _warmedPlan)) return;
-        var paths = next.SourcePaths.Where(p => !string.IsNullOrEmpty(p) &&
-            !p.EndsWith(".png", StringComparison.OrdinalIgnoreCase) &&
-            !(current?.SourcePaths.Contains(p, StringComparer.OrdinalIgnoreCase) ?? false))
-            .Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToArray();
-        if (paths.Length == 0) return;
-        _warmedPlan = next;
-        var size = _size;
-        // Independent temporary device: never access the active immediate
-        // context on this thread. Its disposal returns exclusive decoders
-        // to the existing bounded cross-compositor pool.
-        _warmTask = Task.Run(() =>
+        // Preserve multiplicity: two stages using the same path require two
+        // independent decoder leases. Warm every video stage not already bound.
+        var existing = (current?.SourcePaths ?? Array.Empty<string>()).ToList();
+        var paths = new List<string>();
+        foreach (var path in next.SourcePaths)
         {
-            try
+            if (string.IsNullOrEmpty(path) || path.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) continue;
+            var index = existing.FindIndex(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
+            if (index >= 0) existing.RemoveAt(index);
+            else paths.Add(path);
+        }
+        if (paths.Count == 0) return;
+        _warmCancellation?.Dispose();
+        var cancel = _warmCancellation = new CancellationTokenSource();
+        var generation = _generation;
+        var size = _size;
+        _warmTask = PrepareUpcomingAsync(next, paths.ToArray(), size, generation, cancel.Token);
+    }
+
+    private async Task PrepareUpcomingAsync(GpuCompositePlan next, string[] paths,
+        PixelSize size, int generation, CancellationToken token)
+    {
+        try
+        {
+            // Use a separate device; never call the active immediate context
+            // concurrently. A cancelled preparation must not return decoders
+            // to the pool, particularly after a device removal.
+            await Task.Run(() =>
             {
-                using var leases = new IntermediateDependencies(paths, CancellationToken.None);
-                using var warm = NativeGpuCompositor.OpenPaths(paths, size.Width, size.Height);
-            }
-            catch (Exception ex) { DiagnosticsLog.LogIgnored("Rolling decoder lookahead", ex); }
-        });
+                token.ThrowIfCancellationRequested();
+                using var leases = new IntermediateDependencies(paths, token);
+                var warm = NativeGpuCompositor.OpenPaths(paths, size.Width, size.Height);
+                try { token.ThrowIfCancellationRequested(); }
+                finally
+                {
+                    if (token.IsCancellationRequested) warm.DisposeUnpooled();
+                    else warm.Dispose();
+                }
+            }, token);
+            if (generation == _generation && !token.IsCancellationRequested)
+                _warmedPlan = next;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex)
+        {
+            if (generation == _generation)
+                _warmRetryAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 2;
+            DiagnosticsLog.LogIgnored("Rolling decoder lookahead", ex);
+        }
     }
     private Task _worker = Task.CompletedTask;
     private Task _teardown = Task.CompletedTask;
@@ -446,7 +480,8 @@ internal sealed class NativeGpuCompositingSurface : Control
             created = null;
             _rollingTarget = null;
             _warmedPlan = null;
-            if (RollingPlan is not null) IsVisible = !RollingSoftwareFallback;
+            _warmRetryAt = 0;
+            if (RollingPlan is not null) IsVisible = false;
             _surface = engine.CreateDrawingSurface();
             _visual = engine.CreateSurfaceVisual();
             _visual.Surface = _surface;
@@ -862,8 +897,17 @@ internal sealed class NativeGpuCompositingSurface : Control
             // completes. Avalonia then acquires 1 and releases 0 on present.
             _pending[slot] = _surface.UpdateWithKeyedMutexAsync(
                 _imported[slot]!, 1, 0);
+            if (rolling)
+            {
+                // Do not expose the previous GPU texture over a valid software
+                // image until Avalonia has actually accepted the new texture.
+                await _pending[slot]!;
+                if (generation != _generation || !_ready ||
+                    planEpoch != _planEpoch || stillEpoch != _stillRequestEpoch)
+                    return;
+                IsVisible = true;
+            }
             _lastPresentedSlot = slot;
-            if (rolling && currentPlan) IsVisible = true;
             _lastGpuPresentationAt = Stopwatch.GetTimestamp();
             if (audioDeadline)
                 _lastPresentedAudioFrame = scheduledFrame;
@@ -948,15 +992,23 @@ internal sealed class NativeGpuCompositingSurface : Control
         _latestStillTime = null;
         _rollingTarget = null;
         _warmedPlan = null;
+        _warmCancellation?.Cancel();
+        var warm = _warmTask;
+        var cancellation = _warmCancellation;
+        _warmCancellation = null;
         IsVisible = false;
         var previous = _teardown;
-        _teardown = ReleaseAsync(previous, discardDecoders);
+        _teardown = ReleaseAsync(previous, discardDecoders, warm, cancellation);
         return _teardown;
     }
 
-    private async Task ReleaseAsync(Task previous, bool discardDecoders)
+    private async Task ReleaseAsync(Task previous, bool discardDecoders,
+        Task warm, CancellationTokenSource? cancellation)
     {
         await previous;
+        try { await warm; }
+        catch (Exception ex) { DiagnosticsLog.LogIgnored("GPU lookahead teardown", ex); }
+        finally { cancellation?.Dispose(); }
         try { await _worker; }
         catch (Exception ex)
         {
