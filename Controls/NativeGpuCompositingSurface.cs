@@ -34,7 +34,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     private NativeGpuCompositor? _compositor;
     private GpuCompositePlan? _plan;
     internal Func<double, GpuCompositePlan?>? RollingPlan { get; set; }
-    internal Func<double, GpuCompositePlan?>? UpcomingRollingPlan { get; set; }
+    internal Func<double, (GpuCompositePlan Plan, double Boundary)?>? UpcomingRollingPlan { get; set; }
     internal bool RollingSoftwareFallback { get; set; }
     private GpuCompositePlan? _rollingTarget;
     private GpuCompositePlan? _warmedPlan;
@@ -69,7 +69,8 @@ internal sealed class NativeGpuCompositingSurface : Control
     private void PrepareUpcoming(double time, GpuCompositePlan? current)
     {
         if (!_warmTask.IsCompleted) return;
-        var next = UpcomingRollingPlan?.Invoke(time);
+        var upcoming = UpcomingRollingPlan?.Invoke(time);
+        var next = upcoming?.Plan;
         if (_preparedLookahead is not null)
         {
             if (!GpuMemoryPressured && _preparedAdmission?.Token.IsCancellationRequested == false &&
@@ -86,23 +87,28 @@ internal sealed class NativeGpuCompositingSurface : Control
         var existing = _boundResidencyKnown && !_rendering
             ? _boundPaths.ToList() : new List<string>();
         var paths = new List<string>();
-        foreach (var path in next.SourcePaths)
+        var stages = new List<int>();
+        for (int stage = 0; stage < next.SourcePaths.Count; stage++)
         {
+            var path = next.SourcePaths[stage];
             if (string.IsNullOrEmpty(path) || path.EndsWith(".png", StringComparison.OrdinalIgnoreCase)) continue;
             var index = existing.FindIndex(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
             if (index >= 0) existing.RemoveAt(index);
-            else paths.Add(path);
+            else { paths.Add(path); stages.Add(stage); }
         }
-        if (paths.Count == 0) return;
+        if (paths.Count == 0 || upcoming is not { } boundary) return;
+        var (times, layers) = next.Evaluate(boundary.Boundary);
+        var boundaryTimes = stages.Select(i => times[i]).ToArray();
+        var boundaryLayers = stages.Select(i => layers[i]).ToArray();
         _warmCancellation?.Dispose();
         var cancel = _warmCancellation = new CancellationTokenSource();
         var generation = _generation;
         var size = _size;
-        _warmTask = PrepareUpcomingAsync(next, paths.ToArray(), size, generation, cancel.Token);
+        _warmTask = PrepareUpcomingAsync(next, paths.ToArray(), boundaryTimes, boundaryLayers, size, generation, cancel.Token);
     }
 
     private async Task PrepareUpcomingAsync(GpuCompositePlan next, string[] paths,
-        PixelSize size, int generation, CancellationToken token)
+        double[] times, GpuLayerConstants[] layers, PixelSize size, int generation, CancellationToken token)
     {
         var admission = GpuWorkloadAdmission.Shared.TryBeginPreviewPreparation();
         if (admission is null)
@@ -120,7 +126,27 @@ internal sealed class NativeGpuCompositingSurface : Control
             {
                 attempt.Token.ThrowIfCancellationRequested();
                 using var leases = new IntermediateDependencies(paths, attempt.Token);
-                return NativeGpuCompositor.OpenPaths(paths, size.Width, size.Height);
+                var session = NativeGpuCompositor.OpenPaths(paths, size.Width, size.Height);
+                try
+                {
+                    session.SetScrubCache(false);
+                    var deadline = Stopwatch.StartNew();
+                    while (session.Render(times, layers, 0, out _) == NativeGpuCompositor.FrameStatus.Busy)
+                    {
+                        attempt.Token.ThrowIfCancellationRequested();
+                        if (deadline.Elapsed > RecoveryLimit)
+                            throw new TimeoutException("Rolling boundary frame preparation timed out.");
+                        Thread.Sleep(10);
+                    }
+                    session.DiscardFrame(0);
+                    attempt.Token.ThrowIfCancellationRequested();
+                    return session;
+                }
+                catch
+                {
+                    session.DisposeUnpooled();
+                    throw;
+                }
             }, attempt.Token);
             if (generation == _generation && !attempt.IsCancellationRequested)
             {
@@ -916,6 +942,9 @@ internal sealed class NativeGpuCompositingSurface : Control
             if (generation != _generation || !_ready) return;
             _boundPaths = sourcePaths.ToArray();
             _boundResidencyKnown = result.status == NativeGpuCompositor.FrameStatus.Presented;
+            // Only active video stages have proven residency; inactive
+            // sources can be reclaimed by the native compositor.
+            _boundPaths = sourcePaths.Where((_, i) => times[i] >= 0).ToArray();
             var currentPlan = planEpoch == _planEpoch;
             if (previousTicket is not null && ScopeTicketCurrent(previousTicket) && result.previousSample is { } oldSample)
             { _scopeTicket=null; ScopesReady?.Invoke(oldSample); }
