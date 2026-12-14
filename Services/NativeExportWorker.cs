@@ -12,6 +12,7 @@ internal static class NativeExportWorker
     internal const string Argument = "--native-export-worker";
     private const int Magic = 0x43564541; // CVEA: extended ordered-effect descriptors
     private const int PrerenderMagic = 0x43565052; // CVPR: lossless SDR composite
+    private const int PlaybackMagic = 0x43565042; // CVPB: bounded opaque H264 cache
     private const int AlphaMagic = 0x43564150; // CVAP: transparent clip intermediate
     internal const int MaximumClipFrames = 18000;
     private const byte Ack = 0xAC;
@@ -42,13 +43,14 @@ internal static class NativeExportWorker
 
     internal static byte[] Header(IReadOnlyList<string> paths, int width, int height,
         string output, bool hevc, int numerator, int denominator, int bitrate, long count,
-        int hdrProfile=0,int cll=0,int fall=0, long? prerenderMaximumBytes=null, bool transparent=false)
+        int hdrProfile=0,int cll=0,int fall=0, long? prerenderMaximumBytes=null, bool transparent=false, bool gpuPlayback=false)
     {
         using var stream = new MemoryStream();
         using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true))
         {
             if (transparent && !prerenderMaximumBytes.HasValue) throw new ArgumentException("Alpha requires FFV1 output.");
-            writer.Write(transparent ? AlphaMagic : prerenderMaximumBytes.HasValue ? PrerenderMagic : Magic);
+            if (gpuPlayback && (transparent || !prerenderMaximumBytes.HasValue)) throw new ArgumentException("GPU playback requires a bounded opaque output.");
+            writer.Write(gpuPlayback ? PlaybackMagic : transparent ? AlphaMagic : prerenderMaximumBytes.HasValue ? PrerenderMagic : Magic);
             writer.Write(paths.Count);
             writer.Write(width); writer.Write(height);
             writer.Write(output); writer.Write(hevc);
@@ -77,7 +79,7 @@ internal static class NativeExportWorker
     internal static async Task EncodeAsync(GpuCompositePlan plan, RenderSequence sequence,
         ExportSettings settings, string path, long count,
         IProgress<RenderProgress>? progress, CancellationToken token,
-        long? prerenderMaximumBytes = null, bool transparent = false)
+        long? prerenderMaximumBytes = null, bool transparent = false, bool gpuPlayback = false)
     {
         using var measure = RendererProfiler.Measure(prerenderMaximumBytes.HasValue ?
             "Native D3D11/FFV1 pre-render wall" : "Native D3D11/NVENC export wall");
@@ -94,7 +96,7 @@ internal static class NativeExportWorker
                 settings.Codec == ExportVideoCodec.Hevc, sequence.FrameRate.Numerator,
                 sequence.FrameRate.Denominator, settings.VideoBitrateKbps, count,
                 (int)plan.NativeHdrProfile, sequence.ColourSettings?.ExportMaxCll ?? 0,
-                sequence.ColourSettings?.ExportMaxFall ?? 0, prerenderMaximumBytes, transparent),
+                sequence.ColourSettings?.ExportMaxFall ?? 0, prerenderMaximumBytes, transparent, gpuPlayback),
                 input, output, process, child.ExecutionToken).ConfigureAwait(false);
             var report = Stopwatch.StartNew();
             for (long index = 0; index < count; index++)
@@ -189,9 +191,10 @@ internal static class NativeExportWorker
             using var output = Console.OpenStandardOutput();
             using var reader = new BinaryReader(input);
             var magic = reader.ReadInt32();
-            if (magic != Magic && magic != PrerenderMagic && magic != AlphaMagic)
+            if (magic != Magic && magic != PrerenderMagic && magic != AlphaMagic && magic != PlaybackMagic)
                 throw new InvalidDataException("Invalid native worker protocol.");
             var transparent = magic == AlphaMagic;
+            var gpuPlayback = magic == PlaybackMagic;
             var prerender = magic == PrerenderMagic || transparent;
             var stages = reader.ReadInt32();
             var width = reader.ReadInt32();
@@ -225,6 +228,20 @@ internal static class NativeExportWorker
                     numerator, denominator, count, maximum, transparent);
                 return 0;
             }
+            long playbackMaximum = 0;
+            if (gpuPlayback)
+            {
+                playbackMaximum = reader.ReadInt64();
+                if (hevc || hdrProfile != 0 || width != 960 || height != 540 ||
+                    count > BackgroundPreviewCache.SegmentFrames ||
+                    playbackMaximum < 1024 * 1024 || playbackMaximum > 16384L * 1024 * 1024)
+                    throw new InvalidDataException("Invalid GPU playback intermediate settings.");
+            }
+            void CheckPlaybackSize()
+            {
+                if (gpuPlayback && new FileInfo(path).Length > playbackMaximum)
+                    throw new IOException("Native playback intermediate exceeded disk allowance.");
+            }
             var renderer = NativeGpuCompositor.OpenPaths(paths, width, height,hdrProfile);
             try
             {
@@ -246,11 +263,13 @@ internal static class NativeExportWorker
                         Thread.Sleep(10);
                     }
                     renderer.EncodeExportFrame(0, index);
+                    CheckPlaybackSize();
                     Ready();
                 }
                 if (input.ReadByte() != -1)
                     throw new InvalidDataException("Unexpected data after native export frame count.");
                 renderer.FinishExport(count);
+                CheckPlaybackSize();
             }
             finally { renderer.DisposeUnpooled(); }
             // Acknowledge only after releasing the encoder and decoder resources.
