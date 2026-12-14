@@ -307,6 +307,50 @@ static bool TestIncrementalGraph(const wchar_t* png,const wchar_t* replacement,b
     return true;
 }
 
+// A same-path external edit is not a live rebind. The asynchronous
+// identity watcher must retire the graph, without relying on a cache miss
+// or a decoder reopening to notice it.
+static bool TestIdentityChange(const wchar_t* png,const wchar_t* replacement,bool required) {
+    const auto path=std::wstring(replacement)+L".identity.png";
+    struct Cleanup {
+        std::wstring path;
+        void* handle{};
+        ~Cleanup(){if(handle)cv_composite_close(handle);DeleteFileW(path.c_str());}
+    } h{path};
+    if(!CopyFileW(png,path.c_str(),FALSE))return false;
+    const wchar_t* paths[]={path.c_str()};
+    if(cv_composite_open(paths,1,960,540,&h.handle)!=0)return false;
+    cv_composite_set_scrub_cache(h.handle,1);
+    LayerConstants p{};
+    p.transform={0,0,1,0};p.colour={1,0,1,1};p.colour2={1,0,0,0};
+    p.transition={0,1,1,0};
+    double time=0;
+    int active=0;
+    const auto frame=[&]() {
+        const int result=cv_composite_render(h.handle,&time,&p,0,&active);
+        if(result==0 && cv_composite_discard(h.handle,0)!=0)return -2;
+        return result;
+    };
+    ScrubCacheStats before{};
+    if(frame()!=0 || frame()!=0 ||
+        cv_composite_scrub_cache_stats(h.handle,&before)!=0 ||
+        (required && !before.finalHits))return false;
+    if(!CopyFileW(replacement,path.c_str(),FALSE))return false;
+    // Wait outside the native render worker for an asynchronous probe.
+    // This checks observed invalidation, not an instantaneous filesystem
+    // notification guarantee.
+    for(int attempt=0;attempt<60;++attempt) {
+        Sleep(50);
+        const int result=frame();
+        if(result==-1) {
+            const auto* error=cv_composite_error(h.handle);
+            return error && std::wcsstr(error,L"source changed")!=nullptr;
+        }
+        if(result!=0)return false;
+    }
+    return false;
+}
+
 // Separate from the shader smoke cases: a deliberately invalid readback
 // elsewhere poisons the pool epoch, so test with a fresh single-layer graph.
 static bool TestDecoderPool(const wchar_t* path) {
@@ -982,7 +1026,8 @@ int wmain(int argc, wchar_t** argv) {
             if(result==0) {
                 const auto replacement=png+L".replacement.png";
                 if(!WriteParityPattern(replacement,true) ||
-                    !TestIncrementalGraph(png.c_str(),replacement.c_str(),required)) {
+                    !TestIncrementalGraph(png.c_str(),replacement.c_str(),required) ||
+                    !TestIdentityChange(png.c_str(),replacement.c_str(),required)) {
                     std::fputs("Incremental GPU graph parity/invalidation regression failed.\n",stderr);
                     result=36;
                 }
