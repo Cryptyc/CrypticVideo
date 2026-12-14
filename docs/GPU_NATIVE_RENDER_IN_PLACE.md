@@ -135,3 +135,16 @@ file but edits withdraw the session substitution rather than extending it
 automatically. Independent clip mappings are session-scoped. HDR/10-bit
 intermediates, persistent driver-specific identity, and measured throughput
 remain P2. Sampled parity is not exhaustive certification. No CI changes.
+
+### Windows rolling viewer lifecycle qualification
+
+Rebuild the optional native decoder before running the viewer harness:
+
+```powershell
+dotnet build -p:BuildNativeGpuDecoder=true
+dotnet run --no-build -- --rolling-viewer-smoke "C:\Media\tagged-1080p30-sdr.mp4"
+```
+
+Use a tagged, unrotated, 16:9 1080p30 SDR video of at least two seconds with a usable Windows audio endpoint and a D3D11-capable Avalonia backend. The opt-in harness opens a real viewer window, exercises rolling plans on two distinct media paths, checks stale still withdrawal, cancellation of a pending decoder open, export withdrawal of a completed reservation, actual preview-tier resize, a deliberately stalled presentation fence, safe quarantine and reset, and the real audio-master preview player across native and software spans. It returns nonzero and writes the diagnostic log on failure. The existing `--native-prerender-p1-smoke` console mode separately checks native cache tiles and pixel-exact PNG output. Neither test silently qualifies a missing GPU runtime.
+
+Lookahead now holds admission until the private session is transferred or disposed, prepares the upcoming boundary frame, and preserves the verified decoder cursor during a private transfer. Normal idle-pool reuse still resets the cursor. Software handover has a bounded wait; an unresponsive driver session remains quarantined with its source leases intact, and native restart is refused until actual retirement. A permanently hung driver may require restarting the editor; forcing disposal would violate native texture ownership. This is not a claim that real Windows device-loss recovery or uninterrupted hardware playback has passed: run the qualification on the target Windows GPU.
