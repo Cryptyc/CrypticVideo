@@ -2402,6 +2402,39 @@ public:
         _exportEncoder.reset();
     }
 
+    // The single render worker may rebind an existing PNG stage between
+    // fenced frames. A fresh immutable raster is loaded before replacing
+    // the old source. Video decoder and output pool ownership is unchanged.
+    void ReplaceStill(int index,const wchar_t* path) {
+        if(!_poolHealthy || _hdrProfile || _exportEncoder || index<0 ||
+            index>=Count() || !_sources[index]->still || !path)
+            throw std::runtime_error("Invalid live PNG stage replacement.");
+        const std::wstring replacement(path);
+        if(replacement.size()<4 ||
+            _wcsicmp(replacement.c_str()+replacement.size()-4,L".png")!=0)
+            throw std::runtime_error("Live still replacement requires PNG.");
+        Check(_device->GetDeviceRemovedReason(),"GPU device removed before PNG replacement");
+        SampleMemory();
+        const auto bytes=uint64_t(_width)*_height*4;
+        if(MemoryPressured() || (_metrics.budgetBytes &&
+            static_cast<long double>(_metrics.usageBytes)+bytes>.90L*_metrics.budgetBytes)) {
+            DropPrefixes();
+            DropEffectCache();
+        }
+        CheckNewScratchBytes(bytes);
+        auto next=std::make_unique<Source>();
+        next->still=true;
+        next->path=replacement;
+        next->expectedFile=Identify(next->path);
+        if(!next->expectedFile.valid)
+            throw std::runtime_error("Live PNG replacement identity unavailable.");
+        LoadPng(*next,next->path.c_str());
+        VerifySource(*next);
+        _sources[index]=std::move(next);
+        for(int i=index;i<Count();++i)_prefix[i].valid=false;
+        _effectCache[index].valid=false;
+    }
+
     void DiscardOwnDecoders() noexcept {_poolHealthy=false;}
 
     void InvalidatePool() noexcept {
@@ -2997,6 +3030,15 @@ __declspec(dllexport) int __cdecl cv_composite_render(
         return -1;
     } catch(...) {compositor->InvalidatePool();return -1;}
 }
+__declspec(dllexport) int __cdecl cv_composite_replace_still(
+    void* handle,int index,const wchar_t* path) noexcept {
+    if(!handle)return -1;
+    auto* compositor=reinterpret_cast<Compositor*>(handle);
+    try {compositor->ReplaceStill(index,path);return 0;}
+    catch(const std::exception& ex) {compositor->SetError(ex);return -1;}
+    catch(...) {return -1;}
+}
+
 __declspec(dllexport) int __cdecl cv_composite_prefix_cache_stats(
     void* handle,PrefixCacheStats* stats) noexcept {
     if(!handle || !stats)return -1;
