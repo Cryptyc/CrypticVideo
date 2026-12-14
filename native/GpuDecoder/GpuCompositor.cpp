@@ -1162,6 +1162,7 @@ struct EffectCheckpoint {
     RenderTexture raster;
     LayerConstants params{};
     double time{};
+    int64_t actualPts=std::numeric_limits<int64_t>::min();
     bool valid{};
 };
 struct PrefixCacheStats {
@@ -1933,7 +1934,8 @@ class Compositor {
                 (source.still || (source.decoder && source.repeatableFrame && entry.time==times[i])) &&
                 SameOrderedInputs(entry.params,layers[i]) &&
                 (!_scrubEnabled || _hdrProfile || HasTemporal(times,layers) || source.still ||
-                    source.scrubPts!=std::numeric_limits<int64_t>::min());
+                    (source.scrubPts!=std::numeric_limits<int64_t>::min() &&
+                     source.scrubPts==entry.actualPts));
             // Source identity was sampled once for this request, above.
             hits[i]=same;
             entry.valid=same;
@@ -3073,23 +3075,6 @@ public:
             HistoryFrame* pendingCurrent=nullptr;
             if(!fullHit)for(int i=reuse+1;i<Count();i++)
                 if(times[i]>=0 && layers[i].advancedColour.w>.5f && !effectHits[i]) {EnsureStackShader();break;}
-            // Allocate the mandatory suffix effect targets before any
-            // optional checkpoint write. A later ordered draw therefore
-            // cannot lose its scratch budget to a newly admitted cache.
-            int orderedRequired=0;
-            for(int i=reuse+1;i<Count();++i)if(active[i] &&
-                layers[i].advancedColour.w>.5f && !effectHits[i])
-                orderedRequired=std::max(orderedRequired,OrderedScratchRequired(layers[i]));
-            if(orderedRequired) {
-                const uint64_t bytes=uint64_t(_width)*_height*4;
-                if(bytes*orderedRequired>128ull*1024*1024)
-                    throw std::runtime_error("Ordered GPU effect scratch exceeds the available budget.");
-                uint64_t missing=0;
-                for(int i=0;i<orderedRequired;++i)if(!_effectScratch[i].texture)missing+=bytes;
-                CheckNewScratchBytes(missing);
-                for(int i=0;i<orderedRequired;++i)
-                    if(!_effectScratch[i].texture)InitTarget(_effectScratch[i],false);
-            }
             // PREPARE all inputs before submitting GPU draws. If a decoder
             // is busy we can release every keyed source immediately: no
             // shader has started reading a previous source's memory.
@@ -3203,8 +3188,35 @@ public:
                 // PTS near the decoder's tolerance boundary.
                 source.scrubPts=identity;
                 _framePts[i]=identity;
+                // An independent effect hit still needs the original
+                // source image. If canonical decode did not certify the
+                // same raw PTS, never combine old filtered/new raw pixels.
+                if(canonical && effectHits[i] &&
+                    (identity==std::numeric_limits<int64_t>::min() ||
+                     identity!=_effectCache[i].actualPts)) {
+                    effectHits[i]=false;
+                    _effectCache[i].valid=false;
+                    EnsureStackShader();
+                }
                 source.repeatableFrame=std::isfinite(pts) && (exactClock || pts>=times[i]) &&
                     (!canonical || identity!=std::numeric_limits<int64_t>::min());
+            }
+            // Allocate the mandatory suffix effect targets before any
+            // optional checkpoint write. A later ordered draw therefore
+            // cannot lose its scratch budget to a newly admitted cache.
+            int orderedRequired=0;
+            for(int i=reuse+1;i<Count();++i)if(active[i] &&
+                layers[i].advancedColour.w>.5f && !effectHits[i])
+                orderedRequired=std::max(orderedRequired,OrderedScratchRequired(layers[i]));
+            if(orderedRequired) {
+                const uint64_t bytes=uint64_t(_width)*_height*4;
+                if(bytes*orderedRequired>128ull*1024*1024)
+                    throw std::runtime_error("Ordered GPU effect scratch exceeds the available budget.");
+                uint64_t missing=0;
+                for(int i=0;i<orderedRequired;++i)if(!_effectScratch[i].texture)missing+=bytes;
+                CheckNewScratchBytes(missing);
+                for(int i=0;i<orderedRequired;++i)
+                    if(!_effectScratch[i].texture)InitTarget(_effectScratch[i],false);
             }
             _metrics.decodeMs=std::chrono::duration<double,std::milli>(
                 std::chrono::steady_clock::now()-decodeStart).count();
@@ -3371,6 +3383,7 @@ public:
                 if(effectWritten[i] && entry.raster.texture) {
                     entry.params=layers[i];
                     entry.time=times[i];
+                    entry.actualPts=_framePts[i];
                     entry.valid=true;
                     ++_prefixStats.effectWrites;
                 } else if(effectHits[i] && entry.raster.texture) {
