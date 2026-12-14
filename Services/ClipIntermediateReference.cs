@@ -46,6 +46,8 @@ internal sealed class ClipIntermediatePreview : IDisposable
     private readonly ColourManagementSettings? _colour;
     private readonly double _sourceStart, _sourceEnd;
     private readonly string? _staticIdentity;
+    private readonly string _exactIdentity;
+    private readonly IntermediateDependencies? _dependencies;
 
     // Reuse only genuinely source-local static effects. The original full
     // body/handle file is immutable; a changed interval maps to a new offset.
@@ -77,14 +79,21 @@ internal sealed class ClipIntermediatePreview : IDisposable
         });
     }
 
-    internal bool TryMap(RenderSequence sequence, RenderClip clip, bool sameRevision,
+    private static string ExactIdentity(RenderClip clip) =>
+        System.Text.Json.JsonSerializer.Serialize(clip with
+        {
+            PreviewVideoPath = null, PreviewIntermediate = null,
+            Start = 0, TrackIndex = 0, Name = "", HasAudio = false, LinkGroupId = ""
+        });
+
+    internal bool TryMap(RenderSequence sequence, RenderClip clip,
         out ClipIntermediateReference? reference)
     {
         reference = null;
         if (clip.ClipId != _original.ClipId || sequence.Settings != _settings ||
             sequence.ColourSettings != _colour)
             return false;
-        if (sameRevision) { reference = Reference; return true; }
+        if (ExactIdentity(clip) == _exactIdentity) { reference = Reference; return true; }
         if (_staticIdentity is null || StaticIdentity(clip) != _staticIdentity ||
             !NativeGpuExportService.IsFrameAligned(clip.SourceIn, sequence.FrameRate) ||
             !NativeGpuExportService.IsFrameAligned(clip.Duration, sequence.FrameRate) ||
@@ -100,7 +109,7 @@ internal sealed class ClipIntermediatePreview : IDisposable
         return true;
     }
     internal ClipIntermediatePreview(FileStream source, string path,
-        ClipIntermediateRender.Window window, RenderClip original)
+        ClipIntermediateRender.Window window, RenderClip original, IntermediateDependencies? dependencies = null)
     {
         _source = source;
         _original = original;
@@ -109,6 +118,8 @@ internal sealed class ClipIntermediatePreview : IDisposable
         _sourceStart = window.Sequence.Clips.Single().SourceIn;
         _sourceEnd = _sourceStart + window.Sequence.DurationSeconds;
         _staticIdentity = StaticIdentity(original);
+        _exactIdentity = ExactIdentity(original);
+        _dependencies = dependencies;
         _baked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
         Reference = new(path,
             SequenceTimecode.SecondsAt(window.LeadingFrames, window.Sequence.FrameRate),
@@ -119,5 +130,6 @@ internal sealed class ClipIntermediatePreview : IDisposable
     {
         _baked.Dispose();
         _source.Dispose();
+        _dependencies?.Dispose();
     }
 }
