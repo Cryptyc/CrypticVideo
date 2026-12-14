@@ -443,21 +443,26 @@ public partial class MainWindow
         _gpuCompositeProxyRevision = -1;
         if (_gpuCompositeNotice is not null)
             _gpuCompositeNotice.IsVisible = false;
+        var surface = _gpuCompositeSurface;
+        Task retirement = surface?.ResourceRetirement ?? Task.CompletedTask;
         try
         {
-            if (_gpuCompositeSurface is not null)
+            if (surface is not null)
             {
-                _gpuCompositeSurface.RollingPlan = null;
-                _gpuCompositeSurface.UpcomingRollingPlan = null;
-                _gpuCompositeSurface.RollingSoftwareFallback = false;
-                await _gpuCompositeSurface.StopAsync();
+                surface.RollingPlan = null;
+                surface.UpcomingRollingPlan = null;
+                surface.RollingSoftwareFallback = false;
+                var withdrawal = surface.StopAsync();
+                // Capture this session's fence before yielding to a
+                // subsequent project or renderer transition.
+                retirement = surface.ResourceRetirement;
+                await withdrawal;
             }
         }
         finally
         {
             if (cachePlayback is not null)
             {
-                var retirement = _gpuCompositeSurface?.ResourceRetirement ?? Task.CompletedTask;
                 if (retirement.IsCompletedSuccessfully) cachePlayback.Dispose();
                 else _ = GpuRetirementOwnership.ReleaseAfterAsync(retirement, cachePlayback);
             }
