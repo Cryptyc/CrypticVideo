@@ -1,0 +1,201 @@
+using System.Diagnostics;
+using System.Globalization;
+using CrypticVideo.Models;
+
+namespace CrypticVideo.Services;
+
+/// <summary>Experimental GPU-composited opaque SDR tiles. The worker
+/// reads BGRA back once per frame for lossless FFV1; the live GPU surface
+/// is never captured. Unsupported sources retain the software renderer.</summary>
+internal static class NativeGpuPrerender
+{
+    internal const string OptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_GPU_PRERENDER";
+    internal const string CachePolicyVersion = "gpu-preferred-sampled-sdr-v1";
+    internal static bool Enabled => NativeGpuDecoder.IsInstalled &&
+        string.Equals(Environment.GetEnvironmentVariable(OptInVariable), "1", StringComparison.Ordinal);
+
+    // A sliced snapshot can carry original software animation endpoints.
+    // Never erase those for clock-sensitive content; only static effects
+    // may be normalized to the native original-stack representation.
+    internal static RenderSequence? Candidate(RenderSequence slice)
+    {
+        if (slice.VideoPrerollFrames != 0 ||
+            (slice.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709) != VideoColourSpace.Rec709 ||
+            Math.Abs(slice.Settings.AspectRatio - 16d / 9d) > .001 ||
+            !slice.FrameRate.IsValid ||
+            !NativeGpuExportService.IsFrameAligned(slice.DurationSeconds, slice.FrameRate) ||
+            TemporalVideoHistory.HasClockEffects(slice) ||
+            !slice.Clips.Any(c => !c.IsAudio && !c.IsAdjustmentLayer && !c.IsStillImage))
+            return null;
+        foreach (var c in slice.Clips)
+        {
+            if (c.IsAudio || c.IsStillImage || c.NestedSequence is not null ||
+                !string.IsNullOrEmpty(c.PreviewVideoPath) ||
+                (!c.IsAdjustmentLayer && (c.SourcePath.StartsWith(@"\\", StringComparison.Ordinal) ||
+                    !NativeGpuExportService.IsFrameAligned(c.SourceIn, slice.FrameRate))) ||
+                !NativeGpuExportService.IsFrameAligned(c.Start, slice.FrameRate) ||
+                !NativeGpuExportService.IsFrameAligned(c.Duration, slice.FrameRate) ||
+                c.VideoFadeLead > 1e-8 || c.VideoTransition != VideoTransitionKind.None ||
+                c.VideoFadeIn != 0 || c.VideoFadeOut != 0 ||
+                c.Keyframes.Count != 0 ||
+                (c.SoftwareEffectStack ?? c.Effects.EffectStack)?.Any(e => e.Enabled &&
+                    (StackEffectRules.HasParameterKeys(e) || StackEffectRules.IsTemporal(e.Kind) ||
+                        e.Kind is StackEffectKind.FilmGrain or StackEffectKind.AnimatedFilmGrain)) == true ||
+                c.ColourInfo is { } colour && (colour.Profile != VideoColourSpace.Rec709 ||
+                    colour.BitDepth != 8 || colour.FullRange || colour.Rgb ||
+                    colour.Override != SourceColourOverride.Auto))
+                return null;
+        }
+        return slice with
+        {
+            Clips = slice.Clips.Select(c => c with
+            {
+                SoftwareEffectStack = null, SoftwareEffectTimeOffset = 0
+            }).ToArray()
+        };
+    }
+
+    internal static async Task<bool> TryRenderAsync(BackgroundPreviewCache.Segment segment,
+        ProcessStartInfo softwareInputs, string script, string destination,
+        long maximum, CancellationToken token, bool requireNative = false)
+    {
+        var candidate = Candidate(segment.Slice);
+        if (candidate is null || !Enabled)
+        {
+            if (requireNative) throw new NotSupportedException("Native pre-render candidate is unavailable.");
+            return false;
+        }
+        try
+        {
+            using var sources = new NativeGpuExportService.SourceReadLease(candidate, token);
+            var assets = new List<MediaAsset>();
+            foreach (var path in candidate.Clips.Where(c => !c.IsAdjustmentLayer)
+                .Select(c => c.SourcePath).Distinct(StringComparer.OrdinalIgnoreCase))
+            {
+                token.ThrowIfCancellationRequested();
+                var asset = await FfmpegMediaService.ProbeAsync(path, token).ConfigureAwait(false);
+                if (!asset.HasVideo || asset.ColourInfo is not
+                    { BitDepth: 8, FullRange: false, Rgb: false, Profile: VideoColourSpace.Rec709 } ||
+                    asset.PixelFormat is not ("yuv420p" or "nv12") ||
+                    asset.RotationDegrees != 0 || asset.VariableFrameCadence == true ||
+                    !double.IsFinite(asset.FramesPerSecond) ||
+                    !double.IsFinite(asset.NominalFramesPerSecond) ||
+                    Math.Abs(asset.FramesPerSecond - candidate.FramesPerSecond) > .001 ||
+                    Math.Abs(asset.NominalFramesPerSecond - candidate.FramesPerSecond) > .001)
+                    throw new NotSupportedException("Native pre-render requires matching unrotated 8-bit Rec.709 video.");
+                assets.Add(asset);
+            }
+            var plan = GpuCompositePlan.Build(candidate, assets);
+            var settings = new ExportSettings(destination, "ffv1", segment.Width, segment.Height, 10000);
+            await NativeExportWorker.EncodeAsync(plan, candidate, settings, destination,
+                segment.FrameCount, null, token, maximum).ConfigureAwait(false);
+            token.ThrowIfCancellationRequested();
+            await ValidateSamplesAsync(segment, softwareInputs, script, destination, token)
+                .ConfigureAwait(false);
+            RendererProfiler.Observe("Native GPU pre-render validated tiles", 1);
+            return true;
+        }
+        catch (Exception ex) when (!requireNative && (ex is NotSupportedException or
+            InvalidOperationException or IOException or UnauthorizedAccessException or
+            TimeoutException or ArgumentException or System.ComponentModel.Win32Exception))
+        {
+            token.ThrowIfCancellationRequested();
+            // Never publish a failed or unqualified native candidate. The
+            // caller renders the original software graph into a new partial.
+            if (File.Exists(destination)) File.Delete(destination);
+            DiagnosticsLog.LogIgnored("Native GPU pre-render fallback", ex);
+            RendererProfiler.Observe("Native GPU pre-render fallback tiles", 1);
+            return false;
+        }
+    }
+
+    internal static int[] SampleFrames(int count)
+    {
+        if (count < 1 || count > BackgroundPreviewCache.SegmentFrames)
+            throw new ArgumentOutOfRangeException(nameof(count));
+        return new[] { 0, count / 2, count - 1 }.Distinct().ToArray();
+    }
+
+    private static async Task ValidateSamplesAsync(BackgroundPreviewCache.Segment segment,
+        ProcessStartInfo softwareInputs, string script, string destination, CancellationToken token)
+    {
+        var frames = SampleFrames(segment.FrameCount);
+        var expression = string.Join("+", frames.Select(f =>
+            "eq(n," + f.ToString(CultureInfo.InvariantCulture) + ")"));
+        const int width = 960, height = 540;
+        var filter = $"select='{expression}',scale={width}:{height}:flags=bilinear,format=bgra";
+        var sampleScript = script + ".samples";
+        try
+        {
+            await File.WriteAllTextAsync(sampleScript, segment.Graph +
+                $";[vout]{filter}[nativecheck]", token).ConfigureAwait(false);
+            var reference = NewTool(softwareInputs.FileName);
+            foreach (var arg in softwareInputs.ArgumentList)
+                reference.ArgumentList.Add(arg == script ? sampleScript : arg);
+            reference.ArgumentList.Add("-/filter_complex");
+            reference.ArgumentList.Add(sampleScript);
+            reference.ArgumentList.Add("-map");
+            reference.ArgumentList.Add("[nativecheck]");
+            Finish(reference);
+            var actual = NewTool(softwareInputs.FileName);
+            foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin",
+                "-i", destination, "-vf", filter }) actual.ArgumentList.Add(arg);
+            Finish(actual);
+            var expected = await ReadSamplesAsync(reference, frames.Length, width * height * 4, token);
+            var captured = await ReadSamplesAsync(actual, frames.Length, width * height * 4, token);
+            for (int i = 0; i < frames.Length; i++)
+            {
+                var diff = RenderingFidelityService.Compare(expected[i], captured[i],
+                    RenderingFidelityService.Limits.Native);
+                if (!diff.Passed || !AlphaMatches(expected[i], captured[i]))
+                    throw new InvalidDataException($"Native pre-render parity failed at tile frame {frames[i]}.");
+            }
+        }
+        finally { if (File.Exists(sampleScript)) File.Delete(sampleScript); }
+    }
+
+    internal static bool AlphaMatches(byte[] expected, byte[] actual)
+    {
+        if (expected.Length != actual.Length || expected.Length % 4 != 0) return false;
+        for (int i = 3; i < expected.Length; i += 4)
+            if (expected[i] != actual[i]) return false;
+        return true;
+    }
+
+    private static ProcessStartInfo NewTool(string tool) => new()
+    {
+        FileName = tool, UseShellExecute = false, CreateNoWindow = true,
+        RedirectStandardOutput = true, RedirectStandardError = true
+    };
+
+    private static void Finish(ProcessStartInfo info)
+    {
+        foreach (var arg in new[] { "-an", "-fps_mode", "passthrough",
+            "-threads", "2", "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1" })
+            info.ArgumentList.Add(arg);
+    }
+
+    private static async Task<byte[][]> ReadSamplesAsync(ProcessStartInfo info, int count,
+        int bytes, CancellationToken token)
+    {
+        await using var child = await ChildProcess.StartScheduledAsync(info,
+            "Native pre-render parity", token, GlobalResourceManager.Priority.Normal,
+            cpu: 2, disk: 2, executionLimit: TimeSpan.FromMinutes(3)).ConfigureAwait(false);
+        var output = child.Process.StandardOutput.BaseStream;
+        var result = new byte[count][];
+        for (int i = 0; i < count; i++)
+        {
+            result[i] = new byte[bytes];
+            await output.ReadExactlyAsync(result[i], child.ExecutionToken).ConfigureAwait(false);
+        }
+        var extra = new byte[1];
+        if (await output.ReadAsync(extra, child.ExecutionToken).ConfigureAwait(false) != 0)
+            throw new InvalidDataException("Unexpected pre-render parity frame count.");
+        await child.Process.WaitForExitAsync(child.ExecutionToken).ConfigureAwait(false);
+        var errors = await child.Errors.ConfigureAwait(false);
+        child.ThrowIfStopped();
+        if (child.Process.ExitCode != 0)
+            throw new IOException("Pre-render parity decode failed: " + errors);
+        return result;
+    }
+}
