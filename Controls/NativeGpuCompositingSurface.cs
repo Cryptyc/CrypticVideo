@@ -1187,6 +1187,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         _resize.Stop();
         _stillRetry.Stop();
         _latestStillTime = null;
+        _lastStillTime = null;
         _rollingTarget = null;
         _warmedPlan = null;
         _warmCancellation?.Cancel();
