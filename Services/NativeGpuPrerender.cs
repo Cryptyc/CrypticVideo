@@ -10,7 +10,11 @@ namespace CrypticVideo.Services;
 internal static class NativeGpuPrerender
 {
     internal const string OptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_GPU_PRERENDER";
-    internal const string CachePolicyVersion = "gpu-preferred-sampled-sdr-v1";
+    internal const string CachePolicyVersion = "gpu-preferred-sampled-sdr-v2";
+    internal const string PlaybackOptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_GPU_PRERENDER_PLAYBACK";
+    internal const string PlaybackPolicyVersion = "native-h264-playback-v1";
+    internal static bool PlaybackEnabled => Enabled &&
+        string.Equals(Environment.GetEnvironmentVariable(PlaybackOptInVariable), "1", StringComparison.Ordinal);
     internal static bool Enabled => NativeGpuDecoder.IsInstalled &&
         string.Equals(Environment.GetEnvironmentVariable(OptInVariable), "1", StringComparison.Ordinal);
 
@@ -57,8 +61,10 @@ internal static class NativeGpuPrerender
 
     internal static async Task<bool> TryRenderAsync(BackgroundPreviewCache.Segment segment,
         ProcessStartInfo softwareInputs, string script, string destination,
-        long maximum, CancellationToken token, bool requireNative = false)
+        long maximum, CancellationToken token, bool requireNative = false,
+        bool transparent = false, bool gpuEncode = false)
     {
+        if (transparent && gpuEncode) throw new ArgumentException("H264 cannot preserve alpha.");
         var candidate = Candidate(segment.Slice);
         if (candidate is null || !Enabled)
         {
@@ -86,9 +92,13 @@ internal static class NativeGpuPrerender
                 assets.Add(asset);
             }
             var plan = GpuCompositePlan.Build(candidate, assets);
-            var settings = new ExportSettings(destination, "ffv1", segment.Width, segment.Height, 10000);
+            var bitrate = Math.Clamp((int)(segment.Width * (long)segment.Height * 30 / 1000), 8000, 120000);
+            var settings = new ExportSettings(destination, gpuEncode ? "h264_nvenc" : "ffv1",
+                segment.Width, segment.Height, bitrate);
             await NativeExportWorker.EncodeAsync(plan, candidate, settings, destination,
-                segment.FrameCount, null, token, maximum).ConfigureAwait(false);
+                segment.FrameCount, null, token, gpuEncode ? null : maximum, transparent).ConfigureAwait(false);
+            if (!File.Exists(destination) || new FileInfo(destination).Length > maximum)
+                throw new IOException("Native intermediate exceeded its disk allowance.");
             token.ThrowIfCancellationRequested();
             await ValidateSamplesAsync(segment, softwareInputs, script, destination, token)
                 .ConfigureAwait(false);
@@ -111,7 +121,7 @@ internal static class NativeGpuPrerender
 
     internal static int[] SampleFrames(int count)
     {
-        if (count < 1 || count > BackgroundPreviewCache.SegmentFrames)
+        if (count < 1 || count > NativeExportWorker.MaximumClipFrames)
             throw new ArgumentOutOfRangeException(nameof(count));
         return new[] { 0, count / 2, count - 1 }.Distinct().ToArray();
     }
@@ -127,7 +137,7 @@ internal static class NativeGpuPrerender
         var sampleScript = script + ".samples";
         try
         {
-            await File.WriteAllTextAsync(sampleScript, segment.Graph +
+            await File.WriteAllTextAsync(sampleScript, segment.Graph.TrimEnd().TrimEnd(';') +
                 $";[vout]{filter}[nativecheck]", token).ConfigureAwait(false);
             var reference = NewTool(softwareInputs.FileName);
             foreach (var arg in softwareInputs.ArgumentList)
