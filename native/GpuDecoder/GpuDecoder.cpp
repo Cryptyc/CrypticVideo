@@ -634,8 +634,8 @@ struct Decoder {
         return true;
     }
 
-    bool PrepareReuse() noexcept {
-        canonicalCursor=false;
+    bool PrepareReuse(bool preserveCursor=false) noexcept {
+        if(fatal || !device || device->GetDeviceRemovedReason()!=S_OK)return false;
         // Only the compositor-only decoder path calls this, after its
         // consumer references are gone and all source fences completed.
         // A stuck key or abandoned resource must never enter another graph.
@@ -645,6 +645,10 @@ struct Decoder {
                 return false;
             if(slot.mutex->ReleaseSync(0)!=S_OK) return false;
         }
+        // Direct private lookahead transfers retain a verified, fenced
+        // decoder cursor; arbitrary seeks still use DecodeAt's normal guards.
+        if(preserveCursor)return true;
+        canonicalCursor=false;
         // The next owner seeks even if its first target is zero, identical,
         // or just after the previous owner's cursor. Do not carry EOF,
         // pending packets or a stale reference picture across ownership.
@@ -947,6 +951,9 @@ double __cdecl cv_gpu_input_wait_ms(void* handle) noexcept {
 }
 bool __cdecl cv_gpu_prepare_reuse(void* handle) noexcept {
     return handle && reinterpret_cast<Decoder*>(handle)->PrepareReuse();
+}
+bool __cdecl cv_gpu_prepare_handoff(void* handle) noexcept {
+    return handle && reinterpret_cast<Decoder*>(handle)->PrepareReuse(true);
 }
 __declspec(dllexport) void __cdecl cv_gpu_close(void* decoder) noexcept {
     delete reinterpret_cast<Decoder*>(decoder);
