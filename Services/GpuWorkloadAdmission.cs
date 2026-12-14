@@ -15,6 +15,49 @@ internal sealed class GpuWorkloadAdmission
     private readonly int[] _waiting = new int[3];
     private Lease? _offlineActive;
     private int _exports;
+    private PreviewPreparation? _previewPreparation;
+
+    // Decoder lookahead is interactive work, not an offline render. It
+    // may run during preview but never competes with an active export or
+    // offline job, and only one reservation may exist process-wide.
+    internal PreviewPreparation? TryBeginPreviewPreparation()
+    {
+        lock (_gate)
+        {
+            if (_previewPreparation is not null || _offlineActive is not null || _exports != 0 ||
+                (_hasPressure && Stopwatch.GetElapsedTime(_lastPressure) < TimeSpan.FromSeconds(3)))
+                return null;
+            return _previewPreparation = new PreviewPreparation(this);
+        }
+    }
+
+    internal sealed class PreviewPreparation : IDisposable
+    {
+        private GpuWorkloadAdmission? _owner;
+        private readonly CancellationTokenSource _cancel = new();
+        private Task? _cancelling;
+        internal CancellationToken Token => _cancel.Token;
+        internal PreviewPreparation(GpuWorkloadAdmission owner) => _owner = owner;
+        internal void CancelLocked() => _cancelling ??= _cancel.CancelAsync();
+        public void Dispose()
+        {
+            var owner = Interlocked.Exchange(ref _owner, null);
+            if (owner is null) return;
+            lock (owner._gate)
+            {
+                if (ReferenceEquals(owner._previewPreparation, this))
+                    owner._previewPreparation = null;
+            }
+            if (_cancelling is null) _cancel.Dispose();
+            else _ = DisposeAfterAsync(_cancelling, _cancel);
+        }
+        private static async Task DisposeAfterAsync(Task task, CancellationTokenSource source)
+        {
+            try { await task.ConfigureAwait(false); }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Lookahead admission cancellation", ex); }
+            finally { source.Dispose(); }
+        }
+    }
     private long _lastPreview;
     private long _lastPressure;
     private bool _hasPreview, _hasPressure;
@@ -33,6 +76,7 @@ internal sealed class GpuWorkloadAdmission
             {
                 _lastPressure = _lastPreview;
                 _hasPressure = true;
+                _previewPreparation?.CancelLocked();
             }
             if (preempt || memoryPressure) PreemptLowerLocked(Work.ExplicitRender);
         }
@@ -53,6 +97,7 @@ internal sealed class GpuWorkloadAdmission
         lock (_gate)
         {
             _exports++;
+            _previewPreparation?.CancelLocked();
             PreemptLowerLocked(Work.ExplicitRender);
         }
         return new Lease(this, null);
@@ -81,7 +126,7 @@ internal sealed class GpuWorkloadAdmission
                     var higher = false;
                     for (var i = 0; i < index; i++)
                         higher |= _waiting[i] > 0;
-                    if (_offlineActive is null && _exports == 0 &&
+                    if (_offlineActive is null && _previewPreparation is null && _exports == 0 &&
                         !interactive && !memory && !higher)
                     {
                         token.ThrowIfCancellationRequested();
