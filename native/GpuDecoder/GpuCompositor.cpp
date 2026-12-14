@@ -1089,6 +1089,42 @@ struct PrefixCacheStats {
     uint64_t effectHits{},effectWrites{},effectResidentBytes{},effectEvictions{};
 };
 static_assert(sizeof(PrefixCacheStats)==72,"Incremental cache telemetry ABI mismatch");
+// Separate additive ABI: the existing 72-byte prefix statistics export
+// remains compatible with older managed clients.
+struct ScrubCacheStats {
+    uint64_t prefixHits{},finalHits{},writes{},evictions{},residentBytes{};
+};
+static_assert(sizeof(ScrubCacheStats)==40,"Scrub cache telemetry ABI mismatch");
+struct ScrubCheckpoint {
+    RenderTexture raster;
+    std::array<LayerConstants,kMaxStages> layers{};
+    std::array<double,kMaxStages> times{};
+    int end=-1;
+    bool final{},valid{};
+    uint64_t lastUse{},bytes{};
+    DXGI_FORMAT format=DXGI_FORMAT_UNKNOWN;
+};
+
+// OrderedEffects reads the preset, base grade and ordered descriptors.
+// The subsequent composite shader owns placement, opacity, blend,
+// masks and transitions. Keep unsupported corner-pin admission checks
+// even on a cache hit; no hash or rounded parameter comparison.
+bool SameOrderedInputs(const LayerConstants& a,const LayerConstants& b) noexcept {
+    const auto same=[](const Float4& x,const Float4& y) {
+        return std::memcmp(&x,&y,sizeof(Float4))==0;
+    };
+    if(!std::isfinite(b.operation.z) || b.operation.z<0 || b.operation.z>4 ||
+        b.operation.y<0) return false;
+    for(int i=0;i<static_cast<int>(b.operation.z);++i)
+        if(!std::isfinite(b.maskBank[i].z) || b.maskBank[i].z>1)return false;
+    return a.colour.y==b.colour.y && a.colour.z==b.colour.z &&
+        a.colour.w==b.colour.w && a.colour2.x==b.colour2.x &&
+        a.additional.w==b.additional.w && a.operation.y==b.operation.y &&
+        same(a.advancedColour,b.advancedColour) &&
+        same(a.spatialEffects,b.spatialEffects) &&
+        std::memcmp(a.ordered,b.ordered,sizeof(a.ordered))==0;
+}
+
 struct FinalTexture : RenderTexture {
     ComPtr<IDXGIKeyedMutex> mutex;
     HANDLE handle{}; // borrowed DXGI shared handle
@@ -1131,6 +1167,13 @@ class Compositor {
     PrefixCacheStats _prefixStats{};
     static constexpr uint64_t kPrefixBytes=128ull*1024*1024;
     static constexpr int kPrefixLimit=4;
+    // While scrubbing split the existing prefix budget 64/64 between
+    // current checkpoints and a bounded history. No playback copy cost.
+    static constexpr uint64_t kScrubBytes=64ull*1024*1024;
+    std::array<ScrubCheckpoint,4> _scrub;
+    ScrubCacheStats _scrubStats{};
+    uint64_t _scrubClock{};
+    bool _scrubEnabled{};
     std::array<EffectCheckpoint,kMaxStages> _effectCache;
     bool _effectSnapshotValid{};
     static constexpr uint64_t kEffectCacheBytes=64ull*1024*1024;
@@ -1443,6 +1486,146 @@ class Compositor {
         for(int i=0;i<Count();++i)DropPrefix(i);
     }
 
+    void DropScrub(ScrubCheckpoint& entry) noexcept {
+        if(entry.raster.texture) {
+            ++_textureEvictions;
+            ++_scrubStats.evictions;
+        }
+        entry.raster=RenderTexture{};
+        entry.valid=false;
+        entry.end=-1;
+        entry.lastUse=0;
+        entry.bytes=0;
+        entry.format=DXGI_FORMAT_UNKNOWN;
+    }
+
+    void DropScrubCache() noexcept {
+        for(auto& entry:_scrub)DropScrub(entry);
+    }
+
+    uint64_t ScrubBytes() const noexcept {
+        uint64_t bytes=0;
+        for(const auto& entry:_scrub)bytes+=entry.bytes;
+        return bytes;
+    }
+
+    // Only verified stills and existing strict-clock video requests can
+    // survive nonconsecutive seeks. Loose-clock nearest-frame selection
+    // depends on decoder state, so stop at that dependency instead.
+    int ScrubEligibleEnd(const double* times,const LayerConstants* layers,
+        bool scopeRequested) {
+        if(!_scrubEnabled || _hdrProfile || _exportEncoder || HasTemporal(times,layers) ||
+            !_metrics.budgetBytes ||
+            static_cast<long double>(_metrics.usageBytes)+PrefixReserve(layers,times,scopeRequested) >
+                .85L*_metrics.budgetBytes) {
+            DropScrubCache();
+            return -1;
+        }
+        int end=-1;
+        for(int i=0;i<Count();++i) {
+            if(times[i]<0) {end=i;continue;}
+            const auto& source=*_sources[i];
+            if(!source.adjustment) {
+                if(!source.expectedFile.valid || (!source.still && layers[i].additional.w!=1))
+                    break;
+                VerifySource(source);
+            }
+            end=i;
+        }
+        return end;
+    }
+
+    bool ScrubMatches(const ScrubCheckpoint& entry,const double* times,
+        const LayerConstants* layers,int end,bool final) const noexcept {
+        if(!entry.valid || !entry.raster.texture || entry.end!=end || entry.final!=final)
+            return false;
+        for(int i=0;i<=end;++i) {
+            if((times[i]>=0)!=(entry.times[i]>=0))return false;
+            if(times[i]<0)continue;
+            const auto& source=*_sources[i];
+            if(!source.still && !source.adjustment && times[i]!=entry.times[i])return false;
+            if(std::memcmp(&layers[i],&entry.layers[i],sizeof(LayerConstants))!=0)return false;
+        }
+        return true;
+    }
+
+    ScrubCheckpoint* FindScrub(const double* times,const LayerConstants* layers,
+        int eligibleEnd,int lastActive) noexcept {
+        ScrubCheckpoint* best=nullptr;
+        for(auto& entry:_scrub) {
+            if(entry.end>eligibleEnd || entry.end<0 ||
+                (entry.final?entry.end!=Count()-1:entry.end>=lastActive) ||
+                !ScrubMatches(entry,times,layers,entry.end,entry.final))continue;
+            if(!best || entry.final || entry.end>best->end)best=&entry;
+        }
+        return best;
+    }
+
+    // Admission happens before drawing. Protect the texture being sampled
+    // and any second pending write from eviction during this request.
+    ScrubCheckpoint* ReserveScrub(int end,bool final,const double* times,
+        const LayerConstants* layers,bool scopeRequested,
+        const ScrubCheckpoint* protectedEntry,const ScrubCheckpoint* pending) {
+        for(auto& entry:_scrub)
+            if(ScrubMatches(entry,times,layers,end,final)) {
+                entry.lastUse=++_scrubClock;
+                return nullptr;
+            }
+        const auto format=final?DXGI_FORMAT_B8G8R8A8_UNORM:_scratchFormat;
+        const uint64_t bytes=uint64_t(_width)*_height*
+            (format==DXGI_FORMAT_R16G16B16A16_FLOAT?8:4);
+        if(bytes>kScrubBytes)return nullptr;
+        const auto oldest=[&](const ScrubCheckpoint* exclude) {
+            ScrubCheckpoint* result=nullptr;
+            for(auto& entry:_scrub) {
+                if(&entry==protectedEntry || &entry==pending || &entry==exclude)continue;
+                if(!result || entry.lastUse<result->lastUse)result=&entry;
+            }
+            return result;
+        };
+        auto* target=oldest(nullptr);
+        if(!target)return nullptr;
+        while(ScrubBytes()-target->bytes+bytes>kScrubBytes) {
+            auto* victim=oldest(target);
+            if(!victim || !victim->raster.texture) {
+                // Empty entries may sort first; choose a resident victim.
+                victim=nullptr;
+                for(auto& entry:_scrub)
+                    if(&entry!=target && &entry!=protectedEntry && &entry!=pending &&
+                        entry.raster.texture && (!victim || entry.lastUse<victim->lastUse))
+                        victim=&entry;
+            }
+            if(!victim)return nullptr;
+            DropScrub(*victim);
+        }
+        target->valid=false;
+        if(target->format!=format)DropScrub(*target);
+        if(!target->raster.texture) {
+            try {
+                CheckNewScratchBytes(bytes+PrefixReserve(layers,times,scopeRequested));
+                // A budget that disappears during optional allocation is
+                // not permission to allocate unaccounted VRAM.
+                if(!_metrics.budgetBytes)return nullptr;
+                InitTarget(target->raster,false,format);
+                target->bytes=bytes;
+                target->format=format;
+            } catch(...) {DropScrub(*target);return nullptr;}
+        }
+        target->end=end;
+        target->final=final;
+        target->lastUse=++_scrubClock;
+        return target;
+    }
+
+    void PublishScrub(ScrubCheckpoint* entry,const double* times,
+        const LayerConstants* layers) noexcept {
+        if(!entry || !entry->raster.texture)return;
+        std::copy_n(times,entry->end+1,entry->times.begin());
+        std::memcpy(entry->layers.data(),layers,(entry->end+1)*sizeof(LayerConstants));
+        entry->valid=true;
+        ++_scrubStats.writes;
+    }
+
     void DropEffectCheckpoint(int index) noexcept {
         auto& entry=_effectCache[index];
         if(entry.raster.texture) {
@@ -1502,7 +1685,7 @@ class Compositor {
             return -1;
         }
         const int limit=std::min({count-1,kPrefixLimit,
-            static_cast<int>(kPrefixBytes/bytes)});
+            static_cast<int>((_scrubEnabled?kPrefixBytes-kScrubBytes:kPrefixBytes)/bytes)});
         if(limit<1) {DropPrefixes();return -1;}
         // Spread bounded checkpoints over the chain, preferring the last
         // intermediate when only one fits. Never cache the final BGRA slot.
@@ -1559,7 +1742,7 @@ class Compositor {
 
     // A non-adjustment ordered stack is independent of the accumulated
     // image. Keep its BGRA result when a lower stage is edited. Use a
-    // conservative full descriptor key (not a hash or a partial effect key).
+    // dependency-specific key (not a hash or rounded parameter comparison).
     // Source pixels remain leased normally for masks/original-image blending.
     void PlanEffects(const double* times,const LayerConstants* layers,
         bool scopeRequested,std::array<bool,kMaxStages>& wanted,
@@ -1583,7 +1766,7 @@ class Compositor {
             const bool same=eligible && _effectSnapshotValid &&
                 entry.valid && entry.raster.texture && source.texture &&
                 (source.still || (source.decoder && source.repeatableFrame && entry.time==times[i])) &&
-                std::memcmp(&entry.params,&layers[i],sizeof(LayerConstants))==0;
+                SameOrderedInputs(entry.params,layers[i]);
             if(same)VerifySource(source);
             hits[i]=same;
             entry.valid=same;
@@ -1661,6 +1844,7 @@ class Compositor {
     void EvictIdleTextures(const std::array<bool,kMaxStages>& active,int count) {
         const bool pressure=MemoryPressured();
         if(pressure || count<2)DropPrefixes();
+        if(pressure)DropScrubCache();
         if(pressure || count==0)DropEffectCache();
         if(_historyView) _historyIdle=0;
         else _historyIdle=std::min(_historyIdle+1,120u);
@@ -2420,6 +2604,7 @@ public:
             static_cast<long double>(_metrics.usageBytes)+bytes>.90L*_metrics.budgetBytes)) {
             DropPrefixes();
             DropEffectCache();
+            DropScrubCache();
         }
         CheckNewScratchBytes(bytes);
         auto next=std::make_unique<Source>();
@@ -2433,6 +2618,7 @@ public:
         _sources[index]=std::move(next);
         for(int i=index;i<Count();++i)_prefix[i].valid=false;
         _effectCache[index].valid=false;
+        for(auto& entry:_scrub)if(entry.end>=index)DropScrub(entry);
     }
 
     void DiscardOwnDecoders() noexcept {_poolHealthy=false;}
@@ -2523,6 +2709,7 @@ public:
         DropStaging();
         DropPrefixes();
         DropEffectCache();
+        DropScrubCache();
         _scopes.Reset();
         _scopeSnapshot=RenderTexture{}; _scopeSnapshotReady=false;
         for(auto& entry:_maskCache) DropMask(entry);
@@ -2533,6 +2720,17 @@ public:
         for(auto& source:_sources) DropSource(*source);
         gDecoderPool.Trim(false);
         return _textureEvictions-before;
+    }
+    void SetScrubCache(bool enabled) noexcept {
+        if(_scrubEnabled==enabled)return;
+        _scrubEnabled=enabled;
+        if(!enabled)DropScrubCache();
+        // Replan current checkpoint capacity at the next frame.
+    }
+    ScrubCacheStats ScrubStats() const noexcept {
+        auto stats=_scrubStats;
+        stats.residentBytes=ScrubBytes();
+        return stats;
     }
     PrefixCacheStats PrefixStats() const noexcept {
         auto stats=_prefixStats;
@@ -2632,7 +2830,21 @@ public:
                     throw std::runtime_error("Nonfinite source PTS");
                 if(times[i]>=0) {active[i]=true;++count;}
             }
-            const int reuse=PlanPrefixes(times,layers,count,scopeRequested,wanted);
+            int lastActive=-1;
+            for(int i=0;i<Count();++i)if(active[i])lastActive=i;
+            int reuse=PlanPrefixes(times,layers,count,scopeRequested,wanted);
+            const int eligibleEnd=ScrubEligibleEnd(times,layers,scopeRequested);
+            auto* scrubHit=count?FindScrub(times,layers,eligibleEnd,lastActive):nullptr;
+            if(scrubHit && !scrubHit->final && scrubHit->end<=reuse)scrubHit=nullptr;
+            const bool fullHit=scrubHit && scrubHit->final;
+            if(scrubHit) {
+                reuse=scrubHit->end;
+                scrubHit->lastUse=++_scrubClock;
+                // A historical result is not the current converted decoder
+                // texture. Never publish it as a consecutive decoder hit.
+                for(int i=0;i<=reuse;++i)if(active[i])
+                    _sources[i]->repeatableFrame=false;
+            }
             PlanEffects(times,layers,scopeRequested,effectWanted,effectHits);
             _effectSnapshotValid=false;
             int reusedCount=0;
@@ -2788,8 +3000,27 @@ public:
             }
             // Gaps do not lock in a precision before allocation has been tested.
             if(count) _scratchFormatChosen=true;
-            AllocatePrefixes(wanted,layers,times,scopeRequested);
-            AllocateEffectCache(times,layers,scopeRequested,reuse,effectWanted);
+            ScrubCheckpoint* pendingPrefix=nullptr;
+            ScrubCheckpoint* pendingFinal=nullptr;
+            bool prefixCopied=false;
+            if(!fullHit) {
+                AllocatePrefixes(wanted,layers,times,scopeRequested);
+                AllocateEffectCache(times,layers,scopeRequested,reuse,effectWanted);
+                if(eligibleEnd>=0 && count) {
+                    // Store the full verified frame first. A remaining
+                    // history slot may hold the deepest eligible non-final
+                    // prefix, so an upper edit need not redo an older frame.
+                    if(eligibleEnd==Count()-1)
+                        pendingFinal=ReserveScrub(Count()-1,true,times,layers,
+                            scopeRequested,scrubHit,nullptr);
+                    int end=-1;
+                    for(int i=0;i<=eligibleEnd && i<lastActive;++i)
+                        if(active[i])end=i;
+                    if(end>=0 && end>=reuse)
+                        pendingPrefix=ReserveScrub(end,false,times,layers,
+                            scopeRequested,scrubHit,pendingFinal);
+                }
+            }
             ++_maskClock;
             _effectScratchUsed=false;
             BeginTiming();
@@ -2801,14 +3032,21 @@ public:
                     _sources[cacheCurrentSource]->texture.Get());
             }
             const FLOAT clear[]={0,0,0,1};
-            if(count==0) {
+            if(fullHit) {
+                _context->CopyResource(dest.texture.Get(),scrubHit->raster.texture.Get());
+            } else if(count==0) {
                 const FLOAT darkBand[]={.28f,.06f,.46f,1};
                 _context->ClearRenderTargetView(dest.target.Get(),
                     Count()>0 && layers[0].additional.x==2.0f ? darkBand : clear);
             } else {
                 RenderTexture* below=&_pingpong[0];
-                if(reuse>=0)below=&_prefix[reuse].raster;
+                if(scrubHit)below=&scrubHit->raster;
+                else if(reuse>=0)below=&_prefix[reuse].raster;
                 else _context->ClearRenderTargetView(below->target.Get(),clear);
+                if(pendingPrefix && pendingPrefix->end==reuse) {
+                    _context->CopyResource(pendingPrefix->raster.texture.Get(),below->texture.Get());
+                    prefixCopied=true;
+                }
                 int remaining=count-reusedCount;
                 for(int i=reuse+1;i<Count();i++) {
                     if(!active[i])continue;
@@ -2827,10 +3065,15 @@ public:
                             (below==&_pingpong[0]?&_pingpong[1]:&_pingpong[0]);
                         effectWritten[i]=Draw(*_sources[i],intermediate,*below,*target,effect,effectHits[i]);
                         if(target==&_prefix[i].raster)written[i]=true;
+                        if(pendingPrefix && pendingPrefix->end==i) {
+                            _context->CopyResource(pendingPrefix->raster.texture.Get(),target->texture.Get());
+                            prefixCopied=true;
+                        }
                         below=target;
                     }
                 }
             }
+            if(pendingFinal)_context->CopyResource(pendingFinal->raster.texture.Get(),dest.texture.Get());
             if(scopeRequested && !MemoryPressured()) {
                 // Copy on GPU while holding the output key. Only this copy
                 // (not histogram atomics, queries or readback) is fenced
@@ -2858,6 +3101,12 @@ public:
             Check(dest.mutex->ReleaseSync(1),
                 "Cannot release composed output to Avalonia");
             outputOwned=false;
+            if(prefixCopied)PublishScrub(pendingPrefix,times,layers);
+            PublishScrub(pendingFinal,times,layers);
+            if(scrubHit) {
+                if(fullHit)++_scrubStats.finalHits;
+                else ++_scrubStats.prefixHits;
+            }
             // The fence and keyed source/output releases succeeded. Only
             // now publish exact descriptor bytes and active/source times.
             // Pressure eviction may already have dropped optional targets.
@@ -2902,6 +3151,8 @@ public:
             // compositor and activates FFmpeg on any error.
             _prefixValid=false;
             _effectSnapshotValid=false;
+            // Submitted but unpublished history targets are never reusable.
+            // A failed frame retires the compositor through the existing ABI.
             if(timing) EndTiming();
             // Never re-End the same pending event query after a timeout.
             // If submission failed before the fence was issued, try once.
@@ -3037,6 +3288,17 @@ __declspec(dllexport) int __cdecl cv_composite_replace_still(
     try {compositor->ReplaceStill(index,path);return 0;}
     catch(const std::exception& ex) {compositor->SetError(ex);return -1;}
     catch(...) {return -1;}
+}
+
+__declspec(dllexport) void __cdecl cv_composite_set_scrub_cache(void* handle,int enabled) noexcept {
+    if(handle)reinterpret_cast<Compositor*>(handle)->SetScrubCache(enabled!=0);
+}
+
+__declspec(dllexport) int __cdecl cv_composite_scrub_cache_stats(
+    void* handle,ScrubCacheStats* stats) noexcept {
+    if(!handle || !stats)return -1;
+    *stats=reinterpret_cast<Compositor*>(handle)->ScrubStats();
+    return 0;
 }
 
 __declspec(dllexport) int __cdecl cv_composite_prefix_cache_stats(
