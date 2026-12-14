@@ -33,6 +33,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     private ICompositionGpuInterop? _interop;
     private NativeGpuCompositor? _compositor;
     private GpuCompositePlan? _plan;
+    internal Func<double, GpuCompositePlan>? RollingPlan { get; set; }
     private Task _worker = Task.CompletedTask;
     private Task _teardown = Task.CompletedTask;
     private PixelSize _size;
@@ -397,6 +398,8 @@ internal sealed class NativeGpuCompositingSurface : Control
             if (generation != _generation || this.GetVisualRoot() is null)
                 return false;
 
+            if (RollingPlan is not null && !created.SupportsRollingRebinding)
+                throw new NotSupportedException("Rebuild the native GPU DLL for rolling cache playback.");
             _compositor = created;
             created = null;
             _surface = engine.CreateDrawingSurface();
@@ -469,6 +472,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         if (!_ready || plan is null || compositor is null ||
             !double.IsFinite(timelineTime) || timelineTime < 0)
             return false;
+        var rolling = RollingPlan;
+        if (rolling is not null) plan = rolling(timelineTime);
 
         var frame = PreviewSchedulingPolicy.GpuFrame(timelineTime,
             _monitorSettings.FrameRate);
@@ -546,7 +551,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             }
             _worker = RenderAndPresentAsync(compositor, _generation,
                 _planEpoch, timelineTime, slot, times, parameters, plan.SourcePaths,
-                _stillRequestEpoch, audioDeadline, frame);
+                _stillRequestEpoch, audioDeadline, frame, rolling is not null);
             return true;
         }
         // All output slots are busy. Drop this native frame, not the
@@ -622,7 +627,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     private async Task RenderAndPresentAsync(NativeGpuCompositor renderer,
         int generation, long planEpoch, double timelineTime, int slot,
         double[] times, GpuLayerConstants[] parameters, IReadOnlyList<string> sourcePaths,
-        long stillEpoch, bool audioDeadline, int scheduledFrame)
+        long stillEpoch, bool audioDeadline, int scheduledFrame, bool rolling)
     {
         try
         {
@@ -650,7 +655,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             {
                 var previousSample=pollPrevious?renderer.ReadScopes():null;
                 renderer.SetScrubCache(!audioDeadline);
-                renderer.ApplySourcePaths(sourcePaths);
+                renderer.ApplySourcePaths(sourcePaths, rolling);
                 renderer.RequestScopes(requestScopes);
                 var status = renderer.Render(times, parameters, slot,
                     out var activeLayers);
