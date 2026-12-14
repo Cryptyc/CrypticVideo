@@ -1,0 +1,146 @@
+using System.Diagnostics;
+using CrypticVideo.Models;
+using CrypticVideo.Services;
+
+namespace CrypticVideo.Tests;
+
+internal static class NativePrerenderP1Checks
+{
+    private static RenderSequence Scene(string path, MediaColourInfo? colour = null)
+    {
+        var rate = SequenceFrameRate.Fps30;
+        var clip = new RenderClip("independent", path, 2, 0, .2, .1,
+            new ClipEffects(Opacity: .5), false, true, "",
+            Array.Empty<ClipKeyframe>(), VideoTransitionKind.None, 0, 0,
+            AudioTransitionKind.None, 0, 0, ColourInfo: colour, ClipId: "selected");
+        return new RenderSequence(new[] { clip }, .2,
+            SequenceSettings.Default with { Width = 1920, Height = 1080, FrameRate = rate });
+    }
+
+    internal static void Contracts()
+    {
+        var scene = Scene("original.mp4");
+        var original = scene.Clips[0];
+        var window = ClipIntermediateRender.Plan(scene, "selected", .4, 10);
+        if (window.LeadingFrames != 3 || window.ClipFrames != 6 ||
+            window.TrailingFrames != 3 || window.TotalFrames != 12 ||
+            window.Sequence.Clips[0].SourceIn != 0 || window.Sequence.Clips[0].HasAudio ||
+            window.Sequence.Tracks is not null)
+            throw new InvalidOperationException("Independent source handle bounds failed.");
+        var graph = ClipIntermediateRender.Graph(window, 960);
+        if (!graph.Contains("black@0") || !graph.Contains("format=bgra[vout]"))
+            throw new InvalidOperationException("Independent clip graph lost straight-alpha output.");
+        var reference = new ClipIntermediateReference("baked.mkv", .1, original.MaskLocalStart, "baked");
+        var viewer = scene with { Clips = new[] { original with { PreviewIntermediate = reference } } };
+        var sliced = TimelinePreviewGraph.Slice(viewer, 1d / 30, 2d / 30);
+        var video = TimelinePreviewGraph.ForVideo(sliced).Clips.Single();
+        var audio = TimelinePreviewGraph.ForAudio(sliced).Clips.Single();
+        if (video.SourcePath != "baked.mkv" || Math.Abs(video.SourceIn - 4d / 30) > 1e-7 ||
+            video.Effects.Opacity != 1 || video.Fit != CanvasFit.Stretch || video.HasAudio ||
+            video.PreviewIntermediate is not null || video.TrackIndex != original.TrackIndex ||
+            audio.SourcePath != original.SourcePath || !audio.HasAudio ||
+            Math.Abs(audio.SourceIn - 4d / 30) > 1e-7)
+            throw new InvalidOperationException("Clip preview substitution changed audio or double-baked effects.");
+        bool refused = false;
+        try { ClipIntermediateRender.Plan(scene, "selected", .25, 1); }
+        catch (NotSupportedException) { refused = true; }
+        if (!refused) throw new InvalidOperationException("Source handles accepted an incomplete body.");
+        var alpha = NativeExportWorker.Header(new[] { "original.mp4" }, 960, 540, "a.mkv",
+            false, 30, 1, 10000, 12, prerenderMaximumBytes: 1048576, transparent: true);
+        var opaque = NativeExportWorker.Header(new[] { "original.mp4" }, 960, 540, "a.mp4",
+            false, 30, 1, 10000, 12, prerenderMaximumBytes: 1048576, gpuPlayback: true);
+        if (BitConverter.ToInt32(alpha) == BitConverter.ToInt32(opaque))
+            throw new InvalidOperationException("Alpha and hardware H264 protocols overlap.");
+    }
+
+    internal static async Task HardwareAsync(string fixture)
+    {
+        if (!NativeGpuDecoder.IsInstalled)
+            throw new InvalidOperationException("Windows and rebuilt native GPU runtime required.");
+        var source = Path.GetFullPath(fixture);
+        var media = await FfmpegMediaService.ProbeAsync(source);
+        if (!media.HasVideo || media.Width != 1920 || media.Height != 1080 ||
+            Math.Abs(media.FramesPerSecond - 30) > .001 || media.DurationSeconds < 1)
+            throw new ArgumentException("Supply tagged 1080p30 moving SDR video.");
+        var root = Path.Combine(Path.GetTempPath(), "cv-prerender-p1-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var opt = Environment.GetEnvironmentVariable(NativeGpuPrerender.OptInVariable);
+        var playbackOpt = Environment.GetEnvironmentVariable(NativeGpuPrerender.PlaybackOptInVariable);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+        var token = timeout.Token;
+        try
+        {
+            Environment.SetEnvironmentVariable(NativeGpuPrerender.OptInVariable, "1");
+            Environment.SetEnvironmentVariable(NativeGpuPrerender.PlaybackOptInVariable, "1");
+            var scene = Scene(source, media.ColourInfo);
+            var duration = await ClipIntermediateRender.ProbeVideoDurationAsync(source, token);
+            var window = ClipIntermediateRender.Plan(scene, "selected", duration, 3);
+            var alphaPath = Path.Combine(root, "alpha.mkv");
+            if (!await ClipIntermediateRender.RenderAsync(window, 960, alphaPath, token, requireNative: true))
+                throw new InvalidOperationException("Alpha render used software fallback.");
+            var info = new ProcessStartInfo
+            {
+                FileName = FfmpegMediaService.FindTool("ffmpeg"), UseShellExecute = false,
+                RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true
+            };
+            foreach (var arg in new[] { "-v", "error", "-i", alphaPath, "-frames:v", "1",
+                "-an", "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1" }) info.ArgumentList.Add(arg);
+            await using (var decoder = await ChildProcess.StartScheduledAsync(info, "Alpha smoke decode",
+                token, GlobalResourceManager.Priority.Normal))
+            {
+                var pixels = new byte[960 * 540 * 4];
+                await decoder.Process.StandardOutput.BaseStream.ReadExactlyAsync(pixels, decoder.ExecutionToken);
+                await decoder.Process.WaitForExitAsync(decoder.ExecutionToken);
+                decoder.ThrowIfStopped();
+                if (decoder.Process.ExitCode != 0 || pixels[3] is < 126 or > 129 ||
+                    pixels[((270 * 960 + 480) * 4) + 3] is < 126 or > 129)
+                    throw new InvalidOperationException("Native alpha intermediate did not preserve opacity.");
+            }
+
+            var opaqueScene = scene with { Clips = new[] {
+                scene.Clips[0] with { Effects = new ClipEffects(), HasAudio = false } } };
+            using var cache = new BackgroundPreviewCache(true, 256, Path.Combine(root, "tiles"));
+            try
+            {
+                cache.SetManualRange(ManualPrerenderRange.Create(0, opaqueScene.DurationSeconds,
+                    opaqueScene.DurationSeconds, opaqueScene.FrameRate, 0, 960));
+                cache.Schedule(opaqueScene, 0, token);
+                while (cache.ManualStatus.Ready != 1)
+                {
+                    if (cache.ManualStatus.Failed > 0)
+                        throw new InvalidOperationException("Required native NVENC tile failed: " + cache.ManualFailure);
+                    await Task.Delay(100, token);
+                }
+                if (!cache.TryGetManual(opaqueScene, 0, out var tile, out _) ||
+                    tile is null || !tile.NativePlayback || !tile.FilePath.EndsWith(".mp4"))
+                    throw new InvalidOperationException("Native playback qualification accepted a lossless fallback.");
+                using var prepared = await NativeCachePlayback.PrepareAsync(cache, opaqueScene, token);
+                using (var renderer = NativeGpuCompositor.Open(prepared.Plan, 960, 540))
+                {
+                    var (times, layers) = prepared.Plan.Evaluate(0);
+                    var wait = Stopwatch.StartNew();
+                    while (renderer.Render(times, layers, 0, out _) == NativeGpuCompositor.FrameStatus.Busy)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if (wait.Elapsed > TimeSpan.FromSeconds(5))
+                            throw new TimeoutException("Native cached playback did not produce a frame.");
+                        await Task.Delay(20, token);
+                    }
+                    renderer.DiscardFrame(0); // No readback needed to present/recycle a GPU cache frame.
+                }
+                cache.SetManualViewerBypass(true);
+                if (prepared.IsCurrent) throw new InvalidOperationException("FX bypass retained GPU cache ownership.");
+                cache.SetManualViewerBypass(false);
+                cache.SetManualRange(null);
+                if (prepared.IsCurrent) throw new InvalidOperationException("Restore retained GPU cache ownership.");
+            }
+            finally { await cache.ClearAsync(); }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(NativeGpuPrerender.OptInVariable, opt);
+            Environment.SetEnvironmentVariable(NativeGpuPrerender.PlaybackOptInVariable, playbackOpt);
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+}
