@@ -1730,6 +1730,7 @@ class Compositor {
         for(int i=0;i<Count();++i)if(wanted[i] && !_prefix[i].raster.texture) {
             try {
                 CheckNewScratchBytes(bytes+PrefixReserve(layers,times,scopeRequested));
+                if(!_metrics.budgetBytes) {wanted[i]=false;continue;}
                 InitTarget(_prefix[i].raster,false,_scratchFormat);
             } catch(...) {
                 // An optional allocation never forces software fallback.
@@ -1798,6 +1799,7 @@ class Compositor {
         for(int i=reuse+1;i<Count();++i)if(wanted[i] && !_effectCache[i].raster.texture) {
             try {
                 CheckNewScratchBytes(bytes+PrefixReserve(layers,times,scopeRequested));
+                if(!_metrics.budgetBytes) {wanted[i]=false;continue;}
                 InitTarget(_effectCache[i].raster,false);
             } catch(...) {
                 DropEffectCheckpoint(i);
@@ -2855,8 +2857,8 @@ public:
             _historyView=nullptr;
             int cacheCurrentSource=-1;
             HistoryFrame* pendingCurrent=nullptr;
-            for(int i=0;i<Count();i++)
-                if(times[i]>=0 && layers[i].advancedColour.w>.5f) {EnsureStackShader();break;}
+            if(!fullHit)for(int i=reuse+1;i<Count();i++)
+                if(times[i]>=0 && layers[i].advancedColour.w>.5f && !effectHits[i]) {EnsureStackShader();break;}
             // PREPARE all inputs before submitting GPU draws. If a decoder
             // is busy we can release every keyed source immediately: no
             // shader has started reading a previous source's memory.
@@ -2989,7 +2991,7 @@ public:
                     throw std::runtime_error("HDR requires FP16 scratch targets.");
             }
             try {
-                for(int i=0;i<std::min(count,2);++i)
+                if(!fullHit)for(int i=0;i<std::min(count,2);++i)
                     if(!_pingpong[i].texture) InitTarget(_pingpong[i],false,_scratchFormat);
             } catch(...) {
                 if(!initialPrecision || _hdrProfile || _scratchFormat==DXGI_FORMAT_B8G8R8A8_UNORM) throw;
