@@ -395,7 +395,7 @@ internal sealed class NativeGpuCompositor : IDisposable
 
     private sealed class Api
     {
-        private const uint ExpectedAbi = 19;
+        private const uint ExpectedAbi = 20;
         private static readonly Lazy<Api> Loader =
             new(OpenExports, LazyThreadSafetyMode.ExecutionAndPublication);
         private readonly AbiDelegate _abi;
@@ -614,8 +614,8 @@ internal sealed class NativeGpuCompositor : IDisposable
             // the real cause.
             if (_abi() != ExpectedAbi)
                 throw new NotSupportedException(
-                    "GPU compositor ABI mismatch. Rebuild the advanced-mask " +
-                    "live-update DLL with -p:BuildNativeGpuDecoder=true.");
+                    "GPU compositor ABI mismatch. Rebuild the native GPU DLL " +
+                    "with -p:BuildNativeGpuDecoder=true (strict cached PTS ABI 20).");
             _open = Get<OpenDelegate>("cv_composite_open");
             if (NativeLibrary.TryGetExport(dll, "cv_composite_open_alpha", out var openAlpha))
                 _openAlpha = Marshal.GetDelegateForFunctionPointer<OpenDelegate>(openAlpha);
