@@ -98,7 +98,7 @@ public partial class MainWindow
         accept.Click += (_, _) => { accepted = true; dialog.Close(); };
         dismiss.Click += (_, _) => dialog.Close();
         buttons.Children.Add(accept); buttons.Children.Add(dismiss); panel.Children.Add(buttons);
-        dialog.Content = panel;
+        dialog.Content = new ScrollViewer { Content = panel };
         await dialog.ShowDialog(this);
         if (!accepted || !Current() || RendererTransitionBusy) return;
         var requested = (int)(handles.Value ?? 0);
@@ -127,8 +127,9 @@ public partial class MainWindow
                 {
                     if (installPreview)
                         lease = new FileStream(clip.SourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
-                    var media = await FfmpegMediaService.ProbeAsync(clip.SourcePath, cancel.Token);
-                    var window = ClipIntermediateRender.Plan(snapshot, clip.ClipId, media.DurationSeconds, requested);
+                    var sourceDuration = requested == 0 ? 0 :
+                        await ClipIntermediateRender.ProbeVideoDurationAsync(clip.SourcePath, cancel.Token);
+                    var window = ClipIntermediateRender.Plan(snapshot, clip.ClipId, sourceDuration, requested);
                     var native = await ClipIntermediateRender.RenderAsync(window, width, path, cancel.Token);
                     ClipIntermediatePreview? preview = null;
                     string? error = null;
