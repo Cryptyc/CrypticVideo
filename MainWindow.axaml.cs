@@ -2249,7 +2249,7 @@ public partial class MainWindow : Window
     private RenderSequence CapturePreviewSequence(bool canonical)
     {
         var source = TimelineRenderService.Capture(_project);
-        if (!canonical) source = ApplyClipIntermediates(ApplyViewerEffectBypass(source));
+        if (!canonical) source = ApplyViewerEffectBypass(ApplyClipIntermediates(source));
         if (_proxyMode == ProxyMode.Off) return source;
         var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var media in _project.Media)
