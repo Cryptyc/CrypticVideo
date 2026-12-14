@@ -286,7 +286,11 @@ internal static class NativePrerenderP1Checks
                     if (!ReferenceEquals(plan, bound))
                     {
                         using var warm = NativeGpuCompositor.Open(plan, 960, 540);
-                        renderer.ApplySourcePaths(plan.SourcePaths, rolling: true, prepared: warm);
+                        bool changedSource = bound is null ||
+                            !bound.SourcePaths.SequenceEqual(plan.SourcePaths, StringComparer.OrdinalIgnoreCase);
+                        int transfers = renderer.ApplySourcePaths(plan.SourcePaths, rolling: true, prepared: warm);
+                        if (changedSource && transfers < 1)
+                            throw new InvalidOperationException("Rolling transition cold-opened a reserved decoder.");
                         bound = plan;
                     }
                     await RenderFrameAsync(renderer, plan, time, token);
