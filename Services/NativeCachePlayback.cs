@@ -11,13 +11,15 @@ internal sealed class NativeCachePlayback : IDisposable
     private readonly BackgroundPreviewCache _cache;
     private readonly long _generation, _contentRevision;
     private readonly BackgroundPreviewCache.Segment[] _tiles;
-    internal sealed record Span(int First, int End, GpuCompositePlan Plan, bool Cached);
+    internal sealed record Span(int First, int End, GpuCompositePlan? Plan, bool Cached);
     private Span[] _spans = Array.Empty<Span>();
     private SequenceFrameRate _rate = SequenceFrameRate.Fps30;
     internal GpuCompositePlan Plan { get; private set; } = null!;
     internal IReadOnlyList<Span> Spans => _spans;
 
-    internal GpuCompositePlan PlanAt(double time)
+    internal bool UsesSoftwareFallback => _spans.Any(s => s.Plan is null);
+
+    internal GpuCompositePlan? PlanAt(double time)
     {
         var frame = SequenceTimecode.FrameAt(Math.Max(0, time), _rate);
         int lo = 0, hi = _spans.Length - 1;
@@ -30,6 +32,12 @@ internal sealed class NativeCachePlayback : IDisposable
             else return span.Plan;
         }
         return frame < _spans[0].First ? _spans[0].Plan : _spans[^1].Plan;
+    }
+    internal GpuCompositePlan? UpcomingPlan(double time)
+    {
+        var frame = SequenceTimecode.FrameAt(Math.Max(0, time), _rate);
+        var next = _spans.FirstOrDefault(s => s.First > frame && s.Plan is not null);
+        return next is not null && next.First - frame <= Math.Ceiling(_rate.Value * 2) ? next.Plan : null;
     }
     internal bool IsCurrent => _cache.NativePlaybackCurrent(_generation, _contentRevision, _tiles);
 
@@ -69,6 +77,8 @@ internal sealed class NativeCachePlayback : IDisposable
                         tile.Inputs.Select(s => s.Path), true, token, batch).ConfigureAwait(false),
                         tile.ContentIdentity, StringComparison.Ordinal))
                     throw new IOException("A source changed after rendering. Revalidate the pre-render.");
+                if (!IntermediateManifest.Verify(tile, token))
+                    throw new InvalidDataException("Native cache payload failed content verification.");
                 var asset = await FfmpegMediaService.ProbeAsync(tile.FilePath, token).ConfigureAwait(false);
                 if (!asset.HasVideo || asset.HasAudio || asset.Width != 960 || asset.Height != 540 ||
                     asset.VideoCodec != "h264" || asset.PixelFormat != "yuv420p" ||
@@ -122,13 +132,13 @@ internal sealed class NativeCachePlayback : IDisposable
             var boundaries = cuts.ToArray();
             var spans = new List<Span>();
             var liveMedia = originalMedia ?? Array.Empty<MediaAsset>();
-            var livePlans = new Dictionary<string, GpuCompositePlan>();
+            var livePlans = new Dictionary<string, GpuCompositePlan?>();
             for (int i = 0; i + 1 < boundaries.Length; ++i)
             {
                 token.ThrowIfCancellationRequested();
                 int first = boundaries[i], end = boundaries[i + 1];
                 var ready = cached.FirstOrDefault(c => c.First <= first && c.End >= end);
-                GpuCompositePlan plan;
+                GpuCompositePlan? plan;
                 bool isCached = ready.Plan is not null;
                 if (isCached) plan = ready.Plan!;
                 else
@@ -142,15 +152,20 @@ internal sealed class NativeCachePlayback : IDisposable
                         // A cached tile is opaque black wherever the
                         // canonical timeline is empty; otherwise its sole
                         // stage is inactive. No artificial media source.
-                        plan = cached[0].Plan;
+                        plan = null;
                     }
                     else
                     {
                         var key = string.Join(",", active.Select(c => c.index));
                         if (!livePlans.TryGetValue(key, out var live))
                         {
-                            live = GpuCompositePlan.Build(original with
-                            { Clips = active.Select(c => c.clip).ToArray() }, liveMedia);
+                            try
+                            {
+                                live = GpuCompositePlan.Build(original with
+                                { Clips = active.Select(c => c.clip).ToArray() }, liveMedia);
+                            }
+                            catch (Exception ex) when (ex is NotSupportedException or ArgumentException or InvalidOperationException)
+                            { live = null; }
                             livePlans.Add(key, live);
                         }
                         plan = live;
@@ -163,7 +178,7 @@ internal sealed class NativeCachePlayback : IDisposable
             }
             // Lock actual live video inputs too, before any native open.
             var held = result._files.Select(f => f.Name).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            foreach (var path in spans.SelectMany(s => s.Plan.SourcePaths)
+            foreach (var path in spans.Where(s => s.Plan is not null).SelectMany(s => s.Plan!.SourcePaths)
                 .Where(p => !string.IsNullOrEmpty(p)).Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 token.ThrowIfCancellationRequested();
@@ -171,7 +186,7 @@ internal sealed class NativeCachePlayback : IDisposable
                     result._files.Add(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1));
             }
             result._spans = spans.ToArray();
-            result.Plan = result.PlanAt(playhead);
+            result.Plan = result.PlanAt(playhead) ?? result._spans.First(s => s.Cached).Plan!;
             token.ThrowIfCancellationRequested();
             if (!result.IsCurrent)
                 throw new OperationCanceledException("Pre-render ownership changed.");
