@@ -44,7 +44,13 @@ static_assert(sizeof(PoolStats)==48,"Decoder pool telemetry ABI mismatch");
 struct MaskCacheStats {
     uint64_t hits,misses,geometryBytes,headerBytes,rasterBytes,directDraws;
 };
+struct PrefixCacheStats {
+    uint64_t framesWithReuse,stagesReused,checkpointsWritten,residentBytes,evictions;
+    uint64_t effectHits,effectWrites,effectResidentBytes,effectEvictions;
+};
+static_assert(sizeof(PrefixCacheStats)==72,"Incremental cache telemetry ABI mismatch");
 extern "C" {
+__declspec(dllimport) int __cdecl cv_composite_prefix_cache_stats(void*,PrefixCacheStats*) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_mask_cache_stats(void*,MaskCacheStats*) noexcept;
 __declspec(dllimport) void __cdecl cv_composite_enable_decoder_pool() noexcept;
 __declspec(dllimport) void __cdecl cv_composite_trim_decoder_pool(int) noexcept;
@@ -127,6 +133,89 @@ static bool PatternPixelsMatch(const std::vector<unsigned char>& pixels) {
     return check(240,135,0,0,255) && check(720,135,0,255,0) &&
         check(240,405,255,0,0) && check(720,405,0,255,255) &&
         check(120,210,0,0,255) && check(840,465,0,255,255);
+}
+
+// Compare the same evaluated scene against an independently trimmed graph.
+// All source pixels come from a known local PNG. The middle ordered effect
+// does not depend on the base image, whereas the top adjustment does.
+static bool TestIncrementalGraph(const wchar_t* png) {
+    const wchar_t* paths[]={png,png,L""};
+    struct Handles {
+        void* warm{},*cold{};
+        ~Handles() {
+            if(warm)cv_composite_close(warm);
+            if(cold)cv_composite_close(cold);
+        }
+    } h;
+    if(cv_composite_open(paths,3,960,540,&h.warm)!=0 ||
+        cv_composite_open(paths,3,960,540,&h.cold)!=0)return false;
+    std::vector<LayerConstants> p(3);
+    for(auto& layer:p) {
+        layer.transform={0,0,1,0};
+        layer.colour={1,0,1,1};
+        layer.colour2={1,0,0,0};
+        layer.mask={.5f,.5f,1,1};
+        layer.transition={0,1,1,.015f};
+        layer.maskControl={.02f,0,0,0};
+    }
+    p[1].colour.x=.55f;
+    p[1].advancedColour.w=1;
+    p[1].ordered[0].value={1,1,0,0}; // grayscale ordered stack
+    p[2].operation.x=1; // adjustment depends on the accumulated image
+    p[2].colour={.4f,.2f,1,1};
+    double times[]{0,0,0};
+    std::vector<unsigned char> warm(960u*540u*4u),cold(warm.size()),initial;
+    const auto capture=[&](void* handle,std::vector<unsigned char>& pixels,int expected) {
+        int active=-1;
+        return cv_composite_render(handle,times,p.data(),0,&active)==0 &&
+            active==expected &&
+            cv_composite_capture(handle,0,pixels.data(),static_cast<int>(pixels.size()))==0;
+    };
+    uint64_t evictions{};
+    const auto compare=[&](int expected) {
+        return capture(h.warm,warm,expected) &&
+            cv_composite_trim_paused(h.cold,&evictions)==0 &&
+            capture(h.cold,cold,expected) && warm==cold;
+    };
+    PrefixCacheStats first{},upper{},lower{},inactive{},trimmed{};
+    if(!compare(3) || cv_composite_prefix_cache_stats(h.warm,&first)!=0)return false;
+    initial=warm;
+    // Edit the top adjustment: both lower stages should be reusable.
+    p[2].colour.y=.55f;
+    if(!compare(3) || warm==initial ||
+        cv_composite_prefix_cache_stats(h.warm,&upper)!=0)return false;
+    // Admission is optional under unknown/pressured DXGI budgets. If
+    // checkpoints were admitted, they must actually skip the stages.
+    if(first.residentBytes && upper.stagesReused-first.stagesReused!=2)return false;
+    initial=warm;
+    // A base edit must invalidate every dependent composition prefix,
+    // but the unchanged middle source's independent stack may survive.
+    p[0].transform.x=.15f;
+    if(!compare(3) || warm==initial ||
+        cv_composite_prefix_cache_stats(h.warm,&lower)!=0 ||
+        lower.stagesReused!=upper.stagesReused)return false;
+    if(upper.effectResidentBytes && upper.effectWrites &&
+        lower.effectHits<=upper.effectHits)return false;
+    // Changing active membership must invalidate dependent prefixes.
+    times[1]=-1;
+    if(!compare(2) ||
+        cv_composite_prefix_cache_stats(h.warm,&inactive)!=0 ||
+        inactive.effectResidentBytes!=0)return false;
+    times[1]=0;
+    p[1].ordered[0].value={2,1,0,0}; // sepia replaces grayscale
+    if(!compare(3))return false;
+    // Same source time is not required for a static PNG when its complete
+    // evaluated descriptor has not changed.
+    times[0]=times[1]=1;
+    if(!compare(3))return false;
+    if(cv_composite_trim_paused(h.warm,&evictions)!=0 ||
+        cv_composite_prefix_cache_stats(h.warm,&trimmed)!=0 ||
+        trimmed.residentBytes!=0 || trimmed.effectResidentBytes!=0 ||
+        !compare(3))return false;
+    if(!first.residentBytes || !first.effectResidentBytes)
+        std::puts("Incremental graph: pixel parity passed; one or more optional caches not admitted by GPU budget.");
+    else std::puts("Incremental graph: prefix reuse, independent stack reuse, invalidation and cold/warm parity passed.");
+    return true;
 }
 
 // Separate from the shader smoke cases: a deliberately invalid readback
@@ -720,6 +809,10 @@ int wmain(int argc, wchar_t** argv) {
                     }
                     cv_composite_close(known);
                 }
+            }
+            if(result==0 && !TestIncrementalGraph(png.c_str())) {
+                std::fputs("Incremental GPU graph parity/invalidation regression failed.\n",stderr);
+                result=36;
             }
             DeleteFileW(png.c_str());
         }
