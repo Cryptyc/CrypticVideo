@@ -126,7 +126,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             throw new ObjectDisposedException(nameof(NativeGpuCompositor));
         if (rolling)
         {
-            if (_sourcePaths.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase)) return 0;
+            if (prepared is null && _sourcePaths.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase)) return 0;
             int transferred = _api.RebindSources(_handle, paths, prepared?._handle ?? IntPtr.Zero);
             if (transferred < 0)
                 throw new InvalidOperationException("Native rolling source rebind failed: " + _api.Error(_handle));
