@@ -2938,8 +2938,10 @@ public:
         return slot>=0 && slot<kPoolSize && pixels &&
             static_cast<int64_t>(capacity)>=static_cast<int64_t>(_width)*_height*4;
     }
-    void Capture(int slot,uint8_t* pixels,int capacity) {
+    void Capture(int slot,uint8_t* pixels,int capacity,bool retainForPng=false) {
         if(_hdrProfile) throw std::runtime_error("BGRA capture is invalid for HDR.");
+        if(retainForPng && !_pngEncoder)
+            throw std::runtime_error("Diagnostic PNG capture requires an active encoder.");
         if(!ValidCapture(slot,pixels,capacity))
             throw std::runtime_error("Invalid GPU parity capture buffer.");
         if(!_poolHealthy) throw std::runtime_error("GPU compositor is no longer reusable.");
@@ -2976,8 +2978,10 @@ public:
             _lastCapture=std::chrono::steady_clock::now();
             SampleMemory();
             if(MemoryPressured()) DropStaging();
-            Check(dest.mutex->ReleaseSync(0),
-                "Cannot recycle captured GPU parity texture");
+            // Qualification only: leave the exact same completed texture
+            // at key 1 for the subsequent GPU PNG encoder to consume.
+            Check(dest.mutex->ReleaseSync(retainForPng?1:0),
+                "Cannot release captured GPU parity texture");
             owned=false;
         } catch(...) {
             // Never publish an output key while the diagnostic GPU copy
@@ -3808,6 +3812,16 @@ __declspec(dllexport) int __cdecl cv_composite_capture(
         compositor->SetError(ex);
         return -1;
     } catch(...) {compositor->InvalidatePool();return -1;}
+}
+// Test-only additive ABI. Production PNG encoding never reads pixels back.
+__declspec(dllexport) int __cdecl cv_composite_capture_for_png_test(
+    void* handle,int slot,uint8_t* pixels,int capacity) noexcept {
+    if(!handle)return -1;
+    auto* c=reinterpret_cast<Compositor*>(handle);
+    if(!c->ValidCapture(slot,pixels,capacity))return -1;
+    try {c->Capture(slot,pixels,capacity,true);return 0;}
+    catch(const std::exception& ex) {c->InvalidatePool();c->SetError(ex);return -1;}
+    catch(...) {c->InvalidatePool();return -1;}
 }
 __declspec(dllexport) const wchar_t* __cdecl cv_composite_error(
     void* handle) noexcept {
