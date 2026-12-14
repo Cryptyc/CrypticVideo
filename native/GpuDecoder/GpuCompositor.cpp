@@ -43,6 +43,7 @@
 #include <utility>
 #include <atomic>
 #include <limits>
+#include <new>
 using Microsoft::WRL::ComPtr;
 #include "GpuExportEncoder.h"
 #include "GpuScopes.h"
@@ -883,10 +884,16 @@ struct IdentityProbe {
         checked(IdentityClock::now()) {}
 };
 std::atomic<unsigned> gIdentityProbes{0};
-void CALLBACK ProbeIdentity(PTP_CALLBACK_INSTANCE,void* context) noexcept {
-    std::unique_ptr<std::shared_ptr<IdentityProbe>> owner(
-        static_cast<std::shared_ptr<IdentityProbe>*>(context));
-    auto& probe=**owner;
+struct ProbeWork {
+    std::shared_ptr<IdentityProbe> probe;
+    HMODULE module{};
+};
+void CALLBACK ProbeIdentity(PTP_CALLBACK_INSTANCE instance,void* context) noexcept {
+    std::unique_ptr<ProbeWork> owner(static_cast<ProbeWork*>(context));
+    // Pin the native module until the callback has returned, including
+    // when the managed owner releases the DLL during slow filesystem I/O.
+    FreeLibraryWhenCallbackReturns(instance,owner->module);
+    auto& probe=*owner->probe;
     const auto started=IdentityClock::now();
     const bool same=probe.expected.Matches(Identify(probe.path));
     {
@@ -914,10 +921,15 @@ bool FreshIdentity(const std::shared_ptr<IdentityProbe>& probe) {
     if(launch) {
         bool submitted=false;
         if(gIdentityProbes.fetch_add(1)<16) {
-            auto* context=new(std::nothrow) std::shared_ptr<IdentityProbe>(probe);
-            if(context && TrySubmitThreadpoolCallback(ProbeIdentity,context,nullptr))
+            auto* context=new(std::nothrow) ProbeWork{probe,nullptr};
+            if(context && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                reinterpret_cast<LPCWSTR>(&ProbeIdentity),&context->module) &&
+                TrySubmitThreadpoolCallback(ProbeIdentity,context,nullptr))
                 submitted=true;
-            else delete context;
+            else if(context) {
+                if(context->module)FreeLibrary(context->module);
+                delete context;
+            }
         }
         if(!submitted) {
             --gIdentityProbes;
@@ -1463,6 +1475,39 @@ class Compositor {
             throw std::runtime_error("GPU effect scratch allocation exceeds the projected device budget.");
     }
 
+    // Mandatory source/scratch preparation precedes optional admission.
+    // Never evict a target once GPU work may sample it; this routine runs
+    // only before choosing cache pointers or submitting any GPU commands.
+    void ReleaseOptionalForMandatory(uint64_t additional,bool reopening) {
+        SampleMemory();
+        if(reopening || (_metrics.budgetBytes &&
+            static_cast<long double>(_metrics.usageBytes)+additional >
+                .85L*_metrics.budgetBytes)) {
+            DropPrefixes();
+            DropEffectCache();
+            DropScrubCache();
+            DropHistoryFrames();
+            for(auto& entry:_maskCache)DropMask(entry);
+            DropStaging();
+            _scopeSnapshot=RenderTexture{};
+            _scopeSnapshotReady=false;
+            gDecoderPool.Trim(false);
+            SampleMemory();
+        }
+    }
+
+    static int OrderedScratchRequired(const LayerConstants& params) noexcept {
+        int required=params.spatialEffects.x>0?3:2;
+        for(const auto& entry:params.ordered) {
+            if(entry.value.x==0)continue;
+            if(entry.flags.x==1)required=4;
+            const auto op=entry.value.x;
+            if(op==8 || op==17 || op==18 || op==23 || op==25)
+                required=std::max(required,3);
+        }
+        return required;
+    }
+
     // Cache only verified, exact-time decoded pixels; never cache a
     // temporal result. Therefore a backward seek is equivalent to a cold
     // reconstruction, and sequential playback typically decodes once/frame.
@@ -1805,7 +1850,7 @@ class Compositor {
                     if(same && !source.adjustment) {
                         same=_identityFresh[i] && source.texture &&
                             (source.still || (source.decoder && source.repeatableFrame));
-                        if(same && _scrubEnabled && !source.still)
+                        if(same && _scrubEnabled && !_hdrProfile && !HasTemporal(times,layers) && !source.still)
                             same=source.scrubPts!=std::numeric_limits<int64_t>::min();
                     }
                 }
@@ -2166,7 +2211,7 @@ class Compositor {
             throw std::runtime_error("Invalid ordered SDR effect stage.");
         EnsureStackShader();
         if(params.advancedColour.w!=1)throw std::runtime_error("Invalid ordered GPU flag.");
-        int required=params.spatialEffects.x>0?3:2;
+        int required=OrderedScratchRequired(params);
         uint64_t estimatedSamples=0;
         const uint64_t pixels=uint64_t(_width)*_height;
         for(int mask=0;mask<std::clamp(static_cast<int>(params.operation.z),0,4);mask++)
@@ -2180,8 +2225,6 @@ class Compositor {
                 !std::isfinite(effect.z) || !std::isfinite(effect.w) ||
                 (entry.flags.x!=0 && entry.flags.x!=1))
                 throw std::runtime_error("Unsupported ordered GPU effect.");
-            if(entry.flags.x==1)required=4;
-            if(effect.x==8 || effect.x==17 || effect.x==18 || effect.x==23 || effect.x==25)required=std::max(required,3);
             // Estimate a conservative upper bound before issuing any stack
             // draws. A 32-slot stack must not imply unbounded GPU time.
             const bool animated=entry.flags.x==1;
@@ -2944,6 +2987,26 @@ public:
                 auto& source=*_sources[i];
                 if(!source.adjustment)_identityFresh[i]=FreshIdentity(source.identity);
             }
+            // Missing active sources can allocate decoder surfaces far
+            // larger than the compositor raster. Evict optional targets
+            // before reopening, then sample the real budget again. This
+            // is conservative: an idle-reclaimed source takes a cold path.
+            bool reopening=false;
+            for(int i=0;i<Count();++i)if(active[i]) {
+                const auto& source=*_sources[i];
+                reopening|=!source.adjustment && !source.texture;
+            }
+            ReleaseOptionalForMandatory(PrefixReserve(layers,times,scopeRequested),reopening);
+            if(reopening)for(int i=0;i<Count();++i)if(active[i]) {
+                auto& source=*_sources[i];
+                if(source.adjustment || source.texture)continue;
+                if(source.still) {
+                    VerifySource(source);
+                    LoadPng(source,source.path.c_str());
+                    VerifySource(source);
+                } else OpenDecoder(source);
+            }
+            ReleaseOptionalForMandatory(PrefixReserve(layers,times,scopeRequested),false);
             int reuse=PlanPrefixes(times,layers,count,scopeRequested,wanted);
             const int eligibleEnd=ScrubEligibleEnd(times,layers,scopeRequested);
             auto* scrubHit=count?FindScrub(times,layers,eligibleEnd,lastActive):nullptr;
@@ -2971,6 +3034,23 @@ public:
             HistoryFrame* pendingCurrent=nullptr;
             if(!fullHit)for(int i=reuse+1;i<Count();i++)
                 if(times[i]>=0 && layers[i].advancedColour.w>.5f && !effectHits[i]) {EnsureStackShader();break;}
+            // Allocate the mandatory suffix effect targets before any
+            // optional checkpoint write. A later ordered draw therefore
+            // cannot lose its scratch budget to a newly admitted cache.
+            int orderedRequired=0;
+            for(int i=reuse+1;i<Count();++i)if(active[i] &&
+                layers[i].advancedColour.w>.5f && !effectHits[i])
+                orderedRequired=std::max(orderedRequired,OrderedScratchRequired(layers[i]));
+            if(orderedRequired) {
+                const uint64_t bytes=uint64_t(_width)*_height*4;
+                if(bytes*orderedRequired>128ull*1024*1024)
+                    throw std::runtime_error("Ordered GPU effect scratch exceeds the available budget.");
+                uint64_t missing=0;
+                for(int i=0;i<orderedRequired;++i)if(!_effectScratch[i].texture)missing+=bytes;
+                CheckNewScratchBytes(missing);
+                for(int i=0;i<orderedRequired;++i)
+                    if(!_effectScratch[i].texture)InitTarget(_effectScratch[i],false);
+            }
             // PREPARE all inputs before submitting GPU draws. If a decoder
             // is busy we can release every keyed source immediately: no
             // shader has started reading a previous source's memory.
@@ -3128,10 +3208,11 @@ public:
             }
             // Gaps do not lock in a precision before allocation has been tested.
             if(count) _scratchFormatChosen=true;
+            SampleMemory();
             ScrubCheckpoint* pendingPrefix=nullptr;
             ScrubCheckpoint* pendingFinal=nullptr;
             bool prefixCopied=false;
-            if(!fullHit) {
+            if(!fullHit && _metrics.budgetBytes && !MemoryPressured()) {
                 AllocatePrefixes(wanted,layers,times,scopeRequested,reuse);
                 AllocateEffectCache(times,layers,scopeRequested,reuse,effectWanted);
                 if(eligibleEnd>=0 && count) {
