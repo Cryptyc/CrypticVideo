@@ -10,6 +10,47 @@ namespace CrypticVideo;
 public partial class MainWindow
 {
     private CancellationTokenSource? _clipIntermediateCancel;
+    private readonly Dictionary<string, ClipIntermediatePreview> _clipIntermediates = new();
+    private Models.EditorProject? _clipIntermediateProject;
+    private string? _clipIntermediateSequence;
+    private long _clipIntermediateRevision = -1;
+
+    private void ReleaseClipIntermediates()
+    {
+        foreach (var intermediate in _clipIntermediates.Values) intermediate.Dispose();
+        _clipIntermediates.Clear();
+        _clipIntermediateProject = null;
+        _clipIntermediateSequence = null;
+        _clipIntermediateRevision = -1;
+    }
+
+    private RenderSequence ApplyClipIntermediates(RenderSequence source)
+    {
+        if (_clipIntermediates.Count == 0) return source;
+        if (!ReferenceEquals(_clipIntermediateProject, _project) ||
+            _clipIntermediateSequence != _project.ActiveSequenceId ||
+            _clipIntermediateRevision != _revision)
+        {
+            ReleaseClipIntermediates();
+            return source;
+        }
+        if (_viewerBypassEffects || TemporalVideoHistory.HasClockEffects(source)) return source;
+        return source with { Clips = source.Clips.Select(c =>
+            !c.IsAudio && _clipIntermediates.TryGetValue(c.ClipId, out var preview)
+                ? c with { PreviewIntermediate = preview.Reference } : c).ToArray() };
+    }
+
+    private void RestoreClipIntermediate_Click(object? sender, RoutedEventArgs e)
+    {
+        if (_closing || RendererTransitionBusy) return;
+        PausePlayback();
+        ReleaseClipIntermediates();
+        _projectEditState.InvalidateRender();
+        InvalidateRenderCacheStills();
+        RequestRenderCacheSchedule();
+        QueueStillPreview();
+        SetStatus("Independent clip previews restored to original live edits; saved media files retained.");
+    }
 
     private async void RenderClipIntermediate_Click(object? sender, RoutedEventArgs e)
     {
@@ -31,7 +72,7 @@ public partial class MainWindow
         var clip = selected[0];
         var dialog = new Window
         {
-            Title = "Render independent clip intermediate", Width = 520, Height = 330,
+            Title = "Render independent clip intermediate", Width = 550, Height = 400,
             WindowStartupLocation = WindowStartupLocation.CenterOwner
         };
         var panel = new StackPanel { Margin = new Thickness(16), Spacing = 10 };
@@ -46,6 +87,10 @@ public partial class MainWindow
         panel.Children.Add(handles);
         panel.Children.Add(new TextBlock { Text = "Resolution" });
         panel.Children.Add(quality);
+        var usePreview = new CheckBox { Content = "Use as this clip's preview until the next edit",
+            IsChecked = !TemporalVideoHistory.HasClockEffects(snapshot),
+            IsEnabled = !TemporalVideoHistory.HasClockEffects(snapshot) };
+        panel.Children.Add(usePreview);
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         var accept = new Button { Content = "Choose output…" };
         var dismiss = new Button { Content = "Cancel" };
@@ -67,6 +112,7 @@ public partial class MainWindow
         var path = file?.TryGetLocalPath();
         if (string.IsNullOrWhiteSpace(path) || !Current() || RendererTransitionBusy) return;
 
+        bool installPreview = usePreview.IsChecked == true;
         using var cancel = new CancellationTokenSource();
         _clipIntermediateCancel = cancel;
         UpdateRendererTransitionButtons();
@@ -76,15 +122,65 @@ public partial class MainWindow
             SetStatus("Rendering independent clip; choose the same command again to cancel.");
             var result = await Task.Run(async () =>
             {
-                var media = await FfmpegMediaService.ProbeAsync(clip.SourcePath, cancel.Token);
-                var window = ClipIntermediateRender.Plan(snapshot, clip.ClipId, media.DurationSeconds, requested);
-                var native = await ClipIntermediateRender.RenderAsync(window, width, path, cancel.Token);
-                return (Window: window, Native: native);
+                FileStream? lease = null;
+                try
+                {
+                    if (installPreview)
+                        lease = new FileStream(clip.SourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
+                    var media = await FfmpegMediaService.ProbeAsync(clip.SourcePath, cancel.Token);
+                    var window = ClipIntermediateRender.Plan(snapshot, clip.ClipId, media.DurationSeconds, requested);
+                    var native = await ClipIntermediateRender.RenderAsync(window, width, path, cancel.Token);
+                    ClipIntermediatePreview? preview = null;
+                    string? error = null;
+                    if (lease is not null)
+                    {
+                        try
+                        {
+                            preview = new ClipIntermediatePreview(lease, path, window, clip);
+                            lease = null;
+                        }
+                        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                        { error = ex.Message; }
+                    }
+                    return (Window: window, Native: native, Preview: preview, Error: error);
+                }
+                finally { lease?.Dispose(); }
             }, cancel.Token);
-            if (!_closing)
-                SetStatus($"Saved independent {(result.Native ? "GPU" : "software")} alpha intermediate: " +
-                    $"{result.Window.LeadingFrames} leading + {result.Window.ClipFrames} body + " +
-                    $"{result.Window.TrailingFrames} trailing frames. Original edits unchanged.");
+            var preview = result.Preview;
+            bool installed = false;
+            try
+            {
+                if (preview is not null && Current() && !cancel.IsCancellationRequested)
+                {
+                    PausePlayback();
+                    await StopGpuCompositingAsync();
+                    if (_nativeGpuSurface?.IsReady == true) await StopNativeGpuVideoAsync();
+                    if (_d3dInteropPreview?.IsReady == true) await _d3dInteropPreview.StopAsync();
+                    if (Current() && !cancel.IsCancellationRequested)
+                    {
+                        if (!ReferenceEquals(_clipIntermediateProject, origin) ||
+                            _clipIntermediateSequence != id || _clipIntermediateRevision != revision)
+                            ReleaseClipIntermediates();
+                        if (_clipIntermediates.Remove(clip.ClipId, out var previous)) previous.Dispose();
+                        _clipIntermediates.Add(clip.ClipId, preview);
+                        installed = true;
+                        _projectEditState.InvalidateRender();
+                        _clipIntermediateProject = origin;
+                        _clipIntermediateSequence = id;
+                        _clipIntermediateRevision = _revision;
+                        InvalidateRenderCacheStills();
+                        RequestRenderCacheSchedule();
+                        QueueStillPreview();
+                    }
+                }
+                if (!_closing)
+                    SetStatus($"Saved independent {(result.Native ? "GPU" : "software")} alpha intermediate: " +
+                        $"{result.Window.LeadingFrames} leading + {result.Window.ClipFrames} body + " +
+                        $"{result.Window.TrailingFrames} trailing frames. Original edits unchanged." +
+                        (installed ? " Clip preview substituted until the next edit." :
+                            result.Error is not null ? " Preview unavailable: " + result.Error : ""));
+            }
+            finally { if (!installed) preview?.Dispose(); }
         }
         catch (OperationCanceledException) { if (!_closing) SetStatus("Clip intermediate cancelled."); }
         catch (Exception ex) { if (!_closing) await ShowMessageAsync("Clip intermediate failed", ex.Message); }
