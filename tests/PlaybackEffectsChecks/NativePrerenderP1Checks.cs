@@ -45,6 +45,49 @@ internal static class NativePrerenderP1Checks
         try { ClipIntermediateRender.Plan(scene, "selected", .25, 1); }
         catch (NotSupportedException) { refused = true; }
         if (!refused) throw new InvalidOperationException("Source handles accepted an incomplete body.");
+        // Real leases, repeated trims, incompatible edits and restoration.
+        var root = Path.Combine(Path.GetTempPath(), "cv-intermediate-contract-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var sourcePath = Path.Combine(root, "source.mp4");
+            var bakedPath = Path.Combine(root, "baked.mkv");
+            File.WriteAllBytes(sourcePath, new byte[2048]);
+            File.WriteAllBytes(bakedPath, new byte[2048]);
+            var edit = Scene(sourcePath);
+            var body = edit.Clips.Single();
+            var handles = ClipIntermediateRender.Plan(edit, "selected", .4, 3);
+            using var lease = new FileStream(sourcePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            using var intermediate = new ClipIntermediatePreview(lease, bakedPath, handles, body);
+            void Check(RenderClip clip, double expected)
+            {
+                if (!intermediate.TryMap(edit, clip, out var mapped) || mapped is null ||
+                    Math.Abs(mapped.LeadingSeconds - expected) > 1e-7)
+                    throw new InvalidOperationException("Trim/undo intermediate mapping failed.");
+            }
+            Check(body, .1);
+            Check(body with { SourceIn = 2d / 30, Duration = 7d / 30 }, 2d / 30);
+            Check(body with { SourceIn = 4d / 30, Duration = 5d / 30 }, 4d / 30);
+            if (intermediate.TryMap(edit, body with { Duration = .5 }, out _) ||
+                intermediate.TryMap(edit, body with { Effects = new ClipEffects(Opacity: .75) }, out _) ||
+                intermediate.TryMap(edit, body with { SourceGeneration = "replacement" }, out _))
+                throw new InvalidOperationException("Incompatible intermediate was reused.");
+            Check(body, .1); // Undo.
+            Check(body with { SourceIn = 4d / 30, Duration = 5d / 30 }, 4d / 30); // Redo.
+            var segment = new BackgroundPreviewCache.Segment(0, 6, edit.FrameRate,
+                "contract", bakedPath, edit, "", true, 960, 540);
+            var manifest = IntermediateManifest.Create(segment, bakedPath, "png", CancellationToken.None);
+            manifest.Write(IntermediateManifest.PathFor(bakedPath));
+            if (!IntermediateManifest.Verify(segment, CancellationToken.None))
+                throw new InvalidOperationException("Valid manifest rejected.");
+            // A different payload of identical length must fail verification.
+            var alternate = Path.Combine(root, "corrupt.mkv");
+            File.WriteAllBytes(alternate, Enumerable.Repeat((byte)1, 2048).ToArray());
+            manifest.Write(IntermediateManifest.PathFor(alternate));
+            if (IntermediateManifest.Verify(segment with { FilePath = alternate }, CancellationToken.None))
+                throw new InvalidOperationException("Corrupted intermediate accepted.");
+        }
+        finally { Directory.Delete(root, recursive: true); }
         var alpha = NativeExportWorker.Header(new[] { "original.mp4" }, 960, 540, "a.mkv",
             false, 30, 1, 10000, 12, prerenderMaximumBytes: 1048576, transparent: true);
         var opaque = NativeExportWorker.Header(new[] { "original.mp4" }, 960, 540, "a.mp4",
@@ -78,6 +121,9 @@ internal static class NativePrerenderP1Checks
             var alphaPath = Path.Combine(root, "alpha.mkv");
             if (!await ClipIntermediateRender.RenderAsync(window, 960, alphaPath, token, requireNative: true))
                 throw new InvalidOperationException("Alpha render used software fallback.");
+            var lossless = await FfmpegMediaService.ProbeAsync(alphaPath, token);
+            if (lossless.VideoCodec != "png" || lossless.PixelFormat != "rgba")
+                throw new InvalidOperationException("Required GPU lossless path did not produce RGBA PNG.");
             var info = new ProcessStartInfo
             {
                 FileName = FfmpegMediaService.FindTool("ffmpeg"), UseShellExecute = false,
