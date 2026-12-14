@@ -1532,6 +1532,7 @@ class Compositor {
             }
             end=i;
         }
+        if(end<0)DropScrubCache();
         return end;
     }
 
@@ -1641,11 +1642,18 @@ class Compositor {
         for(int i=0;i<Count();++i)DropEffectCheckpoint(i);
     }
 
-    bool HasTemporal(const double* times,const LayerConstants* layers) const noexcept {
-        for(int i=0;i<Count();++i)if(times[i]>=0)
-            for(const auto& effect:layers[i].ordered)
-                if(effect.value.x==28 || effect.value.x==29)return true;
+    static bool StageTemporal(const LayerConstants& layer) noexcept {
+        for(const auto& effect:layer.ordered)
+            if(effect.value.x==28 || effect.value.x==29)return true;
         return false;
+    }
+    int FirstTemporal(const double* times,const LayerConstants* layers) const noexcept {
+        for(int i=0;i<Count();++i)
+            if(times[i]>=0 && StageTemporal(layers[i]))return i;
+        return Count();
+    }
+    bool HasTemporal(const double* times,const LayerConstants* layers) const noexcept {
+        return FirstTemporal(times,layers)<Count();
     }
 
     // Reserve the mandatory scratch and scope resources before optional
@@ -1664,6 +1672,8 @@ class Compositor {
             for(const auto& target:_effectScratch)if(!target.texture)bytes+=pixels*8;
         if(masked)
             for(const auto& entry:_maskCache)if(!entry.raster.texture)bytes+=pixels*4;
+        if(HasTemporal(times,layers))
+            for(const auto& target:_historyScratch)if(!target.texture)bytes+=pixels*8;
         if(scopeRequested && !_scopeSnapshot.texture)bytes+=pixels*4;
         return bytes;
     }
@@ -1674,26 +1684,32 @@ class Compositor {
     // Any busy/error path invalidates this snapshot before another request.
     int PlanPrefixes(const double* times,const LayerConstants* layers,
         int count,bool scopeRequested,std::array<bool,kMaxStages>& wanted) {
-        const bool temporal=HasTemporal(times,layers);
+        const int temporalStage=FirstTemporal(times,layers);
         const uint64_t reserve=PrefixReserve(layers,times,scopeRequested);
         const uint64_t bytes=uint64_t(_width)*_height*8;
-        if(_hdrProfile || _exportEncoder || temporal || count<2 ||
+        if(_exportEncoder || count<2 ||
             !_metrics.budgetBytes ||
             static_cast<long double>(_metrics.usageBytes)+reserve >
                 .85L*_metrics.budgetBytes) {
             DropPrefixes();
             return -1;
         }
-        const int limit=std::min({count-1,kPrefixLimit,
+        // Temporal reconstruction must still execute. Earlier unrelated
+        // prefixes are ordinary deterministic composites. HDR prefixes
+        // remain linear FP16; only the final pass encodes PQ.
+        int eligible=0;
+        for(int i=0;i<temporalStage;++i)if(times[i]>=0)++eligible;
+        eligible=std::min(eligible,count-1);
+        const int limit=std::min({eligible,kPrefixLimit,
             static_cast<int>((_scrubEnabled?kPrefixBytes-kScrubBytes:kPrefixBytes)/bytes)});
         if(limit<1) {DropPrefixes();return -1;}
         // Spread bounded checkpoints over the chain, preferring the last
         // intermediate when only one fits. Never cache the final BGRA slot.
         int ordinal=0;
         for(int i=0;i<Count();++i)if(times[i]>=0) {
-            if(ordinal<count-1)
+            if(ordinal<eligible)
                 for(int j=0;j<limit;++j) {
-                    const int selected=limit==1?count-2:j*(count-2)/(limit-1);
+                    const int selected=limit==1?eligible-1:j*(eligible-1)/(limit-1);
                     if(ordinal==selected)wanted[i]=true;
                 }
             ++ordinal;
@@ -1750,7 +1766,7 @@ class Compositor {
         std::array<bool,kMaxStages>& hits) {
         const auto bytes=uint64_t(_width)*_height*4;
         const auto reserve=PrefixReserve(layers,times,scopeRequested);
-        if(_hdrProfile || _exportEncoder || HasTemporal(times,layers) ||
+        if(_hdrProfile || _exportEncoder ||
             !_metrics.budgetBytes ||
             static_cast<long double>(_metrics.usageBytes)+reserve >
                 .85L*_metrics.budgetBytes) {
@@ -1763,7 +1779,7 @@ class Compositor {
             auto& entry=_effectCache[i];
             const auto& source=*_sources[i];
             const bool eligible=times[i]>=0 && !source.adjustment &&
-                source.expectedFile.valid && layers[i].advancedColour.w==1;
+                source.expectedFile.valid && layers[i].advancedColour.w==1 && !StageTemporal(layers[i]);
             const bool same=eligible && _effectSnapshotValid &&
                 entry.valid && entry.raster.texture && source.texture &&
                 (source.still || (source.decoder && source.repeatableFrame && entry.time==times[i])) &&
