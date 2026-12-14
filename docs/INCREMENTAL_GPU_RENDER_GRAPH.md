@@ -3,81 +3,139 @@
 ## Execution model
 
 The typed managed render graph continues to determine eligibility and immutable
-stage order. The native SDR compositor now retains intermediate execution results
-across consecutive successful frames. No new render backend, shader algorithm,
-wire-layout change, CI workflow or software fallback policy is introduced.
+stage order. The native compositor retains GPU execution results without
+introducing a new renderer, shader algorithm, frame wire layout, export path,
+CI workflow or software fallback policy.
+
+### Consecutive composition and effect reuse
 
 - Composition checkpoints hold the accumulated image after a non-final active
-  stage, at the existing scratch precision. Up to four, distributed across the
-  active chain, with a conservative 128 MiB FP16 admission limit. The deepest
-  compatible checkpoint becomes the starting point for the next composition;
-  its source preparation and shader passes are skipped. Final presentation is
-  still written directly to the existing three-slot shared output ring.
+  stage at the existing scratch precision. The deepest matching checkpoint
+  becomes the starting point for the next frame; earlier source preparation
+  and shader passes are skipped. Up to four checkpoints, sharing a 128 MiB
+  conservative FP16 admission limit with scrub history. Final presentation
+  is drawn directly to the existing three-slot shared output ring.
 - Up to two independent non-adjustment ordered-effect results occupy at most
-  64 MiB of BGRA8 textures. Their ownership is swapped with an equivalent
-  scratch target, rather than adding a copy. This allows a lower-layer edit to
-  reuse an unchanged upper-layer effect stack. Source textures are still leased
-  for original-image/mask blending. Adjustment layers are dependent on the
-  accumulated image and cannot enter this independent cache.
-- The complete evaluated ABI descriptor is compared byte-for-byte, not by a
-  collision-prone hash. Active membership, ordered source slot, source request
-  time, known source identity, repeatable decoder state, precision and device
-  lifetime constrain reuse. Static PNG requests need not have identical times
-  when the evaluated descriptor is identical. Video reuse is consecutive and
-  conservative, not a general PTS-to-frame cache.
-- Stable uniquely identified SDR PNG stage bindings can change using the
-  optional native replacement export. The worker receives the same immutable
-  source list as the evaluated descriptor array; it loads and validates the new
-  WIC raster before replacing the old source. All composition checkpoints from
-  that stage onward and its independent effect result are invalidated. Earlier
-  checkpoints and unrelated effect results remain eligible. Generated title
-  artwork uses the existing content-addressed PNG path. Stage count/order,
-  clip/source generation, video paths, clock, format and incompatible plan
-  changes retain the original rebuild/fallback policy. Older DLLs cannot admit
-  live PNG replacement.
-- Metadata becomes valid only after the existing GPU fence and successful
-  source/output mutex release. A busy decoder or failed rendering attempt
-  invalidates consecutive-frame reuse. Unknown memory budget, projected
-  pressure, temporal effects, HDR and native export disable the optional
-  caches. Paused-resource trimming releases both cache families. Required
-  scratch and scope headroom is reserved before optional allocation; allocation
-  failure retains normal scratch composition. Device recreation owns a new
-  empty cache. Private checkpoint textures never enter the shared output pool.
+  64 MiB of BGRA8 textures. Ownership is exchanged with a scratch target;
+  no additional GPU copy is necessary. The dependency key includes the
+  preset, base colour grade, complete ordered descriptors, clock mode and
+  admission checks, not placement, ordinary mask geometry, opacity, blend
+  or transition uniforms used by subsequent composition. A mask/transform
+  edit therefore reuses the effect raster while recomposing its output.
+  Corner-pin and invalid mask admission remain conservative. Source pixels
+  are still leased for original-image/mask blending.
+- Composition keys compare the full evaluated ABI descriptor, active stage
+  membership, source slot and source request time, not a rounded hash.
+  Source identity, repeatable decoder state, precision and device lifetime
+  constrain consecutive reuse. Static PNG requests need not have identical
+  times when evaluated descriptors match.
+- Temporal reconstruction is never skipped or cached as an independent effect.
+  Unchanged composition prefixes strictly below the first temporal stage and
+  unrelated non-temporal ordered stacks can still reuse their outputs.
+  Mandatory temporal scratch headroom is included in cache admission.
+- HDR preview can retain non-final linear FP16 prefixes; the final shader
+  continues to encode PQ exactly as before. HDR historical scrub caching,
+  independent ordered effects and native export cache admission remain disabled.
+- Scratch lifetime is planned from the dirty suffix, not the full stage count.
+  A reused prefix followed by one final draw needs no ping-pong target.
+  At most two ordinary scratch targets cover a cold suffix even if all optional
+  allocations fail. Actual scratch usage governs idle eviction after the fence.
 
-The worst-case optional texture budget is 192 MiB per native compositor
-(128 MiB prefix plus 64 MiB independent effects). Existing decoder, mask,
-scope, output and temporal resources retain their own policies. Actual
-resident bytes are reported by telemetry; this is not a global VRAM guarantee.
+### Paused multi-frame GPU scrub history
+
+Interactive still/seek requests opt in on the single render worker. History
+is disabled during normal playback and never adds copies to its render loop.
+
+- A four-entry, 64 MiB LRU stores private GPU rasters: verified final BGRA
+  frames and eligible non-final accumulated prefixes. Complete hits copy
+  directly to a leased output slot, skipping decoder preparation, shader
+  draws and scratch allocation. Partial hits execute only the remaining
+  suffix. History writes use GPU copies while the source target remains
+  available; the existing frame fence governs publication.
+- Historical reuse requires known source identity and either a static PNG,
+  adjustment layer or existing strict-clock video. Loose-clock decoder
+  selection may depend on seek state, so it terminates the eligible prefix.
+  Ordinary loose-clock footage retains consecutive reuse, not a speculative
+  cross-seek cache. Temporal requests bypass history, but retain the
+  consecutive unaffected-prefix optimization above.
+- History keys use exact evaluated descriptors and active membership, with
+  source request times for video. Final keys cover every stage. Partial
+  keys cover only their dependencies. Source paths remain fixed for the
+  native session except capability-gated PNG rebinds.
+- Read targets and pending writes are protected against LRU eviction. An
+  impossible allocation is rejected before evicting useful history, which
+  preserves two BGRA 4K frames when a further FP16 prefix cannot fit.
+  A historical hit never falsely authorizes a consecutive decoder reuse.
+- Unknown memory budget, projected pressure, device recreation and paused
+  resource trim release or bypass history. Changing back to audio-deadline
+  playback releases its textures. Existing three shared output slots,
+  keyed mutexes, scope snapshot and software fallback are unchanged.
+
+### Live source rebinding
+
+Stable uniquely identified SDR PNG stage bindings can change using the
+optional native replacement export. The worker receives the immutable
+source list associated with its evaluated descriptor array. It loads and
+validates the replacement raster before replacing the old source, invalidating
+all dependent current and historical composition checkpoints and that
+stage's independent effect result. Earlier unrelated checkpoints remain
+eligible. Generated titles still use the existing content-addressed Skia PNG
+and WIC upload path. Stage count/order, clip/source generation, video paths,
+clock, format and incompatible graph changes retain rebuild/fallback policy.
+Older DLLs cannot admit live PNG replacement or new scrub history.
+
+### Resource ownership and memory
+
+Cache metadata becomes valid only after the existing GPU fence and successful
+source/output mutex release. A busy decoder or failed frame invalidates
+consecutive reuse; uncommitted history writes cannot be read. Device failure
+retires the native graph. Optional allocation failure retains the ordinary
+scratch rendering path; no private cache texture becomes an Avalonia output.
+
+The maximum optional incremental texture budget remains **192 MiB per
+compositor**: 128 MiB current prefixes during playback, or 64 MiB current
+prefixes plus 64 MiB scrub history during paused requests, and 64 MiB
+independent effects in either mode. Existing decoder, mask, scope, output
+and temporal resources retain separate policies; actual device memory use
+and budget checks govern admission. This is not a global VRAM guarantee.
 
 ## Observability and validation
 
-The optional `cv_composite_prefix_cache_stats` export reports successful
-prefix frames, stages saved, writes, resident bytes and evictions, plus
-independent-effect hits, writes, resident bytes and evictions. The managed
-profiler binds it when available; the main render and export ABI remains 19.
+The optional 72-byte `cv_composite_prefix_cache_stats` export remains unchanged.
+The additional 40-byte `cv_composite_scrub_cache_stats` export reports
+historical prefix/final hits, writes, evictions and resident bytes. Managed
+bindings are optional and feed the existing renderer profiler. Main render
+and native export wire ABI remain unchanged.
 
-The existing local RenderGraphContractTests exercise capability gating,
-clip identity and source-generation rejection for PNG swaps. The native
-GpuCompositeSmoke adds real PNG/adjustment scenes, cold/warm byte comparison,
-upper and lower layer edits, independent ordered-stack reuse, stage
-activation, raster replacement, output handle stability and paused trim.
-An explicit diagnostic reports if DXGI admission prevented exercising the
-optional caches. Run on Windows with the existing local validation scripts;
-collect actual GPU/driver identity and cache counters, compare warm and
-cold pixels, and repeat on representative Intel/AMD/NVIDIA hardware.
+Regression coverage in the local graph contracts and GpuCompositeSmoke:
+
+- Capability-gated PNG plan changes, ambiguous clip/source identity rejection.
+- Real PNG and adjustment scenes, warm/cold byte comparison, upper/lower
+  edits, transform/mask-only effect reuse and effect parameter invalidation.
+- Stage activation, source rebind, stable output handle and paused trim.
+- A/B/A historical final revisit, older-prefix reuse after an upper edit,
+  invalidation after a PNG replacement, playback-mode history release.
+- Optional exact CFR video fixture: temporal history bypass, nonconsecutive
+  strict video revisit and subsequent exact miss parity, loose-clock
+  exclusion, unaffected lower prefix across an upper temporal reconstruction.
+
+The Windows smoke prints an explicit diagnostic when GPU memory admission
+prevents optional cache reuse from being exercised. Collect GPU/driver
+identity, pixel parity and actual counters on representative Intel/AMD/NVIDIA
+hardware. HDR multi-layer warm/cold parity also requires hardware validation.
+No Windows build, shader compile, managed test, native smoke or GPU performance
+result is claimed in this Linux environment.
 
 ## Remaining qualification and scope
 
-- Compile managed and native projects and run the Windows shader/graph/native
-  smoke and rendering fidelity suites. These have not been executed here.
-- Measure native 4K60 playback; cached scrub p95 <=33 ms; uncached scrub p95
-  <=100 ms; large 10,000-clip timeline at 60 FPS; eight-hour stability and
-  zero audio underruns. These are roadmap targets, not measured results.
+- Run the managed/native Windows build and local validation, shader
+  compilation, smoke, fidelity matrix, device-loss and memory-pressure tests.
+- Measure native 4K60 playback, cached scrub p95 <=33 ms, uncached scrub p95
+  <=100 ms, eight-hour stability, zero audio underruns, and the separate
+  10,000-clip timeline responsiveness target. These are acceptance targets,
+  not measured results.
 - This is bounded execution reuse for the existing linear native compositor,
-  not arbitrary DAG scheduling or a persistent multi-frame texture history.
-  Temporal reconstruction, HDR/export, unsupported graphs and topology
-  changes continue to use their existing execution paths. The independent
-  effect key intentionally includes the entire descriptor; future profiling
-  can establish narrower safe dependency keys for mask/transform-only changes.
-  PNG artwork still uses CPU Skia rasterization and WIC upload, not a GPU
-  text rasterizer. Node compositing and OpenFX remain deferred.
+  not arbitrary DAG scheduling, node compositing or OpenFX. Native export
+  retains its established strict delivery path. Nonconsecutive loose-clock
+  video, temporal/HDR history, unsupported effects and structural graph
+  edits retain the safe existing render/rebuild paths.
