@@ -17,8 +17,30 @@ internal static class NativePrerenderP1Checks
             SequenceSettings.Default with { Width = 1920, Height = 1080, FrameRate = rate });
     }
 
+    private sealed class LeaseProbe : IDisposable
+    {
+        internal bool Disposed;
+        public void Dispose() => Disposed = true;
+    }
+
     internal static void Contracts()
     {
+        var gate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var held = new LeaseProbe();
+        var release = GpuRetirementOwnership.ReleaseAfterAsync(gate.Task, held);
+        if (release.IsCompleted || held.Disposed)
+            throw new InvalidOperationException("Source ownership escaped a pending retirement.");
+        gate.SetResult();
+        if (!release.GetAwaiter().GetResult() || !held.Disposed)
+            throw new InvalidOperationException("Successful retirement did not release source ownership.");
+        var faulted = new LeaseProbe();
+        if (GpuRetirementOwnership.ReleaseAfterAsync(Task.FromException(new IOException("Injected close failure")), faulted)
+                .GetAwaiter().GetResult() || faulted.Disposed)
+            throw new InvalidOperationException("Failed retirement released source ownership.");
+        var cancelledLease = new LeaseProbe();
+        if (GpuRetirementOwnership.ReleaseAfterAsync(Task.FromCanceled(new CancellationToken(true)), cancelledLease)
+                .GetAwaiter().GetResult() || cancelledLease.Disposed)
+            throw new InvalidOperationException("Cancelled retirement released source ownership.");
         var admission = new GpuWorkloadAdmission();
         using (var preparation = admission.TryBeginPreviewPreparation() ??
             throw new InvalidOperationException("Idle decoder preparation was not admitted."))
@@ -296,6 +318,20 @@ internal static class NativePrerenderP1Checks
                     await RenderFrameAsync(renderer, plan, time, token);
                     renderer.DiscardFrame(0);
                 }
+                // Idle trim keeps the path topology but drops its native
+                // decoder; a private warm session must refill that slot.
+                var same = bound ?? throw new InvalidOperationException("Missing bound plan.");
+                renderer.TrimPausedResources();
+                using (var warm = NativeGpuCompositor.Open(same, 960, 540))
+                {
+                    await RenderFrameAsync(warm, same, 0, token);
+                    warm.DiscardFrame(0);
+                    int transferred = renderer.ApplySourcePaths(same.SourcePaths, rolling: true, prepared: warm);
+                    if (transferred < 1)
+                        throw new InvalidOperationException("Reclaimed same-topology source ignored its reservation.");
+                }
+                await RenderFrameAsync(renderer, same, 0, token);
+                renderer.DiscardFrame(0);
                 // Simulate retirement/reset while an independent future
                 // decoder reservation exists. A fresh session must work.
                 var next = rolling.PlanAt(24) ?? throw new InvalidOperationException("Missing cache plan.");
@@ -309,6 +345,66 @@ internal static class NativePrerenderP1Checks
             finally { renderer?.DisposeUnpooled(); }
         }
         finally { await cache.ClearAsync(); }
+    }
+
+    private static async Task CheckStrictCachedPtsAsync(string root, CancellationToken token)
+    {
+        var path = Path.Combine(root, "exact-60fps.mp4");
+        var info = new ProcessStartInfo
+        {
+            FileName = FfmpegMediaService.FindTool("ffmpeg"), UseShellExecute = false,
+            RedirectStandardError = true, CreateNoWindow = true
+        };
+        foreach (var arg in new[] { "-v", "error", "-nostdin", "-f", "lavfi",
+            "-i", "testsrc2=size=960x540:rate=60", "-frames:v", "24", "-an",
+            "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2",
+            "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709",
+            "-color_primaries", "bt709", "-color_trc", "bt709", path })
+            info.ArgumentList.Add(arg);
+        await using (var child = await ChildProcess.StartScheduledAsync(info, "Exact cached PTS fixture",
+            token, GlobalResourceManager.Priority.Normal))
+        {
+            await child.Process.WaitForExitAsync(child.ExecutionToken);
+            child.ThrowIfStopped();
+            if (child.Process.ExitCode != 0)
+                throw new InvalidOperationException("60 fps fixture failed: " + await child.Errors);
+        }
+        var media = await FfmpegMediaService.ProbeAsync(path, token);
+        var rate = new SequenceFrameRate(60, 1);
+        var scene = Scene(path, media.ColourInfo);
+        scene = scene with
+        {
+            Settings = scene.Settings with { Width = 960, Height = 540, FrameRate = rate },
+            Clips = new[] { scene.Clips[0] with { SourceIn = 0, HasAudio = false, Effects = new ClipEffects() } }
+        };
+        var plan = GpuCompositePlan.Build(scene, new[] { media },
+            preparedByFfmpeg: true, exactFramePlayback: true);
+        var (times, layers) = plan.Evaluate(1d / 60);
+        if (layers[0].Additional.W != 2 || Math.Abs(times[0] - 1d / 60) > 1e-9)
+            throw new InvalidOperationException("Cached plan did not request exact non-temporal source PTS.");
+        foreach (bool scrub in new[] { false, true })
+        {
+            using var renderer = NativeGpuCompositor.Open(plan, 960, 540);
+            renderer.SetScrubCache(scrub);
+            await RenderFrameAsync(renderer, plan, 0, token);
+            var first = renderer.CaptureFrame(0, 960, 540);
+            await RenderFrameAsync(renderer, plan, 1d / 60, token);
+            var next = renderer.CaptureFrame(0, 960, 540);
+            if (first.AsSpan().SequenceEqual(next))
+                throw new InvalidOperationException("Adjacent moving 60 fps cache frames collapsed to one image.");
+            await RenderFrameAsync(renderer, plan, 0, token);
+            if (!first.AsSpan().SequenceEqual(renderer.CaptureFrame(0, 960, 540)))
+                throw new InvalidOperationException("Reverse exact cached seek changed frame identity.");
+            // Deliberately bypass the timeline quantiser and request a
+            // half-frame PTS. A tolerant preview decoder would accept it.
+            var (invalidTimes, invalidLayers) = plan.Evaluate(0);
+            invalidTimes[0] = .5 / 60;
+            bool rejected = false;
+            try { renderer.Render(invalidTimes, invalidLayers, 0, out _); }
+            catch (InvalidOperationException) { rejected = true; }
+            if (!rejected)
+                throw new InvalidOperationException("Strict cached decoder accepted an off-grid source PTS.");
+        }
     }
 
     internal static async Task HardwareAsync(string fixture)
@@ -442,6 +538,7 @@ internal static class NativePrerenderP1Checks
             }
             finally { await cache.ClearAsync(); }
             await CheckLongRollingAsync(source, root, token);
+            await CheckStrictCachedPtsAsync(root, token);
         }
         finally
         {
