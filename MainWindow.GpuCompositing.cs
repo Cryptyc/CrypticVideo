@@ -524,11 +524,19 @@ public partial class MainWindow
     /// software still decoder. An occupied/lost pool falls back to FFmpeg.</summary>
     private bool TryPresentGpuStill()
     {
-        if (_closing || _playingRequested || !HasEligibleGpuFirstPlan() ||
-            _project.Clips.Count == 0)
+        if (_closing || _playingRequested || _project.Clips.Count == 0)
             return false;
         var time = SequenceTimecode.SnapSeconds(_project.PlayheadSeconds,
             _project.SequenceSettings.FrameRate);
+        // A software still requested during native resize/startup must
+        // supersede the previously captured native retry target as well.
+        if (_nativeCachePlayback is { } rolling &&
+            (rolling.PlanAt(time) is null || _gpuCompositeSurface?.IsReady != true))
+        {
+            _gpuCompositeSurface?.HideRollingFallback();
+            return false;
+        }
+        if (!HasEligibleGpuFirstPlan()) return false;
         _gpuCompositeSurface!.ConfigureQuality(
             (_nativeCachePlayback is not null || _gpuCompositePlan?.PreparedByFfmpeg == true)
                 ? _gpuPreparedMonitorHighQuality
