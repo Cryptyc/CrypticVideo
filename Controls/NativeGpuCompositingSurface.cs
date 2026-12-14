@@ -80,6 +80,11 @@ internal sealed class NativeGpuCompositingSurface : Control
 
     private void PrepareUpcoming(double time, GpuCompositePlan? current)
     {
+        if (_warmTask.IsFaulted)
+        {
+            Fail("Native decoder reservation cleanup failed.");
+            return;
+        }
         if (!_warmTask.IsCompleted) return;
         var upcoming = UpcomingRollingPlan?.Invoke(time);
         var next = upcoming?.Plan;
@@ -407,6 +412,11 @@ internal sealed class NativeGpuCompositingSurface : Control
                 Stopwatch.GetElapsedTime(_renderStarted) >= TimeSpan.FromSeconds(5))
             {
                 Fail("Native GPU operation watchdog expired; software preview restored.");
+                return;
+            }
+            if (_warmTask.IsFaulted)
+            {
+                Fail("Native decoder reservation cleanup failed.");
                 return;
             }
             if (!_warmTask.IsCompleted && _warmStarted != 0 &&
@@ -773,6 +783,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         {
             var selected = rolling(timelineTime);
             PrepareUpcoming(timelineTime, selected);
+            if (!_ready) return false;
             if (selected is null)
             {
                 HideRollingFallback();
