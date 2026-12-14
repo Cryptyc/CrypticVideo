@@ -47,6 +47,8 @@ public partial class MainWindow
         var revision = _revision;
         var proxyRevision = _proxies.Revision;
         var snapshot = CapturePreviewSequence();
+        var originalMedia = project.Media.ToArray();
+        var playhead = project.PlayheadSeconds;
         using var cancel = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         _nativeCachePlaybackCancel = cancel;
         _gpuCompositeChanging = true;
@@ -67,7 +69,7 @@ public partial class MainWindow
             }
             PausePlayback();
             prepared = await Task.Run(() => NativeCachePlayback.PrepareAsync(
-                _renderCache, snapshot, cancel.Token), cancel.Token);
+                _renderCache, snapshot, cancel.Token, originalMedia, playhead), cancel.Token);
             Validate(prepared);
             handover = true;
             StopViewerTransportForGpuHandover();
@@ -88,6 +90,7 @@ public partial class MainWindow
             _nativeCachePlayback = prepared;
             installed = true;
             _gpuCompositePlan = prepared.Plan;
+            _gpuCompositeSurface.RollingPlan = prepared.PlanAt;
             _gpuCompositeProject = project;
             _gpuCompositeSequenceId = id;
             _gpuCompositeRevision = revision;
@@ -98,7 +101,7 @@ public partial class MainWindow
                 throw new NotSupportedException("Native cache GPU surface unavailable.");
             Validate(prepared);
             if (!TryPresentGpuStill()) QueueStillPreview();
-            SetStatus("GPU pre-render playback ready — 540p H264 D3D11VA, original audio remains live. Use Play to start.");
+            SetStatus("Rolling GPU pre-render playback ready — cached H264 and supported live GPU regions share the original audio clock.");
         }
         catch (Exception ex)
         {
