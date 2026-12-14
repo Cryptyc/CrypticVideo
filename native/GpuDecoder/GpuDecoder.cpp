@@ -669,7 +669,8 @@ struct Decoder {
         // A scrub miss has a canonical cold-seek selection, independent
         // of the previous playback/seek cursor. Keep the viewer tolerance
         // for ordinary footage and the existing strict rule for clock FX.
-        const bool canonical=canonicalPts && input->pb &&
+        const bool canonical=canonicalPts && input->pb && input->iformat &&
+            !(input->iformat->flags & AVFMT_TS_DISCONT) &&
             (input->pb->seekable & AVIO_SEEKABLE_NORMAL) &&
             stream->start_time!=AV_NOPTS_VALUE &&
             stream->time_base.num>0 && stream->time_base.den>0;
@@ -747,11 +748,20 @@ struct Decoder {
             convertedValid=false;
             lastDecodedTime = -1;
         }
+        int64_t previousCanonicalPts=AV_NOPTS_VALUE;
+        bool canonicalSequenceValid=true;
         for (int packetCount = 0; packetCount < kMaximumPacketsPerRequest;
             ++packetCount) {
             const int decoded = api.avcodec_receive_frame(codec, frame);
             if (decoded == 0) {
                 const int64_t timestamp = frame->best_effort_timestamp;
+                if(canonical) {
+                    if(timestamp==AV_NOPTS_VALUE ||
+                        (previousCanonicalPts!=AV_NOPTS_VALUE && timestamp<=previousCanonicalPts) ||
+                        (frame->flags & AV_FRAME_FLAG_CORRUPT))
+                        canonicalSequenceValid=false;
+                    previousCanonicalPts=timestamp;
+                }
                 const double rate = av_q2d(stream->time_base);
                 const int64_t origin = stream->start_time != AV_NOPTS_VALUE
                     ? stream->start_time : 0;
@@ -788,7 +798,7 @@ struct Decoder {
                     convertedDepth=depth;
                     convertedValid=true;
                 }
-                if(canonical && timestamp!=AV_NOPTS_VALUE && std::isfinite(pts))
+                if(canonical && canonicalSequenceValid && timestamp!=AV_NOPTS_VALUE && std::isfinite(pts))
                     *canonicalPts=timestamp;
                 if (actualSeconds) *actualSeconds = pts;
                 if (bits) *bits = depth;
