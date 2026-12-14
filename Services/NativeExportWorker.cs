@@ -12,6 +12,8 @@ internal static class NativeExportWorker
     internal const string Argument = "--native-export-worker";
     private const int Magic = 0x43564541; // CVEA: extended ordered-effect descriptors
     private const int PrerenderMagic = 0x43565052; // CVPR: lossless SDR composite
+    private const int AlphaMagic = 0x43564150; // CVAP: transparent clip intermediate
+    internal const int MaximumClipFrames = 18000;
     private const byte Ack = 0xAC;
     private static readonly TimeSpan OperationLimit = TimeSpan.FromSeconds(45);
 
@@ -40,12 +42,13 @@ internal static class NativeExportWorker
 
     internal static byte[] Header(IReadOnlyList<string> paths, int width, int height,
         string output, bool hevc, int numerator, int denominator, int bitrate, long count,
-        int hdrProfile=0,int cll=0,int fall=0, long? prerenderMaximumBytes=null)
+        int hdrProfile=0,int cll=0,int fall=0, long? prerenderMaximumBytes=null, bool transparent=false)
     {
         using var stream = new MemoryStream();
         using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true))
         {
-            writer.Write(prerenderMaximumBytes.HasValue ? PrerenderMagic : Magic);
+            if (transparent && !prerenderMaximumBytes.HasValue) throw new ArgumentException("Alpha requires FFV1 output.");
+            writer.Write(transparent ? AlphaMagic : prerenderMaximumBytes.HasValue ? PrerenderMagic : Magic);
             writer.Write(paths.Count);
             writer.Write(width); writer.Write(height);
             writer.Write(output); writer.Write(hevc);
@@ -74,7 +77,7 @@ internal static class NativeExportWorker
     internal static async Task EncodeAsync(GpuCompositePlan plan, RenderSequence sequence,
         ExportSettings settings, string path, long count,
         IProgress<RenderProgress>? progress, CancellationToken token,
-        long? prerenderMaximumBytes = null)
+        long? prerenderMaximumBytes = null, bool transparent = false)
     {
         using var measure = RendererProfiler.Measure(prerenderMaximumBytes.HasValue ?
             "Native D3D11/FFV1 pre-render wall" : "Native D3D11/NVENC export wall");
@@ -91,7 +94,7 @@ internal static class NativeExportWorker
                 settings.Codec == ExportVideoCodec.Hevc, sequence.FrameRate.Numerator,
                 sequence.FrameRate.Denominator, settings.VideoBitrateKbps, count,
                 (int)plan.NativeHdrProfile, sequence.ColourSettings?.ExportMaxCll ?? 0,
-                sequence.ColourSettings?.ExportMaxFall ?? 0, prerenderMaximumBytes),
+                sequence.ColourSettings?.ExportMaxFall ?? 0, prerenderMaximumBytes, transparent),
                 input, output, process, child.ExecutionToken).ConfigureAwait(false);
             var report = Stopwatch.StartNew();
             for (long index = 0; index < count; index++)
@@ -186,9 +189,10 @@ internal static class NativeExportWorker
             using var output = Console.OpenStandardOutput();
             using var reader = new BinaryReader(input);
             var magic = reader.ReadInt32();
-            if (magic != Magic && magic != PrerenderMagic)
+            if (magic != Magic && magic != PrerenderMagic && magic != AlphaMagic)
                 throw new InvalidDataException("Invalid native worker protocol.");
-            var prerender = magic == PrerenderMagic;
+            var transparent = magic == AlphaMagic;
+            var prerender = magic == PrerenderMagic || transparent;
             var stages = reader.ReadInt32();
             var width = reader.ReadInt32();
             var height = reader.ReadInt32();
@@ -212,12 +216,13 @@ internal static class NativeExportWorker
             if (prerender)
             {
                 var maximum = reader.ReadInt64();
-                if (hdrProfile != 0 || count > BackgroundPreviewCache.SegmentFrames ||
+                if (hdrProfile != 0 || count > (transparent ? MaximumClipFrames : BackgroundPreviewCache.SegmentFrames) ||
+                    (transparent && stages != 1) ||
                     width is not (960 or 1920 or 3840) || height != width * 9 / 16 ||
                     maximum < 1024 * 1024 || maximum > 16384L * 1024 * 1024)
                     throw new InvalidDataException("Invalid native pre-render settings.");
                 RunPrerender(input, output, paths, width, height, path,
-                    numerator, denominator, count, maximum);
+                    numerator, denominator, count, maximum, transparent);
                 return 0;
             }
             var renderer = NativeGpuCompositor.OpenPaths(paths, width, height,hdrProfile);
@@ -265,7 +270,7 @@ internal static class NativeExportWorker
     // do not acquire a second managed lease while holding the first.
     private static void RunPrerender(Stream input, Stream output,
         string[] paths, int width, int height, string destination,
-        int numerator, int denominator, long count, long maximum)
+        int numerator, int denominator, long count, long maximum, bool transparent)
     {
         var info = new ProcessStartInfo
         {
@@ -290,7 +295,7 @@ internal static class NativeExportWorker
         var progress = ChildProcess.ReadTailAsync(encoder.StandardOutput, 8192);
         try
         {
-            var renderer = NativeGpuCompositor.OpenPaths(paths, width, height);
+            var renderer = NativeGpuCompositor.OpenPaths(paths, width, height, transparent: transparent);
             try
             {
                 void Ready() { output.WriteByte(Ack); output.Flush(); }
