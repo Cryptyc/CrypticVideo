@@ -121,6 +121,7 @@ internal static class ClipIntermediateRender
         var temp = Path.Combine(directory, ".cv-clip-" + Guid.NewGuid().ToString("N") + ".partial.mkv");
         var script = Path.Combine(Path.GetTempPath(), "cv-clip-" + Guid.NewGuid().ToString("N") + ".txt");
         using var sourceLease = new NativeGpuExportService.SourceReadLease(window.Sequence, token);
+        using var effectsLease = new IntermediateDependencies(IntermediateDependencies.EffectPaths(window.Sequence), token);
         var stamp = BackgroundPreviewCache.InputStamp.Read(clip.SourcePath);
         try
         {
