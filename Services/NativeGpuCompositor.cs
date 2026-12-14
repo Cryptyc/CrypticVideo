@@ -262,9 +262,9 @@ internal sealed class NativeGpuCompositor : IDisposable
                 "Native scrub frame discard failed: " + _api.Error(_handle));
     }
 
-    /// <summary>Diagnostic-only BGRA readback. This is deliberately called
-    /// only on an independent compositor created by parity validation, never
-    /// on the live GPU-first surface. The native code consumes mutex key 1
+    /// <summary>BGRA readback for independent parity and offline lossless
+    /// pre-render workers only, never the live GPU-first surface.
+    /// The native code consumes mutex key 1
     /// and restores 0 even if staging allocation or mapping fails.</summary>
     public byte[] CaptureFrame(int slot, int width, int height)
     {
