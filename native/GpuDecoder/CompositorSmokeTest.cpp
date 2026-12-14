@@ -50,6 +50,7 @@ struct PrefixCacheStats {
 };
 static_assert(sizeof(PrefixCacheStats)==72,"Incremental cache telemetry ABI mismatch");
 extern "C" {
+__declspec(dllimport) int __cdecl cv_composite_replace_still(void*,int,const wchar_t*) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_prefix_cache_stats(void*,PrefixCacheStats*) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_mask_cache_stats(void*,MaskCacheStats*) noexcept;
 __declspec(dllimport) void __cdecl cv_composite_enable_decoder_pool() noexcept;
@@ -75,7 +76,7 @@ __declspec(dllimport) void __cdecl cv_composite_close(void*) noexcept;
 // A known four-quadrant image makes the diagnostic test sensitive to
 // BGRA channel order, vertical flipping, row pitch and shader sampling.
 // Generate the pattern locally with WIC so the test has no external assets.
-static bool WriteParityPattern(const std::wstring& path) {
+static bool WriteParityPattern(const std::wstring& path,bool alternate=false) {
     const HRESULT init=CoInitializeEx(nullptr,COINIT_MULTITHREADED);
     if(FAILED(init) &&init!=RPC_E_CHANGED_MODE)return false;
     const auto run=[&]()->bool {
@@ -107,6 +108,7 @@ static bool WriteParityPattern(const std::wstring& path) {
                 pixels[pos+0]=bottom&&!right?255:0; // BLUE in bottom left
                 pixels[pos+1]=right?255:0;           // GREEN on right
                 pixels[pos+2]=(!right&&!bottom)||(right&&bottom)?255:0; // RED top left/yellow bottom right
+                if(alternate)for(int c=0;c<3;++c)pixels[pos+c]=255-pixels[pos+c];
                 pixels[pos+3]=255;
             }
         }
@@ -138,7 +140,7 @@ static bool PatternPixelsMatch(const std::vector<unsigned char>& pixels) {
 // Compare the same evaluated scene against an independently trimmed graph.
 // All source pixels come from a known local PNG. The middle ordered effect
 // does not depend on the base image, whereas the top adjustment does.
-static bool TestIncrementalGraph(const wchar_t* png) {
+static bool TestIncrementalGraph(const wchar_t* png,const wchar_t* replacement) {
     const wchar_t* paths[]={png,png,L""};
     struct Handles {
         void* warm{},*cold{};
@@ -204,6 +206,20 @@ static bool TestIncrementalGraph(const wchar_t* png) {
     times[1]=0;
     p[1].ordered[0].value={2,1,0,0}; // sepia replaces grayscale
     if(!compare(3))return false;
+    // Replace the middle raster, keeping the lower checkpoint and native
+    // output surfaces. The independent effect must consume the new pixels.
+    initial=warm;
+    const auto output=cv_composite_shared_handle(h.warm,0);
+    PrefixCacheStats beforeRebind{},afterRebind{};
+    if(cv_composite_prefix_cache_stats(h.warm,&beforeRebind)!=0 ||
+        cv_composite_replace_still(h.warm,1,replacement)!=0 ||
+        cv_composite_replace_still(h.cold,1,replacement)!=0 ||
+        cv_composite_shared_handle(h.warm,0)!=output ||
+        !compare(3) || warm==initial ||
+        cv_composite_prefix_cache_stats(h.warm,&afterRebind)!=0 ||
+        afterRebind.effectHits!=beforeRebind.effectHits)return false;
+    if(beforeRebind.residentBytes && afterRebind.stagesReused-beforeRebind.stagesReused!=1)
+        return false;
     // Same source time is not required for a static PNG when its complete
     // evaluated descriptor has not changed.
     times[0]=times[1]=1;
@@ -810,9 +826,14 @@ int wmain(int argc, wchar_t** argv) {
                     cv_composite_close(known);
                 }
             }
-            if(result==0 && !TestIncrementalGraph(png.c_str())) {
-                std::fputs("Incremental GPU graph parity/invalidation regression failed.\n",stderr);
-                result=36;
+            if(result==0) {
+                const auto replacement=png+L".replacement.png";
+                if(!WriteParityPattern(replacement,true) ||
+                    !TestIncrementalGraph(png.c_str(),replacement.c_str())) {
+                    std::fputs("Incremental GPU graph parity/invalidation regression failed.\n",stderr);
+                    result=36;
+                }
+                DeleteFileW(replacement.c_str());
             }
             DeleteFileW(png.c_str());
         }
