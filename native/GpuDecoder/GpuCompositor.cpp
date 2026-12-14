@@ -1069,6 +1069,16 @@ struct MaskCacheEntry {
     int count{};
     uint64_t lastUse{};
 };
+// Prefixes are private device-local render targets, never shared output
+// slots. A checkpoint contains the exact accumulated image after a stage.
+struct PrefixCheckpoint {
+    RenderTexture raster;
+    bool valid{};
+};
+struct PrefixCacheStats {
+    uint64_t framesWithReuse{},stagesReused{},checkpointsWritten{},residentBytes{},evictions{};
+};
+static_assert(sizeof(PrefixCacheStats)==40,"Prefix cache telemetry ABI mismatch");
 struct FinalTexture : RenderTexture {
     ComPtr<IDXGIKeyedMutex> mutex;
     HANDLE handle{}; // borrowed DXGI shared handle
@@ -1104,6 +1114,13 @@ class Compositor {
     ComPtr<ID3D11Texture2D> _staging;
     std::vector<std::unique_ptr<Source>> _sources;
     std::array<RenderTexture, 2> _pingpong;
+    std::array<PrefixCheckpoint,kMaxStages> _prefix;
+    std::array<LayerConstants,kMaxStages> _prefixLayers{};
+    std::array<double,kMaxStages> _prefixTimes{};
+    bool _prefixValid{};
+    PrefixCacheStats _prefixStats{};
+    static constexpr uint64_t kPrefixBytes=128ull*1024*1024;
+    static constexpr int kPrefixLimit=4;
     std::array<RenderTexture, 4> _effectScratch;
     std::array<RenderTexture, 2> _historyScratch;
     struct HistoryFrame {
@@ -1397,6 +1414,115 @@ class Compositor {
         _pingpong[index]=RenderTexture{};
     }
 
+    void DropPrefix(int index) noexcept {
+        auto& entry=_prefix[index];
+        if(entry.raster.texture) {
+            ++_textureEvictions;
+            ++_prefixStats.evictions;
+        }
+        entry=PrefixCheckpoint{};
+    }
+
+    void DropPrefixes() noexcept {
+        _prefixValid=false;
+        for(int i=0;i<Count();++i)DropPrefix(i);
+    }
+
+    // Reserve the mandatory scratch and scope resources before optional
+    // checkpoints. Use FP16 estimates even before precision is selected.
+    uint64_t PrefixReserve(const LayerConstants* layers,const double* times,
+        bool scopeRequested) const noexcept {
+        const uint64_t pixels=uint64_t(_width)*_height;
+        uint64_t bytes=0;
+        for(const auto& target:_pingpong)if(!target.texture)bytes+=pixels*8;
+        bool ordered=false,masked=false;
+        for(int i=0;i<Count();++i)if(times[i]>=0) {
+            ordered|=layers[i].advancedColour.w>.5f;
+            masked|=layers[i].operation.z>0;
+        }
+        if(ordered)
+            for(const auto& target:_effectScratch)if(!target.texture)bytes+=pixels*8;
+        if(masked)
+            for(const auto& entry:_maskCache)if(!entry.raster.texture)bytes+=pixels*4;
+        if(scopeRequested && !_scopeSnapshot.texture)bytes+=pixels*4;
+        return bytes;
+    }
+
+    // Cache only consecutive successful frame requests. In particular a
+    // loose-clock decoder can reuse its converted frame on an identical
+    // request, but cannot be assumed to select the same frame after a seek.
+    // Any busy/error path invalidates this snapshot before another request.
+    int PlanPrefixes(const double* times,const LayerConstants* layers,
+        int count,bool scopeRequested,std::array<bool,kMaxStages>& wanted) {
+        bool temporal=false;
+        for(int i=0;i<Count();++i)if(times[i]>=0)
+            for(const auto& effect:layers[i].ordered)
+                temporal|=effect.value.x==28 || effect.value.x==29;
+        const uint64_t reserve=PrefixReserve(layers,times,scopeRequested);
+        const uint64_t bytes=uint64_t(_width)*_height*8;
+        if(_hdrProfile || _exportEncoder || temporal || count<2 ||
+            !_metrics.budgetBytes ||
+            static_cast<long double>(_metrics.usageBytes)+reserve >
+                .85L*_metrics.budgetBytes) {
+            DropPrefixes();
+            return -1;
+        }
+        const int limit=std::min({count-1,kPrefixLimit,
+            static_cast<int>(kPrefixBytes/bytes)});
+        if(limit<1) {DropPrefixes();return -1;}
+        // Spread bounded checkpoints over the chain, preferring the last
+        // intermediate when only one fits. Never cache the final BGRA slot.
+        int ordinal=0;
+        for(int i=0;i<Count();++i)if(times[i]>=0) {
+            if(ordinal<count-1)
+                for(int j=0;j<limit;++j) {
+                    const int selected=limit==1?count-2:j*(count-2)/(limit-1);
+                    if(ordinal==selected)wanted[i]=true;
+                }
+            ++ordinal;
+        }
+        int reuse=-1;
+        bool same=_prefixValid;
+        for(int i=0;i<Count();++i) {
+            const bool active=times[i]>=0;
+            if(same) {
+                same=active==(_prefixTimes[i]>=0);
+                if(same && active) {
+                    const auto& source=*_sources[i];
+                    same=(source.adjustment || source.still || times[i]==_prefixTimes[i]) &&
+                        std::memcmp(&layers[i],&_prefixLayers[i],sizeof(LayerConstants))==0;
+                    // Same path is not sufficient after an external change.
+                    // Also require the decoder to still own its last frame.
+                    if(same && !source.adjustment) {
+                        same=source.expectedFile.valid && source.texture &&
+                            (source.still || source.decoder);
+                        if(same)VerifySource(source);
+                    }
+                }
+            }
+            if(!same)_prefix[i].valid=false;
+            if(!wanted[i])DropPrefix(i);
+            else if(same && _prefix[i].valid && _prefix[i].raster.texture)reuse=i;
+        }
+        return reuse;
+    }
+
+    void AllocatePrefixes(std::array<bool,kMaxStages>& wanted,
+        const LayerConstants* layers,const double* times,bool scopeRequested) {
+        const uint64_t bytes=uint64_t(_width)*_height*8;
+        for(int i=0;i<Count();++i)if(wanted[i] && !_prefix[i].raster.texture) {
+            try {
+                CheckNewScratchBytes(bytes+PrefixReserve(layers,times,scopeRequested));
+                InitTarget(_prefix[i].raster,false,_scratchFormat);
+            } catch(...) {
+                // An optional allocation never forces software fallback.
+                // A lost device will still fail the normal fence/renderer.
+                DropPrefix(i);
+                wanted[i]=false;
+            }
+        }
+    }
+
     void DropHistoryFrames() noexcept {
         for(auto& frame:_historyFrames) {
             if(frame.raster.texture)++_textureEvictions;
@@ -1434,6 +1560,7 @@ class Compositor {
 
     void EvictIdleTextures(const std::array<bool,kMaxStages>& active,int count) {
         const bool pressure=MemoryPressured();
+        if(pressure || count<2)DropPrefixes();
         if(_historyView) _historyIdle=0;
         else _historyIdle=std::min(_historyIdle+1,120u);
         if(pressure || count==0 || _historyIdle>=120) DropHistoryScratch();
@@ -2244,6 +2371,7 @@ public:
         Check(_device->GetDeviceRemovedReason(),"GPU device removed before idle trim");
         const auto before=_textureEvictions;
         DropStaging();
+        DropPrefixes();
         _scopes.Reset();
         _scopeSnapshot=RenderTexture{}; _scopeSnapshotReady=false;
         for(auto& entry:_maskCache) DropMask(entry);
@@ -2254,6 +2382,13 @@ public:
         for(auto& source:_sources) DropSource(*source);
         gDecoderPool.Trim(false);
         return _textureEvictions-before;
+    }
+    PrefixCacheStats PrefixStats() const noexcept {
+        auto stats=_prefixStats;
+        const auto bytes=uint64_t(_width)*_height*
+            (_scratchFormat==DXGI_FORMAT_R16G16B16A16_FLOAT?8:4);
+        for(const auto& entry:_prefix)if(entry.raster.texture)stats.residentBytes+=bytes;
+        return stats;
     }
     MaskCacheStats MaskStats() const noexcept {
         auto stats=_maskStats;
@@ -2335,10 +2470,20 @@ public:
         bool timing=false, submitted=false, fenceAttempted=false, fenceComplete=false;
         try {
             const auto decodeStart=std::chrono::steady_clock::now();
-            int current=0;
             int count=0;
             _inputWaitMs=0;
-            std::array<bool,kMaxStages> active{};
+            std::array<bool,kMaxStages> active{}, wanted{}, written{};
+            for(int i=0;i<Count();++i) {
+                if(!std::isfinite(times[i]))
+                    throw std::runtime_error("Nonfinite source PTS");
+                if(times[i]>=0) {active[i]=true;++count;}
+            }
+            const int reuse=PlanPrefixes(times,layers,count,scopeRequested,wanted);
+            int reusedCount=0;
+            for(int i=0;i<=reuse;++i)if(active[i])++reusedCount;
+            // Do not publish metadata until all GPU work and source releases
+            // complete. An early busy return cannot authorize future reuse.
+            _prefixValid=false;
             _historyView=nullptr;
             int cacheCurrentSource=-1;
             HistoryFrame* pendingCurrent=nullptr;
@@ -2347,18 +2492,14 @@ public:
             // PREPARE all inputs before submitting GPU draws. If a decoder
             // is busy we can release every keyed source immediately: no
             // shader has started reading a previous source's memory.
-            for(int i=0;i<Count();i++) {
-                if(!std::isfinite(times[i]))
-                    throw std::runtime_error("Nonfinite source PTS");
-                if(times[i]<0)continue;
+            for(int i=reuse+1;i<Count();i++) {
+                if(!active[i])continue;
                 if(_sources[i]->still ||_sources[i]->adjustment) {
                     if(_sources[i]->still && !_sources[i]->texture) {
                         VerifySource(*_sources[i]);
                         LoadPng(*_sources[i],_sources[i]->path.c_str());
                         VerifySource(*_sources[i]);
                     }
-                    active[i]=true;
-                    count++;
                     continue;
                 }
                 double pts{};
@@ -2457,8 +2598,6 @@ public:
                 source.acquired=true;
                 if((_exportEncoder || exactClock || layers[i].advancedColour.w>.5f) && bits!=(_hdrProfile?10:8))
                     throw std::runtime_error("Native effect/export source changed from the required bit depth.");
-                active[i]=true;
-                count++;
             }
             _metrics.decodeMs=std::chrono::duration<double,std::milli>(
                 std::chrono::steady_clock::now()-decodeStart).count();
@@ -2488,6 +2627,7 @@ public:
             }
             // Gaps do not lock in a precision before allocation has been tested.
             if(count) _scratchFormatChosen=true;
+            AllocatePrefixes(wanted,layers,times,scopeRequested);
             ++_maskClock;
             _effectScratchUsed=false;
             BeginTiming();
@@ -2504,23 +2644,27 @@ public:
                 _context->ClearRenderTargetView(dest.target.Get(),
                     Count()>0 && layers[0].additional.x==2.0f ? darkBand : clear);
             } else {
-                _context->ClearRenderTargetView(_pingpong[0].target.Get(),clear);
-                int remaining=count;
-                for(int i=0;i<Count();i++) {
+                RenderTexture* below=&_pingpong[0];
+                if(reuse>=0)below=&_prefix[reuse].raster;
+                else _context->ClearRenderTargetView(below->target.Get(),clear);
+                int remaining=count-reusedCount;
+                for(int i=reuse+1;i<Count();i++) {
                     if(!active[i])continue;
-                    // Identical HLSL, with a BGRA8 presentation target, without a
-                    // redundant final full-frame CopyResource.
+                    // Keep the final presentation pass direct. Checkpoints
+                    // replace scratch destinations, not extra copy passes.
                     if(--remaining==0) {
                         auto final=layers[i];
                         if(_hdrProfile) final.additional.z=1;
-                        Draw(*_sources[i],final,_pingpong[current],dest);
-                    }
-                    else {
+                        Draw(*_sources[i],final,*below,dest);
+                    } else {
                         auto intermediate=layers[i];
                         if(_hdrProfile) intermediate.additional.z=0;
-                        Draw(*_sources[i],intermediate,
-                            _pingpong[current],_pingpong[1-current]);
-                        current=1-current;
+                        auto* target=wanted[i] && _prefix[i].raster.texture?
+                            &_prefix[i].raster :
+                            (below==&_pingpong[0]?&_pingpong[1]:&_pingpong[0]);
+                        Draw(*_sources[i],intermediate,*below,*target);
+                        if(target==&_prefix[i].raster)written[i]=true;
+                        below=target;
                     }
                 }
             }
@@ -2551,6 +2695,24 @@ public:
             Check(dest.mutex->ReleaseSync(1),
                 "Cannot release composed output to Avalonia");
             outputOwned=false;
+            // The fence and keyed source/output releases succeeded. Only
+            // now publish exact descriptor bytes and active/source times.
+            // Pressure eviction may already have dropped optional targets.
+            for(int i=0;i<Count();++i) {
+                if(written[i] && _prefix[i].raster.texture) {
+                    _prefix[i].valid=true;
+                    ++_prefixStats.checkpointsWritten;
+                } else if(i>reuse)_prefix[i].valid=false;
+                if(_prefix[i].valid)_prefixValid=true;
+            }
+            if(_prefixValid) {
+                std::memcpy(_prefixLayers.data(),layers,Count()*sizeof(LayerConstants));
+                std::copy_n(times,Count(),_prefixTimes.begin());
+            }
+            if(reusedCount) {
+                ++_prefixStats.framesWithReuse;
+                _prefixStats.stagesReused+=reusedCount;
+            }
             if(MemoryPressured()) { _scopeSnapshotReady=false; _scopeSnapshot=RenderTexture{}; _scopes.Reset(); }
             else if(!_hdrProfile) SubmitScopeSnapshot();
             // HDR monitor dispatches only after its own presentation fence.
@@ -2562,6 +2724,7 @@ public:
             // fails. Keep decoder input slices leased until a bounded GPU
             // fence or a device-removal failure. The caller disposes this
             // compositor and activates FFmpeg on any error.
+            _prefixValid=false;
             if(timing) EndTiming();
             // Never re-End the same pending event query after a timeout.
             // If submission failed before the fence was issued, try once.
@@ -2690,6 +2853,13 @@ __declspec(dllexport) int __cdecl cv_composite_render(
         return -1;
     } catch(...) {compositor->InvalidatePool();return -1;}
 }
+__declspec(dllexport) int __cdecl cv_composite_prefix_cache_stats(
+    void* handle,PrefixCacheStats* stats) noexcept {
+    if(!handle || !stats)return -1;
+    *stats=reinterpret_cast<Compositor*>(handle)->PrefixStats();
+    return 0;
+}
+
 __declspec(dllexport) int __cdecl cv_composite_mask_cache_stats(
     void* handle,MaskCacheStats* stats) noexcept {
     if(!handle || !stats)return -1;
