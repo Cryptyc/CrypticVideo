@@ -431,6 +431,8 @@ public partial class MainWindow
 
     private async Task StopGpuCompositingAsync()
     {
+        var cachePlayback = _nativeCachePlayback;
+        _nativeCachePlayback = null;
         _gpuPreparedMonitorHighQuality = false;
         _gpuLiveSnapshot = null;
         _gpuCompositePlan = null;
@@ -440,8 +442,12 @@ public partial class MainWindow
         _gpuCompositeProxyRevision = -1;
         if (_gpuCompositeNotice is not null)
             _gpuCompositeNotice.IsVisible = false;
-        if (_gpuCompositeSurface is not null)
-            await _gpuCompositeSurface.StopAsync();
+        try
+        {
+            if (_gpuCompositeSurface is not null)
+                await _gpuCompositeSurface.StopAsync();
+        }
+        finally { cachePlayback?.Dispose(); }
         _gpuPreparedCachePath = null;
         UpdateGpuCompositeButton();
     }
@@ -457,6 +463,7 @@ public partial class MainWindow
             _gpuCompositeRevision, _revision,
             _gpuCompositeProxyRevision, _proxies.Revision) &&
         !IsCurrentFidelityRejected() &&
+        (_nativeCachePlayback is null || !_viewerBypassEffects && _nativeCachePlayback.IsCurrent) &&
         _nativeGpuSurface?.IsReady != true;
 
     /// <summary>Called once per audio-master frame deadline by the shared
