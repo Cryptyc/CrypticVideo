@@ -2826,7 +2826,7 @@ public:
     // Serialized render-worker operation. Build all new identities before
     // transferring any old source ownership. Retain compatible decoders;
     // new media opens lazily in Render under its existing memory budget.
-    void RebindSources(const wchar_t* const* paths,int count,Compositor* prepared=nullptr) {
+    int RebindSources(const wchar_t* const* paths,int count,Compositor* prepared=nullptr) {
         if(!_poolHealthy || _hdrProfile || _transparent || _exportEncoder || _pngEncoder ||
            !paths || count<1 || count>kMaxStages)
             throw std::runtime_error("Invalid rolling SDR source plan.");
@@ -2857,6 +2857,7 @@ public:
             }
             next[i]=std::move(source);
         }
+        int transferred=0;
         // Consume a private, completed lookahead session directly. Its
         // decoder leases cannot be evicted by the process-wide idle pool.
         // No warm device is used concurrently with this transfer.
@@ -2878,6 +2879,7 @@ public:
                             throw std::runtime_error("Prepared decoder no longer reusable.");
                         BindDecoder(*source);
                         VerifySource(*source);
+                        ++transferred;
                     } catch(...) {
                         // Cold open remains the safe fallback; never pool
                         // a failed prepared decoder.
@@ -2906,6 +2908,7 @@ public:
         _sources=std::move(next);
         _identityFresh.fill(false);
         _framePts.fill(std::numeric_limits<int64_t>::min());
+        return transferred;
     }
 
     void DiscardOwnDecoders() noexcept {_poolHealthy=false;}
@@ -3694,7 +3697,7 @@ __declspec(dllexport) int __cdecl cv_composite_rebind_prepared(
     void* handle,const wchar_t* const* paths,int count,void* prepared) noexcept {
     if(!handle || !prepared || handle==prepared)return -1;
     auto* c=reinterpret_cast<Compositor*>(handle);
-    try {c->RebindSources(paths,count,reinterpret_cast<Compositor*>(prepared));return 0;}
+    try {return c->RebindSources(paths,count,reinterpret_cast<Compositor*>(prepared));}
     catch(const std::exception& ex) {c->InvalidatePool();c->SetError(ex);return -1;}
     catch(...) {c->InvalidatePool();return -1;}
 }
