@@ -445,7 +445,10 @@ public partial class MainWindow
         try
         {
             if (_gpuCompositeSurface is not null)
+            {
+                _gpuCompositeSurface.RollingPlan = null;
                 await _gpuCompositeSurface.StopAsync();
+            }
         }
         finally { cachePlayback?.Dispose(); }
         _gpuPreparedCachePath = null;
@@ -508,7 +511,7 @@ public partial class MainWindow
         var time = SequenceTimecode.SnapSeconds(_project.PlayheadSeconds,
             _project.SequenceSettings.FrameRate);
         _gpuCompositeSurface!.ConfigureQuality(
-            _gpuCompositePlan?.PreparedByFfmpeg == true
+            (_nativeCachePlayback is not null || _gpuCompositePlan?.PreparedByFfmpeg == true)
                 ? _gpuPreparedMonitorHighQuality
                     ? PreviewResolutionMode.Balanced
                     : PreviewResolutionMode.Performance
