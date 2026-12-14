@@ -596,6 +596,37 @@ int wmain(int argc, wchar_t** argv) {
                 cv_composite_scrub_cache_stats(exact,&videoAfter)==0 &&
                 videoAfter.residentBytes==0;
             cv_composite_close(exact);
+            if(pass) {
+                // A fixed lower strict-clock source remains reusable when
+                // an upper temporal effect reconstructs a new history.
+                const wchar_t* paths[]={argv[3],argv[3]};
+                void* layered=nullptr;
+                pass=cv_composite_open(paths,2,960,540,&layered)==0;
+                if(pass) {
+                    std::vector<LayerConstants> layers(2,p);
+                    for(auto& layer:layers)layer.additional.w=1;
+                    layers[1].advancedColour.w=1;
+                    layers[1].colour.x=.5f;
+                    layers[1].ordered[0].value={28,.8f,1.f/30.f,4};
+                    double time[]={2/30.0,6/30.0};
+                    const auto render=[&](std::vector<unsigned char>& pixels) {
+                        int active=0;
+                        return cv_composite_render(layered,time,layers.data(),0,&active)==0 &&
+                            active==2 && cv_composite_capture(layered,0,pixels.data(),
+                                static_cast<int>(pixels.size()))==0;
+                    };
+                    PrefixCacheStats before{},after{};
+                    pass=render(temporary) && cv_composite_prefix_cache_stats(layered,&before)==0;
+                    time[1]=8/30.0;
+                    pass=pass && render(warm) &&
+                        cv_composite_prefix_cache_stats(layered,&after)==0;
+                    if(before.residentBytes)
+                        pass=pass && after.stagesReused>before.stagesReused;
+                    pass=pass && cv_composite_trim_paused(layered,&evictions)==0 &&
+                        render(cold) && warm==cold;
+                }
+                if(layered)cv_composite_close(layered);
+            }
             if(!pass){std::fputs("Temporal GPU cache/cold/random seek parity failed.\n",stderr);result=51;}
             else std::puts("Temporal GPU exact cache, trim and backward seek parity PASSED.");
         }
