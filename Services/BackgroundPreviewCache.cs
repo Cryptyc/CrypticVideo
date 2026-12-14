@@ -793,6 +793,53 @@ internal sealed class BackgroundPreviewCache : IDisposable
     }
 
     /// <summary>End the live FFmpeg window before the next ready cache tile.</summary>
+    // Snapshot ownership is checked again after asynchronous probe/open.
+    // The actual media files and source inputs are pinned by the playback lease.
+    internal Segment[] NativePlaybackTiles(RenderSequence sequence, out long generation,
+        out long contentRevision)
+    {
+        generation = ManualGeneration;
+        contentRevision = ManualContentRevision;
+        int frames = TotalFrames(sequence);
+        if (!NativeGpuPrerender.PlaybackEnabled || frames <= 0 ||
+            frames > SegmentFrames * GpuCompositePlan.MaximumVideoSources ||
+            !NativeGpuExportService.IsFrameAligned(sequence.DurationSeconds, sequence.FrameRate))
+            throw new NotSupportedException("GPU cached playback currently requires a complete aligned sequence of at most four tiles.");
+        var result = new List<Segment>();
+        for (int start = 0; start < frames; start += SegmentFrames)
+        {
+            if (!TryGetManual(sequence, SequenceTimecode.SecondsAt(start, sequence.FrameRate),
+                    out var tile, out var offset) ||
+                tile is null || !tile.NativePlayback || offset != 0 ||
+                tile.StartFrame != start || tile.FrameCount != Math.Min(SegmentFrames, frames - start))
+                throw new NotSupportedException("Every sequence tile must have a completed native H264 pre-render.");
+            result.Add(tile);
+        }
+        lock (_gate)
+        {
+            int end = 0;
+            foreach (var range in _manualRanges.OrderBy(r => r.FirstFrame))
+            {
+                if (range.FirstFrame != end || range.Rate != sequence.FrameRate)
+                    throw new NotSupportedException("GPU cached playback requires explicit coverage of the whole sequence.");
+                end = range.EndFrame;
+            }
+            if (end != frames || !NativePlaybackCurrent(generation, contentRevision, result))
+                throw new NotSupportedException("Pre-render coverage or ownership changed.");
+        }
+        return result.ToArray();
+    }
+
+    internal bool NativePlaybackCurrent(long generation, long contentRevision,
+        IReadOnlyList<Segment> tiles)
+    {
+        lock (_gate)
+            return _enabled && !_disposed && !_clearing && !_manualViewerBypass &&
+                generation == _manualGeneration && contentRevision == _manualContentRevision &&
+                tiles.Count != 0 && tiles.All(s => s.NativePlayback &&
+                    CurrentSegmentLocked(s) && !_quarantined.Contains(s.Key));
+    }
+
     public double SecondsUntilNextReady(RenderSequence sequence,
         double position, double maximumSeconds)
     {
