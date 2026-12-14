@@ -96,10 +96,22 @@ internal static class NativeGpuPrerender
             var settings = new ExportSettings(destination, gpuEncode ? "h264_nvenc" : "ffv1",
                 segment.Width, segment.Height, bitrate);
             await NativeExportWorker.EncodeAsync(plan, candidate, settings, destination,
-                segment.FrameCount, null, token, gpuEncode ? null : maximum, transparent).ConfigureAwait(false);
+                segment.FrameCount, null, token, maximum, transparent, gpuEncode).ConfigureAwait(false);
             if (!File.Exists(destination) || new FileInfo(destination).Length > maximum)
                 throw new IOException("Native intermediate exceeded its disk allowance.");
             token.ThrowIfCancellationRequested();
+            if (gpuEncode)
+            {
+                var encoded = await FfmpegMediaService.ProbeAsync(destination, token).ConfigureAwait(false);
+                if (!encoded.HasVideo || encoded.HasAudio || encoded.Width != segment.Width ||
+                    encoded.Height != segment.Height || encoded.VideoCodec != "h264" ||
+                    encoded.PixelFormat != "yuv420p" ||
+                    encoded.ColourInfo.Detected != SourceColourOverride.Rec709 ||
+                    encoded.ColourInfo.FullRange || encoded.ColourInfo.Rgb ||
+                    Math.Abs(encoded.FramesPerSecond - segment.Fps) > .001 ||
+                    Math.Abs(encoded.DurationSeconds - segment.FrameCount / segment.Fps) > 1 / segment.Fps)
+                    throw new InvalidDataException("Invalid native GPU playback stream.");
+            }
             await ValidateSamplesAsync(segment, softwareInputs, script, destination, token)
                 .ConfigureAwait(false);
             RendererProfiler.Observe("Native GPU pre-render validated tiles", 1);
