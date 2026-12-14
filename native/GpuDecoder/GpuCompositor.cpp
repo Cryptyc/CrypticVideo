@@ -1219,6 +1219,7 @@ class Compositor {
     ComPtr<ID3D11VertexShader> _vs;
     ComPtr<ID3D11PixelShader> _ps, _maskPs, _stackPs;
     int _hdrProfile{};
+    const bool _transparent;
     ComPtr<IDXGISwapChain4> _hdrSwap;
     HWND _hdrWindow{};
     HMONITOR _hdrMonitor{};
@@ -2468,7 +2469,8 @@ class Compositor {
 
 public:
     explicit Compositor(const wchar_t* const* paths,int count,
-        int width,int height,int profile=0):_width(width),_height(height),_hdrProfile(profile) {
+        int width,int height,int profile=0,bool transparent=false):_width(width),_height(height),_hdrProfile(profile),_transparent(transparent) {
+        if(transparent && (profile || count!=1)) throw std::runtime_error("Transparent compositor requires one SDR source.");
         if(profile<0 || profile>2) throw std::runtime_error("Invalid HDR profile");
         if(!paths || count<1 || count>kMaxStages ||
             width<2 ||height<2 ||width>3840 ||height>2160 ||
@@ -3284,7 +3286,7 @@ public:
                 if(pendingCurrent)_context->CopyResource(pendingCurrent->raster.texture.Get(),
                     _sources[cacheCurrentSource]->texture.Get());
             }
-            const FLOAT clear[]={0,0,0,1};
+            const FLOAT clear[]={0,0,0,_transparent?0.0f:1.0f};
             if(fullHit) {
                 _context->CopyResource(dest.texture.Get(),scrubHit->raster.texture.Get());
             } else if(count==0) {
@@ -3520,11 +3522,11 @@ __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 15 adds ordered raster effect opcodes and the AdvancedColour.w flag.
     return 19;
 }
-static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result) noexcept {
+static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false) noexcept {
     if(!result) return -1;
     *result=nullptr;
     try {
-        auto context=std::make_unique<Compositor>(paths,count,width,height,profile);
+        auto context=std::make_unique<Compositor>(paths,count,width,height,profile,transparent);
         *result=context.release();
         gOpenFailure.clear();
         return 0;
@@ -3546,6 +3548,10 @@ static int OpenComposite(const wchar_t* const* paths,int count,int width,int hei
 }
 __declspec(dllexport) int __cdecl cv_composite_open(const wchar_t* const* paths,int count,int width,int height,void** result) noexcept {
     return OpenComposite(paths,count,width,height,0,result);
+}
+// Additive offline-only alpha mode; the normal viewer ABI remains opaque.
+__declspec(dllexport) int __cdecl cv_composite_open_alpha(const wchar_t* const* paths,int count,int width,int height,void** result) noexcept {
+    return OpenComposite(paths,count,width,height,0,result,true);
 }
 __declspec(dllexport) int __cdecl cv_composite_open_hdr(const wchar_t* const* paths,int count,int width,int height,int profile,void** result) noexcept {
     if(profile<1 || profile>2) { if(result) *result=nullptr; return -1; }
