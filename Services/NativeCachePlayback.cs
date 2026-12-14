@@ -67,7 +67,7 @@ internal sealed class NativeCachePlayback : IDisposable
             }
             var prepared = new RenderSequence(clips, original.DurationSeconds, original.Settings,
                 Tracks: TimelineTrack.Defaults(), ColourSettings: new ColourManagementSettings());
-            result.Plan = GpuCompositePlan.Build(prepared, media, preparedByFfmpeg: true);
+            result.Plan = GpuCompositePlan.Build(prepared, media, preparedByFfmpeg: true, exactFramePlayback: true);
             token.ThrowIfCancellationRequested();
             if (!result.IsCurrent)
                 throw new OperationCanceledException("Pre-render ownership changed.");
