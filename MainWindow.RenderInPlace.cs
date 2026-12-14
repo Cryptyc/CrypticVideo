@@ -130,7 +130,10 @@ public partial class MainWindow
             "Uses canonical effects (temporary FX bypass is never baked). Playback follows proxy selection; HD/4K uses originals. " +
             "Audio and export remain live. Cache tiles can extend " +
             "past your range; cache size limits apply. Original edits are never replaced. " +
-            "Software preview is used; native GPU display is stopped.",
+            (NativeGpuPrerender.Enabled ?
+                    "Experimental GPU compositing is preferred for eligible tiles; unsupported or rejected tiles use FFmpeg. " +
+                    "Native GPU display is stopped while the cache is used." :
+                    "Software preview is used; native GPU display is stopped."),
             TextWrapping = TextWrapping.Wrap, FontSize = 12 });
         var message = new TextBlock { TextWrapping = TextWrapping.Wrap,
             Foreground = Brush.Parse("#B6E1FF") };
