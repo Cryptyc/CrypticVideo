@@ -46,6 +46,11 @@ internal sealed class NativeGpuCompositingSurface : Control
     private CancellationTokenRegistration _preparedWithdrawal;
     private string[] _boundPaths = Array.Empty<string>();
     private bool _boundResidencyKnown;
+    // Opt-in Windows smoke harness only; no hooks are installed by the editor.
+    internal Func<CancellationToken, Task>? BeforeLookaheadOpenForTest { get; set; }
+    internal Func<Task>? PresentationFenceForTest { get; set; }
+    internal bool HasPreparedLookahead => _preparedLookahead is not null;
+    internal bool HasPendingStill => _latestStillTime.HasValue || _lastStillTime.HasValue;
 
     internal void HideRollingFallback()
     {
@@ -122,6 +127,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         {
             // Keep the completed private decoder session reserved until the
             // active compositor transfers its matching decoder leases.
+            if (BeforeLookaheadOpenForTest is { } beforeOpen)
+                await beforeOpen(attempt.Token);
             warm = await Task.Run(() =>
             {
                 attempt.Token.ThrowIfCancellationRequested();
@@ -192,7 +199,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         {
             try
             {
-                await previous;
+                try { await previous; }
+                catch (Exception ex) { DiagnosticsLog.LogIgnored("Previous decoder preparation", ex); }
                 if (stale is not null) await Task.Run(stale.DisposeUnpooled);
             }
             finally { admission?.Dispose(); }
@@ -425,9 +433,11 @@ internal sealed class NativeGpuCompositingSurface : Control
             // only a still that was still waiting is carried over.
             var pendingStill = _latestStillTime ??
                 (_pausedQuality ? _lastStillTime : null);
+            var stillEpoch = _stillRequestEpoch;
             try
             {
-                if (await RestartAtTargetSizeAsync(plan) && pendingStill is { } time)
+                if (await RestartAtTargetSizeAsync(plan) && pendingStill is { } time &&
+                    stillEpoch == _stillRequestEpoch)
                     RequestStillTime(time);
             }
             catch (Exception ex)
@@ -1078,6 +1088,8 @@ internal sealed class NativeGpuCompositingSurface : Control
             // completes. Avalonia then acquires 1 and releases 0 on present.
             _pending[slot] = _surface.UpdateWithKeyedMutexAsync(
                 _imported[slot]!, 1, 0);
+            if (rolling && PresentationFenceForTest is { } testFence)
+                _pending[slot] = Task.WhenAll(_pending[slot]!, testFence());
             if (rolling)
             {
                 // Do not expose the previous GPU texture over a valid software
