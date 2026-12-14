@@ -11,7 +11,7 @@ internal sealed class NativeGpuCompositor : IDisposable
 {
     private IntPtr _handle;
     private readonly Api _api;
-    private readonly string[] _sourcePaths;
+    private string[] _sourcePaths;
     public const int MaximumSurfaces = 3;
 
     public enum FrameStatus { Presented, Busy }
@@ -118,10 +118,20 @@ internal sealed class NativeGpuCompositor : IDisposable
 
     // The render worker applies exactly the source snapshot associated
     // with its evaluated uniforms, never the mutable current UI plan.
-    internal void ApplySourcePaths(IReadOnlyList<string> paths)
+    internal bool SupportsRollingRebinding => _api.SupportsRollingRebinding;
+
+    internal void ApplySourcePaths(IReadOnlyList<string> paths, bool rolling = false)
     {
         if (_handle == IntPtr.Zero)
             throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        if (rolling)
+        {
+            if (_sourcePaths.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase)) return;
+            if (!_api.RebindSources(_handle, paths))
+                throw new InvalidOperationException("Native rolling source rebind failed: " + _api.Error(_handle));
+            _sourcePaths = paths.ToArray();
+            return;
+        }
         if (paths.Count != _sourcePaths.Length)
             throw new InvalidOperationException("GPU source topology changed.");
         for (var i = 0; i < paths.Count; i++)
@@ -450,6 +460,29 @@ internal sealed class NativeGpuCompositor : IDisposable
         private delegate int MaskStatsDelegate(IntPtr handle,out MaskCacheStats stats);
         internal MaskCacheStats? MaskStats(IntPtr handle) =>
             _maskStats is not null && _maskStats(handle,out var stats)==0?stats:null;
+        private readonly RebindSourcesDelegate? _rebindSources;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int RebindSourcesDelegate(IntPtr handle, IntPtr paths, int count);
+        internal bool SupportsRollingRebinding => _rebindSources is not null;
+        internal bool RebindSources(IntPtr handle, IReadOnlyList<string> paths)
+        {
+            if (_rebindSources is null || paths.Count is < 1 or > GpuCompositePlan.MaximumStages)
+                return false;
+            var strings = new List<IntPtr>();
+            IntPtr array = IntPtr.Zero;
+            try
+            {
+                foreach (var path in paths) strings.Add(Marshal.StringToHGlobalUni(path));
+                array = Marshal.AllocHGlobal(IntPtr.Size * strings.Count);
+                Marshal.Copy(strings.ToArray(), 0, array, strings.Count);
+                return _rebindSources(handle, array, strings.Count) == 0;
+            }
+            finally
+            {
+                foreach (var ptr in strings) Marshal.FreeHGlobal(ptr);
+                if (array != IntPtr.Zero) Marshal.FreeHGlobal(array);
+            }
+        }
         private readonly ReplaceStillDelegate? _replaceStill;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
         private delegate int ReplaceStillDelegate(IntPtr handle, int index,
@@ -578,6 +611,8 @@ internal sealed class NativeGpuCompositor : IDisposable
                 _metrics = Marshal.GetDelegateForFunctionPointer<MetricsDelegate>(metrics);
             if(NativeLibrary.TryGetExport(dll,"cv_composite_mask_cache_stats",out var maskStats))
                 _maskStats=Marshal.GetDelegateForFunctionPointer<MaskStatsDelegate>(maskStats);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_rebind_sources", out var rebindSources))
+                _rebindSources = Marshal.GetDelegateForFunctionPointer<RebindSourcesDelegate>(rebindSources);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_replace_still", out var replaceStill))
                 _replaceStill = Marshal.GetDelegateForFunctionPointer<ReplaceStillDelegate>(replaceStill);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_prefix_cache_stats", out var graphStats))
