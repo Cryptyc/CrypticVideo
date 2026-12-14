@@ -19,6 +19,18 @@ internal static class NativePrerenderP1Checks
 
     internal static void Contracts()
     {
+        var admission = new GpuWorkloadAdmission();
+        using (var preparation = admission.TryBeginPreviewPreparation() ??
+            throw new InvalidOperationException("Idle decoder preparation was not admitted."))
+        {
+            if (admission.TryBeginPreviewPreparation() is not null)
+                throw new InvalidOperationException("Concurrent decoder preparation was admitted.");
+            using var export = admission.BeginExport();
+            if (!preparation.Token.IsCancellationRequested || admission.TryBeginPreviewPreparation() is not null)
+                throw new InvalidOperationException("Export did not preempt decoder preparation.");
+        }
+        using (var again = admission.TryBeginPreviewPreparation() ??
+            throw new InvalidOperationException("Cancelled preparation did not release admission.")) { }
         var scene = Scene("original.mp4");
         var original = scene.Clips[0];
         var window = ClipIntermediateRender.Plan(scene, "selected", .4, 10);
@@ -203,6 +215,98 @@ internal static class NativePrerenderP1Checks
         await CheckLosslessPixelsAsync(scene, Array.Empty<MediaAsset>(), root, token, synthetic: true);
     }
 
+    private static async Task CheckLongRollingAsync(string source, string root, CancellationToken token)
+    {
+        // Generate one six-second tagged CFR source, so this test does not
+        // depend on the caller's fixture being longer than a single tile.
+        var loop = Path.Combine(root, "rolling-source.mp4");
+        var info = new ProcessStartInfo
+        {
+            FileName = FfmpegMediaService.FindTool("ffmpeg"), UseShellExecute = false,
+            RedirectStandardError = true, CreateNoWindow = true
+        };
+        foreach (var arg in new[] { "-v", "error", "-nostdin", "-stream_loop", "-1",
+            "-i", source, "-t", "6", "-an", "-vf", "scale=960:540,fps=30",
+            "-c:v", "libx264", "-preset", "ultrafast", "-threads", "2",
+            "-pix_fmt", "yuv420p", "-color_range", "tv", "-colorspace", "bt709",
+            "-color_primaries", "bt709", "-color_trc", "bt709", loop })
+            info.ArgumentList.Add(arg);
+        await using (var child = await ChildProcess.StartScheduledAsync(info, "Long rolling fixture",
+            token, GlobalResourceManager.Priority.Normal))
+        {
+            await child.Process.WaitForExitAsync(child.ExecutionToken);
+            child.ThrowIfStopped();
+            if (child.Process.ExitCode != 0)
+                throw new InvalidOperationException("Long rolling fixture failed: " + await child.Errors);
+        }
+        var media = await FfmpegMediaService.ProbeAsync(loop, token);
+        var template = Scene(loop, media.ColourInfo);
+        var clip = template.Clips[0] with
+            { SourceIn = 0, HasAudio = false, Effects = new ClipEffects() };
+        var scene = template with
+        {
+            DurationSeconds = 36.4,
+            Clips = Enumerable.Range(0, 6).Select(i => clip with
+                { Start = 6 * i, Duration = 6, ClipId = "rolling-" + i })
+                .Append(clip with { Start = 36.2, Duration = .2, ClipId = "after-gap" }).ToArray()
+        };
+        using var cache = new BackgroundPreviewCache(true, 512, Path.Combine(root, "long-tiles"));
+        try
+        {
+            cache.SetManualRange(ManualPrerenderRange.Create(2d / 30, 30,
+                scene.DurationSeconds, scene.FrameRate, 0, 960));
+            cache.Schedule(scene, 0, token);
+            while (cache.ManualStatus.Ready != 5)
+            {
+                token.ThrowIfCancellationRequested();
+                if (cache.ManualStatus.Failed > 0)
+                    throw new InvalidOperationException("Five-tile native pre-render failed: " + cache.ManualFailure);
+                await Task.Delay(100, token);
+            }
+            using var rolling = await NativeCachePlayback.PrepareAsync(cache, scene, token, new[] { media });
+            if (rolling.Spans.Count(s => s.Cached) != 5 || !rolling.UsesSoftwareFallback ||
+                rolling.PlanAt(0) is null || rolling.PlanAt(36.1) is not null ||
+                rolling.PlanAt(36.2) is null)
+                throw new InvalidOperationException("Five-tile rolling schedule lost cached/live/software coverage.");
+            NativeGpuCompositor? renderer = NativeGpuCompositor.Open(rolling.Plan, 960, 540);
+            try
+            {
+                GpuCompositePlan? bound = rolling.Plan;
+                foreach (var frame in new[] { 0, 2, 179, 180, 360, 540, 720, 899, 900, 1080, 1086, 2, 0 })
+                {
+                    token.ThrowIfCancellationRequested();
+                    double time = SequenceTimecode.SecondsAt(frame, scene.FrameRate);
+                    var plan = rolling.PlanAt(time);
+                    if (plan is null)
+                    {
+                        if (frame != 1080)
+                            throw new InvalidOperationException("Unexpected software rolling span.");
+                        continue; // Software owns the gap; retain native output ring.
+                    }
+                    if (!ReferenceEquals(plan, bound))
+                    {
+                        using var warm = NativeGpuCompositor.Open(plan, 960, 540);
+                        renderer.ApplySourcePaths(plan.SourcePaths, rolling: true, prepared: warm);
+                        bound = plan;
+                    }
+                    await RenderFrameAsync(renderer, plan, time, token);
+                    renderer.DiscardFrame(0);
+                }
+                // Simulate retirement/reset while an independent future
+                // decoder reservation exists. A fresh session must work.
+                var next = rolling.PlanAt(24) ?? throw new InvalidOperationException("Missing cache plan.");
+                var abandoned = NativeGpuCompositor.Open(next, 960, 540);
+                try { renderer.Dispose(discardDecoders: true); }
+                finally { abandoned.DisposeUnpooled(); }
+                renderer = NativeGpuCompositor.Open(next, 960, 540);
+                await RenderFrameAsync(renderer, next, 24, token);
+                renderer.DiscardFrame(0);
+            }
+            finally { renderer?.DisposeUnpooled(); }
+        }
+        finally { await cache.ClearAsync(); }
+    }
+
     internal static async Task HardwareAsync(string fixture)
     {
         if (!NativeGpuDecoder.IsInstalled)
@@ -216,7 +320,7 @@ internal static class NativePrerenderP1Checks
         Directory.CreateDirectory(root);
         var opt = Environment.GetEnvironmentVariable(NativeGpuPrerender.OptInVariable);
         var playbackOpt = Environment.GetEnvironmentVariable(NativeGpuPrerender.PlaybackOptInVariable);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(10));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(20));
         var token = timeout.Token;
         try
         {
@@ -333,6 +437,7 @@ internal static class NativePrerenderP1Checks
                 if (rolling.IsCurrent) throw new InvalidOperationException("Restore retained GPU cache ownership.");
             }
             finally { await cache.ClearAsync(); }
+            await CheckLongRollingAsync(source, root, token);
         }
         finally
         {
