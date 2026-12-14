@@ -900,7 +900,7 @@ void CALLBACK ProbeIdentity(PTP_CALLBACK_INSTANCE instance,void* context) noexce
         std::lock_guard<std::mutex> lock(probe.gate);
         probe.changed|=!same;
         // Age from the start, not completion, of a potentially slow I/O.
-        probe.checked=started;
+        if(started>probe.checked)probe.checked=started;
         probe.pending=false;
     }
     --gIdentityProbes;
@@ -1390,10 +1390,26 @@ class Compositor {
             nullptr,&source.view),"Decoder source texture cannot be shader sampled");
     }
 
+    // Only source open/reopen/rebind calls this synchronous check.
+    // A fresh check also refreshes the async lease, but cannot undo a
+    // previously observed identity mismatch.
     void VerifySource(const Source& source) {
-        if(source.expectedFile.valid &&
-            !source.expectedFile.Matches(Identify(source.path)))
+        if(!source.expectedFile.valid)return;
+        const auto checked=IdentityClock::now();
+        if(!source.expectedFile.Matches(Identify(source.path)))
             throw std::runtime_error("GPU source changed; rebuild the render plan.");
+        if(source.identity) {
+            std::lock_guard<std::mutex> lock(source.identity->gate);
+            if(source.identity->changed)
+                throw std::runtime_error("GPU source changed; rebuild the render plan.");
+            if(checked>source.identity->checked)source.identity->checked=checked;
+        }
+    }
+    std::shared_ptr<IdentityProbe> MakeIdentity(const std::wstring& path,FileIdentity id) {
+        for(const auto& source:_sources)
+            if(source->identity && source->path==path && source->expectedFile.Matches(id))
+                return source->identity;
+        return std::make_shared<IdentityProbe>(path,id);
     }
 
     void OpenDecoder(Source& source) {
@@ -1905,7 +1921,9 @@ class Compositor {
             const bool same=eligible && _effectSnapshotValid &&
                 entry.valid && entry.raster.texture && source.texture &&
                 (source.still || (source.decoder && source.repeatableFrame && entry.time==times[i])) &&
-                SameOrderedInputs(entry.params,layers[i]);
+                SameOrderedInputs(entry.params,layers[i]) &&
+                (!_scrubEnabled || _hdrProfile || HasTemporal(times,layers) || source.still ||
+                    source.scrubPts!=std::numeric_limits<int64_t>::min());
             // Source identity was sampled once for this request, above.
             hits[i]=same;
             entry.valid=same;
@@ -2473,7 +2491,7 @@ public:
                 source->still=true;
                 source->path=path;
                 source->expectedFile=Identify(path);
-                source->identity=std::make_shared<IdentityProbe>(path,source->expectedFile);
+                source->identity=MakeIdentity(path,source->expectedFile);
                 LoadPng(*source,path.c_str());
                 VerifySource(*source);
             } else {
@@ -2482,7 +2500,7 @@ public:
                         "GPU plan exceeds four persistent hardware decoders.");
                 source->path=path;
                 source->expectedFile=Identify(path);
-                source->identity=std::make_shared<IdentityProbe>(path,source->expectedFile);
+                source->identity=MakeIdentity(path,source->expectedFile);
                 OpenDecoder(*source);
             }
             _sources.push_back(std::move(source));
@@ -2752,7 +2770,7 @@ public:
         next->still=true;
         next->path=replacement;
         next->expectedFile=Identify(next->path);
-        next->identity=std::make_shared<IdentityProbe>(next->path,next->expectedFile);
+        next->identity=MakeIdentity(next->path,next->expectedFile);
         if(!next->expectedFile.valid)
             throw std::runtime_error("Live PNG replacement identity unavailable.");
         LoadPng(*next,next->path.c_str());
@@ -2985,7 +3003,13 @@ public:
             for(int i=0;i<Count();++i)if(active[i]) {
                 lastActive=i;
                 auto& source=*_sources[i];
-                if(!source.adjustment)_identityFresh[i]=FreshIdentity(source.identity);
+                if(!source.adjustment) {
+                    bool shared=false;
+                    for(int j=0;j<i;++j)if(active[j] && source.identity && source.identity==_sources[j]->identity) {
+                        _identityFresh[i]=_identityFresh[j];shared=true;break;
+                    }
+                    if(!shared)_identityFresh[i]=FreshIdentity(source.identity);
+                }
             }
             // Missing active sources can allocate decoder surfaces far
             // larger than the compositor raster. Evict optional targets
@@ -3005,6 +3029,7 @@ public:
                     LoadPng(source,source.path.c_str());
                     VerifySource(source);
                 } else OpenDecoder(source);
+                _identityFresh[i]=FreshIdentity(source.identity);
             }
             ReleaseOptionalForMandatory(PrefixReserve(layers,times,scopeRequested),false);
             int reuse=PlanPrefixes(times,layers,count,scopeRequested,wanted);
@@ -3056,22 +3081,15 @@ public:
             // shader has started reading a previous source's memory.
             for(int i=reuse+1;i<Count();i++) {
                 if(!active[i])continue;
-                if(_sources[i]->still ||_sources[i]->adjustment) {
-                    if(_sources[i]->still && !_sources[i]->texture) {
-                        VerifySource(*_sources[i]);
-                        LoadPng(*_sources[i],_sources[i]->path.c_str());
-                        VerifySource(*_sources[i]);
-                    }
-                    continue;
-                }
+                if(_sources[i]->still ||_sources[i]->adjustment)continue;
                 double pts{};
                 int bits{};
-                if(!_sources[i]->decoder) OpenDecoder(*_sources[i]);
+                if(!_sources[i]->decoder)
+                    throw std::runtime_error("Mandatory GPU source preparation did not complete.");
                 const auto& temporal=layers[i].ordered[0].value;
                 if((temporal.x==28 || temporal.x==29) && temporal.y>0.000001f) {
                     auto& source=*_sources[i];
-                    VerifySource(source);
-                    if(_historySource!=i) {DropHistoryFrames();_historySource=i;}
+                    if(_historySource!=i || !_identityFresh[i]) {DropHistoryFrames();_historySource=i;}
                     cacheCurrentSource=i;
                     if(_historyView || _hdrProfile || layers[i].additional.w!=1 ||
                         !std::isfinite(temporal.z) || temporal.z<=0 || temporal.z>1 ||
@@ -3116,7 +3134,7 @@ public:
                             throw std::runtime_error("Cannot acquire GPU temporal history frame.");
                         source.acquired=true;
                         if(bits!=8)throw std::runtime_error("GPU temporal history requires 8-bit video.");
-                        auto* cached=ReserveHistoryFrame(request);
+                        auto* cached=_identityFresh[i]?ReserveHistoryFrame(request):nullptr;
                         submitted=true; fenceAttempted=false; fenceComplete=false;
                         if(cached)_context->CopyResource(cached->raster.texture.Get(),source.texture.Get());
                         DrawStackPass(source.view.Get(),_historyView,_historyScratch[k%2],
@@ -3236,7 +3254,7 @@ public:
             timing=true;
             submitted=true;
             if(cacheCurrentSource>=0) {
-                pendingCurrent=ReserveHistoryFrame(times[cacheCurrentSource]);
+                if(_identityFresh[cacheCurrentSource])pendingCurrent=ReserveHistoryFrame(times[cacheCurrentSource]);
                 if(pendingCurrent)_context->CopyResource(pendingCurrent->raster.texture.Get(),
                     _sources[cacheCurrentSource]->texture.Get());
             }
