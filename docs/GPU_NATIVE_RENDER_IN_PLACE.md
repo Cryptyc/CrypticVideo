@@ -49,16 +49,89 @@ test executable. The smoke requires genuine GPU results, separate 540p,
 1080p and 4K tiles, a blur effect, FX bypass and Restore Original. It uses a
 distinct cache namespace so software fallback cannot pass qualification.
 
-## Remaining PR7 work / limitations
+## Independent alpha-preserving clip rendering (P1)
 
-This is an opt-in first stage, not complete roadmap delivery. The existing
-opaque timeline composite remains the unit of rendering, not an independent
-clip/effect intermediate with transparent alpha. Existing handles are timeline
-context, not source media beyond edits. Native GPU display still hands over
-to software cached playback; FFV1 is lossless but CPU encoded/decoded and
-the offscreen worker currently reads back pixels. There is no zero-copy
-encoder, GPU intermediate playback, HDR/alpha-preserving clip intermediate,
-or native export substitution. Sampled, downscaled comparisons cannot
-certify every pixel or frame, nor certify cross-driver cache identity.
-Worker process trees, disk exhaustion, cancellation, driver fault recovery,
-quality and performance need real Windows qualification. No CI changes.
+Select a visible video clip, then Workflow → Render Independent Clip with
+Alpha. Pick 540p, HD or 4K, up to 600 real source frames per side and a new
+MKV destination. The clip's effects, masks, geometry and clip opacity are
+baked over a transparent canvas, without other tracks, track opacity or
+audio. The source is never overwritten. Source handles are clamped to
+the actual video stream duration (not the longer container/audio duration).
+Unknown duration, non-normal blending, nested/adjustment clips, retiming,
+clock-dependent effects and animated handles are conservatively rejected.
+
+With the native opt-in, a separate additive alpha-open ABI initializes a
+transparent single-source SDR compositor. The HLSL straight-alpha result
+is preserved by BGRA FFV1. Unsupported native stages and parity failures
+fall back to the transparent software reference. The default viewer and
+export remain opaque and unchanged. Transparent FFV1 still requires GPU
+readback and CPU encoding; NVENC H264 cannot preserve alpha.
+
+Optionally use the resulting clip intermediate for preview until the next
+render edit. Only the video snapshot is substituted, mapping the original
+clip body to its leading-handle offset, neutralizing baked effects while
+retaining track opacity. Audio, project save, canonical tile rendering and
+export remain original. Multiple clip substitutions can coexist for the
+current render revision. Source and intermediate read leases prevent
+concurrent writers until restore/edit. Workflow → Restore Independent
+Clip Previews withdraws them without deleting the output files. This is a
+session feature; clip substitution is not persisted across project reopen.
+Temporal/clock-dependent sequences do not install preview substitutions.
+
+## Zero-readback opaque GPU playback intermediates (P1)
+
+For explicitly lossy 540p playback tiles, enable both variables before
+launching the editor:
+
+```powershell
+$env:CRYPTICVIDEO_EXPERIMENTAL_GPU_PRERENDER = "1"
+$env:CRYPTICVIDEO_EXPERIMENTAL_GPU_PRERENDER_PLAYBACK = "1"
+```
+
+Eligible manual playback tiles use a distinct H264 MP4 namespace and
+the existing D3D11 texture → GPU NV12 → NVENC encoder (no frame readback
+in that encode loop). The isolated worker enforces frame/PTS, disk,
+profile, sampled parity and cancellation boundaries. HD and 4K inspection
+remain FFV1. Unsupported candidates remain lossless software tiles;
+failed NVENC or parity jobs are reported as failed and use live preview.
+Disable the playback variable to return to the lossless policy.
+
+For a short, fully covered sequence (at most four 180-frame tiles) with
+all native H264 tiles ready, choose Workflow → Toggle GPU Pre-render
+Playback. The editor acquires read leases, revalidates source digests
+and media properties, builds a native plan and hands over the existing
+D3D11 viewer with the original audio-master clock. No FFmpeg video
+composite runs on that GPU-first playback path. Integer frame boundaries
+choose tiles. Restore, edit, bypass, cache clear, invalidation or a native
+failure withdraws the plan. Choose the same command to leave cached GPU
+playback. This first implementation does not dynamically switch between
+arbitrary rendered/live regions in a long timeline.
+
+## Additional qualification
+
+The ordinary headless contract suite checks alpha graph output, real
+source-handle clamping, isolated video-only substitution, body offset and
+protocol separation. On Windows with the rebuilt native runtime and a
+supported NVIDIA NVENC device, run:
+
+```powershell
+dotnet run --project tests/PlaybackEffectsChecks -p:BundleFFmpeg=false -- --native-prerender-p1-smoke C:\media\fixture.mp4
+```
+
+The required-native smoke exercises alpha preservation with clip opacity,
+real source handles, a native NVENC tile, hardware decode of the completed
+cache and generation/bypass invalidation. It cannot qualify software
+fallback. The original required FFV1 smoke remains available.
+
+## Remaining limitations
+
+The P1 feature areas now have working code paths but hardware/build
+qualification remains outstanding. Native alpha supports the conservative
+single-video SDR subset; the rest uses software or is rejected. Arbitrary
+long or partially cached sequences still need rolling GPU plan handover.
+Transparent/lossless FFV1 cannot use the opaque NVENC path; it retains
+readback and CPU encoding/decoding. Source handles are rendered into the
+file but edits withdraw the session substitution rather than extending it
+automatically. Independent clip mappings are session-scoped. HDR/10-bit
+intermediates, persistent driver-specific identity, and measured throughput
+remain P2. Sampled parity is not exhaustive certification. No CI changes.
