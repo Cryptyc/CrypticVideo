@@ -649,6 +649,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             var result = await Task.Run(() =>
             {
                 var previousSample=pollPrevious?renderer.ReadScopes():null;
+                renderer.SetScrubCache(!audioDeadline);
                 renderer.ApplySourcePaths(sourcePaths);
                 renderer.RequestScopes(requestScopes);
                 var status = renderer.Render(times, parameters, slot,
