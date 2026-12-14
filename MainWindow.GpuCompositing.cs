@@ -527,11 +527,16 @@ public partial class MainWindow
         }
         if (!_gpuCompositeSurface.RequestStillTime(time))
             return false;
-        // A GPU still supersedes any earlier software UHD bitmap and seek.
-        ClearHighFidelityStill(releaseMemory: true);
+        // In rolling mode retain the last software image underneath the
+        // native surface until its generation-matched texture is presented.
+        // A queued GPU request alone is not proof that a frame is visible.
+        if (_nativeCachePlayback is null)
+        {
+            ClearHighFidelityStill(releaseMemory: true);
+            if (_viewerImage is not null) _viewerImage.IsVisible = false;
+        }
         _seekCancellation?.Cancel();
         _seekBurstActive = false;
-        if (_viewerImage is not null) _viewerImage.IsVisible = false;
         _viewerDisplayedFrameValid = false;
         SetViewerPreviewFeedback("GPU-first still • native D3D11VA/HLSL");
         UpdateViewerToolButtons();
