@@ -54,6 +54,12 @@ public partial class MainWindow
 
     private async void RenderClipIntermediate_Click(object? sender, RoutedEventArgs e)
     {
+        try { await RenderClipIntermediateAsync(); }
+        catch (Exception ex) { if (!_closing) await ShowMessageAsync("Clip intermediate failed", ex.Message); }
+    }
+
+    private async Task RenderClipIntermediateAsync()
+    {
         if (_clipIntermediateCancel is { } running) { running.Cancel(); return; }
         if (_closing || RendererTransitionBusy) return;
         var origin = _project;
