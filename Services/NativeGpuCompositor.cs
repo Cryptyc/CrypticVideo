@@ -120,14 +120,14 @@ internal sealed class NativeGpuCompositor : IDisposable
     // with its evaluated uniforms, never the mutable current UI plan.
     internal bool SupportsRollingRebinding => _api.SupportsRollingRebinding;
 
-    internal void ApplySourcePaths(IReadOnlyList<string> paths, bool rolling = false)
+    internal void ApplySourcePaths(IReadOnlyList<string> paths, bool rolling = false, NativeGpuCompositor? prepared = null)
     {
         if (_handle == IntPtr.Zero)
             throw new ObjectDisposedException(nameof(NativeGpuCompositor));
         if (rolling)
         {
             if (_sourcePaths.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase)) return;
-            if (!_api.RebindSources(_handle, paths))
+            if (!_api.RebindSources(_handle, paths, prepared?._handle ?? IntPtr.Zero))
                 throw new InvalidOperationException("Native rolling source rebind failed: " + _api.Error(_handle));
             _sourcePaths = paths.ToArray();
             return;
@@ -499,8 +499,11 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly RebindSourcesDelegate? _rebindSources;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int RebindSourcesDelegate(IntPtr handle, IntPtr paths, int count);
-        internal bool SupportsRollingRebinding => _rebindSources is not null;
-        internal bool RebindSources(IntPtr handle, IReadOnlyList<string> paths)
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int RebindPreparedDelegate(IntPtr handle, IntPtr paths, int count, IntPtr prepared);
+        private readonly RebindPreparedDelegate? _rebindPrepared;
+        internal bool SupportsRollingRebinding => _rebindSources is not null && _rebindPrepared is not null;
+        internal bool RebindSources(IntPtr handle, IReadOnlyList<string> paths, IntPtr prepared)
         {
             if (_rebindSources is null || paths.Count is < 1 or > GpuCompositePlan.MaximumStages)
                 return false;
@@ -511,7 +514,9 @@ internal sealed class NativeGpuCompositor : IDisposable
                 foreach (var path in paths) strings.Add(Marshal.StringToHGlobalUni(path));
                 array = Marshal.AllocHGlobal(IntPtr.Size * strings.Count);
                 Marshal.Copy(strings.ToArray(), 0, array, strings.Count);
-                return _rebindSources(handle, array, strings.Count) == 0;
+                return (prepared != IntPtr.Zero && _rebindPrepared is not null
+                    ? _rebindPrepared(handle, array, strings.Count, prepared)
+                    : _rebindSources(handle, array, strings.Count)) == 0;
             }
             finally
             {
@@ -655,6 +660,8 @@ internal sealed class NativeGpuCompositor : IDisposable
             }
             if (NativeLibrary.TryGetExport(dll, "cv_composite_rebind_sources", out var rebindSources))
                 _rebindSources = Marshal.GetDelegateForFunctionPointer<RebindSourcesDelegate>(rebindSources);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_rebind_prepared", out var rebindPrepared))
+                _rebindPrepared = Marshal.GetDelegateForFunctionPointer<RebindPreparedDelegate>(rebindPrepared);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_replace_still", out var replaceStill))
                 _replaceStill = Marshal.GetDelegateForFunctionPointer<ReplaceStillDelegate>(replaceStill);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_prefix_cache_stats", out var graphStats))
