@@ -10,6 +10,24 @@ if (NativeExportWorker.IsMode(args))
     return;
 }
 
+CrypticVideo.Tests.NativePrerenderSmoke.ContractChecks();
+if (args.Length > 0 && args[0] == "--native-prerender-smoke")
+{
+    try
+    {
+        if (args.Length != 2)
+            throw new ArgumentException("Usage: --native-prerender-smoke <1080p30-SDR.mp4>");
+        await CrypticVideo.Tests.NativePrerenderSmoke.RunAsync(args[1]);
+        Console.WriteLine("PASS required native GPU pre-render hardware acceptance");
+    }
+    catch (Exception ex)
+    {
+        Console.Error.WriteLine("FAIL native GPU pre-render: " + ex);
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
 // Opt-in real-media fidelity matrix; dispatch before the ordinary checks.
 if (args.Length > 0 && args[0] == "--fidelity-v2")
 {
