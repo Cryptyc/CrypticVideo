@@ -10,14 +10,30 @@ public partial class MainWindow
 
     private async void PlayNativeCache_Click(object? sender, RoutedEventArgs e)
     {
+        try { await ToggleNativeCacheAsync(); }
+        catch (Exception ex) { if (!_closing) SetStatus("GPU cache playback unavailable: " + ex.Message); }
+    }
+
+    private async Task ToggleNativeCacheAsync()
+    {
         if (_nativeCachePlaybackCancel is { } running) { running.Cancel(); return; }
         if (_closing || RendererTransitionBusy || _gpuCompositeSurface is null) return;
         if (_nativeCachePlayback is not null)
         {
-            StopViewerTransportForGpuHandover();
-            await StopGpuCompositingAsync();
-            RestoreViewerAfterGpuHandover();
-            SetStatus("GPU cached playback disabled; live software preview restored.");
+            _gpuCompositeChanging = true;
+            UpdateRendererTransitionButtons();
+            try
+            {
+                StopViewerTransportForGpuHandover();
+                await StopGpuCompositingAsync();
+                RestoreViewerAfterGpuHandover();
+                SetStatus("GPU cached playback disabled; live software preview restored.");
+            }
+            finally
+            {
+                _gpuCompositeChanging = false;
+                UpdateRendererTransitionButtons();
+            }
             return;
         }
         if (!NativeGpuPrerender.PlaybackEnabled || _viewerBypassEffects || IsCurrentFidelityRejected())
