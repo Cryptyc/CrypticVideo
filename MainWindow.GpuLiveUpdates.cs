@@ -20,7 +20,7 @@ public partial class MainWindow
     /// <summary>Cheap preconditions for a live plan swap; no snapshot.</summary>
     private bool GpuLiveEditPossible() =>
         !_closing && !_gpuCompositeChanging && !IsCurrentFidelityRejected() &&
-        _gpuCompositeSurface?.IsReady == true &&
+        _gpuCompositeSurface?.IsReady == true && _nativeCachePlayback is null &&
         _gpuCompositePlan is { PreparedByFfmpeg: false } &&
         _gpuLiveSnapshot is not null &&
         ReferenceEquals(_gpuCompositeProject, _project) &&
