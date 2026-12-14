@@ -68,6 +68,16 @@ internal sealed class NativeGpuCompositor : IDisposable
     internal MaskCacheStats? ReadMaskCacheStats() =>
         _handle==IntPtr.Zero?null:_api.MaskStats(_handle);
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal readonly struct IncrementalCacheStats
+    {
+        public readonly ulong FramesWithReuse, StagesReused, CheckpointsWritten, ResidentBytes, Evictions;
+        public readonly ulong EffectHits, EffectWrites, EffectResidentBytes, EffectEvictions;
+    }
+
+    internal IncrementalCacheStats? ReadIncrementalCacheStats() =>
+        _handle == IntPtr.Zero ? null : _api.IncrementalStats(_handle);
+
     // Called by the same single worker as Render, before returning to UI.
     internal FrameMetrics ReadMetrics() =>
         _handle == IntPtr.Zero ? FrameMetrics.Unavailable :
@@ -175,6 +185,18 @@ internal sealed class NativeGpuCompositor : IDisposable
             RendererProfiler.Observe("GPU mask geometry upload bytes (session)",masks.GeometryBytes);
             RendererProfiler.Observe("GPU mask header upload bytes (session)",masks.HeaderBytes);
             RendererProfiler.Observe("GPU mask resident bytes",masks.RasterBytes);
+        }
+        if (RendererProfiler.Enabled && ReadIncrementalCacheStats() is { } graph)
+        {
+            RendererProfiler.Observe("GPU graph frames with prefix reuse (session)", graph.FramesWithReuse);
+            RendererProfiler.Observe("GPU graph stages reused (session)", graph.StagesReused);
+            RendererProfiler.Observe("GPU graph checkpoints written (session)", graph.CheckpointsWritten);
+            RendererProfiler.Observe("GPU graph resident prefix bytes", graph.ResidentBytes);
+            RendererProfiler.Observe("GPU graph prefix evictions (session)", graph.Evictions);
+            RendererProfiler.Observe("GPU graph independent effect hits (session)", graph.EffectHits);
+            RendererProfiler.Observe("GPU graph independent effect writes (session)", graph.EffectWrites);
+            RendererProfiler.Observe("GPU graph resident effect bytes", graph.EffectResidentBytes);
+            RendererProfiler.Observe("GPU graph effect evictions (session)", graph.EffectEvictions);
         }
         return FrameStatus.Presented;
     }
@@ -381,6 +403,11 @@ internal sealed class NativeGpuCompositor : IDisposable
         private delegate int MaskStatsDelegate(IntPtr handle,out MaskCacheStats stats);
         internal MaskCacheStats? MaskStats(IntPtr handle) =>
             _maskStats is not null && _maskStats(handle,out var stats)==0?stats:null;
+        private readonly IncrementalStatsDelegate? _incrementalStats;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int IncrementalStatsDelegate(IntPtr handle, out IncrementalCacheStats stats);
+        internal IncrementalCacheStats? IncrementalStats(IntPtr handle) =>
+            _incrementalStats is not null && _incrementalStats(handle, out var stats) == 0 ? stats : null;
         private readonly InputWaitDelegate? _inputWait;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate double InputWaitDelegate(IntPtr handle);
@@ -485,6 +512,8 @@ internal sealed class NativeGpuCompositor : IDisposable
                 _metrics = Marshal.GetDelegateForFunctionPointer<MetricsDelegate>(metrics);
             if(NativeLibrary.TryGetExport(dll,"cv_composite_mask_cache_stats",out var maskStats))
                 _maskStats=Marshal.GetDelegateForFunctionPointer<MaskStatsDelegate>(maskStats);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_prefix_cache_stats", out var graphStats))
+                _incrementalStats = Marshal.GetDelegateForFunctionPointer<IncrementalStatsDelegate>(graphStats);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_input_wait_ms", out var inputWait))
                 _inputWait = Marshal.GetDelegateForFunctionPointer<InputWaitDelegate>(inputWait);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_trim_paused", out var paused))
