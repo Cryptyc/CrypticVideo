@@ -51,19 +51,23 @@ internal static class RollingViewerSmoke
     {
         if (!OperatingSystem.IsWindows() || !NativeGpuDecoder.IsInstalled)
             throw new NotSupportedException("Rebuilt Windows native GPU runtime required.");
-        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(3));
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(8));
         var token = timeout.Token;
         var root = Path.Combine(Path.GetTempPath(), "cv-rolling-ui-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
-        TaskCompletionSource? stalledPresentation = null;
+        TaskCompletionSource? stalledPresentation = null, stalledRender = null, resizeGate = null;
+        NativeCachePlayback? ownership = null;
+        bool expectedFailedRetirement = false;
+        using var cache = new BackgroundPreviewCache(true, 256, Path.Combine(root, "real-cache"));
+        var oldOpt = Environment.GetEnvironmentVariable(NativeGpuPrerender.OptInVariable);
+        var oldPlayback = Environment.GetEnvironmentVariable(NativeGpuPrerender.PlaybackOptInVariable);
         using var player = new FfmpegTimelinePreviewPlayer();
         try
         {
             var source = Path.GetFullPath(fixture);
-            var copy = Path.Combine(root, "next" + Path.GetExtension(source));
-            File.Copy(source, copy);
+            Environment.SetEnvironmentVariable(NativeGpuPrerender.OptInVariable, "1");
+            Environment.SetEnvironmentVariable(NativeGpuPrerender.PlaybackOptInVariable, "1");
             var first = await FfmpegMediaService.ProbeAsync(source, token);
-            var second = await FfmpegMediaService.ProbeAsync(copy, token);
             if (first.DurationSeconds < 2 || first.Width != 1920 || first.Height != 1080 ||
                 Math.Abs(first.FramesPerSecond - 30) > .001)
                 throw new ArgumentException("Provide at least two seconds of tagged 1080p30 SDR video.");
@@ -74,17 +78,32 @@ internal static class RollingViewerSmoke
                     "", Array.Empty<ClipKeyframe>(), VideoTransitionKind.None, 0, 0,
                     AudioTransitionKind.None, 0, 0, ColourInfo: asset.ColourInfo, ClipId: id);
             var a = Clip(source, first, 0, 1, "live");
-            var b = Clip(copy, second, 1, 1, "cached");
+            var b = Clip(source, first, 1, 1, "cached");
             var c = Clip(source, first, 2.5, 1, "after-software");
             var sequence = new RenderSequence(new[] { a, b, c }, 3.5, settings);
-            var live = GpuCompositePlan.Build(sequence with { Clips = new[] { a } }, new[] { first });
-            var cached = GpuCompositePlan.Build(sequence with { Clips = new[] { b } },
-                new[] { second }, exactFramePlayback: true);
-            var after = GpuCompositePlan.Build(sequence with { Clips = new[] { c } }, new[] { first });
-            GpuCompositePlan? At(double t) => t < 1 ? live : t < 2 ? cached : t < 2.5 ? null : after;
+            // Render and validate an actual H264 manual tile through the
+            // production cache planner, encoder, manifest and read leases.
+            cache.SetManualRange(ManualPrerenderRange.Create(1, 2,
+                sequence.DurationSeconds, rate, 0, 960));
+            await Task.Run(() => cache.Schedule(sequence, 0, token), token);
+            await UntilAsync(() =>
+            {
+                if (cache.ManualStatus.Failed > 0)
+                    throw new InvalidOperationException("Real native cache generation failed: " + cache.ManualFailure);
+                return cache.ManualStatus.Ready == 1;
+            }, "Native cache did not finish.", token, seconds: 180);
+            ownership = await Task.Run(() =>
+                NativeCachePlayback.PrepareAsync(cache, sequence, token, new[] { first }), token);
+            var rolling = ownership;
+            var live = rolling.PlanAt(0) ?? throw new InvalidOperationException("Missing live plan.");
+            var cached = rolling.PlanAt(1) ?? throw new InvalidOperationException("Missing cache plan.");
+            if (!rolling.Spans.Any(span => span.Cached) || !cached.ExactFramePlayback ||
+                !rolling.UsesSoftwareFallback || rolling.PlanAt(2.2) is not null)
+                throw new InvalidOperationException("Real cache schedule lacks cached/live/software spans.");
+            GpuCompositePlan? At(double t) => rolling.PlanAt(t);
             surface.RollingPlan = At;
-            surface.UpcomingRollingPlan = t => t < 1 ? (cached, 1d) : t < 2.5 ? (after, 2.5) : null;
-            surface.RollingSoftwareFallback = true;
+            surface.UpcomingRollingPlan = rolling.UpcomingBoundary;
+            surface.RollingSoftwareFallback = rolling.UsesSoftwareFallback;
             surface.ConfigureQuality(PreviewResolutionMode.Performance, settings, paused: true);
             string? failure = null;
             int submitted = 0;
@@ -168,10 +187,48 @@ internal static class RollingViewerSmoke
             surface.PresentationFenceForTest = null;
             await StartAsync();
 
+            // A single paused render admitted successfully and then stalled
+            // must fail even without another seek, retry or playback tick.
+            stalledRender = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var renderEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            surface.BeforeNativeRenderForTest = () =>
+            { renderEntered.TrySetResult(); return stalledRender.Task; };
+            surface.RequestStillTime(1.1);
+            await renderEntered.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            await UntilAsync(() => failure is not null && !surface.IsReady,
+                "Independent paused render watchdog did not fail over.", token);
+            if (surface.ResourceRetirement.IsCompleted)
+                throw new InvalidOperationException("Paused render retired before its native owner released.");
+            stalledRender.TrySetResult();
+            await surface.ResourceRetirement.WaitAsync(TimeSpan.FromSeconds(15), token);
+            surface.BeforeNativeRenderForTest = null;
+            await StartAsync();
+
+            // Suspend resize after retirement and shut down the viewer
+            // while its continuation still owns the obsolete plan.
+            var resizeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            resizeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            surface.BeforeResizeRestartForTest = () =>
+            { resizeEntered.TrySetResult(); return resizeGate.Task; };
+            surface.ConfigureQuality(PreviewResolutionMode.Performance, settings, paused: true);
+            if (!surface.NeedsResize)
+                surface.ConfigureQuality(PreviewResolutionMode.Balanced, settings, paused: true);
+            if (!surface.NeedsResize)
+                throw new InvalidOperationException("Superseded resize test did not select a different tier.");
+            var resizing = surface.ApplyQualityNowAsync();
+            await resizeEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+            await surface.StopAsync();
+            resizeGate.TrySetResult();
+            if (await resizing.WaitAsync(TimeSpan.FromSeconds(10), token) || surface.IsReady)
+                throw new InvalidOperationException("Shutdown allowed superseded resize to reopen GPU.");
+            surface.BeforeResizeRestartForTest = null;
+            await StartAsync();
+
             // Actual audio-master FFmpeg playback, including the software
             // gap, uses one playback generation and the real Avalonia surface.
             surface.ConfigureQuality(PreviewResolutionMode.Performance, settings, paused: false);
-            await surface.ApplyQualityNowAsync();
+            if (!await surface.ApplyQualityNowAsync())
+                throw new InvalidOperationException("Audio-master viewer quality startup failed.");
             var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             int generation = -1, softwareFrames = 0, nativeBeforeGap = 0, nativeAfterGap = 0;
             double lastSoftware = -1;
@@ -197,18 +254,53 @@ internal static class RollingViewerSmoke
                 nativeBeforeGap == 0 || nativeAfterGap == 0 || player.PresentationTicks == 0 ||
                 failure is not null)
                 throw new InvalidOperationException("Rolling viewer did not present both native and software spans on one audio clock.");
+
+            // Last test intentionally faults actual retirement before native
+            // close. Its real cache owner must remain pinned until exit.
+            player.Stop();
+            await player.DrainPlaybackAsync();
+            surface.BeforeRetirementForTest = () => Task.FromException(new IOException("Injected native close failure"));
+            await surface.StopAsync();
+            if (!surface.ResourceRetirement.IsFaulted)
+                throw new InvalidOperationException("Injected retirement failure was not observed.");
+            if (await GpuRetirementOwnership.ReleaseAfterAsync(surface.ResourceRetirement, rolling))
+                throw new InvalidOperationException("Failed retirement incorrectly released native cache.");
+            expectedFailedRetirement = true;
+            ownership = null;
+            var tilePath = cached.SourcePaths.Single();
+            bool locked = false;
+            try { using var exclusive = new FileStream(tilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) { locked = true; }
+            if (!locked || await surface.StartAsync(live))
+                throw new InvalidOperationException("Failed retirement lost cache ownership or reopened native GPU.");
         }
         finally
         {
             stalledPresentation?.TrySetResult();
+            stalledRender?.TrySetResult();
+            resizeGate?.TrySetResult();
             surface.BeforeLookaheadOpenForTest = null;
             surface.PresentationFenceForTest = null;
+            surface.BeforeNativeRenderForTest = null;
+            surface.BeforeResizeRestartForTest = null;
+            surface.BeforeRetirementForTest = null;
             player.Stop();
             await player.DrainPlaybackAsync();
-            await surface.StopAsync();
-            // Never delete a fixture still owned by a quarantined native session.
-            if (surface.ResourceRetirement.IsCompleted)
+            if (!expectedFailedRetirement) await surface.StopAsync();
+            var retirement = surface.ResourceRetirement;
+            if (ownership is not null)
+            {
+                if (retirement.IsCompletedSuccessfully) ownership.Dispose();
+                else _ = GpuRetirementOwnership.ReleaseAfterAsync(retirement, ownership);
+            }
+            Environment.SetEnvironmentVariable(NativeGpuPrerender.OptInVariable, oldOpt);
+            Environment.SetEnvironmentVariable(NativeGpuPrerender.PlaybackOptInVariable, oldPlayback);
+            // Never delete media held by pending or failed retirement.
+            if (retirement.IsCompletedSuccessfully)
+            {
+                await cache.ClearAsync();
                 Directory.Delete(root, recursive: true);
+            }
         }
     }
 }
