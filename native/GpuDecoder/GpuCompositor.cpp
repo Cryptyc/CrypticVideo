@@ -1741,9 +1741,9 @@ class Compositor {
     }
 
     void AllocatePrefixes(std::array<bool,kMaxStages>& wanted,
-        const LayerConstants* layers,const double* times,bool scopeRequested) {
+        const LayerConstants* layers,const double* times,bool scopeRequested,int reuse) {
         const uint64_t bytes=uint64_t(_width)*_height*8;
-        for(int i=0;i<Count();++i)if(wanted[i] && !_prefix[i].raster.texture) {
+        for(int i=reuse+1;i<Count();++i)if(wanted[i] && !_prefix[i].raster.texture) {
             try {
                 CheckNewScratchBytes(bytes+PrefixReserve(layers,times,scopeRequested));
                 if(!_metrics.budgetBytes) {wanted[i]=false;continue;}
@@ -1859,7 +1859,8 @@ class Compositor {
         entry.count=0;
     }
 
-    void EvictIdleTextures(const std::array<bool,kMaxStages>& active,int count) {
+    void EvictIdleTextures(const std::array<bool,kMaxStages>& active,int count,
+        const std::array<bool,2>& scratchUsed) {
         const bool pressure=MemoryPressured();
         if(pressure || count<2)DropPrefixes();
         if(pressure)DropScrubCache();
@@ -1881,7 +1882,7 @@ class Compositor {
         // Gap frames need no scratch; one active stage needs only the
         // black background target. The last stage draws directly to dest.
         for(size_t i=0;i<_pingpong.size();++i) {
-            if(count>static_cast<int>(i)) _scratchIdle[i]=0;
+            if(scratchUsed[i]) _scratchIdle[i]=0;
             else {
                 _scratchIdle[i]=std::min(_scratchIdle[i]+1,120u);
                 if(pressure || _scratchIdle[i]>=120) DropScratch(i);
@@ -2843,6 +2844,7 @@ public:
             _inputWaitMs=0;
             std::array<bool,kMaxStages> active{}, wanted{}, written{};
             std::array<bool,kMaxStages> effectWanted{},effectHits{},effectWritten{};
+            std::array<bool,2> scratchUsed{};
             for(int i=0;i<Count();++i) {
                 if(!std::isfinite(times[i]))
                     throw std::runtime_error("Nonfinite source PTS");
@@ -3006,14 +3008,20 @@ public:
                 else if(_hdrProfile)
                     throw std::runtime_error("HDR requires FP16 scratch targets.");
             }
+            // Worst-case live scratch set for the remaining suffix, even
+            // if every optional checkpoint allocation fails. A cached
+            // prefix replaces the initial clear; one final draw needs no
+            // ping-pong texture at all. Allocate before shader submission.
+            const int scratchNeeded=fullHit?0:
+                std::clamp(count-reusedCount-(reuse>=0?1:0),0,2);
             try {
-                if(!fullHit)for(int i=0;i<std::min(count,2);++i)
+                for(int i=0;i<scratchNeeded;++i)
                     if(!_pingpong[i].texture) InitTarget(_pingpong[i],false,_scratchFormat);
             } catch(...) {
                 if(!initialPrecision || _hdrProfile || _scratchFormat==DXGI_FORMAT_B8G8R8A8_UNORM) throw;
                 for(size_t k=0;k<_pingpong.size();++k) DropScratch(k);
                 _scratchFormat=DXGI_FORMAT_B8G8R8A8_UNORM;
-                for(int k=0;k<std::min(count,2);++k)
+                for(int k=0;k<scratchNeeded;++k)
                     InitTarget(_pingpong[k],false,_scratchFormat);
             }
             // Gaps do not lock in a precision before allocation has been tested.
@@ -3022,7 +3030,7 @@ public:
             ScrubCheckpoint* pendingFinal=nullptr;
             bool prefixCopied=false;
             if(!fullHit) {
-                AllocatePrefixes(wanted,layers,times,scopeRequested);
+                AllocatePrefixes(wanted,layers,times,scopeRequested,reuse);
                 AllocateEffectCache(times,layers,scopeRequested,reuse,effectWanted);
                 if(eligibleEnd>=0 && count) {
                     // Store the full verified frame first. A remaining
@@ -3060,7 +3068,10 @@ public:
                 RenderTexture* below=&_pingpong[0];
                 if(scrubHit)below=&scrubHit->raster;
                 else if(reuse>=0)below=&_prefix[reuse].raster;
-                else _context->ClearRenderTargetView(below->target.Get(),clear);
+                else {
+                    _context->ClearRenderTargetView(below->target.Get(),clear);
+                    scratchUsed[0]=true;
+                }
                 if(pendingPrefix && pendingPrefix->end==reuse) {
                     _context->CopyResource(pendingPrefix->raster.texture.Get(),below->texture.Get());
                     prefixCopied=true;
@@ -3083,6 +3094,7 @@ public:
                             (below==&_pingpong[0]?&_pingpong[1]:&_pingpong[0]);
                         effectWritten[i]=Draw(*_sources[i],intermediate,*below,*target,effect,effectHits[i]);
                         if(target==&_prefix[i].raster)written[i]=true;
+                        else scratchUsed[target==&_pingpong[0]?0:1]=true;
                         if(pendingPrefix && pendingPrefix->end==i) {
                             _context->CopyResource(pendingPrefix->raster.texture.Get(),target->texture.Get());
                             prefixCopied=true;
@@ -3115,7 +3127,7 @@ public:
             if(!_poolHealthy)
                 throw std::runtime_error("D3D11VA source mutex release failed.");
             SampleMemory();
-            EvictIdleTextures(active,count);
+            EvictIdleTextures(active,count,scratchUsed);
             Check(dest.mutex->ReleaseSync(1),
                 "Cannot release composed output to Avalonia");
             outputOwned=false;
