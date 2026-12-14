@@ -521,7 +521,8 @@ internal sealed class GpuCompositePlan
                     fx.EffectPreset == ClipEffectPreset.Sharpen ? 1 : 0,
                     l.Grayscale ? 1 : 0,
                     fx.EffectPreset == ClipEffectPreset.Sepia ? 1 : 0),
-                Additional = new Vector4(0, 0, 0, l.ExactClock ? 1 : 0),
+                // 1 = temporal exact clock, 2 = exact cached source PTS without history.
+                Additional = new Vector4(0, 0, 0, l.ExactClock ? 1 : ExactFramePlayback ? 2 : 0),
                 Operation = new Vector4(l.IsAdjustment ? 1 : 0, 0, 0, 0)
             };
             if (mask is { Shape: ClipMaskShape.Polygon, RingCount:1 } && (l.MaskPlans?[0].Sum() ?? mask.OutlineVertexCount) <= 16)
