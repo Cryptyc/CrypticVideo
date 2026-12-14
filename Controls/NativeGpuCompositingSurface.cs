@@ -41,6 +41,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     private Task _warmTask = Task.CompletedTask;
     private CancellationTokenSource? _warmCancellation;
     private long _warmRetryAt;
+    private NativeGpuCompositor? _preparedLookahead;
 
     internal void HideRollingFallback()
     {
@@ -56,10 +57,20 @@ internal sealed class NativeGpuCompositingSurface : Control
 
     private void PrepareUpcoming(double time, GpuCompositePlan? current)
     {
-        if (GpuMemoryPressured || !_warmTask.IsCompleted ||
-            Stopwatch.GetTimestamp() < _warmRetryAt ||
-            UpcomingRollingPlan?.Invoke(time) is not { } next ||
-            ReferenceEquals(next, _warmedPlan)) return;
+        if (!_warmTask.IsCompleted) return;
+        var next = UpcomingRollingPlan?.Invoke(time);
+        if (_preparedLookahead is not null)
+        {
+            if (!GpuMemoryPressured && (ReferenceEquals(current, _warmedPlan) ||
+                ReferenceEquals(next, _warmedPlan))) return;
+            var stale = _preparedLookahead;
+            _preparedLookahead = null;
+            _warmedPlan = null;
+            _warmTask = Task.Run(stale.DisposeUnpooled);
+            return;
+        }
+        if (GpuMemoryPressured || Stopwatch.GetTimestamp() < _warmRetryAt ||
+            next is null || ReferenceEquals(next, _warmedPlan)) return;
         // Preserve multiplicity: two stages using the same path require two
         // independent decoder leases. Warm every video stage not already bound.
         var existing = (current?.SourcePaths ?? Array.Empty<string>()).ToList();
@@ -82,32 +93,41 @@ internal sealed class NativeGpuCompositingSurface : Control
     private async Task PrepareUpcomingAsync(GpuCompositePlan next, string[] paths,
         PixelSize size, int generation, CancellationToken token)
     {
+        using var admission = GpuWorkloadAdmission.Shared.TryBeginPreviewPreparation();
+        if (admission is null)
+        {
+            _warmRetryAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 4;
+            return;
+        }
+        using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token, admission.Token);
+        NativeGpuCompositor? warm = null;
         try
         {
-            // Use a separate device; never call the active immediate context
-            // concurrently. A cancelled preparation must not return decoders
-            // to the pool, particularly after a device removal.
-            await Task.Run(() =>
+            // Keep the completed private decoder session reserved until the
+            // active compositor transfers its matching decoder leases.
+            warm = await Task.Run(() =>
             {
-                token.ThrowIfCancellationRequested();
-                using var leases = new IntermediateDependencies(paths, token);
-                var warm = NativeGpuCompositor.OpenPaths(paths, size.Width, size.Height);
-                try { token.ThrowIfCancellationRequested(); }
-                finally
-                {
-                    if (token.IsCancellationRequested) warm.DisposeUnpooled();
-                    else warm.Dispose();
-                }
-            }, token);
-            if (generation == _generation && !token.IsCancellationRequested)
+                attempt.Token.ThrowIfCancellationRequested();
+                using var leases = new IntermediateDependencies(paths, attempt.Token);
+                return NativeGpuCompositor.OpenPaths(paths, size.Width, size.Height);
+            }, attempt.Token);
+            if (generation == _generation && !attempt.IsCancellationRequested)
+            {
+                _preparedLookahead = warm;
                 _warmedPlan = next;
+                warm = null;
+            }
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (attempt.IsCancellationRequested) { }
         catch (Exception ex)
         {
             if (generation == _generation)
                 _warmRetryAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 2;
             DiagnosticsLog.LogIgnored("Rolling decoder lookahead", ex);
+        }
+        finally
+        {
+            if (warm is not null) await Task.Run(warm.DisposeUnpooled);
         }
     }
     private Task _worker = Task.CompletedTask;
@@ -648,9 +668,16 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _lastSubmittedPlanEpoch = _planEpoch;
                 _lastSubmittedMonitorEpoch = _monitorEpoch;
             }
+            NativeGpuCompositor? prepared = null;
+            if (rolling is not null && ReferenceEquals(plan, _warmedPlan))
+            {
+                prepared = _preparedLookahead;
+                _preparedLookahead = null;
+                _warmedPlan = null;
+            }
             _worker = RenderAndPresentAsync(compositor, _generation,
                 _planEpoch, timelineTime, slot, times, parameters, plan.SourcePaths,
-                _stillRequestEpoch, audioDeadline, frame, rolling is not null);
+                _stillRequestEpoch, audioDeadline, frame, rolling is not null, prepared);
             return true;
         }
         // All output slots are busy. Drop this native frame, not the
@@ -726,7 +753,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     private async Task RenderAndPresentAsync(NativeGpuCompositor renderer,
         int generation, long planEpoch, double timelineTime, int slot,
         double[] times, GpuLayerConstants[] parameters, IReadOnlyList<string> sourcePaths,
-        long stillEpoch, bool audioDeadline, int scheduledFrame, bool rolling)
+        long stillEpoch, bool audioDeadline, int scheduledFrame, bool rolling, NativeGpuCompositor? prepared)
     {
         try
         {
@@ -754,7 +781,12 @@ internal sealed class NativeGpuCompositingSurface : Control
             {
                 var previousSample=pollPrevious?renderer.ReadScopes():null;
                 renderer.SetScrubCache(!audioDeadline);
-                renderer.ApplySourcePaths(sourcePaths, rolling);
+                try { renderer.ApplySourcePaths(sourcePaths, rolling, prepared); }
+                finally
+                {
+                    prepared?.DisposeUnpooled();
+                    prepared = null;
+                }
                 renderer.RequestScopes(requestScopes);
                 var status = renderer.Render(times, parameters, slot,
                     out var activeLayers);
@@ -932,6 +964,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         }
         finally
         {
+            if (prepared is not null) await Task.Run(prepared.DisposeUnpooled);
             // A resize may already have installed a new compositor. The
             // old worker must not clear its successor's in-flight state.
             if (generation == _generation)
@@ -1009,6 +1042,9 @@ internal sealed class NativeGpuCompositingSurface : Control
         try { await warm; }
         catch (Exception ex) { DiagnosticsLog.LogIgnored("GPU lookahead teardown", ex); }
         finally { cancellation?.Dispose(); }
+        var reserved = _preparedLookahead;
+        _preparedLookahead = null;
+        if (reserved is not null) await Task.Run(reserved.DisposeUnpooled);
         try { await _worker; }
         catch (Exception ex)
         {
