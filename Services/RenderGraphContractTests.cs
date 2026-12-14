@@ -139,6 +139,35 @@ internal static class RenderGraphContractTests
             Array.Empty<MediaAsset>());
         Require(!GpuLivePlanCompatibility.CanSwap(duplicatePlan, contextChanged),
             "GPU timing context changed without reinitialization");
+        var directory = Path.Combine(Path.GetTempPath(), "cv-gpu-rebind-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(directory);
+        try
+        {
+            // Planning checks the existence and source type; actual PNG
+            // decode and replacement pixel parity belong to native smoke.
+            var oldPath = Path.Combine(directory, "old.png");
+            var newPath = Path.Combine(directory, "new.png");
+            File.WriteAllBytes(oldPath, new byte[] { 1 });
+            File.WriteAllBytes(newPath, new byte[] { 2 });
+            var title = Clip("title", 2, false, false) with
+                { ClipId = "title", IsStillImage = true, SourcePath = oldPath };
+            var changed = title with { SourcePath = newPath };
+            var before = GpuCompositePlan.Build(Sequence(title), Array.Empty<MediaAsset>());
+            var after = GpuCompositePlan.Build(Sequence(changed), Array.Empty<MediaAsset>());
+            Require(!GpuLivePlanCompatibility.CanSwap(before, after),
+                "older native DLL admitted a changed source binding");
+            Require(GpuLivePlanCompatibility.CanSwap(before, after, allowStillRebinding: true),
+                "stable PNG binding could not be updated");
+            var differentIdentity = GpuCompositePlan.Build(Sequence(changed with { ClipId = "different" }),
+                Array.Empty<MediaAsset>());
+            Require(!GpuLivePlanCompatibility.CanSwap(before, differentIdentity, allowStillRebinding: true),
+                "PNG rebind accepted a different clip identity");
+            var differentGeneration = GpuCompositePlan.Build(Sequence(changed with { SourceGeneration = "new" }),
+                Array.Empty<MediaAsset>());
+            Require(!GpuLivePlanCompatibility.CanSwap(before, differentGeneration, allowStillRebinding: true),
+                "PNG rebind accepted a different media generation");
+        }
+        finally { Directory.Delete(directory, recursive: true); }
         _cases++;
     }
 

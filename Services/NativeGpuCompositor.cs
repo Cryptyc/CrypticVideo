@@ -11,6 +11,7 @@ internal sealed class NativeGpuCompositor : IDisposable
 {
     private IntPtr _handle;
     private readonly Api _api;
+    private readonly string[] _sourcePaths;
     public const int MaximumSurfaces = 3;
 
     public enum FrameStatus { Presented, Busy }
@@ -68,6 +69,32 @@ internal sealed class NativeGpuCompositor : IDisposable
     internal MaskCacheStats? ReadMaskCacheStats() =>
         _handle==IntPtr.Zero?null:_api.MaskStats(_handle);
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal readonly struct IncrementalCacheStats
+    {
+        public readonly ulong FramesWithReuse, StagesReused, CheckpointsWritten, ResidentBytes, Evictions;
+        public readonly ulong EffectHits, EffectWrites, EffectResidentBytes, EffectEvictions;
+    }
+
+    internal IncrementalCacheStats? ReadIncrementalCacheStats() =>
+        _handle == IntPtr.Zero ? null : _api.IncrementalStats(_handle);
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal readonly struct ScrubCacheStats
+    {
+        public readonly ulong PrefixHits, FinalHits, Writes, Evictions, ResidentBytes;
+    }
+
+    internal ScrubCacheStats? ReadScrubCacheStats() =>
+        _handle == IntPtr.Zero ? null : _api.ScrubStats(_handle);
+
+    internal void SetScrubCache(bool enabled)
+    {
+        if (_handle == IntPtr.Zero)
+            throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        _api.SetScrubCache(_handle, enabled);
+    }
+
     // Called by the same single worker as Render, before returning to UI.
     internal FrameMetrics ReadMetrics() =>
         _handle == IntPtr.Zero ? FrameMetrics.Unavailable :
@@ -80,10 +107,31 @@ internal sealed class NativeGpuCompositor : IDisposable
     internal double? ReadInputWaitMs() =>
         _handle == IntPtr.Zero ? null : _api.InputWaitMs(_handle);
 
-    private NativeGpuCompositor(IntPtr handle, Api api)
+    private NativeGpuCompositor(IntPtr handle, Api api, IReadOnlyList<string> paths)
     {
         _handle = handle;
         _api = api;
+        _sourcePaths = paths.ToArray();
+    }
+
+    internal bool SupportsStillRebinding => _api.SupportsStillRebinding;
+
+    // The render worker applies exactly the source snapshot associated
+    // with its evaluated uniforms, never the mutable current UI plan.
+    internal void ApplySourcePaths(IReadOnlyList<string> paths)
+    {
+        if (_handle == IntPtr.Zero)
+            throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        if (paths.Count != _sourcePaths.Length)
+            throw new InvalidOperationException("GPU source topology changed.");
+        for (var i = 0; i < paths.Count; i++)
+        {
+            if (string.Equals(_sourcePaths[i], paths[i], StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!_api.ReplaceStill(_handle, i, paths[i]))
+                throw new InvalidOperationException("Native GPU still replacement failed: " + _api.Error(_handle));
+            _sourcePaths[i] = paths[i];
+        }
     }
 
     public static NativeGpuCompositor Open(GpuCompositePlan plan, int width,
@@ -135,7 +183,7 @@ internal sealed class NativeGpuCompositor : IDisposable
                 throw new InvalidOperationException(
                     "Native compositing output pool does not contain three textures.");
             }
-            return new NativeGpuCompositor(handle, api);
+            return new NativeGpuCompositor(handle, api, paths);
         }
         finally
         {
@@ -175,6 +223,26 @@ internal sealed class NativeGpuCompositor : IDisposable
             RendererProfiler.Observe("GPU mask geometry upload bytes (session)",masks.GeometryBytes);
             RendererProfiler.Observe("GPU mask header upload bytes (session)",masks.HeaderBytes);
             RendererProfiler.Observe("GPU mask resident bytes",masks.RasterBytes);
+        }
+        if (RendererProfiler.Enabled && ReadIncrementalCacheStats() is { } graph)
+        {
+            RendererProfiler.Observe("GPU graph frames with prefix reuse (session)", graph.FramesWithReuse);
+            RendererProfiler.Observe("GPU graph stages reused (session)", graph.StagesReused);
+            RendererProfiler.Observe("GPU graph checkpoints written (session)", graph.CheckpointsWritten);
+            RendererProfiler.Observe("GPU graph resident prefix bytes", graph.ResidentBytes);
+            RendererProfiler.Observe("GPU graph prefix evictions (session)", graph.Evictions);
+            RendererProfiler.Observe("GPU graph independent effect hits (session)", graph.EffectHits);
+            RendererProfiler.Observe("GPU graph independent effect writes (session)", graph.EffectWrites);
+            RendererProfiler.Observe("GPU graph resident effect bytes", graph.EffectResidentBytes);
+            RendererProfiler.Observe("GPU graph effect evictions (session)", graph.EffectEvictions);
+        }
+        if (RendererProfiler.Enabled && ReadScrubCacheStats() is { } scrub)
+        {
+            RendererProfiler.Observe("GPU scrub history prefix hits (session)", scrub.PrefixHits);
+            RendererProfiler.Observe("GPU scrub history final hits (session)", scrub.FinalHits);
+            RendererProfiler.Observe("GPU scrub history writes (session)", scrub.Writes);
+            RendererProfiler.Observe("GPU scrub history evictions (session)", scrub.Evictions);
+            RendererProfiler.Observe("GPU scrub history resident bytes", scrub.ResidentBytes);
         }
         return FrameStatus.Presented;
     }
@@ -381,6 +449,28 @@ internal sealed class NativeGpuCompositor : IDisposable
         private delegate int MaskStatsDelegate(IntPtr handle,out MaskCacheStats stats);
         internal MaskCacheStats? MaskStats(IntPtr handle) =>
             _maskStats is not null && _maskStats(handle,out var stats)==0?stats:null;
+        private readonly ReplaceStillDelegate? _replaceStill;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
+        private delegate int ReplaceStillDelegate(IntPtr handle, int index,
+            [MarshalAs(UnmanagedType.LPWStr)] string path);
+        internal bool SupportsStillRebinding => _replaceStill is not null;
+        internal bool ReplaceStill(IntPtr handle, int index, string path) =>
+            _replaceStill is not null && _replaceStill(handle, index, path) == 0;
+        private readonly IncrementalStatsDelegate? _incrementalStats;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int IncrementalStatsDelegate(IntPtr handle, out IncrementalCacheStats stats);
+        internal IncrementalCacheStats? IncrementalStats(IntPtr handle) =>
+            _incrementalStats is not null && _incrementalStats(handle, out var stats) == 0 ? stats : null;
+        private readonly SetScrubCacheDelegate? _setScrubCache;
+        private readonly ScrubStatsDelegate? _scrubStats;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void SetScrubCacheDelegate(IntPtr handle, int enabled);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int ScrubStatsDelegate(IntPtr handle, out ScrubCacheStats stats);
+        internal void SetScrubCache(IntPtr handle, bool enabled) =>
+            _setScrubCache?.Invoke(handle, enabled ? 1 : 0);
+        internal ScrubCacheStats? ScrubStats(IntPtr handle) =>
+            _scrubStats is not null && _scrubStats(handle, out var stats) == 0 ? stats : null;
         private readonly InputWaitDelegate? _inputWait;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate double InputWaitDelegate(IntPtr handle);
@@ -485,6 +575,14 @@ internal sealed class NativeGpuCompositor : IDisposable
                 _metrics = Marshal.GetDelegateForFunctionPointer<MetricsDelegate>(metrics);
             if(NativeLibrary.TryGetExport(dll,"cv_composite_mask_cache_stats",out var maskStats))
                 _maskStats=Marshal.GetDelegateForFunctionPointer<MaskStatsDelegate>(maskStats);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_replace_still", out var replaceStill))
+                _replaceStill = Marshal.GetDelegateForFunctionPointer<ReplaceStillDelegate>(replaceStill);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_prefix_cache_stats", out var graphStats))
+                _incrementalStats = Marshal.GetDelegateForFunctionPointer<IncrementalStatsDelegate>(graphStats);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_set_scrub_cache", out var setScrub))
+                _setScrubCache = Marshal.GetDelegateForFunctionPointer<SetScrubCacheDelegate>(setScrub);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_scrub_cache_stats", out var scrubStats))
+                _scrubStats = Marshal.GetDelegateForFunctionPointer<ScrubStatsDelegate>(scrubStats);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_input_wait_ms", out var inputWait))
                 _inputWait = Marshal.GetDelegateForFunctionPointer<InputWaitDelegate>(inputWait);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_trim_paused", out var paused))

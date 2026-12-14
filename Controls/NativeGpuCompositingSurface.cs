@@ -140,7 +140,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     public bool TrySwapPlan(GpuCompositePlan next)
     {
         if (!_ready || _plan is null || _compositor is null ||
-            !GpuLivePlanCompatibility.CanSwap(_plan, next))
+            !GpuLivePlanCompatibility.CanSwap(_plan, next, _compositor.SupportsStillRebinding))
             return false;
         _plan = next;
         ++_planEpoch;
@@ -545,7 +545,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _lastSubmittedMonitorEpoch = _monitorEpoch;
             }
             _worker = RenderAndPresentAsync(compositor, _generation,
-                _planEpoch, timelineTime, slot, times, parameters,
+                _planEpoch, timelineTime, slot, times, parameters, plan.SourcePaths,
                 _stillRequestEpoch, audioDeadline, frame);
             return true;
         }
@@ -621,7 +621,7 @@ internal sealed class NativeGpuCompositingSurface : Control
 
     private async Task RenderAndPresentAsync(NativeGpuCompositor renderer,
         int generation, long planEpoch, double timelineTime, int slot,
-        double[] times, GpuLayerConstants[] parameters,
+        double[] times, GpuLayerConstants[] parameters, IReadOnlyList<string> sourcePaths,
         long stillEpoch, bool audioDeadline, int scheduledFrame)
     {
         try
@@ -649,6 +649,8 @@ internal sealed class NativeGpuCompositingSurface : Control
             var result = await Task.Run(() =>
             {
                 var previousSample=pollPrevious?renderer.ReadScopes():null;
+                renderer.SetScrubCache(!audioDeadline);
+                renderer.ApplySourcePaths(sourcePaths);
                 renderer.RequestScopes(requestScopes);
                 var status = renderer.Render(times, parameters, slot,
                     out var activeLayers);
