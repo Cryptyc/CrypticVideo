@@ -49,7 +49,13 @@ struct PrefixCacheStats {
     uint64_t effectHits,effectWrites,effectResidentBytes,effectEvictions;
 };
 static_assert(sizeof(PrefixCacheStats)==72,"Incremental cache telemetry ABI mismatch");
+struct ScrubCacheStats {
+    uint64_t prefixHits,finalHits,writes,evictions,residentBytes;
+};
+static_assert(sizeof(ScrubCacheStats)==40,"Scrub cache telemetry ABI mismatch");
 extern "C" {
+__declspec(dllimport) void __cdecl cv_composite_set_scrub_cache(void*,int) noexcept;
+__declspec(dllimport) int __cdecl cv_composite_scrub_cache_stats(void*,ScrubCacheStats*) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_replace_still(void*,int,const wchar_t*) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_prefix_cache_stats(void*,PrefixCacheStats*) noexcept;
 __declspec(dllimport) int __cdecl cv_composite_mask_cache_stats(void*,MaskCacheStats*) noexcept;
@@ -198,6 +204,21 @@ static bool TestIncrementalGraph(const wchar_t* png,const wchar_t* replacement) 
         lower.stagesReused!=upper.stagesReused)return false;
     if(upper.effectResidentBytes && upper.effectWrites &&
         lower.effectHits<=upper.effectHits)return false;
+    // A transform or ordinary mask edit changes composition but not the
+    // ordered stack raster. A real stack change must miss independently.
+    PrefixCacheStats transformed{},masked{},stackChanged{};
+    p[1].transform.x=.12f;
+    if(!compare(3) || cv_composite_prefix_cache_stats(h.warm,&transformed)!=0)return false;
+    if(lower.effectResidentBytes && transformed.effectHits<=lower.effectHits)return false;
+    p[1].operation.z=1;
+    p[1].maskBank[0]={1,0,0,1};
+    p[1].maskBank[4]={.5f,.5f,.5f,.5f};
+    if(!compare(3) || cv_composite_prefix_cache_stats(h.warm,&masked)!=0)return false;
+    if(transformed.effectResidentBytes && masked.effectHits<=transformed.effectHits)return false;
+    p[1].ordered[0].value.y=.6f;
+    if(!compare(3) || cv_composite_prefix_cache_stats(h.warm,&stackChanged)!=0 ||
+        stackChanged.effectHits!=masked.effectHits)return false;
+    p[1].operation.z=0;
     // Changing active membership must invalidate dependent prefixes.
     times[1]=-1;
     if(!compare(2) ||
@@ -228,6 +249,44 @@ static bool TestIncrementalGraph(const wchar_t* png,const wchar_t* replacement) 
         cv_composite_prefix_cache_stats(h.warm,&trimmed)!=0 ||
         trimmed.residentBytes!=0 || trimmed.effectResidentBytes!=0 ||
         !compare(3))return false;
+    // Scrub mode retains multiple fenced frame/prefix keys. A/B/A must
+    // match a trimmed reference; a changed upper adjustment on B should
+    // recover B's older intermediate rather than its obsolete final frame.
+    cv_composite_set_scrub_cache(h.warm,1);
+    p[0].transform.x=0;
+    times[0]=times[1]=0;
+    p[2].colour.y=.2f;
+    ScrubCacheStats a{},b{},revisit{},prefix{},rebound{},disabled{};
+    if(!compare(3) || cv_composite_scrub_cache_stats(h.warm,&a)!=0)return false;
+    p[0].transform.x=.25f;
+    times[0]=times[1]=2;
+    if(!compare(3) || cv_composite_scrub_cache_stats(h.warm,&b)!=0)return false;
+    p[0].transform.x=0;
+    times[0]=times[1]=0;
+    if(!compare(3) || cv_composite_scrub_cache_stats(h.warm,&revisit)!=0)return false;
+    if(b.writes>=4 && b.residentBytes && revisit.finalHits<=b.finalHits)return false;
+    p[0].transform.x=.25f;
+    times[0]=times[1]=2;
+    p[2].colour.y=.7f;
+    if(!compare(3) || cv_composite_scrub_cache_stats(h.warm,&prefix)!=0)return false;
+    if(b.writes>=4 && revisit.residentBytes && prefix.prefixHits<=revisit.prefixHits)return false;
+    // Replace a historical dependency, retaining the other graph. The
+    // immediately previous full key must no longer return old pixels.
+    initial=warm;
+    if(cv_composite_replace_still(h.warm,1,png)!=0 ||
+        cv_composite_replace_still(h.cold,1,png)!=0 ||
+        !compare(3) || warm==initial ||
+        cv_composite_scrub_cache_stats(h.warm,&rebound)!=0 ||
+        rebound.finalHits!=prefix.finalHits)return false;
+    if(cv_composite_trim_paused(h.warm,&evictions)!=0 ||
+        cv_composite_scrub_cache_stats(h.warm,&disabled)!=0 ||
+        disabled.residentBytes!=0 || !compare(3))return false;
+    cv_composite_set_scrub_cache(h.warm,0);
+    if(cv_composite_scrub_cache_stats(h.warm,&disabled)!=0 || disabled.residentBytes!=0)
+        return false;
+    if(b.writes<4)
+        std::puts("GPU scrub history: parity passed; four history entries were not admitted.");
+    else std::puts("GPU scrub history: final/prefix revisit, source rebind and trim parity passed.");
     if(!first.residentBytes || !first.effectResidentBytes)
         std::puts("Incremental graph: pixel parity passed; one or more optional caches not admitted by GPU budget.");
     else std::puts("Incremental graph: prefix reuse, independent stack reuse, invalidation and cold/warm parity passed.");
@@ -504,6 +563,38 @@ int wmain(int argc, wchar_t** argv) {
             uint64_t evictions=0;
             pass=pass && cv_composite_trim_paused(exact,&evictions)==0 && capture(12,cold) && warm==cold &&
                 capture(5,temporary) && capture(12,cold) && warm==cold;
+            // Temporal requests deliberately bypass the new scrub history.
+            cv_composite_set_scrub_cache(exact,1);
+            ScrubCacheStats temporalStats{};
+            pass=pass && capture(6,temporary) &&
+                cv_composite_scrub_cache_stats(exact,&temporalStats)==0 &&
+                temporalStats.residentBytes==0;
+            // Existing strict-clock video can cache nonconsecutive frames,
+            // without requiring the decoder to remain at the cached PTS.
+            p.ordered[0].value={};
+            p.advancedColour.w=0;
+            const auto exactCapture=[&](int frame,std::vector<unsigned char>& pixels) {
+                double time=frame/30.0;
+                int active=0;
+                return cv_composite_render(exact,&time,&p,0,&active)==0 && active==1 &&
+                    cv_composite_capture(exact,0,pixels.data(),static_cast<int>(pixels.size()))==0;
+            };
+            ScrubCacheStats videoBefore{},videoAfter{};
+            pass=pass && exactCapture(2,warm) && exactCapture(8,temporary) &&
+                cv_composite_scrub_cache_stats(exact,&videoBefore)==0 &&
+                exactCapture(2,cold) && warm==cold &&
+                cv_composite_scrub_cache_stats(exact,&videoAfter)==0;
+            if(videoBefore.writes>=2 && videoBefore.residentBytes)
+                pass=pass && videoAfter.finalHits>videoBefore.finalHits;
+            // A miss after a cached seek must still be decoded at its own
+            // exact source PTS, not the decoder's previous cursor.
+            pass=pass && exactCapture(5,warm) &&
+                cv_composite_trim_paused(exact,&evictions)==0 &&
+                exactCapture(5,cold) && warm==cold;
+            p.additional.w=0;
+            pass=pass && exactCapture(4,temporary) &&
+                cv_composite_scrub_cache_stats(exact,&videoAfter)==0 &&
+                videoAfter.residentBytes==0;
             cv_composite_close(exact);
             if(!pass){std::fputs("Temporal GPU cache/cold/random seek parity failed.\n",stderr);result=51;}
             else std::puts("Temporal GPU exact cache, trim and backward seek parity PASSED.");
