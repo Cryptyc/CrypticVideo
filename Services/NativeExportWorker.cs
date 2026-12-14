@@ -48,7 +48,7 @@ internal static class NativeExportWorker
         using var stream = new MemoryStream();
         using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true))
         {
-            if (transparent && !prerenderMaximumBytes.HasValue) throw new ArgumentException("Alpha requires FFV1 output.");
+            if (transparent && !prerenderMaximumBytes.HasValue) throw new ArgumentException("Alpha requires bounded lossless output.");
             if (gpuPlayback && (transparent || !prerenderMaximumBytes.HasValue)) throw new ArgumentException("GPU playback requires a bounded opaque output.");
             writer.Write(gpuPlayback ? PlaybackMagic : transparent ? AlphaMagic : prerenderMaximumBytes.HasValue ? PrerenderMagic : Magic);
             writer.Write(paths.Count);
@@ -82,7 +82,7 @@ internal static class NativeExportWorker
         long? prerenderMaximumBytes = null, bool transparent = false, bool gpuPlayback = false)
     {
         using var measure = RendererProfiler.Measure(prerenderMaximumBytes.HasValue ?
-            "Native D3D11/FFV1 pre-render wall" : "Native D3D11/NVENC export wall");
+            "Native D3D11/PNG lossless pre-render wall" : "Native D3D11/NVENC export wall");
         await using var child = await ChildProcess.StartScheduledAsync(CreateStartInfo(),
             prerenderMaximumBytes.HasValue ? "Isolated native GPU pre-render" : "Isolated native GPU export",
             token, GlobalResourceManager.Priority.Normal,
@@ -300,11 +300,10 @@ internal static class NativeExportWorker
         };
         string Number(long n) => n.ToString(System.Globalization.CultureInfo.InvariantCulture);
         foreach (var arg in new[] { "-hide_banner", "-loglevel", "error",
-            "-nostdin", "-f", "rawvideo", "-pixel_format", "bgra",
-            "-video_size", $"{width}x{height}", "-framerate",
+            "-nostdin", "-f", "image2pipe", "-framerate",
             new Models.SequenceFrameRate(numerator, denominator).Ffmpeg,
-            "-i", "pipe:0", "-an", "-c:v", "ffv1", "-level", "3",
-            "-pix_fmt", "bgra", "-threads", "2", "-frames:v", Number(count),
+            "-c:v", "png", "-i", "pipe:0", "-an", "-c:v", "copy",
+            "-frames:v", Number(count),
             "-fs", Number(maximum), "-progress", "pipe:1", "-nostats",
             "-f", "matroska", "-y", destination })
             info.ArgumentList.Add(arg);
@@ -317,6 +316,9 @@ internal static class NativeExportWorker
             var renderer = NativeGpuCompositor.OpenPaths(paths, width, height, transparent: transparent);
             try
             {
+                renderer.BeginPngEncoding();
+                var packet = new byte[NativeGpuCompositor.MaximumPngPacket(width, height)];
+                long encodedBytes = 0;
                 void Ready() { output.WriteByte(Ack); output.Flush(); }
                 Ready();
                 var times = new double[paths.Length];
@@ -334,8 +336,12 @@ internal static class NativeExportWorker
                             throw new TimeoutException("Native pre-render frame did not become ready.");
                         Thread.Sleep(10);
                     }
-                    var captured = renderer.CaptureFrame(0, width, height);
-                    pixels.Write(captured);
+                    int bytes = renderer.EncodePngPacket(0, packet);
+                    if (bytes <= 0 || bytes > packet.Length ||
+                        checked(encodedBytes + bytes) > maximum)
+                        throw new IOException("GPU lossless packet exceeds intermediate disk allowance.");
+                    encodedBytes += bytes;
+                    pixels.Write(packet, 0, bytes);
                     Ready();
                 }
                 if (input.ReadByte() != -1)
