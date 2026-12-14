@@ -550,7 +550,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     {
         await _teardown;
         if (_ready) return true;
-        if (!ResourceRetirement.IsCompleted)
+        if (!ResourceRetirement.IsCompletedSuccessfully)
         {
             Unsupported("A previous GPU session has not retired. Software preview remains active.");
             return false;
@@ -587,12 +587,16 @@ internal sealed class NativeGpuCompositingSurface : Control
         ++_planEpoch;
         IsVisible = true;
         NativeGpuCompositor? created = null;
+        TaskCompletionSource? openFinished = null;
+        bool lateOpen = false;
         try
         {
             var self = ElementComposition.GetElementVisual(this) ??
                 throw new NotSupportedException("Avalonia composition backend unavailable.");
             var engine = self.Compositor;
-            var interop = await engine.TryGetCompositionGpuInterop();
+            async Task<ICompositionGpuInterop?> GetInteropAsync() =>
+                await engine.TryGetCompositionGpuInterop();
+            var interop = await GetInteropAsync().WaitAsync(TimeSpan.FromSeconds(5));
             if (interop is null ||
                 !interop.SupportedImageHandleTypes.Contains(
                     KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureGlobalSharedHandle))
@@ -606,9 +610,8 @@ internal sealed class NativeGpuCompositingSurface : Control
                 NativeGpuCompositor.Open(plan, size.Width, size.Height));
             // Publish the in-flight owner before waiting so StopAsync can
             // protect its source leases even if startup is superseded.
-            var openFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            openFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             _startupRetirement = openFinished.Task;
-            bool lateOpen = false;
             try
             {
                 created = await opening.WaitAsync(TimeSpan.FromSeconds(5));
@@ -624,15 +627,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _ = CompleteLateOpenAsync(opening, openFinished);
                 throw;
             }
-            finally
-            {
-                if (!lateOpen) openFinished.TrySetResult();
-            }
-            if (created is null)
-            {
-                openFinished.TrySetResult();
-                return false;
-            }
+            if (created is null) return false;
             if (generation != _generation || this.GetVisualRoot() is null)
                 return false;
 
@@ -691,7 +686,14 @@ internal sealed class NativeGpuCompositingSurface : Control
         finally
         {
             // Superseded startup must not return decoders to a reset pool.
-            if (created is not null) await Task.Run(created.DisposeUnpooled);
+            try
+            {
+                if (created is not null) await Task.Run(created.DisposeUnpooled);
+            }
+            finally
+            {
+                if (!lateOpen) openFinished?.TrySetResult();
+            }
         }
     }
 
@@ -1203,8 +1205,15 @@ internal sealed class NativeGpuCompositingSurface : Control
 
     private static async Task WithdrawAsync(Task drain)
     {
-        if (!await WaitForGpuDrainAsync(drain, RecoveryLimit))
-            DiagnosticsLog.Write("GPU session quarantined pending native retirement; software preview remains available.");
+        try
+        {
+            if (!await WaitForGpuDrainAsync(drain, RecoveryLimit))
+                DiagnosticsLog.Write("GPU session quarantined pending native retirement; software preview remains available.");
+        }
+        catch (Exception ex)
+        {
+            DiagnosticsLog.LogIgnored("GPU retirement failed; native restart is disabled", ex);
+        }
     }
 
     private async Task ReleaseAsync(Task previous, bool discardDecoders,
