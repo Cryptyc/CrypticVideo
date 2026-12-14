@@ -62,10 +62,12 @@ internal sealed class GpuCompositePlan
     /// <summary>True only when the entire complex timeline was explicitly
     /// pre-rendered to SDR before GPU playback. Not live native effect parity.</summary>
     public bool PreparedByFfmpeg { get; }
+    internal bool ExactFramePlayback { get; }
     public VideoColourSpace NativeHdrProfile { get; }
 
     private GpuCompositePlan(IReadOnlyList<GpuCompositeLayer> layers,
-        RenderExecutionGraph graph, bool preparedByFfmpeg, VideoColourSpace nativeHdrProfile)
+        RenderExecutionGraph graph, bool preparedByFfmpeg, VideoColourSpace nativeHdrProfile,
+        bool exactFramePlayback)
     {
         Layers = Array.AsReadOnly(layers.ToArray());
         SourcePaths = Array.AsReadOnly(layers.Select(l =>
@@ -73,12 +75,13 @@ internal sealed class GpuCompositePlan
         Graph = graph;
         VideoOutputNode = graph.VideoOutput ?? throw new InvalidOperationException("Typed graph video output is absent.");
         PreparedByFfmpeg = preparedByFfmpeg;
+        ExactFramePlayback = exactFramePlayback;
         NativeHdrProfile = nativeHdrProfile;
     }
 
     public static GpuCompositePlan Build(RenderSequence sequence,
         IReadOnlyList<MediaAsset> media, bool preparedByFfmpeg = false,
-        GpuCompositePlan? previous = null, bool nativeHdr = false)
+        GpuCompositePlan? previous = null, bool nativeHdr = false, bool exactFramePlayback = false)
     {
         using var timing = RendererProfiler.Measure("GPU native advanced graph planning");
         if (sequence.Clips.Any(c => c.PreviewIntermediate is not null))
@@ -354,7 +357,7 @@ internal sealed class GpuCompositePlan
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
         RendererProfiler.Observe("Incremental graph reused subtrees", graph.ReusedSubtrees);
         RendererProfiler.Observe("Incremental graph dirty nodes", graph.Delta.DirtyNodes.Count);
-        return new GpuCompositePlan(list, graph, preparedByFfmpeg, nativeHdr ? working : VideoColourSpace.Rec709);
+        return new GpuCompositePlan(list, graph, preparedByFfmpeg, nativeHdr ? working : VideoColourSpace.Rec709, exactFramePlayback);
     }
 
     private static bool ExpandedSpatial(StackEffectKind kind) =>
@@ -407,7 +410,7 @@ internal sealed class GpuCompositePlan
     private (double[] Times, GpuLayerConstants[] Layers) EvaluateCore(
         double timelineTime, long? exportIndex, SequenceFrameRate? exportRate)
     {
-        if (exportIndex is null && timelineTime >= 0 && Layers.Any(l => l.ExactClock))
+        if (exportIndex is null && timelineTime >= 0 && (ExactFramePlayback || Layers.Any(l => l.ExactClock)))
         {
             var frameRate = Graph.Snapshot.FrameRate;
             exportIndex = SequenceTimecode.FrameAt(timelineTime,frameRate);
