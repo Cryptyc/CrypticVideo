@@ -96,7 +96,7 @@ internal static class NativeGpuPrerender
             return true;
         }
         catch (Exception ex) when (!requireNative && (ex is NotSupportedException or
-            InvalidOperationException or IOException or UnauthorizedAccessException or
+            InvalidOperationException or IOException or InvalidDataException or UnauthorizedAccessException or
             TimeoutException or ArgumentException or System.ComponentModel.Win32Exception))
         {
             token.ThrowIfCancellationRequested();
