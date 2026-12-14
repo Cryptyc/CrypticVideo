@@ -458,20 +458,12 @@ public partial class MainWindow
             if (cachePlayback is not null)
             {
                 var retirement = _gpuCompositeSurface?.ResourceRetirement ?? Task.CompletedTask;
-                if (retirement.IsCompleted) cachePlayback.Dispose();
-                else _ = ReleaseRetiredCacheAsync(retirement, cachePlayback);
+                if (retirement.IsCompletedSuccessfully) cachePlayback.Dispose();
+                else _ = GpuRetirementOwnership.ReleaseAfterAsync(retirement, cachePlayback);
             }
         }
         _gpuPreparedCachePath = null;
         UpdateGpuCompositeButton();
-    }
-
-    private static async Task ReleaseRetiredCacheAsync(Task retirement, NativeCachePlayback cache)
-    {
-        // A timed-out native session still owns its source and cache leases.
-        try { await retirement.ConfigureAwait(false); }
-        catch (Exception ex) { DiagnosticsLog.LogIgnored("Retired GPU cache lease", ex); }
-        finally { cache.Dispose(); }
     }
 
     /// <summary>Native GPU eligibility is tied to a specific immutable
