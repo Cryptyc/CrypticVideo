@@ -120,17 +120,19 @@ internal sealed class NativeGpuCompositor : IDisposable
     // with its evaluated uniforms, never the mutable current UI plan.
     internal bool SupportsRollingRebinding => _api.SupportsRollingRebinding;
 
-    internal void ApplySourcePaths(IReadOnlyList<string> paths, bool rolling = false, NativeGpuCompositor? prepared = null)
+    internal int ApplySourcePaths(IReadOnlyList<string> paths, bool rolling = false, NativeGpuCompositor? prepared = null)
     {
         if (_handle == IntPtr.Zero)
             throw new ObjectDisposedException(nameof(NativeGpuCompositor));
         if (rolling)
         {
-            if (_sourcePaths.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase)) return;
-            if (!_api.RebindSources(_handle, paths, prepared?._handle ?? IntPtr.Zero))
+            if (_sourcePaths.SequenceEqual(paths, StringComparer.OrdinalIgnoreCase)) return 0;
+            int transferred = _api.RebindSources(_handle, paths, prepared?._handle ?? IntPtr.Zero);
+            if (transferred < 0)
                 throw new InvalidOperationException("Native rolling source rebind failed: " + _api.Error(_handle));
             _sourcePaths = paths.ToArray();
-            return;
+            RendererProfiler.Observe("Rolling decoder reservations transferred", transferred);
+            return transferred;
         }
         if (paths.Count != _sourcePaths.Length)
             throw new InvalidOperationException("GPU source topology changed.");
@@ -142,6 +144,7 @@ internal sealed class NativeGpuCompositor : IDisposable
                 throw new InvalidOperationException("Native GPU still replacement failed: " + _api.Error(_handle));
             _sourcePaths[i] = paths[i];
         }
+        return 0;
     }
 
     public static NativeGpuCompositor Open(GpuCompositePlan plan, int width,
@@ -512,10 +515,10 @@ internal sealed class NativeGpuCompositor : IDisposable
         private delegate int RebindPreparedDelegate(IntPtr handle, IntPtr paths, int count, IntPtr prepared);
         private readonly RebindPreparedDelegate? _rebindPrepared;
         internal bool SupportsRollingRebinding => _rebindSources is not null && _rebindPrepared is not null;
-        internal bool RebindSources(IntPtr handle, IReadOnlyList<string> paths, IntPtr prepared)
+        internal int RebindSources(IntPtr handle, IReadOnlyList<string> paths, IntPtr prepared)
         {
             if (_rebindSources is null || paths.Count is < 1 or > GpuCompositePlan.MaximumStages)
-                return false;
+                return -1;
             var strings = new List<IntPtr>();
             IntPtr array = IntPtr.Zero;
             try
@@ -523,9 +526,9 @@ internal sealed class NativeGpuCompositor : IDisposable
                 foreach (var path in paths) strings.Add(Marshal.StringToHGlobalUni(path));
                 array = Marshal.AllocHGlobal(IntPtr.Size * strings.Count);
                 Marshal.Copy(strings.ToArray(), 0, array, strings.Count);
-                return (prepared != IntPtr.Zero && _rebindPrepared is not null
+                return prepared != IntPtr.Zero && _rebindPrepared is not null
                     ? _rebindPrepared(handle, array, strings.Count, prepared)
-                    : _rebindSources(handle, array, strings.Count)) == 0;
+                    : _rebindSources(handle, array, strings.Count);
             }
             finally
             {
