@@ -41,6 +41,8 @@
 #include <string>
 #include <vector>
 #include <utility>
+#include <atomic>
+#include <limits>
 using Microsoft::WRL::ComPtr;
 #include "GpuExportEncoder.h"
 #include "GpuScopes.h"
@@ -50,6 +52,7 @@ int __cdecl cv_gpu_open_compositor(const wchar_t*, int, int, void**) noexcept;
 int __cdecl cv_gpu_open_hdr_compositor(const wchar_t*,int,int,int,void**) noexcept;
 int __cdecl cv_gpu_decode(void*, double, int, double*, int*) noexcept;
 int __cdecl cv_gpu_decode_export(void*, double, int, double*, int*) noexcept;
+int __cdecl cv_gpu_decode_scrub(void*,double,int,double*,int*,int,int64_t*) noexcept;
 void* __cdecl cv_gpu_shared_handle(void*, int) noexcept;
 const wchar_t* __cdecl cv_gpu_error(void*) noexcept;
 void __cdecl cv_gpu_close(void*) noexcept;
@@ -866,6 +869,65 @@ FileIdentity Identify(const std::wstring& path) noexcept {
     return identity;
 }
 
+// Bounded process-wide async metadata probes. A callback owns its state
+// and path, never a compositor/decoder pointer. A slow filesystem cannot
+// stall a frame or teardown, nor accumulate an unbounded work queue.
+using IdentityClock=std::chrono::steady_clock;
+struct IdentityProbe {
+    std::wstring path;
+    FileIdentity expected;
+    std::mutex gate;
+    IdentityClock::time_point checked;
+    bool pending{},changed{};
+    IdentityProbe(std::wstring p,FileIdentity id):path(std::move(p)),expected(id),
+        checked(IdentityClock::now()) {}
+};
+std::atomic<unsigned> gIdentityProbes{0};
+void CALLBACK ProbeIdentity(PTP_CALLBACK_INSTANCE,void* context) noexcept {
+    std::unique_ptr<std::shared_ptr<IdentityProbe>> owner(
+        static_cast<std::shared_ptr<IdentityProbe>*>(context));
+    auto& probe=**owner;
+    const auto started=IdentityClock::now();
+    const bool same=probe.expected.Matches(Identify(probe.path));
+    {
+        std::lock_guard<std::mutex> lock(probe.gate);
+        probe.changed|=!same;
+        // Age from the start, not completion, of a potentially slow I/O.
+        probe.checked=started;
+        probe.pending=false;
+    }
+    --gIdentityProbes;
+}
+bool FreshIdentity(const std::shared_ptr<IdentityProbe>& probe) {
+    if(!probe || !probe->expected.valid)return false;
+    bool launch=false,fresh=false;
+    {
+        std::lock_guard<std::mutex> lock(probe->gate);
+        if(probe->changed)throw std::runtime_error("GPU source changed; rebuild the render plan.");
+        const auto age=IdentityClock::now()-probe->checked;
+        fresh=age<std::chrono::milliseconds(500);
+        if(age>=std::chrono::milliseconds(200) && !probe->pending) {
+            probe->pending=true;
+            launch=true;
+        }
+    }
+    if(launch) {
+        bool submitted=false;
+        if(gIdentityProbes.fetch_add(1)<16) {
+            auto* context=new(std::nothrow) std::shared_ptr<IdentityProbe>(probe);
+            if(context && TrySubmitThreadpoolCallback(ProbeIdentity,context,nullptr))
+                submitted=true;
+            else delete context;
+        }
+        if(!submitted) {
+            --gIdentityProbes;
+            std::lock_guard<std::mutex> lock(probe->gate);
+            probe->pending=false;
+        }
+    }
+    return fresh;
+}
+
 struct DecoderKey {
     FileIdentity file{};
     LUID adapter{};
@@ -1032,6 +1094,8 @@ struct Source {
     void* decoder{};
     DecoderKey decoderKey{};
     FileIdentity expectedFile{};
+    std::shared_ptr<IdentityProbe> identity;
+    int64_t scrubPts=std::numeric_limits<int64_t>::min();
     bool adjustment{};
     bool still{};
     ComPtr<ID3D11Texture2D> texture;
@@ -1099,6 +1163,7 @@ struct ScrubCheckpoint {
     RenderTexture raster;
     std::array<LayerConstants,kMaxStages> layers{};
     std::array<double,kMaxStages> times{};
+    std::array<int64_t,kMaxStages> actualPts{};
     int end=-1;
     bool final{},valid{};
     uint64_t lastUse{},bytes{};
@@ -1174,6 +1239,9 @@ class Compositor {
     ScrubCacheStats _scrubStats{};
     uint64_t _scrubClock{};
     bool _scrubEnabled{};
+    bool _scrubAdmissionDisabled{}; // diagnostic pressure mode
+    std::array<bool,kMaxStages> _identityFresh{};
+    std::array<int64_t,kMaxStages> _framePts{};
     std::array<EffectCheckpoint,kMaxStages> _effectCache;
     bool _effectSnapshotValid{};
     static constexpr uint64_t kEffectCacheBytes=64ull*1024*1024;
@@ -1283,6 +1351,7 @@ class Compositor {
 
     void CloseDecoder(Source& source) noexcept {
         source.repeatableFrame=false;
+        source.scrubPts=std::numeric_limits<int64_t>::min();
         source.view.Reset();
         source.mutex.Reset();
         source.texture.Reset();
@@ -1514,7 +1583,7 @@ class Compositor {
     // depends on decoder state, so stop at that dependency instead.
     int ScrubEligibleEnd(const double* times,const LayerConstants* layers,
         bool scopeRequested) {
-        if(!_scrubEnabled || _hdrProfile || _exportEncoder || HasTemporal(times,layers) ||
+        if(!_scrubEnabled || _scrubAdmissionDisabled || _hdrProfile || _exportEncoder || HasTemporal(times,layers) ||
             !_metrics.budgetBytes ||
             static_cast<long double>(_metrics.usageBytes)+PrefixReserve(layers,times,scopeRequested) >
                 .85L*_metrics.budgetBytes) {
@@ -1526,9 +1595,7 @@ class Compositor {
             if(times[i]<0) {end=i;continue;}
             const auto& source=*_sources[i];
             if(!source.adjustment) {
-                if(!source.expectedFile.valid || (!source.still && layers[i].additional.w!=1))
-                    break;
-                VerifySource(source);
+                if(!_identityFresh[i])break;
             }
             end=i;
         }
@@ -1544,7 +1611,8 @@ class Compositor {
             if((times[i]>=0)!=(entry.times[i]>=0))return false;
             if(times[i]<0)continue;
             const auto& source=*_sources[i];
-            if(!source.still && !source.adjustment && times[i]!=entry.times[i])return false;
+            if(!source.still && !source.adjustment &&
+                (times[i]!=entry.times[i] || entry.actualPts[i]==std::numeric_limits<int64_t>::min()))return false;
             if(std::memcmp(&layers[i],&entry.layers[i],sizeof(LayerConstants))!=0)return false;
         }
         return true;
@@ -1626,6 +1694,9 @@ class Compositor {
     void PublishScrub(ScrubCheckpoint* entry,const double* times,
         const LayerConstants* layers) noexcept {
         if(!entry || !entry->raster.texture)return;
+        for(int i=0;i<=entry->end;++i)if(times[i]>=0 && !_sources[i]->still && !_sources[i]->adjustment &&
+            _framePts[i]==std::numeric_limits<int64_t>::min())return;
+        std::copy_n(_framePts.begin(),entry->end+1,entry->actualPts.begin());
         std::copy_n(times,entry->end+1,entry->times.begin());
         std::memcpy(entry->layers.data(),layers,(entry->end+1)*sizeof(LayerConstants));
         entry->valid=true;
@@ -1692,7 +1763,7 @@ class Compositor {
         const int temporalStage=FirstTemporal(times,layers);
         const uint64_t reserve=PrefixReserve(layers,times,scopeRequested);
         const uint64_t bytes=uint64_t(_width)*_height*8;
-        if(_exportEncoder || count<2 ||
+        if(_scrubAdmissionDisabled || _exportEncoder || count<2 ||
             !_metrics.budgetBytes ||
             static_cast<long double>(_metrics.usageBytes)+reserve >
                 .85L*_metrics.budgetBytes) {
@@ -1732,9 +1803,10 @@ class Compositor {
                     // Same path is not sufficient after an external change.
                     // Also require the decoder to still own its last frame.
                     if(same && !source.adjustment) {
-                        same=source.expectedFile.valid && source.texture &&
+                        same=_identityFresh[i] && source.texture &&
                             (source.still || (source.decoder && source.repeatableFrame));
-                        if(same)VerifySource(source);
+                        if(same && _scrubEnabled && !source.still)
+                            same=source.scrubPts!=std::numeric_limits<int64_t>::min();
                     }
                 }
             }
@@ -1771,7 +1843,7 @@ class Compositor {
         std::array<bool,kMaxStages>& hits) {
         const auto bytes=uint64_t(_width)*_height*4;
         const auto reserve=PrefixReserve(layers,times,scopeRequested);
-        if(_hdrProfile || _exportEncoder ||
+        if(_scrubAdmissionDisabled || _hdrProfile || _exportEncoder ||
             !_metrics.budgetBytes ||
             static_cast<long double>(_metrics.usageBytes)+reserve >
                 .85L*_metrics.budgetBytes) {
@@ -1784,12 +1856,12 @@ class Compositor {
             auto& entry=_effectCache[i];
             const auto& source=*_sources[i];
             const bool eligible=times[i]>=0 && !source.adjustment &&
-                source.expectedFile.valid && layers[i].advancedColour.w==1 && !StageTemporal(layers[i]);
+                _identityFresh[i] && layers[i].advancedColour.w==1 && !StageTemporal(layers[i]);
             const bool same=eligible && _effectSnapshotValid &&
                 entry.valid && entry.raster.texture && source.texture &&
                 (source.still || (source.decoder && source.repeatableFrame && entry.time==times[i])) &&
                 SameOrderedInputs(entry.params,layers[i]);
-            if(same)VerifySource(source);
+            // Source identity was sampled once for this request, above.
             hits[i]=same;
             entry.valid=same;
             if(eligible) {
@@ -2358,6 +2430,7 @@ public:
                 source->still=true;
                 source->path=path;
                 source->expectedFile=Identify(path);
+                source->identity=std::make_shared<IdentityProbe>(path,source->expectedFile);
                 LoadPng(*source,path.c_str());
                 VerifySource(*source);
             } else {
@@ -2366,6 +2439,7 @@ public:
                         "GPU plan exceeds four persistent hardware decoders.");
                 source->path=path;
                 source->expectedFile=Identify(path);
+                source->identity=std::make_shared<IdentityProbe>(path,source->expectedFile);
                 OpenDecoder(*source);
             }
             _sources.push_back(std::move(source));
@@ -2635,6 +2709,7 @@ public:
         next->still=true;
         next->path=replacement;
         next->expectedFile=Identify(next->path);
+        next->identity=std::make_shared<IdentityProbe>(next->path,next->expectedFile);
         if(!next->expectedFile.valid)
             throw std::runtime_error("Live PNG replacement identity unavailable.");
         LoadPng(*next,next->path.c_str());
@@ -2748,8 +2823,14 @@ public:
     void SetScrubCache(bool enabled) noexcept {
         if(_scrubEnabled==enabled)return;
         _scrubEnabled=enabled;
+        DropPrefixes();
+        DropEffectCache();
         if(!enabled)DropScrubCache();
         // Replan current checkpoint capacity at the next frame.
+    }
+    void DisableOptionalCaches(bool disabled) noexcept {
+        _scrubAdmissionDisabled=disabled;
+        if(disabled) {DropPrefixes();DropEffectCache();DropScrubCache();}
     }
     ScrubCacheStats ScrubStats() const noexcept {
         auto stats=_scrubStats;
@@ -2856,7 +2937,13 @@ public:
                 if(times[i]>=0) {active[i]=true;++count;}
             }
             int lastActive=-1;
-            for(int i=0;i<Count();++i)if(active[i])lastActive=i;
+            _framePts.fill(std::numeric_limits<int64_t>::min());
+            _identityFresh.fill(false);
+            for(int i=0;i<Count();++i)if(active[i]) {
+                lastActive=i;
+                auto& source=*_sources[i];
+                if(!source.adjustment)_identityFresh[i]=FreshIdentity(source.identity);
+            }
             int reuse=PlanPrefixes(times,layers,count,scopeRequested,wanted);
             const int eligibleEnd=ScrubEligibleEnd(times,layers,scopeRequested);
             auto* scrubHit=count?FindScrub(times,layers,eligibleEnd,lastActive):nullptr;
@@ -2870,6 +2957,8 @@ public:
                 for(int i=0;i<=reuse;++i)if(active[i])
                     _sources[i]->repeatableFrame=false;
             }
+            for(int i=0;i<=reuse;++i)if(active[i])
+                _framePts[i]=scrubHit?scrubHit->actualPts[i]:_sources[i]->scrubPts;
             PlanEffects(times,layers,scopeRequested,effectWanted,effectHits);
             _effectSnapshotValid=false;
             int reusedCount=0;
@@ -2967,7 +3056,12 @@ public:
                 }
                 const bool exactClock=layers[i].additional.w==1;
                 _sources[i]->repeatableFrame=false;
-                const int decoded=(_exportEncoder || exactClock) ?
+                const bool canonical=_scrubEnabled && !_hdrProfile && !_exportEncoder &&
+                    !HasTemporal(times,layers);
+                int64_t identity=std::numeric_limits<int64_t>::min();
+                const int decoded=canonical ?
+                    cv_gpu_decode_scrub(_sources[i]->decoder,times[i],0,&pts,&bits,exactClock?1:0,&identity) :
+                    (_exportEncoder || exactClock) ?
                     cv_gpu_decode_export(_sources[i]->decoder,times[i],0,&pts,&bits) :
                     cv_gpu_decode(_sources[i]->decoder,times[i],0,&pts,&bits);
                 _inputWaitMs+=cv_gpu_input_wait_ms(_sources[i]->decoder);
@@ -2995,7 +3089,10 @@ public:
                 // Strict decode validated its tolerance. Loose-clock reuse
                 // is conservative: do not skip a request for an earlier
                 // PTS near the decoder's tolerance boundary.
-                source.repeatableFrame=std::isfinite(pts) && (exactClock || pts>=times[i]);
+                source.scrubPts=identity;
+                _framePts[i]=identity;
+                source.repeatableFrame=std::isfinite(pts) && (exactClock || pts>=times[i]) &&
+                    (!canonical || identity!=std::numeric_limits<int64_t>::min());
             }
             _metrics.decodeMs=std::chrono::duration<double,std::milli>(
                 std::chrono::steady_clock::now()-decodeStart).count();
@@ -3327,6 +3424,10 @@ __declspec(dllexport) int __cdecl cv_composite_replace_still(
 
 __declspec(dllexport) void __cdecl cv_composite_set_scrub_cache(void* handle,int enabled) noexcept {
     if(handle)reinterpret_cast<Compositor*>(handle)->SetScrubCache(enabled!=0);
+}
+
+__declspec(dllexport) void __cdecl cv_composite_disable_optional_caches(void* handle,int disabled) noexcept {
+    if(handle)reinterpret_cast<Compositor*>(handle)->DisableOptionalCaches(disabled!=0);
 }
 
 __declspec(dllexport) int __cdecl cv_composite_scrub_cache_stats(
