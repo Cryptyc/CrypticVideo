@@ -2425,7 +2425,7 @@ public partial class MainWindow : Window
             // Editing during playback can bump _revision before the old
             // decoder has emitted its last few buffered frames.
             var graphRevision = _revision;
-            _activeGpuFirstPlayback = HasEligibleGpuFirstPlan();
+            _activeGpuFirstPlayback = HasEligibleGpuFirstPlan() && _nativeCachePlayback?.UsesSoftwareFallback != true;
             // Cancel an older graph-fingerprinting task *before* releasing
             // cache pressure or starting the new playback generation. The
             // future debounce does not own this earlier task's completion.
@@ -2665,7 +2665,7 @@ public partial class MainWindow : Window
             return;
         // An already-dispatched software still must not repopulate the
         // image, comparison state or scopes after a native handover.
-        if (ProfessionalGpuDisplayActive()) return;
+        if (ProfessionalGpuDisplayActive() && _nativeCachePlayback?.UsesSoftwareFallback != true) return;
         if (_previewBitmap is null || _viewerImage is null) return;
         // Return to the fixed, bounded playback bitmap after an earlier
         // full-quality paused frame; never copy 960x540 bytes into a 4K frame.
