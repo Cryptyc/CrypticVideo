@@ -91,6 +91,8 @@ public partial class MainWindow
             installed = true;
             _gpuCompositePlan = prepared.Plan;
             _gpuCompositeSurface.RollingPlan = prepared.PlanAt;
+            _gpuCompositeSurface.UpcomingRollingPlan = prepared.UpcomingPlan;
+            _gpuCompositeSurface.RollingSoftwareFallback = prepared.UsesSoftwareFallback;
             _gpuCompositeProject = project;
             _gpuCompositeSequenceId = id;
             _gpuCompositeRevision = revision;
@@ -101,7 +103,9 @@ public partial class MainWindow
                 throw new NotSupportedException("Native cache GPU surface unavailable.");
             Validate(prepared);
             if (!TryPresentGpuStill()) QueueStillPreview();
-            SetStatus("Rolling GPU pre-render playback ready — cached H264 and supported live GPU regions share the original audio clock.");
+            SetStatus(prepared.UsesSoftwareFallback ?
+                "Rolling cache ready — native regions overlay continuous software fallback and original audio." :
+                "Rolling GPU pre-render playback ready — cached H264 and live GPU regions share the original audio clock.");
         }
         catch (Exception ex)
         {
