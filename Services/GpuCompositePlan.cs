@@ -60,7 +60,7 @@ internal sealed class GpuCompositePlan
     public string VideoOutputNode { get; }
     internal RenderExecutionGraph Graph { get; }
     /// <summary>True only when the entire complex timeline was explicitly
-    /// pre-rendered by FFmpeg to SDR before GPU playback. Not native parity.</summary>
+    /// pre-rendered to SDR before GPU playback. Not live native effect parity.</summary>
     public bool PreparedByFfmpeg { get; }
     public VideoColourSpace NativeHdrProfile { get; }
 
@@ -81,6 +81,8 @@ internal sealed class GpuCompositePlan
         GpuCompositePlan? previous = null, bool nativeHdr = false)
     {
         using var timing = RendererProfiler.Measure("GPU native advanced graph planning");
+        if (sequence.Clips.Any(c => c.PreviewIntermediate is not null))
+            throw new NotSupportedException("Alpha-preserving FFV1 clip intermediates use software video preview.");
         if (sequence.VideoPrerollFrames != 0)
             throw new NotSupportedException("Pre-rolled video windows require the software timeline clock.");
         var working = sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709;
