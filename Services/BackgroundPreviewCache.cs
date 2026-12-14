@@ -121,6 +121,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         ConcurrentDictionary<(int Index, int Quality), Segment>> _descriptors = new();
     private readonly object _gate = new();
     private readonly object _diskGate = new();
+    private readonly ConcurrentDictionary<string, (InputStamp Media, InputStamp Manifest)> _verifiedOutputs = new();
     private readonly Dictionary<int, Segment> _inspection = new();
     private readonly Dictionary<int, string> _planningFailures = new();
     private readonly Dictionary<string, string> _failureDetails = new(StringComparer.Ordinal);
@@ -989,6 +990,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         var inputs = TimelineNestedGraph.LeafInputs(slice).Select(clip =>
             InputStamp.Read(Path.GetFullPath(clip.PreviewVideoPath is { Length: > 0 }
                 ? clip.PreviewVideoPath : clip.SourcePath)))
+            .Concat(IntermediateDependencies.EffectPaths(slice).Select(InputStamp.Read))
             .Distinct().ToArray();
         var hash = Fingerprint(slice, sequence.FrameRate, graph, quality != 0,
             start, count, width, height);
@@ -1022,10 +1024,23 @@ internal sealed class BackgroundPreviewCache : IDisposable
             (RequireNativePrerender ? "-required" : "") : "";
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
             descriptor.Key + "\ncontent-v1|" + identity + policy))).ToLowerInvariant();
-        return descriptor with { Key = key, FilePath = Path.Combine(_folder, key + (nativePlayback ? ".mp4" : ".mkv")),
+        var verified = descriptor with { Key = key, FilePath = Path.Combine(_folder, key + (nativePlayback ? ".mp4" : ".mkv")),
             GraphIdentity = descriptor.Key, ContentIdentity = identity, PreferNative = preferNative,
             NativePlayback = nativePlayback,
             VerifiedAt = Stopwatch.GetTimestamp() };
+        // Forced digest verification stays on the background planner.
+        // A legacy file without a manifest is rendered again.
+        lock (_diskGate)
+        {
+            var media = InputStamp.Read(verified.FilePath);
+            var manifest = InputStamp.Read(IntermediateManifest.PathFor(verified.FilePath));
+            if (IntermediateManifest.Verify(verified, token) &&
+                media == InputStamp.Read(verified.FilePath) &&
+                manifest == InputStamp.Read(IntermediateManifest.PathFor(verified.FilePath)))
+                _verifiedOutputs[verified.Key] = (media, manifest);
+            else _verifiedOutputs.TryRemove(verified.Key, out _);
+        }
+        return verified;
     }
 
     private static RenderSequence WithoutProxies(RenderSequence sequence) =>
@@ -1063,6 +1078,11 @@ internal sealed class BackgroundPreviewCache : IDisposable
             fingerprint.Append('|').Append(file.Exists ? file.Length : -1)
                 .Append('|').Append(file.Exists ? file.LastWriteTimeUtc.Ticks : 0);
         }
+        foreach (var path in IntermediateDependencies.EffectPaths(slice).OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+        {
+            var stamp = InputStamp.Read(path);
+            fingerprint.Append("\nresource|").Append(path).Append('|').Append(stamp.Length).Append('|').Append(stamp.WriteTicks);
+        }
         return Convert.ToHexString(SHA256.HashData(
             Encoding.UTF8.GetBytes(fingerprint.ToString()))).ToLowerInvariant();
     }
@@ -1070,7 +1090,14 @@ internal sealed class BackgroundPreviewCache : IDisposable
     private bool Ready(Segment segment)
     {
         lock (_gate) if (_quarantined.Contains(segment.Key)) return false;
-        try { return new FileInfo(segment.FilePath) is { Exists: true, Length: > 1024 }; }
+        try
+        {
+            if (segment.Manual)
+                return _verifiedOutputs.TryGetValue(segment.Key, out var verified) &&
+                    verified.Media == InputStamp.Read(segment.FilePath) &&
+                    verified.Manifest == InputStamp.Read(IntermediateManifest.PathFor(segment.FilePath));
+            return new FileInfo(segment.FilePath) is { Exists: true, Length: > 1024 };
+        }
         catch (IOException) { return false; }
         catch (UnauthorizedAccessException) { return false; }
     }
@@ -1245,6 +1272,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
             segment.Key + "." + Guid.NewGuid().ToString("N") +
             (segment.NativePlayback ? ".partial.mp4" : ".partial.mkv"));
         string? script = null;
+        var manifestTemp = IntermediateManifest.PathFor(temp);
+        using var dependencies = segment.Manual ? new IntermediateDependencies(segment.Inputs.Select(i => i.Path), token) : null;
         ChildProcess? child = null;
         Task<string>? progressDrain = null;
         try
@@ -1369,6 +1398,11 @@ internal sealed class BackgroundPreviewCache : IDisposable
                         segment.ContentIdentity, StringComparison.Ordinal))
                     throw new IOException("A source changed during pre-render; render again.");
             }
+            if (segment.Manual)
+            {
+                var codec = segment.NativePlayback ? "h264" : nativeRendered ? "png" : "ffv1";
+                IntermediateManifest.Create(segment, temp, codec, token).Write(manifestTemp);
+            }
             // Serialize publication with disk pruning. Retry a transient
             // sharing violation outside both locks while a reader exits.
             for (var attempt = 0; ; attempt++)
@@ -1391,6 +1425,12 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     try
                     {
                         File.Move(temp, segment.FilePath, overwrite: true);
+                        if (segment.Manual)
+                        {
+                            var manifestPath = IntermediateManifest.PathFor(segment.FilePath);
+                            File.Move(manifestTemp, manifestPath, overwrite: true);
+                            _verifiedOutputs[segment.Key] = (InputStamp.Read(segment.FilePath), InputStamp.Read(manifestPath));
+                        }
                         _quarantined.Remove(segment.Key);
                     }
                     catch (IOException) when (attempt < 10 && _quarantined.Contains(segment.Key))
@@ -1424,6 +1464,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             {
                 if (child is not null) await child.DisposeAsync();
                 TryDelete(temp);
+                TryDelete(manifestTemp);
                 if (script is not null) TryDelete(script);
             }
         }
@@ -1472,6 +1513,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
                             continue; // Became protected after the enumeration.
                         var length = file.Length;
                         file.Delete();
+                        TryDelete(IntermediateManifest.PathFor(file.FullName));
+                        if (current is not null) _verifiedOutputs.TryRemove(current.Key, out _);
                         bytes -= length;
                         // A reduced budget cannot be fixed by endlessly
                         // re-rendering and evicting the same manual files.
