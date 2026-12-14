@@ -232,6 +232,7 @@ struct Decoder {
     double lastRequest{-1}, convertedPts{-1};
     int convertedDepth{};
     bool convertedValid{};
+    bool canonicalCursor{};
     bool fatal{};
     bool hwFormatChosen{false};
     std::wstring error;
@@ -634,6 +635,7 @@ struct Decoder {
     }
 
     bool PrepareReuse() noexcept {
+        canonicalCursor=false;
         // Only the compositor-only decoder path calls this, after its
         // consumer references are gone and all source fences completed.
         // A stuck key or abandoned resource must never enter another graph.
@@ -661,7 +663,18 @@ struct Decoder {
     // 0 = new GPU frame presented to output slot; 1 = no frame / busy
     // negative = fatal error, returned with cv_gpu_error() for software fallback.
     int DecodeAt(double seconds, unsigned int slot,
-        double* actualSeconds, int* bits, bool strictExport=false) {
+        double* actualSeconds, int* bits, bool strictExport=false,
+        int64_t* canonicalPts=nullptr) {
+        if(canonicalPts)*canonicalPts=AV_NOPTS_VALUE;
+        // A scrub miss has a canonical cold-seek selection, independent
+        // of the previous playback/seek cursor. Keep the viewer tolerance
+        // for ordinary footage and the existing strict rule for clock FX.
+        const bool canonical=canonicalPts && input->pb &&
+            (input->pb->seekable & AVIO_SEEKABLE_NORMAL) &&
+            stream->start_time!=AV_NOPTS_VALUE &&
+            stream->time_base.num>0 && stream->time_base.den>0;
+        if(canonical || canonicalCursor)forceSeek=true;
+        canonicalCursor=canonical;
         inputWaitMs=0;
         if(fatal) Fail("Native decoder is no longer reusable.");
         if (!std::isfinite(seconds) || seconds < 0 || slot >= outputCount)
@@ -775,6 +788,8 @@ struct Decoder {
                     convertedDepth=depth;
                     convertedValid=true;
                 }
+                if(canonical && timestamp!=AV_NOPTS_VALUE && std::isfinite(pts))
+                    *canonicalPts=timestamp;
                 if (actualSeconds) *actualSeconds = pts;
                 if (bits) *bits = depth;
                 return 0;
@@ -875,6 +890,24 @@ int __cdecl cv_gpu_decode_export(
         decoder->error=Utf16(ex.what());
         return -1;
     } catch (...) {
+        reinterpret_cast<Decoder*>(handle)->fatal=true;
+        return -1;
+    }
+}
+// Internal scrub-only API. The raw timestamp identifies the selected
+// frame of this immutable stream; INT64_MIN means no certified identity.
+int __cdecl cv_gpu_decode_scrub(void* handle,double seconds,int slot,double* pts,
+    int* depth,int strict,int64_t* identity) noexcept {
+    if(!handle || !identity)return -1;
+    try {
+        return reinterpret_cast<Decoder*>(handle)->DecodeAt(seconds,
+            static_cast<unsigned int>(slot),pts,depth,strict!=0,identity);
+    } catch(const std::exception& ex) {
+        auto* decoder=reinterpret_cast<Decoder*>(handle);
+        decoder->fatal=true;
+        decoder->error=Utf16(ex.what());
+        return -1;
+    } catch(...) {
         reinterpret_cast<Decoder*>(handle)->fatal=true;
         return -1;
     }
