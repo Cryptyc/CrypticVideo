@@ -802,31 +802,24 @@ internal sealed class BackgroundPreviewCache : IDisposable
         contentRevision = ManualContentRevision;
         int frames = TotalFrames(sequence);
         if (!NativeGpuPrerender.PlaybackEnabled || frames <= 0 ||
-            frames > SegmentFrames * GpuCompositePlan.MaximumVideoSources ||
             !NativeGpuExportService.IsFrameAligned(sequence.DurationSeconds, sequence.FrameRate))
-            throw new NotSupportedException("GPU cached playback currently requires a complete aligned sequence of at most four tiles.");
+            throw new NotSupportedException("GPU cached playback requires an aligned SDR sequence.");
+        // Only inspect explicitly requested tiles, not every six seconds of
+        // an arbitrarily long sequence. Unavailable tiles stay live.
+        var ranges = ManualRanges;
         var result = new List<Segment>();
-        for (int start = 0; start < frames; start += SegmentFrames)
+        foreach (var index in ranges.SelectMany(r => r.Tiles).Distinct().OrderBy(i => i))
         {
-            if (!TryGetManual(sequence, SequenceTimecode.SecondsAt(start, sequence.FrameRate),
-                    out var tile, out var offset) ||
-                tile is null || !tile.NativePlayback || offset != 0 ||
-                tile.StartFrame != start || tile.FrameCount != Math.Min(SegmentFrames, frames - start))
-                throw new NotSupportedException("Every sequence tile must have a completed native H264 pre-render.");
-            result.Add(tile);
+            int start = checked(index * SegmentFrames);
+            if (start >= frames) continue;
+            if (TryGetManual(sequence, SequenceTimecode.SecondsAt(start, sequence.FrameRate),
+                    out var tile, out var offset) &&
+                tile is { NativePlayback: true } && offset == 0 &&
+                tile.StartFrame == start && tile.FrameCount == Math.Min(SegmentFrames, frames - start))
+                result.Add(tile);
         }
-        lock (_gate)
-        {
-            int end = 0;
-            foreach (var range in _manualRanges.OrderBy(r => r.FirstFrame))
-            {
-                if (range.FirstFrame != end || range.Rate != sequence.FrameRate)
-                    throw new NotSupportedException("GPU cached playback requires explicit coverage of the whole sequence.");
-                end = range.EndFrame;
-            }
-            if (end != frames || !NativePlaybackCurrent(generation, contentRevision, result))
-                throw new NotSupportedException("Pre-render coverage or ownership changed.");
-        }
+        if (result.Count == 0 || !NativePlaybackCurrent(generation, contentRevision, result))
+            throw new NotSupportedException("No current native H264 pre-render tiles are ready.");
         return result.ToArray();
     }
 
@@ -837,7 +830,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
             return _enabled && !_disposed && !_clearing && !_manualViewerBypass &&
                 generation == _manualGeneration && contentRevision == _manualContentRevision &&
                 tiles.Count != 0 && tiles.All(s => s.NativePlayback &&
-                    CurrentSegmentLocked(s) && !_quarantined.Contains(s.Key));
+                    CurrentSegmentLocked(s) && Ready(s));
     }
 
     public double SecondsUntilNextReady(RenderSequence sequence,
