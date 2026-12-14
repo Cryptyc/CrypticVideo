@@ -10,7 +10,7 @@ namespace CrypticVideo.Services;
 internal static class NativeGpuPrerender
 {
     internal const string OptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_GPU_PRERENDER";
-    internal const string CachePolicyVersion = "gpu-preferred-sampled-sdr-v2";
+    internal const string CachePolicyVersion = "gpu-preferred-png-sampled-sdr-v3";
     internal const string PlaybackOptInVariable = "CRYPTICVIDEO_EXPERIMENTAL_GPU_PRERENDER_PLAYBACK";
     internal const string PlaybackPolicyVersion = "native-h264-playback-v1";
     internal static bool PlaybackEnabled => Enabled &&
@@ -93,7 +93,7 @@ internal static class NativeGpuPrerender
             }
             var plan = GpuCompositePlan.Build(candidate, assets);
             var bitrate = Math.Clamp((int)(segment.Width * (long)segment.Height * 30 / 1000), 8000, 120000);
-            var settings = new ExportSettings(destination, gpuEncode ? "h264_nvenc" : "ffv1",
+            var settings = new ExportSettings(destination, gpuEncode ? "h264_nvenc" : "png",
                 segment.Width, segment.Height, bitrate);
             await NativeExportWorker.EncodeAsync(plan, candidate, settings, destination,
                 segment.FrameCount, null, token, maximum, transparent, gpuEncode).ConfigureAwait(false);
@@ -112,6 +112,14 @@ internal static class NativeGpuPrerender
                     Math.Abs(encoded.FramesPerSecond - segment.Fps) > .001 ||
                     Math.Abs(encoded.DurationSeconds - segment.FrameCount / segment.Fps) > 1 / segment.Fps)
                     throw new InvalidDataException("Invalid native GPU playback stream.");
+            }
+            else
+            {
+                var encoded = await FfmpegMediaService.ProbeAsync(destination, token).ConfigureAwait(false);
+                if (!encoded.HasVideo || encoded.HasAudio || encoded.VideoCodec != "png" ||
+                    encoded.PixelFormat != "rgba" || encoded.Width != segment.Width ||
+                    encoded.Height != segment.Height)
+                    throw new InvalidDataException("Invalid GPU lossless RGBA intermediate.");
             }
             await ValidateSamplesAsync(segment, softwareInputs, script, destination, token)
                 .ConfigureAwait(false);
