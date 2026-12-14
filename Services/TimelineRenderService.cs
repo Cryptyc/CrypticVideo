@@ -32,7 +32,8 @@ internal sealed record RenderClip(
     SourceAudioMapping SourceAudioMapping = SourceAudioMapping.Original,
     IReadOnlyList<StackEffect>? SourceEffects = null,
     string ClipId = "", string SourceGeneration = "", bool StableVideoClock = false,
-    double MaskTimelineDuration = 0, double MaskSourceAspect = 0)
+    double MaskTimelineDuration = 0, double MaskSourceAspect = 0,
+    [property: System.Text.Json.Serialization.JsonIgnore] ClipIntermediateReference? PreviewIntermediate = null)
 {
     public ClipTimeRemap TimeRemap => Remap ?? new();
     public double FullMaskDuration => MaskTimelineDuration>0 ? MaskTimelineDuration : MaskLocalStart+Duration;
