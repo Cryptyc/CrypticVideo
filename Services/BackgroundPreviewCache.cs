@@ -97,6 +97,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
         internal IReadOnlyList<InputStamp> Inputs { get; init; } = Array.Empty<InputStamp>();
         internal string? ContentIdentity { get; init; }
         internal bool PreferNative { get; init; }
+        internal bool NativePlayback { get; init; }
         internal string? GraphIdentity { get; init; }
         internal long VerifiedAt { get; init; }
         public double Fps => Rate.Value;
@@ -974,12 +975,16 @@ internal sealed class BackgroundPreviewCache : IDisposable
             NativeGpuPrerender.Candidate(descriptor.Slice) is not null;
         if (RequireNativePrerender && !preferNative)
             throw new NotSupportedException("Required native pre-render is not eligible.");
-        var policy = preferNative ? "\n" + NativeGpuPrerender.CachePolicyVersion +
+        bool nativePlayback = preferNative && descriptor.Width == 960 &&
+            NativeGpuPrerender.PlaybackEnabled && !RequireNativePrerender;
+        var policy = nativePlayback ? "\n" + NativeGpuPrerender.PlaybackPolicyVersion :
+            preferNative ? "\n" + NativeGpuPrerender.CachePolicyVersion +
             (RequireNativePrerender ? "-required" : "") : "";
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
             descriptor.Key + "\ncontent-v1|" + identity + policy))).ToLowerInvariant();
-        return descriptor with { Key = key, FilePath = Path.Combine(_folder, key + ".mkv"),
+        return descriptor with { Key = key, FilePath = Path.Combine(_folder, key + (nativePlayback ? ".mp4" : ".mkv")),
             GraphIdentity = descriptor.Key, ContentIdentity = identity, PreferNative = preferNative,
+            NativePlayback = nativePlayback,
             VerifiedAt = Stopwatch.GetTimestamp() };
     }
 
@@ -1197,7 +1202,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
             throw new IOException("A source changed before pre-render; render again.");
         Directory.CreateDirectory(_folder);
         var temp = Path.Combine(_folder,
-            segment.Key + "." + Guid.NewGuid().ToString("N") + ".partial.mkv");
+            segment.Key + "." + Guid.NewGuid().ToString("N") +
+            (segment.NativePlayback ? ".partial.mp4" : ".partial.mkv"));
         string? script = null;
         ChildProcess? child = null;
         Task<string>? progressDrain = null;
@@ -1267,7 +1273,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
             // this method's final source checks and atomic publication.
             var nativeRendered = segment.PreferNative &&
                 await NativeGpuPrerender.TryRenderAsync(segment, info, script, temp,
-                    maximum, token, RequireNativePrerender);
+                    maximum, token, RequireNativePrerender || segment.NativePlayback,
+                    gpuEncode: segment.NativePlayback);
             if (!nativeRendered)
             {
                 if (segment.Manual)
@@ -1389,7 +1396,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
         {
             // Partial outputs from an interrupted previous session are
             // never publishable. Don't touch another active process's job.
-            foreach (var leftover in Directory.EnumerateFiles(_folder, "*.partial.mkv"))
+            foreach (var leftover in Directory.EnumerateFiles(_folder, "*.partial.mkv")
+                .Concat(Directory.EnumerateFiles(_folder, "*.partial.mp4")))
             {
                 try
                 {
@@ -1402,8 +1410,10 @@ internal sealed class BackgroundPreviewCache : IDisposable
             HashSet<string> protectedPaths;
             lock (_gate) protectedPaths = KnownSegmentsLocked().Where(s => s.Manual)
                 .Select(s => s.FilePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var files = new DirectoryInfo(_folder).EnumerateFiles("*.mkv")
-                .Where(x => !x.Name.EndsWith(".partial.mkv", StringComparison.Ordinal))
+            var cacheDirectory = new DirectoryInfo(_folder);
+            var files = cacheDirectory.EnumerateFiles("*.mkv").Concat(cacheDirectory.EnumerateFiles("*.mp4"))
+                .Where(x => !x.Name.EndsWith(".partial.mkv", StringComparison.Ordinal) &&
+                    !x.Name.EndsWith(".partial.mp4", StringComparison.Ordinal))
                 .OrderBy(x => protectedPaths.Contains(x.FullName))
                 .ThenBy(x => x.LastAccessTimeUtc).ToArray();
             var bytes = files.Sum(x => x.Length);
