@@ -1038,6 +1038,8 @@ struct Source {
     ComPtr<ID3D11ShaderResourceView> view;
     ComPtr<IDXGIKeyedMutex> mutex;
     bool acquired{};
+    // Loose-clock requests can recycle only a known converted frame.
+    bool repeatableFrame{};
     std::wstring path;
     unsigned idleFrames{};
 
@@ -1237,6 +1239,7 @@ class Compositor {
     }
 
     void CloseDecoder(Source& source) noexcept {
+        source.repeatableFrame=false;
         source.view.Reset();
         source.mutex.Reset();
         source.texture.Reset();
@@ -1526,7 +1529,7 @@ class Compositor {
                     // Also require the decoder to still own its last frame.
                     if(same && !source.adjustment) {
                         same=source.expectedFile.valid && source.texture &&
-                            (source.still || source.decoder);
+                            (source.still || (source.decoder && source.repeatableFrame));
                         if(same)VerifySource(source);
                     }
                 }
@@ -1579,7 +1582,7 @@ class Compositor {
                 source.expectedFile.valid && layers[i].advancedColour.w==1;
             const bool same=eligible && _effectSnapshotValid &&
                 entry.valid && entry.raster.texture && source.texture &&
-                (source.still || (source.decoder && entry.time==times[i])) &&
+                (source.still || (source.decoder && source.repeatableFrame && entry.time==times[i])) &&
                 std::memcmp(&entry.params,&layers[i],sizeof(LayerConstants))==0;
             if(same)VerifySource(source);
             hits[i]=same;
@@ -2693,6 +2696,7 @@ public:
                     }
                 }
                 const bool exactClock=layers[i].additional.w==1;
+                _sources[i]->repeatableFrame=false;
                 const int decoded=(_exportEncoder || exactClock) ?
                     cv_gpu_decode_export(_sources[i]->decoder,times[i],0,&pts,&bits) :
                     cv_gpu_decode(_sources[i]->decoder,times[i],0,&pts,&bits);
@@ -2718,6 +2722,10 @@ public:
                 source.acquired=true;
                 if((_exportEncoder || exactClock || layers[i].advancedColour.w>.5f) && bits!=(_hdrProfile?10:8))
                     throw std::runtime_error("Native effect/export source changed from the required bit depth.");
+                // Strict decode validated its tolerance. Loose-clock reuse
+                // is conservative: do not skip a request for an earlier
+                // PTS near the decoder's tolerance boundary.
+                source.repeatableFrame=std::isfinite(pts) && (exactClock || pts>=times[i]);
             }
             _metrics.decodeMs=std::chrono::duration<double,std::milli>(
                 std::chrono::steady_clock::now()-decodeStart).count();
