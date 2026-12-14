@@ -459,6 +459,12 @@ public partial class MainWindow
                 await withdrawal;
             }
         }
+        catch (Exception ex)
+        {
+            // A synchronous shutdown failure is not a close acknowledgement.
+            retirement = Task.WhenAll(retirement, Task.FromException(ex));
+            throw;
+        }
         finally
         {
             if (cachePlayback is not null)
