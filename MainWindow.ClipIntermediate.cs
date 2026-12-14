@@ -13,7 +13,7 @@ public partial class MainWindow
     private readonly Dictionary<string, ClipIntermediatePreview> _clipIntermediates = new();
     private Models.EditorProject? _clipIntermediateProject;
     private string? _clipIntermediateSequence;
-    private long _clipIntermediateRevision = -1;
+    private const int MaximumClipIntermediates = 64;
 
     private void ReleaseClipIntermediates()
     {
@@ -21,7 +21,6 @@ public partial class MainWindow
         _clipIntermediates.Clear();
         _clipIntermediateProject = null;
         _clipIntermediateSequence = null;
-        _clipIntermediateRevision = -1;
     }
 
     private RenderSequence ApplyClipIntermediates(RenderSequence source)
@@ -33,15 +32,13 @@ public partial class MainWindow
             ReleaseClipIntermediates();
             return source;
         }
-        var sameRevision = _clipIntermediateRevision == _revision;
         var compatible = new Dictionary<string, ClipIntermediateReference>();
         if (!TemporalVideoHistory.HasClockEffects(source))
             foreach (var c in source.Clips)
                 if (!c.IsAudio && _clipIntermediates.TryGetValue(c.ClipId, out var preview) &&
-                    preview.TryMap(source, c, sameRevision, out var reference) && reference is not null)
+                    preview.TryMap(source, c, out var reference) && reference is not null)
                     compatible[c.ClipId] = reference;
-        foreach (var key in _clipIntermediates.Keys.Where(k => !compatible.ContainsKey(k)).ToArray())
-            if (_clipIntermediates.Remove(key, out var removed)) removed.Dispose();
+        // Keep temporarily incompatible entries for undo/redo and cancelled trims.
         if (_viewerBypassEffects || compatible.Count == 0) return source;
         return source with { Clips = source.Clips.Select(c =>
             !c.IsAudio && compatible.TryGetValue(c.ClipId, out var reference)
@@ -90,7 +87,7 @@ public partial class MainWindow
             WindowStartupLocation = WindowStartupLocation.CenterOwner
         };
         var panel = new StackPanel { Margin = new Thickness(16), Spacing = 10 };
-        panel.Children.Add(new TextBlock { Text = "Lossless SDR BGRA / straight alpha (FFV1 MKV). " +
+        panel.Children.Add(new TextBlock { Text = "Lossless SDR RGBA / straight alpha (GPU PNG or software FFV1 in MKV). " +
             "Bakes this clip's own effects and geometry, not other tracks, track opacity or audio. " +
             "The original clip and project are unchanged. Source handles are real available media frames. " +
             "Choose a new output file; GPU rendering falls back to software if unsupported.",
@@ -121,7 +118,7 @@ public partial class MainWindow
         {
             Title = "Save new lossless clip intermediate", SuggestedFileName = "Clip-intermediate.mkv",
             DefaultExtension = "mkv", ShowOverwritePrompt = true,
-            FileTypeChoices = new[] { new FilePickerFileType("FFV1 Matroska") { Patterns = new[] { "*.mkv" } } }
+            FileTypeChoices = new[] { new FilePickerFileType("Lossless Matroska") { Patterns = new[] { "*.mkv" } } }
         });
         var path = file?.TryGetLocalPath();
         if (string.IsNullOrWhiteSpace(path) || !Current() || RendererTransitionBusy) return;
@@ -137,10 +134,14 @@ public partial class MainWindow
             var result = await Task.Run(async () =>
             {
                 FileStream? lease = null;
+                IntermediateDependencies? dependencies = null;
                 try
                 {
                     if (installPreview)
+                    {
                         lease = new FileStream(clip.SourcePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
+                        dependencies = new IntermediateDependencies(IntermediateDependencies.EffectPaths(clip), cancel.Token);
+                    }
                     var sourceDuration = requested == 0 ? 0 :
                         await ClipIntermediateRender.ProbeVideoDurationAsync(clip.SourcePath, cancel.Token);
                     var window = ClipIntermediateRender.Plan(snapshot, clip.ClipId, sourceDuration, requested);
@@ -151,15 +152,16 @@ public partial class MainWindow
                     {
                         try
                         {
-                            preview = new ClipIntermediatePreview(lease, path, window, clip);
+                            preview = new ClipIntermediatePreview(lease, path, window, clip, dependencies);
                             lease = null;
+                            dependencies = null;
                         }
                         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                         { error = ex.Message; }
                     }
                     return (Window: window, Native: native, Preview: preview, Error: error);
                 }
-                finally { lease?.Dispose(); }
+                finally { lease?.Dispose(); dependencies?.Dispose(); }
             }, cancel.Token);
             var preview = result.Preview;
             bool installed = false;
@@ -174,15 +176,20 @@ public partial class MainWindow
                     if (Current() && !cancel.IsCancellationRequested)
                     {
                         if (!ReferenceEquals(_clipIntermediateProject, origin) ||
-                            _clipIntermediateSequence != id || _clipIntermediateRevision != revision)
+                            _clipIntermediateSequence != id)
                             ReleaseClipIntermediates();
                         if (_clipIntermediates.Remove(clip.ClipId, out var previous)) previous.Dispose();
+                        if (_clipIntermediates.Count >= MaximumClipIntermediates)
+                        {
+                            var oldest = _clipIntermediates.First();
+                            _clipIntermediates.Remove(oldest.Key);
+                            oldest.Value.Dispose();
+                        }
                         _clipIntermediates.Add(clip.ClipId, preview);
                         installed = true;
                         _projectEditState.InvalidateRender();
                         _clipIntermediateProject = origin;
                         _clipIntermediateSequence = id;
-                        _clipIntermediateRevision = _revision;
                         InvalidateRenderCacheStills();
                         RequestRenderCacheSchedule();
                         QueueStillPreview();
