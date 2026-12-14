@@ -276,7 +276,15 @@ internal sealed class NativeGpuCompositor : IDisposable
     /// pre-render workers only, never the live GPU-first surface.
     /// The native code consumes mutex key 1
     /// and restores 0 even if staging allocation or mapping fails.</summary>
-    public byte[] CaptureFrame(int slot, int width, int height)
+    public byte[] CaptureFrame(int slot, int width, int height) =>
+        CaptureCore(slot, width, height, retainForPng: false);
+
+    // Native qualification reads the very texture that the encoder will
+    // consume next, not a separately rendered approximation.
+    internal byte[] CaptureFrameForPngTest(int slot, int width, int height) =>
+        CaptureCore(slot, width, height, retainForPng: true);
+
+    private byte[] CaptureCore(int slot, int width, int height, bool retainForPng)
     {
         if (_handle == IntPtr.Zero)
             throw new ObjectDisposedException(nameof(NativeGpuCompositor));
@@ -286,7 +294,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             throw new ArgumentOutOfRangeException(nameof(slot));
         var pixels = new byte[checked(width * height * 4)];
         using var pin = new PinnedArray<byte>(pixels);
-        if (_api.Capture(_handle, slot, pin.Pointer, pixels.Length) != 0)
+        if (_api.Capture(_handle, slot, pin.Pointer, pixels.Length, retainForPng) != 0)
             throw new InvalidOperationException(
                 "GPU parity capture failed: " + _api.Error(_handle));
         return pixels;
@@ -405,6 +413,7 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly FrameDelegate _frame;
         private readonly DiscardDelegate _discard;
         private readonly CaptureDelegate _capture;
+        private readonly CaptureDelegate? _captureForPngTest;
         private readonly SharedDelegate _shared;
         private readonly CountDelegate _count;
         private readonly ErrorDelegate _error;
@@ -620,6 +629,8 @@ internal sealed class NativeGpuCompositor : IDisposable
             _frame = Get<FrameDelegate>("cv_composite_render");
             _discard = Get<DiscardDelegate>("cv_composite_discard");
             _capture = Get<CaptureDelegate>("cv_composite_capture");
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_capture_for_png_test", out var captureForPng))
+                _captureForPngTest = Marshal.GetDelegateForFunctionPointer<CaptureDelegate>(captureForPng);
             _shared = Get<SharedDelegate>("cv_composite_shared_handle");
             _count = Get<CountDelegate>("cv_composite_surface_count");
             _error = Get<ErrorDelegate>("cv_composite_error");
@@ -802,7 +813,10 @@ internal sealed class NativeGpuCompositor : IDisposable
             _frame(handle, times, parameters, slot, out active);
         public int Discard(IntPtr handle, int slot) => _discard(handle, slot);
         public int Capture(IntPtr handle, int slot, IntPtr destination,
-            int capacity) => _capture(handle, slot, destination, capacity);
+            int capacity, bool retainForPng = false) =>
+            retainForPng
+                ? (_captureForPngTest ?? throw new NotSupportedException("Rebuild native DLL for exact PNG qualification."))(handle, slot, destination, capacity)
+                : _capture(handle, slot, destination, capacity);
         public IntPtr SharedHandle(IntPtr handle, int slot) => _shared(handle, slot);
         public int SurfaceCount(IntPtr handle) => _count(handle);
         public string Error(IntPtr handle) =>
