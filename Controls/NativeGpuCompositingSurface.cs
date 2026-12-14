@@ -478,7 +478,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             try
             {
                 if (await RestartAtTargetSizeAsync(plan, operation) && pendingStill is { } time &&
-                    stillEpoch == _stillRequestEpoch)
+                    operation == _lifecycle && stillEpoch == _stillRequestEpoch)
                     RequestStillTime(time);
             }
             catch (Exception ex)
@@ -555,7 +555,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         var target = TargetSize();
         var larger = previous.Height > 0 && target.Height > previous.Height;
         if (await StartCoreAsync(plan, target, reportFailure: !larger, operation: operation))
-            return true;
+            return operation == _lifecycle && _ready;
         if (!larger || operation != _lifecycle) return false;
         _heightCap = previous.Height;
         DiagnosticsLog.Write($"Native GPU output {target.Width}×{target.Height} " +
@@ -713,7 +713,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             Ready?.Invoke("HLSL native GPU composition · " + plan.Layers.Count +
                 " source(s) · " + size.Width + "×" + size.Height +
                 " · three output textures");
-            return true;
+            return operation == _lifecycle && _ready;
         }
         catch (Exception ex)
         {
@@ -1285,7 +1285,11 @@ internal sealed class NativeGpuCompositingSurface : Control
         await previous;
         if (BeforeRetirementForTest is { } beforeRetirement) await beforeRetirement();
         try { await warm; }
-        catch (Exception ex) { DiagnosticsLog.LogIgnored("GPU lookahead teardown", ex); }
+        catch (Exception ex)
+        {
+            DiagnosticsLog.LogIgnored("GPU lookahead teardown", ex);
+            throw; // A faulted disposal cannot certify ownership retirement.
+        }
         finally { cancellation?.Dispose(); }
         var reserved = _preparedLookahead;
         _preparedLookahead = null;
@@ -1294,6 +1298,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         catch (Exception ex)
         {
             DiagnosticsLog.LogIgnored("GPU compositor worker teardown", ex);
+            throw;
         }
         if (_visual is not null)
         {
@@ -1332,13 +1337,12 @@ internal sealed class NativeGpuCompositingSurface : Control
         _surface = null;
         _interop = null;
         var compositor = _compositor;
-        _compositor = null;
-        // The pool may release FFmpeg and D3D resources on close. Avoid
-        // blocking the UI, and join teardown before another surface opens.
+        // Keep the owner rooted until its close acknowledges completion.
         if (compositor is not null)
             await Task.Run(() => compositor.Dispose(discardDecoders));
         else if (discardDecoders)
             await Task.Run(NativeGpuCompositor.ClearDecoderPool);
+        _compositor = null;
         _lastPresentedSlot = -1;
         _lastGpuPresentationAt = 0;
         _latestAudioFrame = -1;
