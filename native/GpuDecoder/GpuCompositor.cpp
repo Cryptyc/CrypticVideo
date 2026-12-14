@@ -2799,6 +2799,61 @@ public:
         for(auto& entry:_scrub)if(entry.end>=index)DropScrub(entry);
     }
 
+    // Serialized render-worker operation. Build all new identities before
+    // transferring any old source ownership. Retain compatible decoders;
+    // new media opens lazily in Render under its existing memory budget.
+    void RebindSources(const wchar_t* const* paths,int count) {
+        if(!_poolHealthy || _hdrProfile || _transparent || _exportEncoder ||
+           !paths || count<1 || count>kMaxStages)
+            throw std::runtime_error("Invalid rolling SDR source plan.");
+        Check(_device->GetDeviceRemovedReason(),"GPU device removed before source rebind");
+        for(const auto& s:_sources) if(s->acquired)
+            throw std::runtime_error("Source rebind requires a fenced frame.");
+        std::vector<std::unique_ptr<Source>> next(static_cast<size_t>(count));
+        std::vector<int> reuse(static_cast<size_t>(count),-1);
+        std::vector<bool> used(_sources.size(),false);
+        int videos=0;
+        for(int i=0;i<count;++i) {
+            if(!paths[i]) throw std::runtime_error("Null rolling source.");
+            std::wstring path(paths[i]);
+            const bool still=path.size()>=4 && _wcsicmp(path.c_str()+path.size()-4,L".png")==0;
+            if(!path.empty() && !still && ++videos>kMaxDecoders)
+                throw std::runtime_error("Rolling plan exceeds native decoder budget.");
+            for(int j=0;j<Count();++j)
+                if(!used[j] && _wcsicmp(path.c_str(),_sources[j]->path.c_str())==0) {
+                    reuse[i]=j; used[j]=true; break;
+                }
+            if(reuse[i]>=0) continue;
+            auto source=std::make_unique<Source>();
+            source->path=path; source->adjustment=path.empty(); source->still=still;
+            if(!source->adjustment) {
+                source->expectedFile=Identify(path);
+                source->identity=MakeIdentity(path,source->expectedFile);
+                VerifySource(*source);
+            }
+            next[i]=std::move(source);
+        }
+        DropPrefixes(); DropEffectCache(); DropScrubCache(); DropHistoryScratch();
+        for(auto& entry:_maskCache)DropMask(entry);
+        _scopes.Invalidate(); _scopeSnapshotReady=false;
+        SampleMemory();
+        for(int j=0;j<Count();++j) {
+            if(used[j])continue;
+            auto& source=_sources[j];
+            if(source->decoder && _hasAdapterId && !MemoryPressured() &&
+                source->decoderKey.file.Matches(Identify(source->path))) {
+                source->view.Reset(); source->mutex.Reset(); source->texture.Reset();
+                auto handle=source->decoder; source->decoder=nullptr;
+                gDecoderPool.Put(handle,source->decoderKey,_poolEpoch);
+            }
+        }
+        for(int i=0;i<count;++i)
+            if(reuse[i]>=0)next[i]=std::move(_sources[reuse[i]]);
+        _sources=std::move(next);
+        _identityFresh.fill(false);
+        _framePts.fill(std::numeric_limits<int64_t>::min());
+    }
+
     void DiscardOwnDecoders() noexcept {_poolHealthy=false;}
 
     void InvalidatePool() noexcept {
@@ -3568,6 +3623,14 @@ __declspec(dllexport) int __cdecl cv_composite_render(
         compositor->SetError(ex);
         return -1;
     } catch(...) {compositor->InvalidatePool();return -1;}
+}
+__declspec(dllexport) int __cdecl cv_composite_rebind_sources(
+    void* handle,const wchar_t* const* paths,int count) noexcept {
+    if(!handle)return -1;
+    auto* c=reinterpret_cast<Compositor*>(handle);
+    try {c->RebindSources(paths,count);return 0;}
+    catch(const std::exception& ex) {c->InvalidatePool();c->SetError(ex);return -1;}
+    catch(...) {c->InvalidatePool();return -1;}
 }
 __declspec(dllexport) int __cdecl cv_composite_replace_still(
     void* handle,int index,const wchar_t* path) noexcept {
