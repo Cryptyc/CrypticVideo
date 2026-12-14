@@ -79,6 +79,22 @@ internal sealed class NativeGpuCompositor : IDisposable
     internal IncrementalCacheStats? ReadIncrementalCacheStats() =>
         _handle == IntPtr.Zero ? null : _api.IncrementalStats(_handle);
 
+    [StructLayout(LayoutKind.Sequential)]
+    internal readonly struct ScrubCacheStats
+    {
+        public readonly ulong PrefixHits, FinalHits, Writes, Evictions, ResidentBytes;
+    }
+
+    internal ScrubCacheStats? ReadScrubCacheStats() =>
+        _handle == IntPtr.Zero ? null : _api.ScrubStats(_handle);
+
+    internal void SetScrubCache(bool enabled)
+    {
+        if (_handle == IntPtr.Zero)
+            throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        _api.SetScrubCache(_handle, enabled);
+    }
+
     // Called by the same single worker as Render, before returning to UI.
     internal FrameMetrics ReadMetrics() =>
         _handle == IntPtr.Zero ? FrameMetrics.Unavailable :
@@ -219,6 +235,14 @@ internal sealed class NativeGpuCompositor : IDisposable
             RendererProfiler.Observe("GPU graph independent effect writes (session)", graph.EffectWrites);
             RendererProfiler.Observe("GPU graph resident effect bytes", graph.EffectResidentBytes);
             RendererProfiler.Observe("GPU graph effect evictions (session)", graph.EffectEvictions);
+        }
+        if (RendererProfiler.Enabled && ReadScrubCacheStats() is { } scrub)
+        {
+            RendererProfiler.Observe("GPU scrub history prefix hits (session)", scrub.PrefixHits);
+            RendererProfiler.Observe("GPU scrub history final hits (session)", scrub.FinalHits);
+            RendererProfiler.Observe("GPU scrub history writes (session)", scrub.Writes);
+            RendererProfiler.Observe("GPU scrub history evictions (session)", scrub.Evictions);
+            RendererProfiler.Observe("GPU scrub history resident bytes", scrub.ResidentBytes);
         }
         return FrameStatus.Presented;
     }
@@ -437,6 +461,16 @@ internal sealed class NativeGpuCompositor : IDisposable
         private delegate int IncrementalStatsDelegate(IntPtr handle, out IncrementalCacheStats stats);
         internal IncrementalCacheStats? IncrementalStats(IntPtr handle) =>
             _incrementalStats is not null && _incrementalStats(handle, out var stats) == 0 ? stats : null;
+        private readonly SetScrubCacheDelegate? _setScrubCache;
+        private readonly ScrubStatsDelegate? _scrubStats;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate void SetScrubCacheDelegate(IntPtr handle, int enabled);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int ScrubStatsDelegate(IntPtr handle, out ScrubCacheStats stats);
+        internal void SetScrubCache(IntPtr handle, bool enabled) =>
+            _setScrubCache?.Invoke(handle, enabled ? 1 : 0);
+        internal ScrubCacheStats? ScrubStats(IntPtr handle) =>
+            _scrubStats is not null && _scrubStats(handle, out var stats) == 0 ? stats : null;
         private readonly InputWaitDelegate? _inputWait;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate double InputWaitDelegate(IntPtr handle);
@@ -545,6 +579,10 @@ internal sealed class NativeGpuCompositor : IDisposable
                 _replaceStill = Marshal.GetDelegateForFunctionPointer<ReplaceStillDelegate>(replaceStill);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_prefix_cache_stats", out var graphStats))
                 _incrementalStats = Marshal.GetDelegateForFunctionPointer<IncrementalStatsDelegate>(graphStats);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_set_scrub_cache", out var setScrub))
+                _setScrubCache = Marshal.GetDelegateForFunctionPointer<SetScrubCacheDelegate>(setScrub);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_scrub_cache_stats", out var scrubStats))
+                _scrubStats = Marshal.GetDelegateForFunctionPointer<ScrubStatsDelegate>(scrubStats);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_input_wait_ms", out var inputWait))
                 _inputWait = Marshal.GetDelegateForFunctionPointer<InputWaitDelegate>(inputWait);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_trim_paused", out var paused))
