@@ -2826,7 +2826,7 @@ public:
     // Serialized render-worker operation. Build all new identities before
     // transferring any old source ownership. Retain compatible decoders;
     // new media opens lazily in Render under its existing memory budget.
-    void RebindSources(const wchar_t* const* paths,int count) {
+    void RebindSources(const wchar_t* const* paths,int count,Compositor* prepared=nullptr) {
         if(!_poolHealthy || _hdrProfile || _transparent || _exportEncoder || _pngEncoder ||
            !paths || count<1 || count>kMaxStages)
             throw std::runtime_error("Invalid rolling SDR source plan.");
@@ -2856,6 +2856,36 @@ public:
                 VerifySource(*source);
             }
             next[i]=std::move(source);
+        }
+        // Consume a private, completed lookahead session directly. Its
+        // decoder leases cannot be evicted by the process-wide idle pool.
+        // No warm device is used concurrently with this transfer.
+        if(prepared && prepared!=this && prepared->_poolHealthy &&
+           !prepared->_hdrProfile && prepared->_width==_width && prepared->_height==_height &&
+           prepared->_device->GetDeviceRemovedReason()==S_OK && !MemoryPressured()) {
+            for(auto& source:next) {
+                if(!source || source->adjustment || source->still)continue;
+                const DecoderKey key{Identify(source->path),_adapterId,_width,_height};
+                for(auto& candidate:prepared->_sources) {
+                    if(!candidate->decoder || candidate->acquired ||
+                       !candidate->decoderKey.Matches(key) ||
+                       _wcsicmp(candidate->path.c_str(),source->path.c_str())!=0)continue;
+                    candidate->view.Reset();candidate->mutex.Reset();candidate->texture.Reset();
+                    source->decoder=candidate->decoder;candidate->decoder=nullptr;
+                    source->decoderKey=key;
+                    try {
+                        if(!cv_gpu_prepare_reuse(source->decoder))
+                            throw std::runtime_error("Prepared decoder no longer reusable.");
+                        BindDecoder(*source);
+                        VerifySource(*source);
+                    } catch(...) {
+                        // Cold open remains the safe fallback; never pool
+                        // a failed prepared decoder.
+                        CloseDecoder(*source);
+                    }
+                    break;
+                }
+            }
         }
         DropPrefixes(); DropEffectCache(); DropScrubCache(); DropHistoryScratch();
         for(auto& entry:_maskCache)DropMask(entry);
@@ -3653,6 +3683,14 @@ __declspec(dllexport) int __cdecl cv_composite_rebind_sources(
     if(!handle)return -1;
     auto* c=reinterpret_cast<Compositor*>(handle);
     try {c->RebindSources(paths,count);return 0;}
+    catch(const std::exception& ex) {c->InvalidatePool();c->SetError(ex);return -1;}
+    catch(...) {c->InvalidatePool();return -1;}
+}
+__declspec(dllexport) int __cdecl cv_composite_rebind_prepared(
+    void* handle,const wchar_t* const* paths,int count,void* prepared) noexcept {
+    if(!handle || !prepared || handle==prepared)return -1;
+    auto* c=reinterpret_cast<Compositor*>(handle);
+    try {c->RebindSources(paths,count,reinterpret_cast<Compositor*>(prepared));return 0;}
     catch(const std::exception& ex) {c->InvalidatePool();c->SetError(ex);return -1;}
     catch(...) {c->InvalidatePool();return -1;}
 }
