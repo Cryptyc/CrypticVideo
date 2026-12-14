@@ -3641,7 +3641,8 @@ __declspec(dllexport) int __cdecl cv_composite_hdr_present(void* handle,int slot
 __declspec(dllexport) unsigned int __cdecl cv_composite_abi() noexcept {
     // ABI 12 adds explicit ring successor indices to mask vertices.
     // ABI 15 adds ordered raster effect opcodes and the AdvancedColour.w flag.
-    return 19;
+    // ABI 20 adds strict cached PTS (Additional.w == 2) and reclaimed-source handoff.
+    return 20;
 }
 static int OpenComposite(const wchar_t* const* paths,int count,int width,int height,int profile,void** result,bool transparent=false) noexcept {
     if(!result) return -1;
