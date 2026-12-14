@@ -2865,8 +2865,11 @@ public:
         if(prepared && prepared!=this && prepared->_poolHealthy &&
            !prepared->_hdrProfile && prepared->_width==_width && prepared->_height==_height &&
            prepared->_device->GetDeviceRemovedReason()==S_OK && !MemoryPressured()) {
-            for(auto& source:next) {
-                if(!source || source->adjustment || source->still)continue;
+            for(int i=0;i<count;++i) {
+                // A matching topology does not imply a resident decoder.
+                // Adopt a reservation into a reused but reclaimed source too.
+                auto* source=reuse[i]>=0?_sources[reuse[i]].get():next[i].get();
+                if(!source || source->adjustment || source->still || source->decoder)continue;
                 const DecoderKey key{Identify(source->path),_adapterId,_width,_height};
                 for(auto& candidate:prepared->_sources) {
                     if(!candidate->decoder || candidate->acquired ||
@@ -3271,13 +3274,14 @@ public:
                     }
                 }
                 const bool exactClock=layers[i].additional.w==1;
+                const bool strictPts=exactClock || layers[i].additional.w==2;
                 _sources[i]->repeatableFrame=false;
                 const bool canonical=_scrubEnabled && !_hdrProfile && !_exportEncoder &&
                     !HasTemporal(times,layers);
                 int64_t identity=std::numeric_limits<int64_t>::min();
                 const int decoded=canonical ?
-                    cv_gpu_decode_scrub(_sources[i]->decoder,times[i],0,&pts,&bits,exactClock?1:0,&identity) :
-                    (_exportEncoder || _pngEncoder || exactClock) ?
+                    cv_gpu_decode_scrub(_sources[i]->decoder,times[i],0,&pts,&bits,strictPts?1:0,&identity) :
+                    (_exportEncoder || _pngEncoder || strictPts) ?
                     cv_gpu_decode_export(_sources[i]->decoder,times[i],0,&pts,&bits) :
                     cv_gpu_decode(_sources[i]->decoder,times[i],0,&pts,&bits);
                 _inputWaitMs+=cv_gpu_input_wait_ms(_sources[i]->decoder);
