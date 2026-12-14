@@ -96,6 +96,61 @@ internal static class NativePrerenderP1Checks
             throw new InvalidOperationException("Alpha and hardware H264 protocols overlap.");
     }
 
+    private static async Task RenderFrameAsync(NativeGpuCompositor renderer, GpuCompositePlan plan,
+        double time, CancellationToken token)
+    {
+        var (times, layers) = plan.Evaluate(time);
+        var wait = Stopwatch.StartNew();
+        while (renderer.Render(times, layers, 0, out _) == NativeGpuCompositor.FrameStatus.Busy)
+        {
+            token.ThrowIfCancellationRequested();
+            if (wait.Elapsed > TimeSpan.FromSeconds(5))
+                throw new TimeoutException("GPU qualification frame did not become ready.");
+            await Task.Delay(20, token);
+        }
+    }
+
+    private static async Task CheckLosslessPixelsAsync(RenderSequence scene, MediaAsset media,
+        string root, CancellationToken token)
+    {
+        // Compare GPU-generated PNG against the same exact source frame
+        // rendered through the same compositor. Diagnostic readback is test-only.
+        var plan = GpuCompositePlan.Build(scene, new[] { media }, exactFramePlayback: true);
+        foreach (var width in new[] { 960, 1920, 3840 })
+        {
+            int height = width * 9 / 16;
+            using var renderer = NativeGpuCompositor.OpenPaths(plan.SourcePaths, width, height, transparent: true);
+            renderer.BeginPngEncoding();
+            var packet = new byte[NativeGpuCompositor.MaximumPngPacket(width, height)];
+            foreach (var frame in new[] { 0, 1, 2 })
+            {
+                double time = SequenceTimecode.SecondsAt(frame, scene.FrameRate);
+                await RenderFrameAsync(renderer, plan, time, token);
+                var expected = renderer.CaptureFrame(0, width, height);
+                await RenderFrameAsync(renderer, plan, time, token);
+                int count = renderer.EncodePngPacket(0, packet);
+                var png = Path.Combine(root, $"gpu-{width}-{frame}.png");
+                using (var stream = File.Create(png)) stream.Write(packet, 0, count);
+                var info = new ProcessStartInfo
+                {
+                    FileName = FfmpegMediaService.FindTool("ffmpeg"), UseShellExecute = false,
+                    RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true
+                };
+                foreach (var arg in new[] { "-v", "error", "-i", png, "-frames:v", "1",
+                    "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1" }) info.ArgumentList.Add(arg);
+                await using var decoder = await ChildProcess.StartScheduledAsync(info, "GPU PNG exact pixels",
+                    token, GlobalResourceManager.Priority.Normal);
+                var actual = new byte[expected.Length];
+                await decoder.Process.StandardOutput.BaseStream.ReadExactlyAsync(actual, decoder.ExecutionToken);
+                await decoder.Process.WaitForExitAsync(decoder.ExecutionToken);
+                decoder.ThrowIfStopped();
+                if (decoder.Process.ExitCode != 0 || !expected.AsSpan().SequenceEqual(actual))
+                    throw new InvalidOperationException($"GPU PNG is not pixel-exact at {width} frame {frame}.");
+                File.Delete(png);
+            }
+        }
+    }
+
     internal static async Task HardwareAsync(string fixture)
     {
         if (!NativeGpuDecoder.IsInstalled)
@@ -116,6 +171,7 @@ internal static class NativePrerenderP1Checks
             Environment.SetEnvironmentVariable(NativeGpuPrerender.OptInVariable, "1");
             Environment.SetEnvironmentVariable(NativeGpuPrerender.PlaybackOptInVariable, "1");
             var scene = Scene(source, media.ColourInfo);
+            await CheckLosslessPixelsAsync(scene, media, root, token);
             var duration = await ClipIntermediateRender.ProbeVideoDurationAsync(source, token);
             var window = ClipIntermediateRender.Plan(scene, "selected", duration, 3);
             var alphaPath = Path.Combine(root, "alpha.mkv");
@@ -174,11 +230,51 @@ internal static class NativePrerenderP1Checks
                     }
                     renderer.DiscardFrame(0); // No readback needed to present/recycle a GPU cache frame.
                 }
+                // A requested range inside a tile must route the other
+                // frames back to live GPU, rather than extending the cache.
+                prepared.Dispose();
+                cache.SetManualRange(ManualPrerenderRange.Create(2d / 30, 4d / 30,
+                    opaqueScene.DurationSeconds, opaqueScene.FrameRate, 0, 960));
+                cache.Schedule(opaqueScene, 0, token);
+                while (cache.ManualStatus.Ready != 1)
+                {
+                    if (cache.ManualStatus.Failed > 0)
+                        throw new InvalidOperationException("Partial native tile failed: " + cache.ManualFailure);
+                    await Task.Delay(100, token);
+                }
+                using var rolling = await NativeCachePlayback.PrepareAsync(cache, opaqueScene, token, new[] { media });
+                if (rolling.Spans.Count != 3 || rolling.Spans[0].Cached ||
+                    !rolling.Spans[1].Cached || rolling.Spans[2].Cached || rolling.UsesSoftwareFallback)
+                    throw new InvalidOperationException("Rolling cache range was not split correctly.");
+                using (var renderer = NativeGpuCompositor.Open(rolling.Plan, 960, 540))
+                {
+                    foreach (var frame in new[] { 0, 2, 4, 2, 0 })
+                    {
+                        double time = SequenceTimecode.SecondsAt(frame, opaqueScene.FrameRate);
+                        var plan = rolling.PlanAt(time) ??
+                            throw new InvalidOperationException("Expected live or cached GPU plan.");
+                        renderer.ApplySourcePaths(plan.SourcePaths, rolling: true);
+                        await RenderFrameAsync(renderer, plan, time, token);
+                        renderer.DiscardFrame(0);
+                    }
+                }
+                using (var cancelled = new CancellationTokenSource())
+                {
+                    cancelled.Cancel();
+                    bool rejected = false;
+                    try
+                    {
+                        using var unused = await NativeCachePlayback.PrepareAsync(cache, opaqueScene,
+                            cancelled.Token, new[] { media });
+                    }
+                    catch (OperationCanceledException) { rejected = true; }
+                    if (!rejected) throw new InvalidOperationException("Cancelled cache preparation was admitted.");
+                }
                 cache.SetManualViewerBypass(true);
-                if (prepared.IsCurrent) throw new InvalidOperationException("FX bypass retained GPU cache ownership.");
+                if (rolling.IsCurrent) throw new InvalidOperationException("FX bypass retained GPU cache ownership.");
                 cache.SetManualViewerBypass(false);
                 cache.SetManualRange(null);
-                if (prepared.IsCurrent) throw new InvalidOperationException("Restore retained GPU cache ownership.");
+                if (rolling.IsCurrent) throw new InvalidOperationException("Restore retained GPU cache ownership.");
             }
             finally { await cache.ClearAsync(); }
         }
