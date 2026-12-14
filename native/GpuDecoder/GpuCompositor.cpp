@@ -3304,7 +3304,7 @@ public:
                 if(acquire!=S_OK)
                     throw std::runtime_error("D3D11VA source mutex was abandoned or unavailable.");
                 source.acquired=true;
-                if((_exportEncoder || _pngEncoder || exactClock || layers[i].advancedColour.w>.5f) && bits!=(_hdrProfile?10:8))
+                if((_exportEncoder || _pngEncoder || strictPts || layers[i].advancedColour.w>.5f) && bits!=(_hdrProfile?10:8))
                     throw std::runtime_error("Native effect/export source changed from the required bit depth.");
                 // Strict decode validated its tolerance. Loose-clock reuse
                 // is conservative: do not skip a request for an earlier
@@ -3321,7 +3321,7 @@ public:
                     _effectCache[i].valid=false;
                     EnsureStackShader();
                 }
-                source.repeatableFrame=std::isfinite(pts) && (exactClock || pts>=times[i]) &&
+                source.repeatableFrame=std::isfinite(pts) && (strictPts || pts>=times[i]) &&
                     (!canonical || identity!=std::numeric_limits<int64_t>::min());
             }
             // Allocate the mandatory suffix effect targets before any
