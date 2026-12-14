@@ -292,6 +292,22 @@ internal sealed class NativeGpuCompositor : IDisposable
         return pixels;
     }
 
+    internal static int MaximumPngPacket(int width, int height) =>
+        checked((3 + (9 * (4 * width + 1) + 80 + 31) / 32) * height * 4 + 128);
+
+    internal void BeginPngEncoding()
+    {
+        if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        _api.BeginPng(_handle);
+    }
+
+    internal int EncodePngPacket(int slot, byte[] packet)
+    {
+        if (_handle == IntPtr.Zero) throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        using var pin = new PinnedArray<byte>(packet);
+        return _api.EncodePng(_handle, slot, pin.Pointer, packet.Length);
+    }
+
     // Additive export binding. ABI-8 preview DLLs without export stay usable and
     // simply cannot enter the opt-in native export path.
     internal void BeginExport(string path, bool hevc, int rateNumerator,
@@ -460,6 +476,26 @@ internal sealed class NativeGpuCompositor : IDisposable
         private delegate int MaskStatsDelegate(IntPtr handle,out MaskCacheStats stats);
         internal MaskCacheStats? MaskStats(IntPtr handle) =>
             _maskStats is not null && _maskStats(handle,out var stats)==0?stats:null;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int PngOpenDelegate(IntPtr handle);
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int PngPacketDelegate(IntPtr handle, int slot, IntPtr buffer, int capacity);
+        private readonly PngOpenDelegate? _pngOpen;
+        private readonly PngPacketDelegate? _pngPacket;
+        internal void BeginPng(IntPtr handle)
+        {
+            if (_pngOpen is null || _pngPacket is null)
+                throw new NotSupportedException("Rebuild native GPU DLL for lossless PNG encoding.");
+            if (_pngOpen(handle) != 0)
+                throw new InvalidOperationException("GPU PNG encoder open failed: " + Error(handle));
+        }
+        internal int EncodePng(IntPtr handle, int slot, IntPtr buffer, int capacity)
+        {
+            int length = _pngPacket?.Invoke(handle, slot, buffer, capacity) ?? -1;
+            if (length <= 0 || length > capacity)
+                throw new InvalidOperationException("GPU PNG encoding failed: " + Error(handle));
+            return length;
+        }
         private readonly RebindSourcesDelegate? _rebindSources;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int RebindSourcesDelegate(IntPtr handle, IntPtr paths, int count);
@@ -611,6 +647,12 @@ internal sealed class NativeGpuCompositor : IDisposable
                 _metrics = Marshal.GetDelegateForFunctionPointer<MetricsDelegate>(metrics);
             if(NativeLibrary.TryGetExport(dll,"cv_composite_mask_cache_stats",out var maskStats))
                 _maskStats=Marshal.GetDelegateForFunctionPointer<MaskStatsDelegate>(maskStats);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_png_open", out var pngOpen) &&
+                NativeLibrary.TryGetExport(dll, "cv_composite_png_packet", out var pngPacket))
+            {
+                _pngOpen = Marshal.GetDelegateForFunctionPointer<PngOpenDelegate>(pngOpen);
+                _pngPacket = Marshal.GetDelegateForFunctionPointer<PngPacketDelegate>(pngPacket);
+            }
             if (NativeLibrary.TryGetExport(dll, "cv_composite_rebind_sources", out var rebindSources))
                 _rebindSources = Marshal.GetDelegateForFunctionPointer<RebindSourcesDelegate>(rebindSources);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_replace_still", out var replaceStill))
