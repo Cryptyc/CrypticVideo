@@ -90,6 +90,7 @@
                <Separator/>
                <MenuItem Header="Render in Place / Timeline Range…" Click="RenderInPlace_Click"/>
                <MenuItem Header="Render Independent Clip with Alpha…" Click="RenderClipIntermediate_Click"/>
+               <MenuItem Header="Restore Independent Clip Previews" Click="RestoreClipIntermediate_Click"/>
                <MenuItem Header="Toggle GPU Pre-render Playback" Click="PlayNativeCache_Click"/>
                <MenuItem Header="Manage Pre-render Regions…" Click="PreRenderStatus_Click"/>
                <MenuItem Header="Restore All Pre-render Regions" Click="RestorePreRender_Click"/>
