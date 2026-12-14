@@ -2379,7 +2379,7 @@ public partial class MainWindow : Window
                 _gpuCompositeSurface?.IsReady == true)
             {
                 _gpuCompositeSurface.ConfigureQuality(
-                    _gpuCompositePlan.PreparedByFfmpeg
+                    (_nativeCachePlayback is not null || _gpuCompositePlan.PreparedByFfmpeg)
                         ? _gpuPreparedMonitorHighQuality
                             ? PreviewResolutionMode.Balanced
                             : PreviewResolutionMode.Performance
