@@ -161,8 +161,13 @@ internal sealed class NativeCachePlayback : IDisposable
                         {
                             try
                             {
-                                live = GpuCompositePlan.Build(original with
-                                { Clips = active.Select(c => c.clip).ToArray() }, liveMedia);
+                                var liveSequence = original with
+                                { Clips = active.Select(c => c.clip).ToArray() };
+                                // A rolling source rebind discards history. Until
+                                // history reconstruction is qualified, let the
+                                // canonical software graph own clock-sensitive spans.
+                                live = TemporalVideoHistory.HasClockEffects(liveSequence)
+                                    ? null : GpuCompositePlan.Build(liveSequence, liveMedia);
                             }
                             catch (Exception ex) when (ex is NotSupportedException or ArgumentException or InvalidOperationException)
                             { live = null; }
