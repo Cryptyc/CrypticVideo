@@ -11,6 +11,7 @@ internal static class NativeExportWorker
 {
     internal const string Argument = "--native-export-worker";
     private const int Magic = 0x43564541; // CVEA: extended ordered-effect descriptors
+    private const int PrerenderMagic = 0x43565052; // CVPR: lossless SDR composite
     private const byte Ack = 0xAC;
     private static readonly TimeSpan OperationLimit = TimeSpan.FromSeconds(45);
 
@@ -39,12 +40,12 @@ internal static class NativeExportWorker
 
     internal static byte[] Header(IReadOnlyList<string> paths, int width, int height,
         string output, bool hevc, int numerator, int denominator, int bitrate, long count,
-        int hdrProfile=0,int cll=0,int fall=0)
+        int hdrProfile=0,int cll=0,int fall=0, long? prerenderMaximumBytes=null)
     {
         using var stream = new MemoryStream();
         using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true))
         {
-            writer.Write(Magic);
+            writer.Write(prerenderMaximumBytes.HasValue ? PrerenderMagic : Magic);
             writer.Write(paths.Count);
             writer.Write(width); writer.Write(height);
             writer.Write(output); writer.Write(hevc);
@@ -52,6 +53,7 @@ internal static class NativeExportWorker
             writer.Write(bitrate); writer.Write(count);
             writer.Write(hdrProfile); writer.Write(cll); writer.Write(fall);
             foreach (var path in paths) writer.Write(path);
+            if (prerenderMaximumBytes is { } maximum) writer.Write(maximum);
         }
         return stream.ToArray();
     }
@@ -71,11 +73,14 @@ internal static class NativeExportWorker
 
     internal static async Task EncodeAsync(GpuCompositePlan plan, RenderSequence sequence,
         ExportSettings settings, string path, long count,
-        IProgress<RenderProgress>? progress, CancellationToken token)
+        IProgress<RenderProgress>? progress, CancellationToken token,
+        long? prerenderMaximumBytes = null)
     {
-        using var measure = RendererProfiler.Measure("Native D3D11/NVENC export wall");
+        using var measure = RendererProfiler.Measure(prerenderMaximumBytes.HasValue ?
+            "Native D3D11/FFV1 pre-render wall" : "Native D3D11/NVENC export wall");
         await using var child = await ChildProcess.StartScheduledAsync(CreateStartInfo(),
-            "Isolated native GPU export", token, GlobalResourceManager.Priority.Normal,
+            prerenderMaximumBytes.HasValue ? "Isolated native GPU pre-render" : "Isolated native GPU export",
+            token, GlobalResourceManager.Priority.Normal,
             cpu: 2, disk: 2).ConfigureAwait(false);
         var process = child.Process;
         var input = process.StandardInput.BaseStream;
@@ -86,7 +91,7 @@ internal static class NativeExportWorker
                 settings.Codec == ExportVideoCodec.Hevc, sequence.FrameRate.Numerator,
                 sequence.FrameRate.Denominator, settings.VideoBitrateKbps, count,
                 (int)plan.NativeHdrProfile, sequence.ColourSettings?.ExportMaxCll ?? 0,
-                sequence.ColourSettings?.ExportMaxFall ?? 0),
+                sequence.ColourSettings?.ExportMaxFall ?? 0, prerenderMaximumBytes),
                 input, output, process, child.ExecutionToken).ConfigureAwait(false);
             var report = Stopwatch.StartNew();
             for (long index = 0; index < count; index++)
@@ -180,7 +185,10 @@ internal static class NativeExportWorker
             using var input = Console.OpenStandardInput();
             using var output = Console.OpenStandardOutput();
             using var reader = new BinaryReader(input);
-            if (reader.ReadInt32() != Magic) throw new InvalidDataException("Invalid native worker protocol.");
+            var magic = reader.ReadInt32();
+            if (magic != Magic && magic != PrerenderMagic)
+                throw new InvalidDataException("Invalid native worker protocol.");
+            var prerender = magic == PrerenderMagic;
             var stages = reader.ReadInt32();
             var width = reader.ReadInt32();
             var height = reader.ReadInt32();
@@ -201,6 +209,17 @@ internal static class NativeExportWorker
                 throw new InvalidDataException("Invalid native worker export settings.");
             var paths = new string[stages];
             for (var i = 0; i < stages; i++) paths[i] = reader.ReadString();
+            if (prerender)
+            {
+                var maximum = reader.ReadInt64();
+                if (hdrProfile != 0 || count > BackgroundPreviewCache.SegmentFrames ||
+                    width is not (960 or 1920 or 3840) || height != width * 9 / 16 ||
+                    maximum < 1024 * 1024 || maximum > 16384L * 1024 * 1024)
+                    throw new InvalidDataException("Invalid native pre-render settings.");
+                RunPrerender(input, output, paths, width, height, path,
+                    numerator, denominator, count, maximum);
+                return 0;
+            }
             var renderer = NativeGpuCompositor.OpenPaths(paths, width, height,hdrProfile);
             try
             {
@@ -240,4 +259,86 @@ internal static class NativeExportWorker
             return 1;
         }
     }
+
+    // The worker is already assigned to the editor's kill-on-close job.
+    // FFmpeg inherits that job and the parent's single scheduler reservation;
+    // do not acquire a second managed lease while holding the first.
+    private static void RunPrerender(Stream input, Stream output,
+        string[] paths, int width, int height, string destination,
+        int numerator, int denominator, long count, long maximum)
+    {
+        var info = new ProcessStartInfo
+        {
+            FileName = FfmpegMediaService.FindTool("ffmpeg"),
+            UseShellExecute = false, CreateNoWindow = true,
+            RedirectStandardInput = true, RedirectStandardError = true,
+            RedirectStandardOutput = true
+        };
+        string Number(long n) => n.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        foreach (var arg in new[] { "-hide_banner", "-loglevel", "error",
+            "-nostdin", "-f", "rawvideo", "-pixel_format", "bgra",
+            "-video_size", $"{width}x{height}", "-framerate",
+            new Models.SequenceFrameRate(numerator, denominator).Ffmpeg,
+            "-i", "pipe:0", "-an", "-c:v", "ffv1", "-level", "3",
+            "-pix_fmt", "bgra", "-threads", "2", "-frames:v", Number(count),
+            "-fs", Number(maximum), "-progress", "pipe:1", "-nostats",
+            "-f", "matroska", "-y", destination })
+            info.ArgumentList.Add(arg);
+        using var encoder = Process.Start(info) ??
+            throw new InvalidOperationException("Could not start lossless pre-render encoder.");
+        var errors = ChildProcess.ReadTailAsync(encoder.StandardError, 8192);
+        var progress = ChildProcess.ReadTailAsync(encoder.StandardOutput, 8192);
+        try
+        {
+            var renderer = NativeGpuCompositor.OpenPaths(paths, width, height);
+            try
+            {
+                void Ready() { output.WriteByte(Ack); output.Flush(); }
+                Ready();
+                var times = new double[paths.Length];
+                var layers = new GpuLayerConstants[paths.Length];
+                var pixels = encoder.StandardInput.BaseStream;
+                for (long frame = 0; frame < count; frame++)
+                {
+                    input.ReadExactly(MemoryMarshal.AsBytes(times.AsSpan()));
+                    input.ReadExactly(MemoryMarshal.AsBytes(layers.AsSpan()));
+                    var wait = Stopwatch.StartNew();
+                    while (renderer.Render(times, layers, 0, out _) ==
+                        NativeGpuCompositor.FrameStatus.Busy)
+                    {
+                        if (wait.Elapsed > TimeSpan.FromSeconds(5))
+                            throw new TimeoutException("Native pre-render frame did not become ready.");
+                        Thread.Sleep(10);
+                    }
+                    var captured = renderer.CaptureFrame(0, width, height);
+                    pixels.Write(captured);
+                    Ready();
+                }
+                if (input.ReadByte() != -1)
+                    throw new InvalidDataException("Unexpected data after pre-render frame count.");
+                encoder.StandardInput.Close();
+                encoder.WaitForExit();
+                var report = progress.GetAwaiter().GetResult();
+                var error = errors.GetAwaiter().GetResult();
+                var last = report.Split('\n').Select(line => line.Trim())
+                    .LastOrDefault(line => line.StartsWith("frame=", StringComparison.Ordinal));
+                if (encoder.ExitCode != 0 || last is null ||
+                    !long.TryParse(last.AsSpan(6), System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture, out var written) ||
+                    written != count || !report.Contains("progress=end", StringComparison.Ordinal) ||
+                    !File.Exists(destination) || new FileInfo(destination).Length <= 1024 ||
+                    new FileInfo(destination).Length > maximum)
+                    throw new IOException("Incomplete native pre-render: " + error);
+            }
+            finally { renderer.DisposeUnpooled(); }
+            output.WriteByte(Ack);
+            output.Flush();
+        }
+        finally
+        {
+            ChildProcess.Kill(encoder);
+            encoder.WaitForExit();
+        }
+    }
+
 }
