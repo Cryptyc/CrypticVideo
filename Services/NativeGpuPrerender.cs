@@ -108,6 +108,7 @@ internal static class NativeGpuPrerender
                     encoded.PixelFormat != "yuv420p" ||
                     encoded.ColourInfo.Detected != SourceColourOverride.Rec709 ||
                     encoded.ColourInfo.FullRange || encoded.ColourInfo.Rgb ||
+                    !double.IsFinite(encoded.FramesPerSecond) || !double.IsFinite(encoded.DurationSeconds) ||
                     Math.Abs(encoded.FramesPerSecond - segment.Fps) > .001 ||
                     Math.Abs(encoded.DurationSeconds - segment.FrameCount / segment.Fps) > 1 / segment.Fps)
                     throw new InvalidDataException("Invalid native GPU playback stream.");
@@ -119,7 +120,7 @@ internal static class NativeGpuPrerender
         }
         catch (Exception ex) when (!requireNative && (ex is NotSupportedException or
             InvalidOperationException or IOException or InvalidDataException or UnauthorizedAccessException or
-            TimeoutException or ArgumentException or System.ComponentModel.Win32Exception))
+            TimeoutException or ArgumentException or System.Text.Json.JsonException or System.ComponentModel.Win32Exception))
         {
             token.ThrowIfCancellationRequested();
             // Never publish a failed or unqualified native candidate. The
