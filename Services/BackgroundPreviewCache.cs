@@ -96,6 +96,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
     {
         internal IReadOnlyList<InputStamp> Inputs { get; init; } = Array.Empty<InputStamp>();
         internal string? ContentIdentity { get; init; }
+        internal bool PreferNative { get; init; }
         internal string? GraphIdentity { get; init; }
         internal long VerifiedAt { get; init; }
         public double Fps => Rate.Value;
@@ -963,10 +964,17 @@ internal sealed class BackgroundPreviewCache : IDisposable
             .GetAwaiter().GetResult();
         if (!descriptor.Inputs.All(stamp => stamp == InputStamp.Read(stamp.Path)))
             throw new IOException("A source changed while validating the pre-render.");
+        // A GPU-preferred policy never reuses an existing software-only
+        // tile. A validated native tile or its canonical fallback is usable
+        // by the same FFV1 playback path; the key denotes the policy, not
+        // proof that GPU execution occurred.
+        bool preferNative = NativeGpuPrerender.Enabled &&
+            NativeGpuPrerender.Candidate(descriptor.Slice) is not null;
+        var policy = preferNative ? "\n" + NativeGpuPrerender.CachePolicyVersion : "";
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
-            descriptor.Key + "\ncontent-v1|" + identity))).ToLowerInvariant();
+            descriptor.Key + "\ncontent-v1|" + identity + policy))).ToLowerInvariant();
         return descriptor with { Key = key, FilePath = Path.Combine(_folder, key + ".mkv"),
-            GraphIdentity = descriptor.Key, ContentIdentity = identity,
+            GraphIdentity = descriptor.Key, ContentIdentity = identity, PreferNative = preferNative,
             VerifiedAt = Stopwatch.GetTimestamp() };
     }
 
@@ -1138,7 +1146,7 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     {
                         // Foreground preemption pauses, rather than loses,
                         // an explicit request; superseded jobs are never retried.
-                        var retry = job.Manual && cancellation.IsCancellationRequested &&
+                        var retry = job.Manual && (cancellation.IsCancellationRequested || admissionPreempted) &&
                             CurrentSegmentLocked(job) ||
                             admissionPreempted && !job.Manual &&
                             KnownSegmentsLocked().Any(s => s.Key == job.Key);
@@ -1233,9 +1241,9 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 info.ArgumentList.Add("-i");
                 info.ArgumentList.Add(input);
             }
+            long maximum = 0;
             if (segment.Manual)
             {
-                long maximum;
                 lock (_gate)
                 {
                     var used = KnownSegmentsLocked().Where(s => s.Manual &&
@@ -1247,10 +1255,20 @@ internal sealed class BackgroundPreviewCache : IDisposable
                 maximum = Math.Min(maximum, free - 128L * 1024 * 1024);
                 if (maximum < 1024 * 1024)
                     throw new IOException("Insufficient disk space for render in place.");
-                foreach (var arg in new[] { "-progress", "pipe:1", "-nostats",
-                    "-fs", maximum.ToString(CultureInfo.InvariantCulture), "-threads", "2" })
-                    info.ArgumentList.Add(arg);
             }
+
+            // The native worker owns a single scheduled lease and exits
+            // before software parity validation or fallback starts. Reuse
+            // this method's final source checks and atomic publication.
+            var nativeRendered = segment.PreferNative &&
+                await NativeGpuPrerender.TryRenderAsync(segment, info, script, temp,
+                    maximum, token);
+            if (!nativeRendered)
+            {
+                if (segment.Manual)
+                    foreach (var arg in new[] { "-progress", "pipe:1", "-nostats",
+                        "-fs", maximum.ToString(CultureInfo.InvariantCulture), "-threads", "2" })
+                        info.ArgumentList.Add(arg);
             foreach (var arg in new[] {
                 "-/filter_complex", script, "-map", "[vout]", "-an",
                 "-c:v", "ffv1", "-level", "3", "-pix_fmt", "bgra",
@@ -1288,6 +1306,10 @@ internal sealed class BackgroundPreviewCache : IDisposable
                     written != segment.FrameCount ||
                     !report.Contains("progress=end", StringComparison.Ordinal))
                     throw new IOException("Incomplete pre-render (disk limit or short input).");
+            }
+            }
+            if (segment.Manual)
+            {
                 if (Fingerprint(segment.Slice, segment.Rate, segment.Graph, true,
                     segment.StartFrame, segment.FrameCount, segment.Width, segment.Height) != segment.GraphIdentity ||
                     !string.Equals(await RenderingFidelitySourceIdentity.FingerprintPathsAsync(
