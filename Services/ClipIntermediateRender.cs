@@ -15,6 +15,32 @@ internal static class ClipIntermediateRender
         internal int TotalFrames => checked(LeadingFrames + ClipFrames + TrailingFrames);
     }
 
+    // The container duration may be set by a longer audio stream. Handles
+    // must be bounded by the video stream itself; reject unknown duration
+    // rather than manufacture transparent tail frames.
+    internal static async Task<double> ProbeVideoDurationAsync(string path, CancellationToken token)
+    {
+        var info = new ProcessStartInfo
+        {
+            FileName = FfmpegMediaService.FindTool("ffprobe"), UseShellExecute = false,
+            CreateNoWindow = true, RedirectStandardOutput = true, RedirectStandardError = true
+        };
+        foreach (var arg in new[] { "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "stream=duration", "-of", "default=nw=1:nk=1", path })
+            info.ArgumentList.Add(arg);
+        await using var child = await ChildProcess.StartScheduledAsync(info, "Clip video duration",
+            token, GlobalResourceManager.Priority.Normal, executionLimit: TimeSpan.FromSeconds(30));
+        var stdout = ChildProcess.ReadTailAsync(child.Process.StandardOutput, 4096);
+        await child.Process.WaitForExitAsync(child.ExecutionToken);
+        var result = await stdout;
+        child.ThrowIfStopped();
+        if (child.Process.ExitCode != 0 ||
+            !double.TryParse(result.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out var duration) ||
+            !double.IsFinite(duration) || duration <= 0)
+            throw new NotSupportedException("The actual video-stream duration is unavailable; source handles cannot be verified.");
+        return duration;
+    }
+
     internal static Window Plan(RenderSequence source, string clipId, double sourceDuration,
         int handles)
     {
@@ -40,8 +66,11 @@ internal static class ClipIntermediateRender
             clip.VideoFadeIn != 0 || clip.VideoFadeOut != 0 ||
             clip.Effects.Masks?.Any(m => m.Enabled) == true ||
             clip.SoftwareEffectStack is not null || Math.Abs(clip.SoftwareEffectTimeOffset) > 1e-8 ||
-            clip.SourceEffects?.Any(e => e.Enabled && StackEffectRules.HasParameterKeys(e)) == true))
+            clip.SourceEffects?.Any(e => e.Enabled && (StackEffectRules.HasParameterKeys(e) ||
+                StackEffectRules.IsTemporal(e.Kind) || e.Kind == StackEffectKind.AnimatedFilmGrain)) == true))
             throw new NotSupportedException("Source handles require unretimed video with static effects and no transition or animated mask.");
+        if (handles != 0 && (clip.SourceIn < 0 || clip.SourceIn + clip.Duration > sourceDuration + 1e-6))
+            throw new NotSupportedException("The requested clip body extends beyond the actual video stream.");
         var body = (int)Math.Round(clip.Duration * rate.Value);
         var leading = handles == 0 ? 0 : Math.Min(handles,
             (int)Math.Clamp(Math.Floor(clip.SourceIn * rate.Value + 1e-6), 0, handles));
