@@ -91,7 +91,7 @@ public partial class MainWindow
             installed = true;
             _gpuCompositePlan = prepared.Plan;
             _gpuCompositeSurface.RollingPlan = prepared.PlanAt;
-            _gpuCompositeSurface.UpcomingRollingPlan = prepared.UpcomingPlan;
+            _gpuCompositeSurface.UpcomingRollingPlan = prepared.UpcomingBoundary;
             _gpuCompositeSurface.RollingSoftwareFallback = prepared.UsesSoftwareFallback;
             _gpuCompositeProject = project;
             _gpuCompositeSequenceId = id;
