@@ -294,6 +294,9 @@ public partial class MainWindow : Window
         Closed += (_, _) =>
         {
             _closing = true;
+            _clipIntermediateCancel?.Cancel();
+            _nativeCachePlaybackCancel?.Cancel();
+            ReleaseClipIntermediates();
             _audioStemExport?.Cancel();
             CancelProjectResourceJobs();
             _matchFrameCancel?.Cancel();
@@ -334,7 +337,7 @@ public partial class MainWindow : Window
             if (_nativeGpuSurface is not null)
                 _ = _nativeGpuSurface.StopAsync();
             if (_gpuCompositeSurface is not null)
-                _ = _gpuCompositeSurface.StopAsync();
+                _ = StopGpuCompositingAsync();
             _motionTemplateWindow?.Close();
             _effectPresetsWindow?.Close();
         _transitionLibraryWindow?.Close();
@@ -472,6 +475,11 @@ public partial class MainWindow : Window
 
     private void RefreshRenderAfterEdit(TimelineEditImpact? selective = null)
     {
+        if (_clipIntermediates.Count != 0)
+        {
+            ReleaseClipIntermediates();
+            InvalidateRenderCacheStills();
+        }
         CancelRenderCachePlanning();
         var activeSequence = _project.ActiveSequence;
         var normalizedRegions = ManualPrerenderRange.Normalize(activeSequence.PrerenderRegions,
@@ -2239,7 +2247,7 @@ public partial class MainWindow : Window
     private RenderSequence CapturePreviewSequence(bool canonical)
     {
         var source = TimelineRenderService.Capture(_project);
-        if (!canonical) source = ApplyViewerEffectBypass(source);
+        if (!canonical) source = ApplyClipIntermediates(ApplyViewerEffectBypass(source));
         if (_proxyMode == ProxyMode.Off) return source;
         var paths = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var media in _project.Media)
