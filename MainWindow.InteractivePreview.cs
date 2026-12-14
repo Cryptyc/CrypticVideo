@@ -476,6 +476,7 @@ public partial class MainWindow
     {
         _effectRefreshCancellation?.Cancel();
         _renderCache.SetManualViewerBypass(_viewerBypassEffects);
+        if (_nativeCachePlayback is not null) InvalidateGpuPlanForEdit();
         _seekCancellation?.Cancel();
         _seekBurstActive = false;
         _stillCache.Clear();
