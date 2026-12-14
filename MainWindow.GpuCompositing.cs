@@ -83,6 +83,7 @@ public partial class MainWindow
         control.Failed += error =>
         {
             var wasGpuFirst = _activeGpuFirstPlayback;
+            if (_nativeCachePlayback is not null) _ = StopGpuCompositingAsync();
             _activeGpuFirstPlayback = false;
             _gpuPreparedMonitorHighQuality = false;
             _gpuCompositePlan = null;
@@ -447,6 +448,8 @@ public partial class MainWindow
             if (_gpuCompositeSurface is not null)
             {
                 _gpuCompositeSurface.RollingPlan = null;
+                _gpuCompositeSurface.UpcomingRollingPlan = null;
+                _gpuCompositeSurface.RollingSoftwareFallback = false;
                 await _gpuCompositeSurface.StopAsync();
             }
         }
@@ -517,6 +520,11 @@ public partial class MainWindow
                     : PreviewResolutionMode.Performance
                 : _previewResolutionMode,
             _project.SequenceSettings, paused: true);
+        if (_nativeCachePlayback is { } cache && cache.PlanAt(time) is null)
+        {
+            _gpuCompositeSurface.HideRollingFallback();
+            return false;
+        }
         if (!_gpuCompositeSurface.RequestStillTime(time))
             return false;
         // A GPU still supersedes any earlier software UHD bitmap and seek.
