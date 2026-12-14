@@ -8,7 +8,8 @@ namespace CrypticVideo.Services;
 /// </summary>
 internal static class GpuLivePlanCompatibility
 {
-    internal static bool CanSwap(GpuCompositePlan? current, GpuCompositePlan? next)
+    internal static bool CanSwap(GpuCompositePlan? current, GpuCompositePlan? next,
+        bool allowStillRebinding = false)
     {
         if (current is null || next is null ||
             current.PreparedByFfmpeg || next.PreparedByFfmpeg ||
@@ -34,18 +35,30 @@ internal static class GpuLivePlanCompatibility
         {
             var before = current.Layers[index];
             var after = next.Layers[index];
-            if (before.IsAdjustment != after.IsAdjustment || before.ExactClock != after.ExactClock ||
-                !string.Equals(current.SourcePaths[index],
-                    next.SourcePaths[index], StringComparison.OrdinalIgnoreCase))
+            if (before.IsAdjustment != after.IsAdjustment || before.ExactClock != after.ExactClock)
                 return false;
 
             var left = before.Clip;
             var right = after.Clip;
+            var sameBinding = string.Equals(current.SourcePaths[index],
+                next.SourcePaths[index], StringComparison.OrdinalIgnoreCase);
+            // A new immutable title raster is a source change, not a shader
+            // edit. Only an unambiguous, existing SDR PNG stage can be rebound.
+            // Older native DLLs deliberately retain the original swap policy.
+            var rebind = !sameBinding && allowStillRebinding &&
+                current.NativeHdrProfile == CrypticVideo.Models.VideoColourSpace.Rec709 &&
+                !before.IsAdjustment && left.IsStillImage && right.IsStillImage &&
+                !left.IsAudio && !right.IsAudio && !left.HasAudio && !right.HasAudio &&
+                left.ClipId == right.ClipId && currentIds.Contains(left.ClipId) &&
+                nextIds.Contains(right.ClipId) &&
+                current.SourcePaths[index].EndsWith(".png", StringComparison.OrdinalIgnoreCase) &&
+                next.SourcePaths[index].EndsWith(".png", StringComparison.OrdinalIgnoreCase);
+            if (!sameBinding && !rebind) return false;
             // The native ABI receives source time and active state each frame.
             // Timing edits can retain the same decoder slots; source identity,
             // stage ordering and format still cannot change.
-            if (!string.Equals(left.SourcePath, right.SourcePath,
-                    StringComparison.OrdinalIgnoreCase) ||
+            if ((!rebind && !string.Equals(left.SourcePath, right.SourcePath,
+                    StringComparison.OrdinalIgnoreCase)) ||
                 left.ClipId != right.ClipId ||
                 left.SourceGeneration != right.SourceGeneration ||
                 ((!currentIds.Contains(left.ClipId) || !nextIds.Contains(right.ClipId)) && (left.TrackIndex != right.TrackIndex ||
