@@ -59,6 +59,7 @@ const wchar_t* __cdecl cv_gpu_error(void*) noexcept;
 void __cdecl cv_gpu_close(void*) noexcept;
 bool __cdecl cv_gpu_pool_info(void*,LUID,uint64_t*) noexcept;
 bool __cdecl cv_gpu_prepare_reuse(void*) noexcept;
+bool __cdecl cv_gpu_prepare_handoff(void*) noexcept;
 double __cdecl cv_gpu_input_wait_ms(void*) noexcept;
 }
 namespace {
@@ -2875,7 +2876,7 @@ public:
                     source->decoder=candidate->decoder;candidate->decoder=nullptr;
                     source->decoderKey=key;
                     try {
-                        if(!cv_gpu_prepare_reuse(source->decoder))
+                        if(!cv_gpu_prepare_handoff(source->decoder))
                             throw std::runtime_error("Prepared decoder no longer reusable.");
                         BindDecoder(*source);
                         VerifySource(*source);
