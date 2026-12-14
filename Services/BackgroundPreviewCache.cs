@@ -127,6 +127,8 @@ internal sealed class BackgroundPreviewCache : IDisposable
     private string? _captureFailure;
     private bool _clearing;
     private bool _manualMemoryPressure;
+    // Hardware smoke must fail rather than silently qualify software fallback.
+    internal bool RequireNativePrerender { get; init; }
     internal bool ManualMemoryPressure { get { lock (_gate) return _manualMemoryPressure; } }
     private bool _manualViewerBypass;
     private long _manualContentRevision;
@@ -970,7 +972,10 @@ internal sealed class BackgroundPreviewCache : IDisposable
         // proof that GPU execution occurred.
         bool preferNative = NativeGpuPrerender.Enabled &&
             NativeGpuPrerender.Candidate(descriptor.Slice) is not null;
-        var policy = preferNative ? "\n" + NativeGpuPrerender.CachePolicyVersion : "";
+        if (RequireNativePrerender && !preferNative)
+            throw new NotSupportedException("Required native pre-render is not eligible.");
+        var policy = preferNative ? "\n" + NativeGpuPrerender.CachePolicyVersion +
+            (RequireNativePrerender ? "-required" : "") : "";
         var key = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
             descriptor.Key + "\ncontent-v1|" + identity + policy))).ToLowerInvariant();
         return descriptor with { Key = key, FilePath = Path.Combine(_folder, key + ".mkv"),
@@ -1262,51 +1267,51 @@ internal sealed class BackgroundPreviewCache : IDisposable
             // this method's final source checks and atomic publication.
             var nativeRendered = segment.PreferNative &&
                 await NativeGpuPrerender.TryRenderAsync(segment, info, script, temp,
-                    maximum, token);
+                    maximum, token, RequireNativePrerender);
             if (!nativeRendered)
             {
                 if (segment.Manual)
                     foreach (var arg in new[] { "-progress", "pipe:1", "-nostats",
                         "-fs", maximum.ToString(CultureInfo.InvariantCulture), "-threads", "2" })
                         info.ArgumentList.Add(arg);
-            foreach (var arg in new[] {
-                "-/filter_complex", script, "-map", "[vout]", "-an",
-                "-c:v", "ffv1", "-level", "3", "-pix_fmt", "bgra",
-                "-frames:v", segment.FrameCount.ToString(CultureInfo.InvariantCulture),
-                "-f", "matroska", "-y", temp })
-                info.ArgumentList.Add(arg);
+                foreach (var arg in new[] {
+                    "-/filter_complex", script, "-map", "[vout]", "-an",
+                    "-c:v", "ffv1", "-level", "3", "-pix_fmt", "bgra",
+                    "-frames:v", segment.FrameCount.ToString(CultureInfo.InvariantCulture),
+                    "-f", "matroska", "-y", temp })
+                    info.ArgumentList.Add(arg);
 
-            token.ThrowIfCancellationRequested();
-            child = await ChildProcess.StartScheduledAsync(info, "preview cache FFmpeg", token,
-                segment.Manual ? GlobalResourceManager.Priority.Normal : GlobalResourceManager.Priority.Low,
-                cpu: 2, disk: 2);
-            token = child.ExecutionToken;
-            var process = child.Process;
-            try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
-            catch (Exception ex) when (ex is InvalidOperationException or
-                System.ComponentModel.Win32Exception) { }
-            var progress = progressDrain = segment.Manual
-                ? ChildProcess.ReadTailAsync(process.StandardOutput, 8192) : Task.FromResult("");
-            await process.WaitForExitAsync(token);
-            var message = await child.Errors.WaitAsync(token);
-            var report = await progress.WaitAsync(token);
-            token.ThrowIfCancellationRequested();
-            if (process.ExitCode != 0 || !File.Exists(temp) ||
-                new FileInfo(temp).Length <= 1024)
-                throw new InvalidOperationException(
-                    "Background preview render failed: " + message);
+                token.ThrowIfCancellationRequested();
+                child = await ChildProcess.StartScheduledAsync(info, "preview cache FFmpeg", token,
+                    segment.Manual ? GlobalResourceManager.Priority.Normal : GlobalResourceManager.Priority.Low,
+                    cpu: 2, disk: 2);
+                token = child.ExecutionToken;
+                var process = child.Process;
+                try { process.PriorityClass = ProcessPriorityClass.BelowNormal; }
+                catch (Exception ex) when (ex is InvalidOperationException or
+                    System.ComponentModel.Win32Exception) { }
+                var progress = progressDrain = segment.Manual
+                    ? ChildProcess.ReadTailAsync(process.StandardOutput, 8192) : Task.FromResult("");
+                await process.WaitForExitAsync(token);
+                var message = await child.Errors.WaitAsync(token);
+                var report = await progress.WaitAsync(token);
+                token.ThrowIfCancellationRequested();
+                if (process.ExitCode != 0 || !File.Exists(temp) ||
+                    new FileInfo(temp).Length <= 1024)
+                    throw new InvalidOperationException(
+                        "Background preview render failed: " + message);
 
-            if (segment.Manual)
-            {
-                var finalFrame = report.Split('\n').Select(line => line.Trim())
-                    .LastOrDefault(line => line.StartsWith("frame=", StringComparison.Ordinal));
-                if (finalFrame is null ||
-                    !int.TryParse(finalFrame.AsSpan(6), NumberStyles.Integer,
-                        CultureInfo.InvariantCulture, out var written) ||
-                    written != segment.FrameCount ||
-                    !report.Contains("progress=end", StringComparison.Ordinal))
-                    throw new IOException("Incomplete pre-render (disk limit or short input).");
-            }
+                if (segment.Manual)
+                {
+                    var finalFrame = report.Split('\n').Select(line => line.Trim())
+                        .LastOrDefault(line => line.StartsWith("frame=", StringComparison.Ordinal));
+                    if (finalFrame is null ||
+                        !int.TryParse(finalFrame.AsSpan(6), NumberStyles.Integer,
+                            CultureInfo.InvariantCulture, out var written) ||
+                        written != segment.FrameCount ||
+                        !report.Contains("progress=end", StringComparison.Ordinal))
+                        throw new IOException("Incomplete pre-render (disk limit or short input).");
+                }
             }
             if (segment.Manual)
             {
