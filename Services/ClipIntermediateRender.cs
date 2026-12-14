@@ -60,15 +60,10 @@ internal static class ClipIntermediateRender
             throw new NotSupportedException("The selected track is hidden.");
         if (clip.TimeRemap.Enabled || TemporalVideoHistory.HasClockEffects(source with { Clips = new[] { clip } }))
             throw new NotSupportedException("Time-remapped and clock-dependent clip intermediates are not yet supported.");
-        if (handles != 0 && (clip.IsStillImage || !double.IsFinite(sourceDuration) ||
-            sourceDuration <= 0 || !NativeGpuExportService.IsFrameAligned(clip.SourceIn, rate) ||
-            clip.Keyframes.Count != 0 || clip.VideoTransition != VideoTransitionKind.None ||
-            clip.VideoFadeIn != 0 || clip.VideoFadeOut != 0 ||
-            clip.Effects.Masks?.Any(m => m.Enabled) == true ||
-            clip.SoftwareEffectStack is not null || Math.Abs(clip.SoftwareEffectTimeOffset) > 1e-8 ||
-            clip.SourceEffects?.Any(e => e.Enabled && (StackEffectRules.HasParameterKeys(e) ||
-                StackEffectRules.IsTemporal(e.Kind) || e.Kind == StackEffectKind.AnimatedFilmGrain)) == true))
-            throw new NotSupportedException("Source handles require unretimed video with static effects and no transition or animated mask.");
+        if (handles != 0 && (ClipIntermediatePreview.StaticIdentity(clip) is null ||
+            !double.IsFinite(sourceDuration) || sourceDuration <= 0 ||
+            !NativeGpuExportService.IsFrameAligned(clip.SourceIn, rate)))
+            throw new NotSupportedException("Source handles require reusable source-local static effects and frame-aligned video.");
         if (handles != 0 && (clip.SourceIn < 0 || clip.SourceIn + clip.Duration > sourceDuration + 1e-6))
             throw new NotSupportedException("The requested clip body extends beyond the actual video stream.");
         var body = (int)Math.Round(clip.Duration * rate.Value);
