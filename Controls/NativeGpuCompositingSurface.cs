@@ -33,7 +33,49 @@ internal sealed class NativeGpuCompositingSurface : Control
     private ICompositionGpuInterop? _interop;
     private NativeGpuCompositor? _compositor;
     private GpuCompositePlan? _plan;
-    internal Func<double, GpuCompositePlan>? RollingPlan { get; set; }
+    internal Func<double, GpuCompositePlan?>? RollingPlan { get; set; }
+    internal Func<double, GpuCompositePlan?>? UpcomingRollingPlan { get; set; }
+    internal bool RollingSoftwareFallback { get; set; }
+    private GpuCompositePlan? _rollingTarget;
+    private GpuCompositePlan? _warmedPlan;
+    private Task _warmTask = Task.CompletedTask;
+
+    internal void HideRollingFallback()
+    {
+        if (_rollingTarget is not null)
+        {
+            _rollingTarget = null;
+            ++_planEpoch;
+            InvalidateScopes();
+            _lastSubmittedAudioFrame = -1;
+        }
+        IsVisible = false;
+    }
+
+    private void PrepareUpcoming(double time, GpuCompositePlan? current)
+    {
+        if (GpuMemoryPressured || !_warmTask.IsCompleted || UpcomingRollingPlan?.Invoke(time) is not { } next ||
+            ReferenceEquals(next, _warmedPlan)) return;
+        var paths = next.SourcePaths.Where(p => !string.IsNullOrEmpty(p) &&
+            !p.EndsWith(".png", StringComparison.OrdinalIgnoreCase) &&
+            !(current?.SourcePaths.Contains(p, StringComparer.OrdinalIgnoreCase) ?? false))
+            .Distinct(StringComparer.OrdinalIgnoreCase).Take(2).ToArray();
+        if (paths.Length == 0) return;
+        _warmedPlan = next;
+        var size = _size;
+        // Independent temporary device: never access the active immediate
+        // context on this thread. Its disposal returns exclusive decoders
+        // to the existing bounded cross-compositor pool.
+        _warmTask = Task.Run(() =>
+        {
+            try
+            {
+                using var leases = new IntermediateDependencies(paths, CancellationToken.None);
+                using var warm = NativeGpuCompositor.OpenPaths(paths, size.Width, size.Height);
+            }
+            catch (Exception ex) { DiagnosticsLog.LogIgnored("Rolling decoder lookahead", ex); }
+        });
+    }
     private Task _worker = Task.CompletedTask;
     private Task _teardown = Task.CompletedTask;
     private PixelSize _size;
@@ -402,6 +444,9 @@ internal sealed class NativeGpuCompositingSurface : Control
                 throw new NotSupportedException("Rebuild the native GPU DLL for rolling cache playback.");
             _compositor = created;
             created = null;
+            _rollingTarget = null;
+            _warmedPlan = null;
+            if (RollingPlan is not null) IsVisible = !RollingSoftwareFallback;
             _surface = engine.CreateDrawingSurface();
             _visual = engine.CreateSurfaceVisual();
             _visual.Surface = _surface;
@@ -473,7 +518,26 @@ internal sealed class NativeGpuCompositingSurface : Control
             !double.IsFinite(timelineTime) || timelineTime < 0)
             return false;
         var rolling = RollingPlan;
-        if (rolling is not null) plan = rolling(timelineTime);
+        if (rolling is not null)
+        {
+            var selected = rolling(timelineTime);
+            PrepareUpcoming(timelineTime, selected);
+            if (selected is null)
+            {
+                HideRollingFallback();
+                return false;
+            }
+            if (!ReferenceEquals(_rollingTarget, selected))
+            {
+                _rollingTarget = selected;
+                ++_planEpoch;
+                InvalidateScopes();
+                _lastSubmittedAudioFrame = -1;
+                _lastPresentedAudioFrame = -1;
+                if (RollingSoftwareFallback) IsVisible = false;
+            }
+            plan = selected;
+        }
 
         var frame = PreviewSchedulingPolicy.GpuFrame(timelineTime,
             _monitorSettings.FrameRate);
@@ -765,7 +829,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             var staleDeadline = audioDeadline &&
                 PreviewSchedulingPolicy.DiscardLateGpuFrame(scheduledFrame,
                     _latestAudioFrame, _lastPresentedAudioFrame);
-            if (staleGeneration || staleDeadline)
+            if (staleGeneration || staleDeadline || (rolling && !currentPlan))
             {
                 // A later pause/seek invalidates all old transport output;
                 // an ordinary live frame also yields to an audio deadline
@@ -799,6 +863,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _pending[slot] = _surface.UpdateWithKeyedMutexAsync(
                 _imported[slot]!, 1, 0);
             _lastPresentedSlot = slot;
+            if (rolling && currentPlan) IsVisible = true;
             _lastGpuPresentationAt = Stopwatch.GetTimestamp();
             if (audioDeadline)
                 _lastPresentedAudioFrame = scheduledFrame;
@@ -881,6 +946,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         _resize.Stop();
         _stillRetry.Stop();
         _latestStillTime = null;
+        _rollingTarget = null;
+        _warmedPlan = null;
         IsVisible = false;
         var previous = _teardown;
         _teardown = ReleaseAsync(previous, discardDecoders);
