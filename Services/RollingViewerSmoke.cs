@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using CrypticVideo.Controls;
 using CrypticVideo.Models;
 
@@ -133,11 +134,17 @@ internal static class RollingViewerSmoke
             await StartAsync();
             surface.RequestStillTime(.1);
             await UntilAsync(() => surface.HasPreparedLookahead, "Resize reservation not prepared.", token);
+            var oldSize = surface.OutputSize;
+            if (surface.GetVisualRoot() is Window host) { host.Width = 1920; host.Height = 1080; }
+            await Task.Delay(50, token);
             surface.ConfigureQuality(PreviewResolutionMode.Balanced, settings, paused: true);
+            if (!surface.NeedsResize)
+                throw new InvalidOperationException("Viewer resize qualification did not request another output tier.");
+            if (!await surface.ApplyQualityNowAsync() || surface.OutputSize == oldSize ||
+                surface.HasPreparedLookahead)
+                throw new InvalidOperationException("Real GPU resize retained an old reservation or output tier.");
             await surface.StopAsync();
             await surface.ResourceRetirement.WaitAsync(TimeSpan.FromSeconds(10), token);
-            if (surface.HasPreparedLookahead)
-                throw new InvalidOperationException("Resize/retirement retained old decoder reservation.");
 
             // Simulate a permanently stalled presentation after a real
             // keyed-mutex submission. Failure returns to software within a
