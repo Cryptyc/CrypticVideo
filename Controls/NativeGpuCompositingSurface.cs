@@ -41,6 +41,10 @@ internal sealed class NativeGpuCompositingSurface : Control
     private Task _warmTask = Task.CompletedTask;
     private CancellationTokenSource? _warmCancellation;
     private long _warmRetryAt;
+    private long _warmStarted;
+    private long _lifecycle;
+    private readonly DispatcherTimer _watchdog = new() { Interval = TimeSpan.FromMilliseconds(200) };
+    private readonly long[] _pendingStarted = new long[PoolSize];
     private NativeGpuCompositor? _preparedLookahead;
     private GpuWorkloadAdmission.PreviewPreparation? _preparedAdmission;
     private CancellationTokenRegistration _preparedWithdrawal;
@@ -49,6 +53,9 @@ internal sealed class NativeGpuCompositingSurface : Control
     // Opt-in Windows smoke harness only; no hooks are installed by the editor.
     internal Func<CancellationToken, Task>? BeforeLookaheadOpenForTest { get; set; }
     internal Func<Task>? PresentationFenceForTest { get; set; }
+    internal Func<Task>? BeforeNativeRenderForTest { get; set; }
+    internal Func<Task>? BeforeResizeRestartForTest { get; set; }
+    internal Func<Task>? BeforeRetirementForTest { get; set; }
     internal bool HasPreparedLookahead => _preparedLookahead is not null;
     internal bool HasPendingStill => _latestStillTime.HasValue || _lastStillTime.HasValue;
 
@@ -109,6 +116,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         var cancel = _warmCancellation = new CancellationTokenSource();
         var generation = _generation;
         var size = _size;
+        _warmStarted = Stopwatch.GetTimestamp();
         _warmTask = PrepareUpcomingAsync(next, paths.ToArray(), boundaryTimes, boundaryLayers, size, generation, cancel.Token);
     }
 
@@ -194,6 +202,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         _warmedPlan = null;
         _preparedWithdrawal.Dispose();
         var previous = _warmTask;
+        _warmStarted = Stopwatch.GetTimestamp();
         _warmTask = RetireAsync();
         async Task RetireAsync()
         {
@@ -230,8 +239,12 @@ internal sealed class NativeGpuCompositingSurface : Control
             var late = await opening;
             await Task.Run(late.DisposeUnpooled);
         }
-        catch (Exception ex) { DiagnosticsLog.LogIgnored("Late GPU startup retirement", ex); }
-        finally { finished.TrySetResult(); }
+        catch (Exception ex)
+        {
+            DiagnosticsLog.LogIgnored("Late GPU startup retirement", ex);
+            if (opening.IsCompletedSuccessfully) { finished.TrySetException(ex); return; }
+        }
+        finished.TrySetResult();
     }
     private PixelSize _size;
     private ViewerSignalMode _signalMode = ViewerSignalMode.Clean;
@@ -387,6 +400,33 @@ internal sealed class NativeGpuCompositingSurface : Control
     {
         IsVisible = false;
         IsHitTestVisible = false;
+        _watchdog.Tick += (_, _) =>
+        {
+            if (!_ready) return;
+            if (_rendering && _renderStarted != 0 &&
+                Stopwatch.GetElapsedTime(_renderStarted) >= TimeSpan.FromSeconds(5))
+            {
+                Fail("Native GPU operation watchdog expired; software preview restored.");
+                return;
+            }
+            if (!_warmTask.IsCompleted && _warmStarted != 0 &&
+                Stopwatch.GetElapsedTime(_warmStarted) >= TimeSpan.FromSeconds(5))
+            {
+                Fail("Native decoder preparation watchdog expired; software preview restored.");
+                return;
+            }
+            for (int slot = 0; slot < PoolSize; slot++)
+            {
+                if (_pending[slot] is { } pending &&
+                    (pending.IsFaulted || pending.IsCanceled ||
+                     (!pending.IsCompleted && _pendingStarted[slot] != 0 &&
+                      Stopwatch.GetElapsedTime(_pendingStarted[slot]) >= RecoveryLimit)))
+                {
+                    Fail("Native GPU presentation watchdog expired or failed.");
+                    return;
+                }
+            }
+        };
         _scopePoll.Tick += (_, _) =>
         {
             if (_scopeTicket is not { } ticket || !ScopeTicketCurrent(ticket))
@@ -434,15 +474,17 @@ internal sealed class NativeGpuCompositingSurface : Control
             var pendingStill = _latestStillTime ??
                 (_pausedQuality ? _lastStillTime : null);
             var stillEpoch = _stillRequestEpoch;
+            var operation = ++_lifecycle;
             try
             {
-                if (await RestartAtTargetSizeAsync(plan) && pendingStill is { } time &&
+                if (await RestartAtTargetSizeAsync(plan, operation) && pendingStill is { } time &&
                     stillEpoch == _stillRequestEpoch)
                     RequestStillTime(time);
             }
             catch (Exception ex)
             {
-                Fail("GPU compositor resize recovery failed: " + ex.Message);
+                if (operation == _lifecycle)
+                    Fail("GPU compositor resize recovery failed: " + ex.Message);
             }
         };
     }
@@ -502,20 +544,25 @@ internal sealed class NativeGpuCompositingSurface : Control
     /// remember that limit and reopen at the previous size instead of
     /// reporting a failure that would switch GPU FX off.
     /// </summary>
-    private async Task<bool> RestartAtTargetSizeAsync(GpuCompositePlan plan)
+    private async Task<bool> RestartAtTargetSizeAsync(GpuCompositePlan plan, long operation)
     {
+        if (operation != _lifecycle) return false;
         var previous = _size;
-        await StopAsync();
+        await StopCoreAsync();
+        if (operation != _lifecycle) return false;
+        if (BeforeResizeRestartForTest is { } beforeRestart) await beforeRestart();
+        if (operation != _lifecycle) return false;
         var target = TargetSize();
         var larger = previous.Height > 0 && target.Height > previous.Height;
-        if (await StartCoreAsync(plan, target, reportFailure: !larger))
+        if (await StartCoreAsync(plan, target, reportFailure: !larger, operation: operation))
             return true;
-        if (!larger) return false;
+        if (!larger || operation != _lifecycle) return false;
         _heightCap = previous.Height;
         DiagnosticsLog.Write($"Native GPU output {target.Width}×{target.Height} " +
             $"could not be opened; limited to {previous.Width}×{previous.Height}.");
-        await StopAsync();
-        return await StartCoreAsync(plan, previous, reportFailure: true);
+        await StopCoreAsync();
+        return operation == _lifecycle &&
+            await StartCoreAsync(plan, previous, reportFailure: true, operation: operation);
     }
 
     /// <summary>
@@ -527,28 +574,31 @@ internal sealed class NativeGpuCompositingSurface : Control
         // A previous paused frame may have queued a 4K resize. Always
         // cancel that timer, even if the requested playback size matches
         // the existing surface, or it would tear down live GPU playback.
+        var operation = ++_lifecycle;
         _resize.Stop();
         CancelPendingStillTime();
         // Idle trimming is maintenance, not a video frame. Join before
         // starting a new audio clock so it cannot steal its first deadline.
         if (_idleTrimming && !await WaitForGpuDrainAsync(_worker, RecoveryLimit))
         {
-            Fail("GPU idle trim did not finish; software preview restored.");
+            if (operation == _lifecycle)
+                Fail("GPU idle trim did not finish; software preview restored.");
             return false;
         }
-        if (!_ready) return false;
+        if (operation != _lifecycle || !_ready) return false;
         if (TargetSize() == _size) return true;
         var plan = _plan;
-        return plan is not null && await RestartAtTargetSizeAsync(plan);
+        return plan is not null && await RestartAtTargetSizeAsync(plan, operation);
     }
 
     public Task<bool> StartAsync(GpuCompositePlan plan) =>
-        StartCoreAsync(plan, null, reportFailure: true);
+        StartCoreAsync(plan, null, reportFailure: true, operation: ++_lifecycle);
 
     private async Task<bool> StartCoreAsync(GpuCompositePlan plan,
-        PixelSize? forcedSize, bool reportFailure)
+        PixelSize? forcedSize, bool reportFailure, long operation)
     {
         await _teardown;
+        if (operation != _lifecycle) return false;
         if (_ready) return true;
         if (!ResourceRetirement.IsCompletedSuccessfully)
         {
@@ -602,7 +652,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                     KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureGlobalSharedHandle))
                 throw new NotSupportedException(
                     "The selected Avalonia graphics backend cannot import D3D11 shared textures.");
-            if (generation != _generation || this.GetVisualRoot() is null)
+            if (operation != _lifecycle || generation != _generation || this.GetVisualRoot() is null)
                 return false;
 
             var size = _size;
@@ -615,11 +665,8 @@ internal sealed class NativeGpuCompositingSurface : Control
             try
             {
                 created = await opening.WaitAsync(TimeSpan.FromSeconds(5));
-                if (generation != _generation)
-                {
-                    await Task.Run(created.DisposeUnpooled);
-                    created = null;
-                }
+                if (operation != _lifecycle || generation != _generation)
+                    return false; // finally retains startup ownership until disposal
             }
             catch (TimeoutException)
             {
@@ -628,7 +675,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                 throw;
             }
             if (created is null) return false;
-            if (generation != _generation || this.GetVisualRoot() is null)
+            if (operation != _lifecycle || generation != _generation || this.GetVisualRoot() is null)
                 return false;
 
             if (RollingPlan is not null && !created.SupportsRollingRebinding)
@@ -650,6 +697,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _ready = true;
             _trimmedSinceFrame = false;
             _idleTrim.Start();
+            _watchdog.Start();
             _rendering = false;
             _renderStarted = 0;
             _lastAdmittedAt = Stopwatch.GetTimestamp();
@@ -669,7 +717,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         }
         catch (Exception ex)
         {
-            if (generation != _generation) return false;
+            if (operation != _lifecycle || generation != _generation) return false;
             if (reportFailure)
                 Fail("Native GPU compositor unavailable: " + ex.Message);
             else
@@ -689,10 +737,12 @@ internal sealed class NativeGpuCompositingSurface : Control
             try
             {
                 if (created is not null) await Task.Run(created.DisposeUnpooled);
-            }
-            finally
-            {
                 if (!lateOpen) openFinished?.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                openFinished?.TrySetException(ex);
+                DiagnosticsLog.LogIgnored("GPU startup disposal failed; session quarantined", ex);
             }
         }
     }
@@ -930,6 +980,8 @@ internal sealed class NativeGpuCompositingSurface : Control
             }
             var previousTicket=_scopeTicket;
             var pollPrevious=previousTicket is not null && ScopeTicketCurrent(previousTicket);
+            if (BeforeNativeRenderForTest is { } beforeRender) await beforeRender();
+            if (generation != _generation || !_ready) return;
             var result = await Task.Run(() =>
             {
                 var previousSample=pollPrevious?renderer.ReadScopes():null;
@@ -1088,6 +1140,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             }
             // Native acquires 0 and releases 1 only after every shader pass
             // completes. Avalonia then acquires 1 and releases 0 on present.
+            _pendingStarted[slot] = Stopwatch.GetTimestamp();
             _pending[slot] = _surface.UpdateWithKeyedMutexAsync(
                 _imported[slot]!, 1, 0);
             if (rolling && PresentationFenceForTest is { } testFence)
@@ -1170,14 +1223,23 @@ internal sealed class NativeGpuCompositingSurface : Control
 
     public async Task<bool> ResetAsync()
     {
+        var operation = ++_lifecycle;
         var plan = _plan;
-        await StopAsync(discardDecoders: true);
-        return plan is not null && await StartAsync(plan);
+        await StopCoreAsync(discardDecoders: true);
+        return operation == _lifecycle && plan is not null &&
+            await StartCoreAsync(plan, null, reportFailure: true, operation: operation);
     }
 
     public Task StopAsync(bool discardDecoders = false)
     {
+        ++_lifecycle;
+        return StopCoreAsync(discardDecoders);
+    }
+
+    private Task StopCoreAsync(bool discardDecoders = false)
+    {
         ++_generation;
+        _watchdog.Stop();
         ++_planEpoch;
         _idleTrim.Stop();
         _scopePoll.Stop(); _scopeTicket=null;
@@ -1221,6 +1283,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         Task warm, CancellationTokenSource? cancellation)
     {
         await previous;
+        if (BeforeRetirementForTest is { } beforeRetirement) await beforeRetirement();
         try { await warm; }
         catch (Exception ex) { DiagnosticsLog.LogIgnored("GPU lookahead teardown", ex); }
         finally { cancellation?.Dispose(); }
@@ -1238,6 +1301,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             catch (Exception ex)
             {
                 DiagnosticsLog.LogIgnored("GPU composite visual detach", ex);
+                throw;
             }
             _visual = null;
         }
@@ -1252,12 +1316,14 @@ internal sealed class NativeGpuCompositingSurface : Control
                 }
                 _pending[slot] = null;
             }
+            _pendingStarted[slot] = 0;
             if (_imported[slot] is { } image)
             {
                 try { await image.DisposeAsync(); }
                 catch (Exception ex)
                 {
                     DiagnosticsLog.LogIgnored("GPU compositor texture release", ex);
+                    throw; // ownership not proven; retain remaining resources
                 }
                 _imported[slot] = null;
             }
