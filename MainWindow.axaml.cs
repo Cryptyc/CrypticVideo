@@ -477,7 +477,9 @@ public partial class MainWindow : Window
     {
         if (_clipIntermediates.Count != 0)
         {
-            ReleaseClipIntermediates();
+            // Reconcile against the canonical edit, not temporary FX bypass.
+            // Compatible static clips keep their rendered source interval.
+            _ = ApplyClipIntermediates(CapturePreviewSequence(canonical: true));
             InvalidateRenderCacheStills();
         }
         CancelRenderCachePlanning();
