@@ -174,6 +174,31 @@ internal sealed class NativeGpuCompositingSurface : Control
     }
     private Task _worker = Task.CompletedTask;
     private Task _teardown = Task.CompletedTask;
+    private Task _retirement = Task.CompletedTask;
+    private Task _startupRetirement = Task.CompletedTask;
+    internal Task ResourceRetirement => Task.WhenAll(_retirement, _startupRetirement);
+    private static readonly TimeSpan RecoveryLimit = TimeSpan.FromSeconds(3);
+
+    // A driver call cannot safely be aborted in-process. Withdraw the
+    // visible session promptly, keep its resources owned by its drain task,
+    // and reject native restart until that task actually releases them.
+    internal static async Task<bool> WaitForGpuDrainAsync(Task drain, TimeSpan limit)
+    {
+        try { await drain.WaitAsync(limit); return true; }
+        catch (TimeoutException) { return false; }
+    }
+
+    private static async Task CompleteLateOpenAsync(Task<NativeGpuCompositor> opening,
+        TaskCompletionSource finished)
+    {
+        try
+        {
+            var late = await opening;
+            await Task.Run(late.DisposeUnpooled);
+        }
+        catch (Exception ex) { DiagnosticsLog.LogIgnored("Late GPU startup retirement", ex); }
+        finally { finished.TrySetResult(); }
+    }
     private PixelSize _size;
     private ViewerSignalMode _signalMode = ViewerSignalMode.Clean;
     private float _zebraThreshold = .90f;
@@ -470,7 +495,11 @@ internal sealed class NativeGpuCompositingSurface : Control
         CancelPendingStillTime();
         // Idle trimming is maintenance, not a video frame. Join before
         // starting a new audio clock so it cannot steal its first deadline.
-        if (_idleTrimming) await _worker;
+        if (_idleTrimming && !await WaitForGpuDrainAsync(_worker, RecoveryLimit))
+        {
+            Fail("GPU idle trim did not finish; software preview restored.");
+            return false;
+        }
         if (!_ready) return false;
         if (TargetSize() == _size) return true;
         var plan = _plan;
@@ -485,6 +514,11 @@ internal sealed class NativeGpuCompositingSurface : Control
     {
         await _teardown;
         if (_ready) return true;
+        if (!ResourceRetirement.IsCompleted)
+        {
+            Unsupported("A previous GPU session has not retired. Software preview remains active.");
+            return false;
+        }
         if (!OperatingSystem.IsWindows() || !NativeGpuDecoder.IsInstalled)
         {
             Unsupported("Native GPU compositor requires the optional Windows " +
@@ -532,8 +566,37 @@ internal sealed class NativeGpuCompositingSurface : Control
                 return false;
 
             var size = _size;
-            created = await Task.Run(() =>
+            var opening = Task.Run(() =>
                 NativeGpuCompositor.Open(plan, size.Width, size.Height));
+            // Publish the in-flight owner before waiting so StopAsync can
+            // protect its source leases even if startup is superseded.
+            var openFinished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _startupRetirement = openFinished.Task;
+            bool lateOpen = false;
+            try
+            {
+                created = await opening.WaitAsync(TimeSpan.FromSeconds(5));
+                if (generation != _generation)
+                {
+                    await Task.Run(created.DisposeUnpooled);
+                    created = null;
+                }
+            }
+            catch (TimeoutException)
+            {
+                lateOpen = true;
+                _ = CompleteLateOpenAsync(opening, openFinished);
+                throw;
+            }
+            finally
+            {
+                if (!lateOpen) openFinished.TrySetResult();
+            }
+            if (created is null)
+            {
+                openFinished.TrySetResult();
+                return false;
+            }
             if (generation != _generation || this.GetVisualRoot() is null)
                 return false;
 
@@ -990,7 +1053,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             {
                 // Do not expose the previous GPU texture over a valid software
                 // image until Avalonia has actually accepted the new texture.
-                await _pending[slot]!;
+                await _pending[slot]!.WaitAsync(RecoveryLimit);
                 if (generation != _generation || !_ready ||
                     planEpoch != _planEpoch || stillEpoch != _stillRequestEpoch)
                     return;
@@ -1091,9 +1154,16 @@ internal sealed class NativeGpuCompositingSurface : Control
         var cancellation = _warmCancellation;
         _warmCancellation = null;
         IsVisible = false;
-        var previous = _teardown;
-        _teardown = ReleaseAsync(previous, discardDecoders, warm, cancellation);
+        var previous = _retirement;
+        _retirement = ReleaseAsync(previous, discardDecoders, warm, cancellation);
+        _teardown = WithdrawAsync(ResourceRetirement);
         return _teardown;
+    }
+
+    private static async Task WithdrawAsync(Task drain)
+    {
+        if (!await WaitForGpuDrainAsync(drain, RecoveryLimit))
+            DiagnosticsLog.Write("GPU session quarantined pending native retirement; software preview remains available.");
     }
 
     private async Task ReleaseAsync(Task previous, bool discardDecoders,
