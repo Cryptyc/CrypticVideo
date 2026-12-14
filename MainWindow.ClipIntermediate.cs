@@ -92,9 +92,11 @@ public partial class MainWindow
             "The original clip and project are unchanged. Source handles are real available media frames. " +
             "Choose a new output file; GPU rendering falls back to software if unsupported.",
             TextWrapping = Avalonia.Media.TextWrapping.Wrap });
-        var handles = new NumericUpDown { Minimum = 0, Maximum = 600, Value = 0, Increment = 1 };
+        var handles = new NumericUpDown { Minimum = 0, Maximum = 600, Value = 0, Increment = 1,
+            IsEnabled = ClipIntermediatePreview.StaticIdentity(clip) is not null &&
+                NativeGpuExportService.IsFrameAligned(clip.SourceIn, snapshot.FrameRate) };
         var quality = new ComboBox { ItemsSource = new[] { "540p", "1080p", "4K" }, SelectedIndex = 1 };
-        panel.Children.Add(new TextBlock { Text = "Requested source handles (frames per side)" });
+        panel.Children.Add(new TextBlock { Text = handles.IsEnabled ? "Requested source handles (frames per side)" : "Source handles unavailable for these effects or source timing." });
         panel.Children.Add(handles);
         panel.Children.Add(new TextBlock { Text = "Resolution" });
         panel.Children.Add(quality);
