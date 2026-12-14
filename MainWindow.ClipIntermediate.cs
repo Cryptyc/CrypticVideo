@@ -28,16 +28,24 @@ public partial class MainWindow
     {
         if (_clipIntermediates.Count == 0) return source;
         if (!ReferenceEquals(_clipIntermediateProject, _project) ||
-            _clipIntermediateSequence != _project.ActiveSequenceId ||
-            _clipIntermediateRevision != _revision)
+            _clipIntermediateSequence != _project.ActiveSequenceId)
         {
             ReleaseClipIntermediates();
             return source;
         }
-        if (_viewerBypassEffects || TemporalVideoHistory.HasClockEffects(source)) return source;
+        var sameRevision = _clipIntermediateRevision == _revision;
+        var compatible = new Dictionary<string, ClipIntermediateReference>();
+        if (!TemporalVideoHistory.HasClockEffects(source))
+            foreach (var c in source.Clips)
+                if (!c.IsAudio && _clipIntermediates.TryGetValue(c.ClipId, out var preview) &&
+                    preview.TryMap(source, c, sameRevision, out var reference) && reference is not null)
+                    compatible[c.ClipId] = reference;
+        foreach (var key in _clipIntermediates.Keys.Where(k => !compatible.ContainsKey(k)).ToArray())
+            if (_clipIntermediates.Remove(key, out var removed)) removed.Dispose();
+        if (_viewerBypassEffects || compatible.Count == 0) return source;
         return source with { Clips = source.Clips.Select(c =>
-            !c.IsAudio && _clipIntermediates.TryGetValue(c.ClipId, out var preview)
-                ? c with { PreviewIntermediate = preview.Reference } : c).ToArray() };
+            !c.IsAudio && compatible.TryGetValue(c.ClipId, out var reference)
+                ? c with { PreviewIntermediate = reference } : c).ToArray() };
     }
 
     private void RestoreClipIntermediate_Click(object? sender, RoutedEventArgs e)
@@ -93,7 +101,7 @@ public partial class MainWindow
         panel.Children.Add(handles);
         panel.Children.Add(new TextBlock { Text = "Resolution" });
         panel.Children.Add(quality);
-        var usePreview = new CheckBox { Content = "Use as this clip's preview until the next edit",
+        var usePreview = new CheckBox { Content = "Use as preview (reuse compatible source handles)",
             IsChecked = !TemporalVideoHistory.HasClockEffects(snapshot),
             IsEnabled = !TemporalVideoHistory.HasClockEffects(snapshot) };
         panel.Children.Add(usePreview);
@@ -184,7 +192,7 @@ public partial class MainWindow
                     SetStatus($"Saved independent {(result.Native ? "GPU" : "software")} alpha intermediate: " +
                         $"{result.Window.LeadingFrames} leading + {result.Window.ClipFrames} body + " +
                         $"{result.Window.TrailingFrames} trailing frames. Original edits unchanged." +
-                        (installed ? " Clip preview substituted until the next edit." :
+                        (installed ? " Clip preview substituted; compatible trims reuse available handles." :
                             result.Error is not null ? " Preview unavailable: " + result.Error : ""));
             }
             finally { if (!installed) preview?.Dispose(); }
