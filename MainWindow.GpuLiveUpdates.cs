@@ -92,8 +92,7 @@ public partial class MainWindow
             }
 
             var next = GpuCompositePlan.Build(fresh, _project.Media.ToArray(), previous: previous);
-            if (!GpuLivePlanCompatibility.CanSwap(previous, next) ||
-                !surface.TrySwapPlan(next))
+            if (!surface.TrySwapPlan(next))
                 return false;
 
             _gpuLiveEditQueued = false;
