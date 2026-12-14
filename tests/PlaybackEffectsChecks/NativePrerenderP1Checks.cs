@@ -110,25 +110,34 @@ internal static class NativePrerenderP1Checks
         }
     }
 
-    private static async Task CheckLosslessPixelsAsync(RenderSequence scene, MediaAsset media,
-        string root, CancellationToken token)
+    private static async Task CheckLosslessPixelsAsync(RenderSequence scene, IReadOnlyList<MediaAsset> media,
+        string root, CancellationToken token, bool synthetic = false)
     {
-        // Compare GPU-generated PNG against the same exact source frame
-        // rendered through the same compositor. Diagnostic readback is test-only.
-        var plan = GpuCompositePlan.Build(scene, new[] { media }, exactFramePlayback: true);
+        // Compare GPU-generated PNG against the identical texture. The
+        // diagnostic capture deliberately retains key 1 for GPU encoding.
+        var plan = GpuCompositePlan.Build(scene, media, exactFramePlayback: true);
         foreach (var width in new[] { 960, 1920, 3840 })
         {
             int height = width * 9 / 16;
             using var renderer = NativeGpuCompositor.OpenPaths(plan.SourcePaths, width, height, transparent: true);
             renderer.BeginPngEncoding();
             var packet = new byte[NativeGpuCompositor.MaximumPngPacket(width, height)];
-            foreach (var frame in new[] { 0, 1, 2 })
+            foreach (var frame in synthetic ? new[] { 0 } : new[] { 0, 1, 2 })
             {
                 double time = SequenceTimecode.SecondsAt(frame, scene.FrameRate);
                 await RenderFrameAsync(renderer, plan, time, token);
-                var expected = renderer.CaptureFrame(0, width, height);
-                await RenderFrameAsync(renderer, plan, time, token);
+                var expected = renderer.CaptureFrameForPngTest(0, width, height);
                 int count = renderer.EncodePngPacket(0, packet);
+                if (synthetic)
+                {
+                    int transparent = 0, partial = 0, opaque = 0;
+                    for (int i = 3; i < expected.Length; i += 4)
+                        if (expected[i] == 0) transparent++;
+                        else if (expected[i] == 255) opaque++;
+                        else partial++;
+                    if (transparent == 0 || partial == 0 || opaque == 0)
+                        throw new InvalidOperationException("Synthetic PNG did not exercise the required alpha ranges.");
+                }
                 var png = Path.Combine(root, $"gpu-{width}-{frame}.png");
                 using (var stream = File.Create(png)) stream.Write(packet, 0, count);
                 var info = new ProcessStartInfo
@@ -151,6 +160,49 @@ internal static class NativePrerenderP1Checks
         }
     }
 
+    private static async Task CheckSyntheticPngAsync(string root, CancellationToken token)
+    {
+        const int width = 1920, height = 1080;
+        var raw = Path.Combine(root, "encoder-pattern.bgra");
+        var png = Path.Combine(root, "encoder-pattern.png");
+        var pixels = new byte[width * height * 4];
+        new Random(142).NextBytes(pixels);
+        for (int y = 0; y < height; y++)
+        for (int x = 0; x < width; x++)
+        {
+            int i = (y * width + x) * 4;
+            // Long constant runs, high entropy, fully transparent,
+            // partially transparent and opaque blocks in every frame.
+            if (y < height / 4)
+                pixels[i] = pixels[i + 1] = pixels[i + 2] = 64;
+            pixels[i + 3] = y < height / 4 ? (byte)255 :
+                y < height / 2 ? (byte)0 :
+                y < height * 3 / 4 ? (byte)128 : (byte)255;
+        }
+        await File.WriteAllBytesAsync(raw, pixels, token);
+        var info = new ProcessStartInfo
+        {
+            FileName = FfmpegMediaService.FindTool("ffmpeg"), UseShellExecute = false,
+            RedirectStandardError = true, CreateNoWindow = true
+        };
+        foreach (var arg in new[] { "-v", "error", "-nostdin", "-f", "rawvideo",
+            "-pixel_format", "bgra", "-video_size", $"{width}x{height}", "-i", raw,
+            "-frames:v", "1", "-c:v", "png", "-pix_fmt", "rgba", "-threads", "1", png })
+            info.ArgumentList.Add(arg);
+        await using (var child = await ChildProcess.StartScheduledAsync(info, "GPU PNG pattern fixture",
+            token, GlobalResourceManager.Priority.Normal))
+        {
+            await child.Process.WaitForExitAsync(child.ExecutionToken);
+            child.ThrowIfStopped();
+            if (child.Process.ExitCode != 0)
+                throw new InvalidOperationException("Synthetic GPU PNG fixture failed: " + await child.Errors);
+        }
+        var scene = Scene(png);
+        scene = scene with { Clips = new[] { scene.Clips[0] with
+            { IsStillImage = true, SourceIn = 0, HasAudio = false, Effects = new ClipEffects() } } };
+        await CheckLosslessPixelsAsync(scene, Array.Empty<MediaAsset>(), root, token, synthetic: true);
+    }
+
     internal static async Task HardwareAsync(string fixture)
     {
         if (!NativeGpuDecoder.IsInstalled)
@@ -171,7 +223,8 @@ internal static class NativePrerenderP1Checks
             Environment.SetEnvironmentVariable(NativeGpuPrerender.OptInVariable, "1");
             Environment.SetEnvironmentVariable(NativeGpuPrerender.PlaybackOptInVariable, "1");
             var scene = Scene(source, media.ColourInfo);
-            await CheckLosslessPixelsAsync(scene, media, root, token);
+            await CheckLosslessPixelsAsync(scene, new[] { media }, root, token);
+            await CheckSyntheticPngAsync(root, token);
             var duration = await ClipIntermediateRender.ProbeVideoDurationAsync(source, token);
             var window = ClipIntermediateRender.Plan(scene, "selected", duration, 3);
             var alphaPath = Path.Combine(root, "alpha.mkv");
@@ -253,7 +306,10 @@ internal static class NativePrerenderP1Checks
                         double time = SequenceTimecode.SecondsAt(frame, opaqueScene.FrameRate);
                         var plan = rolling.PlanAt(time) ??
                             throw new InvalidOperationException("Expected live or cached GPU plan.");
-                        renderer.ApplySourcePaths(plan.SourcePaths, rolling: true);
+                        // A private warm session must support transfer into
+                        // the active compositor without changing its output ring.
+                        using var warm = NativeGpuCompositor.Open(plan, 960, 540);
+                        renderer.ApplySourcePaths(plan.SourcePaths, rolling: true, prepared: warm);
                         await RenderFrameAsync(renderer, plan, time, token);
                         renderer.DiscardFrame(0);
                     }
