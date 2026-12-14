@@ -33,12 +33,14 @@ internal sealed class NativeCachePlayback : IDisposable
         }
         return frame < _spans[0].First ? _spans[0].Plan : _spans[^1].Plan;
     }
-    internal GpuCompositePlan? UpcomingPlan(double time)
+    internal (GpuCompositePlan Plan, double Boundary)? UpcomingBoundary(double time)
     {
         var frame = SequenceTimecode.FrameAt(Math.Max(0, time), _rate);
         var next = _spans.FirstOrDefault(s => s.First > frame && s.Plan is not null);
-        return next is not null && next.First - frame <= Math.Ceiling(_rate.Value * 2) ? next.Plan : null;
+        return next is not null && next.First - frame <= Math.Ceiling(_rate.Value * 2)
+            ? (next.Plan!, SequenceTimecode.SecondsAt(next.First, _rate)) : null;
     }
+    internal GpuCompositePlan? UpcomingPlan(double time) => UpcomingBoundary(time)?.Plan;
     internal bool IsCurrent => _cache.NativePlaybackCurrent(_generation, _contentRevision, _tiles);
 
     private NativeCachePlayback(BackgroundPreviewCache cache, long generation,
