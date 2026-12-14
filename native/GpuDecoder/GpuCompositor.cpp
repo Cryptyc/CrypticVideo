@@ -68,7 +68,11 @@ constexpr int kMaxStages = 12;
 constexpr int kMaxDecoders = 4;
 constexpr DWORD kGpuTimeoutMs = 250;
 
+struct GpuAllocationError : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 void Check(HRESULT hr, const char* text) {
+    if(hr==E_OUTOFMEMORY)throw GpuAllocationError(text);
     if (FAILED(hr)) throw std::runtime_error(
         std::string(text) + " (D3D11 error " + std::to_string(
             static_cast<unsigned int>(hr)) + ")");
@@ -1488,12 +1492,18 @@ class Compositor {
         SampleMemory();
         if(_metrics.budgetBytes && (static_cast<long double>(_metrics.usageBytes)+additional) >
             .90L*static_cast<long double>(_metrics.budgetBytes))
-            throw std::runtime_error("GPU effect scratch allocation exceeds the projected device budget.");
+            throw GpuAllocationError("GPU effect scratch allocation exceeds the projected device budget.");
     }
 
     // Mandatory source/scratch preparation precedes optional admission.
     // Never evict a target once GPU work may sample it; this routine runs
     // only before choosing cache pointers or submitting any GPU commands.
+    bool HasIncrementalTextures() const noexcept {
+        for(const auto& entry:_prefix)if(entry.raster.texture)return true;
+        for(const auto& entry:_effectCache)if(entry.raster.texture)return true;
+        for(const auto& entry:_scrub)if(entry.raster.texture)return true;
+        return false;
+    }
     void ReleaseOptionalForMandatory(uint64_t additional,bool reopening) {
         SampleMemory();
         if(reopening || (_metrics.budgetBytes &&
@@ -1537,7 +1547,7 @@ class Compositor {
         return nullptr;
     }
     HistoryFrame* ReserveHistoryFrame(double timestamp) {
-        if(FindHistoryFrame(timestamp))return nullptr;
+        if(_scrubAdmissionDisabled || FindHistoryFrame(timestamp))return nullptr;
         const uint64_t frameBytes=uint64_t(_width)*_height*4;
         if(frameBytes*_historyFrames.size()>kHistoryCacheBytes)return nullptr;
         auto* frame=&*std::min_element(_historyFrames.begin(),_historyFrames.end(),
@@ -2052,14 +2062,18 @@ class Compositor {
         td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         td.Usage = D3D11_USAGE_DEFAULT;
         td.MiscFlags = shared ? D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX : 0;
-        Check(_device->CreateTexture2D(&td,nullptr,&target.texture),
+        // Build transactionally: a failed view allocation must not leave
+        // a nonnull texture with missing RTV/SRV on the retry path.
+        RenderTexture next;
+        Check(_device->CreateTexture2D(&td,nullptr,&next.texture),
             "Cannot allocate bounded GPU render target");
         Check(_device->CreateRenderTargetView(
-            target.texture.Get(),nullptr,&target.target),
+            next.texture.Get(),nullptr,&next.target),
             "Cannot create native compositor render target");
         Check(_device->CreateShaderResourceView(
-            target.texture.Get(),nullptr,&target.view),
+            next.texture.Get(),nullptr,&next.view),
             "Cannot create native compositor shader resource");
+        target=std::move(next);
     }
 
     void WaitFence() {
@@ -2965,7 +2979,7 @@ public:
     }
     bool ReadScopes(UINT* bins,int capacity) noexcept { return _scopes.Read(_context.Get(),bins,capacity); }
     int Render(const double* times,const LayerConstants* layers,
-        int slot,int* convertedCount) {
+        int slot,int* convertedCount,bool retryAllowed=true) {
         const bool scopeRequested=_scopeRequested;
         _scopeRequested=false;
         _scopeSnapshotReady=false;
@@ -3390,14 +3404,38 @@ public:
             if(submitted && !fenceAttempted) {
                 try {WaitFence();fenceComplete=true;} catch(...) {}
             }
+            bool canRetry=false;
             if(!submitted || fenceComplete) {
                 ReleaseSources();
-                if(outputOwned)dest.mutex->ReleaseSync(0);
+                if(outputOwned) {
+                    const auto released=dest.mutex->ReleaseSync(0);
+                    if(released!=S_OK)_poolHealthy=false;
+                    else canRetry=true;
+                }
             } else {
                 // Completion is unknown. Retire this graph and its decoder
                 // devices without releasing keys to another consumer.
                 _poolHealthy=false;
                 for(auto& source:_sources) source->acquired=false;
+            }
+            // A budget/driver allocation failure can race the initial
+            // admission sample. Retry once without optional storage only
+            // after all submitted work is fenced and keys are released.
+            // Do not retry device loss, malformed input or delivery errors.
+            bool allocationFailure=false;
+            try {throw;}catch(const GpuAllocationError&) {allocationFailure=true;}
+            catch(...) {}
+            if(allocationFailure && retryAllowed && canRetry && _poolHealthy &&
+                !_exportEncoder && !_scrubAdmissionDisabled && HasIncrementalTextures() &&
+                _device->GetDeviceRemovedReason()==S_OK) {
+                ReleaseOptionalForMandatory(0,true);
+                struct ResetAdmission {
+                    bool& flag;
+                    ~ResetAdmission(){flag=false;}
+                } reset{_scrubAdmissionDisabled};
+                _scrubAdmissionDisabled=true;
+                _scopeRequested=scopeRequested;
+                return Render(times,layers,slot,convertedCount,false);
             }
             throw;
         }
