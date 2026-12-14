@@ -11,6 +11,7 @@ internal sealed class NativeGpuCompositor : IDisposable
 {
     private IntPtr _handle;
     private readonly Api _api;
+    private readonly string[] _sourcePaths;
     public const int MaximumSurfaces = 3;
 
     public enum FrameStatus { Presented, Busy }
@@ -90,10 +91,31 @@ internal sealed class NativeGpuCompositor : IDisposable
     internal double? ReadInputWaitMs() =>
         _handle == IntPtr.Zero ? null : _api.InputWaitMs(_handle);
 
-    private NativeGpuCompositor(IntPtr handle, Api api)
+    private NativeGpuCompositor(IntPtr handle, Api api, IReadOnlyList<string> paths)
     {
         _handle = handle;
         _api = api;
+        _sourcePaths = paths.ToArray();
+    }
+
+    internal bool SupportsStillRebinding => _api.SupportsStillRebinding;
+
+    // The render worker applies exactly the source snapshot associated
+    // with its evaluated uniforms, never the mutable current UI plan.
+    internal void ApplySourcePaths(IReadOnlyList<string> paths)
+    {
+        if (_handle == IntPtr.Zero)
+            throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        if (paths.Count != _sourcePaths.Length)
+            throw new InvalidOperationException("GPU source topology changed.");
+        for (var i = 0; i < paths.Count; i++)
+        {
+            if (string.Equals(_sourcePaths[i], paths[i], StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!_api.ReplaceStill(_handle, i, paths[i]))
+                throw new InvalidOperationException("Native GPU still replacement failed: " + _api.Error(_handle));
+            _sourcePaths[i] = paths[i];
+        }
     }
 
     public static NativeGpuCompositor Open(GpuCompositePlan plan, int width,
@@ -145,7 +167,7 @@ internal sealed class NativeGpuCompositor : IDisposable
                 throw new InvalidOperationException(
                     "Native compositing output pool does not contain three textures.");
             }
-            return new NativeGpuCompositor(handle, api);
+            return new NativeGpuCompositor(handle, api, paths);
         }
         finally
         {
@@ -403,6 +425,13 @@ internal sealed class NativeGpuCompositor : IDisposable
         private delegate int MaskStatsDelegate(IntPtr handle,out MaskCacheStats stats);
         internal MaskCacheStats? MaskStats(IntPtr handle) =>
             _maskStats is not null && _maskStats(handle,out var stats)==0?stats:null;
+        private readonly ReplaceStillDelegate? _replaceStill;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl, CharSet = CharSet.Unicode)]
+        private delegate int ReplaceStillDelegate(IntPtr handle, int index,
+            [MarshalAs(UnmanagedType.LPWStr)] string path);
+        internal bool SupportsStillRebinding => _replaceStill is not null;
+        internal bool ReplaceStill(IntPtr handle, int index, string path) =>
+            _replaceStill is not null && _replaceStill(handle, index, path) == 0;
         private readonly IncrementalStatsDelegate? _incrementalStats;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int IncrementalStatsDelegate(IntPtr handle, out IncrementalCacheStats stats);
@@ -512,6 +541,8 @@ internal sealed class NativeGpuCompositor : IDisposable
                 _metrics = Marshal.GetDelegateForFunctionPointer<MetricsDelegate>(metrics);
             if(NativeLibrary.TryGetExport(dll,"cv_composite_mask_cache_stats",out var maskStats))
                 _maskStats=Marshal.GetDelegateForFunctionPointer<MaskStatsDelegate>(maskStats);
+            if (NativeLibrary.TryGetExport(dll, "cv_composite_replace_still", out var replaceStill))
+                _replaceStill = Marshal.GetDelegateForFunctionPointer<ReplaceStillDelegate>(replaceStill);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_prefix_cache_stats", out var graphStats))
                 _incrementalStats = Marshal.GetDelegateForFunctionPointer<IncrementalStatsDelegate>(graphStats);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_input_wait_ms", out var inputWait))
