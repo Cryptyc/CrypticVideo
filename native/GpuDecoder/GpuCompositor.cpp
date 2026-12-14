@@ -1207,6 +1207,8 @@ bool SameOrderedInputs(const LayerConstants& a,const LayerConstants& b) noexcept
         std::memcmp(a.ordered,b.ordered,sizeof(a.ordered))==0;
 }
 
+#include "GpuPngEncoder.h"
+
 struct FinalTexture : RenderTexture {
     ComPtr<IDXGIKeyedMutex> mutex;
     HANDLE handle{}; // borrowed DXGI shared handle
@@ -1294,6 +1296,7 @@ class Compositor {
     bool _poolHealthy{true};
     uint64_t _poolEpoch{};
     std::unique_ptr<cvexport::Encoder> _exportEncoder;
+    std::unique_ptr<GpuPngEncoder> _pngEncoder;
 
     // Existing Skia title/shape renderer writes a deterministic, transparent
     // PNG. WIC decodes it once into a GPU texture; clip motion, opacity,
@@ -2732,8 +2735,29 @@ public:
             throw;
         }
     }
+    void StartPng() {
+        if(!_poolHealthy || _hdrProfile || _exportEncoder || _pngEncoder)
+            throw std::runtime_error("Invalid lossless GPU encoder session.");
+        DropPrefixes();DropEffectCache();DropScrubCache();DropStaging();
+        CheckNewScratchBytes(GpuPngEncoder::Bytes(_width,_height));
+        _pngEncoder=std::make_unique<GpuPngEncoder>(_device.Get(),_width,_height);
+        DisableOptionalCaches(true);
+    }
+    int EncodePng(int slot,uint8_t* bytes,int capacity) {
+        if(!_poolHealthy || !_pngEncoder || slot<0 || slot>=kPoolSize || !bytes ||
+           capacity<0 || size_t(capacity)<GpuPngEncoder::MaximumPacket(_width,_height))
+            throw std::runtime_error("Invalid lossless GPU packet buffer.");
+        auto& dest=_outputs[slot];
+        if(dest.mutex->AcquireSync(1,kGpuTimeoutMs)!=S_OK)
+            throw std::runtime_error("Lossless GPU output mutex unavailable.");
+        // On an uncertain GPU fence failure, the worker retires this device.
+        _pngEncoder->Submit(_context.Get(),dest.view.Get());
+        WaitFence();
+        Check(dest.mutex->ReleaseSync(0),"Recycle lossless GPU output");
+        return static_cast<int>(_pngEncoder->Packet(_context.Get(),bytes,size_t(capacity)));
+    }
     void StartExport(const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps,int cll=0,int fall=0) {
-        if(!_poolHealthy || _exportEncoder)
+        if(!_poolHealthy || _exportEncoder || _pngEncoder)
             throw std::runtime_error("Invalid native export session.");
         if(!_hdrProfile) {
             for(size_t i=0;i<_pingpong.size();++i) DropScratch(i);
@@ -2803,7 +2827,7 @@ public:
     // transferring any old source ownership. Retain compatible decoders;
     // new media opens lazily in Render under its existing memory budget.
     void RebindSources(const wchar_t* const* paths,int count) {
-        if(!_poolHealthy || _hdrProfile || _transparent || _exportEncoder ||
+        if(!_poolHealthy || _hdrProfile || _transparent || _exportEncoder || _pngEncoder ||
            !paths || count<1 || count>kMaxStages)
             throw std::runtime_error("Invalid rolling SDR source plan.");
         Check(_device->GetDeviceRemovedReason(),"GPU device removed before source rebind");
@@ -3215,7 +3239,7 @@ public:
                 int64_t identity=std::numeric_limits<int64_t>::min();
                 const int decoded=canonical ?
                     cv_gpu_decode_scrub(_sources[i]->decoder,times[i],0,&pts,&bits,exactClock?1:0,&identity) :
-                    (_exportEncoder || exactClock) ?
+                    (_exportEncoder || _pngEncoder || exactClock) ?
                     cv_gpu_decode_export(_sources[i]->decoder,times[i],0,&pts,&bits) :
                     cv_gpu_decode(_sources[i]->decoder,times[i],0,&pts,&bits);
                 _inputWaitMs+=cv_gpu_input_wait_ms(_sources[i]->decoder);
@@ -3238,7 +3262,7 @@ public:
                 if(acquire!=S_OK)
                     throw std::runtime_error("D3D11VA source mutex was abandoned or unavailable.");
                 source.acquired=true;
-                if((_exportEncoder || exactClock || layers[i].advancedColour.w>.5f) && bits!=(_hdrProfile?10:8))
+                if((_exportEncoder || _pngEncoder || exactClock || layers[i].advancedColour.w>.5f) && bits!=(_hdrProfile?10:8))
                     throw std::runtime_error("Native effect/export source changed from the required bit depth.");
                 // Strict decode validated its tolerance. Loose-clock reuse
                 // is conservative: do not skip a request for an earlier
@@ -3713,6 +3737,21 @@ __declspec(dllexport) int __cdecl cv_composite_discard(
         compositor->SetError(ex);
         return -1;
     } catch(...) {compositor->InvalidatePool();return -1;}
+}
+__declspec(dllexport) int __cdecl cv_composite_png_open(void* handle) noexcept {
+    if(!handle)return -1;
+    auto* c=reinterpret_cast<Compositor*>(handle);
+    try {c->StartPng();return 0;}
+    catch(const std::exception& ex) {c->InvalidatePool();c->SetError(ex);return -1;}
+    catch(...) {c->InvalidatePool();return -1;}
+}
+__declspec(dllexport) int __cdecl cv_composite_png_packet(
+    void* handle,int slot,uint8_t* bytes,int capacity) noexcept {
+    if(!handle)return -1;
+    auto* c=reinterpret_cast<Compositor*>(handle);
+    try {return c->EncodePng(slot,bytes,capacity);}
+    catch(const std::exception& ex) {c->InvalidatePool();c->SetError(ex);return -1;}
+    catch(...) {c->InvalidatePool();return -1;}
 }
 __declspec(dllexport) int __cdecl cv_composite_capture(
     void* handle,int slot,uint8_t* pixels,int capacity) noexcept {
