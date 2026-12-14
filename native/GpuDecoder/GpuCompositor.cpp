@@ -1575,7 +1575,12 @@ class Compositor {
         const auto format=final?DXGI_FORMAT_B8G8R8A8_UNORM:_scratchFormat;
         const uint64_t bytes=uint64_t(_width)*_height*
             (format==DXGI_FORMAT_R16G16B16A16_FLOAT?8:4);
-        if(bytes>kScrubBytes)return nullptr;
+        // Do not evict useful older frames for a request that cannot
+        // coexist with the protected/pending textures (notably 4K FP16
+        // prefixes plus BGRA final frames).
+        const uint64_t pinned=(protectedEntry?protectedEntry->bytes:0)+
+            (pending && pending!=protectedEntry?pending->bytes:0);
+        if(bytes+pinned>kScrubBytes)return nullptr;
         const auto oldest=[&](const ScrubCheckpoint* exclude) {
             ScrubCheckpoint* result=nullptr;
             for(auto& entry:_scrub) {
