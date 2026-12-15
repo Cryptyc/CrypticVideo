@@ -62,6 +62,7 @@ internal sealed class NativeHdrMonitorView : Grid
     private readonly ColourManagementSettings _colour;
     private readonly Func<double?> _time;
     private readonly Func<bool> _externalClock;
+    private readonly IDisposable? _cacheLease;
     private int _generation = int.MinValue;
     private long _epoch;
     internal bool IsReady { get; private set; }
@@ -69,6 +70,7 @@ internal sealed class NativeHdrMonitorView : Grid
     internal event Action? Ready;
     internal event Action<string?>? Withdrawn;
     internal event Action<ColorScopeSample>? ScopesReady;
+    internal event Action? ScopesInvalidated;
     private NativeGpuCompositor? _renderer;
     private Task _work = Task.CompletedTask;
     private bool _stopping;
@@ -80,9 +82,10 @@ internal sealed class NativeHdrMonitorView : Grid
     private long _lastScopeRequestAt, _lastDisplayCheckAt;
 
     internal NativeHdrMonitorView(GpuCompositePlan plan, ColourManagementSettings colour,
-        Func<double?> time, bool embedded = false, Func<bool>? externalClock = null)
+        Func<double?> time, bool embedded = false, Func<bool>? externalClock = null,
+        IDisposable? cacheLease = null)
     {
-        _plan = plan; _colour = colour; _time = time;
+        _plan = plan; _colour = colour; _time = time; _cacheLease = cacheLease;
         _externalClock = externalClock ?? (() => false);
         RowDefinitions = new RowDefinitions(embedded ? "*" : "*,Auto,200,Auto");
         if (!embedded) Margin = new Thickness(10);
@@ -198,7 +201,11 @@ internal sealed class NativeHdrMonitorView : Grid
     private async Task DrainAsync()
     {
         try { await _work; }
-        finally { await ReleaseRendererAsync(); }
+        finally
+        {
+            try { await ReleaseRendererAsync(); }
+            finally { _cacheLease?.Dispose(); }
+        }
     }
 
     private void ResetScopeTracking()
@@ -208,6 +215,7 @@ internal sealed class NativeHdrMonitorView : Grid
         _lastScopeRequestAt=0;
         _pendingScopeTime=double.NaN;
         _scopes.Reset();
+        ScopesInvalidated?.Invoke();
     }
 
     private async Task CheckDisplayAsync()
