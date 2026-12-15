@@ -509,7 +509,8 @@ internal sealed class GpuCompositePlan
             if ((geometry is not null || nativeHdr && adjustment) &&
                 (stack.Length != 0 || fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral))
                 orderedEffects = true;
-            if (flow && (orderedEffects || stack.Length != 0 ||
+            if (flow && (orderedEffects || stack.Length != 0 || clip.SoftwareEffectStack is not null ||
+                Math.Abs(clip.SoftwareEffectTimeOffset)>1e-8 ||
                 (geometry is { } raster && (raster.RasterWidth < 8 || raster.RasterHeight < 8 ||
                     raster.RasterWidth > 4096 || raster.RasterHeight > 2160)) || pin is not null ||
                 fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral))
