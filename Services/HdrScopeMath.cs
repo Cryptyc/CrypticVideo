@@ -39,6 +39,38 @@ internal static class HdrScopeMath
             PassesTenBitParity(reference.Slice(y,uv),actual.Slice(y,uv)) &&
             PassesTenBitParity(reference[(y+uv)..],actual[(y+uv)..]);
     }
+    // Straight-alpha intermediates must independently preserve coverage.
+    // RGB/YUV under wholly transparent pixels has no compositing effect.
+    internal static bool PassesTenBitAlphaParity(ReadOnlySpan<byte> expected,ReadOnlySpan<byte> actual,int width,int height)
+    {
+        if(width<=0 || height<=0 || (long)width*height*8!=expected.Length || actual.Length!=expected.Length)return false;
+        int plane=checked(width*height*2);
+        var a=expected[(plane*3)..]; var b=actual[(plane*3)..];
+        for(int i=0;i<plane;i+=2)
+        {
+            int x=a[i]|a[i+1]<<8,y=b[i]|b[i+1]<<8;
+            if(x>1023 || y>1023 || Math.Abs(x-y)>4)return false;
+        }
+        for(int p=0;p<3;p++)
+        {
+            long total=0,over16=0,severe=0,count=0;
+            for(int i=0;i<plane;i+=2)
+            {
+                int alpha=a[i]|a[i+1]<<8, other=b[i]|b[i+1]<<8;
+                if(alpha==0 && other==0)continue;
+                int j=p*plane+i;
+                int x=expected[j]|expected[j+1]<<8,y=actual[j]|actual[j+1]<<8;
+                if(x>1023 || y>1023)return false;
+                int delta=Math.Abs(x-y);
+                total+=delta; count++;
+                if(delta>16)over16++;
+                if(delta>32)severe++;
+            }
+            if(total>4*count || over16*20>count || severe*100>count)return false;
+        }
+        return true;
+    }
+
     // BT.2100 reference HLG inverse OETF and zero-black OOTF.
     // Neutral patches are a useful independent fixture for the display shader.
     internal static double HlgNeutralToNits(double signal, double nominalPeak)
