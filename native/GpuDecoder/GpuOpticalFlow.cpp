@@ -316,6 +316,16 @@ void FinishCS(uint3 id:SV_DispatchThreadID) {
     float4 total=first.Load(int3(id.xy,0));
     result[id.xy]=float4(EncodeSignal(total.rgb/max(1,total.w)),1);
 }
+[numthreads(8,8,1)]
+void CopyEndpointCS(uint3 id:SV_DispatchThreadID) {
+    if(id.x>=width || id.y>=height)return;
+    result[id.xy]=first.Load(int3(id.xy,0));
+}
+[numthreads(8,8,1)]
+void MixEndpointCS(uint3 id:SV_DispatchThreadID) {
+    if(id.x>=width || id.y>=height)return;
+    result[id.xy]=lerp(first.Load(int3(id.xy,0)),second.Load(int3(id.xy,0)),phase);
+}
 )HLSL";
 ComPtr<ID3D11ComputeShader> Compile(ID3D11Device* device,const char* entry) {
     ComPtr<ID3DBlob> bytes, errors;
@@ -342,6 +352,7 @@ GpuOpticalFlow::GpuOpticalFlow(ID3D11Device* device,UINT w,UINT h,UINT profile)
     synthesize_=Compile(device,"SynthesizeCS");
     accumulate_=Compile(device,"AccumulateCS");finish_=Compile(device,"FinishCS");
     reset_=Compile(device,"ResetExposureCS");
+    copy_=Compile(device,"CopyEndpointCS");mix_=Compile(device,"MixEndpointCS");
     D3D11_BUFFER_DESC cb{};
     cb.ByteWidth=sizeof(Constants); cb.Usage=D3D11_USAGE_DEFAULT; cb.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
     Check(device->CreateBuffer(&cb,nullptr,&constants_),"Optical flow constants allocation failed.");
@@ -504,6 +515,27 @@ void GpuOpticalFlow::FinishExposure(ID3D11DeviceContext* c) {
     ID3D11ShaderResourceView* inputs[11]{accum_[exposureIndex_].srv.Get()};
     Dispatch(c,finish_.Get(),output_,inputs,p,width_,height_);
     outputReady_=true;
+}
+
+void GpuOpticalFlow::SaveEndpoint(ID3D11DeviceContext* c,ID3D11ShaderResourceView* sample) {
+    ValidateContext(c);
+    if(!sample || (sample==output_.srv.Get() && !outputReady_))
+        throw std::invalid_argument("Missing optical shutter endpoint.");
+    if(sample!=output_.srv.Get())ValidateInput(sample);
+    if(!HasEndpointStorage()) {auto a=Allocate(width_,height_),b=Allocate(width_,height_);saved_=std::move(a);mixed_=std::move(b);}
+    Constants p{width_,height_,gridWidth_,gridHeight_,0,0,0,profile_};
+    ID3D11ShaderResourceView* inputs[11]{sample};
+    Dispatch(c,copy_.Get(),saved_,inputs,p,width_,height_);
+}
+void GpuOpticalFlow::MixEndpoints(ID3D11DeviceContext* c,ID3D11ShaderResourceView* sample,float fraction) {
+    ValidateContext(c);
+    if(!HasEndpointStorage() || !sample || !std::isfinite(fraction) || fraction<0 || fraction>1 ||
+        (sample==output_.srv.Get() && !outputReady_))throw std::invalid_argument("Invalid optical shutter endpoint blend.");
+    if(sample!=output_.srv.Get())ValidateInput(sample);
+    Constants p{width_,height_,gridWidth_,gridHeight_,fraction,0,0,profile_};
+    ID3D11ShaderResourceView* inputs[11]{saved_.srv.Get(),sample};
+    Dispatch(c,mix_.Get(),mixed_,inputs,p,width_,height_);
+    std::swap(output_,mixed_);outputReady_=true;
 }
 
 // Optional translation tracking seed. The existing grayscale decoder and
