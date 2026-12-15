@@ -29,6 +29,13 @@ public:
     // Known cuts must set cut=true; this selects the nearest source with no blur.
     void Synthesize(ID3D11DeviceContext* context, float phase, float shutter=0,
                     bool cut=false);
+    // Exposure accumulates synthesized samples from multiple frame pairs
+    // in linear HDR light. Begin before the first sample; finish publishes Output.
+    static constexpr unsigned long long ExposureBytes(UINT w,UINT h) noexcept {return 32ull*w*h;}
+    bool HasExposureStorage() const noexcept {return !!accum_[0].texture && !!accum_[1].texture;}
+    void BeginExposure(ID3D11DeviceContext*);
+    void AccumulateExposure(ID3D11DeviceContext*,ID3D11ShaderResourceView*,bool crossedCut,bool forceReset);
+    void FinishExposure(ID3D11DeviceContext*);
     ID3D11ShaderResourceView* Forward() const noexcept { return ready_ ? forward_.srv.Get() : nullptr; }
     ID3D11ShaderResourceView* Backward() const noexcept { return ready_ ? backward_.srv.Get() : nullptr; }
     ID3D11ShaderResourceView* Output() const noexcept { return outputReady_ ? output_.srv.Get() : nullptr; }
@@ -52,11 +59,13 @@ private:
     Surface Allocate(UINT,UINT);
     Ptr<ID3D11Device> device_;
     UINT width_, height_, gridWidth_, gridHeight_, profile_;
-    Ptr<ID3D11ComputeShader> downsample_, estimate_, classify_, synthesize_;
+    Ptr<ID3D11ComputeShader> downsample_, estimate_, classify_, synthesize_, accumulate_, finish_;
     Ptr<ID3D11Buffer> constants_;
     Ptr<ID3D11SamplerState> sampler_;
     Ptr<ID3D11ShaderResourceView> first_, second_;
     Surface forward_, backward_, cut_, output_;
-    Surface half_[2], quarter_[2];
+    Surface half_[2], quarter_[2], accum_[2];
+    unsigned exposureSamples_=0, exposureIndex_=0;
+    bool exposureOpen_=false;
     bool ready_=false, outputReady_=false;
 };
