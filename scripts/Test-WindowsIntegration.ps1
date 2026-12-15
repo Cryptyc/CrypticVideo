@@ -326,7 +326,7 @@ try {
                         # signal; do not simply relabel SDR test bars. Chroma
                         # siting is part of the strict native input contract.
                         $location = if ($case.name -eq 'hlg') { 'topleft' } else { 'left' }
-                        $zLocation = if ($case.name -eq 'hlg') { 'top_left' } else { 'left' }
+                        $zLocation = $location
                         $locationCode = if ($case.name -eq 'hlg') { '2' } else { '0' }
                         $filter = "zscale=pin=bt709:tin=bt709:min=bt709:rin=limited:p=bt2020:t=$($case.transfer):m=bt2020nc:r=limited:npl=203:chromal=$zLocation,format=yuv420p10le,$filter"
                         $encoderArgs = @('-x265-params',"pools=2:frame-threads=1:chromaloc=$locationCode",'-chroma_sample_location',$location)
