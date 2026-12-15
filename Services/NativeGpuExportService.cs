@@ -322,6 +322,7 @@ internal static class NativeGpuExportService
             {
                 foreach (var path in TimelineNestedGraph.LeafInputs(sequence)
                     .Select(c => Path.GetFullPath(c.SourcePath))
+                    .Concat(IntermediateDependencies.EffectPaths(sequence).Where(File.Exists))
                     .Distinct(StringComparer.OrdinalIgnoreCase))
                 {
                     token.ThrowIfCancellationRequested();

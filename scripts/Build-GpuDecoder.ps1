@@ -68,6 +68,10 @@ if (-not (Test-Path $built)) { throw "CMake build did not produce $built" }
 Copy-Item $built -Destination $nativeDirectory -Force
 Write-Host "Built and installed native GPU decoder: $(Join-Path $nativeDirectory 'CrypticVideo.GpuDecode.dll')"
 if ($SmokeTest) {
+    $shaderTest = Join-Path $build 'Release\CrypticVideo.ShaderCompileSmoke.exe'
+    if (-not (Test-Path $shaderTest)) { throw 'Shader compiler smoke executable was not produced.' }
+    & $shaderTest $source
+    if ($LASTEXITCODE -ne 0) { throw "Production HLSL compilation failed ($LASTEXITCODE)." }
     $testExe = Join-Path $build 'Release\CrypticVideo.GpuDecodeSmoke.exe'
     if (-not (Test-Path $testExe)) {
         throw 'Optional native D3D11VA smoke-test executable was not produced.'
