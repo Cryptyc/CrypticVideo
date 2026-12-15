@@ -61,7 +61,8 @@ public partial class MainWindow
         return next;
     }
     private bool RendererTransitionBusy => _renderInPlaceHandover || _gpuCompositeChanging ||
-        _nativeGpuChanging || _d3dInteropChanging || _clipIntermediateCancel is not null;
+        _nativeGpuChanging || _d3dInteropChanging || _clipIntermediateCancel is not null ||
+        _embeddedHdr is not null || _embeddedHdrPreparation is not null || !_embeddedHdrRetirement.IsCompleted;
 
     private void UpdateRendererTransitionButtons()
     {
