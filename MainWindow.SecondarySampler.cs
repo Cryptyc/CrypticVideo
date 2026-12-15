@@ -43,15 +43,27 @@ public partial class MainWindow
                 upstream = SecondaryColourSlots.With(upstream, i, SecondaryColourSlots.Get(grade, i));
             // This is a source-space diagnostic, not a transformed composite.
             // Decode upstream corrections on the source before downsampling.
-            var filter = "format=rgba" + ClipEffectFilterBuilder.ColourGrade(asset.SourceSettings.Correction?.ToGrade()) +
+            var canvas = project.SequenceSettings;
+            var filter = TimelineRenderService.CanvasScale(clip.Fit, canvas.Width, canvas.Height) +
+                ",setsar=1,format=rgba" + ClipEffectFilterBuilder.ColourGrade(asset.SourceSettings.Correction?.ToGrade()) +
                 ClipEffectFilterBuilder.Preset(clip.EffectPreset) + ClipEffectFilterBuilder.ColourGrade(upstream);
-            var local = Math.Clamp(project.PlayheadSeconds - clip.Start, 0,
-                Math.Max(0, clip.Duration - 1 / project.SequenceSettings.FrameRate.Value));
-            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            var raw = await TimelineMediaDecoder.ReadVideoFrameAsync(asset.FilePath, clip.SourceAt(local), timeout.Token, filter);
-            bool Current() => !_closing && ReferenceEquals(_project, project) &&
-                project.ActiveSequenceId == sequence && _revision == revision &&
-                _secondarySlot == slot && ColorTarget() == clip && clip.Grade == grade;
+            var playhead = project.PlayheadSeconds;
+            var local = Math.Clamp(playhead - clip.Start, 0,
+                Math.Max(0, clip.Duration - 1 / canvas.FrameRate.Value));
+            var source = new FileInfo(asset.FilePath);
+            var size = source.Length; var stamp = source.LastWriteTimeUtc;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+            var raw = await TimelineMediaDecoder.ReadQualifierRasterAsync(asset.FilePath, clip.SourceAt(local), filter, timeout.Token);
+            bool Current()
+            {
+                source.Refresh();
+                return !_closing && ReferenceEquals(_project, project) &&
+                    project.ActiveSequenceId == sequence && _revision == revision &&
+                    project.PlayheadSeconds == playhead && _secondarySlot == slot &&
+                    ColorTarget() == clip && clip.Grade == grade &&
+                    project.Media.Any(a => ReferenceEquals(a, asset)) &&
+                    source.Exists && source.Length == size && source.LastWriteTimeUtc == stamp;
+            }
             if (!Current()) return;
             var qualifier = SecondaryColourSlots.Get(grade, slot) ?? new SecondaryColourCorrection();
             var window = AttributeDialog("HSL qualifier source sample", 720, 460);
@@ -59,43 +71,62 @@ public partial class MainWindow
             body.Children.Add(new TextBlock
             {
                 Text = "Click a source pixel to centre the hue qualifier. The matte shows the current selection; " +
-                    "isolation shows selected source colours on black. This is a downsampled source diagnostic, " +
-                    "not the composited timeline or an HDR calibration view.",
+                    "isolation shows selected source colours on black. Qualification is calculated at the " +
+                    "working raster resolution before display downsampling; not a composited or HDR view.",
                 TextWrapping = TextWrapping.Wrap
             });
-            const int w = TimelineMediaDecoder.ThumbnailWidth, h = TimelineMediaDecoder.ThumbnailHeight;
+            var scale = Math.Min(320.0 / raw.Width, 180.0 / raw.Height);
+            int w = Math.Max(1, (int)Math.Round(raw.Width * scale)), h = Math.Max(1, (int)Math.Round(raw.Height * scale));
             using var sourceBitmap = new WriteableBitmap(new PixelSize(w,h), new Vector(96,96),
                 PixelFormat.Bgra8888, AlphaFormat.Opaque);
             using var matteBitmap = new WriteableBitmap(new PixelSize(w,h), new Vector(96,96),
                 PixelFormat.Bgra8888, AlphaFormat.Opaque);
-            static void Write(WriteableBitmap bitmap, byte[] pixels)
+            void Write(WriteableBitmap bitmap, byte[] pixels)
             {
                 using var fb = bitmap.Lock();
-                for (int y = 0; y < TimelineMediaDecoder.ThumbnailHeight; y++)
-                    Marshal.Copy(pixels, y * TimelineMediaDecoder.ThumbnailWidth * 4,
-                        IntPtr.Add(fb.Address, y * fb.RowBytes), TimelineMediaDecoder.ThumbnailWidth * 4);
+                for (int y = 0; y < h; y++)
+                    Marshal.Copy(pixels, y * w * 4, IntPtr.Add(fb.Address, y * fb.RowBytes), w * 4);
             }
-            var sourceImage = new Image { Width = 320, Height = 180, Source = sourceBitmap, Stretch = Stretch.Fill };
-            var matteImage = new Image { Width = 320, Height = 180, Source = matteBitmap, Stretch = Stretch.Fill };
+            var sourceImage = new Image { Width = w, Height = h, Source = sourceBitmap, Stretch = Stretch.Fill };
+            var matteImage = new Image { Width = w, Height = h, Source = matteBitmap, Stretch = Stretch.Fill };
             var isolation = new CheckBox { Content = "Show selected colours instead of monochrome matte" };
             var hint = new TextBlock { Text = "Click a chromatic source pixel.", TextWrapping = TextWrapping.Wrap };
             var apply = new Button { Content = "Apply sampled hue", IsEnabled = false };
-            void Refresh()
+            using var lifetime = new CancellationTokenSource();
+            int requested = 0;
+            bool refreshing = false;
+            async Task Refresh()
             {
-                Write(matteBitmap, SecondaryQualifierMath.Matte(raw, qualifier, isolation.IsChecked == true));
-                matteImage.InvalidateVisual();
+                requested++;
+                if (refreshing) return;
+                refreshing = true;
+                try
+                {
+                    while (!lifetime.IsCancellationRequested)
+                    {
+                        int version = requested;
+                        var q = qualifier;
+                        bool isolate = isolation.IsChecked == true;
+                        var pixels = await Task.Run(() => raw.Preview(w, h, q, isolate, lifetime.Token), lifetime.Token);
+                        if (lifetime.IsCancellationRequested) return;
+                        if (requested != version) continue;
+                        Write(matteBitmap, pixels);
+                        matteImage.InvalidateVisual();
+                        return;
+                    }
+                }
+                catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
+                catch (Exception ex) { if (!lifetime.IsCancellationRequested) hint.Text = ex.Message; }
+                finally { refreshing = false; }
             }
-            Write(sourceBitmap, raw);
-            isolation.IsCheckedChanged += (_, _) => Refresh();
-            sourceImage.PointerPressed += (_, e) =>
+            Write(sourceBitmap, await Task.Run(() => raw.Preview(w, h, null, false, lifetime.Token)));
+            isolation.IsCheckedChanged += async (_, _) => await Refresh();
+            sourceImage.PointerPressed += async (_, e) =>
             {
                 if (!e.GetCurrentPoint(sourceImage).Properties.IsLeftButtonPressed) return;
                 var p = e.GetPosition(sourceImage);
-                var x = Math.Clamp((int)(p.X * w / sourceImage.Bounds.Width), 0, w - 1);
-                var y = Math.Clamp((int)(p.Y * h / sourceImage.Bounds.Height), 0, h - 1);
-                var offset = (y * w + x) * 4;
-                var c = SecondaryQualifierMath.Hsl(raw[offset+2]/255.0, raw[offset+1]/255.0, raw[offset]/255.0);
-                if (c.Saturation < .02 || raw[offset+3] < 16)
+                var c = raw.Sample(p.X / sourceImage.Bounds.Width, p.Y / sourceImage.Bounds.Height);
+                if (c.Saturation < .02 || c.Alpha < .0625)
                 {
                     hint.Text = "Pick an opaque chromatic pixel; neutral grey has no meaningful hue.";
                     return;
@@ -103,7 +134,7 @@ public partial class MainWindow
                 qualifier = qualifier with { Hue = c.Hue };
                 hint.Text = $"Hue {c.Hue:0.0}° · Saturation {c.Saturation:P0} · Lightness {c.Lightness:P0}";
                 apply.IsEnabled = true;
-                Refresh();
+                await Refresh();
             };
             body.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8,
                 Children = { sourceImage, matteImage } });
@@ -116,8 +147,10 @@ public partial class MainWindow
             body.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8,
                 Children = { apply, close } });
             window.Content = body;
-            Refresh();
+            await Refresh();
+            if (!Current()) return;
             await window.ShowDialog(this);
+            lifetime.Cancel();
             sourceImage.Source = null;
             matteImage.Source = null;
             if (accepted && Current())

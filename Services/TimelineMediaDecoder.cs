@@ -29,8 +29,7 @@ internal static class TimelineMediaDecoder
     /// per source chunk and remains available as an explicit option.
     /// </summary>
     public static async Task<byte[]> ReadVideoFrameAsync(
-        string filePath, double sourceSeconds, CancellationToken token,
-        string? qualifierInput = null)
+        string filePath, double sourceSeconds, CancellationToken token)
     {
         var info = NewStartInfo();
         if (GraphicOverlayService.IsImageFile(filePath))
@@ -48,10 +47,8 @@ internal static class TimelineMediaDecoder
         foreach (var arg in new[]
         {
             "-map", "0:v:0", "-an", "-sn", "-dn",
-            "-vf", qualifierInput is null ?
-                $"scale={ThumbnailWidth}:{ThumbnailHeight}:force_original_aspect_ratio=decrease," +
-                $"pad={ThumbnailWidth}:{ThumbnailHeight}:(ow-iw)/2:(oh-ih)/2,setsar=1" :
-                qualifierInput + $",scale={ThumbnailWidth}:{ThumbnailHeight},setsar=1",
+            "-vf", $"scale={ThumbnailWidth}:{ThumbnailHeight}:force_original_aspect_ratio=decrease," +
+                   $"pad={ThumbnailWidth}:{ThumbnailHeight}:(ow-iw)/2:(oh-ih)/2,setsar=1",
             "-pix_fmt", "bgra", "-frames:v", "1",
             "-f", "rawvideo", "pipe:1"
         })
@@ -69,6 +66,36 @@ internal static class TimelineMediaDecoder
             throw new InvalidOperationException(
                 $"FFmpeg thumbnail decode failed: {(await errors).Trim()}");
         return frame;
+    }
+
+    /// <summary>Read the actual pre-qualifier raster at delivery canvas scale,
+    /// in the same 16-bit RGB representation used by the software qualifier.
+    /// PAM describes dimensions after aspect-preserving scale; no guess from
+    /// metadata or unbounded pipe read is necessary.</summary>
+    internal static async Task<SecondaryQualifierRaster> ReadQualifierRasterAsync(
+        string filePath, double sourceSeconds, string filter, CancellationToken token)
+    {
+        var info = NewStartInfo();
+        var filterFile = Path.Combine(Path.GetTempPath(), "cv-qualifier-" + Guid.NewGuid().ToString("N") + ".txt");
+        try
+        {
+            await File.WriteAllTextAsync(filterFile, filter + ",format=rgba64be",
+                new System.Text.UTF8Encoding(false), token);
+            foreach (var arg in new[] { "-hide_banner", "-loglevel", "error", "-nostdin", "-filter_threads", "2" })
+                info.ArgumentList.Add(arg);
+            if (!GraphicOverlayService.IsImageFile(filePath))
+                foreach (var arg in new[] { "-ss", Invariant(sourceSeconds) }) info.ArgumentList.Add(arg);
+            foreach (var arg in new[] { "-i", filePath, "-map", "0:v:0", "-an", "-sn", "-dn",
+                "-/vf", filterFile, "-frames:v", "1", "-c:v", "pam", "-pix_fmt", "rgba64be",
+                "-f", "image2pipe", "pipe:1" })
+                info.ArgumentList.Add(arg);
+            await using var child = await ChildProcess.StartScheduledAsync(info, "Qualifier raster decoder",
+                token, GlobalResourceManager.Priority.Visible, executionLimit: TimeSpan.FromSeconds(45));
+            var raster = await SecondaryQualifierRaster.ReadPamAsync(child.Process.StandardOutput.BaseStream, child.ExecutionToken);
+            await child.WaitForSuccessAsync("Qualifier raster decode failed", child.ExecutionToken);
+            return raster;
+        }
+        finally { try { File.Delete(filterFile); } catch (IOException) { } catch (UnauthorizedAccessException) { } }
     }
 
     public static async Task<byte[][]> ReadVideoChunkAsync(

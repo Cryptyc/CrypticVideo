@@ -46,6 +46,15 @@ internal static class SecondaryColourChecks
             "Circular CPU matte qualification");
         Expect(SecondaryColourSlots.Preset(1, secondary).HueShift == secondary.HueShift,
             "Preset must preserve existing correction");
+        // The diagnostic must qualify red and green separately, rather than
+        // averaging them into an unselected yellow input.
+        byte[] rasterBytes = [255,255,0,0,0,0,255,255, 0,0,255,255,0,0,255,255];
+        var raster = new SecondaryQualifierRaster(2,1,rasterBytes);
+        var matte = raster.Preview(1,1,new SecondaryColourCorrection(Hue:0,HueWidth:10,HueFeather:0),false,CancellationToken.None);
+        Expect(matte[0] == 128 && matte[1] == 128 && matte[2] == 128 && matte[3] == 255,
+            "Qualifier matte must be evaluated before downsampling");
+        Expect(raster.Sample(.1,.5).Hue == 0 && raster.Sample(.9,.5).Hue == 120,
+            "Eyedropper must use full-resolution sample coordinates");
         var saved = JsonSerializer.Serialize(grade);
         Expect(JsonSerializer.Deserialize<ColorGrade>(saved) == grade, "Secondary JSON round-trip failed");
         Expect(JsonSerializer.Deserialize<ColorGrade>("{}") is { Secondary: null, IsNeutral: true },
