@@ -11,6 +11,7 @@ internal static class NativeExportWorker
 {
     internal const string Argument = "--native-export-worker";
     private const int Magic = 0x43564544; // CVED: dedicated export source raster sizes
+    private const int HdrMagic = 0x43564844; // CVHD: raster sizes plus explicit source colour contract
     private const int PrerenderMagic = 0x43565052; // CVPR: lossless SDR composite
     private const int PlaybackMagic = 0x43565043; // CVPC: bounded opaque H264 cache with encoder identity
     private const int AlphaMagic = 0x43564150; // CVAP: transparent clip intermediate
@@ -64,8 +65,15 @@ internal static class NativeExportWorker
     internal static byte[] Header(IReadOnlyList<string> paths, int width, int height,
         string output, bool hevc, int numerator, int denominator, int bitrate, long count,
         int hdrProfile=0,int cll=0,int fall=0, long? prerenderMaximumBytes=null, bool transparent=false, bool gpuPlayback=false, bool av1=false,
-        IReadOnlyList<GpuDeliveryGeometry?>? geometry=null)
+        IReadOnlyList<GpuDeliveryGeometry?>? geometry=null, int[]? hdrSourceProfiles=null,
+        int hdrPeakNits=1000,int sdrWhiteNits=203)
     {
+        if (hdrSourceProfiles is not null &&
+            (hdrProfile is not (1 or 2) || !hevc || prerenderMaximumBytes.HasValue ||
+             geometry is null || hdrSourceProfiles.Length!=paths.Count ||
+             hdrSourceProfiles.Any(p=>p is < 0 or > 2) ||
+             hdrPeakNits is < 400 or > 10000 || sdrWhiteNits is < 80 or > 300))
+            throw new ArgumentException("Invalid HDR worker source colour contract.");
         if (geometry is not null && (prerenderMaximumBytes.HasValue || geometry.Count != paths.Count))
             throw new ArgumentException("Source raster sizes require delivery mode and one entry per stage.");
         if (av1 && (hevc || prerenderMaximumBytes.HasValue || hdrProfile != 0))
@@ -75,7 +83,7 @@ internal static class NativeExportWorker
         {
             if (transparent && !prerenderMaximumBytes.HasValue) throw new ArgumentException("Alpha requires bounded lossless output.");
             if (gpuPlayback && (transparent || !prerenderMaximumBytes.HasValue)) throw new ArgumentException("GPU playback requires a bounded opaque output.");
-            writer.Write(gpuPlayback ? PlaybackMagic : transparent ? AlphaMagic : prerenderMaximumBytes.HasValue ? PrerenderMagic : Magic);
+            writer.Write(hdrSourceProfiles is not null ? HdrMagic : gpuPlayback ? PlaybackMagic : transparent ? AlphaMagic : prerenderMaximumBytes.HasValue ? PrerenderMagic : Magic);
             writer.Write(paths.Count);
             writer.Write(width); writer.Write(height);
             writer.Write(output); writer.Write((byte)(av1 ? 2 : hevc ? 1 : 0));
@@ -88,6 +96,12 @@ internal static class NativeExportWorker
             {
                 writer.Write(geometry?[i]?.RasterWidth ?? 0);
                 writer.Write(geometry?[i]?.RasterHeight ?? 0);
+            }
+            if (hdrSourceProfiles is not null)
+            {
+                writer.Write(hdrPeakNits);
+                writer.Write(sdrWhiteNits);
+                foreach(var profile in hdrSourceProfiles) writer.Write(profile);
             }
         }
         return stream.ToArray();
@@ -133,7 +147,10 @@ internal static class NativeExportWorker
                 sequence.ColourSettings?.ExportMaxFall ?? 0, prerenderMaximumBytes, transparent, gpuPlayback,
                 av1: settings.Codec == ExportVideoCodec.Av1,
                 geometry: prerenderMaximumBytes.HasValue ? null :
-                    plan.Layers.Select(l => l.DeliveryGeometry).ToArray()),
+                    plan.Layers.Select(l => l.DeliveryGeometry).ToArray(),
+                hdrSourceProfiles: (int)plan.NativeHdrProfile!=0 ? plan.HdrSourceProfiles() : null,
+                hdrPeakNits: sequence.ColourSettings?.HdrPeakNits ?? 1000,
+                sdrWhiteNits: sequence.ColourSettings?.SdrWhiteNits ?? 203),
                 input, output, process, child.ExecutionToken, encoderHandshake).ConfigureAwait(false);
             var encoderName = encoderHandshake ? EncoderName(backend, settings.Codec) : "png";
             var report = Stopwatch.StartNew();
@@ -233,7 +250,7 @@ internal static class NativeExportWorker
             using var output = Console.OpenStandardOutput();
             using var reader = new BinaryReader(input);
             var magic = reader.ReadInt32();
-            if (magic != Magic && magic != PrerenderMagic && magic != AlphaMagic && magic != PlaybackMagic)
+            if (magic != Magic && magic != HdrMagic && magic != PrerenderMagic && magic != AlphaMagic && magic != PlaybackMagic)
                 throw new InvalidDataException("Invalid native worker protocol.");
             var transparent = magic == AlphaMagic;
             var gpuPlayback = magic == PlaybackMagic;
@@ -299,8 +316,25 @@ internal static class NativeExportWorker
                     rasters[i] = (rw, rh);
                 }
             }
+            int[]? hdrSourceProfiles=null;
+            int peak=1000,white=203;
+            if(magic==HdrMagic)
+            {
+                peak=reader.ReadInt32(); white=reader.ReadInt32();
+                if(hdrProfile is not (1 or 2) || peak is < 400 or > 10000 || white is < 80 or > 300 ||
+                    rasters.Any(r=>r.Width==0 || r.Height==0))
+                    throw new InvalidDataException("Invalid HDR delivery colour contract.");
+                hdrSourceProfiles=new int[stages];
+                for(int i=0;i<stages;i++)
+                {
+                    hdrSourceProfiles[i]=reader.ReadInt32();
+                    if(hdrSourceProfiles[i] is < 0 or > 2)
+                        throw new InvalidDataException("Invalid HDR source profile.");
+                }
+            }
             var renderer = NativeGpuCompositor.OpenPaths(paths, width, height,hdrProfile,
-                deliveryRasters: gpuPlayback ? null : rasters.SelectMany(r => new[] { r.Width, r.Height }).ToArray());
+                deliveryRasters: gpuPlayback ? null : rasters.SelectMany(r => new[] { r.Width, r.Height }).ToArray(),
+                hdrSourceProfiles:hdrSourceProfiles,hdrPeakNits:peak,sdrWhiteNits:white);
             try
             {
                 var adapter = renderer.ReadAdapterIdentity() ??
