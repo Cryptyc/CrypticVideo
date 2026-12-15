@@ -173,8 +173,8 @@ internal sealed class NativeHdrMonitorView : Grid
                 // Still initialize the persistent cached decoder table when
                 // opening in an uncovered region, without presenting black.
                 if(_renderer is not null || !_work.IsCompleted)return;
-                var hwnd=_host.Handle;
-                _work=RenderAsync(time,hwnd,Interlocked.Read(ref _epoch),Interlocked.Read(ref _requestSerial));
+                var gapHwnd=_host.Handle;
+                _work=RenderAsync(time,gapHwnd,Interlocked.Read(ref _epoch),Interlocked.Read(ref _requestSerial));
                 return;
             }
             if (!_work.IsCompleted) return;
@@ -386,9 +386,9 @@ internal sealed class NativeHdrMonitorView : Grid
         {
             var plan=_plan;
             var renderer = _renderer;
-            bool Valid()=>epoch==Interlocked.Read(ref _epoch) &&
-                serial==Interlocked.Read(ref _requestSerial) &&
-                (deadline==0 || Stopwatch.GetTimestamp()<deadline) && (transportCurrent?.Invoke()??true);
+            bool Current()=>epoch==Interlocked.Read(ref _epoch) &&
+                serial==Interlocked.Read(ref _requestSerial) && (transportCurrent?.Invoke()??true);
+            bool Valid()=>Current() && (deadline==0 || Stopwatch.GetTimestamp()<deadline);
             if (renderer is null)
             {
                 // Both monitor hosts use the shared interactive preparation
@@ -528,7 +528,7 @@ internal sealed class NativeHdrMonitorView : Grid
                 if(!renderer.PresentHdrChecked(0,()=>Valid()?1:0)) return (Presented:false,Sample:(ColorScopeSample?)null,Prior:prior);
                 return (Presented: true, Sample: requestScopes?renderer.ReadScopes():null,Prior:prior);
             });
-            if (_stopping || _time() is null || !Valid())return;
+            if (_stopping || _time() is null || !Current())return;
             if(requestScopes || result.Prior is not null) _waitingScope=false;
             if(!result.Presented)
             {
