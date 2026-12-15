@@ -641,7 +641,11 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                         sequence, position, windowSeconds);
                 var window = TimelinePreviewGraph.Slice(sequence, position,
                     Math.Min(windowSeconds, SequenceTimecode.SecondsAt(spanEnd, rate) - position));
-                var expectedFrames = SequenceTimecode.VideoFrameCount(window.DurationSeconds, rate);
+                var expectedFrames = Math.Min(
+                    SequenceTimecode.VideoFrameCount(window.DurationSeconds, rate),
+                    checked((int)(spanEnd - SequenceTimecode.FrameAt(position, rate))));
+                if (expectedFrames <= 0)
+                    throw new InvalidOperationException("Video window made no frame progress.");
                 var frameIndex = 0;
                 var cuda = mode == PreviewDecodeMode.Auto &&
                     GpuCompositingSupport.CanTry(window);
@@ -724,6 +728,8 @@ internal sealed partial class FfmpegTimelinePreviewPlayer
                                 }
                                 catch (EndOfStreamException) { break; }
 
+                                SoftwareFrameProduced?.Invoke(generation,
+                                    position + frameIndex / (double)sequence.FramesPerSecond);
                                 if (!announced)
                                 {
                                     RendererProfiler.Observe("Video first frame latency",
