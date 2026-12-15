@@ -38,10 +38,19 @@ internal static class NativePrerenderSmoke
             "out.mp4", false, 30, 1, 10000, 6);
         var native = NativeExportWorker.Header(new[] { "local.mp4" }, 960, 540,
             "out.mp4", false, 30, 1, 10000, 6, prerenderMaximumBytes: 1048576);
-        if (BitConverter.ToInt32(legacy) == BitConverter.ToInt32(native) ||
-            native.Length != legacy.Length + sizeof(long) ||
-            BitConverter.ToInt64(native, native.Length - sizeof(long)) != 1048576)
-            throw new InvalidOperationException("Native pre-render worker protocol contract failed.");
+        var alpha = NativeExportWorker.Header(new[] { "local.mp4" }, 960, 540,
+            "out.mp4", false, 30, 1, 10000, 6, prerenderMaximumBytes: 1048576, transparent: true);
+        var playback = NativeExportWorker.Header(new[] { "local.mp4" }, 960, 540,
+            "out.mp4", false, 30, 1, 10000, 6, prerenderMaximumBytes: 1048576, gpuPlayback: true);
+        if (BitConverter.ToInt32(legacy) != 0x43564544 ||
+            BitConverter.ToInt32(native) != 0x43565052 ||
+            BitConverter.ToInt32(alpha) != 0x43564150 ||
+            BitConverter.ToInt32(playback) != 0x43565043 ||
+            BitConverter.ToInt64(legacy, legacy.Length - sizeof(long)) != 0 ||
+            new[] { native, alpha, playback }.Any(packet =>
+                packet.Length != legacy.Length ||
+                BitConverter.ToInt64(packet, packet.Length - sizeof(long)) != 1048576))
+            throw new InvalidOperationException("Native export/pre-render worker protocol contract failed.");
     }
 
     internal static async Task RunAsync(string fixture)

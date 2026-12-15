@@ -1549,7 +1549,7 @@ Check("native GPU export admission preserves software, HDR, professional and fra
         letterbox.Canvas.Y > .34 && letterbox.Layer == new System.Numerics.Vector4(0,0,1,1),
         "Output letterbox must preserve sequence aspect");
     var uhd = GpuDeliveryGeometry.Create(SequenceSettings.Default, 3840, 2160, 1080, 1920, CanvasFit.Fill);
-    Expect(uhd.RasterWidth == 3840 && uhd.RasterHeight == 6828, "4K portrait Fill was incorrectly rejected");
+    Expect(uhd.RasterWidth == 3840 && uhd.RasterHeight == 6826, "4K portrait Fill was incorrectly rejected");
     var odd = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1000, 1002, CanvasFit.Fit);
     Expect(odd.RasterHeight == 1080 && odd.RasterWidth == 1078,
         "Fit raster must follow integral FFmpeg scaling");
@@ -1687,7 +1687,11 @@ Check("native delivery validator fails closed on wrong timing, colour, streams o
     var shortAudio = valid.Replace("\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"10.010000\"",
         "\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"5.000000\"");
     Reject(shortAudio);
-    NativeGpuExportService.ValidateMetadata(shortAudio, settings, rate, 300, true, requireFullAudioDuration: false);
+    NativeGpuExportService.ValidateMetadata(shortAudio, settings, rate, 300, true, expectedAudioSamples: 240000);
+    bool truncatedRejected = false;
+    try { NativeGpuExportService.ValidateMetadata(shortAudio, settings, rate, 300, true, expectedAudioSamples: 384000); }
+    catch (InvalidOperationException) { truncatedRejected = true; }
+    Expect(truncatedRejected, "Truncated short audio programme passed validation");
     Reject(valid, audio: false);
     var hdrSettings=settings with { Codec=ExportVideoCodec.Hevc, OutputColour=VideoColourSpace.Rec2020Pq };
     var hdr=valid.Replace("h264","hevc").Replace("yuv420p","yuv420p10le")

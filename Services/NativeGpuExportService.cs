@@ -278,7 +278,8 @@ internal static class NativeGpuExportService
                 using (RendererProfiler.Measure("Native export audio mux phase"))
                     await MuxAsync(sequence, settings, video, output, script, token).ConfigureAwait(false);
                 progress?.Report(new RenderProgress(.94, "Checking native export frame count and colour…"));
-                await ValidateContainerAsync(sequence, settings, output, count, token).ConfigureAwait(false);
+                var expectedAudioSamples = await ExpectedAudioSamplesAsync(sequence, settings, script, token).ConfigureAwait(false);
+                await ValidateContainerAsync(sequence, settings, output, count, expectedAudioSamples, token).ConfigureAwait(false);
                 if (settings.OutputColour == VideoColourSpace.Rec2020Pq)
                     await ValidateHdrLightAsync(sequence,output,token).ConfigureAwait(false);
                 progress?.Report(new RenderProgress(.97, "Comparing decoded delivery against FFmpeg reference…"));
@@ -381,8 +382,57 @@ internal static class NativeGpuExportService
         }
     }
 
+    // Count the actual production audio graph's PCM samples independently of
+    // the AAC mux. This accounts for trims, EOF, routing, solo, linked clips,
+    // prepared plug-ins, silence and graph padding without guessing from edits.
+    private static async Task<long?> ExpectedAudioSamplesAsync(RenderSequence sequence,
+        ExportSettings settings, string script, CancellationToken token)
+    {
+        if (!TimelineRenderService.HasAudio(sequence)) return null;
+        await File.WriteAllTextAsync(script, TimelineRenderService.BuildFilterGraph(
+            sequence, settings, includeVideo: false, includeAudio: true), token).ConfigureAwait(false);
+        var info = Tool("ffmpeg");
+        Add(info, "-hide_banner", "-loglevel", "error", "-nostdin");
+        TimelineRenderService.AppendExportInputs(info, sequence);
+        Add(info, "-/filter_complex", script, "-map", "[aout]", "-vn", "-ar", "48000",
+            "-ac", settings.AudioChannels.ToString(CultureInfo.InvariantCulture),
+            "-t", sequence.DurationSeconds.ToString("0.######", CultureInfo.InvariantCulture),
+            "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1");
+        await using var child = await ChildProcess.StartScheduledAsync(info,
+            "Native export independent audio extent", token, GlobalResourceManager.Priority.Normal,
+            cpu: 2, disk: 2, executionLimit: TimeSpan.FromHours(24)).ConfigureAwait(false);
+        long bytes = 0;
+        var block = new byte[65536];
+        int stride = settings.AudioChannels * sizeof(short);
+        long limit = checked((long)Math.Ceiling(sequence.DurationSeconds * 48000 + 2048) * stride);
+        try
+        {
+            int n;
+            while ((n = await child.Process.StandardOutput.BaseStream.ReadAsync(block, child.ExecutionToken)
+                .ConfigureAwait(false)) != 0)
+            {
+                bytes = checked(bytes + n);
+                if (bytes > limit) throw new InvalidOperationException("Reference audio exceeds timeline bound.");
+            }
+            await child.Process.WaitForExitAsync(child.ExecutionToken).ConfigureAwait(false);
+            child.ThrowIfStopped();
+            if (child.Process.ExitCode != 0 || bytes <= 0 || bytes % stride != 0)
+                throw new InvalidOperationException("Cannot establish reference audio extent: " + await child.Errors);
+            return bytes / stride;
+        }
+        catch (Exception) when (token.IsCancellationRequested || child.JobCancelled)
+        {
+            token.ThrowIfCancellationRequested();
+            throw new OperationCanceledException("Reference audio resource job canceled.");
+        }
+        catch (OperationCanceledException)
+        {
+            throw new TimeoutException("Reference audio extent timed out.");
+        }
+    }
+
     private static async Task ValidateContainerAsync(RenderSequence sequence, ExportSettings settings,
-        string output, long count, CancellationToken token)
+        string output, long count, long? expectedAudioSamples, CancellationToken token)
     {
         var info = Tool("ffprobe");
         Add(info, "-v", "error", "-show_entries",
@@ -390,15 +440,8 @@ internal static class NativeGpuExportService
             "-of", "json", output);
         var json = await RunTextAsync(info, "Native delivery metadata validation", token,
             TimeSpan.FromSeconds(45)).ConfigureAwait(false);
-        // Ordinary FFmpeg delivery does not pad a legitimate short audio
-        // programme to the end of the video. Only require full duration
-        // when an unmuted captured source spans the end of the sequence.
-        var fullAudio = sequence.Clips.Any(c => c.HasAudio &&
-            c.Start + c.Duration >= sequence.DurationSeconds - .001 &&
-            (sequence.AudioTracks is null || c.TrackIndex < 0 ||
-             c.TrackIndex >= sequence.AudioTracks.Count || !sequence.AudioTracks[c.TrackIndex].Mute));
         ValidateMetadata(json, settings, sequence.FrameRate, count,
-            TimelineRenderService.HasAudio(sequence), requireFullAudioDuration: fullAudio);
+            TimelineRenderService.HasAudio(sequence), expectedAudioSamples);
     }
 
     private static async Task ValidateHdrLightAsync(RenderSequence sequence,string path,CancellationToken token)
@@ -420,7 +463,7 @@ internal static class NativeGpuExportService
     }
 
     internal static void ValidateMetadata(string json, ExportSettings settings,
-        SequenceFrameRate rate, long count, bool hasAudio, bool requireFullAudioDuration = true)
+        SequenceFrameRate rate, long count, bool hasAudio, long? expectedAudioSamples = null)
     {
         using var document = JsonDocument.Parse(json);
         var streams = document.RootElement.GetProperty("streams").EnumerateArray().ToArray();
@@ -457,7 +500,9 @@ internal static class NativeGpuExportService
             Value(v, "color_transfer") != VideoColourManagement.TransferTag(settings.OutputColour) ||
             Value(v, "color_primaries") != VideoColourManagement.PrimariesTag(settings.OutputColour))
             throw new InvalidOperationException("Native delivery failed frame/timebase/colour validation.");
-        if (hasAudio && (Value(audios[0], "codec_name") != "aac" ||
+        var expectedAudioDuration = expectedAudioSamples is { } samples ? samples / 48000d : duration;
+        if (hasAudio && (!double.IsFinite(expectedAudioDuration) || expectedAudioDuration <= 0 ||
+            expectedAudioDuration > duration + .001 || Value(audios[0], "codec_name") != "aac" ||
             Integer(audios[0], "sample_rate") != 48000 ||
             Integer(audios[0], "channels") != settings.AudioChannels ||
             (settings.AudioLayout == AudioDeliveryLayout.Surround51 &&
@@ -466,8 +511,7 @@ internal static class NativeGpuExportService
             Math.Abs(Real(audios[0], "start_time")) > .001 ||
             !double.IsFinite(Real(audios[0], "duration")) ||
             Real(audios[0], "duration") <= 0 ||
-            Real(audios[0], "duration") > duration + 1024d / 48000 + .001 ||
-            (requireFullAudioDuration && Real(audios[0], "duration") < duration - 1024d / 48000 - .001)))
+            Math.Abs(Real(audios[0], "duration") - expectedAudioDuration) > 1024d / 48000 + .001))
             throw new InvalidOperationException("Native delivery failed audio stream validation.");
     }
 

@@ -28,18 +28,23 @@ internal sealed record GpuDeliveryGeometry(Vector4 Canvas, Vector4 Layer, int Ra
             sourceWidth is < 2 or > 8192 || sourceHeight is < 2 or > 8192 || !Enum.IsDefined(fit))
             throw new NotSupportedException("Invalid native delivery geometry.");
         var (cw, ch) = sequence.FitWithin(outputWidth, outputHeight);
-        static int Nearest(double value) => checked((int)Math.Round(value, MidpointRounding.AwayFromZero));
+        // Positive av_rescale_rnd(..., AV_ROUND_NEAR_INF), including the
+        // force_divisible_by factor in the denominator before rounding.
+        static int Rescale(int value, int numerator, int denominator, int divisible)
+        {
+            long d = (long)denominator * divisible;
+            return checked((int)(((long)value * numerator + d / 2) / d * divisible));
+        }
         static Vector4 Rect(int w, int h, int innerW, int innerH) =>
             new((w - innerW) / 2 / (float)w, (h - innerH) / 2 / (float)h,
                 innerW / (float)w, innerH / (float)h);
-        // Match FFmpeg CanvasScale: Fit uses nearest integral size, Fill
-        // rounds the increased dimensions up to even; Stretch is explicit.
-        var factor = fit == CanvasFit.Fill
-            ? Math.Max(cw / (double)sourceWidth, ch / (double)sourceHeight)
-            : Math.Min(cw / (double)sourceWidth, ch / (double)sourceHeight);
-        int lw = fit == CanvasFit.Stretch ? cw : Nearest(sourceWidth * factor);
-        int lh = fit == CanvasFit.Stretch ? ch : Nearest(sourceHeight * factor);
-        if (fit == CanvasFit.Fill) { lw = (lw + 1) & ~1; lh = (lh + 1) & ~1; }
+        int divisible = fit == CanvasFit.Fill ? 2 : 1;
+        int fromHeight = Rescale(ch, sourceWidth, sourceHeight, divisible);
+        int fromWidth = Rescale(cw, sourceHeight, sourceWidth, divisible);
+        int lw = fit == CanvasFit.Stretch ? cw : fit == CanvasFit.Fill
+            ? Math.Max(cw, fromHeight) : Math.Min(cw, fromHeight);
+        int lh = fit == CanvasFit.Stretch ? ch : fit == CanvasFit.Fill
+            ? Math.Max(ch, fromWidth) : Math.Min(ch, fromWidth);
         // A pathological source aspect must not cause a huge software proof
         // allocation or a zero-width image on the native path.
         if (lw is < 2 or > 8192 || lh is < 2 or > 8192 || (long)lw * lh > 33_554_432)
