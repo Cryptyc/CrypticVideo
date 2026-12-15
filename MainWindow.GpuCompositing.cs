@@ -505,8 +505,10 @@ public partial class MainWindow
             generation != _activePlaybackGeneration ||
             _activePlaybackRevision != _revision)
             return false;
-        if (!HasEligibleGpuFirstPlan())
+        var hdr=HasEligibleHdrFirstPlan();
+        if (!hdr && !HasEligibleGpuFirstPlan())
         {
+            if (_embeddedHdr is { } invalid) { invalid.Invalidate(); return false; }
             _activeGpuFirstPlayback = false;
             _ = StopGpuCompositingAsync();
             // The proxy/project/revision can change without a native
@@ -514,7 +516,8 @@ public partial class MainWindow
             PlayCurrentSegment();
             return false;
         }
-        var admitted = _gpuCompositeSurface!.RequestTime(timelineTime);
+        var admitted = hdr ? _embeddedHdr!.RequestTime(timelineTime,generation) :
+            _gpuCompositeSurface!.RequestTime(timelineTime);
         _project.PlayheadSeconds = timelineTime;
         ObserveVoiceoverPlaybackFrame(timelineTime);
         Timeline.ShowPlayhead();
@@ -539,6 +542,15 @@ public partial class MainWindow
             return false;
         var time = SequenceTimecode.SnapSeconds(_project.PlayheadSeconds,
             _project.SequenceSettings.FrameRate);
+        // The HDR surface coalesces paused requests from the settled playhead.
+        if (HasEligibleHdrFirstPlan())
+        {
+            _seekCancellation?.Cancel();
+            _seekBurstActive=false;
+            _viewerDisplayedFrameValid=false;
+            SetViewerPreviewFeedback("Native HDR10 still");
+            return true;
+        }
         // A software still requested during native resize/startup must
         // supersede the previously captured native retry target as well.
         if (_nativeCachePlayback is { } rolling &&
