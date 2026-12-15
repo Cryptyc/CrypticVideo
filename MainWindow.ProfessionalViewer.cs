@@ -54,6 +54,9 @@ public partial class MainWindow
             var revision=_revision;
             var proxies=_proxies.Revision;
             var snapshot=TimelineRenderService.Capture(project);
+            var media=project.Media.ToArray();
+            var quality=_previewResolutionMode;
+            var (width,height)=NativeHdrQualityPolicy.Select(snapshot,quality);
             if (NativeGpuPrerender.HdrEnabled && _renderCache.Enabled)
             {
                 using var preparation = new CancellationTokenSource();
@@ -62,8 +65,7 @@ public partial class MainWindow
                 try
                 {
                     cached = await Task.Run(() => NativeHdrCachePlayback.PrepareAsync(_renderCache,
-                        snapshot, NativeHdrMonitorView.RenderWidth, NativeHdrMonitorView.RenderHeight,
-                        preparation.Token), preparation.Token);
+                        snapshot, width, height, preparation.Token,media), preparation.Token);
                     preparation.Token.ThrowIfCancellationRequested();
                 }
                 catch (OperationCanceledException) { return; }
@@ -76,18 +78,18 @@ public partial class MainWindow
                 _nativeGpuSurface?.IsReady == true || _d3dInteropPreview?.IsReady == true ||
                 _nativeHdrMonitor is not null || IsCurrentFidelityRejected()) return;
             if (cached is not null && !cached.IsCurrent) { cached.Dispose(); cached = null; }
-            var plan=cached?.Plan ?? GpuCompositePlan.BuildHdrMonitor(snapshot,project.Media.ToArray(),
-                NativeHdrMonitorView.RenderWidth,NativeHdrMonitorView.RenderHeight);
+            var plan=cached?.Plan ?? GpuCompositePlan.BuildHdrMonitor(snapshot,media,width,height);
             var cacheLease=cached;
             var surface=_hdrViewerSurface;
             var view=new NativeHdrMonitorView(plan,project.ColourSettings,() =>
                 !_closing && ReferenceEquals(project,_project) &&
                 sequence==project.ActiveSequenceId && revision==_revision &&
-                proxies==_proxies.Revision && (cacheLease is null || cacheLease.IsCurrent) && HdrViewerToolsCompatible() &&
+                proxies==_proxies.Revision && quality==_previewResolutionMode && (cacheLease is null || cacheLease.IsCurrent) && HdrViewerToolsCompatible() &&
                 !IsCurrentFidelityRejected() && GpuWorkloadAdmission.Shared.NativeGpuAllowed &&
                 _gpuCompositePlan is null && _nativeGpuSurface?.IsReady!=true &&
                 _d3dInteropPreview?.IsReady!=true ? project.PlayheadSeconds : null,
-                embedded:true,externalClock:()=>_playingRequested && _activeGpuFirstPlayback,cacheLease:cacheLease);
+                embedded:true,externalClock:()=>_playingRequested && _activeGpuFirstPlayback,cacheLease:cacheLease,
+                planAt:cacheLease is null ? null : cacheLease.PlanAt,width:width,height:height);
             cached=null;
             _embeddedHdr=view;
             view.ScopesInvalidated+=() =>
@@ -308,12 +310,12 @@ public partial class MainWindow
                 var proxies = _proxies.Revision;
                 // Confidence monitoring must not inherit the main viewer's effect bypass/proxy substitution.
                 var snapshot = TimelineRenderService.Capture(project);
-                var plan = GpuCompositePlan.BuildHdrMonitor(snapshot, project.Media.ToArray(),
-                    NativeHdrMonitorWindow.RenderWidth, NativeHdrMonitorWindow.RenderHeight);
+                var (width,height)=NativeHdrQualityPolicy.Select(snapshot,_previewResolutionMode);
+                var plan = GpuCompositePlan.BuildHdrMonitor(snapshot, project.Media.ToArray(),width,height);
                 var window = new NativeHdrMonitorWindow(plan, project.ColourSettings, () =>
                     !_closing && ReferenceEquals(project, _project) &&
                     sequence == project.ActiveSequenceId && revision == _revision &&
-                    proxies == _proxies.Revision ? project.PlayheadSeconds : null);
+                    proxies == _proxies.Revision ? project.PlayheadSeconds : null,width,height);
                 _nativeHdrMonitor = window;
                 window.Closed += (_, _) => { if (ReferenceEquals(_nativeHdrMonitor, window)) _nativeHdrMonitor = null; };
                 window.Show(this);
@@ -484,7 +486,7 @@ public partial class MainWindow
                         colour.PreviewToneMap) +
                       " · peak " + colour.HdrPeakNits + " nits (source setting)"
                     : "");
-            if (HasEligibleHdrFirstPlan()) label="Native HDR10 · Rec.2020 · 1920×1080 · audio master";
+            if (HasEligibleHdrFirstPlan()) label=$"Native HDR10 · Rec.2020 · {_embeddedHdr!.OutputWidth}×{_embeddedHdr.OutputHeight} · audio master";
             SetProfessionalText(_professionalMonitorStatus, label);
             SetProfessionalTip(_professionalMonitorStatus, label);
         }
