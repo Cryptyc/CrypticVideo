@@ -466,6 +466,36 @@ internal static class GpuAdvancedContractTests
                 }}, 1920,1080); }
                 catch(NotSupportedException){mismatchRejected=true;}
                 Require(mismatchRejected,"HDR monitor rejects mismatched source metadata");
+                // Source metadata is explicit, per layer, and independent of the output transfer.
+                var sdr = new MediaColourInfo(Detected:SourceColourOverride.Rec709,BitDepth:8);
+                var other = new MediaColourInfo(Detected:profile==VideoColourSpace.Rec2020Pq?
+                    SourceColourOverride.Rec2020Hlg:SourceColourOverride.Rec2020Pq,BitDepth:10);
+                foreach (var sourceInfo in new[]{sdr,other})
+                {
+                    var mixedClip=clip with { ColourInfo=sourceInfo };
+                    var mixedSequence=Sequence(mixedClip) with { ColourSettings=sequence.ColourSettings };
+                    var mixedAsset=new MediaAsset { FilePath=hdrPath,HasVideo=true,Width=1920,Height=1080,
+                        ColourInfo=sourceInfo,DurationSeconds=4,FramesPerSecond=sequence.FramesPerSecond,
+                        NominalFramesPerSecond=sequence.FramesPerSecond,VariableFrameCadence=false };
+                    var mixed=GpuCompositePlan.BuildHdrMonitor(mixedSequence,new[]{mixedAsset},1920,1080);
+                    Require(mixed.NativeHdrProfile==profile &&
+                        mixed.HdrSourceProfiles().SequenceEqual(new[]{(int)sourceInfo.Profile}),
+                        "explicit source transfer survives HDR monitor planning");
+                    var header=NativeExportWorker.Header(mixed.SourcePaths,1920,1080,"fixture.mp4",
+                        true,sequence.FrameRate.Numerator,sequence.FrameRate.Denominator,20000,120,
+                        (int)profile,geometry:mixed.Layers.Select(l=>l.DeliveryGeometry).ToArray(),
+                        hdrSourceProfiles:mixed.HdrSourceProfiles(),hdrPeakNits:1000,sdrWhiteNits:203);
+                    Require(BitConverter.ToInt32(header,header.Length-12)==1000 &&
+                        BitConverter.ToInt32(header,header.Length-8)==203 &&
+                        BitConverter.ToInt32(header,header.Length-4)==(int)sourceInfo.Profile,
+                        "HDR worker header preserves luminance and source transfer");
+                }
+                Require(NativeGpuPrerender.HdrCandidate(sequence) is { } candidate &&
+                    candidate.Clips.All(c=>!c.HasAudio),"static HDR intermediate retains video-only input");
+                Require(NativeGpuPrerender.HdrCandidate(sequence with
+                {
+                    Clips=new[]{clip with {StableVideoClock=true}}
+                }) is null,"HDR intermediate rejects unsupported source timing");
                 var wrongClock = sequence with
                 {
                     Clips = new[] { clip with { StableVideoClock = true } }
