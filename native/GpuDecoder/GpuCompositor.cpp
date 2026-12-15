@@ -4135,13 +4135,19 @@ public:
                         if(!source.flow) {
                             const auto bytes=GpuOpticalFlow::RequiredBytes(flowWidth,flowHeight)+8ull*flowWidth*flowHeight;
                             CheckNewScratchBytes(bytes);
-                            source.flow=std::make_unique<GpuOpticalFlow>(_device.Get(),flowWidth,flowHeight,source.hdrProfile);
+                            // Publish only a complete workspace; allocation retries
+                            // must never see a flow object with missing private inputs.
+                            auto engine=std::make_unique<GpuOpticalFlow>(_device.Get(),flowWidth,flowHeight,source.hdrProfile);
+                            std::array<ComPtr<ID3D11Texture2D>,2> frames;
+                            std::array<ComPtr<ID3D11ShaderResourceView>,2> views;
                             D3D11_TEXTURE2D_DESC desc{}; source.texture->GetDesc(&desc);
                             desc.MiscFlags=0; desc.BindFlags=D3D11_BIND_SHADER_RESOURCE;
                             for(int k=0;k<2;k++) {
-                                Check(_device->CreateTexture2D(&desc,nullptr,&source.flowFrames[k]),"Optical flow input copy allocation failed.");
-                                Check(_device->CreateShaderResourceView(source.flowFrames[k].Get(),nullptr,&source.flowViews[k]),"Optical flow input copy view failed.");
+                                Check(_device->CreateTexture2D(&desc,nullptr,&frames[k]),"Optical flow input copy allocation failed.");
+                                Check(_device->CreateShaderResourceView(frames[k].Get(),nullptr,&views[k]),"Optical flow input copy view failed.");
                             }
+                            source.flowFrames=std::move(frames);source.flowViews=std::move(views);
+                            source.flow=std::move(engine);
                         }
                         if(bracketMode) {
                             double cachedFirst=(!_scrubAdmissionDisabled && _identityFresh[i])?source.flowFirst:-1;
