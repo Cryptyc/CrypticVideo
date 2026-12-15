@@ -145,6 +145,10 @@ internal sealed class NativeGpuCompositingSurface : Control
             return;
         }
         using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token, admission.Token);
+        // Surface shutdown can happen while native OpenPaths is still
+        // blocked. Shorten the scheduler deadline even if the dispatcher
+        // watchdog has already stopped.
+        using var withdrawal = token.Register(admission.RequestWithdrawal);
         NativeGpuCompositor? warm = null;
         try
         {
