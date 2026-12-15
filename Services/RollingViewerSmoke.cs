@@ -55,7 +55,8 @@ internal static class RollingViewerSmoke
         var token = timeout.Token;
         var root = Path.Combine(Path.GetTempPath(), "cv-rolling-ui-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
-        TaskCompletionSource? stalledPresentation = null, stalledRender = null, resizeGate = null;
+        TaskCompletionSource? stalledPresentation = null, stalledRender = null, resizeGate = null,
+            startupGate = null, closeGate = null, seekGate = null;
         NativeCachePlayback? ownership = null;
         bool expectedFailedRetirement = false;
         using var cache = new BackgroundPreviewCache(true, 256, Path.Combine(root, "real-cache"));
@@ -69,8 +70,8 @@ internal static class RollingViewerSmoke
             Environment.SetEnvironmentVariable(NativeGpuPrerender.PlaybackOptInVariable, "1");
             var first = await FfmpegMediaService.ProbeAsync(source, token);
             if (first.DurationSeconds < 2 || first.Width != 1920 || first.Height != 1080 ||
-                Math.Abs(first.FramesPerSecond - 30) > .001)
-                throw new ArgumentException("Provide at least two seconds of tagged 1080p30 SDR video.");
+                Math.Abs(first.FramesPerSecond - 30) > .001 || !first.HasAudio)
+                throw new ArgumentException("Provide at least two seconds of tagged 1080p30 SDR video with an audio stream.");
             var rate = SequenceFrameRate.Fps30;
             var settings = SequenceSettings.Default with { Width = 1920, Height = 1080, FrameRate = rate };
             RenderClip Clip(string path, MediaAsset asset, double start, double duration, string id) =>
@@ -143,7 +144,65 @@ internal static class RollingViewerSmoke
             surface.BeforeLookaheadOpenForTest = null;
 
             // Completed reservation must retain admission, including while
-            // paused. Export preemption withdraws it without another frame.
+            // paused. Explicit render preempts it and cannot be bypassed.
+            await StartAsync();
+            surface.RequestStillTime(.1);
+            await UntilAsync(() => surface.HasPreparedLookahead, "Explicit-render reservation not prepared.", token);
+            using (var render = await GpuWorkloadAdmission.Shared.AcquireAsync(
+                GpuWorkloadAdmission.Work.ExplicitRender, token).WaitAsync(TimeSpan.FromSeconds(10), token))
+            {
+                if (surface.HasPreparedLookahead || GpuWorkloadAdmission.Shared.TryBeginPreviewPreparation() is not null)
+                    throw new InvalidOperationException("Explicit render failed to withdraw or exclude lookahead.");
+            }
+            await surface.StopAsync();
+
+            await StartAsync();
+            surface.RequestStillTime(.1);
+            await UntilAsync(() => surface.HasPreparedLookahead, "Expiry reservation not prepared.", token);
+            await UntilAsync(() => !surface.HasPreparedLookahead, "Unused reservation did not expire.", token, seconds: 6);
+            await surface.StopAsync();
+
+            // A transferred warm compositor can retire slowly, without
+            // delaying the actual cached frame or releasing admission early.
+            await StartAsync();
+            surface.RequestStillTime(.1);
+            await UntilAsync(() => surface.HasPreparedLookahead && last == .1,
+                "Transfer latency reservation not prepared.", token);
+            closeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var closeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            surface.BeforeReservationCloseForTest = () =>
+            { closeEntered.TrySetResult(); return closeGate.Task; };
+            surface.RequestStillTime(1.1);
+            await closeEntered.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            await UntilAsync(() => last == 1.1 && ReferenceEquals(surface.PresentedRollingPlan, cached),
+                "Cached frame waited on warm compositor destruction.", token, seconds: 4);
+            if (surface.ReservationRetirement.IsCompleted ||
+                GpuWorkloadAdmission.Shared.TryBeginPreviewPreparation() is not null)
+                throw new InvalidOperationException("Reservation retirement lost ownership.");
+            closeGate.TrySetResult();
+            await surface.ReservationRetirement.WaitAsync(TimeSpan.FromSeconds(10), token);
+            surface.BeforeReservationCloseForTest = null;
+
+            // A same-span superseded submission must finish on the hidden
+            // staging surface, not mutate the current displayed surface.
+            var visibleSurface = surface.PresentedSurfaceForTest;
+            var seekEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            seekGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            surface.PresentationFenceForTest = () =>
+            { seekEntered.TrySetResult(); return seekGate.Task; };
+            surface.RequestStillTime(1.2);
+            await seekEntered.Task.WaitAsync(TimeSpan.FromSeconds(5), token);
+            surface.RequestStillTime(1.3);
+            if (!ReferenceEquals(visibleSurface, surface.PresentedSurfaceForTest) || last != 1.1)
+                throw new InvalidOperationException("Superseded still modified the displayed drawing surface.");
+            surface.PresentationFenceForTest = null;
+            seekGate.TrySetResult();
+            await UntilAsync(() => last == 1.3, "Latest staged seek did not commit.", token);
+            if (ReferenceEquals(visibleSurface, surface.PresentedSurfaceForTest))
+                throw new InvalidOperationException("Latest staged still did not swap drawing surfaces.");
+            await surface.StopAsync();
+
+            // Export preemption withdraws it without another frame.
             await StartAsync();
             surface.RequestStillTime(.1);
             await UntilAsync(() => surface.HasPreparedLookahead, "Boundary decoder was not prepared.", token);
@@ -222,6 +281,17 @@ internal static class RollingViewerSmoke
             if (await resizing.WaitAsync(TimeSpan.FromSeconds(10), token) || surface.IsReady)
                 throw new InvalidOperationException("Shutdown allowed superseded resize to reopen GPU.");
             surface.BeforeResizeRestartForTest = null;
+            var startupEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            startupGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            surface.BeforeStartupOpenForTest = () =>
+            { startupEntered.TrySetResult(); return startupGate.Task; };
+            var obsoleteStartup = surface.StartAsync(live);
+            await startupEntered.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+            await surface.StopAsync();
+            startupGate.TrySetResult();
+            if (await obsoleteStartup.WaitAsync(TimeSpan.FromSeconds(10), token) || surface.IsReady)
+                throw new InvalidOperationException("Superseded startup reopened GPU.");
+            surface.BeforeStartupOpenForTest = null;
             await StartAsync();
 
             // Actual audio-master FFmpeg playback, including the software
@@ -230,10 +300,36 @@ internal static class RollingViewerSmoke
             if (!await surface.ApplyQualityNowAsync())
                 throw new InvalidOperationException("Audio-master viewer quality startup failed.");
             var done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            int generation = -1, softwareFrames = 0, nativeBeforeGap = 0, nativeAfterGap = 0;
+            int generation = -1, softwareFrames = 0;
             double lastSoftware = -1;
+            var presentedSpans = new HashSet<int>();
+            double lastDevice = -1, lastAdvanceWall = 0;
+            int deviceSamples = 0;
+            var wall = Stopwatch.StartNew();
+            player.DeviceClockObserved += (g, sampleSeconds, underruns) =>
+            {
+                if (g != generation) return;
+                double now = wall.Elapsed.TotalSeconds;
+                if (underruns != 0 || sampleSeconds + .0001 < lastDevice ||
+                    (lastDevice >= 0 && sampleSeconds <= lastDevice + .0001 &&
+                     now - lastAdvanceWall > .65))
+                    done.TrySetException(new InvalidOperationException("Endpoint PCM clock discontinuity."));
+                if (sampleSeconds > lastDevice + .0001) lastAdvanceWall = now;
+                lastDevice = sampleSeconds;
+                deviceSamples++;
+            };
             surface.FrameSubmitted += (t, _, _, current) =>
-            { if (current && t < 2) nativeBeforeGap++; else if (current && t >= 2.5) nativeAfterGap++; };
+            {
+                if (!current) return;
+                int frame = SequenceTimecode.FrameAt(t, rate);
+                for (int i = 0; i < rolling.Spans.Count; i++)
+                {
+                    var span = rolling.Spans[i];
+                    if (frame >= span.First && frame < span.End && span.Plan is not null &&
+                        ReferenceEquals(span.Plan, surface.PresentedRollingPlan))
+                        presentedSpans.Add(i);
+                }
+            };
             player.FrameReady += frame => Dispatcher.UIThread.InvokeAsync(() =>
             {
                 if (frame.Generation != generation) return;
@@ -251,9 +347,11 @@ internal static class RollingViewerSmoke
             generation = player.Play(sequence, 0, PreviewDecodeMode.Software);
             await done.Task.WaitAsync(TimeSpan.FromSeconds(45), token);
             if (player.Generation != generation || softwareFrames == 0 ||
-                nativeBeforeGap == 0 || nativeAfterGap == 0 || player.PresentationTicks == 0 ||
-                failure is not null)
-                throw new InvalidOperationException("Rolling viewer did not present both native and software spans on one audio clock.");
+                rolling.Spans.Where(span => span.Plan is not null).Count() != presentedSpans.Count ||
+                !presentedSpans.Any(i => rolling.Spans[i].Cached) ||
+                deviceSamples < 10 || lastDevice < sequence.DurationSeconds - .1 ||
+                player.PresentationTicks == 0 || failure is not null)
+                throw new InvalidOperationException("Rolling viewer did not present every native span on one continuous endpoint sample clock.");
 
             // Last test intentionally faults actual retirement before native
             // close. Its real cache owner must remain pinned until exit.
@@ -279,6 +377,11 @@ internal static class RollingViewerSmoke
             stalledPresentation?.TrySetResult();
             stalledRender?.TrySetResult();
             resizeGate?.TrySetResult();
+            startupGate?.TrySetResult();
+            closeGate?.TrySetResult();
+            seekGate?.TrySetResult();
+            surface.BeforeStartupOpenForTest = null;
+            surface.BeforeReservationCloseForTest = null;
             surface.BeforeLookaheadOpenForTest = null;
             surface.PresentationFenceForTest = null;
             surface.BeforeNativeRenderForTest = null;
