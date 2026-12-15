@@ -424,7 +424,7 @@ public partial class MainWindow
         _activePlaybackGeneration = -1;
         _activePlaybackRevision = -1;
         _activeGpuFirstPlayback = false;
-        _compositePlayer.Stop();
+        StopCompositeTransport();
         ClearHighFidelityStill(releaseMemory: true);
     }
 
