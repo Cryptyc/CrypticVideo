@@ -1519,7 +1519,23 @@ Check("native GPU export admission preserves software, HDR, professional and fra
     Expect(!Eligible(settings with { TwoPass = true }), "two-pass overridden");
     Expect(!Eligible(settings with { OutputColour = VideoColourSpace.Rec2020Pq }), "HDR quantized");
     Expect(!Eligible(settings with { Format = ProfessionalExportFormat.MovProRes }), "master overridden");
-    Expect(!Eligible(settings with { Width = 1080, Height = 1920 }), "portrait distorted");
+    Expect(Eligible(settings with { Width = 1080, Height = 1920 }), "letterboxed portrait rejected");
+    var fit = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1080, 1920, CanvasFit.Fit, false);
+    Expect(Math.Abs(fit.Layer.Z - 608f/1920) < .001 && fit.Layer.W == 1 &&
+        fit.Layer == fit.Texture, "portrait Fit must preserve visible source rect");
+    var fill = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1080, 1920, CanvasFit.Fill, false);
+    Expect(fill.Layer.Z == 1 && fill.Layer.W > 3 && fill.Layer.Y < 0 &&
+        fill.Texture == fit.Texture, "Fill must crop, not stretch or include decoder padding");
+    var stretch = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1080, 1920, CanvasFit.Stretch, false);
+    Expect(stretch.Layer == new System.Numerics.Vector4(0,0,1,1) && stretch.Texture == fit.Texture,
+        "Stretch must map only visible source to canvas");
+    var letterbox = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1080, 1920, 1920, 1080, CanvasFit.Fit, false);
+    Expect(letterbox.Canvas.Z == 1 && letterbox.Canvas.W < .32 &&
+        letterbox.Canvas.Y > .34 && letterbox.Layer == new System.Numerics.Vector4(0,0,1,1),
+        "Output letterbox must preserve sequence aspect");
+    var still = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1080, 1920, CanvasFit.Fit, true);
+    Expect(still.Layer == fit.Layer && still.Texture == new System.Numerics.Vector4(0,0,1,1),
+        "PNG texture must be sampled independently of fitted decoder rect");
     Expect(!NativeGpuExportService.SupportsSettings(sequence, settings, background: true),
         "background export unexpectedly opted in");
     Expect(!NativeGpuExportService.SupportsSettings(sequence with {

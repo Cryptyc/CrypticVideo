@@ -39,7 +39,7 @@ internal static class NativeGpuExportService
             settings.CaptionDelivery != SubtitleDeliveryMode.BurnIn ||
             settings.Width is < 128 or > 3840 || settings.Height is < 128 or > 2160 ||
             (settings.Width & 1) != 0 || (settings.Height & 1) != 0 ||
-            (long)settings.Width * sequence.Settings.Height != (long)settings.Height * sequence.Settings.Width ||
+            !SequenceSettings.IsValid(sequence.Settings) ||
             !sequence.FrameRate.IsValid ||
             sequence.Clips.Any(c => c.NestedSequence is not null || c.PreviewVideoPath is not null ||
                 (!c.IsAudio && !c.IsAdjustmentLayer &&
@@ -245,14 +245,14 @@ internal static class NativeGpuExportService
                     header[24] is not (1 or 2 or 4 or 8))
                     throw new NotSupportedException("Native export only supports PNG stills of up to 8-bit precision.");
                 var asset = await FfmpegMediaService.ProbeAsync(still, token).ConfigureAwait(false);
-                if (asset.Width <= 0 || asset.Height <= 0 ||
-                    Math.Abs(asset.Width / (double)asset.Height - sequence.Settings.AspectRatio) > .005)
-                    throw new NotSupportedException("Native delivery requires canvas-matched PNG stills.");
+                if (asset.Width <= 0 || asset.Height <= 0 || asset.RotationDegrees != 0)
+                    throw new NotSupportedException("Native delivery requires original PNG dimensions.");
                 media.Add(asset);
             }
             if (!sequence.Clips.Any(c => !c.IsAudio && !c.IsStillImage && !c.IsAdjustmentLayer))
                 throw new NotSupportedException("Native export requires at least one video source.");
-            var plan = GpuCompositePlan.Build(sequence, media,nativeHdr:hdr, deliveryCanvas: true);
+            var plan = GpuCompositePlan.Build(sequence, media,nativeHdr:hdr, deliveryCanvas: true,
+                deliveryWidth: settings.Width, deliveryHeight: settings.Height);
             if (plan.PreparedByFfmpeg ||
                 !plan.Layers.Any(l => !l.IsAdjustment && !l.Clip.IsStillImage &&
                     l.Clip.Start <= 0 && l.Clip.Start + l.Clip.Duration > 0))

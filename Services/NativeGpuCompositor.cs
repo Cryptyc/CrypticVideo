@@ -708,7 +708,7 @@ internal sealed class NativeGpuCompositor : IDisposable
             if (NativeLibrary.TryGetExport(dll,"cv_composite_export_open_hdr",out var hdrExportOpen))
                 _hdrExportOpen=Marshal.GetDelegateForFunctionPointer<HdrExportOpenDelegate>(hdrExportOpen);
             if (NativeLibrary.TryGetExport(dll, "cv_composite_export_abi", out var exportAbi) &&
-                Marshal.GetDelegateForFunctionPointer<AbiDelegate>(exportAbi)() == 4 &&
+                Marshal.GetDelegateForFunctionPointer<AbiDelegate>(exportAbi)() == 5 &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_open", out var exportOpen) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_frame", out var exportFrame) &&
                 NativeLibrary.TryGetExport(dll, "cv_composite_export_finish", out var exportFinish))

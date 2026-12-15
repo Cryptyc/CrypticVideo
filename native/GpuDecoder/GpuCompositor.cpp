@@ -712,6 +712,22 @@ float3 LinearPq(float3 linearLight) {
     float3 p=pow(saturate(linearLight),2610.0/16384.0);
     return pow((3424.0/4096.0+2413.0/128.0*p)/(1+2392.0/128.0*p),2523.0/32.0);
 }
+// Export-only geometry mode. The decoder's fitted image has opaque
+// black padding; only its visible rectangle may cover the lower layer.
+// All coordinates stay in GPU textures, including output letterboxing.
+bool DeliveryUV(float2 uv,out float2 sampleUV) {
+    float4 canvas=Polygon[5], layer=Polygon[6], textureRect=Polygon[7];
+    float2 local=(uv-canvas.xy)/canvas.zw;
+    sampleUV=0;
+    if(any(local<0)||any(local>=1))return false;
+    float2 centre=layer.xy+.5*layer.zw+Transform.xy;
+    float2 source=(local-centre)/(layer.zw*max(.0001,Transform.z))+.5;
+    if(any(source<0)||any(source>=1))return false;
+    float2 inset=.5/MaskControl.zw;
+    sampleUV=clamp(textureRect.xy+source*textureRect.zw,
+        textureRect.xy+inset,textureRect.xy+textureRect.zw-inset);
+    return true;
+}
 float4 PSHdr(VSOut i):SV_TARGET {
     float2 uv=i.uv;
     float3 base=BaseImage.Sample(LinearSampler,uv).rgb;
@@ -719,7 +735,9 @@ float4 PSHdr(VSOut i):SV_TARGET {
     float s=sin(Transform.w),c=cos(Transform.w);
     float2 sourceUV=float2(c*offset.x+s*offset.y,-s*offset.x+c*offset.y)/max(.0001,Transform.z)+.5;
     float3 result=base;
-    if(all(sourceUV>=0)&&all(sourceUV<=1)) {
+    bool inside=all(sourceUV>=0)&&all(sourceUV<=1);
+    if(Operation.y<-1.5)inside=DeliveryUV(uv,sourceUV);
+    if(inside) {
         // Decode each of four neighbours before interpolating; never
         // interpolate PQ code values as if they were linear light.
         uint w,h; LayerImage.GetDimensions(w,h);
@@ -768,7 +786,10 @@ float4 PSMain(VSOut i) : SV_TARGET {
     float s=sin(Transform.w),c=cos(Transform.w);
     float2 sourceUV=float2(c*offset.x+s*offset.y,
         -s*offset.x+c*offset.y)/zoom+.5;
-    if(!adjust && Operation.y<-.5) {
+    if(!adjust && Operation.y<-1.5) {
+        if(!DeliveryUV(uv,sourceUV))
+            return float4(MonitorSignal(base.rgb,i.position.xy),base.a);
+    } else if(!adjust && Operation.y<-.5) {
         // The admitted native pin has no other masks/effects/affine
         // operations. Evaluate the same pixel-centre normalized inverse
         // homography as FFmpeg geq, with edge-clamped bilinear sampling.
@@ -2455,6 +2476,9 @@ class Compositor {
     bool Draw(const Source& source,const LayerConstants& params,
         const RenderTexture& below,const RenderTexture& output,
         EffectCheckpoint* checkpoint,bool reuseEffect) {
+        if(params.operation.y==-2 && (!_exportEncoder || source.adjustment ||
+            params.operation.z!=0 || params.advancedColour.w!=0))
+            throw std::runtime_error("Invalid native delivery geometry stage.");
         bool effectWritten=false;
         D3D11_VIEWPORT viewport{};
         viewport.Width=static_cast<float>(_width);
@@ -3923,7 +3947,7 @@ __declspec(dllexport) int __cdecl cv_composite_export_open_hdr(
     catch(const std::exception& ex) {compositor->SetError(ex);return -1;}
     catch(...) {return -1;}
 }
-__declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 4; }
+__declspec(dllexport) unsigned int __cdecl cv_composite_export_abi() noexcept { return 5; }
 __declspec(dllexport) int __cdecl cv_composite_export_open(
     void* handle,const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps) noexcept {
     if(!handle) return -1;

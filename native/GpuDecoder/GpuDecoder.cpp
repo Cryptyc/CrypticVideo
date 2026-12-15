@@ -781,6 +781,10 @@ struct Decoder {
                     api.av_frame_unref(frame);
                     continue;
                 }
+                if(strictExport && (frame->width!=sourceWidth || frame->height!=sourceHeight)) {
+                    av_frame_unref(frame);
+                    Fail("Native export source dimensions changed during delivery.");
+                }
                 if(strictExport && (!std::isfinite(pts) ||
                     std::abs(pts-seconds)>tolerance ||
                     (frame->sample_aspect_ratio.num>0 && frame->sample_aspect_ratio.den>0 &&

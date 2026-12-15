@@ -14,7 +14,44 @@ internal sealed record GpuCompositeLayer(RenderClip Clip,
     double TrackOpacity, IReadOnlyList<ClipMask> Masks,
     ColorGrade BasicGrade, bool Grayscale, bool IsAdjustment = false,
     IReadOnlyList<int[]>? MaskPlans = null, ClipMask? CornerPin = null,
-    bool OrderedEffects = false, bool ExactClock = false);
+    bool OrderedEffects = false, bool ExactClock = false,
+    GpuDeliveryGeometry? DeliveryGeometry = null);
+
+// All rectangles are origin.xy / size.zw, normalized to their enclosing
+// raster. Decoder padding is not image content and never contributes alpha.
+internal sealed record GpuDeliveryGeometry(Vector4 Canvas, Vector4 Layer, Vector4 Texture)
+{
+    internal static GpuDeliveryGeometry Create(SequenceSettings sequence, int outputWidth,
+        int outputHeight, int sourceWidth, int sourceHeight, CanvasFit fit, bool still)
+    {
+        if (!SequenceSettings.IsValid(sequence) || outputWidth < 2 || outputHeight < 2 ||
+            sourceWidth is < 2 or > 8192 || sourceHeight is < 2 or > 8192 || !Enum.IsDefined(fit))
+            throw new NotSupportedException("Invalid native delivery geometry.");
+        var (cw, ch) = sequence.FitWithin(outputWidth, outputHeight);
+        static int Nearest(double value) => checked((int)Math.Round(value, MidpointRounding.AwayFromZero));
+        static Vector4 Rect(int w, int h, int innerW, int innerH) =>
+            new((w - innerW) / 2 / (float)w, (h - innerH) / 2 / (float)h,
+                innerW / (float)w, innerH / (float)h);
+        // Match FFmpeg CanvasScale: Fit uses nearest integral size, Fill
+        // rounds the increased dimensions up to even; Stretch is explicit.
+        var factor = fit == CanvasFit.Fill
+            ? Math.Max(cw / (double)sourceWidth, ch / (double)sourceHeight)
+            : Math.Min(cw / (double)sourceWidth, ch / (double)sourceHeight);
+        int lw = fit == CanvasFit.Stretch ? cw : Nearest(sourceWidth * factor);
+        int lh = fit == CanvasFit.Stretch ? ch : Nearest(sourceHeight * factor);
+        if (fit == CanvasFit.Fill) { lw = (lw + 1) & ~1; lh = (lh + 1) & ~1; }
+        // A pathological source aspect must not cause a huge software proof
+        // allocation or a zero-width image on the native path.
+        if (lw is < 2 or > 16384 || lh is < 2 or > 16384)
+            throw new NotSupportedException("Native fitted layer exceeds bounded geometry.");
+        var decoderScale = Math.Min(outputWidth / (double)sourceWidth, outputHeight / (double)sourceHeight);
+        var tw = still ? outputWidth : Nearest(sourceWidth * decoderScale);
+        var th = still ? outputHeight : Nearest(sourceHeight * decoderScale);
+        if (tw < 2 || th < 2) throw new NotSupportedException("Native decoder image is too small.");
+        return new(Rect(outputWidth, outputHeight, cw, ch), Rect(cw, ch, lw, lh),
+            Rect(outputWidth, outputHeight, tw, th));
+    }
+}
 
 /// <summary>
 /// Explicit blittable native ABI: 60640 bytes. The first 22 float4s are the
@@ -84,7 +121,7 @@ internal sealed class GpuCompositePlan
     public static GpuCompositePlan Build(RenderSequence sequence,
         IReadOnlyList<MediaAsset> media, bool preparedByFfmpeg = false,
         GpuCompositePlan? previous = null, bool nativeHdr = false, bool exactFramePlayback = false,
-        bool deliveryCanvas = false)
+        bool deliveryCanvas = false, int deliveryWidth = 0, int deliveryHeight = 0)
     {
         using var timing = RendererProfiler.Measure("GPU native advanced graph planning");
         if (sequence.Clips.Any(c => c.PreviewIntermediate is not null))
@@ -104,6 +141,19 @@ internal sealed class GpuCompositePlan
 
         var aspect = deliveryCanvas ? sequence.Settings.AspectRatio : 16d / 9d;
         var positionSpace = sequence.Settings.FitWithin(960, 540);
+        if (deliveryCanvas)
+        {
+            if (deliveryWidth == 0) deliveryWidth = sequence.Settings.Width;
+            if (deliveryHeight == 0) deliveryHeight = sequence.Settings.Height;
+            if (!SequenceSettings.IsValid(sequence.Settings) ||
+                deliveryWidth is < 128 or > 3840 || deliveryHeight is < 128 or > 2160 ||
+                (deliveryWidth & 1) != 0 || (deliveryHeight & 1) != 0)
+                throw new NotSupportedException("Invalid native delivery canvas.");
+        }
+        var outputCanvas = deliveryCanvas
+            ? sequence.Settings.FitWithin(deliveryWidth, deliveryHeight) : (Width: 960, Height: 540);
+        bool letterboxed = deliveryCanvas &&
+            (outputCanvas.Width != deliveryWidth || outputCanvas.Height != deliveryHeight);
         var graph = RenderExecutionGraphBuilder.Build(sequence,
             new RenderGraphRequest(deliveryCanvas ? positionSpace.Width : 960,
                 deliveryCanvas ? positionSpace.Height : 540, working,
@@ -299,11 +349,37 @@ internal sealed class GpuCompositePlan
                     "Complex LUTs, curves and three-way colour wheels " +
                     "still require the colour-managed FFmpeg backend.");
 
+            GpuDeliveryGeometry? geometry = null;
+            if (adjustment && letterboxed)
+                throw new NotSupportedException("Letterboxed adjustment layers require the software canvas.");
             if (!adjustment)
             {
-                // New analytic effects are defined on the fitted canvas.
-                // Delivery PNGs must match the canvas; preview retains its 16:9 contract.
-                if (clip.IsStillImage && (expanded || deliveryCanvas))
+                var sourceAsset = media.FirstOrDefault(m => string.Equals(m.FilePath,
+                    clip.SourcePath, StringComparison.OrdinalIgnoreCase));
+                if (deliveryCanvas)
+                {
+                    if (sourceAsset is null || sourceAsset.IsMissing || sourceAsset.Width <= 0 ||
+                        sourceAsset.Height <= 0 || sourceAsset.RotationDegrees != 0)
+                        throw new NotSupportedException("Native delivery requires known original source geometry.");
+                    bool differentAspect = (long)sourceAsset.Width * outputCanvas.Height !=
+                        (long)sourceAsset.Height * outputCanvas.Width;
+                    if (differentAspect || letterboxed || (clip.Fit != CanvasFit.Fit && pin is null))
+                    {
+                        // These effects operate on the scaled source raster,
+                        // not a padded canvas. Do not silently change their order
+                        // or sampling; extend this admission only with parity.
+                        if (activeMasks.Length != 0 || stack.Length != 0 ||
+                            fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral ||
+                            Math.Abs(fx.RotationDegrees) > 1e-6 ||
+                            clip.Keyframes.Any(k => k.Property == ClipKeyframeProperty.Rotation) ||
+                            clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve))
+                            throw new NotSupportedException("Mixed-aspect masks, raster effects, rotation and motion transitions require software rendering.");
+                        geometry = GpuDeliveryGeometry.Create(sequence.Settings, deliveryWidth, deliveryHeight,
+                            sourceAsset.Width, sourceAsset.Height, clip.Fit, clip.IsStillImage);
+                    }
+                }
+                // Preserve the existing preview and spatial-effect admission.
+                if (clip.IsStillImage && expanded)
                 {
                     var still = media.FirstOrDefault(m => string.Equals(m.FilePath,
                         clip.SourcePath, StringComparison.OrdinalIgnoreCase));
@@ -326,7 +402,7 @@ internal sealed class GpuCompositePlan
                     throw new NotSupportedException(
                         "Native motion graphics require a generated PNG still or " +
                         "an available GPU-decodable video.");
-                if (clip.Fit != CanvasFit.Fit && !(pin is not null && clip.Fit==CanvasFit.Stretch))
+                if (geometry is null && clip.Fit != CanvasFit.Fit && !(pin is not null && clip.Fit==CanvasFit.Stretch))
                     throw new NotSupportedException(
                         "Canvas fill/stretch and unusual pixel aspect ratios " +
                         "require FFmpeg preparation.");
@@ -345,7 +421,7 @@ internal sealed class GpuCompositePlan
                         throw new NotSupportedException("Native clock effects require matching source cadence; exact PTS is verified by the decoder.");
                     if (asset is null || asset.IsMissing ||
                         asset.Width <= 0 || asset.Height <= 0 ||
-                        Math.Abs(asset.Width / (double)asset.Height - aspect) > .005 ||
+                        (geometry is null && Math.Abs(asset.Width / (double)asset.Height - aspect) > .005) ||
                         asset.RotationDegrees != 0)
                         throw new NotSupportedException(
                             "Native decoding needs available unrotated canvas-matched media.");
@@ -357,14 +433,15 @@ internal sealed class GpuCompositePlan
             list.Add(new GpuCompositeLayer(clip, track?.Opacity ?? 1,
                 masks, grade,
                 fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment,
-                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects,clockEffects));
+                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects,clockEffects,geometry));
         }
 
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
         RendererProfiler.Observe("Incremental graph reused subtrees", graph.ReusedSubtrees);
         RendererProfiler.Observe("Incremental graph dirty nodes", graph.Delta.DirtyNodes.Count);
         return new GpuCompositePlan(list, graph, preparedByFfmpeg, nativeHdr ? working : VideoColourSpace.Rec709, exactFramePlayback,
-            deliveryCanvas ? new Vector2(positionSpace.Width, (float)(positionSpace.Width / aspect)) : new Vector2(960, 540));
+            deliveryCanvas ? new Vector2(positionSpace.Width,
+                positionSpace.Width * (float)outputCanvas.Height / outputCanvas.Width) : new Vector2(960, 540));
     }
 
     private static bool ExpandedSpatial(StackEffectKind kind) =>
@@ -573,6 +650,15 @@ internal sealed class GpuCompositePlan
                 param.Operation.Y=-1;
                 param.Polygon0=new Vector4((float)h.A,(float)h.B,(float)h.C,(float)h.D);
                 param.Polygon1=new Vector4((float)h.E,(float)h.F,(float)h.G,(float)h.H);
+            }
+            if (l.DeliveryGeometry is { } geometry)
+            {
+                // Export ABI 5: mode -2 reserves three polygon registers
+                // for rectangle geometry. Admission excludes all masks/pins.
+                param.Operation.Y = -2;
+                param.Polygon5 = geometry.Canvas;
+                param.Polygon6 = geometry.Layer;
+                param.Polygon7 = geometry.Texture;
             }
             param.Operation.Z = l.Masks.Count;
             for (var maskIndex = 0; maskIndex < l.Masks.Count; maskIndex++)
