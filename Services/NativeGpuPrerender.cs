@@ -15,7 +15,8 @@ internal static class NativeGpuPrerender
     internal const string PlaybackPolicyVersion = "native-h264-playback-v1";
     internal static bool PlaybackEnabled => Enabled &&
         string.Equals(Environment.GetEnvironmentVariable(PlaybackOptInVariable), "1", StringComparison.Ordinal);
-    internal static bool Enabled => NativeGpuDecoder.IsInstalled &&
+    internal static bool Enabled => GpuWorkloadAdmission.Shared.NativeGpuAllowed &&
+        NativeGpuDecoder.IsInstalled &&
         string.Equals(Environment.GetEnvironmentVariable(OptInVariable), "1", StringComparison.Ordinal);
 
     // A sliced snapshot can carry original software animation endpoints.
@@ -68,7 +69,11 @@ internal static class NativeGpuPrerender
         var candidate = Candidate(segment.Slice);
         if (candidate is null || !Enabled)
         {
-            if (requireNative) throw new NotSupportedException("Native pre-render candidate is unavailable.");
+            if (requireNative)
+            {
+                GpuWorkloadAdmission.Shared.RequireNativeGpu();
+                throw new NotSupportedException("Native pre-render candidate is unavailable.");
+            }
             return false;
         }
         try
