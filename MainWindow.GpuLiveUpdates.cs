@@ -145,6 +145,7 @@ public partial class MainWindow
     /// allowing old GPU audio to continue while the viewer is blank.</summary>
     private void InvalidateGpuPlanForEdit()
     {
+        _embeddedHdr?.Invalidate();
         // A resize/startup owns a plan even while IsReady is false.
         // Invalidate its lifecycle token before any obsolete restart.
         if (_gpuCompositeSurface is null ||

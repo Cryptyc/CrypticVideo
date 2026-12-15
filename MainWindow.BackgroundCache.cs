@@ -184,7 +184,7 @@ public partial class MainWindow
                 else
                 {
                     _activePlaybackGeneration = -1;
-                    _compositePlayer.Stop();
+                    StopCompositeTransport();
                     PlayCurrentSegment();
                 }
             }
@@ -335,7 +335,7 @@ public partial class MainWindow
         if (_playingRequested)
         {
             _activePlaybackGeneration = -1;
-            _compositePlayer.Stop();
+            StopCompositeTransport();
             PlayCurrentSegment();
         }
         else QueueStillPreview();

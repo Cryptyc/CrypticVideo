@@ -61,7 +61,8 @@ public partial class MainWindow
         return next;
     }
     private bool RendererTransitionBusy => _renderInPlaceHandover || _gpuCompositeChanging ||
-        _nativeGpuChanging || _d3dInteropChanging || _clipIntermediateCancel is not null;
+        _nativeGpuChanging || _d3dInteropChanging || _clipIntermediateCancel is not null ||
+        _embeddedHdr is not null || _embeddedHdrPreparation is not null || !_embeddedHdrRetirement.IsCompleted;
 
     private void UpdateRendererTransitionButtons()
     {
@@ -114,7 +115,7 @@ public partial class MainWindow
         var handles = new TextBox { Text = "0" };
         var quality = new ComboBox { ItemsSource = new[] {
             NativeGpuPrerender.PlaybackEnabled ? "960 × 540 — GPU H264 playback" : "960 × 540 — lossless preview", "1920 × 1080 — lossless HD",
-            "3840 × 2160 — lossless 4K" }, SelectedIndex = 1,
+            NativeGpuPrerender.HdrEnabled ? "3840 × 2160 — HDR eligible Main10 / SDR lossless" : "3840 × 2160 — lossless 4K" }, SelectedIndex = 1,
             HorizontalAlignment = HorizontalAlignment.Stretch };
         void Field(string label, Control control)
         {
@@ -130,8 +131,10 @@ public partial class MainWindow
             "Uses canonical effects (temporary FX bypass is never baked). Playback follows proxy selection; HD/4K uses originals. " +
             "Audio and export remain live. Cache tiles can extend " +
             "past your range; cache size limits apply. Original edits are never replaced. " +
+            (NativeGpuPrerender.HdrEnabled ?
+                "Eligible HDR HD/4K tiles are validated lossy Main10, not lossless masters. The native HDR viewer can use a complete short cached sequence; normal SDR playback stays separate. " : "") +
             (NativeGpuPrerender.PlaybackEnabled ?
-                    "Experimental native H264 playback is lossy and 540p only. Failed GPU tiles stay live; HD/4K inspection remains lossless. " +
+                    "Experimental native H264 playback is lossy and 540p only. Failed GPU tiles stay live; ordinary SDR HD/4K inspection remains lossless. " +
                     "Use Toggle GPU Pre-render Playback for a complete short sequence." :
                 NativeGpuPrerender.Enabled ?
                     "Experimental GPU compositing is preferred for eligible tiles; unsupported or rejected tiles use FFmpeg. " +

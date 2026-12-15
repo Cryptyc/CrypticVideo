@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using CrypticVideo.Models;
 
 namespace CrypticVideo.Services;
 
@@ -27,7 +28,11 @@ internal sealed class NativeGpuCompositor : IDisposable
     }
     internal void OpenHdrWindow(IntPtr window, int peak, int cll, int fall) => _api.OpenHdrWindow(_handle,window,peak,cll,fall);
     internal bool ValidateHdrDisplay() => _api.ValidateHdrDisplay(_handle);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    internal delegate int HdrMayPresent();
     internal bool PresentHdr(int slot) => _api.PresentHdr(_handle,slot);
+    internal bool PresentHdrChecked(int slot,HdrMayPresent valid) => _api.PresentHdrChecked(_handle,slot,valid);
+    internal void SetHdrDisplayPolicy(bool referencePq,int peak) => _api.SetHdrDisplayPolicy(_handle,referencePq,peak);
     internal void RequestScopes(bool enabled) => _api.RequestScopes(_handle, enabled);
     internal ColorScopeSample? ReadScopes()
     {
@@ -181,13 +186,34 @@ internal sealed class NativeGpuCompositor : IDisposable
     public static NativeGpuCompositor Open(GpuCompositePlan plan, int width,
         int height) => OpenPaths(plan.SourcePaths, width, height, (int)plan.NativeHdrProfile);
 
+    internal static NativeGpuCompositor OpenHdrMonitor(GpuCompositePlan plan, int width, int height)
+    {
+        if (plan.NativeHdrProfile is not (VideoColourSpace.Rec2020Pq or VideoColourSpace.Rec2020Hlg) ||
+            plan.Layers.Any(layer => !layer.IsAdjustment && layer.DeliveryGeometry is null))
+            throw new NotSupportedException("Unified HDR monitoring requires an original HDR delivery-raster plan.");
+        var rasters = plan.Layers.SelectMany(layer => new[]
+        {
+            layer.DeliveryGeometry?.RasterWidth ?? 0, layer.DeliveryGeometry?.RasterHeight ?? 0
+        }).ToArray();
+        var colour=plan.Graph.Snapshot.ColourSettings ?? new ColourManagementSettings();
+        return OpenPaths(plan.SourcePaths, width, height, (int)plan.NativeHdrProfile,
+            deliveryRasters: rasters, hdrSourceProfiles: plan.HdrSourceProfiles(),
+            hdrPeakNits: colour.HdrPeakNits, sdrWhiteNits: colour.SdrWhiteNits);
+    }
+
     // The isolated export worker receives only source paths and evaluated
     // frame uniforms, not a live project or serialized render graph.
     internal static NativeGpuCompositor OpenPaths(IReadOnlyList<string> paths,
         int width, int height, int hdrProfile = 0, bool transparent = false,
-        int[]? deliveryRasters = null)
+        int[]? deliveryRasters = null, int[]? hdrSourceProfiles = null,
+        int hdrPeakNits = 1000, int sdrWhiteNits = 203)
     {
-        if (deliveryRasters is not null && (transparent || deliveryRasters.Length != paths.Count * 2))
+        if (hdrSourceProfiles is not null &&
+            (hdrProfile is not (1 or 2) || deliveryRasters is null ||
+             hdrSourceProfiles.Length != paths.Count || hdrSourceProfiles.Any(p=>p is < 0 or > 2) ||
+             hdrPeakNits is < 400 or > 10000 || sdrWhiteNits is < 80 or > 300))
+            throw new ArgumentException("Invalid native HDR source colour contract.", nameof(hdrSourceProfiles));
+        if (deliveryRasters is not null && ((transparent && (hdrSourceProfiles is null || paths.Count!=1)) || deliveryRasters.Length != paths.Count * 2))
             throw new ArgumentException("Invalid delivery raster table.", nameof(deliveryRasters));
         GpuWorkloadAdmission.Shared.RequireNativeGpu();
         if (!NativeGpuDecoder.IsInstalled)
@@ -220,8 +246,10 @@ internal sealed class NativeGpuCompositor : IDisposable
             pointerArray = Marshal.AllocHGlobal(IntPtr.Size * strings.Count);
             Marshal.Copy(strings.ToArray(), 0, pointerArray, strings.Count);
             using var rasterPin = deliveryRasters is null ? null : new PinnedArray<int>(deliveryRasters);
+            using var profilePin = hdrSourceProfiles is null ? null : new PinnedArray<int>(hdrSourceProfiles);
             var result = api.Open(pointerArray, strings.Count, width, height, hdrProfile,
-                out var handle, transparent, rasterPin?.Pointer ?? IntPtr.Zero);
+                out var handle, transparent, rasterPin?.Pointer ?? IntPtr.Zero,
+                profilePin?.Pointer ?? IntPtr.Zero, hdrPeakNits, sdrWhiteNits);
             if (result != 0 || handle == IntPtr.Zero)
                 throw new NotSupportedException(
                     "Native GPU compositor could not initialise. It needs a " +
@@ -339,6 +367,16 @@ internal sealed class NativeGpuCompositor : IDisposable
         return pixels;
     }
 
+    internal void CaptureHdrAlphaFrame(int slot,byte[] rgba16)
+    {
+        if (_handle==IntPtr.Zero) throw new ObjectDisposedException(nameof(NativeGpuCompositor));
+        if (slot is < 0 or >= MaximumSurfaces || rgba16.Length==0 || rgba16.Length%8!=0)
+            throw new ArgumentException("Invalid RGBA16 capture buffer.");
+        using var pin=new PinnedArray<byte>(rgba16);
+        if(_api.CaptureHdrAlpha(_handle,slot,pin.Pointer,rgba16.Length)!=0)
+            throw new InvalidOperationException("HDR alpha capture failed: "+_api.Error(_handle));
+    }
+
     internal static int MaximumPngPacket(int width, int height) =>
         checked((3 + (9 * (4 * width + 1) + 80 + 31) / 32) * height * 4 + 128);
 
@@ -452,6 +490,12 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly HdrWindowDelegate? _hdrWindow;
         private readonly HdrPresentDelegate? _hdrPresent;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int HdrPresentCheckedDelegate(IntPtr handle,int slot,HdrMayPresent valid);
+        private readonly HdrPresentCheckedDelegate? _hdrPresentChecked;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int HdrDisplayPolicyDelegate(IntPtr handle,int referencePq,int peak);
+        private readonly HdrDisplayPolicyDelegate? _hdrDisplayPolicy;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int HdrValidateDelegate(IntPtr handle);
         private readonly HdrValidateDelegate? _hdrValidate;
         private readonly FrameDelegate _frame;
@@ -468,6 +512,11 @@ internal sealed class NativeGpuCompositor : IDisposable
         private delegate int DeliveryOpenDelegate(IntPtr paths, int count, int width, int height,
             int hdrProfile, IntPtr rasters, out IntPtr handle);
         private readonly DeliveryOpenDelegate? _deliveryOpen;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int HdrDeliveryOpenDelegate(IntPtr paths,int count,int width,int height,
+            int hdrProfile,IntPtr rasters,IntPtr profiles,int peak,int white,out IntPtr handle);
+        private readonly HdrDeliveryOpenDelegate? _hdrDeliveryOpen, _hdrAlphaOpen;
+        private readonly CaptureDelegate? _hdrAlphaCapture;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl,CharSet=CharSet.Unicode)]
         private delegate int HdrExportOpenDelegate(IntPtr handle,[MarshalAs(UnmanagedType.LPWStr)] string path,int hevc,int numerator,int denominator,int bitrate,int cll,int fall);
         private readonly HdrExportOpenDelegate? _hdrExportOpen;
@@ -501,7 +550,7 @@ internal sealed class NativeGpuCompositor : IDisposable
                 ? $" · reported peak {max:0} nits" : "";
             if (float.IsFinite(full) && full > 0) luminance += $" · full-field {full:0} nits";
             if (float.IsFinite(min) && min > 0) luminance += $" · minimum {min:0.####} nits";
-            return $"{signal} · {bits} bits/channel{luminance}. Main editor presentation remains SDR BGRA8; separate HDR monitor is opt-in.";
+            return $"{signal} · {bits} bits/channel{luminance}. Native HDR presentation is opt-in; SDR preview remains available.";
         }
         private readonly ScopeRequestDelegate? _scopeRequest;
         private readonly ScopeReadDelegate? _scopeRead;
@@ -689,13 +738,17 @@ internal sealed class NativeGpuCompositor : IDisposable
             if (NativeLibrary.TryGetExport(dll,"cv_composite_hdr_validate",out var hdrValidate))
                 _hdrValidate=Marshal.GetDelegateForFunctionPointer<HdrValidateDelegate>(hdrValidate);
             if (NativeLibrary.TryGetExport(dll,"cv_composite_open_hdr",out var hdrOpen) &&
-                NativeLibrary.TryGetExport(dll,"cv_composite_hdr_window",out var hdrWindow) &&
+                NativeLibrary.TryGetExport(dll,"cv_composite_hdr_window_unified",out var hdrWindow) &&
                 NativeLibrary.TryGetExport(dll,"cv_composite_hdr_present",out var hdrPresent))
             {
                 _hdrOpen=Marshal.GetDelegateForFunctionPointer<HdrOpenDelegate>(hdrOpen);
                 _hdrWindow=Marshal.GetDelegateForFunctionPointer<HdrWindowDelegate>(hdrWindow);
                 _hdrPresent=Marshal.GetDelegateForFunctionPointer<HdrPresentDelegate>(hdrPresent);
             }
+            if(NativeLibrary.TryGetExport(dll,"cv_composite_hdr_present_checked",out var checkedPresent))
+                _hdrPresentChecked=Marshal.GetDelegateForFunctionPointer<HdrPresentCheckedDelegate>(checkedPresent);
+            if(NativeLibrary.TryGetExport(dll,"cv_composite_hdr_display_policy",out var hdrDisplayPolicy))
+                _hdrDisplayPolicy=Marshal.GetDelegateForFunctionPointer<HdrDisplayPolicyDelegate>(hdrDisplayPolicy);
             _frame = Get<FrameDelegate>("cv_composite_render");
             _discard = Get<DiscardDelegate>("cv_composite_discard");
             _capture = Get<CaptureDelegate>("cv_composite_capture");
@@ -712,6 +765,14 @@ internal sealed class NativeGpuCompositor : IDisposable
             {
                 _scopeRequest = Marshal.GetDelegateForFunctionPointer<ScopeRequestDelegate>(scopeRequest);
                 _scopeRead = Marshal.GetDelegateForFunctionPointer<ScopeReadDelegate>(scopeRead);
+            }
+            if (NativeLibrary.TryGetExport(dll,"cv_composite_open_hdr_delivery",out var hdrDeliveryOpen))
+                _hdrDeliveryOpen=Marshal.GetDelegateForFunctionPointer<HdrDeliveryOpenDelegate>(hdrDeliveryOpen);
+            if (NativeLibrary.TryGetExport(dll,"cv_composite_open_hdr_alpha",out var hdrAlphaOpen) &&
+                NativeLibrary.TryGetExport(dll,"cv_composite_capture_hdr_alpha",out var hdrAlphaCapture))
+            {
+                _hdrAlphaOpen=Marshal.GetDelegateForFunctionPointer<HdrDeliveryOpenDelegate>(hdrAlphaOpen);
+                _hdrAlphaCapture=Marshal.GetDelegateForFunctionPointer<CaptureDelegate>(hdrAlphaCapture);
             }
             if (NativeLibrary.TryGetExport(dll,"cv_composite_export_open_hdr",out var hdrExportOpen))
                 _hdrExportOpen=Marshal.GetDelegateForFunctionPointer<HdrExportOpenDelegate>(hdrExportOpen);
@@ -847,7 +908,8 @@ internal sealed class NativeGpuCompositor : IDisposable
         public uint Abi() => _abi();
         public void OpenHdrWindow(IntPtr handle,IntPtr window,int peak,int cll,int fall)
         {
-            if (_hdrWindow is null || _hdrWindow(handle,window,peak,cll,fall)!=0)
+            if (_hdrWindow is null) throw new NotSupportedException("Rebuild the native DLL for unified HDR monitoring.");
+            if (_hdrWindow(handle,window,peak,cll,fall)!=0)
                 throw new InvalidOperationException("Native HDR window failed: "+Error(handle));
         }
         public bool ValidateHdrDisplay(IntPtr handle)
@@ -856,6 +918,12 @@ internal sealed class NativeGpuCompositor : IDisposable
             if(status is not (0 or 1)) throw new InvalidOperationException("Native HDR display unavailable: "+Error(handle));
             return status==1;
         }
+        public void SetHdrDisplayPolicy(IntPtr handle,bool referencePq,int peak)
+        {
+            if(_hdrDisplayPolicy is null && !referencePq && peak==0)return;
+            if((_hdrDisplayPolicy?.Invoke(handle,referencePq?1:0,peak) ?? -1)!=0)
+                throw new InvalidOperationException("Native HDR display policy unavailable; rebuild the DLL.");
+        }
         public bool PresentHdr(IntPtr handle,int slot)
         {
             var status=_hdrPresent?.Invoke(handle,slot) ?? -1;
@@ -863,10 +931,28 @@ internal sealed class NativeGpuCompositor : IDisposable
             if(status!=0) throw new InvalidOperationException("Native HDR presentation failed: "+Error(handle));
             return true;
         }
+        public bool PresentHdrChecked(IntPtr handle,int slot,HdrMayPresent valid)
+        {
+            if(_hdrPresentChecked is null)throw new NotSupportedException("Rebuild native HDR DLL for checked presentation.");
+            var status=_hdrPresentChecked(handle,slot,valid);
+            GC.KeepAlive(valid);
+            if(status==1)return false;
+            if(status!=0)throw new InvalidOperationException("Native HDR presentation failed: "+Error(handle));
+            return true;
+        }
         public int Open(IntPtr paths, int count, int width, int height, int hdrProfile,
-            out IntPtr handle, bool transparent = false, IntPtr deliveryRasters = default)
+            out IntPtr handle, bool transparent = false, IntPtr deliveryRasters = default,
+            IntPtr hdrSourceProfiles = default,int hdrPeakNits=1000,int sdrWhiteNits=203)
         {
             using var measurement = RendererProfiler.Measure("Native compositor open");
+            if (hdrSourceProfiles != IntPtr.Zero)
+            {
+                var open=transparent?_hdrAlphaOpen:_hdrDeliveryOpen;
+                if (open is null)
+                    throw new NotSupportedException("Rebuild the native DLL for the requested HDR colour/alpha contract.");
+                return open(paths,count,width,height,hdrProfile,deliveryRasters,
+                    hdrSourceProfiles,hdrPeakNits,sdrWhiteNits,out handle);
+            }
             if (deliveryRasters != IntPtr.Zero)
             {
                 if (_deliveryOpen is null) throw new NotSupportedException("Rebuild native DLL for export ABI 8.");
@@ -894,6 +980,9 @@ internal sealed class NativeGpuCompositor : IDisposable
             retainForPng
                 ? (_captureForPngTest ?? throw new NotSupportedException("Rebuild native DLL for exact PNG qualification."))(handle, slot, destination, capacity)
                 : _capture(handle, slot, destination, capacity);
+        public int CaptureHdrAlpha(IntPtr handle,int slot,IntPtr destination,int capacity) =>
+            (_hdrAlphaCapture ?? throw new NotSupportedException("Rebuild native DLL for HDR alpha capture."))
+                (handle,slot,destination,capacity);
         public IntPtr SharedHandle(IntPtr handle, int slot) => _shared(handle, slot);
         public int SurfaceCount(IntPtr handle) => _count(handle);
         public string Error(IntPtr handle) =>

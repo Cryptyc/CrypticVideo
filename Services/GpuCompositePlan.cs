@@ -15,7 +15,7 @@ internal sealed record GpuCompositeLayer(RenderClip Clip,
     ColorGrade BasicGrade, bool Grayscale, bool IsAdjustment = false,
     IReadOnlyList<int[]>? MaskPlans = null, ClipMask? CornerPin = null,
     bool OrderedEffects = false, bool ExactClock = false,
-    GpuDeliveryGeometry? DeliveryGeometry = null);
+    GpuDeliveryGeometry? DeliveryGeometry = null,int SourceWidth=0,int SourceHeight=0);
 
 // All rectangles are origin.xy / size.zw, normalized to their enclosing
 // raster. Dedicated source textures contain only the visible fitted image.
@@ -105,6 +105,7 @@ internal sealed class GpuCompositePlan
     internal bool ExactFramePlayback { get; }
     public VideoColourSpace NativeHdrProfile { get; }
     private readonly Vector2 _positionSpace;
+    private int _liveLayerCount=-1;
 
     private GpuCompositePlan(IReadOnlyList<GpuCompositeLayer> layers,
         RenderExecutionGraph graph, bool preparedByFfmpeg, VideoColourSpace nativeHdrProfile,
@@ -121,18 +122,121 @@ internal sealed class GpuCompositePlan
         NativeHdrProfile = nativeHdrProfile;
     }
 
+    internal static bool SupportsHdrSource(MediaColourInfo? info) =>
+        info is { FullRange: false, Rgb: false, Override: SourceColourOverride.Auto } &&
+        (info.Detected == SourceColourOverride.Rec709 && info.BitDepth == 8 ||
+         info.Detected is SourceColourOverride.Rec2020Pq or SourceColourOverride.Rec2020Hlg &&
+            info.BitDepth == 10);
+
+    // PNG originals are allowed only at SDR precision; never quantize a
+    // high-bit-depth image to WIC BGRA8 and call it native HDR.
+    internal static bool SupportsHdrStill(RenderClip clip)
+    {
+        if(!clip.IsStillImage || clip.ColourInfo is { Profile: not VideoColourSpace.Rec709 } ||
+            clip.ColourInfo is { BitDepth: > 8 } ||
+            clip.ColourInfo is { Override: not SourceColourOverride.Auto } ||
+            !clip.SourcePath.EndsWith(".png",StringComparison.OrdinalIgnoreCase))return false;
+        try
+        {
+            using var input=File.OpenRead(clip.SourcePath);
+            Span<byte> header=stackalloc byte[25];
+            input.ReadExactly(header);
+            return header[..8].SequenceEqual(new byte[]{137,80,78,71,13,10,26,10}) &&
+                header.Slice(12,4).SequenceEqual("IHDR"u8) &&
+                header[24] is 1 or 2 or 4 or 8;
+        }
+        catch(IOException){return false;}
+        catch(UnauthorizedAccessException){return false;}
+    }
+
+    internal int[] HdrSourceProfiles() => Layers.Select(layer =>
+        layer.IsAdjustment ? (int)NativeHdrProfile : layer.Clip.IsStillImage ? 0 :
+        (int)(layer.Clip.ColourInfo?.Profile ?? throw new InvalidOperationException("Missing HDR source metadata."))).ToArray();
+
+    // These kernels operate on the declared Rec.2020 signal rather than an
+    // SDR proxy. Temporal and complex look/LUT operations remain excluded
+    // until independent high-precision equivalence is established.
+    private static bool HdrEffect(StackEffect effect) =>
+        !UsesEndpointAnimation(effect) && effect.Kind is
+        StackEffectKind.Grayscale or StackEffectKind.Sepia or StackEffectKind.Exposure or
+        StackEffectKind.Contrast or StackEffectKind.Saturation or StackEffectKind.Gamma or
+        StackEffectKind.Blur or StackEffectKind.Sharpen or StackEffectKind.ColourLook or
+        StackEffectKind.DirectionalMotionBlur or StackEffectKind.RadialBlur or StackEffectKind.Pixelation;
+
+    // Monitoring and delivery use identical source-raster geometry and
+    // transfer-encoded composition. Only the final output consumer differs.
+    internal static GpuCompositePlan BuildHdrMonitor(RenderSequence sequence,
+        IReadOnlyList<MediaAsset> media, int width, int height)
+    {
+        sequence=NativeHdrNestedPlan.Flatten(sequence);
+        if (!sequence.FrameRate.IsValid || sequence.Clips.Where(c => !c.IsAudio).Any(c =>
+            !NativeGpuExportService.IsFrameAligned(c.Start, sequence.FrameRate) ||
+            !NativeGpuExportService.IsFrameAligned(c.Duration, sequence.FrameRate) ||
+            (!c.IsStillImage && !c.IsAdjustmentLayer &&
+                !NativeGpuExportService.IsFrameAligned(c.SourceIn, sequence.FrameRate))))
+            throw new NotSupportedException("Unified HDR requires frame-aligned video edits.");
+        var plan=Build(sequence, media, nativeHdr: true, exactFramePlayback: true,
+            deliveryCanvas: true, deliveryWidth: width, deliveryHeight: height);
+        // Offline delivery has independent pixel proof. Live monitoring does
+        // not: do not silently display unqualified transfer/effect kernels.
+        foreach(var layer in plan.Layers)
+        {
+            if(layer.IsAdjustment || layer.OrderedEffects || layer.Masks.Count!=0 ||
+                layer.Clip.IsStillImage || layer.Clip.ColourInfo?.Profile!=plan.NativeHdrProfile)
+                throw new NotSupportedException("Live HDR transfer/effects require independent parity qualification; use colour-managed preview or a validated HDR cache.");
+        }
+        return plan;
+    }
+
+    // One bounded compositor owns the HWND for the whole session. Cached
+    // stages replace, rather than overlay, all live stages in their interval.
+    internal static GpuCompositePlan CombineHdrCache(GpuCompositePlan? live,
+        IReadOnlyList<GpuCompositePlan> cached)
+    {
+        if(cached.Count==0)throw new ArgumentException("No cached HDR stages.");
+        var basis=live??cached[0];
+        var layers=(live?.Layers??Array.Empty<GpuCompositeLayer>()).Concat(cached.SelectMany(p=>p.Layers)).ToArray();
+        if(cached.Any(p=>p.NativeHdrProfile!=basis.NativeHdrProfile || p._positionSpace!=basis._positionSpace ||
+                p.Layers.Count!=1 || p.Graph.Snapshot.FrameRate!=basis.Graph.Snapshot.FrameRate) ||
+            layers.Length>MaximumStages || layers.Count(l=>!l.IsAdjustment && !l.Clip.IsStillImage)>MaximumVideoSources ||
+            layers.Sum(l=>l.DeliveryGeometry is {} g?(long)g.RasterWidth*g.RasterHeight:0)>67_108_864)
+            throw new NotSupportedException("HDR cache plus live stages exceed persistent decoder/raster capacity.");
+        return new GpuCompositePlan(layers,basis.Graph,false,basis.NativeHdrProfile,true,basis._positionSpace)
+            { _liveLayerCount=live?.Layers.Count??0 };
+    }
+
+    internal double[] HdrCacheWarmTimes() => _liveLayerCount<0?Array.Empty<double>():
+        Layers.Skip(_liveLayerCount).Select(l=>l.Clip.Start).Distinct().ToArray();
+
+    internal GpuCompositePlan ResizeHdrMonitor(int width,int height)
+    {
+        if(NativeHdrProfile==VideoColourSpace.Rec709)throw new NotSupportedException("HDR resize requires native HDR.");
+        var settings=Graph.Snapshot.Settings;
+        var layers=Layers.Select(l=>l.IsAdjustment?l:l with {
+            DeliveryGeometry=GpuDeliveryGeometry.Create(settings,width,height,l.SourceWidth,l.SourceHeight,l.Clip.Fit)
+        }).ToArray();
+        ValidateHdrScratchBudget(layers,width,height,NativeHdrProfile);
+        if(layers.Sum(l=>l.DeliveryGeometry is {} g?(long)g.RasterWidth*g.RasterHeight:0)>67_108_864)
+            throw new NotSupportedException("HDR resized raster capacity exceeded.");
+        var fitted=settings.FitWithin(width,height);
+        var position=settings.FitWithin(960,540);
+        return new GpuCompositePlan(layers,Graph,PreparedByFfmpeg,NativeHdrProfile,true,
+            new Vector2(position.Width,position.Width*(float)fitted.Height/fitted.Width)) { _liveLayerCount=_liveLayerCount };
+    }
+
     public static GpuCompositePlan Build(RenderSequence sequence,
         IReadOnlyList<MediaAsset> media, bool preparedByFfmpeg = false,
         GpuCompositePlan? previous = null, bool nativeHdr = false, bool exactFramePlayback = false,
         bool deliveryCanvas = false, int deliveryWidth = 0, int deliveryHeight = 0)
     {
         using var timing = RendererProfiler.Measure("GPU native advanced graph planning");
+        if(nativeHdr && deliveryCanvas) sequence=NativeHdrNestedPlan.Flatten(sequence);
         if (sequence.Clips.Any(c => c.PreviewIntermediate is not null))
             throw new NotSupportedException("Alpha-preserving FFV1 clip intermediates use software video preview.");
         if (sequence.VideoPrerollFrames != 0)
             throw new NotSupportedException("Pre-rolled video windows require the software timeline clock.");
         var working = sequence.ColourSettings?.WorkingSpace ?? VideoColourSpace.Rec709;
-        if (nativeHdr && (working == VideoColourSpace.Rec709 || preparedByFfmpeg))
+        if (nativeHdr && (working is not (VideoColourSpace.Rec2020Pq or VideoColourSpace.Rec2020Hlg) || preparedByFfmpeg))
             throw new NotSupportedException("Native HDR requires an original PQ or HLG sequence.");
         if (!nativeHdr && working != VideoColourSpace.Rec709)
             throw new NotSupportedException(
@@ -224,18 +328,21 @@ internal sealed class GpuCompositePlan
                     "This timeline contains video effects not safely executable " +
                     "by the Phase 5 HLSL backend. Use explicit FFmpeg preparation.");
 
-            if (nativeHdr && (adjustment || clip.IsStillImage ||
-                clip.ColourInfo is not { BitDepth: 10, FullRange: false, Rgb: false, Override: SourceColourOverride.Auto } info ||
-                info.Profile != working || clip.BlendMode != ClipBlendMode.Normal ||
-                fx.Grade is { Enabled: true, IsNeutral: false } ||
-                fx.EffectPreset != ClipEffectPreset.None ||
-                fx.EffectStack?.Any(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) == true ||
-                fx.Masks?.Any(m => m.Enabled) == true ||
+            if (nativeHdr && (
+                (!adjustment && (clip.IsStillImage ? !deliveryCanvas || !SupportsHdrStill(clip) :
+                    !SupportsHdrSource(clip.ColourInfo) || (!deliveryCanvas && clip.ColourInfo!.Profile!=working))) ||
+                (adjustment && !deliveryCanvas) || clip.BlendMode != ClipBlendMode.Normal ||
+                (fx.Grade is { Enabled:true, IsNeutral:false } hdrGrade &&
+                    (!deliveryCanvas || !HdrGrade(hdrGrade))) ||
+                (!deliveryCanvas && fx.EffectPreset!=ClipEffectPreset.None) ||
+                fx.EffectStack?.Any(e=>e.Enabled && !StackEffectRules.IsAudio(e.Kind) &&
+                    (!deliveryCanvas || !HdrEffect(e) ||
+                     (e.Kind==StackEffectKind.ColourLook && (e.Grade is null || !HdrGrade(e.Grade)))))==true ||
+                fx.Masks?.Any(m=>m.Enabled && (!deliveryCanvas || m.Application==MaskApplication.CornerPin))==true ||
                 clip.SoftwareEffectStack is not null || Math.Abs(clip.SoftwareEffectTimeOffset)>1e-8 ||
-                clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve) ||
-                (clip.VideoTransition == VideoTransitionKind.None &&
-                    (clip.VideoFadeIn != 0 || clip.VideoFadeOut != 0))))
-                throw new NotSupportedException("Native HDR currently supports matching original 10-bit tagged video, normal blend, transforms, opacity and dissolves only.");
+                (!deliveryCanvas && clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve)) ||
+                (clip.VideoTransition==VideoTransitionKind.None && (clip.VideoFadeIn!=0 || clip.VideoFadeOut!=0))))
+                throw new NotSupportedException("Native HDR effect, source or blend mode requires colour-managed preparation.");
             if ((!nativeHdr && clip.ColourInfo is { Profile: not VideoColourSpace.Rec709 }) ||
                 ((!deliveryCanvas || !clip.IsStillImage) &&
                     (clip.ColourInfo?.FullRange == true || clip.ColourInfo?.Rgb == true)))
@@ -290,6 +397,16 @@ internal sealed class GpuCompositePlan
             var grade = fx.Grade is { Enabled: true } g ? g : new ColorGrade();
             var sourceAsset = adjustment ? null : media.FirstOrDefault(m => string.Equals(m.FilePath,
                 clip.SourcePath, StringComparison.OrdinalIgnoreCase));
+            if (nativeHdr && !adjustment && !clip.IsStillImage &&
+                (sourceAsset is not { HasVideo:true, IsMissing:false } ||
+                 !SupportsHdrSource(sourceAsset.ColourInfo) ||
+                 sourceAsset.ColourInfo!.Profile!=clip.ColourInfo!.Profile ||
+                 sourceAsset.ColourInfo.BitDepth!=clip.ColourInfo.BitDepth))
+                throw new NotSupportedException("Native HDR requires matching original source colour metadata.");
+            if(nativeHdr && clip.IsStillImage && (sourceAsset is null ||
+                sourceAsset.ColourInfo is { Profile:not VideoColourSpace.Rec709 } ||
+                sourceAsset.ColourInfo is { BitDepth:>8 }))
+                throw new NotSupportedException("Native HDR PNG requires SDR original metadata.");
             GpuDeliveryGeometry? geometry = null;
             if (deliveryCanvas && !adjustment)
             {
@@ -352,11 +469,11 @@ internal sealed class GpuCompositePlan
             // Dedicated SDR source rasters run the existing ordered stack
             // before transform, even for a single grade/preset. Masks are
             // subsequently baked on the source raster, not the canvas.
-            if (geometry is not null && !nativeHdr &&
+            if ((geometry is not null || nativeHdr && adjustment) &&
                 (stack.Length != 0 || fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral))
                 orderedEffects = true;
             bool expanded = orderedEffects || expandedKind;
-            if (expanded && (clip.ColourInfo?.BitDepth > 8 || clip.SoftwareEffectStack is not null ||
+            if (expanded && ((!nativeHdr && clip.ColourInfo?.BitDepth > 8) || clip.SoftwareEffectStack is not null ||
                 Math.Abs(clip.SoftwareEffectTimeOffset) > 1e-8))
                 throw new NotSupportedException("Expanded native effects need an original SDR stack.");
             if (temporalCount != 0 && (!grade.IsNeutral || fx.EffectPreset != ClipEffectPreset.None))
@@ -449,9 +566,11 @@ internal sealed class GpuCompositePlan
             list.Add(new GpuCompositeLayer(clip, track?.Opacity ?? 1,
                 masks, grade,
                 fx.EffectPreset == ClipEffectPreset.Grayscale, adjustment,
-                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects,clockEffects,geometry));
+                masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects,clockEffects,geometry,
+                sourceAsset?.Width??0,sourceAsset?.Height??0));
         }
 
+        if(nativeHdr && deliveryCanvas) ValidateHdrScratchBudget(list,deliveryWidth,deliveryHeight,working);
         if (list.Sum(l => l.DeliveryGeometry is { } g ? (long)g.RasterWidth * g.RasterHeight : 0L) > 67_108_864)
             throw new NotSupportedException("Native delivery source raster budget exceeded.");
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
@@ -460,6 +579,43 @@ internal sealed class GpuCompositePlan
         return new GpuCompositePlan(list, graph, preparedByFfmpeg, nativeHdr ? working : VideoColourSpace.Rec709, exactFramePlayback,
             deliveryCanvas ? new Vector2(positionSpace.Width,
                 positionSpace.Width * (float)outputCanvas.Height / outputCanvas.Width) : new Vector2(960, 540));
+    }
+
+    // Mirrors the native size-keyed scratch slots. Reserve the maximum
+    // combination per size across the session, not just one effect pass.
+    // Offline callers must fall back at the requested raster, not downscale.
+    internal static void ValidateHdrScratchBudget(IReadOnlyList<GpuCompositeLayer> layers,int width,int height,VideoColourSpace working)
+    {
+        var bySize=new Dictionary<(int Width,int Height),(int Effects,bool Mask,bool Normalize)>();
+        foreach(var layer in layers)
+        {
+            if(!layer.OrderedEffects && layer.Masks.Count==0)continue;
+            var g=layer.DeliveryGeometry;
+            var size=(g?.RasterWidth??width,g?.RasterHeight??height);
+            int effects=0;
+            if(layer.OrderedEffects)
+            {
+                effects=2;
+                if(layer.Clip.Effects.EffectPreset==ClipEffectPreset.Blur)effects=3;
+                foreach(var effect in layer.Clip.Effects.EffectStack??Array.Empty<StackEffect>())
+                    if(effect.Enabled)
+                    {
+                        if(UsesEndpointAnimation(effect))effects=4;
+                        else if(effect.Kind is StackEffectKind.Blur or StackEffectKind.Pixelation)
+                            effects=Math.Max(effects,3);
+                    }
+            }
+            var old=bySize.GetValueOrDefault(size);
+            bySize[size]=(Math.Max(old.Effects,effects),old.Mask||layer.Masks.Count!=0,
+                old.Normalize||(!layer.IsAdjustment && (layer.Clip.IsStillImage || layer.Clip.ColourInfo?.Profile!=working)));
+        }
+        foreach(var pair in bySize)
+        {
+            var (effects,mask,normalize)=pair.Value;
+            long bytes=(long)pair.Key.Width*pair.Key.Height*8*(effects+(mask?1:0)+(normalize?1:0));
+            if(bytes>128L*1024*1024)
+                throw new NotSupportedException("HDR effect scratch exceeds 128 MiB at the requested raster; use colour-managed rendering.");
+        }
     }
 
     private static bool ExpandedSpatial(StackEffectKind kind) =>
@@ -486,6 +642,9 @@ internal sealed class GpuCompositePlan
             StackEffectKind.Contrast or StackEffectKind.Saturation or StackEffectKind.Gamma or
             StackEffectKind.Vibrance or StackEffectKind.Blur or StackEffectKind.Sharpen or
             StackEffectKind.Vignette or StackEffectKind.LensFlare;
+
+    private static bool HdrGrade(ColorGrade grade) => SimpleGrade(grade) &&
+        Math.Abs(grade.Temperature)<1e-6 && Math.Abs(grade.Tint)<1e-6 && Math.Abs(grade.Vibrance)<1e-6;
 
     private static bool SimpleGrade(ColorGrade grade) =>
         !grade.Enabled || (
@@ -518,6 +677,9 @@ internal sealed class GpuCompositePlan
             exportIndex = SequenceTimecode.FrameAt(timelineTime,frameRate);
             exportRate = frameRate;
         }
+        bool cachedActive=_liveLayerCount>=0 && exportIndex is { } ci && exportRate is { } cr &&
+            Layers.Skip(_liveLayerCount).Any(l=>ci>=SequenceTimecode.FrameAt(l.Clip.Start,cr) &&
+                ci<SequenceTimecode.FrameAt(l.Clip.Start+l.Clip.Duration,cr));
         var times = new double[Layers.Count];
         var output = new GpuLayerConstants[Layers.Count];
         for (var i = 0; i < Layers.Count; i++)
@@ -541,6 +703,7 @@ internal sealed class GpuCompositePlan
                             (long)Math.Round(clip.SourceIn * rate.Value) + localFrame, rate);
                 }
             }
+            if(cachedActive && i<_liveLayerCount)active=false;
             times[i] = active
                 ? l.IsAdjustment || clip.IsStillImage ? 0 : sourceTime
                 : -1;
@@ -583,8 +746,11 @@ internal sealed class GpuCompositePlan
                     "Unsupported transition reached GPU HLSL backend.")
             };
             var easing = clip.VideoTransitionEasing;
-            incoming = ClipKeyframeMath.Ease(incoming, easing);
-            outgoing = ClipKeyframeMath.Ease(outgoing, easing);
+            if(!l.IsAdjustment || NativeHdrProfile==VideoColourSpace.Rec709)
+            {
+                incoming = ClipKeyframeMath.Ease(incoming, easing);
+                outgoing = ClipKeyframeMath.Ease(outgoing, easing);
+            }
             var strength = l.IsAdjustment ? Key(
                 ClipKeyframeProperty.AdjustmentStrength) : 1;
             var opacity = fx.Opacity * l.TrackOpacity * strength;

@@ -39,6 +39,68 @@ internal static class HdrScopeMath
             PassesTenBitParity(reference.Slice(y,uv),actual.Slice(y,uv)) &&
             PassesTenBitParity(reference[(y+uv)..],actual[(y+uv)..]);
     }
+    // Straight-alpha intermediates must independently preserve coverage.
+    // RGB/YUV under wholly transparent pixels has no compositing effect.
+    internal static bool PassesTenBitAlphaParity(ReadOnlySpan<byte> expected,ReadOnlySpan<byte> actual,int width,int height)
+    {
+        if(width<=0 || height<=0 || (long)width*height*8!=expected.Length || actual.Length!=expected.Length)return false;
+        int plane=checked(width*height*2);
+        var a=expected[(plane*3)..]; var b=actual[(plane*3)..];
+        for(int i=0;i<plane;i+=2)
+        {
+            int x=a[i]|a[i+1]<<8,y=b[i]|b[i+1]<<8;
+            if(x>1023 || y>1023 || Math.Abs(x-y)>4)return false;
+        }
+        for(int p=0;p<3;p++)
+        {
+            long total=0,over16=0,severe=0,count=0;
+            for(int i=0;i<plane;i+=2)
+            {
+                int alpha=a[i]|a[i+1]<<8, other=b[i]|b[i+1]<<8;
+                if(alpha==0 && other==0)continue;
+                int j=p*plane+i;
+                int x=expected[j]|expected[j+1]<<8,y=actual[j]|actual[j+1]<<8;
+                if(x>1023 || y>1023)return false;
+                int delta=Math.Abs(x-y);
+                total+=delta; count++;
+                if(delta>16)over16++;
+                if(delta>32)severe++;
+            }
+            if(total>4*count || over16*20>count || severe*100>count)return false;
+        }
+        return true;
+    }
+
+    // BT.2100 reference HLG inverse OETF and zero-black OOTF.
+    // Neutral patches are a useful independent fixture for the display shader.
+    internal static double HlgNeutralToNits(double signal, double nominalPeak)
+    {
+        if (!double.IsFinite(signal) || !double.IsFinite(nominalPeak) ||
+            nominalPeak is < 400 or > 10000)
+            throw new ArgumentOutOfRangeException();
+        signal=Math.Clamp(signal,0,1);
+        const double a=.17883277,b=.28466892,c=.55991073;
+        var scene=signal<=.5 ? signal*signal/3 : (Math.Exp((signal-c)/a)+b)/12;
+        var gamma=1.2+.42*Math.Log10(nominalPeak/1000);
+        return Math.Clamp(nominalPeak*Math.Pow(scene,gamma),0,10000);
+    }
+
+    // Independent neutral-patch contract for zscale's display-referred
+    // conversion, not the adjustable HLG monitor OOTF.
+    internal static double SdrNeutralToHdr(double signal,int sdrWhite,bool hlg)
+    {
+        if(!double.IsFinite(signal) || sdrWhite is <80 or >300)
+            throw new ArgumentOutOfRangeException();
+        return ReferenceSignalFromNits(sdrWhite*Math.Pow(Math.Clamp(signal,0,1),2.4),hlg);
+    }
+
+    internal static double ReferenceSignalFromNits(double nits,bool hlg)
+    {
+        if(!hlg)return NitsToPq(nits);
+        double scene=Math.Pow(Math.Max(0,nits)/1000,1/1.2);
+        return scene<=1d/12?Math.Sqrt(3*scene):.17883277*Math.Log(12*scene-.28466892)+.55991073;
+    }
+
     internal static double PqToNits(double pq)
     {
         if (!double.IsFinite(pq)) throw new ArgumentOutOfRangeException(nameof(pq));

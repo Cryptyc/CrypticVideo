@@ -92,6 +92,11 @@ internal static class GpuAdvancedContractTests
                 "ST2084 luminance round trip");
         Require(Math.Abs(HdrScopeMath.NitsToPq(100)-.5080784)<.000001 &&
             Math.Abs(HdrScopeMath.NitsToPq(1000)-.7518271)<.000001,"ST2084 known reference values");
+        Require(HdrScopeMath.HlgNeutralToNits(0,1000)==0 &&
+            Math.Abs(HdrScopeMath.HlgNeutralToNits(.5,1000)-50.697)<.01 &&
+            Math.Abs(HdrScopeMath.HlgNeutralToNits(.75,1000)-203.15)<.5 &&
+            Math.Abs(HdrScopeMath.HlgNeutralToNits(1,1000)-1000)<.01,
+            "BT.2100 HLG reference neutral patches");
         Require(HdrScopeMath.PassesTenBitParity(new byte[]{0,2,255,3},new byte[]{1,2,255,3}),
             "10-bit delivery comparison");
         Require(!HdrScopeMath.PassesTenBitParity(new byte[]{0,2},new byte[]{0,3}),
@@ -439,6 +444,186 @@ internal static class GpuAdvancedContractTests
                 var native=GpuCompositePlan.Build(sequence,new[]{asset},nativeHdr:true);
                 Require(native.NativeHdrProfile==profile && native.Layers.Count==1,
                     "explicit matching HDR plan admitted");
+                var monitor = GpuCompositePlan.BuildHdrMonitor(sequence, new[]{asset}, 1920, 1080);
+                var delivery = GpuCompositePlan.Build(sequence, new[]{asset}, nativeHdr:true,
+                    deliveryCanvas:true, deliveryWidth:1920, deliveryHeight:1080);
+                Require(monitor.NativeHdrProfile==profile && monitor.ExactFramePlayback &&
+                    monitor.Layers[0].DeliveryGeometry is not null &&
+                    Equals(monitor.Layers[0].DeliveryGeometry, delivery.Layers[0].DeliveryGeometry),
+                    "HDR monitor uses the delivery source raster");
+                var monitorFrame = monitor.Evaluate(0);
+                var deliveryFrame = delivery.EvaluateExport(0, sequence.FrameRate);
+                Require(monitorFrame.Times.SequenceEqual(deliveryFrame.Times) &&
+                    monitorFrame.Layers[0].Operation.Y == deliveryFrame.Layers[0].Operation.Y &&
+                    monitorFrame.Layers[0].Operation.Y == -2,
+                    "HDR monitor evaluates the same frame and raster operation as delivery");
+                var hdrGraded=clip with {Effects=new ClipEffects(
+                    Grade:new ColorGrade(Enabled:true,Exposure:.25,Saturation:.8),
+                    EffectStack:new[]{StackEffectRules.Create(StackEffectKind.Grayscale)})};
+                var gradedSequence=Sequence(hdrGraded) with {ColourSettings=sequence.ColourSettings};
+                Require(NativeGpuPrerender.CanCacheHdr(gradedSequence) &&
+                    NativeGpuPrerender.HdrCandidate(gradedSequence) is null,
+                    "Complex HDR graph is software-cache eligible independently of native admission");
+                Require(NativeGpuExportService.HasExactVideoEdits(sequence) &&
+                    !NativeGpuExportService.HasExactVideoEdits(sequence with
+                    {Clips=new[]{clip with {SourceIn=.5/sequence.FramesPerSecond}}}),
+                    "Fractional HDR native source in-point must be rejected");
+                Require(NativeGpuExportService.HasExactVideoCadence(asset,sequence.FrameRate) &&
+                    !NativeGpuExportService.HasExactVideoCadence(new MediaAsset
+                    {HasVideo=true,FramesPerSecond=asset.FramesPerSecond,
+                        NominalFramesPerSecond=asset.NominalFramesPerSecond,VariableFrameCadence=null},sequence.FrameRate),
+                    "Unknown source cadence cannot authorise exact HDR native delivery");
+                var gradedPlan=GpuCompositePlan.Build(gradedSequence,new[]{asset},nativeHdr:true,deliveryCanvas:true,
+                    deliveryWidth:1920,deliveryHeight:1080);
+                bool gradeRefused=false;
+                try {GpuCompositePlan.BuildHdrMonitor(gradedSequence,new[]{asset},1920,1080);}
+                catch(NotSupportedException){gradeRefused=true;}
+                Require(gradeRefused,"Live HDR rejects unqualified grading");
+                Require(gradedPlan.Layers[0].OrderedEffects,"HDR delivery retains ordered grade and effect stages");
+                var hdrAdjustment=adjustment with {Effects=new ClipEffects(
+                    Grade:new ColorGrade(Enabled:true,Saturation:.75)),
+                    Keyframes=Array.Empty<ClipKeyframe>(),VideoTransition=VideoTransitionKind.None,
+                    VideoFadeIn=0,VideoFadeOut=0,TrackIndex=0};
+                var adjustedSequence=Sequence(clip with {TrackIndex=2},hdrAdjustment) with
+                    {ColourSettings=sequence.ColourSettings};
+                var adjustedPlan=GpuCompositePlan.Build(adjustedSequence,new[]{asset},nativeHdr:true,deliveryCanvas:true,
+                    deliveryWidth:1920,deliveryHeight:1080);
+                Require(adjustedPlan.Layers.Any(l=>l.IsAdjustment && l.OrderedEffects) &&
+                    adjustedPlan.SourcePaths.Any(p=>p==""),"HDR adjustment is source-free and ordered");
+                var wrapper=clip with {SourcePath="",NestedSequence=sequence,Effects=new ClipEffects(),
+                    Keyframes=Array.Empty<ClipKeyframe>(),SourceIn=0,Start=0,Duration=sequence.DurationSeconds};
+                var wrapped=Sequence(wrapper) with {ColourSettings=sequence.ColourSettings};
+                Require(ReferenceEquals(NativeHdrNestedPlan.Flatten(wrapped),sequence),
+                    "Neutral nested wrapper preserves the original video snapshot");
+                bool nestedRejected=false;
+                try { NativeHdrNestedPlan.Flatten(Sequence(wrapper,clip) with {ColourSettings=sequence.ColourSettings}); }
+                catch(NotSupportedException) { nestedRejected=true; }
+                Require(nestedRejected,"Nested sibling compositing cannot be flattened");
+                Require(NativeHdrQualityPolicy.Select(sequence,PreviewResolutionMode.Performance)==(960,540),
+                    "HDR performance mode uses the bounded preview raster");
+                var alphaGraph=ClipIntermediateRender.Graph(new ClipIntermediateRender.Window(sequence,0,
+                    (int)Math.Round(sequence.DurationSeconds*sequence.FramesPerSecond),0),1920);
+                Require(alphaGraph.Contains("mergeplanes",StringComparison.Ordinal) &&
+                    alphaGraph.Contains("yuva444p10le",StringComparison.Ordinal),
+                    "Independent HDR alpha graph preserves working transfer and coverage");
+                byte[] alphaExpected={0,2,0,2,0,2,0,2};
+                byte[] alphaActual={0,2,0,2,0,2,0,2};
+                Require(HdrScopeMath.PassesTenBitAlphaParity(alphaExpected,alphaActual,1,1),
+                    "Identical HDR colour and alpha pass parity");
+                alphaActual[6]=8;
+                Require(!HdrScopeMath.PassesTenBitAlphaParity(alphaExpected,alphaActual,1,1),
+                    "HDR alpha mismatch must fail parity");
+                // One fixed decoder table: live stages disappear completely
+                // in the cached interval, including source-free adjustments.
+                var cachedClip=clip with {Start=1,Duration=1,SourceIn=0};
+                var cachedPlan=GpuCompositePlan.BuildHdrMonitor(sequence with {Clips=new[]{cachedClip}},
+                    new[]{asset},1920,1080);
+                var persistent=GpuCompositePlan.CombineHdrCache(monitor,new[]{cachedPlan});
+                Require(persistent.Evaluate(.5).Times[0]>=0 && persistent.Evaluate(.5).Times[1]<0 &&
+                    persistent.Evaluate(1).Times[0]<0 && persistent.Evaluate(1).Times[1]>=0 &&
+                    persistent.Evaluate(2).Times[0]>=0 && persistent.Evaluate(2).Times[1]<0,
+                    "Persistent HDR cached/live frame selection uses exact half-open intervals");
+                var cachedOnly=GpuCompositePlan.CombineHdrCache(null,new[]{cachedPlan});
+                var schedule=NativeHdrCachePlayback.BuildSchedule(120,new[]{(30,60),(90,120)},cachedOnly,false);
+                Require(schedule.Length==4 && schedule[0].First==0 && schedule[0].End==30 &&
+                    schedule[0].Plan is null && ReferenceEquals(schedule[1].Plan,cachedOnly) &&
+                    schedule[1].First==30 && schedule[1].End==60 &&
+                    schedule[2].First==60 && schedule[2].End==90 && schedule[2].Plan is null &&
+                    schedule[3].First==90 && schedule[3].End==120 &&
+                    ReferenceEquals(schedule[3].Plan,cachedOnly),
+                    "Partial complex HDR cache spans cover only exact intervals; software owns every gap");
+                var liveSchedule=NativeHdrCachePlayback.BuildSchedule(120,new[]{(30,60)},persistent,true);
+                Require(liveSchedule.All(s=>ReferenceEquals(s.Plan,persistent)) &&
+                    !liveSchedule[0].Cached && liveSchedule[1].Cached && !liveSchedule[2].Cached,
+                    "Eligible live HDR and cached spans share one persistent renderer");
+                var budget=NativeGpuPrerender.HdrTileBudget(2L*1024*1024*1024,3840,2160,180);
+                Require(budget.Scratch==3840L*2160*3*NativeGpuExportService.MaximumParitySamples &&
+                    budget.Payload*2+budget.Scratch<=2L*1024*1024*1024,
+                    "HDR tile staging allowance includes both encoded payloads and parity spool");
+                bool diskRefused=false;
+                try {NativeGpuPrerender.HdrTileBudget(budget.Scratch,3840,2160,180);}
+                catch(IOException){diskRefused=true;}
+                Require(diskRefused,"HDR tile cannot start without parity and payload allowance");
+                Require(NativeGpuExportService.ParityScratchBytes(960,540,3,true)==0,
+                    "Small parity proofs retain their memory-only path");
+                var resized=persistent.ResizeHdrMonitor(960,540);
+                Require(resized.Evaluate(1).Times.SequenceEqual(persistent.Evaluate(1).Times) &&
+                    resized.Layers.All(l=>l.DeliveryGeometry?.RasterWidth==960),
+                    "HDR startup downshift preserves source selection and raster identity");
+                var maskedGrade=gradedPlan.Layers[0] with {Masks=adjustment.Effects.Masks!,
+                    DeliveryGeometry=GpuDeliveryGeometry.Create(sequence.Settings,3840,2160,1920,1080,CanvasFit.Fit)};
+                bool budgetRefused=false;
+                try {GpuCompositePlan.ValidateHdrScratchBudget(new[]{maskedGrade},3840,2160,profile);}
+                catch(NotSupportedException){budgetRefused=true;}
+                Require(budgetRefused,"UHD FP16 grade and mask scratch must be preflighted");
+                // FFmpeg 7.1.5 neutral fixture (limited-range Y codes), not
+                // a substitute for Windows shader/device parity.
+                foreach(var patch in new (double Signal,int Pq,int Hlg)[]{(.25,305,259),(.5,428,454),(.75,511,618),(1d,573,721)})
+                {
+                    Require(Math.Abs(64+876*HdrScopeMath.SdrNeutralToHdr(patch.Signal,203,false)-patch.Pq)<=1 &&
+                        Math.Abs(64+876*HdrScopeMath.SdrNeutralToHdr(patch.Signal,203,true)-patch.Hlg)<=1,
+                        "SDR display-gamma conversion matches neutral zscale fixture");
+                }
+                // Saturated Rec.709 primaries after linear Rec.2020 conversion,
+                // measured against the 203-nit zscale reference.
+                foreach(var primary in new (double R,double G,double B,int Y,int U,int V)[]
+                    {(.627404,.069097,.016391,401,405,687),
+                     (.329283,.919540,.088013,646,350,446),
+                     (.043313,.011362,.895595,239,765,537)})
+                {
+                    double r=HdrScopeMath.ReferenceSignalFromNits(primary.R*203,true);
+                    double g=HdrScopeMath.ReferenceSignalFromNits(primary.G*203,true);
+                    double b=HdrScopeMath.ReferenceSignalFromNits(primary.B*203,true);
+                    double y=.2627*r+.678*g+.0593*b;
+                    Require(Math.Abs(64+876*y-primary.Y)<=1 &&
+                        Math.Abs(512+896*(b-y)/(2*(1-.0593))-primary.U)<=1 &&
+                        Math.Abs(512+896*(r-y)/(2*(1-.2627))-primary.V)<=1,
+                        "HLG saturated primaries require the component-wise reference transfer");
+                }
+                bool mismatchRejected=false;
+                try { GpuCompositePlan.BuildHdrMonitor(sequence, new[]{new MediaAsset {
+                    FilePath=hdrPath, HasVideo=true, Width=1920, Height=1080,
+                    ColourInfo=new MediaColourInfo(), DurationSeconds=4,
+                    FramesPerSecond=sequence.FrameRate.Value,
+                    NominalFramesPerSecond=sequence.FrameRate.Value, VariableFrameCadence=false
+                }}, 1920,1080); }
+                catch(NotSupportedException){mismatchRejected=true;}
+                Require(mismatchRejected,"HDR monitor rejects mismatched source metadata");
+                // Source metadata is explicit, per layer, and independent of the output transfer.
+                var sdr = new MediaColourInfo(Detected:SourceColourOverride.Rec709,BitDepth:8);
+                var other = new MediaColourInfo(Detected:profile==VideoColourSpace.Rec2020Pq?
+                    SourceColourOverride.Rec2020Hlg:SourceColourOverride.Rec2020Pq,BitDepth:10);
+                foreach (var sourceInfo in new[]{sdr,other})
+                {
+                    var mixedClip=clip with { ColourInfo=sourceInfo };
+                    var mixedSequence=Sequence(mixedClip) with { ColourSettings=sequence.ColourSettings };
+                    var mixedAsset=new MediaAsset { FilePath=hdrPath,HasVideo=true,Width=1920,Height=1080,
+                        ColourInfo=sourceInfo,DurationSeconds=4,FramesPerSecond=sequence.FramesPerSecond,
+                        NominalFramesPerSecond=sequence.FramesPerSecond,VariableFrameCadence=false };
+                    bool mixedRefused=false;
+                    try {GpuCompositePlan.BuildHdrMonitor(mixedSequence,new[]{mixedAsset},1920,1080);}
+                    catch(NotSupportedException){mixedRefused=true;}
+                    Require(mixedRefused,"Unqualified mixed transfer must not reach live HDR presentation");
+                    var mixed=GpuCompositePlan.Build(mixedSequence,new[]{mixedAsset},nativeHdr:true,deliveryCanvas:true,
+                        deliveryWidth:1920,deliveryHeight:1080);
+                    Require(mixed.NativeHdrProfile==profile &&
+                        mixed.HdrSourceProfiles().SequenceEqual(new[]{(int)sourceInfo.Profile}),
+                        "explicit source transfer survives parity-gated HDR delivery planning");
+                    var header=NativeExportWorker.Header(mixed.SourcePaths,1920,1080,"fixture.mp4",
+                        true,sequence.FrameRate.Numerator,sequence.FrameRate.Denominator,20000,120,
+                        (int)profile,geometry:mixed.Layers.Select(l=>l.DeliveryGeometry).ToArray(),
+                        hdrSourceProfiles:mixed.HdrSourceProfiles(),hdrPeakNits:1000,sdrWhiteNits:203);
+                    Require(BitConverter.ToInt32(header,header.Length-12)==1000 &&
+                        BitConverter.ToInt32(header,header.Length-8)==203 &&
+                        BitConverter.ToInt32(header,header.Length-4)==(int)sourceInfo.Profile,
+                        "HDR worker header preserves luminance and source transfer");
+                }
+                Require(NativeGpuPrerender.HdrCandidate(sequence) is { } candidate &&
+                    candidate.Clips.All(c=>!c.HasAudio),"static HDR intermediate retains video-only input");
+                Require(NativeGpuPrerender.HdrCandidate(sequence with
+                {
+                    Clips=new[]{clip with {StableVideoClock=true}}
+                }) is null,"HDR intermediate rejects unsupported source timing");
                 var wrongClock = sequence with
                 {
                     Clips = new[] { clip with { StableVideoClock = true } }

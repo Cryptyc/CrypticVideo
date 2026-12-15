@@ -6,7 +6,7 @@ namespace CrypticVideo.Services;
 /// retain the original source. Slicing advances MaskLocalStart by exactly
 /// the same timeline offset, including still-image clips.</summary>
 internal sealed record ClipIntermediateReference(string Path, double LeadingSeconds,
-    double OriginalMaskStart, string Generation)
+    double OriginalMaskStart, string Generation, VideoColourSpace Profile=VideoColourSpace.Rec709)
 {
     internal static RenderClip ForVideo(RenderClip clip)
     {
@@ -25,8 +25,10 @@ internal sealed record ClipIntermediateReference(string Path, double LeadingSeco
             MaskSourceAspect = 16d / 9d, Fit = CanvasFit.Stretch,
             BlendMode = ClipBlendMode.Normal,
             Remap = null, StableVideoClock = false,
-            ColourInfo = new MediaColourInfo(Detected: SourceColourOverride.Rec709,
-                FullRange: true, Rgb: true),
+            ColourInfo = baked.Profile==VideoColourSpace.Rec709
+                ? new MediaColourInfo(Detected:SourceColourOverride.Rec709,FullRange:true,Rgb:true)
+                : new MediaColourInfo(Detected:baked.Profile==VideoColourSpace.Rec2020Pq?
+                    SourceColourOverride.Rec2020Pq:SourceColourOverride.Rec2020Hlg,BitDepth:10),
             SourceCorrection = null, SourceEffects = null,
             SoftwareEffectStack = null, SoftwareEffectTimeOffset = 0,
             PreviewIntermediate = null
@@ -123,7 +125,8 @@ internal sealed class ClipIntermediatePreview : IDisposable
         _baked = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
         Reference = new(path,
             SequenceTimecode.SecondsAt(window.LeadingFrames, window.Sequence.FrameRate),
-            original.MaskLocalStart, Guid.NewGuid().ToString("N"));
+            original.MaskLocalStart, Guid.NewGuid().ToString("N"),
+            _colour?.WorkingSpace ?? VideoColourSpace.Rec709);
     }
 
     public void Dispose()

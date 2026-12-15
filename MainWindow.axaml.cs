@@ -227,9 +227,21 @@ public partial class MainWindow : Window
                 DisplayFrame(frame);
             }).GetTask();
         };
-        _compositePlayer.GpuFrameDue += (generation, time) =>
+        _compositePlayer.GpuFrameDeadlineDue += (generation, time, deadline) =>
+            Dispatcher.UIThread.InvokeAsync<Task<bool>>(() =>
+                PresentGpuFirstFrameAsync(generation, time, deadline)).GetTask().Unwrap();
+        _compositePlayer.RollingSoftwareFrameSkipped += (generation,time) =>
             Dispatcher.UIThread.InvokeAsync(() =>
-                PresentGpuFirstFrame(generation, time)).GetTask();
+            {
+                if(_closing || !_playingRequested || generation!=_activePlaybackGeneration ||
+                    generation!=_compositePlayer.Generation || _activePlaybackRevision!=_revision ||
+                    _embeddedHdr is not {} hdr || hdr.Covers(time))return;
+                hdr.HideForSoftware(time);
+                _project.PlayheadSeconds=time;
+                ObserveVoiceoverPlaybackFrame(time);
+                Timeline.ShowPlayhead();
+                UpdateTimecode();
+            }).GetTask();
         _compositePlayer.SegmentFinished += (generation, end) =>
             Dispatcher.UIThread.Post(() => OnSegmentFinished(generation, end));
         _compositePlayer.PlaybackFailed += (generation, message) =>
@@ -1031,12 +1043,28 @@ public partial class MainWindow : Window
             // owned floating windows, so the detached timeline's Closed
             // handler cannot reattach controls during owner teardown.
             _closing = true;
-            if (_nativeHdrMonitor is { } hdr)
+            _embeddedHdrPreparation?.Cancel();
+            if (_nativeHdrMonitor is not null || _embeddedHdr is not null || !_embeddedHdrRetirement.IsCompleted ||
+                !_embeddedHdrPreparationTask.IsCompleted)
             {
                 e.Cancel=true;
                 if (_waitingForHdrShutdown) return;
                 _waitingForHdrShutdown=true;
-                try { await hdr.ShutdownAsync(); }
+                try
+                {
+                    // Do not destroy an HWND while native code still owns it.
+                    // If a quarantined driver never returns, an explicitly
+                    // confirmed application exit must terminate the process
+                    // rather than destroy individual controls underneath it.
+                    var embedded=ShutdownEmbeddedHdrAsync();
+                    var detached=_nativeHdrMonitor?.ShutdownAsync()??Task.CompletedTask;
+                    try {await Task.WhenAll(embedded,detached).WaitAsync(TimeSpan.FromSeconds(15));}
+                    catch(TimeoutException ex)
+                    {
+                        DiagnosticsLog.LogIgnored("HDR shutdown exceeded bounded retirement; terminating editor",ex);
+                        Environment.Exit(0);
+                    }
+                }
                 finally { _waitingForHdrShutdown=false; }
                 _allowClose=true;
                 Close();
@@ -1603,6 +1631,7 @@ public partial class MainWindow : Window
             Margin = new Thickness(18)
         };
         var previewSurface = new Grid { Background = Brush.Parse("#080A0E") };
+        _hdrViewerSurface=previewSurface;
         previewSurface.Children.Add(_viewerImage);
         previewSurface.Children.Add(_previewPlaceholder);
         // Phase 1: opt-in native D3D11 texture surface, inserted above the
@@ -1701,6 +1730,21 @@ public partial class MainWindow : Window
     private TimelineClip? SelectedClip() => Timeline.SelectedClipId is { } id
         ? TimelineClipIndex.For(_project).ById(id) : null;
 
+    // Every editor transport stop/replacement invalidates native HDR
+    // before the player retires its generation. The native callback also
+    // checks the player's authoritative generation independently.
+    private void InvalidateHdrTransportRequests()
+    {
+        _embeddedHdr?.InvalidateTransport();
+        _nativeHdrMonitor?.InvalidateTransport();
+    }
+
+    private void StopCompositeTransport()
+    {
+        InvalidateHdrTransportRequests();
+        _compositePlayer.Stop();
+    }
+
     private void StopOutdatedPlayback()
     {
         if (!_playingRequested || _activePlaybackGeneration < 0) return;
@@ -1709,7 +1753,7 @@ public partial class MainWindow : Window
         // the old audio advance while rejecting stale video causes A/V jumps.
         _activePlaybackGeneration = -1;
         _activePlaybackRevision = -1;
-        _compositePlayer.Stop();
+        StopCompositeTransport();
         ResetAudioMeters();
         ResetAudioWorkspaceTelemetry();
     }
@@ -2190,6 +2234,8 @@ public partial class MainWindow : Window
         ClearHighFidelityStill();
         _playingRequested = false;
         _activeGpuFirstPlayback = false;
+        _embeddedHdr?.SupersedePausedFrame(_project.PlayheadSeconds);
+        _nativeHdrMonitor?.SupersedePausedFrame(_project.PlayheadSeconds);
         // Do not let an earlier coalesced effects refresh restart playback
         // after the user explicitly pauses, seeks, or switches projects.
         _effectRefreshCancellation?.Cancel();
@@ -2200,7 +2246,7 @@ public partial class MainWindow : Window
         _activePlaybackVideoSequence = null;
         _playbackVideoStale = false;
         _playbackEditStamp = 0;
-        _compositePlayer.Stop();
+        StopCompositeTransport();
         ResetAudioMeters();
         ResetAudioWorkspaceTelemetry();
         SetPlayButtons();
@@ -2365,7 +2411,7 @@ public partial class MainWindow : Window
         if (_playingRequested)
         {
             _activePlaybackGeneration = -1;
-            _compositePlayer.Stop();
+            StopCompositeTransport();
             PlayCurrentSegment();
         }
         else QueueStillPreview();
@@ -2437,7 +2483,7 @@ public partial class MainWindow : Window
                     _activePlaybackGeneration = -1;
                     _activePlaybackRevision = -1;
                     _activeGpuFirstPlayback = false;
-                    _compositePlayer.Stop();
+                    StopCompositeTransport();
                 }
                 await _gpuCompositeSurface.ApplyQualityNowAsync();
                 if (_closing || !_playingRequested ||
@@ -2468,9 +2514,10 @@ public partial class MainWindow : Window
             // Editing during playback can bump _revision before the old
             // decoder has emitted its last few buffered frames.
             var graphRevision = _revision;
-            _activeGpuFirstPlayback = HasEligibleGpuFirstPlan();
-            var hybrid = _activeGpuFirstPlayback && _nativeCachePlayback?.UsesSoftwareFallback == true
-                ? _nativeCachePlayback : null;
+            _activeGpuFirstPlayback = HasEligibleHdrFirstPlan() || HasEligibleGpuFirstPlan();
+            var hdrSchedule=HasEligibleHdrFirstPlan()?_embeddedHdr!.CacheSchedule:null;
+            INativePreviewSchedule? hybrid=hdrSchedule?.UsesSoftwareFallback==true?hdrSchedule:
+                _activeGpuFirstPlayback && _nativeCachePlayback?.UsesSoftwareFallback==true?_nativeCachePlayback:null;
             // Cancel an older graph-fingerprinting task *before* releasing
             // cache pressure or starting the new playback generation. The
             // future debounce does not own this earlier task's completion.
@@ -2501,6 +2548,7 @@ public partial class MainWindow : Window
             else
                 RequestRenderCacheSchedule();
 
+            InvalidateHdrTransportRequests();
             _activePlaybackGeneration = _compositePlayer.Play(sequence,
                 playbackStart, _decodeMode, gpuFirst: _activeGpuFirstPlayback && hybrid is null,
                 endAt: _professionalTrimPlaybackEnd, streamVst3: streamVst3,
@@ -2513,10 +2561,13 @@ public partial class MainWindow : Window
             _activePlaybackVideoSequence = captured;
             _activePlaybackAudioIdentity = null;
             _playbackVideoStale = false;
-            _previewBackendLabel = hybrid is not null
+            _previewBackendLabel = hybrid is NativeHdrCachePlayback
+                ? "Rolling HDR10 / colour-managed SDR fallback • audio master"
+                : hybrid is not null
                 ? "Rolling GPU/software • audio master • software only in fallback spans"
                 : _activeGpuFirstPlayback
-                ? "GPU-first • D3D11VA/HLSL • audio master • no CPU video pipe"
+                ? HasEligibleHdrFirstPlan() ? "Native HDR10 • audio master • no CPU video pipe" :
+                    "GPU-first • D3D11VA/HLSL • audio master • no CPU video pipe"
                 : "Buffering FFmpeg composite preview • continuous audio clock";
             if (_viewerDetail is not null)
                 _viewerDetail.Text = _previewBackendLabel;
@@ -2588,7 +2639,7 @@ public partial class MainWindow : Window
             // Reopen the active clip at the current playhead with the selected
             // decoder, without losing selection, effects, or edit state.
             _activePlaybackGeneration = -1;
-            _compositePlayer.Stop();
+            StopCompositeTransport();
             PlayCurrentSegment();
         }
         else
@@ -2604,7 +2655,8 @@ public partial class MainWindow : Window
         string? fallbackReason)
     {
         if (_closing || generation != _activePlaybackGeneration) return;
-        if (_activeGpuFirstPlayback && _nativeCachePlayback?.UsesSoftwareFallback == true)
+        if (_activeGpuFirstPlayback && (_nativeCachePlayback?.UsesSoftwareFallback == true ||
+            _embeddedHdr?.CacheSchedule?.UsesSoftwareFallback==true))
         {
             // Producer runs ahead of presentation. Its software backend
             // notification describes only a fallback span, not the viewer
@@ -2674,8 +2726,10 @@ public partial class MainWindow : Window
         var audioLabel = sample.AudioBackend is null ? "" :
             $" • {sample.AudioBackend} {sample.EndpointLeadMs:0} ms endpoint lead / {sample.AudioQueueMs:0} ms PCM";
         _viewerDetail.Text = _activeGpuFirstPlayback
-            ? $"{_previewBackendLabel} • {_gpuCompositeSurface?.OutputSize.Width}×" +
-              $"{_gpuCompositeSurface?.OutputSize.Height} • dropped {sample.Dropped}/{observed} " +
+            ? $"{_previewBackendLabel} • " +
+              (HasEligibleHdrFirstPlan() ? $"{_embeddedHdr!.OutputWidth}×{_embeddedHdr.OutputHeight}" :
+                  $"{_gpuCompositeSurface?.OutputSize.Width}×{_gpuCompositeSurface?.OutputSize.Height}") +
+              $" • dropped {sample.Dropped}/{observed} " +
               $"({percentage:0.0}%) • late {sample.MaximumLatenessMs:0} ms" +
               nativeWorkloadLabel + audioLabel
             : $"{_previewBackendLabel} • {quality} • dropped " +
@@ -2722,6 +2776,15 @@ public partial class MainWindow : Window
         // An already-dispatched software still must not repopulate the
         // image, comparison state or scopes after a native handover.
         if (ProfessionalGpuDisplayActive() && _nativeCachePlayback?.UsesSoftwareFallback != true) return;
+        if(HasEligibleHdrFirstPlan() && _embeddedHdr is {} hdr)
+        {
+            if(hdr.Covers(frame.TimelineTime))return;
+            // A delayed paused still must not cover a newer cached seek.
+            if(frame.Generation<0 && (hdr.Covers(_project.PlayheadSeconds) ||
+                PreviewFrameConsistency.FrameAt(frame.TimelineTime,_project.SequenceSettings.FrameRate)!=
+                PreviewFrameConsistency.FrameAt(_project.PlayheadSeconds,_project.SequenceSettings.FrameRate)))return;
+            hdr.HideForSoftware(frame.TimelineTime);
+        }
         if (_previewBitmap is null || _viewerImage is null) return;
         // Return to the fixed, bounded playback bitmap after an earlier
         // full-quality paused frame; never copy 960x540 bytes into a 4K frame.
@@ -2838,6 +2901,8 @@ public partial class MainWindow : Window
         if (requestStarted == 0 || _pendingEdit is not null || _liveTimelineDirty)
             _scrubSnapshots.Clear();
         if (_playingRequested || _closing) return;
+        _embeddedHdr?.SupersedePausedFrame(_project.PlayheadSeconds);
+        _nativeHdrMonitor?.SupersedePausedFrame(_project.PlayheadSeconds);
         var started = requestStarted != 0 ? requestStarted : System.Diagnostics.Stopwatch.GetTimestamp();
         _reverseScrubWarmCancellation?.Cancel();
         NoteCacheSeek(_project.PlayheadSeconds);
