@@ -15,14 +15,7 @@ internal sealed class NativeHdrCachePlayback : IDisposable
     private readonly List<Span> _spans=new();
     private SequenceFrameRate _rate=SequenceFrameRate.Fps30;
     private GpuCompositePlan? _live;
-    internal GpuCompositePlan Plan => _live ?? _spans[0].Plan;
-    internal GpuCompositePlan PlanAt(double time)
-    {
-        var frame=SequenceTimecode.FrameAt(Math.Max(0,time),_rate);
-        foreach(var span in _spans)
-            if(frame>=span.First && frame<span.End)return span.Plan;
-        return _live ?? Plan; // only reachable at the exact terminal boundary
-    }
+    internal GpuCompositePlan Plan { get; private set; } = null!;
     internal bool IsCurrent => !_disposed && _cache.HdrInspectionCurrent(_generation, _revision, _tiles);
 
     private NativeHdrCachePlayback(BackgroundPreviewCache cache,
@@ -77,6 +70,9 @@ internal sealed class NativeHdrCachePlayback : IDisposable
                 var first=Math.Max(tile.StartFrame,range.FirstFrame);
                 var end=Math.Min(tile.StartFrame+tile.FrameCount,range.EndFrame);
                 if(first>=end)continue;
+                clip=clip with {Start=SequenceTimecode.SecondsAt(first,tile.Rate),
+                    Duration=SequenceTimecode.SecondsAt(end-first,tile.Rate),
+                    SourceIn=SequenceTimecode.SecondsAt(first-tile.StartFrame,tile.Rate)};
                 var sequence=new RenderSequence(new[]{clip},original.DurationSeconds,original.Settings,
                     Tracks:TimelineTrack.Defaults(),ColourSettings:original.ColourSettings);
                 result._spans.Add(new Span(first,end,GpuCompositePlan.BuildHdrMonitor(sequence,new[]{asset},width,height)));
@@ -92,6 +88,9 @@ internal sealed class NativeHdrCachePlayback : IDisposable
             }
             if(!complete || cursor!=total)
                 result._live=GpuCompositePlan.BuildHdrMonitor(original,originalMedia,width,height);
+            // Reject excess capacity before mounting a viewer, never switch
+            // swapchains at a playback deadline. Caller falls back to live.
+            result.Plan=GpuCompositePlan.CombineHdrCache(result._live,result._spans.Select(s=>s.Plan).ToArray());
             token.ThrowIfCancellationRequested();
             if (!result.IsCurrent) throw new OperationCanceledException("HDR cache changed during preparation.");
             return result;
