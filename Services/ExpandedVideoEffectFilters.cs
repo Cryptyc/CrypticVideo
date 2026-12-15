@@ -68,6 +68,8 @@ internal static class ExpandedVideoEffectFilters
             StackEffectKind.DropShadow => Shadow(a, P(1) * pixelScale, P(2), depth, max, pixelScale),
             StackEffectKind.MotionTrails => Temporal(a, name, depth, 5, "1 1 2 3 5"),
             StackEffectKind.TemporalShutterBlur => Temporal(a, name, depth, 3, "1 1 1"),
+            // Causal temporal approximation when hardware motion vectors are unavailable.
+            StackEffectKind.OpticalFlowMotionBlur => Temporal(a, name, depth, 2, "1 1"),
             _ => throw new ArgumentOutOfRangeException(nameof(effect))
         };
     }
