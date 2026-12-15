@@ -167,7 +167,7 @@ internal static class NativeGpuExportService
                 }
                 if(StackEffectRules.IsTemporal(effect.Kind))
                 {
-                    int history=effect.Kind==StackEffectKind.MotionTrails?4:effect.Kind==StackEffectKind.OpticalFlowMotionBlur?1:2;
+                    int history=effect.Kind==StackEffectKind.MotionTrails?4:2;
                     for(int i=0;i<=history+1;i++)
                     {
                         long at=Frame(clip.Start)+i;
