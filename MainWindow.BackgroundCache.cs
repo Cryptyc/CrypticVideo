@@ -136,6 +136,7 @@ public partial class MainWindow
 
     private void InvalidateRenderCacheStills()
     {
+        _scrubSnapshots.Clear();
         _reverseScrubWarmCancellation?.Cancel();
         _scrubDecoderSession?.Complete();
         _seekCancellation?.Cancel();

@@ -67,6 +67,7 @@ public partial class MainWindow
             _seekCancellation?.Cancel();
             _seekBurstActive = false;
             _stillCache.Clear();
+            _scrubSnapshots.Clear();
             RequestRenderCacheSchedule();
             if (_playingRequested) PlayCurrentSegment();
             else QueueStillPreview();

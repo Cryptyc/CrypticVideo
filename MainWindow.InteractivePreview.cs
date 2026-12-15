@@ -474,6 +474,7 @@ public partial class MainWindow
 
     private void InvalidateViewerPreview()
     {
+        _scrubSnapshots.Clear();
         _effectRefreshCancellation?.Cancel();
         _renderCache.SetManualViewerBypass(_viewerBypassEffects);
         if (_nativeCachePlayback is not null) InvalidateGpuPlanForEdit();

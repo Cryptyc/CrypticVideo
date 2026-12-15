@@ -378,6 +378,7 @@ public partial class MainWindow : Window
 
     private void DetachProjectEvents(EditorProject project)
     {
+        _scrubSnapshots.Clear();
         CloseMulticamMonitor();
         project.Clips.CollectionChanged -= ProjectClipsChanged;
         project.Media.CollectionChanged -= ProjectMediaChanged;
@@ -1082,6 +1083,7 @@ public partial class MainWindow : Window
     {
         if (_replayingEdit || _loadingProject || _closing) return;
         if (_pendingEdit is not null) CommitEdit();
+        _scrubSnapshots.Clear();
         _liveTimelineDirty = false;
         _liveTimelineRefreshQueued = false;
         _pendingEditPlayhead = _project.PlayheadSeconds;
@@ -2255,6 +2257,7 @@ public partial class MainWindow : Window
     {
         if (!_timelineScrubbing) return;
         _timelineScrubbing = false;
+        _scrubSnapshots.Clear();
         UpdateInspector();
         Timeline.ShowPlayhead();
     }
@@ -2828,6 +2831,8 @@ public partial class MainWindow : Window
 
     private void QueueStillPreview(long requestStarted)
     {
+        if (requestStarted == 0 || _pendingEdit is not null || _liveTimelineDirty)
+            _scrubSnapshots.Clear();
         if (_playingRequested || _closing) return;
         var started = requestStarted != 0 ? requestStarted : System.Diagnostics.Stopwatch.GetTimestamp();
         _reverseScrubWarmCancellation?.Cancel();
@@ -2909,7 +2914,7 @@ public partial class MainWindow : Window
             _scrubDecoderSession?.Complete();
             _seekCancellation?.Cancel();
             _seekBurstActive = false;
-            var sequence = CapturePreviewSequence();
+            var sequence = CaptureScrubSequence(requestStarted != 0);
             if (_project.PlayheadSeconds >= sequence.DurationSeconds)
             {
                 _stillSeekStamp = 0;
@@ -2966,6 +2971,7 @@ public partial class MainWindow : Window
                 _previewPlaceholder.Text = "SOURCE OFFLINE OR UNAVAILABLE";
             }
             SetViewerPreviewFeedback("Preview unavailable · see status bar");
+            _scrubSnapshots.Clear();
             SetStatus($"Cannot preview timeline: {ex.Message}");
         }
     }
