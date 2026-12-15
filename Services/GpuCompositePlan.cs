@@ -310,10 +310,10 @@ internal sealed class GpuCompositePlan
 
             var fx = clip.Effects;
             bool flow = clip.TimeRemap.Enabled;
-            if (flow && (!GpuOpticalFlowTiming.Enabled || nativeHdr || preparedByFfmpeg || adjustment || clip.IsStillImage || clockEffects ||
+            if (flow && (!GpuOpticalFlowTiming.Enabled || (nativeHdr && !deliveryCanvas) || preparedByFfmpeg || adjustment || clip.IsStillImage || clockEffects ||
                 clip.TimeRemap.FrameInterpolation != TimeRemapInterpolation.OpticalFlow ||
                 !ClipTimeRemap.IsValid(clip.TimeRemap) || ++flowStages > 1))
-                throw new NotSupportedException("Native optical flow requires one original SDR time-remapped video stage.");
+                throw new NotSupportedException("Native optical flow requires one original time-remapped video stage.");
             // Native timestamp requests do not implement the phase-preserving
             // software resampling lattice. Prepared CFR media is the only
             // exception: its frames have already been selected by FFmpeg.
@@ -433,7 +433,8 @@ internal sealed class GpuCompositePlan
                 sourceAsset.ColourInfo is { BitDepth:>8 }))
                 throw new NotSupportedException("Native HDR PNG requires SDR original metadata.");
             if (flow && (sourceAsset is null || !NativeGpuExportService.HasExactVideoCadence(sourceAsset, sequence.FrameRate) ||
-                sourceAsset.ColourInfo is not { Profile: VideoColourSpace.Rec709, BitDepth: 8, FullRange: false, Rgb: false } ||
+                (nativeHdr ? !SupportsHdrSource(sourceAsset.ColourInfo) :
+                    sourceAsset.ColourInfo is not { Profile: VideoColourSpace.Rec709, BitDepth: 8, FullRange: false, Rgb: false }) ||
                 !GpuOpticalFlowTiming.TrySourceLastFrame(sourceAsset.DurationSeconds, sequence.FrameRate, out var lastFrame) ||
                 !GpuOpticalFlowTiming.IsSupportedRange(clip, sequence.FrameRate, lastFrame)))
                 throw new NotSupportedException("Native optical flow requires a known matching CFR source and valid source range.");
@@ -508,9 +509,11 @@ internal sealed class GpuCompositePlan
             if ((geometry is not null || nativeHdr && adjustment) &&
                 (stack.Length != 0 || fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral))
                 orderedEffects = true;
-            if (flow && (orderedEffects || stack.Length != 0 || geometry is not null || pin is not null ||
+            if (flow && (orderedEffects || stack.Length != 0 ||
+                (geometry is { } raster && (raster.RasterWidth < 8 || raster.RasterHeight < 8 ||
+                    raster.RasterWidth > 4096 || raster.RasterHeight > 2160)) || pin is not null ||
                 fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral))
-                throw new NotSupportedException("Native optical flow with ordered effects, grades or dedicated rasters requires software rendering.");
+                throw new NotSupportedException("Native optical flow with ordered effects, grades or oversized rasters requires software rendering.");
             bool expanded = orderedEffects || expandedKind;
             if (expanded && ((!nativeHdr && clip.ColourInfo?.BitDepth > 8) || clip.SoftwareEffectStack is not null ||
                 Math.Abs(clip.SoftwareEffectTimeOffset) > 1e-8))
