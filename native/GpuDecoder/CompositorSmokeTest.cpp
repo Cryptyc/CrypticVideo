@@ -724,8 +724,22 @@ int wmain(int argc, wchar_t** argv) {
                 exactCapture(9,cold) && warm==cold &&
                 cv_composite_trim_paused(exact,&evictions)==0 &&
                 exactCapture(9,cold) && warm==cold;
-            p.additional.w=2;p.flowTiming={};
-            if(pass)std::puts("GPU optical flow decoder pair, phase, seek, trim, shutter and endpoint parity PASSED.");
+            // Prefix and downstream stack are distinct: animate exposure
+            // before the shutter, then apply saturation exactly once.
+            p.advancedColour.w=1;p.additional.w=5;
+            p.flowTiming={30,1,.5f,.5f};p.flowControl={.5f,0,3,0};
+            p.flowSamples0={-1.f/30,-7.f/240,-6.f/240,-5.f/240};
+            p.flowSamples1={-4.f/240,-3.f/240,-2.f/240,-1.f/240};
+            p.ordered[0].value={3,.3f,0,0};p.ordered[1].value={5,.8f,0,0};
+            p.flowPrefixSlots[0]=1;
+            for(int j=0;j<18;j++)p.flowPrefixValues[j*8].value={3,.1f+.02f*(j%9),0,0};
+            pass=pass && exactCapture(9,warm) && exactCapture(5,temporary) && exactCapture(9,cold) && warm==cold &&
+                cv_composite_trim_paused(exact,&evictions)==0 && exactCapture(9,cold) && warm==cold;
+            for(int j=0;j<18;j++)p.flowPrefixValues[j*8].value={3,.6f,0,0};
+            pass=pass && exactCapture(9,temporary) && temporary!=warm;
+            p=LayerConstants{};p.transform={0,0,1,0};p.colour={1,0,1,1};
+            p.colour2={1,0,0,0};p.transition={0,1,1,0};p.additional.w=2;
+            if(pass)std::puts("GPU optical flow decoder pair, phase, seek, trim, shutter, animated prefix and endpoint parity PASSED.");
             cv_composite_close(exact);
             if(pass) {
                 // A fixed lower strict-clock source remains reusable when
