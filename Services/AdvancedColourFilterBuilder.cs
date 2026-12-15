@@ -63,8 +63,7 @@ internal static class AdvancedColourFilterBuilder
             // matrix when returning to this representation.
             if (bitDepth == 10)
                 filters += ",scale=out_color_matrix=bt2020:out_range=tv,format=yuva444p10le";
-            foreach (var secondary in secondaries)
-                filters += SecondaryColourFilterBuilder.Build(secondary, bitDepth);
+            filters += SecondaryColourFilterBuilder.BuildStack(secondaries, bitDepth);
         }
 
         if (!string.IsNullOrEmpty(grade.CubeLutPath))

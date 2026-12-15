@@ -19,7 +19,8 @@ internal static class SecondaryColourChecks
         var grade = neutral with { Secondary = secondary };
         Expect(!grade.IsNeutral && ColorGrade.IsValid(grade), "Active secondary was not recognised");
         Expect(ClipEffectFilterBuilder.ColourGrade(neutral) == "", "Neutral grade must remain pass-through");
-        Expect(ClipEffectFilterBuilder.ColourGrade(grade).Contains("format=gbrap16le,geq="),
+        Expect(ClipEffectFilterBuilder.ColourGrade(grade).Contains(SecondaryColourFilterBuilder.CompiledEnabled
+            ? "format=gbrap16le,cvqualifier=" : "format=gbrap16le,geq="),
             "Shared grade builder omitted secondary");
         Expect(ClipEffectFilterBuilder.ColourGrade(grade with { Enabled = false }) == "",
             "Disabled grade rendered");
@@ -36,8 +37,10 @@ internal static class SecondaryColourChecks
         Expect(SecondaryColourSlots.Get(multi, 2)?.Hue == 120 && SecondaryColourSlots.Get(multi, 1) is null,
             "Independent slot assignment");
         Expect(JsonSerializer.Deserialize<ColorGrade>(JsonSerializer.Serialize(multi)) == multi, "Multiple secondary round-trip");
-        Expect(ClipEffectFilterBuilder.ColourGrade(multi).Split("format=gbrap16le,geq=").Length == 3,
-            "Multiple secondary filters missing");
+        Expect(SecondaryColourFilterBuilder.BuildStack(SecondaryColourSlots.Active(multi).ToArray(), 8, false)
+            .Split("format=gbrap16le,geq=").Length == 3, "Multiple reference secondary filters missing");
+        Expect(SecondaryColourFilterBuilder.BuildStack(SecondaryColourSlots.Active(multi).ToArray(), 8, true)
+            .Split("cvqualifier=").Length == 2, "Compiled secondary stack must fuse into one filter");
         var native = GpuCompositePlan.NativeSecondaryDescriptor(secondary);
         Expect(native.Value.X == 32 && native.Value.Y == 0 && native.Value.Z == 350 &&
             native.Second.Z == 120 && native.Flags.X == 0, "Native secondary opcode packing");
@@ -66,7 +69,7 @@ internal static class SecondaryColourChecks
         // Red, blue, white and green with independent alpha, repeated on four rows.
         byte[] row = [255,0,0,123, 0,0,255,45, 255,255,255,77, 0,255,0,255];
         var input = Enumerable.Range(0, 4).SelectMany(_ => row).ToArray();
-        async Task<byte[]> RenderGrade(ColorGrade grade, byte[] pixels, string format = "rgba", int bitDepth = 8, string prefix = "", string? workingFormat = null, string? tail = null)
+        async Task<byte[]> RenderGrade(ColorGrade grade, byte[] pixels, string format = "rgba", int bitDepth = 8, string prefix = "", string? workingFormat = null, string? tail = null, string? filterOverride = null)
         {
             var start = new ProcessStartInfo(ffmpeg)
             {
@@ -74,7 +77,7 @@ internal static class SecondaryColourChecks
                 RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true
             };
             var filter = prefix + "format=" + (workingFormat ?? format) +
-                ClipEffectFilterBuilder.ColourGrade(grade, bitDepth) + (tail ?? ",format=" + format);
+                (filterOverride ?? ClipEffectFilterBuilder.ColourGrade(grade, bitDepth)) + (tail ?? ",format=" + format);
             foreach (var arg in new[] { "-v", "error", "-filter_threads", "1", "-f", "rawvideo",
                 "-pixel_format", format, "-video_size", "4x4", "-i", "pipe:0",
                 "-vf", filter, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", format, "pipe:1" })
@@ -123,6 +126,31 @@ internal static class SecondaryColourChecks
         var two = await RenderGrade(ordered, input);
         Expect(two[0] <= 2 && two[1] <= 2 && two[2] >= 253 && two[3] == row[3], "Ordered qualifiers must see prior output");
         Expect(two.Where((_,i) => i % 4 == 3).SequenceEqual(input.Where((_,i) => i % 4 == 3)), "Multiple qualifiers changed alpha");
+
+        if (SecondaryColourFilterBuilder.CompiledEnabled)
+        {
+            var rng = new Random(146);
+            var slots = new[] { new SecondaryColourCorrection(Hue:350,HueWidth:25,HueFeather:0,HueShift:120),
+                new SecondaryColourCorrection(Hue:120,HueShift:-40,SaturationScale:.7),
+                new SecondaryColourCorrection(Hue:240,LightnessShift:.05),
+                new SecondaryColourCorrection(HueWidth:180,SaturationScale:.9) };
+            foreach (var depth in new[] { 8, 10 })
+            {
+                string fmt = depth == 10 ? "yuva444p10le" : "gbrap16le";
+                string tags = depth == 10 ? "setparams=range=limited:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc," : "";
+                for (int i=0;i<8;i++)
+                {
+                    var pixels = Enumerable.Range(0,64).SelectMany(_ => BitConverter.GetBytes((ushort)rng.Next(depth==10?1024:65536))).ToArray();
+                    var reference = await RenderGrade(new ColorGrade(),pixels,fmt,depth,tags,
+                        filterOverride:SecondaryColourFilterBuilder.BuildStack(slots,depth,false));
+                    var accelerated = await RenderGrade(new ColorGrade(),pixels,fmt,depth,tags,
+                        filterOverride:SecondaryColourFilterBuilder.BuildStack(slots,depth,true));
+                    for(int n=0;n<64;n++)
+                        Expect(Math.Abs(BitConverter.ToUInt16(reference,n*2)-BitConverter.ToUInt16(accelerated,n*2)) <= (n>=48?0:1),
+                            "Compiled/reference secondary pixel mismatch at " + n);
+                }
+            }
+        }
 
         // HDR-code values with neutral chroma and independent 10-bit alpha.
         // An active but non-matching qualifier must retain the precision and

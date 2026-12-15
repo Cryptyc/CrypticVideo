@@ -61,6 +61,27 @@ internal static class SecondaryColourFilterBuilder
         return $"st(5,{k});ld(6)-ld(7)*min(ld(6),1-ld(6))*max(-1,min(1,min(ld(5)-3,9-ld(5))))";
     }
 
+    // Fixed at process start. An explicitly configured patched FFmpeg is
+    // required; stock builds retain the independently tested reference.
+    internal static bool CompiledEnabled { get; } =
+        string.Equals(Environment.GetEnvironmentVariable("CRYPTICVIDEO_COMPILED_SECONDARIES"), "1", StringComparison.Ordinal);
+
+    internal static string BuildStack(IReadOnlyList<SecondaryColourCorrection> values, int bitDepth,
+        bool? compiled = null)
+    {
+        if (values.Count > SecondaryColourSlots.Count || values.Any(v => !SecondaryColourCorrection.IsValid(v)))
+            throw new ArgumentException("Invalid secondary stack.");
+        var active = values.Where(v => !v.IsNeutral).ToArray();
+        if (active.Length == 0) return "";
+        if (!(compiled ?? CompiledEnabled))
+            return string.Concat(active.Select(v => Build(v, bitDepth)));
+        string Pack(SecondaryColourCorrection v) => string.Join("/", new[] { v.Hue % 360,
+            v.HueWidth, v.HueFeather, v.SaturationMin, v.SaturationMax, v.LightnessMin,
+            v.LightnessMax, v.RangeFeather, v.HueShift, v.SaturationScale, v.LightnessShift }.Select(N));
+        return ",format=" + (bitDepth == 10 ? "yuva444p10le" : "gbrap16le") +
+            ",cvqualifier=slots='" + string.Join("|", active.Select(Pack)) + "'";
+    }
+
     public static string Build(SecondaryColourCorrection? value, int bitDepth = 8)
     {
         if (value is null) return "";
