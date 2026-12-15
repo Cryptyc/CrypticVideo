@@ -20,7 +20,7 @@ internal static class StackEffectFilterBuilder
     /// (not always mathematically equal to an intermediate kernel radius).
     /// </summary>
     public static string Video(IEnumerable<StackEffect>? effects, int layer = 0,
-        double timeOffset = 0, string labelPrefix = "", int bitDepth = 8, double pixelScale = 1)
+        double timeOffset = 0, string labelPrefix = "", int bitDepth = 8, double pixelScale = 1, SequenceFrameRate? motionFlowRate = null)
     {
         var filters = "";
         var index = 0;
@@ -32,13 +32,13 @@ internal static class StackEffectFilterBuilder
             var name = labelPrefix + layer + "_" + index;
             if (StackEffectRules.HasParameterKeys(effect))
             {
-                filters += AnimatedParameters(effect,name,timeOffset,bitDepth,pixelScale);
+                filters += AnimatedParameters(effect,name,timeOffset,bitDepth,pixelScale,motionFlowRate);
                 index++;
                 continue;
             }
             if (effect.AmountKeys is not { Count: > 0 } keys)
             {
-                filters += StaticVideo(effect, effect.Amount, name, timeOffset, bitDepth, pixelScale);
+                filters += StaticVideo(effect, effect.Amount, name, timeOffset, bitDepth, pixelScale,motionFlowRate);
                 index++;
                 continue;
             }
@@ -47,12 +47,12 @@ internal static class StackEffectFilterBuilder
             var maximum = basis.High;
             if (maximum - minimum < 1e-6)
             {
-                filters += StaticVideo(effect, minimum, name, timeOffset, bitDepth, pixelScale);
+                filters += StaticVideo(effect, minimum, name, timeOffset, bitDepth, pixelScale,motionFlowRate);
                 index++;
                 continue;
             }
-            var low = StaticVideo(effect, minimum, name + "lo", timeOffset, bitDepth, pixelScale);
-            var high = StaticVideo(effect, maximum, name + "hi", timeOffset, bitDepth, pixelScale);
+            var low = StaticVideo(effect, minimum, name + "lo", timeOffset, bitDepth, pixelScale,motionFlowRate);
+            var high = StaticVideo(effect, maximum, name + "hi", timeOffset, bitDepth, pixelScale,motionFlowRate);
             var clock = timeOffset == 0 ? "T" : $"(T+{N(timeOffset)})";
             var position = StackEffectAutomation.Curve(effect, clock);
             var fraction = $"(({position}-{N(minimum)})/{N(maximum - minimum)})";
@@ -69,12 +69,12 @@ internal static class StackEffectFilterBuilder
 
     // At most three animation axes, eight endpoint appearances.
     private static string AnimatedParameters(StackEffect effect,string name,double timeOffset,
-        int bitDepth,double pixelScale)
+        int bitDepth,double pixelScale,SequenceFrameRate? motionFlowRate)
     {
         var clock=timeOffset==0?"T":$"(T+{N(timeOffset)})";
         string Build(StackEffect item,int slot,string label)
         {
-            if(slot==3)return StaticVideo(item,item.Amount,label,timeOffset,bitDepth,pixelScale);
+            if(slot==3)return StaticVideo(item,item.Amount,label,timeOffset,bitDepth,pixelScale,motionFlowRate);
             var keys=StackEffectAutomation.Keys(effect,slot);
             if(keys is not { Count: > 0 })return Build(item,slot+1,label);
             var basis=StackEffectRules.Endpoints(effect,slot)!;
@@ -93,7 +93,7 @@ internal static class StackEffectFilterBuilder
     }
 
     private static string StaticVideo(StackEffect effect, double a, string name,
-        double timeOffset, int bitDepth, double pixelScale) => effect.Kind switch
+        double timeOffset, int bitDepth, double pixelScale, SequenceFrameRate? motionFlowRate) => effect.Kind switch
     {
         StackEffectKind.Grayscale => ",hue=s=" + N(1 - a),
         StackEffectKind.Sepia => Sepia(a),
@@ -107,7 +107,7 @@ internal static class StackEffectFilterBuilder
         StackEffectKind.Vibrance => Math.Abs(a) < 1e-6 ? "" :
             ",vibrance=intensity=" + N(a),
         StackEffectKind.ColourLook => Look(effect.Grade!, a, bitDepth),
-        _ => ExpandedVideoEffectFilters.Build(effect, a, name, timeOffset, bitDepth, pixelScale)
+        _ => ExpandedVideoEffectFilters.Build(effect, a, name, timeOffset, bitDepth, pixelScale,motionFlowRate)
     };
 
     private static string Sepia(double strength)
