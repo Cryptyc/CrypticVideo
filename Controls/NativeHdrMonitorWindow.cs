@@ -137,6 +137,8 @@ internal sealed class NativeHdrMonitorView : Grid
         _timer.Tick += (_, _) =>
         {
             if (_stopping) return;
+            if(GpuWorkloadAdmission.Shared.NativeQuarantineReason is {} reason)
+            { _ = WithdrawAsync(reason); return; }
             var next = _time();
             if (next is null) { _ = WithdrawAsync(null); return; }
             if (_host.Handle == IntPtr.Zero) return;
@@ -172,6 +174,22 @@ internal sealed class NativeHdrMonitorView : Grid
             }
             _work = RenderAsync(time, _host.Handle, Interlocked.Read(ref _epoch),Interlocked.Read(ref _requestSerial));
         };
+    }
+
+    // Called directly from the editor's UI seek/stop path, not merely
+    // from the next timer tick. The native validity callback observes it.
+    internal void SupersedePausedFrame(double time)
+    {
+        if(_stopping)return;
+        if(_generation!=int.MinValue)
+        {
+            _generation=int.MinValue;
+            Interlocked.Increment(ref _epoch);
+            _forceRefresh=true;
+            ResetScopeTracking();
+        }
+        var frame=SequenceTimecode.FrameAt(time,_plan.Graph.Snapshot.FrameRate);
+        ObserveRequest(SequenceTimecode.SecondsAt(frame,_plan.Graph.Snapshot.FrameRate),paused:true);
     }
 
     private void ObserveRequest(double time,bool paused)
@@ -425,6 +443,7 @@ internal sealed class NativeHdrMonitorView : Grid
                     reservation.Dispose();
                 }
             }
+            GpuWorkloadAdmission.Shared.ObserveInteractive(memoryPressure:false,preempt:deadline!=0);
             var referencePq=_referencePq;
             var displayPeakOverride=_displayPeakOverride;
             var (times, layers) = plan.Evaluate(time);
@@ -493,6 +512,8 @@ internal sealed class NativeHdrMonitorView : Grid
             ex.Message.Contains("memory",StringComparison.OrdinalIgnoreCase) ||
             ex.Message.Contains("budget",StringComparison.OrdinalIgnoreCase) ||
             ex.Message.Contains("scratch",StringComparison.OrdinalIgnoreCase) ||
+            ex.Message.Contains("render target",StringComparison.OrdinalIgnoreCase) ||
+            ex.Message.Contains("texture",StringComparison.OrdinalIgnoreCase) ||
             ex.Message.Contains("swapchain",StringComparison.OrdinalIgnoreCase));
 
     private void UpdateStatus() => _status.Text = $"HDR10 PQ output · {_plan.NativeHdrProfile} composition · {OutputWidth}×{OutputHeight} · {_last:0.000}s · {(_referencePq?"reference PQ":_displayPeakOverride>0?$"target {_displayPeakOverride} nits":"display-adaptive highlights")} · " +
