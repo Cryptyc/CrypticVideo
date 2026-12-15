@@ -2423,6 +2423,126 @@ Check("timeline and caption consumers arbitrate globally and retry saturated vid
     Expect(cache.EntryCount == 0, "sequence reset retained old demand");
 });
 
+Check("scrub snapshot cache isolates revision, proxy, bypass, intermediate and project identities", () =>
+{
+    long ticks = 0;
+    var cache = new ScrubSnapshotCache(() => ticks);
+    var project = new EditorProject();
+    var key = new ScrubSnapshotCache.Key(project, project.ActiveSequenceId, 1, 0,
+        ProxyMode.Auto, false, null, null, 0);
+    var captures = 0;
+    RenderSequence Capture() => new(Array.Empty<RenderClip>(), ++captures, SequenceSettings.Default);
+    RenderSequence Read() => cache.Get(key, Capture, () => key);
+    var first = Read();
+    for (var i = 0; i < 100; i++) Expect(ReferenceEquals(first, Read()), "unchanged transport recaptured graph");
+    Expect(captures == 1, "snapshot reuse count incorrect");
+    foreach (var next in new[]
+    {
+        key with { RenderRevision = 2 },
+        key with { ProxyRevision = 1 },
+        key with { ProxyMode = ProxyMode.Off },
+        key with { Bypass = true, BypassClipId = "clip", BypassSequenceId = key.SequenceId },
+        key with { IntermediateEpoch = 1 },
+        key with { SequenceId = "other-sequence" },
+        key with { Project = new EditorProject() }
+    })
+    {
+        var prior = Read();
+        key = next;
+        Expect(!ReferenceEquals(prior, Read()), "changed dependency reused snapshot");
+    }
+    var old = Read();
+    ticks += Stopwatch.Frequency * 3;
+    Expect(!ReferenceEquals(old, Read()), "idle snapshot failed to expire");
+    old = Read();
+    for (var i = 0; i < 4; i++) { ticks += Stopwatch.Frequency; Expect(ReferenceEquals(old, Read()), "active snapshot expired early"); }
+    ticks += Stopwatch.Frequency;
+    Expect(!ReferenceEquals(old, Read()), "maximum-age source revalidation missing");
+    old = Read();
+    cache.Clear();
+    Expect(!ReferenceEquals(old, Read()), "explicit readiness invalidation failed");
+    cache.Clear();
+    var raced = cache.Get(key, () => { key = key with { ProxyRevision = 5 }; return Capture(); }, () => key);
+    Expect(!ReferenceEquals(raced, Read()), "snapshot published under a raced proxy revision");
+});
+
+Check("media completion coalesces affected consumers and ignores released lanes", () =>
+{
+    var callbacks = new System.Collections.Concurrent.ConcurrentQueue<Action>();
+    var jobs = new System.Collections.Concurrent.ConcurrentDictionary<int, TaskCompletionSource<float[]>>();
+    using var cache = new TimelineMediaCache((path, chunk, generation, token) =>
+    {
+        var done = new TaskCompletionSource<float[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+        jobs[chunk] = done;
+        return done.Task;
+    }, callbacks.Enqueue);
+    var media = new MediaAsset { FilePath = "fake.wav", HasAudio = true };
+    var caption = new object();
+    var notifications = new List<object[]>();
+    var resets = 0;
+    cache.ConsumersUpdated += consumers => notifications.Add(consumers.ToArray());
+    cache.Updated += () => resets++;
+    void Demand(object consumer, params int[] chunks)
+    {
+        cache.BeginConsumer(consumer);
+        foreach (var chunk in chunks) cache.GetAudio(media, chunk);
+        cache.EndConsumer(consumer);
+    }
+    void Drain() { while (callbacks.TryDequeue(out var action)) action(); }
+    Demand(0, 1);
+    Demand(1, 1, 2);
+    Demand(2, 3);
+    Demand(caption, 2);
+    Expect(SpinWait.SpinUntil(() => { Drain(); return jobs.ContainsKey(1) && jobs.ContainsKey(2); }, 5000),
+        "shared demand did not start");
+    jobs[1].TrySetResult(new[] { .1f });
+    jobs[2].TrySetResult(new[] { .2f });
+    Expect(SpinWait.SpinUntil(() => callbacks.Count >= 4, 5000), "completion callbacks not posted");
+    cache.ReleaseConsumer(0);
+    Drain();
+    Expect(notifications.Count == 1 && notifications[0].ToHashSet().SetEquals(new object[] { 1, caption }),
+        "completion invalidated unrelated/released consumers or was not batched");
+    Expect(resets == 0, "ordinary completion performed a full reset");
+    Demand(1, 1, 2);
+    Demand(caption, 2);
+    Expect(notifications.Count == 1, "unchanged demand created spurious notification");
+    Expect(SpinWait.SpinUntil(() => { Drain(); return jobs.ContainsKey(3); }, 5000), "unrelated pending lane starved");
+    jobs[3].TrySetResult(new[] { .3f });
+    Expect(SpinWait.SpinUntil(() => { Drain(); return cache.ActiveJobs == 0; }, 5000), "remaining worker failed to retire");
+    Drain();
+    Expect(notifications.Count == 2 && notifications[1].SequenceEqual(new object[] { 2 }), "wrong lane completion target");
+    cache.Clear();
+    Drain();
+    Expect(resets == 1 && notifications.Count == 2, "generation clear leaked notifications");
+});
+
+Check("continuous scrub trace distinguishes supersession and stale final submissions", () =>
+{
+    long ticks = 0;
+    var trace = new ScrubAcceptanceTrace("test", 16, () => ticks);
+    trace.Request(5, true, 2, false, true);
+    ticks += Stopwatch.Frequency / 100;
+    trace.Request(20, false, 0, false, false);
+    ticks += Stopwatch.Frequency / 100;
+    trace.Submitted(20, "software", true);
+    var good = trace.Snapshot();
+    Expect(good.Passed && good.Completed == 1 && good.Superseded == 1 &&
+        good.FinalRequestedFrame == 20 && good.GpuPressureRequests == 1 &&
+        good.DecoderBusyRequests == 1 && good.MediaContentionRequests == 1,
+        "valid superseding requests misclassified");
+    trace.Submitted(5, "native", true);
+    var bad = trace.Snapshot();
+    Expect(!bad.Passed && !bad.FinalCompleted && bad.StaleSubmissions == 1,
+        "late wrong frame not detected");
+    trace.Submitted(20, "native", false);
+    Expect(!trace.Snapshot().Passed && trace.Snapshot().ObsoleteRevisionSubmissions == 1,
+        "old revision accepted as valid");
+    var timeout = new ScrubAcceptanceTrace("timeout", 16, () => ticks);
+    timeout.Request(1, false, 0, false, false);
+    timeout.Request(2, false, 0, false, false);
+    Expect(!timeout.Snapshot().Passed && !timeout.Snapshot().FinalCompleted, "missing final frame accepted");
+});
+
 Check("source timestamp index uses measured VFR floors and rejects unknown coverage", () =>
 {
     var index = new SourceTimestampIndex();
