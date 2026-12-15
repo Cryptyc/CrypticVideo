@@ -17,7 +17,7 @@ public:
         return 16ull + 32ull*w*h + 32ull*((w+Tile-1)/Tile)*((h+Tile-1)/Tile)
             + 32ull*((w+1)/2)*((h+1)/2) + 32ull*((w+3)/4)*((h+3)/4);
     }
-    GpuOpticalFlow(ID3D11Device* device, UINT width, UINT height, UINT profile=0);
+    GpuOpticalFlow(ID3D11Device* device, UINT width, UINT height, UINT profile=0,bool interactive=false);
     GpuOpticalFlow(const GpuOpticalFlow&) = delete;
     GpuOpticalFlow& operator=(const GpuOpticalFlow&) = delete;
     // Inputs: single-sample, single-mip, normalized RGBA (profile 0=SDR, 1=PQ, 2=HLG), same raster
@@ -58,15 +58,21 @@ private:
         UINT width, height, gridWidth, gridHeight;
         float phase, shutter;
         UINT cut, profile;
+        UINT rowOffset=0,denseStride=1,quality=0,padding=0;
     };
-    static_assert(sizeof(Constants)==32);
+    static_assert(sizeof(Constants)==48);
     void ValidateContext(ID3D11DeviceContext*) const;
     void ValidateInput(ID3D11ShaderResourceView*) const;
     void Dispatch(ID3D11DeviceContext*, ID3D11ComputeShader*, Surface&,
                   ID3D11ShaderResourceView* const*, const Constants&, UINT, UINT);
+    void DispatchBounded(ID3D11DeviceContext*,ID3D11ComputeShader*,Surface&,
+        ID3D11ShaderResourceView* const*,Constants,UINT,UINT,UINT);
     Surface Allocate(UINT,UINT,DXGI_FORMAT format=DXGI_FORMAT_R32G32B32A32_FLOAT);
     Ptr<ID3D11Device> device_;
     UINT width_, height_, gridWidth_, gridHeight_, profile_;
+    UINT denseStride_=1,denseWidth_=0,denseHeight_=0;
+    bool interactive_=false;
+    Ptr<ID3D11Query> workFence_;
     Ptr<ID3D11ComputeShader> downsample_, estimate_, refine_, classify_, synthesize_, accumulate_, finish_, reset_, copy_, mix_;
     Ptr<ID3D11Buffer> constants_;
     Ptr<ID3D11Texture2D> cutReadback_;
