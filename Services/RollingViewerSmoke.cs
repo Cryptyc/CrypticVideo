@@ -330,6 +330,14 @@ internal static class RollingViewerSmoke
                         presentedSpans.Add(i);
                 }
             };
+            int producedSoftware = 0;
+            player.SoftwareFrameProduced += (g, time) =>
+            {
+                if (g != generation) return;
+                if (At(time) is not null)
+                    done.TrySetException(new InvalidOperationException("Producer decoded software pixels in a native span."));
+                Interlocked.Increment(ref producedSoftware);
+            };
             player.FrameReady += frame => Dispatcher.UIThread.InvokeAsync(() =>
             {
                 if (frame.Generation != generation) return;
@@ -358,7 +366,10 @@ internal static class RollingViewerSmoke
             { if (g == generation) done.TrySetException(new InvalidOperationException(message)); };
             generation = player.Play(sequence, 0, PreviewDecodeMode.Software, rolling: rolling);
             await done.Task.WaitAsync(TimeSpan.FromSeconds(45), token);
+            int expectedSoftware = rolling.Spans.Where(span => span.Plan is null)
+                .Sum(span => span.End - span.First);
             if (player.Generation != generation || softwareFrames == 0 ||
+                Volatile.Read(ref producedSoftware) != expectedSoftware ||
                 rolling.Spans.Where(span => span.Plan is not null).Count() != presentedSpans.Count ||
                 !presentedSpans.Any(i => rolling.Spans[i].Cached) ||
                 deviceSamples < 10 || lastDevice < sequence.DurationSeconds - .1 ||
