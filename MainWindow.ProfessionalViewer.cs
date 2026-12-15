@@ -21,6 +21,7 @@ public partial class MainWindow
     private Task _embeddedHdrRetirement=Task.CompletedTask;
     private Button? _embeddedHdrButton;
     private CancellationTokenSource? _embeddedHdrPreparation;
+    private Task _embeddedHdrPreparationTask=Task.CompletedTask;
 
     // Native child HWNDs cannot be composited with Avalonia editor overlays.
     // Return to the ordinary viewer before interactive comparison or editing.
@@ -37,7 +38,14 @@ public partial class MainWindow
         _gpuCompositePlan is null && _nativeGpuSurface?.IsReady != true &&
         _d3dInteropPreview?.IsReady != true;
 
-    private async void ToggleEmbeddedHdr()
+    private void ToggleEmbeddedHdr()
+    {
+        if(_embeddedHdrPreparation is { } pending){pending.Cancel();return;}
+        if(!_embeddedHdrPreparationTask.IsCompleted)return;
+        _embeddedHdrPreparationTask=ToggleEmbeddedHdrAsync();
+    }
+
+    private async Task ToggleEmbeddedHdrAsync()
     {
         if (_embeddedHdrPreparation is { } preparing) { preparing.Cancel(); return; }
         if (_embeddedHdr is { } existing) { existing.Invalidate(); return; }
@@ -53,7 +61,9 @@ public partial class MainWindow
             var sequence=project.ActiveSequenceId;
             var revision=_revision;
             var proxies=_proxies.Revision;
-            var snapshot=TimelineRenderService.Capture(project);
+            var snapshot=ApplyClipIntermediates(TimelineRenderService.Capture(project));
+            if(snapshot.Clips.Any(c=>c.PreviewIntermediate is not null))
+                throw new NotSupportedException("Restore active independent clip intermediates before enabling native HDR; their FFV1 alpha decode requires software preview.");
             var media=project.Media.ToArray();
             var quality=_previewResolutionMode;
             var (width,height)=NativeHdrQualityPolicy.Select(snapshot,quality);
@@ -73,7 +83,7 @@ public partial class MainWindow
                 finally { _embeddedHdrPreparation = null; if (!_closing) UpdateRendererTransitionButtons(); }
             }
             if (_closing || !ReferenceEquals(project,_project) || sequence!=project.ActiveSequenceId ||
-                revision!=_revision || proxies!=_proxies.Revision || RendererTransitionBusy ||
+                revision!=_revision || proxies!=_proxies.Revision || quality!=_previewResolutionMode || RendererTransitionBusy ||
                 !HdrViewerToolsCompatible() || _gpuCompositePlan is not null ||
                 _nativeGpuSurface?.IsReady == true || _d3dInteropPreview?.IsReady == true ||
                 _nativeHdrMonitor is not null || IsCurrentFidelityRejected()) return;
@@ -89,7 +99,7 @@ public partial class MainWindow
                 _gpuCompositePlan is null && _nativeGpuSurface?.IsReady!=true &&
                 _d3dInteropPreview?.IsReady!=true ? project.PlayheadSeconds : null,
                 embedded:true,externalClock:()=>_playingRequested && _activeGpuFirstPlayback,cacheLease:cacheLease,
-                planAt:cacheLease is null ? null : cacheLease.PlanAt,width:width,height:height);
+                width:width,height:height);
             cached=null;
             _embeddedHdr=view;
             view.ScopesInvalidated+=() =>
@@ -167,6 +177,7 @@ public partial class MainWindow
     private async Task ShutdownEmbeddedHdrAsync()
     {
         _embeddedHdrPreparation?.Cancel();
+        await _embeddedHdrPreparationTask;
         _embeddedHdr?.Invalidate();
         await _embeddedHdrRetirement;
     }
