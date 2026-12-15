@@ -130,6 +130,8 @@ internal static class ExportProfiles
         ChildProcess? child = null;
         try
         {
+            if (NeedsProbe(encoder) && !GpuWorkloadAdmission.Shared.NativeGpuAllowed)
+                return (false, GpuWorkloadAdmission.Shared.NativeQuarantineReason ?? "Native GPU quarantined.");
             var info = new ProcessStartInfo
             {
                 FileName = FfmpegMediaService.FindTool("ffmpeg"),
