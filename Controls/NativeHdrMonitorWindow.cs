@@ -78,6 +78,7 @@ internal sealed class NativeHdrMonitorView : Grid
         internal bool SetPresentationVisible(bool visible)
         {
             if(_holder==IntPtr.Zero || Handle==IntPtr.Zero || GetParent(Handle)!=_holder)return false;
+            if(_visibilitySubclass is null)return visible && !_presentationHidden;
             _presentationHidden=!visible;
             return SetWindowPos(_holder,IntPtr.Zero,0,0,0,0,
                 SwpNoSize|SwpNoMove|SwpNoZOrder|SwpNoActivate|(visible?SwpShowWindow:SwpHideWindow));
@@ -97,14 +98,19 @@ internal sealed class NativeHdrMonitorView : Grid
                 throw new InvalidOperationException("Could not create HDR monitor HWND.");
             _holder=parent.Handle;
             _visibilitySubclass=OnHolderMessage;
-            if(!SetWindowSubclass(_holder,_visibilitySubclass,SubclassId,UIntPtr.Zero))
+            try
             {
-                DestroyWindow(Handle);
-                Handle=IntPtr.Zero;
-                _holder=IntPtr.Zero;
-                _visibilitySubclass=null;
-                throw new InvalidOperationException("Could not install HDR host visibility guard.");
+                if(!SetWindowSubclass(_holder,_visibilitySubclass,SubclassId,UIntPtr.Zero))
+                    _visibilitySubclass=null;
             }
+            catch(Exception ex) when(ex is DllNotFoundException or EntryPointNotFoundException)
+            {
+                _visibilitySubclass=null;
+                DiagnosticsLog.LogIgnored("HDR holder visibility guard unavailable",ex);
+            }
+            // Live-only monitoring can still function. A mixed session
+            // fails closed on its first gap rather than throwing from
+            // Avalonia's deferred native control creation.
             return new PlatformHandle(Handle, "HWND");
         }
         protected override void DestroyNativeControlCore(IPlatformHandle control)
