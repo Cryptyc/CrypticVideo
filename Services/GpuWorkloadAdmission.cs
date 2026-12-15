@@ -25,6 +25,7 @@ internal sealed class GpuWorkloadAdmission
         lock (_gate)
         {
             if (_previewPreparation is not null || _offlineActive is not null || _exports != 0 ||
+                _waiting[(int)Work.ExplicitRender] != 0 ||
                 (_hasPressure && Stopwatch.GetElapsedTime(_lastPressure) < TimeSpan.FromSeconds(3)))
                 return null;
             return _previewPreparation = new PreviewPreparation(this);
@@ -110,6 +111,7 @@ internal sealed class GpuWorkloadAdmission
         lock (_gate)
         {
             _waiting[index]++;
+            if (work == Work.ExplicitRender) _previewPreparation?.CancelLocked();
             PreemptLowerLocked(work);
         }
         try
