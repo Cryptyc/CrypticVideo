@@ -387,12 +387,21 @@ internal sealed class GpuCompositePlan
                 Array.Empty<StackEffect>();
             if (stack.Any(e => !StackEffectRules.IsValid(e, isAudio: false)))
                 throw new NotSupportedException("Invalid native effect parameters.");
+            int upstreamCount=0;
             if (shutter) {
-                if (stack.Length==0 || stack[0].Kind!=StackEffectKind.OpticalFlowMotionBlur ||
-                    stack.Count(e=>e.Kind==StackEffectKind.OpticalFlowMotionBlur)!=1 ||
-                    StackEffectRules.HasParameterKeys(stack[0]))
-                    throw new NotSupportedException("Native optical shutter must be the first stack effect; other effects may follow.");
-                stack=stack.Skip(1).ToArray(); // source reconstruction consumes the first effect
+                var index=Array.FindIndex(stack,GpuOpticalFlowTiming.IsActiveShutter);
+                if(index<0 || stack.Count(GpuOpticalFlowTiming.IsActiveShutter)!=1 ||
+                    StackEffectRules.HasParameterKeys(stack[index]))
+                    throw new NotSupportedException("Native optical flow supports one bounded shutter stage.");
+                upstreamCount=index;
+                // Static upstream kernels and grade are evaluated for every
+                // reconstructed exposure sample. Animated or alpha-changing
+                // prefixes need a per-sample descriptor program and retain software.
+                if(stack.Take(index).Any(e=>StackEffectRules.HasKeys(e) ||
+                    e.Kind is StackEffectKind.AnimatedFilmGrain or StackEffectKind.DropShadow ||
+                    StackEffectRules.IsTemporal(e.Kind)))
+                    throw new NotSupportedException("Animated, temporal or alpha-changing optical shutter prefixes require software rendering.");
+                stack=stack.Where(e=>e.Kind!=StackEffectKind.OpticalFlowMotionBlur).ToArray();
             }
             if (stack.Length > StackEffectRules.MaxPerClip || stack.Any(e => !NativeEffect(e.Kind)))
                 throw new NotSupportedException("Native GPU supports up to 32 stack effects.");
@@ -510,7 +519,10 @@ internal sealed class GpuCompositePlan
                 throw new NotSupportedException("Native secondaries require original SDR, supported upstream primary grade and bounded stack.");
             if (stack.Length + secondaryCount + stackedSecondaries > StackEffectRules.MaxPerClip)
                 throw new NotSupportedException("Expanded native colour-look descriptors exceed the ordered stack budget.");
-            bool orderedEffects = secondaryCount != 0 || stackedSecondaries != 0 || stack.Length > 4 || animatedEndpoints || stack.Any(e => NewRasterEffect(e.Kind)) ||
+            bool shutterPrefix=shutter && (upstreamCount>0 || !grade.IsNeutral || fx.EffectPreset!=ClipEffectPreset.None);
+            if(shutterPrefix && (activeMasks.Length>0 || nativeHdr && clip.ColourInfo?.Profile!=working))
+                throw new NotSupportedException("Masked or mixed-transfer shutter prefixes require software rendering.");
+            bool orderedEffects = shutterPrefix || secondaryCount != 0 || stackedSecondaries != 0 || stack.Length > 4 || animatedEndpoints || stack.Any(e => NewRasterEffect(e.Kind)) ||
                 (expandedKind && (!grade.IsNeutral || fx.EffectPreset != ClipEffectPreset.None)) ||
                 legacySpatialConflict ||
                 (stack.Length > 1 && stack.Any(e => ExpandedSpatial(e.Kind))) ||
@@ -525,9 +537,8 @@ internal sealed class GpuCompositePlan
             if (flow && (clip.SoftwareEffectStack is not null ||
                 Math.Abs(clip.SoftwareEffectTimeOffset)>1e-8 ||
                 (geometry is { } raster && (raster.RasterWidth < 8 || raster.RasterHeight < 8 ||
-                    raster.RasterWidth > 4096 || raster.RasterHeight > 2160)) || (shutter &&
-                (fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral))))
-                throw new NotSupportedException("Native optical flow requires bounded rasters and a neutral upstream shutter stage.");
+                    raster.RasterWidth > 4096 || raster.RasterHeight > 2160))))
+                throw new NotSupportedException("Native optical flow requires bounded source rasters.");
             bool expanded = orderedEffects || expandedKind;
             if (expanded && ((!nativeHdr && clip.ColourInfo?.BitDepth > 8) || clip.SoftwareEffectStack is not null ||
                 Math.Abs(clip.SoftwareEffectTimeOffset) > 1e-8))
@@ -1038,6 +1049,10 @@ internal sealed class GpuCompositePlan
             if (l.OrderedEffects)
                 foreach (var stage in NativeAdvancedGrade.Stages(grade,1,l.GradeLuts))
                     param.OrderedStack[orderedIndex++] = stage;
+            var upstream=fx.EffectStack?.Where(e=>e.Enabled && e.Kind!=StackEffectKind.OpticalFlowMotionBlur ||
+                GpuOpticalFlowTiming.IsActiveShutter(e)).TakeWhile(e=>!GpuOpticalFlowTiming.IsActiveShutter(e)).Count()??0;
+            bool hasPrefix=param.Additional.W==5 && (upstream>0 || !grade.IsNeutral || fx.EffectPreset!=ClipEffectPreset.None);
+            int prefixDescriptors=orderedIndex;
             for (var j = 0; j < enabled.Length; j++)
             {
                 var effect = enabled[j];
@@ -1166,6 +1181,7 @@ internal sealed class GpuCompositePlan
                                 param.OrderedStack[orderedIndex++] = stage;
                     }
                 }
+                if(hasPrefix && j<upstream)prefixDescriptors=orderedIndex;
                 switch (j)
                 {
                     case 0: param.Effect0 = effectValue; break;
@@ -1174,6 +1190,9 @@ internal sealed class GpuCompositePlan
                     case 3: param.Effect3 = effectValue; break;
                 }
             }
+            // 1 denotes scheduled reconstruction without a prefix; 2+n
+            // denotes the first n ordered descriptors plus preset/base grade.
+            if(hasPrefix)param.FlowControl.Z=2+prefixDescriptors;
             output[i] = param;
         }
         return (times, output);
