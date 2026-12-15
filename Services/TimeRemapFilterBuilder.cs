@@ -147,7 +147,16 @@ internal static class TimeRemapFilterBuilder
     // Never reverse the original VFR packet cadence. Map chronological source
     // PTS to a forward output clock, sample that exact CFR lattice, then reverse
     // the sampled frames. The inclusive final anchor is the first output frame.
-    private static string OpticalReverse(RenderClip clip,SequenceFrameRate rate,double seek)
+    private static string OpticalReverse(RenderClip clip,SequenceFrameRate rate,double seek) =>
+        OpticalReverseChronological(clip,rate,seek)+"reverse,settb="+rate.Denominator+"/"+rate.Numerator+",setpts=N,";
+
+    internal static bool NeedsOpticalReverse(RenderClip clip)=>!clip.IsAudio && !clip.IsStillImage &&
+        clip.TimeRemap.Enabled && clip.TimeRemap.Reverse && !clip.TimeRemap.Freeze &&
+        clip.TimeRemap.FrameInterpolation==TimeRemapInterpolation.OpticalFlow;
+
+    // The spool renderer consumes this same forward lattice, without
+    // buffering the entire reversed clip in FFmpeg's reverse filter.
+    internal static string OpticalReverseChronological(RenderClip clip,SequenceFrameRate rate,double seek)
     {
         long count=SequenceTimecode.LastExclusive(clip.Duration,rate);
         if(count<1)throw new NotSupportedException("Optical reverse requires at least one output frame.");
@@ -168,7 +177,7 @@ internal static class TimeRemapFilterBuilder
             InterpolationFilter(clip,rate,"mci")+
             $"fps={rate.Ffmpeg}:start_time={Precise(lead)},setpts=PTS-STARTPTS,"+
             $"tpad=stop_mode=clone:stop_duration={Precise(clip.Duration+2/rate.Value)},"+
-            $"trim=end_frame={count},reverse,settb={rate.Denominator}/{rate.Numerator},setpts=N,";
+            $"trim=end_frame={count},settb={rate.Denominator}/{rate.Numerator},setpts=N,";
     }
 
     // minterpolate only accepts 8-bit formats. Do not silently quantize a
