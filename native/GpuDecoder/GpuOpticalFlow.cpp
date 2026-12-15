@@ -4,6 +4,10 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <array>
+#include <algorithm>
+#include <memory>
+#include <vector>
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -293,4 +297,104 @@ void GpuOpticalFlow::Synthesize(ID3D11DeviceContext* c,float t,float shutter,boo
     ID3D11ShaderResourceView* inputs[5]{first_.Get(),second_.Get(),forward_.srv.Get(),backward_.srv.Get(),cut_.srv.Get()};
     Dispatch(c,synthesize_.Get(),output_,inputs,p,width_,height_);
     outputReady_=true;
+}
+
+
+// Optional translation tracking seed. The existing grayscale decoder and
+// CPU bidirectional verifier remain authoritative. Only compact fields are
+// read back; production video synthesis continues to be GPU-resident.
+namespace {
+class TrackingFlowSession {
+    static constexpr UINT W=512,H=288,GW=W/8,GH=H/8;
+    ComPtr<ID3D11Device> device;
+    ComPtr<ID3D11DeviceContext> context;
+    std::unique_ptr<GpuOpticalFlow> engine;
+    std::array<ComPtr<ID3D11Texture2D>,2> inputs,staging;
+    std::array<ComPtr<ID3D11ShaderResourceView>,2> views;
+    ComPtr<ID3D11Query> fence;
+    std::vector<unsigned> rgba=std::vector<unsigned>(W*H);
+    using Vector=std::array<float,4>;
+    std::array<std::vector<Vector>,2> fields{
+        std::vector<Vector>(GW*GH),std::vector<Vector>(GW*GH)};
+public:
+    TrackingFlowSession() {
+        D3D_FEATURE_LEVEL level=D3D_FEATURE_LEVEL_11_0;
+        Check(D3D11CreateDevice(nullptr,D3D_DRIVER_TYPE_HARDWARE,nullptr,0,&level,1,
+            D3D11_SDK_VERSION,&device,nullptr,&context),"Cannot open optical flow tracking device.");
+        engine=std::make_unique<GpuOpticalFlow>(device.Get(),W,H);
+        D3D11_TEXTURE2D_DESC d{};
+        d.Width=W;d.Height=H;d.MipLevels=d.ArraySize=1;d.SampleDesc.Count=1;
+        d.Format=DXGI_FORMAT_R8G8B8A8_UNORM;d.Usage=D3D11_USAGE_DEFAULT;
+        d.BindFlags=D3D11_BIND_SHADER_RESOURCE;
+        for(int i=0;i<2;i++) {
+            Check(device->CreateTexture2D(&d,nullptr,&inputs[i]),"Tracking flow input allocation.");
+            Check(device->CreateShaderResourceView(inputs[i].Get(),nullptr,&views[i]),"Tracking flow input view.");
+        }
+        d.Width=GW;d.Height=GH;d.Format=DXGI_FORMAT_R32G32B32A32_FLOAT;
+        d.Usage=D3D11_USAGE_STAGING;d.BindFlags=0;d.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+        for(auto& t:staging)Check(device->CreateTexture2D(&d,nullptr,&t),"Tracking field staging.");
+        D3D11_QUERY_DESC q{D3D11_QUERY_EVENT,0};
+        Check(device->CreateQuery(&q,&fence),"Tracking flow fence.");
+    }
+    bool Predict(const unsigned char* a,const unsigned char* b,float x,float y,float& dx,float& dy) {
+        for(int i=0;i<2;i++) {
+            const auto* src=i?b:a;
+            for(UINT p=0;p<W*H;p++)rgba[p]=0xff000000u|0x010101u*src[p];
+            context->UpdateSubresource(inputs[i].Get(),0,nullptr,rgba.data(),W*4,0);
+        }
+        engine->Estimate(context.Get(),views[0].Get(),views[1].Get());
+        ID3D11ShaderResourceView* flow[]={engine->Forward(),engine->Backward()};
+        for(int i=0;i<2;i++) {
+            ComPtr<ID3D11Resource> src;flow[i]->GetResource(&src);
+            context->CopyResource(staging[i].Get(),src.Get());
+        }
+        context->End(fence.Get()); context->Flush();
+        auto start=GetTickCount64();
+        for(;;) {
+            HRESULT hr=context->GetData(fence.Get(),nullptr,0,D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if(hr==S_OK)break;
+            if(hr!=S_FALSE || GetTickCount64()-start>250)
+                throw std::runtime_error("GPU tracking flow fence timeout.");
+            Sleep(1);
+        }
+        for(int i=0;i<2;i++) {
+            D3D11_MAPPED_SUBRESOURCE map{};
+            Check(context->Map(staging[i].Get(),0,D3D11_MAP_READ,0,&map),"Tracking field map.");
+            for(UINT row=0;row<GH;row++)std::memcpy(fields[i].data()+row*GW,
+                static_cast<const char*>(map.pData)+row*map.RowPitch,GW*sizeof(Vector));
+            context->Unmap(staging[i].Get(),0);
+        }
+        const int gx=static_cast<int>(std::round((x-4)/8)),gy=static_cast<int>(std::round((y-4)/8));
+        float sum=0;dx=dy=0;int accepted=0;
+        for(int yy=gy-1;yy<=gy+1;yy++)for(int xx=gx-1;xx<=gx+1;xx++) {
+            if(xx<0 || yy<0 || xx>=static_cast<int>(GW) || yy>=static_cast<int>(GH))continue;
+            const auto& f=fields[0][yy*GW+xx];
+            if(f[3]<.55f || f[2]>.12f || !std::isfinite(f[0]) || !std::isfinite(f[1]))continue;
+            int bx=xx+static_cast<int>(std::round(f[0]/8)),by=yy+static_cast<int>(std::round(f[1]/8));
+            if(bx<0 || by<0 || bx>=static_cast<int>(GW) || by>=static_cast<int>(GH))continue;
+            const auto& g=fields[1][by*GW+bx];
+            if(g[3]<.55f || std::hypot(f[0]+g[0],f[1]+g[1])>2)continue;
+            float weight=std::min(f[3],g[3]);
+            dx+=f[0]*weight;dy+=f[1]*weight;sum+=weight;++accepted;
+        }
+        if(accepted<3 || sum<1.5f)return false;
+        dx/=sum;dy/=sum;
+        return std::isfinite(dx)&&std::isfinite(dy)&&std::hypot(dx,dy)<=34;
+    }
+};
+}
+extern "C" {
+__declspec(dllexport) void* __cdecl cv_flow_tracker_open() noexcept {
+    try {return new TrackingFlowSession();} catch(...) {return nullptr;}
+}
+__declspec(dllexport) int __cdecl cv_flow_tracker_predict(void* h,const unsigned char* a,
+    const unsigned char* b,int length,float x,float y,float* dx,float* dy) noexcept {
+    if(!h || !a || !b || length!=512*288 || !dx || !dy ||
+       !std::isfinite(x)||!std::isfinite(y)||x<0||x>=512||y<0||y>=288)return -1;
+    try {return static_cast<TrackingFlowSession*>(h)->Predict(a,b,x,y,*dx,*dy)?0:1;}
+    catch(...) {return -1;}
+}
+__declspec(dllexport) void __cdecl cv_flow_tracker_close(void* h) noexcept {
+    delete static_cast<TrackingFlowSession*>(h);
+}
 }
