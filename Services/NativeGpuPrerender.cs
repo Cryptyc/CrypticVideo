@@ -39,6 +39,11 @@ internal static class NativeGpuPrerender
             c.NestedSequence is not null || c.PreviewVideoPath is not null ||
             c.PreviewIntermediate is not null || c.TimeRemap.Enabled ||
             c.StableVideoClock || c.Keyframes.Count != 0 ||
+            c.Effects.Grade is { Enabled: true, IsNeutral: false } ||
+            c.Effects.EffectPreset is not (ClipEffectPreset.None or ClipEffectPreset.Grayscale) ||
+            c.BlendMode != ClipBlendMode.Normal || c.CaptionText is not null ||
+            c.Effects.Key is { Mode: not VideoKeyMode.Off } ||
+            c.SourceEffects?.Any(e=>e.Enabled && !StackEffectRules.IsAudio(e.Kind)) == true ||
             !GpuCompositePlan.SupportsHdrSource(c.ColourInfo) ||
             c.VideoTransition != VideoTransitionKind.None || c.VideoFadeIn != 0 ||
             c.VideoFadeOut != 0 || c.VideoFadeLead > 1e-8 ||
