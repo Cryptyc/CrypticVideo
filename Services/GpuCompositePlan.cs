@@ -288,6 +288,24 @@ internal sealed class GpuCompositePlan
             var masks=activeMasks.Where(m=>m.Application!=MaskApplication.CornerPin).ToArray();
             var pin=pins.FirstOrDefault();
             var grade = fx.Grade is { Enabled: true } g ? g : new ColorGrade();
+            var sourceAsset = adjustment ? null : media.FirstOrDefault(m => string.Equals(m.FilePath,
+                clip.SourcePath, StringComparison.OrdinalIgnoreCase));
+            GpuDeliveryGeometry? geometry = null;
+            if (deliveryCanvas && !adjustment)
+            {
+                if (sourceAsset is null || sourceAsset.IsMissing || sourceAsset.Width <= 0 ||
+                    sourceAsset.Height <= 0 || sourceAsset.RotationDegrees != 0)
+                    throw new NotSupportedException("Native delivery requires known original source geometry.");
+                bool differentAspect = (long)sourceAsset.Width * outputCanvas.Height !=
+                    (long)sourceAsset.Height * outputCanvas.Width;
+                if (differentAspect || letterboxed || (clip.Fit != CanvasFit.Fit && pin is null))
+                {
+                    if (pin is not null || temporalCount != 0)
+                        throw new NotSupportedException("Mixed-aspect corner pin and temporal history require software rendering.");
+                    geometry = GpuDeliveryGeometry.Create(sequence.Settings, deliveryWidth, deliveryHeight,
+                        sourceAsset.Width, sourceAsset.Height, clip.Fit);
+                }
+            }
             // The first native projective path is deliberately restricted
             // to canvas-stretched, neutral overlays. The software pipeline
             // evaluates masks/effects before the warp, then transforms it;
@@ -319,6 +337,12 @@ internal sealed class GpuCompositePlan
                 (stack.Length > 1 && stack.Any(e => ExpandedSpatial(e.Kind))) ||
                 (stack.Any(e => e.Kind is StackEffectKind.Vignette or StackEffectKind.LensFlare) &&
                     stack.Any(e => e.Kind is not (StackEffectKind.Vignette or StackEffectKind.LensFlare)));
+            // Dedicated SDR source rasters run the existing ordered stack
+            // before transform, even for a single grade/preset. Masks are
+            // subsequently baked on the source raster, not the canvas.
+            if (geometry is not null && !nativeHdr &&
+                (stack.Length != 0 || fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral))
+                orderedEffects = true;
             bool expanded = orderedEffects || expandedKind;
             if (expanded && (clip.ColourInfo?.BitDepth > 8 || clip.SoftwareEffectStack is not null ||
                 Math.Abs(clip.SoftwareEffectTimeOffset) > 1e-8))
@@ -328,7 +352,8 @@ internal sealed class GpuCompositePlan
             if (orderedEffects && (activeMasks.Any(m => m.Application == MaskApplication.CornerPin) ||
                 (adjustment && stack.Any(e => e.Kind == StackEffectKind.DropShadow))))
                 throw new NotSupportedException("Ordered GPU supports effect and visibility masks, but not corner pin or adjustment shadow.");
-            if (stack.Any(e => ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind)) || orderedEffects)
+            if (geometry is null &&
+                (stack.Any(e => ExpandedSpatial(e.Kind) || NewRasterEffect(e.Kind)) || orderedEffects))
             {
                 if ((!orderedEffects && (stack.Count(e => ExpandedSpatial(e.Kind)) != 1 ||
                     !ExpandedSpatial(stack[0].Kind) ||
@@ -353,37 +378,12 @@ internal sealed class GpuCompositePlan
                     "Complex LUTs, curves and three-way colour wheels " +
                     "still require the colour-managed FFmpeg backend.");
 
-            GpuDeliveryGeometry? geometry = null;
             if (adjustment && letterboxed)
                 throw new NotSupportedException("Letterboxed adjustment layers require the software canvas.");
             if (!adjustment)
             {
-                var sourceAsset = media.FirstOrDefault(m => string.Equals(m.FilePath,
-                    clip.SourcePath, StringComparison.OrdinalIgnoreCase));
-                if (deliveryCanvas)
-                {
-                    if (sourceAsset is null || sourceAsset.IsMissing || sourceAsset.Width <= 0 ||
-                        sourceAsset.Height <= 0 || sourceAsset.RotationDegrees != 0)
-                        throw new NotSupportedException("Native delivery requires known original source geometry.");
-                    bool differentAspect = (long)sourceAsset.Width * outputCanvas.Height !=
-                        (long)sourceAsset.Height * outputCanvas.Width;
-                    if (differentAspect || letterboxed || (clip.Fit != CanvasFit.Fit && pin is null))
-                    {
-                        // These effects operate on the scaled source raster,
-                        // not a padded canvas. Do not silently change their order
-                        // or sampling; extend this admission only with parity.
-                        if (activeMasks.Length != 0 || stack.Length != 0 ||
-                            fx.EffectPreset != ClipEffectPreset.None || !grade.IsNeutral ||
-                            Math.Abs(fx.RotationDegrees) > 1e-6 ||
-                            clip.Keyframes.Any(k => k.Property == ClipKeyframeProperty.Rotation) ||
-                            clip.VideoTransition is not (VideoTransitionKind.None or VideoTransitionKind.Dissolve))
-                            throw new NotSupportedException("Mixed-aspect masks, raster effects, rotation and motion transitions require software rendering.");
-                        geometry = GpuDeliveryGeometry.Create(sequence.Settings, deliveryWidth, deliveryHeight,
-                            sourceAsset.Width, sourceAsset.Height, clip.Fit);
-                    }
-                }
                 // Preserve the existing preview and spatial-effect admission.
-                if (clip.IsStillImage && expanded)
+                if (geometry is null && clip.IsStillImage && expanded)
                 {
                     var still = media.FirstOrDefault(m => string.Equals(m.FilePath,
                         clip.SourcePath, StringComparison.OrdinalIgnoreCase));
@@ -391,7 +391,7 @@ internal sealed class GpuCompositePlan
                         Math.Abs(still.Width / (double)still.Height - aspect) > .005)
                         throw new NotSupportedException("Canvas-relative effects need a canvas-matched native source.");
                 }
-                if (clip.IsStillImage && masks.Length > 0)
+                if (geometry is null && clip.IsStillImage && masks.Length > 0)
                 {
                     var stillMaskAsset = media.FirstOrDefault(m => string.Equals(m.FilePath,
                         clip.SourcePath, StringComparison.OrdinalIgnoreCase));
@@ -659,9 +659,35 @@ internal sealed class GpuCompositePlan
             }
             if (l.DeliveryGeometry is { } geometry)
             {
-                // Export ABI 5: mode -2 reserves three polygon registers
-                // for rectangle geometry. Admission excludes all masks/pins.
+                // Export-only mode -2: geometry occupies the legacy polygon
+                // registers; real mask geometry is in the independent bank.
+                // Flags preserve constant rotation bounds and scale rounding.
                 param.Operation.Y = -2;
+                param.Polygon1 = new Vector4(
+                    Math.Abs(fx.RotationDegrees) > .0001 ||
+                        clip.Keyframes.Any(k => k.Property == ClipKeyframeProperty.Rotation) ? 1 : 0,
+                    Math.Abs(fx.Zoom - 1) > .0001 ||
+                        clip.Keyframes.Any(k => k.Property == ClipKeyframeProperty.Zoom) ? 1 : 0,
+                    geometry.RasterWidth / geometry.Layer.Z / _positionSpace.X, 0);
+                if (ProfessionalTransitionLibrary.IsProfessional(clip.VideoTransition))
+                {
+                    var originalLength = clip.TransitionFullDuration > 0 ? clip.TransitionFullDuration : clip.Duration;
+                    double Progress(double start, double length) => length <= 1e-6 ? 1 :
+                        ClipKeyframeMath.Ease(Math.Clamp((local + clip.MaskLocalStart - start) / length, 0, 1), easing);
+                    param.Transition.Y = (float)Progress(0, clip.VideoFadeIn);
+                    param.Transition.Z = clip.VideoFadeOut <= 1e-6 ? 1 :
+                        1 - (float)Progress(originalLength - clip.VideoFadeOut, clip.VideoFadeOut);
+                    float Position(ClipKeyframeProperty property, double time, float divisor) =>
+                        (float)ClipKeyframeMath.Evaluate(fx, clip.Keyframes, property,
+                            time - clip.MaskLocalStart) / divisor;
+                    var enter = clip.VideoFadeIn / 2;
+                    var exit = originalLength - clip.VideoFadeOut / 2;
+                    param.Polygon0 = new Vector4(
+                        Position(ClipKeyframeProperty.PositionX, enter, _positionSpace.X),
+                        Position(ClipKeyframeProperty.PositionY, enter, _positionSpace.Y),
+                        Position(ClipKeyframeProperty.PositionX, exit, _positionSpace.X),
+                        Position(ClipKeyframeProperty.PositionY, exit, _positionSpace.Y));
+                }
                 param.Polygon5 = geometry.Canvas;
                 param.Polygon6 = geometry.Layer;
                 param.Polygon7 = new Vector4(0, 0, 1, 1);

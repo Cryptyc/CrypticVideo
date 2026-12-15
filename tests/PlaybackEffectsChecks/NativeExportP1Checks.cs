@@ -100,6 +100,14 @@ internal static class NativeExportP1Checks
             Effects = new ClipEffects(Zoom: 1.1, PositionY: 60, Opacity: .75) };
         await RenderNativeAsync(seq with { Clips = new[] { moved, back } },
             settings with { Destination = Path.Combine(directory, "fill-pan-zoom.mp4") });
+        var graded = front with { Effects = new ClipEffects(RotationDegrees: 15, Zoom: .9,
+            EffectStack: new[] { StackEffectRules.Create(StackEffectKind.Grayscale),
+                StackEffectRules.Create(StackEffectKind.Blur) }) };
+        await RenderNativeAsync(seq with { Clips = new[] { graded, back } },
+            settings with { Destination = Path.Combine(directory, "mixed-ordered-rotation.mp4") });
+        var slide = front with { VideoTransition = VideoTransitionKind.SlideLeft, VideoFadeIn = 1 };
+        await RenderNativeAsync(seq with { Clips = new[] { slide, back } },
+            settings with { Destination = Path.Combine(directory, "mixed-slide.mp4") });
         var image = Clip(png, still, 0, duration, still: true);
         await RenderNativeAsync(seq with { Clips = new[] { image, back } },
             settings with { Destination = Path.Combine(directory, "mixed-png.mp4") });

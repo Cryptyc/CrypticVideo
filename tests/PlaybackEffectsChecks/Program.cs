@@ -1571,17 +1571,17 @@ Check("native GPU export admission preserves software, HDR, professional and fra
         Expect(BitConverter.ToInt32(header, header.Length - 8) == 608 &&
             BitConverter.ToInt32(header, header.Length - 4) == 1080,
             "Export protocol omitted dedicated decoder dimensions");
-        bool previewRejected = false, rotatedRejected = false;
+        bool previewRejected = false;
         try { GpuCompositePlan.Build(mixed, new[] { asset }); }
         catch (NotSupportedException) { previewRejected = true; }
-        try
-        {
-            GpuCompositePlan.Build(mixed with { Clips = new[] { mixed.Clips[0] with {
-                Effects = new ClipEffects(RotationDegrees: 15) } } }, new[] { asset },
-                deliveryCanvas: true, deliveryWidth: 1920, deliveryHeight: 1080);
-        }
-        catch (NotSupportedException) { rotatedRejected = true; }
-        Expect(previewRejected && rotatedRejected, "Unsafe geometry escaped conservative admission");
+        var rotated = GpuCompositePlan.Build(mixed with { Clips = new[] { mixed.Clips[0] with {
+            Effects = new ClipEffects(RotationDegrees: 15,
+                EffectStack: new[] { StackEffectRules.Create(StackEffectKind.Grayscale) }) } } },
+            new[] { asset }, deliveryCanvas: true, deliveryWidth: 1920, deliveryHeight: 1080);
+        var uniform = rotated.EvaluateExport(0, rate).Layers.Single();
+        Expect(previewRejected && uniform.Operation.Y == -2 && uniform.Polygon1.X == 1 &&
+            uniform.AdvancedColour.W == 1 && uniform.OrderedStack[0].Value.X == 1,
+            "Dedicated delivery raster must apply ordered effects before pixel-space rotation");
     }
     finally { File.Delete(geometryFile); }
     Expect(!NativeGpuExportService.SupportsSettings(sequence, settings, background: true),
