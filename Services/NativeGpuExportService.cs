@@ -327,7 +327,8 @@ internal static class NativeGpuExportService
     }
 
     internal static async Task<ExportResult> RenderAsync(RenderSequence sequence,
-        ExportSettings settings, IProgress<RenderProgress>? progress, CancellationToken token)
+        ExportSettings settings, IProgress<RenderProgress>? progress, CancellationToken token,
+        long? maximumVideoBytes = null)
     {
         if (!ShouldTry(sequence, settings, background: false))
             throw new NotSupportedException("Native GPU export is not eligible.");
@@ -404,11 +405,13 @@ internal static class NativeGpuExportService
                 string encoderName;
                 using (RendererProfiler.Measure("Native export encode phase"))
                     encoderName = await NativeExportWorker.EncodeAsync(plan, sequence, settings,
-                        video, count, progress, token).ConfigureAwait(false);
+                        video, count, progress, token, maximumOutputBytes: maximumVideoBytes).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 progress?.Report(new RenderProgress(.88, "Mixing audio and muxing native video…"));
                 using (RendererProfiler.Measure("Native export audio mux phase"))
                     await MuxAsync(sequence, settings, video, output, script, token).ConfigureAwait(false);
+                if (maximumVideoBytes is { } maximum && new FileInfo(output).Length > maximum)
+                    throw new IOException("Native mux exceeded its output allowance.");
                 progress?.Report(new RenderProgress(.94, "Checking native export frame count and colour…"));
                 var expectedAudioSamples = await ExpectedAudioSamplesAsync(sequence, settings, script, token).ConfigureAwait(false);
                 await ValidateContainerAsync(sequence, settings, output, count, expectedAudioSamples, token).ConfigureAwait(false);
