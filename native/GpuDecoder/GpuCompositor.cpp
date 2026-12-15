@@ -4139,7 +4139,7 @@ public:
                             CheckNewScratchBytes(bytes);
                             // Publish only a complete workspace; allocation retries
                             // must never see a flow object with missing private inputs.
-                            auto engine=std::make_unique<GpuOpticalFlow>(_device.Get(),flowWidth,flowHeight,source.hdrProfile);
+                            auto engine=std::make_unique<GpuOpticalFlow>(_device.Get(),flowWidth,flowHeight,source.hdrProfile,!_exportEncoder && !_pngEncoder && !_transparent);
                             std::array<ComPtr<ID3D11Texture2D>,2> frames;
                             std::array<ComPtr<ID3D11ShaderResourceView>,2> views;
                             D3D11_TEXTURE2D_DESC desc{}; source.texture->GetDesc(&desc);
