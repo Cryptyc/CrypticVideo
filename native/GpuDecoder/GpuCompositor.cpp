@@ -2215,6 +2215,11 @@ class Compositor {
                 const UINT w=source.exportWidth?source.exportWidth:_width,h=source.exportHeight?source.exportHeight:_height;
                 bytes+=GpuOpticalFlow::RequiredBytes(w,h)+8ull*w*h;
             }
+            if(layers[i].additional.w==5 && (!_sources[i]->flow || !_sources[i]->flow->HasExposureStorage())) {
+                const auto& source=*_sources[i];
+                const UINT w=source.exportWidth?source.exportWidth:_width,h=source.exportHeight?source.exportHeight:_height;
+                bytes+=GpuOpticalFlow::ExposureBytes(w,h);
+            }
         }
         if(ordered)
             for(const auto& target:_effectScratch)if(!target.texture)bytes+=pixels*8;
@@ -4125,50 +4130,99 @@ public:
                             }
                         }
                         if(bracketMode) {
+                            double cachedFirst=(!_scrubAdmissionDisabled && _identityFresh[i])?source.flowFirst:-1;
+                            double cachedSecond=cachedFirst>=0?source.flowSecond:-1;
+                            source.flowFirst=source.flowSecond=-1;
+                            double previousSample=-1,previousUpper=-1;
                             const double target=times[i];
-                            // Causal shutter uses the preceding interval at an exact PTS.
-                            const double request=blurMode?std::max(0.0,target-1e-6):target;
-                            const bool cached=!_scrubAdmissionDisabled && _identityFresh[i] &&
-                                source.flowFirst>=0 && source.flowSecond>source.flowFirst &&
-                                request>=source.flowFirst && request<source.flowSecond;
-                            if(!cached) {
-                                source.flowFirst=source.flowSecond=-1;
-                                struct PairCopy {
-                                    Compositor* self; Source* source;
-                                    bool* submitted; bool* attempted; bool* complete;
-                                    double pts[2]{-1,-1};
-                                } copy{this,&source,&submitted,&fenceAttempted,&fenceComplete};
-                                const auto consume=+[](void* opaque,int index,double timestamp,int depth) {
-                                    auto& c=*static_cast<PairCopy*>(opaque);
-                                    auto& s=*c.source;
-                                    if(index<0 || index>1 || !std::isfinite(timestamp) || timestamp<0 ||
-                                        s.mutex->AcquireSync(1,40)!=S_OK)
-                                        throw std::runtime_error("Cannot acquire bracket texture.");
-                                    s.acquired=true;
-                                    if(depth!=(s.hdrProfile?10:8))throw std::runtime_error("Optical flow bracket bit depth changed.");
-                                    *c.submitted=true; *c.attempted=false; *c.complete=false;
-                                    c.self->_context->CopyResource(s.flowFrames[index].Get(),s.texture.Get());
-                                    *c.attempted=true; c.self->WaitFence(); *c.complete=true;
-                                    auto released=s.mutex->ReleaseSync(0);s.acquired=false;
-                                    if(released!=S_OK) {c.self->_poolHealthy=false;throw std::runtime_error("Bracket texture release failed.");}
-                                    *c.submitted=false; *c.attempted=false; *c.complete=false;
-                                    c.pts[index]=timestamp;
-                                };
-                                const int status=cv_gpu_decode_bracket(source.decoder,request,consume,&copy);
-                                _inputWaitMs+=cv_gpu_input_wait_ms(source.decoder);
-                                if(status!=0 || copy.pts[0]<0 || copy.pts[0]>request+1e-7 ||
-                                    (copy.pts[1]>=0 && copy.pts[1]<=request))
-                                    throw std::runtime_error("Cannot certify optical flow PTS bracket.");
-                                first=copy.pts[0];second=copy.pts[1];
-                                if(second<0) {
-                                    source.flowSingle=true;source.flowActive=true;source.repeatableFrame=false;
-                                    source.scrubPts=std::numeric_limits<int64_t>::min();
-                                    continue;
+                            // Trailing shutter covers up to two sequence frame periods,
+                            // bounded by the original clip start and nine samples.
+                            const double exposure=blurMode?std::min({2.0*d/n*strength,
+                                static_cast<double>(timing.w),target}):0.0;
+                            const bool integrate=exposure>1e-8;
+                            const int samples=integrate?9:1;
+                            if(integrate) {
+                                if(!source.flow->HasExposureStorage())
+                                    CheckNewScratchBytes(GpuOpticalFlow::ExposureBytes(flowWidth,flowHeight));
+                                source.flow->BeginExposure(_context.Get());
+                            }
+                            for(int sample=0;sample<samples;sample++) {
+                                const double at=integrate?target-exposure+exposure*sample/(samples-1):target;
+                                // A tiny backward request at exact PTS lets the shutter
+                                // classify the preceding cut even at an interval endpoint.
+                                const double request=integrate?std::max(0.0,at-1e-6):at;
+                                const bool cached=cachedFirst>=0 && cachedSecond>cachedFirst &&
+                                    request>=cachedFirst && request<cachedSecond;
+                                if(!cached) {
+                                    struct PairCopy {
+                                        Compositor* self; Source* source;
+                                        bool* submitted; bool* attempted; bool* complete;
+                                        double pts[2]{-1,-1};
+                                    } copy{this,&source,&submitted,&fenceAttempted,&fenceComplete};
+                                    const auto consume=+[](void* opaque,int index,double timestamp,int depth) {
+                                        auto& c=*static_cast<PairCopy*>(opaque);
+                                        auto& s=*c.source;
+                                        if(index<0 || index>1 || !std::isfinite(timestamp) || timestamp<0 ||
+                                            s.mutex->AcquireSync(1,40)!=S_OK)
+                                            throw std::runtime_error("Cannot acquire bracket texture.");
+                                        s.acquired=true;
+                                        if(depth!=(s.hdrProfile?10:8))throw std::runtime_error("Optical flow bracket bit depth changed.");
+                                        *c.submitted=true; *c.attempted=false; *c.complete=false;
+                                        c.self->_context->CopyResource(s.flowFrames[index].Get(),s.texture.Get());
+                                        *c.attempted=true; c.self->WaitFence(); *c.complete=true;
+                                        auto released=s.mutex->ReleaseSync(0);s.acquired=false;
+                                        if(released!=S_OK) {c.self->_poolHealthy=false;throw std::runtime_error("Bracket texture release failed.");}
+                                        *c.submitted=false; *c.attempted=false; *c.complete=false;
+                                        c.pts[index]=timestamp;
+                                    };
+                                    const int status=cv_gpu_decode_bracket(source.decoder,request,consume,&copy);
+                                    _inputWaitMs+=cv_gpu_input_wait_ms(source.decoder);
+                                    if(status!=0 || copy.pts[0]<0 || copy.pts[0]>request+1e-7 ||
+                                        (copy.pts[1]>=0 && copy.pts[1]<=request))
+                                        throw std::runtime_error("Cannot certify optical flow PTS bracket.");
+                                    cachedFirst=copy.pts[0];cachedSecond=copy.pts[1];
+                                    if(cachedSecond>=0) {
+                                        submitted=true;
+                                        source.flow->Estimate(_context.Get(),source.flowViews[0].Get(),source.flowViews[1].Get());
+                                    }
                                 }
-                                submitted=true;
-                                source.flow->Estimate(_context.Get(),source.flowViews[0].Get(),source.flowViews[1].Get());
-                            } else {first=source.flowFirst;second=source.flowSecond;}
-                            phase=static_cast<float>(std::clamp((target-first)/(second-first),0.0,1.0));
+                                source.flowSingle=cachedSecond<0;
+                                ID3D11ShaderResourceView* image=source.flowViews[0].Get();
+                                bool crossedCut=false;
+                                if(!source.flowSingle) {
+                                    phase=static_cast<float>(std::clamp((at-cachedFirst)/(cachedSecond-cachedFirst),0.0,1.0));
+                                    submitted=true;
+                                    source.flow->Synthesize(_context.Get(),phase);
+                                    image=source.flow->Output();
+                                    const double midpoint=(cachedFirst+cachedSecond)*.5;
+                                    crossedCut=sample>0 && previousSample<midpoint && at>=midpoint;
+                                }
+                                if(integrate) {
+                                    // If a sparse sample skipped an entire uncertified
+                                    // source interval, discard old exposure conservatively.
+                                    const bool gap=sample>0 && cachedFirst>previousUpper+1e-7;
+                                    submitted=true;
+                                    source.flow->AccumulateExposure(_context.Get(),image,crossedCut,gap);
+                                }
+                                previousSample=at;
+                                previousUpper=source.flowSingle?cachedFirst:cachedSecond;
+                                if(submitted) {
+                                    fenceAttempted=true;WaitFence();fenceComplete=true;
+                                    submitted=false;fenceAttempted=false;fenceComplete=false;
+                                }
+                            }
+                            if(integrate) {
+                                submitted=true;source.flow->FinishExposure(_context.Get());
+                                fenceAttempted=true;WaitFence();fenceComplete=true;
+                                submitted=false;fenceAttempted=false;fenceComplete=false;
+                                source.flowSingle=false;
+                            }
+                            if(_identityFresh[i] && cachedSecond>cachedFirst) {
+                                source.flowFirst=cachedFirst;source.flowSecond=cachedSecond;
+                            }
+                            source.flowActive=true;source.repeatableFrame=false;
+                            source.scrubPts=std::numeric_limits<int64_t>::min();
+                            continue;
                         } else if(_scrubAdmissionDisabled || !_identityFresh[i] || source.flowFirst!=first || source.flowSecond!=second) {
                             source.flowFirst=source.flowSecond=-1;
                             for(int k=0;k<2;k++) {
@@ -4192,9 +4246,7 @@ public:
                             source.flow->Estimate(_context.Get(),source.flowViews[0].Get(),source.flowViews[1].Get());
                         }
                         submitted=true; fenceAttempted=false; fenceComplete=false;
-                        const float shutter=blurMode?std::min(phase*strength,
-                            static_cast<float>(timing.w/(second-first))):0;
-                        source.flow->Synthesize(_context.Get(),phase-shutter*.5f,shutter);
+                        source.flow->Synthesize(_context.Get(),phase);
                         fenceAttempted=true; WaitFence(); fenceComplete=true;
                         submitted=false; fenceAttempted=false; fenceComplete=false;
                         source.flowFirst=_identityFresh[i]?first:-1; source.flowSecond=_identityFresh[i]?second:-1;
