@@ -1,29 +1,23 @@
-# PR 14 — GPU optical flow (experimental native integration)
+# PR 14 — GPU optical flow (experimental)
+ 
+## Architecture
+- ABI 28 (60,736 bytes) adds independent reconstruction timing, controls and two sets of sample offsets. All 32 ordered effect slots remain available.
+- D3D11VA retains and copies actual adjacent presentation frames, checks timestamps, holds a confirmed final frame, fences keyed ownership and caches certified pairs. The reverse CFR software path uses a microsecond timestamp timebase to include its source anchor. VFR and fractional-anchor reverse retain software because FFmpeg reverse does not preserve reversed nonuniform PTS gaps.
+- Half/quarter pyramids and ±64 px bounded search initialize independent per-pixel refinement in compact FP16 forward/backward fields. Full-resolution synthesis uses these fields and forward/backward consistency; tracking reads only compact grid data.
+- Nine trailing samples are scheduled through the clip time map, including speed ramps and reverse. Animated shutter blends two GPU endpoint exposures with the existing automation semantics. Pending cut classification is consumed before replacing a pair; an uncertified interval gap resets exposure. Workspace publication is atomic and texture admission includes dense, exposure and animation storage.
+- Optical reconstruction precedes normal grade, transform and ordered effects; multiple retimed sources are admitted within the existing decoder budget. A shutter must remain the first effect with neutral upstream grade/preset, because it reconstructs original source frames rather than re-running arbitrary upstream effects for each exposure sample.
+- SDR software uses 4x motion interpolation; HDR software retains 10-bit temporal accumulation. A sampled whole-frame difference mask bypasses the entire blurred appearance within a detected cut's trailing window. The original input owns output duration/alpha. Nested labels and adjustment clock origin are preserved.
+- SDR shutter prerender accepts padded history windows and sends only requested indices to the isolated worker. Existing unified HDR monitor uses the delivery-raster plan. Native HDR shutter tile admission remains restricted.
+- Export parity uses structural boundary/curve samples and bounded actual ffprobe source PTS witnesses instead of assuming sequence cadence. Existing independent pixel gates are still mandatory.
+- GPU tracking participates in the offline admission scheduler, uses preemption and native retirement quarantine, and retains CPU verification/fallback.
 
-## Implemented
-- ABI 27: native decoder seeks to a certified continuous stream's preceding frame and retains it until the next actual presentation timestamp is available. A retained AVFrame reference preserves its D3D11VA surface. Exact PTS selects the original frame; a confirmed decoder EOF holds the last preceding frame within the managed source-duration bound. Missing, corrupt, discontinuous, duplicate/reversed timestamps and unsupported geometry fail closed. Keyed decoder copies are fenced before reuse. Mode 3 remains a legacy exact-CFR diagnostic path; mode 4 consumes the actual source-time map for CFR/VFR, reverse, speed ramps and freeze. Freeze selects the next original presentation when between timestamps.
-- Persistent per-source GPU frame-pair cache, certified identity checks, memory admission and eviction on source retirement/pressure. No raw frame readback in video rendering.
-- Real box-filtered half and quarter resolution pyramids, bounded ±64 pixel motion capture, local subpixel refinement, bidirectional confidence and edge-aware per-pixel reconstruction of the compact motion grid. GPU cut classification, inconsistent-motion rejection and linear-light HDR PQ/HLG synthesis with the original transfer re-encoded for composition.
-- Persisted Optical Flow Motion Blur effect in BLUR & FOCUS. Mode 5 schedules up to nine trailing samples over two sequence-frame intervals, clamped to clip start; a GPU accumulator integrates successive decoded pairs and resets across detected cuts or uncertified gaps. The amount controls the exposure length. Native admission currently supports one isolated static shutter/retime stage, opaque sources, supported colour/raster and neutral upstream effect stack. Unsupported combinations use the software path.
-- Software SDR timeline fallback: 4x FFmpeg motion interpolation, weighted trailing temporal accumulation, and original alpha/length preservation. At HDR precision, unknown clocks, adjustment layers or unsupported source geometry, use a documented three-frame temporal approximation instead of downconverting to 8-bit. The fallback is not pixel-identical to the GPU algorithm.
-- Native preview, supported SDR/HDR delivery, and retimed render-in-place candidates retain existing independent parity gates. Native shutter candidates needing sliced temporal pre-roll continue to fall back. Actual-timestamp sources do not use exact-CFR boundary prewarming. Native cache policy is versioned.
-- GPU-assisted translation, similarity and planar/contour tracking. The native tracker caches the latest exact gray frame-pair content and compact motion fields, rejects cut/inconsistent/low-confidence seeds, and uses the existing CPU bidirectional feature verification and robust geometric fitting. Rejected seeds retry the original predictor.
-- Tests: managed timing, effect admission and fallback graph; HLSL compile; WARP translation, HDR, wide motion, multi-pair exposure and cut tests; native compositor CFR/VFR seek, EOF hold, shutter and idle trim fixture. Opt-in hardware benchmark for 1080p and 4K records five fenced iterations' median/max wall-clock estimate, synthesis, and same-pair nine-sample exposure costs plus planned texture allocation and DXGI budget/usage. This benchmark is not a full end-to-end performance qualification.
+## Qualification
+Enable with `$env:CRYPTICVIDEO_EXPERIMENTAL_GPU_OPTICAL_FLOW = "1"`. Rebuild the app and native DLL together. Run ` .\scripts\Test-WindowsIntegration.ps1 -Profile short -RequireHardware ` from a clean checkout. The suite contains managed contract tests, production FFmpeg graph tests, HLSL compilation, WARP exposure/cut/dense tests, VFR native smoke and 1080p/4K compute benchmarks.
 
-## Enable and qualify on Windows
-Rebuild the managed app and native DLL together (ABI 27). In PowerShell:
-```powershell
-$env:CRYPTICVIDEO_EXPERIMENTAL_GPU_OPTICAL_FLOW = "1"
-```
-Choose Optical Flow in the Time Remap inspector, or add Optical Flow Motion Blur from the effects catalogue. Native export/render-in-place retain their own opt-ins and validation. The new native path is experimental; leaving the variable unset preserves existing retime behaviour.
+Actual local checks in this fix cycle: isolated FFmpeg 7.1.5 graphs at 30 and 30000/1001 fps, 8-bit and 10-bit, preserved 1/2/7/8/12 frames with passthrough output timestamps; synthetic four-dark/four-bright hard cuts retained the cut position with no mixed frames after correcting padded PTS. A synthetic 30 fps ramp confirmed the inclusive reverse anchor with microsecond trim timebase. These were handwritten equivalent filter/fixture checks, not execution of the compiled application's test project.
 
-```powershell
-.\scripts\Test-WindowsIntegration.ps1 -Profile short -RequireHardware
-```
-The script builds the exact checked-out revision, compiles shaders, runs WARP and managed regressions, generates the VFR fixture and runs the hardware compositor and benchmark. For a standalone compute benchmark after the native build, run CrypticVideo.OpticalFlowSmoke.exe --benchmark from the native Release folder.
-
-## Actual validation and limitations
-- Linux FFmpeg 7.1.5 standalone filter experiments preserved the expected frame counts at NTSC (12 frames) and integer rate (1, 2, 7 frames). The generated VFR fixture's PTS were verified (0, 1/30, 3/30, ... 34/30). These are filter/fixture checks, not execution of the managed app or pinned Windows FFmpeg 9.0.2.
-- Windows managed/native build, HLSL compilation, WARP, GPU compositor/driver execution, performance and native export acceptance have not been run in this environment. No pass is claimed for those gates.
-- The field is a compact hierarchical block estimate reconstructed per pixel, not independently estimated full-resolution dense flow. Capture and exposure are deliberately bounded. The software HDR shutter is a precision-preserving approximation, not motion-compensated parity. Complex effect stacks, shutter combined with retiming, multiple simultaneous flow stages, or unsupported media retain fallback. Real-device performance, cut classification, timeline slicing, native/export parity, and quality on challenging footage require qualification before enabling by default.
-- Keep draft until the Windows gates pass. Do not add CI workflows or merge main.
+## Remaining gates and limitations
+- Windows managed/native build, HLSL, WARP, driver execution, pinned FFmpeg and end-to-end export/cache quality and performance are not run here. Keep draft and opt-in.
+- VFR/fractional-anchor reverse parity, native HDR shutter render-in-place, arbitrary effect ordering/upstream grading before shutter remain incomplete. Native/software shutter use different estimators; cut guard is heuristic and suppresses the full trailing blur window after a detected cut. Actual PTS witnesses remain bounded, not exhaustive cut/EOF coverage.
+- The dense field substantially increases compute and memory cost; per-frame latency, especially 4K and animated dual exposures, needs physical GPU qualification against the existing native fence budget. Tracking cancellation cannot forcibly interrupt a stalled synchronous driver call; quarantine and retirement must be tested.
+- No CI workflow added; do not merge until Windows qualification and remaining correctness work are complete.
