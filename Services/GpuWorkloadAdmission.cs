@@ -84,6 +84,15 @@ internal sealed class GpuWorkloadAdmission
             _cancelling ??= _cancel.CancelAsync();
         }
 
+        internal void RequestWithdrawal()
+        {
+            lock (_scheduler._gate)
+            {
+                if (ReferenceEquals(_scheduler._previewPreparation, this))
+                    CancelLocked();
+            }
+        }
+
         internal void Quarantine(string reason)
         {
             lock (_scheduler._gate)
