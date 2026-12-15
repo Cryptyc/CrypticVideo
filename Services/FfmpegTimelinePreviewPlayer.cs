@@ -39,6 +39,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     private AudioGraphHandoff? _audioHandoff;
     private long _presentationTicks;
     internal long PresentationTicks => Interlocked.Read(ref _presentationTicks);
+    // Opt-in qualification observer. Real endpoint clock, not video
+    // presentation timestamps or submitted PCM bytes.
+    internal event Action<int, double, long>? DeviceClockObserved;
     private CancellationTokenSource? _videoCancellation;
     private VideoSwitchRequest? _videoSwitch;
     private sealed record VideoSwitchRequest(RenderSequence Sequence, double Time, int Graph);
