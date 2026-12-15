@@ -127,8 +127,10 @@ internal static class NativeExportWorker
         ExportSettings settings, string path, long count,
         IProgress<RenderProgress>? progress, CancellationToken token,
         long? prerenderMaximumBytes = null, bool transparent = false, bool gpuPlayback = false,
-        long? maximumOutputBytes = null)
+        long? maximumOutputBytes = null,long firstFrame=0)
     {
+        if(firstFrame<0 || count<=0 || firstFrame>NativeGpuExportService.FrameCount(sequence)-count)
+            throw new ArgumentOutOfRangeException(nameof(firstFrame));
         // The worker is a separate process and does not inherit the editor's
         // admission latch. Check before launching it here in the parent.
         GpuWorkloadAdmission.Shared.RequireNativeGpu();
@@ -162,7 +164,7 @@ internal static class NativeExportWorker
             for (long index = 0; index < count; index++)
             {
                 child.ThrowIfStopped();
-                var (times, layers) = plan.EvaluateExport(index, sequence.FrameRate);
+                var (times, layers) = plan.EvaluateExport(index+firstFrame, sequence.FrameRate);
                 await ExchangeAsync(Frame(times, layers), input, output, process,
                     child.ExecutionToken).ConfigureAwait(false);
                 if (maximumOutputBytes is { } maximum && File.Exists(path) && new FileInfo(path).Length > maximum)
