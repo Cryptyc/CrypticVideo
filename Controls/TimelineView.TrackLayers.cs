@@ -53,6 +53,18 @@ public partial class TimelineView
         _topLayer.InvalidateVisual();
     }
 
+    protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        MediaCache?.SetVisibleLanes(Array.Empty<int>());
+        base.OnDetachedFromVisualTree(e);
+    }
+
+    protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
+    {
+        base.OnAttachedToVisualTree(e);
+        InvalidateVisual();
+    }
+
     protected override Size MeasureOverride(Size availableSize)
     {
         foreach (var layer in _trackLayers)

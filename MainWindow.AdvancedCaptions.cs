@@ -264,6 +264,7 @@ public partial class MainWindow
         if (_captionWaveformRefresh is not null)
             _timelineMediaCache.Updated -= _captionWaveformRefresh;
         _captionWaveformRefresh = null;
+        _captionTiming?.ReleaseMediaDemand();
         _captionTiming = null;
         _captionWordList = null;
         _captionQcList = null;

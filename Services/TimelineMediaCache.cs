@@ -12,7 +12,7 @@ namespace CrypticVideo.Services;
 /// timeline are decoded. At most two FFmpeg processes run concurrently.
 /// Every Avalonia bitmap is created/disposed on the UI thread.
 /// <para>
-/// The timeline calls <see cref="BeginFrame"/> before each repaint. What that
+/// Each visual calls <see cref="BeginConsumer"/> before recording demand. What that
 /// repaint uses is never evicted: evicting a thumbnail that is still on
 /// screen makes the next repaint decode it again, which evicts another, and
 /// with more than <see cref="MaxFinishedEntries"/> on screen that loop never
@@ -32,11 +32,15 @@ internal sealed class TimelineMediaCache : IDisposable
     private int _running;
     private bool _rendering;
     private readonly Dictionary<ChunkKey, CacheEntry> _cache = new();
-    private readonly Dictionary<int, HashSet<ChunkKey>> _laneRequests = new();
-    private HashSet<ChunkKey>? _recordingLane;
+    private readonly Dictionary<object, Dictionary<ChunkKey, double>> _consumers = new();
+    private Dictionary<ChunkKey, double>? _recording;
+    private object? _recordingConsumer;
+    private HashSet<ChunkKey> _admitted = new();
+    private bool _reconcilePosted;
+    private const int MaxAudioChunks = 2048;
+    private const int MaxRequestsPerConsumer = 16384;
     private CancellationTokenSource _cancellation = new();
     private long _access;
-    private long _frame;
     private long _requestOrder;
     private double _priority;
     private readonly Action<Action> _dispatch;
@@ -46,7 +50,7 @@ internal sealed class TimelineMediaCache : IDisposable
         Func<string, int, string, CancellationToken, Task<float[]>>? decodeAudio = null,
         Action<Action>? dispatch = null)
     {
-        _dispatch = dispatch ?? (action => Dispatcher.UIThread.Post(action));
+        _dispatch = dispatch ?? (action => Dispatcher.UIThread.Post(action, DispatcherPriority.Background));
         _decodeAudio = decodeAudio ?? ((path, chunk, generation, token) =>
             TimelineDerivedCache.Shared.AudioAsync(path, chunk,
                 ct => TimelineMediaDecoder.ReadAudioChunkAsync(path, chunk, ct),
@@ -57,7 +61,6 @@ internal sealed class TimelineMediaCache : IDisposable
     internal int EntryCount => _cache.Count;
     public void SetRequestPriority(double distance) =>
         _priority = double.IsFinite(distance) ? Math.Max(0, distance) : double.MaxValue;
-    private int _frameBitmaps;
     private int _generation;
     private bool _disposed;
 
@@ -68,10 +71,10 @@ internal sealed class TimelineMediaCache : IDisposable
     private sealed class CacheEntry
     {
         public long LastUsed;
-        public long LastFrame = -1;
         public bool Finished;
         public bool Started;
         public CancellationTokenSource? Cancellation;
+        public Task? CancellationTask;
         public long RequestOrder;
         public double Priority;
         public WriteableBitmap[]? Frames;
@@ -89,71 +92,112 @@ internal sealed class TimelineMediaCache : IDisposable
     /// <summary>Raised on Avalonia's UI thread after a chunk finishes.</summary>
     public event Action? Updated;
 
-    /// <summary>Start a timeline repaint; what it requests stays cached until a later one stops using it.</summary>
-    public void BeginFrame()
+    // Rendering records demand, not decoder admission. All consumers publish
+    // before the background dispatcher reconciliation chooses globally ranked work.
+    public void BeginConsumer(object consumer)
     {
-        _frame++;
-        _frameBitmaps = 0;
-        _requestOrder = 0;
+        if (_disposed) return;
+        _recordingConsumer = consumer;
+        _recording = new();
         _priority = 0;
         _rendering = true;
     }
 
-    // Retained lanes must keep their media pinned even when another lane
-    // alone redraws. Replay references, not bitmap drawing or decode work.
-    public void BeginLane(int lane)
+    public void EndConsumer(object consumer)
     {
-        BeginFrame();
-        _laneRequests.Remove(lane);
-        TouchRetainedLanes();
-        _recordingLane = new();
+        if (_disposed || !Equals(_recordingConsumer, consumer)) return;
+        _consumers[consumer] = _recording!;
+        _recordingConsumer = null;
+        _recording = null;
+        _rendering = false;
+        ScheduleReconcile();
     }
 
-    public void EndLane(int lane)
+    public void BeginLane(int lane) => BeginConsumer(lane);
+    public void EndLane(int lane) => EndConsumer(lane);
+
+    public void ReleaseConsumer(object consumer)
     {
-        if (_recordingLane is { } requests) _laneRequests[lane] = requests;
-        _recordingLane = null;
-        EndFrame();
+        if (_consumers.Remove(consumer)) ScheduleReconcile();
     }
 
     public void SetVisibleLanes(IEnumerable<int> lanes)
     {
         var visible = lanes.ToHashSet();
-        var removed = false;
-        foreach (var lane in _laneRequests.Keys.Where(lane => !visible.Contains(lane)).ToArray())
-            removed |= _laneRequests.Remove(lane);
-        if (!removed || _disposed) return;
-        BeginFrame();
-        TouchRetainedLanes();
-        EndFrame();
+        foreach (var lane in _consumers.Keys.OfType<int>().Where(lane => !visible.Contains(lane)).ToArray())
+            ReleaseConsumer(lane);
     }
 
-    private void TouchRetainedLanes()
+    private void ScheduleReconcile()
     {
-        foreach (var key in _laneRequests.Values.SelectMany(keys => keys))
-            if (_cache.TryGetValue(key, out var entry) && entry.LastFrame != _frame)
-            {
-                entry.LastFrame = _frame;
-                entry.RequestOrder = ++_requestOrder;
-                _frameBitmaps += Bitmaps(key);
-            }
+        if (_disposed || _reconcilePosted) return;
+        _reconcilePosted = true;
+        _dispatch(() =>
+        {
+            _reconcilePosted = false;
+            if (!_disposed) Reconcile();
+        });
     }
 
-    // Only the latest viewport may dispatch queued jobs. In-flight
-    // jobs that leave the viewport are cancelled without releasing slots early.
-    // This avoids a FIFO of obsolete FFmpeg requests after a scroll jump.
-    public void EndFrame()
+    private void Reconcile()
     {
-        _rendering = false;
-        foreach (var pair in _cache.Where(pair =>
-                     !pair.Value.Finished && pair.Value.LastFrame != _frame).ToArray())
+        if (_rendering) { ScheduleReconcile(); return; }
+        var demand = new Dictionary<ChunkKey, double>();
+        foreach (var requests in _consumers.Values)
+            foreach (var (key, priority) in requests)
+                demand[key] = Math.Min(demand.GetValueOrDefault(key, double.MaxValue), priority);
+
+        var selected = new HashSet<ChunkKey>();
+        var bitmaps = 0;
+        var audio = 0;
+        // Stable tie order avoids oscillation when lanes share equal priorities.
+        var ordered = demand.OrderBy(pair => pair.Value)
+            .ThenBy(pair => pair.Key.MediaId, StringComparer.Ordinal)
+            .ThenBy(pair => pair.Key.Path, StringComparer.Ordinal)
+            .ThenBy(pair => pair.Key.SourceGeneration, StringComparer.Ordinal)
+            .ThenBy(pair => pair.Key.IsVideo)
+            .ThenBy(pair => pair.Key.Chunk)
+            .ThenBy(pair => pair.Key.SingleFrameMilliseconds).ToArray();
+        foreach (var (key, priority) in ordered)
+        {
+            var weight = Bitmaps(key);
+            if (weight > 0 && bitmaps + weight > MaxFrameBitmaps ||
+                weight == 0 && audio >= MaxAudioChunks) continue;
+            selected.Add(key);
+            bitmaps += weight;
+            if (weight == 0) audio++;
+        }
+
+        var redraw = _admitted.Any(key => !selected.Contains(key) &&
+            _cache.TryGetValue(key, out var entry) && entry.Finished) ||
+            selected.Any(key => !_admitted.Contains(key) &&
+            _cache.TryGetValue(key, out var entry) && entry.Finished);
+        _admitted = selected;
+        foreach (var pair in _cache.Where(pair => !pair.Value.Finished && !selected.Contains(pair.Key)).ToArray())
         {
             _cache.Remove(pair.Key);
-            // Keep the active slot until the worker exits; a new request for
-            // this key receives a new entry identity and cannot accept stale pixels.
-            pair.Value.Cancellation?.Cancel();
+            // Cancellation callbacks and process shutdown must not block UI rendering.
+            if (pair.Value.Cancellation is { } stop)
+                pair.Value.CancellationTask = stop.CancelAsync();
+        }
+        // Demand exceeding the pending budget is retained, and automatically
+        // reconsidered when workers finish. No repaint is needed to retry it.
+        var pending = _cache.Values.Count(entry => !entry.Finished);
+        foreach (var (key, priority) in ordered)
+        {
+            if (!selected.Contains(key)) continue;
+            if (_cache.TryGetValue(key, out var entry))
+            {
+                entry.Priority = priority;
+                continue;
+            }
+            if (pending >= MaxPendingEntries) continue;
+            _cache.Add(key, new CacheEntry { LastUsed = ++_access,
+                RequestOrder = ++_requestOrder, Priority = priority });
+            pending++;
         }
         TrimCompleted();
+        if (redraw) Updated?.Invoke();
         Pump();
     }
 
@@ -163,7 +207,7 @@ internal sealed class TimelineMediaCache : IDisposable
         while (_running < MaxDecoders)
         {
             var next = _cache.Where(pair => !pair.Value.Started &&
-                !pair.Value.Finished && pair.Value.LastFrame == _frame)
+                !pair.Value.Finished && _admitted.Contains(pair.Key))
                 .OrderBy(pair => pair.Value.Priority)
                 .ThenBy(pair => pair.Value.RequestOrder).FirstOrDefault();
             if (next.Value is null) return;
@@ -227,32 +271,16 @@ internal sealed class TimelineMediaCache : IDisposable
 
     private CacheEntry? Request(ChunkKey key)
     {
-        // Called by TimelineView.Render on the UI thread.
-        if (_cache.TryGetValue(key, out var entry))
-        {
-            entry.LastUsed = ++_access;
-            if (entry.LastFrame != _frame)
-            {
-                if (_frameBitmaps + Bitmaps(key) > MaxFrameBitmaps) return null;
-                entry.LastFrame = _frame;
-                entry.RequestOrder = ++_requestOrder;
-                _frameBitmaps += Bitmaps(key);
-            }
-            if (_recordingLane?.Add(key) == true) entry.Priority = _priority;
-            return entry;
-        }
+        if (_disposed || _recording is null) return null;
+        // Bound the request catalogue independently of bitmap residency.
+        if (_recording.TryGetValue(key, out var old))
+            _recording[key] = Math.Min(old, _priority);
+        else if (_recording.Count < MaxRequestsPerConsumer)
+            _recording.Add(key, _priority);
+        else return null;
 
-        if (_frameBitmaps + Bitmaps(key) > MaxFrameBitmaps ||
-            _cache.Values.Count(value => !value.Finished &&
-                (value.Started || value.LastFrame == _frame)) >= MaxPendingEntries)
-            return null;
-
-        entry = new CacheEntry { LastUsed = ++_access, LastFrame = _frame,
-            RequestOrder = ++_requestOrder, Priority = _priority };
-        _frameBitmaps += Bitmaps(key);
-        _cache.Add(key, entry);
-        _recordingLane?.Add(key);
-        Pump();
+        if (!_admitted.Contains(key) || !_cache.TryGetValue(key, out var entry)) return null;
+        entry.LastUsed = ++_access;
         return entry;
     }
 
@@ -293,12 +321,25 @@ internal sealed class TimelineMediaCache : IDisposable
         }
         finally
         {
+            _dispatch(() => RetireRequest(request, cancellation));
+        }
+    }
+
+    private async void RetireRequest(CacheEntry request, CancellationTokenSource cancellation)
+    {
+        // CancellationTask is assigned only on the UI thread. Retire after
+        // callbacks finish so disposing the CTS cannot race CancelAsync.
+        try { if (request.CancellationTask is { } task) await task; }
+        catch (Exception ex) { DiagnosticsLog.LogIgnored("Timeline media cancellation", ex); }
+        finally
+        {
+            // Use the same dispatcher even when tests supply a custom queue.
             _dispatch(() =>
             {
                 request.Cancellation = null;
                 cancellation.Dispose();
                 _running--;
-                Pump();
+                ScheduleReconcile();
             });
         }
     }
@@ -375,10 +416,10 @@ internal sealed class TimelineMediaCache : IDisposable
         // Never evict what the latest repaint drew: it would be decoded again
         // straight away. Only chunks that have gone off screen are dropped.
         var done = _cache.Where(pair => pair.Value.Finished).ToArray();
-        if (done.Length <= MaxFinishedEntries) return;
-        foreach (var pair in done.Where(pair => pair.Value.LastFrame != _frame)
-                     .OrderBy(pair => pair.Value.LastUsed)
-                     .Take(done.Length - MaxFinishedEntries))
+        var inactive = done.Where(pair => !_admitted.Contains(pair.Key)).ToArray();
+        if (inactive.Length <= MaxFinishedEntries) return;
+        foreach (var pair in inactive.OrderBy(pair => pair.Value.LastUsed)
+                     .Take(inactive.Length - MaxFinishedEntries))
         {
             _cache.Remove(pair.Key);
             pair.Value.Dispose();
@@ -396,10 +437,11 @@ internal sealed class TimelineMediaCache : IDisposable
         previous.Dispose();
         foreach (var entry in _cache.Values) entry.Dispose();
         _cache.Clear();
-        _laneRequests.Clear();
-        _recordingLane = null;
+        _consumers.Clear();
+        _admitted.Clear();
+        _recording = null;
+        _recordingConsumer = null;
         _access = 0;
-        _frameBitmaps = 0;
         _rendering = false;
         Updated?.Invoke();
     }
@@ -413,7 +455,9 @@ internal sealed class TimelineMediaCache : IDisposable
         _cancellation.Dispose();
         foreach (var entry in _cache.Values) entry.Dispose();
         _cache.Clear();
-        _laneRequests.Clear();
-        _recordingLane = null;
+        _consumers.Clear();
+        _admitted.Clear();
+        _recording = null;
+        _recordingConsumer = null;
     }
 }

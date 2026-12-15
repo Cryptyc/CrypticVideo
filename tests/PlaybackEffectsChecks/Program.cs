@@ -2281,6 +2281,7 @@ Check("timeline media admission retains other lanes and cancels obsolete active 
     Expect(!jobs[2].Token.IsCancellationRequested && !jobs[3].Token.IsCancellationRequested,
         "retained lane lost its active jobs");
     cache.SetVisibleLanes(new[] { 1 });
+    Wait(() => jobs[2].Token.IsCancellationRequested && jobs[3].Token.IsCancellationRequested, "obsolete jobs were not cancelled");
     Expect(jobs[2].Token.IsCancellationRequested && jobs[3].Token.IsCancellationRequested &&
         cache.ActiveJobs == 2 && !jobs.ContainsKey(4), "obsolete worker released a slot before exit");
     jobs[2].Completion.TrySetResult(new[] { .2f });
