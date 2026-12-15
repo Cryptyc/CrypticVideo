@@ -624,6 +624,7 @@ internal sealed class NativeHdrMonitorWindow : Window
         };
     }
     internal void SupersedePausedFrame(double time)=>_view.SupersedePausedFrame(time);
+    internal void InvalidateTransport()=>_view.InvalidateTransport();
     internal Task ShutdownAsync() => _shutdown ??= CloseCoreAsync();
     private async Task CloseCoreAsync()
     {
