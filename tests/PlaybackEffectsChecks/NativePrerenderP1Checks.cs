@@ -108,6 +108,35 @@ internal static class NativePrerenderP1Checks
             throw new InvalidOperationException("Successful retirement quarantined a healthy scheduler.");
     }
 
+    private static async Task CheckActiveRetirementAsync()
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var admission = new GpuWorkloadAdmission();
+        var close = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        admission.TrackActiveRetirement(close.Task, TimeSpan.FromMilliseconds(250));
+        if (admission.NativeGpuAllowed || admission.TryBeginPreviewPreparation() is not null)
+            throw new InvalidOperationException("Native work bypassed an active retiring session.");
+        using (admission.BeginExport())
+        {
+            await admission.WaitForPreviewWithdrawalAsync(timeout.Token);
+            if (admission.NativeQuarantineReason is null || admission.NativeGpuAllowed || close.Task.IsCompleted)
+                throw new InvalidOperationException("Unresponsive active session did not quarantine GPU admission.");
+        }
+        using (var software = await admission.AcquireAsync(GpuWorkloadAdmission.Work.ExplicitRender, timeout.Token)) { }
+        close.TrySetResult();
+        if (admission.NativeGpuAllowed) throw new InvalidOperationException("Late active close cleared quarantine.");
+        var healthy = new GpuWorkloadAdmission();
+        var normal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        healthy.TrackActiveRetirement(normal.Task);
+        normal.TrySetResult();
+        using var next = healthy.TryBeginPreviewPreparation() ??
+            throw new InvalidOperationException("Healthy retirement failed to release native admission.");
+        var failed = new GpuWorkloadAdmission();
+        failed.TrackActiveRetirement(Task.FromException(new IOException("Injected active close failure")));
+        if (failed.NativeGpuAllowed || failed.NativeQuarantineReason is null)
+            throw new InvalidOperationException("Faulted active retirement failed to quarantine.");
+    }
+
     private sealed class LeaseProbe : IDisposable
     {
         internal bool Disposed;
@@ -156,6 +185,7 @@ internal static class NativePrerenderP1Checks
                 throw new InvalidOperationException("Lookahead bypassed admitted explicit render.");
         }
         CheckReservationQuarantineAsync().GetAwaiter().GetResult();
+        CheckActiveRetirementAsync().GetAwaiter().GetResult();
         var scene = Scene("original.mp4");
         var original = scene.Clips[0];
         var window = ClipIntermediateRender.Plan(scene, "selected", .4, 10);
@@ -340,6 +370,24 @@ internal static class NativePrerenderP1Checks
         await CheckLosslessPixelsAsync(scene, Array.Empty<MediaAsset>(), root, token, synthetic: true);
     }
 
+    private static NativeGpuCompositor.DecoderReservation PrepareReservation(
+        GpuCompositePlan plan, double time, int width, int height)
+    {
+        var reservation = NativeGpuCompositor.DecoderReservation.Open(width, height);
+        try
+        {
+            var (times, layers) = plan.Evaluate(time);
+            for (int i = 0; i < plan.SourcePaths.Count; i++)
+            {
+                var path = plan.SourcePaths[i];
+                if (!string.IsNullOrEmpty(path) && !path.EndsWith(".png", StringComparison.OrdinalIgnoreCase))
+                    reservation.Prepare(path, times[i], layers[i].Additional.W != 0);
+            }
+            return reservation;
+        }
+        catch { reservation.Dispose(); throw; }
+    }
+
     private static async Task CheckLongRollingAsync(string source, string root, CancellationToken token)
     {
         // Generate one six-second tagged CFR source, so this test does not
@@ -410,10 +458,10 @@ internal static class NativePrerenderP1Checks
                     }
                     if (!ReferenceEquals(plan, bound))
                     {
-                        using var warm = NativeGpuCompositor.Open(plan, 960, 540);
+                        using var warm = PrepareReservation(plan, time, 960, 540);
                         bool changedSource = bound is null ||
                             !bound.SourcePaths.SequenceEqual(plan.SourcePaths, StringComparer.OrdinalIgnoreCase);
-                        int transfers = renderer.ApplySourcePaths(plan.SourcePaths, rolling: true, prepared: warm);
+                        int transfers = renderer.ApplySourcePaths(plan.SourcePaths, rolling: true, reservation: warm);
                         if (changedSource && transfers < 1)
                             throw new InvalidOperationException("Rolling transition cold-opened a reserved decoder.");
                         bound = plan;
@@ -425,11 +473,9 @@ internal static class NativePrerenderP1Checks
                 // decoder; a private warm session must refill that slot.
                 var same = bound ?? throw new InvalidOperationException("Missing bound plan.");
                 renderer.TrimPausedResources();
-                using (var warm = NativeGpuCompositor.Open(same, 960, 540))
+                using (var warm = PrepareReservation(same, 0, 960, 540))
                 {
-                    await RenderFrameAsync(warm, same, 0, token);
-                    warm.DiscardFrame(0);
-                    int transferred = renderer.ApplySourcePaths(same.SourcePaths, rolling: true, prepared: warm);
+                    int transferred = renderer.ApplySourcePaths(same.SourcePaths, rolling: true, reservation: warm);
                     if (transferred < 1)
                         throw new InvalidOperationException("Reclaimed same-topology source ignored its reservation.");
                 }
@@ -438,7 +484,7 @@ internal static class NativePrerenderP1Checks
                 // Simulate retirement/reset while an independent future
                 // decoder reservation exists. A fresh session must work.
                 var next = rolling.PlanAt(24) ?? throw new InvalidOperationException("Missing cache plan.");
-                var abandoned = NativeGpuCompositor.Open(next, 960, 540);
+                var abandoned = PrepareReservation(next, 24, 960, 540);
                 try { renderer.Dispose(discardDecoders: true); }
                 finally { abandoned.DisposeUnpooled(); }
                 renderer = NativeGpuCompositor.Open(next, 960, 540);
@@ -615,8 +661,8 @@ internal static class NativePrerenderP1Checks
                             throw new InvalidOperationException("Expected live or cached GPU plan.");
                         // A private warm session must support transfer into
                         // the active compositor without changing its output ring.
-                        using var warm = NativeGpuCompositor.Open(plan, 960, 540);
-                        renderer.ApplySourcePaths(plan.SourcePaths, rolling: true, prepared: warm);
+                        using var warm = PrepareReservation(plan, time, 960, 540);
+                        renderer.ApplySourcePaths(plan.SourcePaths, rolling: true, reservation: warm);
                         await RenderFrameAsync(renderer, plan, time, token);
                         renderer.DiscardFrame(0);
                     }
