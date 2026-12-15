@@ -51,8 +51,9 @@ internal sealed class NativeOpticalFlowTracker : IDisposable
 
     internal (double X,double Y)? Seed(byte[] first,byte[] second,double x,double y)
     {
+        if(_failed || _handle==IntPtr.Zero)return null;
         if(_lease.Preemption.IsCancellationRequested) {Dispose();return null;}
-        if(_failed || _handle==IntPtr.Zero || !GpuWorkloadAdmission.Shared.NativeGpuAllowed ||
+        if( !GpuWorkloadAdmission.Shared.NativeGpuAllowed ||
             first.Length!=512*288 || second.Length!=first.Length) return null;
         using var watchdog=Watchdog("predict");
         int status=_predict(_handle,first,second,first.Length,(float)x,(float)y,out var dx,out var dy);
@@ -66,6 +67,7 @@ internal sealed class NativeOpticalFlowTracker : IDisposable
 
     public void Dispose()
     {
+        if(_handle==IntPtr.Zero && _module==IntPtr.Zero)return;
         try {
             using var watchdog=Watchdog("close");
             if(_handle!=IntPtr.Zero) { _close(_handle); _handle=IntPtr.Zero; }
