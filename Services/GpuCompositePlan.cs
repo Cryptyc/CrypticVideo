@@ -383,7 +383,7 @@ internal sealed class GpuCompositePlan
                 throw new NotSupportedException(
                     "Adjustment layers may not transform their accumulated composite.");
 
-            var stack = fx.EffectStack?.Where(e => e.Enabled && (e.Kind!=StackEffectKind.OpticalFlowMotionBlur || shutter)).ToArray() ??
+            var stack = fx.EffectStack?.Where(e => e.Enabled && (e.Kind!=StackEffectKind.OpticalFlowMotionBlur || GpuOpticalFlowTiming.IsActiveShutter(e))).ToArray() ??
                 Array.Empty<StackEffect>();
             if (stack.Any(e => !StackEffectRules.IsValid(e, isAudio: false)))
                 throw new NotSupportedException("Invalid native effect parameters.");
@@ -446,6 +446,10 @@ internal sealed class GpuCompositePlan
                 (nativeHdr ? !SupportsHdrSource(sourceAsset.ColourInfo) :
                     sourceAsset.ColourInfo is not { Profile: VideoColourSpace.Rec709, BitDepth: 8, FullRange: false, Rgb: false }) ||
                 !GpuOpticalFlowTiming.IsSupportedSourceRange(clip, sequence.FrameRate, sourceAsset.DurationSeconds) ||
+                (shutter && !clip.TimeRemap.Enabled && fx.EffectStack?.Any(e=>GpuOpticalFlowTiming.IsActiveShutter(e) &&
+                    e.AmountKeys is { Count: > 0 } && StackEffectRules.Endpoints(e,0) is { Low: <= 1e-6 })==true &&
+                    (!NativeGpuExportService.HasExactVideoCadence(sourceAsset,sequence.FrameRate) ||
+                    !NativeGpuExportService.IsFrameAligned(clip.SourceIn,sequence.FrameRate))) ||
                 // Software reverse cannot preserve a VFR sequence's reversed PTS gaps.
                 // Do not advertise native/FFmpeg parity for fractional or VFR reverse anchors.
                 (clip.TimeRemap.Enabled && clip.TimeRemap.Reverse && !clip.TimeRemap.Freeze &&
