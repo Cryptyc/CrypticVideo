@@ -39,6 +39,9 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
     private AudioGraphHandoff? _audioHandoff;
     private long _presentationTicks;
     internal long PresentationTicks => Interlocked.Read(ref _presentationTicks);
+    // Producer-side observation, before a frame can be dropped by the
+    // presentation clock. Used to verify that native spans never decode BGRA.
+    internal event Action<int, double>? SoftwareFrameProduced;
     // Opt-in qualification observer. Real endpoint clock, not video
     // presentation timestamps or submitted PCM bytes.
     internal event Action<int, double, long>? DeviceClockObserved;
@@ -503,6 +506,7 @@ internal sealed partial class FfmpegTimelinePreviewPlayer : IDisposable
                 {
                     await process.StandardOutput.BaseStream.ReadExactlyAsync(
                         pixels.AsMemory(0, FrameBytes), token);
+                    SoftwareFrameProduced?.Invoke(generation, position + decoded / segment.Fps);
                     if (decoded == 0)
                         BackendChanged?.Invoke(generation,
                             VideoDecodeBackend.CachedPreview, null);
