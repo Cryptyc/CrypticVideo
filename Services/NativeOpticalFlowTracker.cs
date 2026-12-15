@@ -94,7 +94,7 @@ internal sealed class NativeOpticalFlowTracker : IDisposable
             return reply[0]==0 && float.IsFinite(dx) && float.IsFinite(dy)?(x+dx,y+dy):null;
         }
         catch(Exception ex) when(ex is IOException or InvalidOperationException or
-            OperationCanceledException or TimeoutException or ObjectDisposedException)
+            OperationCanceledException or TimeoutException)
         {
             DiagnosticsLog.LogIgnored("Native flow tracking prediction",ex);
             Dispose();return null;
