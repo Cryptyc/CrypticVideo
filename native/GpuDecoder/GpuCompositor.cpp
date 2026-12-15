@@ -1448,7 +1448,8 @@ class Compositor {
     HWND _hdrWindow{};
     HMONITOR _hdrMonitor{};
     ComPtr<ID3D11PixelShader> _hdrDisplayPs,_hdrNormalizePs;
-    float _hdrDisplayPeak=1.0f,_hdrSourcePeak=1.0f;
+    float _hdrDisplayPeak=1.0f,_hdrSourcePeak=1.0f,_hdrPeakOverride=0.0f;
+    bool _hdrReferencePq=false;
     ComPtr<ID3D11Buffer> _maskGeometry;
     ComPtr<ID3D11ShaderResourceView> _maskGeometryView;
     std::array<MaskCacheEntry,4> _maskCache;
@@ -1533,6 +1534,19 @@ class Compositor {
     // For clarity this is a one-time CPU texture upload, NOT a fully
     // GPU-rasterized typography engine.
     void LoadPng(Source& source,const wchar_t* path) {
+        if(_hdrProfile) {
+            const auto file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+            if(file==INVALID_HANDLE_VALUE)throw std::runtime_error("Cannot inspect HDR overlay PNG.");
+            unsigned char header[25]{};
+            DWORD received=0;
+            const auto ok=ReadFile(file,header,sizeof(header),&received,nullptr);
+            CloseHandle(file);
+            const unsigned char sig[]={137,80,78,71,13,10,26,10};
+            if(!ok || received!=sizeof(header) || std::memcmp(header,sig,8)!=0 ||
+                std::memcmp(header+12,"IHDR",4)!=0 ||
+                (header[24]!=1 && header[24]!=2 && header[24]!=4 && header[24]!=8))
+                throw std::runtime_error("HDR overlay requires an original PNG of at most 8-bit precision.");
+        }
         struct Apartment {
             HRESULT state;
             Apartment():state(CoInitializeEx(nullptr,COINIT_MULTITHREADED)) {
@@ -3112,6 +3126,12 @@ public:
         _hdrMonitor=desc.Monitor; _hdrDisplayPeak=peak;
         return changed;
     }
+    void SetHdrDisplayPolicy(bool referencePq,int peak) {
+        if(!_hdrSwap || (peak!=0 && (peak<100 || peak>10000)))
+            throw std::runtime_error("Invalid HDR display policy.");
+        _hdrReferencePq=referencePq;
+        _hdrPeakOverride=peak/10000.0f;
+    }
     bool PresentHdr(int slot) {
         if(slot<0 || slot>=kPoolSize) throw std::runtime_error("Invalid HDR slot.");
         if(!_poolHealthy) throw std::runtime_error("HDR compositor is no longer reusable.");
@@ -3132,7 +3152,8 @@ public:
         _context->VSSetShader(_vs.Get(),nullptr,0);
         _context->PSSetShader(_hdrDisplayPs.Get(),nullptr,0);
         std::array<Float4,22> header{};
-        header[8].x=_hdrDisplayPeak; header[8].y=_hdrSourcePeak;
+        header[8].x=_hdrReferencePq?1.0f:(_hdrPeakOverride>0?_hdrPeakOverride:_hdrDisplayPeak);
+        header[8].y=_hdrSourcePeak;
         const bool hlgSignal=_deliveryMode && _hdrProfile==2;
         header[8].z=hlgSignal?1.0f:0.0f;
         // The delivery surface contains HLG code values, not PQ. Convert
@@ -4085,6 +4106,13 @@ __declspec(dllexport) int __cdecl cv_composite_hdr_validate(void* handle) noexce
     if(!handle) return -1;
     auto* c=reinterpret_cast<Compositor*>(handle);
     try {return c->ValidateHdrOutput()?1:0;}
+    catch(const std::exception& e){c->SetError(e);return -1;}
+    catch(...){return -1;}
+}
+__declspec(dllexport) int __cdecl cv_composite_hdr_display_policy(void* handle,int referencePq,int peak) noexcept {
+    if(!handle) return -1;
+    auto* c=reinterpret_cast<Compositor*>(handle);
+    try {c->SetHdrDisplayPolicy(referencePq!=0,peak);return 0;}
     catch(const std::exception& e){c->SetError(e);return -1;}
     catch(...){return -1;}
 }
