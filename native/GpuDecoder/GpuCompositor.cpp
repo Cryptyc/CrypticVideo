@@ -2321,8 +2321,9 @@ class Compositor {
             // This runs after the existing fence and ReleaseSources.
             // Inactive layers have no outstanding decoder or shader work.
             // Never reclaim an Avalonia output or an acquired source.
+            const bool persistentHdr=_hdrProfile && _deliveryMode && !_transparent && !_exportEncoder;
             if((pressure && source.idleFrames>=30) ||
-                source.idleFrames>=120) DropSource(source);
+                (!persistentHdr && source.idleFrames>=120)) DropSource(source);
         }
     }
 
