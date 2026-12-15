@@ -29,6 +29,7 @@ internal sealed class NativeGpuCompositor : IDisposable
     internal void OpenHdrWindow(IntPtr window, int peak, int cll, int fall) => _api.OpenHdrWindow(_handle,window,peak,cll,fall);
     internal bool ValidateHdrDisplay() => _api.ValidateHdrDisplay(_handle);
     internal bool PresentHdr(int slot) => _api.PresentHdr(_handle,slot);
+    internal void SetHdrDisplayPolicy(bool referencePq,int peak) => _api.SetHdrDisplayPolicy(_handle,referencePq,peak);
     internal void RequestScopes(bool enabled) => _api.RequestScopes(_handle, enabled);
     internal ColorScopeSample? ReadScopes()
     {
@@ -486,6 +487,9 @@ internal sealed class NativeGpuCompositor : IDisposable
         private readonly HdrWindowDelegate? _hdrWindow;
         private readonly HdrPresentDelegate? _hdrPresent;
         [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        private delegate int HdrDisplayPolicyDelegate(IntPtr handle,int referencePq,int peak);
+        private readonly HdrDisplayPolicyDelegate? _hdrDisplayPolicy;
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
         private delegate int HdrValidateDelegate(IntPtr handle);
         private readonly HdrValidateDelegate? _hdrValidate;
         private readonly FrameDelegate _frame;
@@ -540,7 +544,7 @@ internal sealed class NativeGpuCompositor : IDisposable
                 ? $" · reported peak {max:0} nits" : "";
             if (float.IsFinite(full) && full > 0) luminance += $" · full-field {full:0} nits";
             if (float.IsFinite(min) && min > 0) luminance += $" · minimum {min:0.####} nits";
-            return $"{signal} · {bits} bits/channel{luminance}. Main editor presentation remains SDR BGRA8; separate HDR monitor is opt-in.";
+            return $"{signal} · {bits} bits/channel{luminance}. Native HDR presentation is opt-in; SDR preview remains available.";
         }
         private readonly ScopeRequestDelegate? _scopeRequest;
         private readonly ScopeReadDelegate? _scopeRead;
@@ -735,6 +739,8 @@ internal sealed class NativeGpuCompositor : IDisposable
                 _hdrWindow=Marshal.GetDelegateForFunctionPointer<HdrWindowDelegate>(hdrWindow);
                 _hdrPresent=Marshal.GetDelegateForFunctionPointer<HdrPresentDelegate>(hdrPresent);
             }
+            if(NativeLibrary.TryGetExport(dll,"cv_composite_hdr_display_policy",out var hdrDisplayPolicy))
+                _hdrDisplayPolicy=Marshal.GetDelegateForFunctionPointer<HdrDisplayPolicyDelegate>(hdrDisplayPolicy);
             _frame = Get<FrameDelegate>("cv_composite_render");
             _discard = Get<DiscardDelegate>("cv_composite_discard");
             _capture = Get<CaptureDelegate>("cv_composite_capture");
@@ -903,6 +909,12 @@ internal sealed class NativeGpuCompositor : IDisposable
             var status=_hdrValidate?.Invoke(handle) ?? -1;
             if(status is not (0 or 1)) throw new InvalidOperationException("Native HDR display unavailable: "+Error(handle));
             return status==1;
+        }
+        public void SetHdrDisplayPolicy(IntPtr handle,bool referencePq,int peak)
+        {
+            if(_hdrDisplayPolicy is null && !referencePq && peak==0)return;
+            if((_hdrDisplayPolicy?.Invoke(handle,referencePq?1:0,peak) ?? -1)!=0)
+                throw new InvalidOperationException("Native HDR display policy unavailable; rebuild the DLL.");
         }
         public bool PresentHdr(IntPtr handle,int slot)
         {
