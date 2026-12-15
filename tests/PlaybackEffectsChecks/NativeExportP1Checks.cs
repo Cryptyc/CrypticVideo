@@ -8,6 +8,10 @@ namespace CrypticVideo.Tests;
 /// <summary>Strict physical native export qualification; no fallback can pass.</summary>
 internal static class NativeExportP1Checks
 {
+    private sealed class InlineProgress : IProgress<RenderProgress>
+    {
+        public void Report(RenderProgress value) => Console.WriteLine($"{value.Fraction:P0} {value.Detail}");
+    }
     private static string Number(double value) =>
         value.ToString("0.#########", CultureInfo.InvariantCulture);
 
@@ -20,7 +24,7 @@ internal static class NativeExportP1Checks
 
     private static async Task RenderNativeAsync(RenderSequence sequence, ExportSettings job)
     {
-        var result = await TimelineRenderService.RenderAsync(sequence, job, null, CancellationToken.None);
+        var result = await TimelineRenderService.RenderAsync(sequence, job, new InlineProgress(), CancellationToken.None);
         var backend = Environment.GetEnvironmentVariable("CRYPTICVIDEO_NATIVE_EXPORT_EXPECT_BACKEND");
         var prefix = ExportProfiles.CodecName(job.Codec) + "_";
         if (!result.UsedNativeGpuCompositing || !result.UsedGpu || result.FellBack ||

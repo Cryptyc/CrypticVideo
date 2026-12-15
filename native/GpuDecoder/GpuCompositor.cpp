@@ -2493,9 +2493,27 @@ class Compositor {
     bool Draw(const Source& source,const LayerConstants& params,
         const RenderTexture& below,const RenderTexture& output,
         EffectCheckpoint* checkpoint,bool reuseEffect) {
-        if(params.operation.y==-2 && (!_exportEncoder || source.adjustment ||
-            !source.exportWidth || params.operation.z!=0 || params.advancedColour.w!=0))
-            throw std::runtime_error("Invalid native delivery geometry stage.");
+        if(params.operation.y==-2) {
+            if(!_exportEncoder || source.adjustment || !source.exportWidth ||
+                params.operation.z!=0 || params.advancedColour.w!=0)
+                throw std::runtime_error("Invalid native delivery geometry stage.");
+            const auto& canvas=params.polygon[5];
+            const auto& layer=params.polygon[6];
+            const auto& texture=params.polygon[7];
+            const auto finite=[](const Float4& v) {
+                return std::isfinite(v.x) && std::isfinite(v.y) &&
+                    std::isfinite(v.z) && std::isfinite(v.w);
+            };
+            if(!finite(canvas) || !finite(layer) || !finite(texture) ||
+                canvas.x<0 || canvas.y<0 || canvas.z<=0 || canvas.w<=0 ||
+                canvas.x+canvas.z>1.00001f || canvas.y+canvas.w>1.00001f ||
+                layer.z<=0 || layer.w<=0 || texture.x!=0 || texture.y!=0 ||
+                texture.z!=1 || texture.w!=1 ||
+                std::abs(layer.z*canvas.z*_width-source.exportWidth)>.01f ||
+                std::abs(layer.w*canvas.w*_height-source.exportHeight)>.01f)
+                throw std::runtime_error("Invalid native export source rectangle.");
+        } else if(source.exportWidth)
+            throw std::runtime_error("Dedicated export raster requires geometry mode.");
         bool effectWritten=false;
         D3D11_VIEWPORT viewport{};
         viewport.Width=static_cast<float>(_width);
@@ -2852,7 +2870,7 @@ public:
     void ConfigureExportRaster(int index,int width,int height) {
         if(!_exportEncoder || !_poolHealthy || index<0 || index>=Count() ||
             width<2 || height<2 || width>8192 || height>8192 ||
-            uint64_t(width)*height>16777216ull)
+            uint64_t(width)*height>33554432ull)
             throw std::runtime_error("Invalid export source raster.");
         auto& source=*_sources[index];
         if(source.adjustment || source.acquired || source.exportWidth)
@@ -2860,7 +2878,7 @@ public:
         uint64_t pixels=uint64_t(width)*height;
         for(const auto& other:_sources)
             pixels+=uint64_t(other->exportWidth)*other->exportHeight;
-        if(pixels>33554432ull)throw std::runtime_error("Export source raster budget exceeded.");
+        if(pixels>67108864ull)throw std::runtime_error("Export source raster budget exceeded.");
         DropSource(source);
         CheckNewScratchBytes(uint64_t(width)*height*4);
         source.exportWidth=width; source.exportHeight=height;

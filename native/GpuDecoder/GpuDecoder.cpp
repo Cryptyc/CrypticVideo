@@ -301,7 +301,7 @@ struct Decoder {
         outputCount=slots;
         if (path.empty() || targetWidth < 2 || targetHeight < 2 ||
             (exportRaster ? (slots!=1 || targetWidth>8192 || targetHeight>8192 ||
-                uint64_t(targetWidth)*targetHeight>16777216ull) :
+                uint64_t(targetWidth)*targetHeight>33554432ull) :
                 (targetWidth > 3840 || targetHeight > 2160 ||
                  (targetWidth & 1) || (targetHeight & 1))))
             Fail("Output dimensions must be even and no greater than 3840x2160.");

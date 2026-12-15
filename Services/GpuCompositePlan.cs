@@ -42,7 +42,7 @@ internal sealed record GpuDeliveryGeometry(Vector4 Canvas, Vector4 Layer, int Ra
         if (fit == CanvasFit.Fill) { lw = (lw + 1) & ~1; lh = (lh + 1) & ~1; }
         // A pathological source aspect must not cause a huge software proof
         // allocation or a zero-width image on the native path.
-        if (lw is < 2 or > 8192 || lh is < 2 or > 8192 || (long)lw * lh > 16_777_216)
+        if (lw is < 2 or > 8192 || lh is < 2 or > 8192 || (long)lw * lh > 33_554_432)
             throw new NotSupportedException("Native fitted layer exceeds bounded geometry.");
         // The export-only decoder/WIC path directly produces this raster
         // without first fitting it into the output box. Fill never upscales
@@ -435,7 +435,7 @@ internal sealed class GpuCompositePlan
                 masks.Select(m=>m.TessellationPlan(Math.Max(sequence.Settings.Width,sequence.Settings.Height))).ToArray(),pin,orderedEffects,clockEffects,geometry));
         }
 
-        if (list.Sum(l => l.DeliveryGeometry is { } g ? (long)g.RasterWidth * g.RasterHeight : 0L) > 33_554_432)
+        if (list.Sum(l => l.DeliveryGeometry is { } g ? (long)g.RasterWidth * g.RasterHeight : 0L) > 67_108_864)
             throw new NotSupportedException("Native delivery source raster budget exceeded.");
         RendererProfiler.Observe("Incremental graph reused nodes", graph.Delta.ReusedNodes);
         RendererProfiler.Observe("Incremental graph reused subtrees", graph.ReusedSubtrees);

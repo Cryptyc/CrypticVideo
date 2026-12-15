@@ -292,10 +292,10 @@ internal static class NativeExportWorker
                 {
                     int rw = reader.ReadInt32(), rh = reader.ReadInt32();
                     if ((rw != 0 || rh != 0) && (rw is < 2 or > 8192 || rh is < 2 or > 8192 ||
-                        (long)rw * rh > 16_777_216 || string.IsNullOrEmpty(paths[i])))
+                        (long)rw * rh > 33_554_432 || string.IsNullOrEmpty(paths[i])))
                         throw new InvalidDataException("Invalid native delivery source raster.");
                     total += (long)rw * rh;
-                    if (total > 33_554_432) throw new InvalidDataException("Native delivery raster budget exceeded.");
+                    if (total > 67_108_864) throw new InvalidDataException("Native delivery raster budget exceeded.");
                     rasters[i] = (rw, rh);
                 }
             }

@@ -1548,9 +1548,42 @@ Check("native GPU export admission preserves software, HDR, professional and fra
     Expect(letterbox.Canvas.Z == 1 && letterbox.Canvas.W < .32 &&
         letterbox.Canvas.Y > .34 && letterbox.Layer == new System.Numerics.Vector4(0,0,1,1),
         "Output letterbox must preserve sequence aspect");
+    var uhd = GpuDeliveryGeometry.Create(SequenceSettings.Default, 3840, 2160, 1080, 1920, CanvasFit.Fill);
+    Expect(uhd.RasterWidth == 3840 && uhd.RasterHeight == 6828, "4K portrait Fill was incorrectly rejected");
     var odd = GpuDeliveryGeometry.Create(SequenceSettings.Default, 1920, 1080, 1000, 1002, CanvasFit.Fit);
     Expect(odd.RasterHeight == 1080 && odd.RasterWidth == 1078,
         "Fit raster must follow integral FFmpeg scaling");
+    var geometryFile = Path.GetTempFileName();
+    try
+    {
+        var mixed = sequence with { Clips = new[] { clip with { SourcePath = geometryFile } } };
+        var asset = new MediaAsset { FilePath = geometryFile, Width = 1080, Height = 1920,
+            HasVideo = true, DurationSeconds = 5, FramesPerSecond = rate.Value };
+        var plan = GpuCompositePlan.Build(mixed, new[] { asset }, deliveryCanvas: true,
+            deliveryWidth: 1920, deliveryHeight: 1080);
+        Expect(plan.Layers.Single().DeliveryGeometry == fit, "Delivery plan omitted mixed source raster");
+        var layer = plan.EvaluateExport(0, rate).Layers.Single();
+        Expect(layer.Operation.Y == -2 && layer.Polygon5 == fit.Canvas && layer.Polygon6 == fit.Layer,
+            "Worker uniforms omitted delivery rectangle");
+        var header = NativeExportWorker.Header(plan.SourcePaths, 1920, 1080, "test.mp4", false,
+            rate.Numerator, rate.Denominator, 8000, 120,
+            geometry: plan.Layers.Select(l => l.DeliveryGeometry).ToArray());
+        Expect(BitConverter.ToInt32(header, header.Length - 8) == 608 &&
+            BitConverter.ToInt32(header, header.Length - 4) == 1080,
+            "Export protocol omitted dedicated decoder dimensions");
+        bool previewRejected = false, rotatedRejected = false;
+        try { GpuCompositePlan.Build(mixed, new[] { asset }); }
+        catch (NotSupportedException) { previewRejected = true; }
+        try
+        {
+            GpuCompositePlan.Build(mixed with { Clips = new[] { mixed.Clips[0] with {
+                Effects = new ClipEffects(RotationDegrees: 15) } } }, new[] { asset },
+                deliveryCanvas: true, deliveryWidth: 1920, deliveryHeight: 1080);
+        }
+        catch (NotSupportedException) { rotatedRejected = true; }
+        Expect(previewRejected && rotatedRejected, "Unsafe geometry escaped conservative admission");
+    }
+    finally { File.Delete(geometryFile); }
     Expect(!NativeGpuExportService.SupportsSettings(sequence, settings, background: true),
         "background export unexpectedly opted in");
     Expect(!NativeGpuExportService.SupportsSettings(sequence with {
@@ -1651,6 +1684,10 @@ Check("native delivery validator fails closed on wrong timing, colour, streams o
     Reject(valid.Replace("\"48000\"", "\"44100\""));
     Reject(valid.Replace("\"channels\":2,\"start_time\":\"0.000000\"", "\"channels\":2,\"start_time\":\"0.200000\""));
     Reject(valid.Replace("\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"10.010000\"", "\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"11.010000\""));
+    var shortAudio = valid.Replace("\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"10.010000\"",
+        "\"channels\":2,\"start_time\":\"0.000000\",\"duration\":\"5.000000\"");
+    Reject(shortAudio);
+    NativeGpuExportService.ValidateMetadata(shortAudio, settings, rate, 300, true, requireFullAudioDuration: false);
     Reject(valid, audio: false);
     var hdrSettings=settings with { Codec=ExportVideoCodec.Hevc, OutputColour=VideoColourSpace.Rec2020Pq };
     var hdr=valid.Replace("h264","hevc").Replace("yuv420p","yuv420p10le")
