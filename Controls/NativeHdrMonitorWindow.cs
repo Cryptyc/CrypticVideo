@@ -14,6 +14,8 @@ namespace CrypticVideo.Controls;
 // audio clock remain authoritative. Never imports RGB10 into Avalonia.
 internal sealed class NativeHdrMonitorWindow : Window
 {
+    internal const int RenderWidth = 1920;
+    internal const int RenderHeight = 1080;
     private sealed class HdrHost : NativeControlHost
     {
         public IntPtr Handle { get; private set; }
@@ -73,7 +75,7 @@ internal sealed class NativeHdrMonitorWindow : Window
         Func<double?> time)
     {
         _plan = plan; _colour = colour; _time = time;
-        Title = "Native HDR10 confidence monitor (experimental)";
+        Title = "Unified native HDR10 confidence monitor (experimental)";
         Width = 1000; Height = 850; MinWidth = 520; MinHeight = 420;
         var grid = new Grid { RowDefinitions = new RowDefinitions("*,Auto,200,Auto"), Margin = new Thickness(10) };
         var aspect=new AspectPanel(); aspect.Children.Add(_host); grid.Children.Add(aspect);
@@ -170,7 +172,7 @@ internal sealed class NativeHdrMonitorWindow : Window
                 renderer = await Task.Run(() =>
                 {
                     // Fixed 1080p output, bounded independent decoder pool.
-                    var opened = NativeGpuCompositor.Open(_plan, 1920, 1080);
+                    var opened = NativeGpuCompositor.OpenHdrMonitor(_plan, RenderWidth, RenderHeight);
                     try
                     {
                         opened.OpenHdrWindow(hwnd, _colour.HdrPeakNits,
@@ -218,7 +220,7 @@ internal sealed class NativeHdrMonitorWindow : Window
         catch (Exception ex) { await FailAsync(ex); }
     }
 
-    private void UpdateStatus() => _status.Text = $"HDR10 PQ · 1920×1080 · {_last:0.000}s · display-adaptive highlights · " +
+    private void UpdateStatus() => _status.Text = $"HDR10 PQ output · {_plan.NativeHdrProfile} composition · {RenderWidth}×{RenderHeight} · {_last:0.000}s · display-adaptive highlights · " +
         (double.IsFinite(_lastScopeTime)?$"Pre-display scopes {_lastScopeTime:0.000}s · ":"Waiting for pre-display scopes · ") +
         "Rec.2020 luminance, PQ-spaced nits · confidence monitor · scopes up to 10 Hz";
 
