@@ -54,7 +54,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     private long _lifecycle;
     private readonly DispatcherTimer _watchdog = new() { Interval = TimeSpan.FromMilliseconds(200) };
     private readonly long[] _pendingStarted = new long[PoolSize];
-    private NativeGpuCompositor? _preparedLookahead;
+    private NativeGpuCompositor.DecoderReservation? _preparedLookahead;
     private GpuWorkloadAdmission.PreviewPreparation? _preparedAdmission;
     private CancellationTokenRegistration _preparedWithdrawal;
     private string[] _boundPaths = Array.Empty<string>();
@@ -149,7 +149,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         // blocked. Shorten the scheduler deadline even if the dispatcher
         // watchdog has already stopped.
         using var withdrawal = token.Register(admission.RequestWithdrawal);
-        NativeGpuCompositor? warm = null;
+        NativeGpuCompositor.DecoderReservation? warm = null;
         try
         {
             // Keep the completed private decoder session reserved until the
@@ -160,19 +160,14 @@ internal sealed class NativeGpuCompositingSurface : Control
             {
                 attempt.Token.ThrowIfCancellationRequested();
                 using var leases = new IntermediateDependencies(paths, attempt.Token);
-                var session = NativeGpuCompositor.OpenPaths(paths, size.Width, size.Height);
+                var session = NativeGpuCompositor.DecoderReservation.Open(size.Width, size.Height);
                 try
                 {
-                    session.SetScrubCache(false);
-                    var deadline = Stopwatch.StartNew();
-                    while (session.Render(times, layers, 0, out _) == NativeGpuCompositor.FrameStatus.Busy)
+                    for (int i = 0; i < paths.Length; i++)
                     {
                         attempt.Token.ThrowIfCancellationRequested();
-                        if (deadline.Elapsed > RecoveryLimit)
-                            throw new TimeoutException("Rolling boundary frame preparation timed out.");
-                        Thread.Sleep(10);
+                        session.Prepare(paths[i], times[i], layers[i].Additional.W != 0);
                     }
-                    session.DiscardFrame(0);
                     attempt.Token.ThrowIfCancellationRequested();
                     return session;
                 }
@@ -217,7 +212,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         }
     }
 
-    private void QueueTransferredRetirement(NativeGpuCompositor? prepared,
+    private void QueueTransferredRetirement(NativeGpuCompositor.DecoderReservation? prepared,
         GpuWorkloadAdmission.PreviewPreparation? admission)
     {
         if (prepared is null && admission is null) return;
@@ -230,7 +225,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         Volatile.Write(ref _transferRetirement, cleanup);
     }
 
-    private static Task RetireReservationAsync(NativeGpuCompositor? prepared,
+    private static Task RetireReservationAsync(NativeGpuCompositor.DecoderReservation? prepared,
         GpuWorkloadAdmission.PreviewPreparation? admission, Func<Task>? beforeClose = null)
     {
         if (admission is null)
@@ -953,7 +948,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                 _lastSubmittedPlanEpoch = _planEpoch;
                 _lastSubmittedMonitorEpoch = _monitorEpoch;
             }
-            NativeGpuCompositor? prepared = null;
+            NativeGpuCompositor.DecoderReservation? prepared = null;
             GpuWorkloadAdmission.PreviewPreparation? preparedAdmission = null;
             if (rolling is not null && ReferenceEquals(plan, _warmedPlan) &&
                 _preparedAdmission?.Token.IsCancellationRequested == false)
@@ -1044,7 +1039,7 @@ internal sealed class NativeGpuCompositingSurface : Control
     private async Task RenderAndPresentAsync(NativeGpuCompositor renderer,
         int generation, long planEpoch, double timelineTime, int slot,
         double[] times, GpuLayerConstants[] parameters, IReadOnlyList<string> sourcePaths,
-        long stillEpoch, bool audioDeadline, int scheduledFrame, bool rolling, NativeGpuCompositor? prepared,
+        long stillEpoch, bool audioDeadline, int scheduledFrame, bool rolling, NativeGpuCompositor.DecoderReservation? prepared,
         GpuWorkloadAdmission.PreviewPreparation? preparedAdmission)
     {
         try
@@ -1076,7 +1071,7 @@ internal sealed class NativeGpuCompositingSurface : Control
                 var previousSample=pollPrevious?renderer.ReadScopes():null;
                 renderer.SetScrubCache(!audioDeadline);
                 try { renderer.ApplySourcePaths(sourcePaths, rolling,
-                    preparedAdmission?.Token.IsCancellationRequested == true ? null : prepared); }
+                    reservation: preparedAdmission?.Token.IsCancellationRequested == true ? null : prepared); }
                 finally
                 {
                     QueueTransferredRetirement(prepared, preparedAdmission);
