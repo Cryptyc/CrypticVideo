@@ -3,20 +3,30 @@
 Four ordered HSL qualifiers with hue, saturation/lightness ranges, feather, selective adjustment, presets, bypass/reset and value-record persistence.
 
 ## Rendering
-- Canonical software SDR uses 16-bit RGB+alpha; early rejection skips hue/correction work where possible. HDR applies a weighted Rec.2020 non-constant-luminance delta directly to limited-range 10-bit YUV, preserving zero-weight and out-of-gamut/extended-range samples. Out-of-gamut pixels are conservatively bypassed even when their clipped hue would qualify; selected in-gamut samples are corrected.
-- Native SDR ordered shader fuses up to four consecutive qualifiers in a draw, explicitly quantizes each slot to 16-bit UNORM and uses uniform 16-bit UNORM ordered scratch/cache textures. SDR ordered scratch and delivery budget caps are doubled to account for bytes/pixel; the optional effect-cache cap and HDR budgets remain bounded. Native ABI 23. Existing ordered effects also use the higher-precision SDR intermediates; hardware regression testing is required.
-- Supported basic primary grades and static Colour Look secondary slots run in native order. Combined wheels, curves, LUTs, shadows/highlights, animated secondary looks and HDR secondaries retain the colour-managed software fallback. The newly merged unified HDR renderer is preserved and explicitly rejects secondary opcodes until independently qualified.
-- Source matte uses the delivery canvas scale and 16-bit pre-qualifier RGB raster. The compiled diagnostic qualifies before display reduction; source identity, playhead and revision are checked before committing. It is still a source-space SDR diagnostic, not a live composited or HDR matte. The sampler rejects remapped/stabilized clips and preflights a 16-megapixel raster budget. Ordinary source seeking still requires frame-clock equivalence testing.
+- Canonical SDR preserves 16-bit RGB and alpha. HDR applies weighted Rec.2020 NCL deltas directly to limited-range 10-bit YUV and bypasses out-of-gamut samples.
+- The portable compiled `cvqualifier` kernel fuses up to four slots per pixel, with rounding between slots, and the FFmpeg wrapper uses slice threading. Stock FFmpeg retains the AVExpr reference path. The patched build is not bundled or enabled by default.
+- Native ABI 25 retains 16-bit UNORM SDR ordered scratch/cache and adds wheel, natural cubic spline, tetrahedral 3D LUT, and complete animated endpoint programs. The advanced stages are opt-in SDR delivery-only and require native delivery parity. LUT payloads are content-addressed, validated before GPU upload, and source LUTs are leased during export. The software master curve uses `master=` rather than `all=` with explicit channels.
+- Native HDR secondaries remain rejected: the current P010-to-RGB10 carrier clips extended values before the qualifier could preserve them. Live advanced preview and unsupported LUT domains remain software paths. Existing unified native HDR functionality remains unchanged.
+- Source matte is a bounded 16-bit source-space diagnostic (not live composited HDR monitoring). It qualifies before display reduction and validates source, revision and playhead identity.
 
-## Validation
-Local FFmpeg 7.1.5 equivalent-expression checks: selected red->green and ordered SDR red->green->blue; PQ/HLG unselected and extended-range YUV fixtures preserved byte-for-byte, selected red->green and unchanged alpha. PAM RGBA64BE filter-file decode was checked on local FFmpeg. These are standalone reproductions, not a managed application build.
-
-Synthetic 960x540, three frames, four filter threads: original equivalent expressions approximately 909 ms/frame for one qualifier and 3557 ms/frame for four; revised equivalents 573 and 2366 ms/frame. Software real-time performance remains inadequate. Do not claim the CPU P1 is closed.
-
-Managed/native build, Windows HLSL and device smoke, combined-grade pixel fidelity and throughput remain unexecuted. Use:
-```powershell
-dotnet run --project tests/PlaybackEffectsChecks -- --secondary-colour-smoke C:\tools\ffmpeg.exe
-dotnet run --project tests/PlaybackEffectsChecks
-dotnet build -p:BuildNativeGpuDecoder=true
+## Build the optional compiled FFmpeg filter
+Use a separate FFmpeg 9.x source checkout and the project's required codec/filter configuration. Before configure:
+```sh
+python native/ColourQualifier/apply_to_ffmpeg.py /path/to/ffmpeg
 ```
-The native smoke and fidelity matrices now cover ordered slots, sub-8-bit threshold, all fused descriptor positions, cache edits, SDR combined primaries, PQ/HLG software delivery and project reload.
+Configure/build FFmpeg normally, enabling cvqualifier if using a restricted filter list. Supply the resulting matching ffmpeg.exe and ffprobe.exe in a directory using `CRYPTICVIDEO_FFMPEG_DIR`. Set `CRYPTICVIDEO_COMPILED_SECONDARIES=1` before launching CrypticVideo. A stock executable with this opt-in will fail to execute qualifier graphs; use the qualification script to verify the executable first. Do not distribute an unqualified custom build.
+
+Advanced native SDR delivery additionally requires `CRYPTICVIDEO_EXPERIMENTAL_NATIVE_ADVANCED_GRADING=1` and the existing native export opt-in. No new automatic native preview admission is intended.
+
+## Executed local validation
+GCC C11 portable kernel compiled with -O3 -Wall -Wextra -Werror. Four randomized comparisons of 4096 pixels each against FFmpeg 7.1.5 equivalent expressions (SDR and tagged HDR, one and four ordered slots) were byte-exact, including alpha. Separate PQ/HLG selected-colour and out-of-gamut preservation checks passed. The master curve defect was reproduced and its corrected expression checked.
+
+Illustrative local single-thread standalone C kernel timing, 960x540, five calls per case including array copies: SDR 19.58/70.87 ms per frame for one/four slots; HDR 15.95/30.08 ms. These are not integrated filter or Windows playback benchmarks. Earlier revised AVExpr timings of 573/2366 ms were measured using a different synthetic workload; do not interpret the ratio as an apples-to-apples end-to-end speedup.
+
+## Windows acceptance
+```powershell
+.\scripts\Test-AdvancedColourGrading.ps1 -FfmpegDirectory C:\tools\patched-ffmpeg
+```
+The fail-closed script checks filter presence, managed build, native build and actual production HLSL compilation, GPU decoder/compositor smoke, compiled/reference pixel checks, 540p throughput (default 30 fps target), 1080p/4K throughput reporting, managed regression suite, and the native/software fidelity matrix including required advanced SDR delivery. Reports are under obj/advanced-grade-qualification by default.
+
+Windows compilation, custom FFmpeg integration, real-device parity and playback throughput have not been executed in the review environment. The default bundled software path remains slow and native HDR/live advanced grading are incomplete. Keep the PR draft pending these P1 items.
