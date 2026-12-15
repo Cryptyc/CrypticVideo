@@ -58,12 +58,12 @@ internal sealed class NativeHdrMonitorView : Grid
     private readonly VideoScopesView _scopes = new() { Mode = ScopeDisplayMode.Waveform, HdrNits = true, MinHeight = 170 };
     private readonly TextBlock _status = new() { Text = "Waiting for HDR display…", TextWrapping = Avalonia.Media.TextWrapping.Wrap };
     private readonly DispatcherTimer _timer = new() { Interval = TimeSpan.FromMilliseconds(16) };
-    private readonly GpuCompositePlan _plan;
+    private GpuCompositePlan _plan;
     private long _scopeEpoch=-1;
     private bool _referencePq;
     private int _displayPeakOverride;
-    internal int OutputWidth { get; }
-    internal int OutputHeight { get; }
+    internal int OutputWidth { get; private set; }
+    internal int OutputHeight { get; private set; }
     private readonly ColourManagementSettings _colour;
     private readonly Func<double?> _time;
     private readonly Func<bool> _externalClock;
@@ -292,19 +292,39 @@ internal sealed class NativeHdrMonitorView : Grid
             var renderer = _renderer;
             if (renderer is null)
             {
-                renderer = await Task.Run(() =>
+                var requestedWidth=OutputWidth;
+                var requestedHeight=OutputHeight;
+                var opened=await Task.Run(() =>
                 {
-                    var opened = NativeGpuCompositor.OpenHdrMonitor(plan, OutputWidth, OutputHeight);
+                    // Only startup may downshift. Never recreate the
+                    // swapchain at a cached/live playback boundary.
+                    var candidate=plan;
+                    var width=requestedWidth;
+                    var height=requestedHeight;
+                    NativeGpuCompositor native;
+                    while(true)
+                    {
+                        try {native=NativeGpuCompositor.OpenHdrMonitor(candidate,width,height);break;}
+                        catch(NotSupportedException) when(width>960)
+                        {
+                            width=width>1920?1920:960;
+                            height=width*9/16;
+                            candidate=plan.ResizeHdrMonitor(width,height);
+                        }
+                    }
                     try
                     {
-                        opened.SetScrubCache(true);
-                        opened.OpenHdrWindow(hwnd, _colour.HdrPeakNits,
-                            _colour.ExportMaxCll, _colour.ExportMaxFall);
-                        return opened;
+                        native.SetScrubCache(true);
+                        native.OpenHdrWindow(hwnd,_colour.HdrPeakNits,_colour.ExportMaxCll,_colour.ExportMaxFall);
+                        return (Renderer:native,Plan:candidate,Width:width,Height:height);
                     }
-                    catch { opened.DisposeUnpooled(); throw; }
+                    catch {native.DisposeUnpooled();throw;}
                 });
-                _renderer = renderer;
+                renderer=opened.Renderer;
+                _renderer=renderer;
+                _plan=plan=opened.Plan;
+                OutputWidth=opened.Width;
+                OutputHeight=opened.Height;
                 if (_stopping || epoch!=Interlocked.Read(ref _epoch)) return;
             }
             var referencePq=_referencePq;
