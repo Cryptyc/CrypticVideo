@@ -45,6 +45,9 @@ internal static class TimeRemapFilterBuilder
             clip.TimeRemap.FrameInterpolation==TimeRemapInterpolation.OpticalFlow
             ? Math.Max(1,2.0/Math.Max(1,fps)) : 2.0 / Math.Max(1, fps);
         var seek = Math.Max(0, min - pad);
+        if (clip.TimeRemap.Reverse && !clip.TimeRemap.Freeze &&
+            clip.TimeRemap.FrameInterpolation == TimeRemapInterpolation.OpticalFlow)
+            seek = Math.Floor(seek);
         return (seek, Math.Max(.1, max - seek + pad));
     }
 
@@ -134,7 +137,7 @@ internal static class TimeRemapFilterBuilder
             // significantly more than normal duplicate/drop resampling.
             var mode = timeMap.FrameInterpolation ==
                 TimeRemapInterpolation.OpticalFlow ? "mci" : "blend";
-            filter.Append($"minterpolate=fps={rate}:mi_mode={mode},");
+            filter.Append(InterpolationFilter(clip, frameRate, mode));
         }
         else filter.Append($"fps={rate},");
         filter.Append($"trim=duration={duration},setpts=PTS-STARTPTS,");
@@ -162,11 +165,19 @@ internal static class TimeRemapFilterBuilder
         string nested=clip.NestedSequence is null?"":$"trim=start={Precise(seek)},settb=AVTB,setpts=PTS-{Precise(seek)}/TB,";
         return nested+"tpad=stop=4:stop_mode=clone,"+
             $"settb=AVTB,setpts='({Precise(lead+last)}-({inverse}))/TB',"+
-            $"minterpolate=fps={rate.Ffmpeg}:mi_mode=mci,"+
+            InterpolationFilter(clip,rate,"mci")+
             $"fps={rate.Ffmpeg}:start_time={Precise(lead)},setpts=PTS-STARTPTS,"+
             $"tpad=stop_mode=clone:stop_duration={Precise(clip.Duration+2/rate.Value)},"+
             $"trim=end_frame={count},reverse,settb={rate.Denominator}/{rate.Numerator},setpts=N,";
     }
+
+    // minterpolate only accepts 8-bit formats. Do not silently quantize a
+    // high-bit-depth source to use it: framerate retains precision, with
+    // scene-aware blending rather than motion compensation.
+    private static string InterpolationFilter(RenderClip clip, SequenceFrameRate rate, string mode) =>
+        clip.ColourInfo is { BitDepth: > 8 }
+            ? $"framerate=fps={rate.Ffmpeg}:interp_start=0:interp_end=255:scene=8.2,"
+            : $"minterpolate=fps={rate.Ffmpeg}:mi_mode={mode},";
 
     // Use the same polynomial integral as ClipTimeRemap.Travel. Bisection
     // bounds the inverse error below one microsecond even on long clips;
