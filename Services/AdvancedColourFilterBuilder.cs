@@ -9,7 +9,7 @@ internal static class AdvancedColourFilterBuilder
         MissingLuts = new(StringComparer.OrdinalIgnoreCase);
     private static string N(double v) => ClipEffectFilterBuilder.Number(v);
 
-    public static string Build(ColorGrade? grade)
+    public static string Build(ColorGrade? grade, int bitDepth = 8)
     {
         if (grade is null || grade.IsNeutral) return "";
         if (!ColorGrade.IsValid(grade))
@@ -55,8 +55,21 @@ internal static class AdvancedColourFilterBuilder
         }
 
         // Secondary qualification sees the corrected image, before the creative LUT.
-        foreach (var secondary in SecondaryColourSlots.Active(grade))
-            filters += SecondaryColourFilterBuilder.Build(secondary);
+        var secondaries = SecondaryColourSlots.Active(grade).ToArray();
+        if (secondaries.Length != 0)
+        {
+            // Qualify in encoded working RGB, not a default BT.601 conversion.
+            // All slots share one explicit Rec.2020 YUV/RGB round-trip in HDR.
+            // zscale preserves the existing transfer (PQ or HLG), primaries
+            // and alpha; no tone mapping occurs here.
+            if (bitDepth == 10)
+                filters += ",scale=out_color_matrix=bt2020:out_range=tv,format=yuva444p10le" +
+                    ",zscale=min=2020_ncl:m=gbr:rin=limited:r=full,format=gbrap16le";
+            foreach (var secondary in secondaries)
+                filters += SecondaryColourFilterBuilder.Build(secondary);
+            if (bitDepth == 10)
+                filters += ",zscale=min=gbr:m=2020_ncl:rin=full:r=limited,format=yuva444p10le";
+        }
 
         if (!string.IsNullOrEmpty(grade.CubeLutPath))
         {

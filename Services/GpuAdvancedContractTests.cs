@@ -194,6 +194,22 @@ internal static class GpuAdvancedContractTests
             orderedFrame.Effect0.X == 10 && orderedFrame.Effect1.X == 17 &&
             orderedFrame.Effect1.Z == 8 && orderedFrame.Effect2.X == 15 &&
             orderedFrame.Effect3.X == 18, "Ordered native effect passes preserve stack order and radius.");
+        var qualifierGrade = SecondaryColourSlots.With(new ColorGrade(Secondary:
+            new SecondaryColourCorrection(Hue: 350, HueShift: 120)), 2,
+            new SecondaryColourCorrection(Hue: 120, HueShift: 120));
+        var qualified = ordered with { Effects = ordered.Effects with { Grade = qualifierGrade } };
+        var qualifiedPlan = GpuCompositePlan.Build(Sequence(qualified), Array.Empty<MediaAsset>());
+        var qualifierFrame = qualifiedPlan.Evaluate(2).Layers[0];
+        Require(qualifierFrame.AdvancedColour.W == 1 &&
+            qualifierFrame.OrderedStack[0].Value.X == 32 &&
+            qualifierFrame.OrderedStack[1].Value.Z == 120 &&
+            qualifierFrame.OrderedStack[2].Value.X == 10,
+            "Native HSL qualifiers must precede the ordinary stack in slot order.");
+        bool mixedRejected = false;
+        try { GpuCompositePlan.Build(Sequence(qualified with { Effects = qualified.Effects with {
+            Grade = qualifierGrade with { Exposure = .3 } }}), Array.Empty<MediaAsset>()); }
+        catch (NotSupportedException) { mixedRejected = true; }
+        Require(mixedRejected, "Unqualified upstream primary combination must use software.");
         var effectMasked=ordered with { Effects=ordered.Effects with {
             Masks=new[]{new ClipMask("fx", Application:MaskApplication.Effects)} }};
         Require(GpuCompositePlan.Build(Sequence(effectMasked),Array.Empty<MediaAsset>()).Layers[0].OrderedEffects,

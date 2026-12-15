@@ -27,7 +27,7 @@ internal static class ClipEffectFilterBuilder
     /// Non-destructive primary correction using standard FFmpeg 9 filters.
     /// Unchanged/disabled grades omit the entire chain.
     /// </summary>
-    public static string ColourGrade(ColorGrade? grade)
+    public static string ColourGrade(ColorGrade? grade, int bitDepth = 8)
     {
         if (grade is null || grade.IsNeutral) return "";
         if (!ColorGrade.IsValid(grade))
@@ -60,7 +60,7 @@ internal static class ClipEffectFilterBuilder
                 ":rh=" + Number(highlights) + ":gh=" + Number(highlights) +
                 ":bh=" + Number(highlights) + ":pl=0";
         }
-        result += AdvancedColourFilterBuilder.Build(grade);
+        result += AdvancedColourFilterBuilder.Build(grade, bitDepth);
         return result;
     }
 

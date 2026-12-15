@@ -24,7 +24,7 @@ public partial class MainWindow
         if (clip is null || asset is null || !asset.HasVideo || asset.IsMissing ||
             asset.ColourInfo.Profile != VideoColourSpace.Rec709 ||
             project.ColourSettings.WorkingSpace != VideoColourSpace.Rec709 ||
-            asset.SourceSettings.EffectList.Any(e => e.Enabled) ||
+            asset.SourceSettings.EffectList.Any(e => e.Enabled && !StackEffectRules.IsAudio(e.Kind)) ||
             clip.IsAdjustmentLayer || !clip.Grade.Enabled)
         {
             SetStatus("Qualifier source sampling requires enabled grading on online Rec.709 footage without source effects.");
@@ -34,8 +34,8 @@ public partial class MainWindow
         var grade = clip.Grade;
         var slot = _secondarySlot;
         var sequence = project.ActiveSequenceId;
-        var revision = _revision;
         PausePlayback();
+        var revision = _revision;
         try
         {
             var upstream = SecondaryColourSlots.Without(grade) with { CubeLutPath = null };
@@ -45,7 +45,8 @@ public partial class MainWindow
             // Decode upstream corrections on the source before downsampling.
             var filter = "format=rgba" + ClipEffectFilterBuilder.ColourGrade(asset.SourceSettings.Correction?.ToGrade()) +
                 ClipEffectFilterBuilder.Preset(clip.EffectPreset) + ClipEffectFilterBuilder.ColourGrade(upstream);
-            var local = Math.Clamp(project.PlayheadSeconds - clip.Start, 0, Math.Max(0, clip.Duration - 1.0 / 60));
+            var local = Math.Clamp(project.PlayheadSeconds - clip.Start, 0,
+                Math.Max(0, clip.Duration - 1 / project.SequenceSettings.FrameRate.Value));
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             var raw = await TimelineMediaDecoder.ReadVideoFrameAsync(asset.FilePath, clip.SourceAt(local), timeout.Token, filter);
             bool Current() => !_closing && ReferenceEquals(_project, project) &&

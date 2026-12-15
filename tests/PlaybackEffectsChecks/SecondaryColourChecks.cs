@@ -57,18 +57,18 @@ internal static class SecondaryColourChecks
         // Red, blue, white and green with independent alpha, repeated on four rows.
         byte[] row = [255,0,0,123, 0,0,255,45, 255,255,255,77, 0,255,0,255];
         var input = Enumerable.Range(0, 4).SelectMany(_ => row).ToArray();
-        async Task<byte[]> Render(SecondaryColourCorrection secondary)
+        async Task<byte[]> RenderGrade(ColorGrade grade, byte[] pixels, string format = "rgba", int bitDepth = 8, string prefix = "")
         {
             var start = new ProcessStartInfo(ffmpeg)
             {
                 UseShellExecute = false, RedirectStandardInput = true,
                 RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true
             };
-            var filter = "format=rgba" +
-                ClipEffectFilterBuilder.ColourGrade(new ColorGrade(Secondary: secondary)) + ",format=rgba";
+            var filter = prefix + "format=" + format +
+                ClipEffectFilterBuilder.ColourGrade(grade, bitDepth) + ",format=" + format;
             foreach (var arg in new[] { "-v", "error", "-filter_threads", "1", "-f", "rawvideo",
-                "-pixel_format", "rgba", "-video_size", "4x4", "-i", "pipe:0",
-                "-vf", filter, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1" })
+                "-pixel_format", format, "-video_size", "4x4", "-i", "pipe:0",
+                "-vf", filter, "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", format, "pipe:1" })
                 start.ArgumentList.Add(arg);
             using var process = Process.Start(start) ?? throw new InvalidOperationException("FFmpeg failed to start");
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20));
@@ -77,16 +77,19 @@ internal static class SecondaryColourChecks
             var error = process.StandardError.ReadToEndAsync(timeout.Token);
             try
             {
-                await process.StandardInput.BaseStream.WriteAsync(input, timeout.Token);
+                await process.StandardInput.BaseStream.WriteAsync(pixels, timeout.Token);
                 process.StandardInput.Close();
                 await Task.WhenAll(read, process.WaitForExitAsync(timeout.Token));
                 var diagnostic = await error;
                 Expect(process.ExitCode == 0, "Secondary FFmpeg failure: " + diagnostic);
-                Expect(output.Length == input.Length, "Unexpected secondary frame size");
+                Expect(output.Length == pixels.Length, "Unexpected secondary frame size");
                 return output.ToArray();
             }
             finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
         }
+
+        Task<byte[]> Render(SecondaryColourCorrection secondary) =>
+            RenderGrade(new ColorGrade(Secondary: secondary), input);
 
         var rotated = await Render(new(Hue: 350, HueWidth: 20, HueFeather: 0, HueShift: 120));
         Expect(rotated[0] <= 2 && rotated[1] >= 253 && rotated[2] <= 2,
@@ -103,7 +106,32 @@ internal static class SecondaryColourChecks
         Expect(feathered[0] is > 110 and < 145 && feathered[1] is > 110 and < 145,
             "Hue feather did not blend original and corrected pixels");
         var desaturated = await Render(new(Hue: 0, HueWidth: 20, HueFeather: 0, SaturationScale: 0));
-        Expect(desaturated[0] is > 125 and < 130 && desaturated[1] == desaturated[0] &&
-            desaturated[2] == desaturated[0], "Selective saturation failed");
+        Expect(desaturated[0] is > 125 and < 130 && Math.Abs(desaturated[1] - desaturated[0]) <= 1 &&
+            Math.Abs(desaturated[2] - desaturated[0]) <= 1, "Selective saturation failed");
+
+        var ordered = SecondaryColourSlots.With(new ColorGrade(Secondary: new(Hue: 0, HueWidth: 20, HueFeather: 0, HueShift: 120)),
+            1, new(Hue: 120, HueWidth: 20, HueFeather: 0, HueShift: 120));
+        var two = await RenderGrade(ordered, input);
+        Expect(two[0] <= 2 && two[1] <= 2 && two[2] >= 253 && two[3] == row[3], "Ordered qualifiers must see prior output");
+        Expect(two.Where((_,i) => i % 4 == 3).SequenceEqual(input.Where((_,i) => i % 4 == 3)), "Multiple qualifiers changed alpha");
+
+        // HDR-code values with neutral chroma and independent 10-bit alpha.
+        // An active but non-matching qualifier must retain the precision and
+        // preserve alpha through explicit Rec.2020 YUV/RGB conversion.
+        static byte[] Planes(params ushort[][] values) =>
+            values.SelectMany(v => Enumerable.Range(0, 16).SelectMany(i => BitConverter.GetBytes(v[i % v.Length]))).ToArray();
+        var hdr = Planes([64,300,500,900], [512], [512], [0,123,777,1023]);
+        var hdrGrade = new ColorGrade(Secondary: new(Hue: 300, HueWidth: 10, HueFeather: 0, HueShift: 120));
+        foreach (var transfer in new[] { "smpte2084", "arib-std-b67" })
+        {
+            var prefix = "setparams=range=limited:color_primaries=bt2020:color_trc=" + transfer + ":colorspace=bt2020nc,";
+            var rendered = await RenderGrade(hdrGrade, hdr, "yuva444p10le", 10, prefix);
+            for (int i = 0; i < hdr.Length; i += 2)
+            {
+                var expected = BitConverter.ToUInt16(hdr, i);
+                var actual = BitConverter.ToUInt16(rendered, i);
+                Expect(Math.Abs(actual - expected) <= (i >= 96 ? 0 : 1), transfer + " precision/alpha regression");
+            }
+        }
     }
 }

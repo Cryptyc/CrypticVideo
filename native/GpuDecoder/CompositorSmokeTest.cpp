@@ -862,6 +862,37 @@ int wmain(int argc, wchar_t** argv) {
                         if(!pass){std::fputs("GPU endpoint animation blend failed.\n",stderr);result=50;}
                     }
                     if(result==0) {
+                        // HSL qualifier opcode: wrapped red -> green, then
+                        // green -> blue. Unselected quadrants and alpha stay
+                        // unchanged. Editing the descriptor must invalidate
+                        // a previously cached ordered effect result.
+                        LayerConstants p=neutral;
+                        p.advancedColour.w=1;
+                        p.ordered[0]={{32,0,350,20},{0,.2f,1,.05f},{0,1,120,1},{}};
+                        std::vector<unsigned char> filtered(bgra.size()), again(bgra.size());
+                        const auto capture=[&](std::vector<unsigned char>& pixels) {
+                            int active=0;
+                            return cv_composite_render(known,sourceTime,&p,0,&active)==0 &&
+                                active==1 && cv_composite_capture(known,0,pixels.data(),
+                                    static_cast<int>(pixels.size()))==0;
+                        };
+                        const auto pixel=[&](const std::vector<unsigned char>& pixels,int x,int y,int b,int g,int r) {
+                            const size_t i=(size_t(y)*960+x)*4;
+                            return std::abs(int(pixels[i])-b)<=4 && std::abs(int(pixels[i+1])-g)<=4 &&
+                                std::abs(int(pixels[i+2])-r)<=4 && pixels[i+3]==255;
+                        };
+                        bool pass=capture(filtered) && pixel(filtered,240,135,0,255,0) &&
+                            pixel(filtered,720,135,0,255,0) && pixel(filtered,240,405,255,0,0) &&
+                            pixel(filtered,720,405,0,255,255);
+                        p.ordered[1]={{32,0,120,20},{0,.2f,1,.05f},{0,1,120,1},{}};
+                        pass=pass && capture(again) && pixel(again,240,135,255,0,0) &&
+                            pixel(again,720,135,255,0,0) && pixel(again,720,405,0,255,255);
+                        p.ordered[1]={};
+                        pass=pass && capture(again) && again==filtered;
+                        if(!pass) {std::fputs("Native HSL qualifier isolation/order/cache smoke failed.\n",stderr);result=51;}
+                        else std::puts("Native HSL qualifier isolation/order/cache smoke PASSED.");
+                    }
+                    if(result==0) {
                         // The exact same native GPU pixel shader must support
                         // display-only false colour and zebras without an
                         // ABI change or another render target. Clean-mode
