@@ -1040,8 +1040,18 @@ public partial class MainWindow : Window
                 _waitingForHdrShutdown=true;
                 try
                 {
-                    await ShutdownEmbeddedHdrAsync();
-                    if (_nativeHdrMonitor is { } hdr) await hdr.ShutdownAsync();
+                    // Do not destroy an HWND while native code still owns it.
+                    // If a quarantined driver never returns, an explicitly
+                    // confirmed application exit must terminate the process
+                    // rather than destroy individual controls underneath it.
+                    var embedded=ShutdownEmbeddedHdrAsync();
+                    var detached=_nativeHdrMonitor?.ShutdownAsync()??Task.CompletedTask;
+                    try {await Task.WhenAll(embedded,detached).WaitAsync(TimeSpan.FromSeconds(15));}
+                    catch(TimeoutException ex)
+                    {
+                        DiagnosticsLog.LogIgnored("HDR shutdown exceeded bounded retirement; terminating editor",ex);
+                        Environment.Exit(0);
+                    }
                 }
                 finally { _waitingForHdrShutdown=false; }
                 _allowClose=true;
