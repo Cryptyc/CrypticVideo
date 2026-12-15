@@ -302,9 +302,10 @@ internal static class NativeGpuPrerender
             var bitrate = Math.Clamp((int)(segment.Width * (long)segment.Height * 30 / 1000), 8000, 120000);
             var settings = new ExportSettings(destination, gpuEncode ? "auto" : "png",
                 segment.Width, segment.Height, bitrate);
+            var renderedWitnesses=new FlowParityWitnesses();
             await NativeExportWorker.EncodeAsync(plan, candidate, settings, destination,
                 segment.FrameCount, null, token, maximum, transparent, gpuEncode,
-                firstFrame:segment.Slice.VideoPrerollFrames).ConfigureAwait(false);
+                firstFrame:segment.Slice.VideoPrerollFrames,witnesses:renderedWitnesses).ConfigureAwait(false);
             if (!File.Exists(destination) || new FileInfo(destination).Length > maximum)
                 throw new IOException("Native intermediate exceeded its disk allowance.");
             token.ThrowIfCancellationRequested();
@@ -329,7 +330,8 @@ internal static class NativeGpuPrerender
                     encoded.Height != segment.Height)
                     throw new InvalidDataException("Invalid GPU lossless RGBA intermediate.");
             }
-            await ValidateSamplesAsync(segment, softwareInputs, script, destination, token)
+            await ValidateSamplesAsync(segment, softwareInputs, script, destination, token,
+                requiredFrames:renderedWitnesses.Merge(SampleFrames(segment.FrameCount).Select(i=>(long)i),segment.FrameCount))
                 .ConfigureAwait(false);
             RendererProfiler.Observe("Native GPU pre-render validated tiles", 1);
             return true;
@@ -411,9 +413,9 @@ internal static class NativeGpuPrerender
     }
 
     private static async Task ValidateSamplesAsync(BackgroundPreviewCache.Segment segment,
-        ProcessStartInfo softwareInputs, string script, string destination, CancellationToken token,bool hdrAlpha=false)
+        ProcessStartInfo softwareInputs, string script, string destination, CancellationToken token,bool hdrAlpha=false,IReadOnlyList<long>? requiredFrames=null)
     {
-        var frames = hdrAlpha ? NativeGpuExportService.ParityFrames(segment.Slice,segment.Width,segment.Height)
+        var frames = requiredFrames is not null?requiredFrames.Select(i=>checked((int)i)).ToArray():hdrAlpha ? NativeGpuExportService.ParityFrames(segment.Slice,segment.Width,segment.Height)
             .Select(f=>checked((int)f)).ToArray() : SampleFrames(segment.FrameCount);
         var expression = string.Join("+", frames.Select(f =>
             "eq(n," + f.ToString(CultureInfo.InvariantCulture) + ")"));
