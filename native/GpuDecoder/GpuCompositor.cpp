@@ -875,13 +875,17 @@ float4 PSHdrDelivery(VSOut i):SV_TARGET {
     if(Operation.x>.5) {
         // Adjustment operates on the already-composited working signal.
         alpha=Transition.x==1?Transition.y*Transition.z:1;
-    } else if(!DeliveryUV(i.uv,sourceUV,alpha))return float4(base,1);
+    } else if(!DeliveryUV(i.uv,sourceUV,alpha))return Operation.w>.5?float4(0,0,0,0):float4(base,1);
     float4 sourcePixel=LayerImage.Sample(LinearSampler,sourceUV);
     float3 top=HdrSourceSignal(sourcePixel.rgb);
     // Ordered source passes already applied the preset.
     if(SpatialEffects.z>.5 && AdvancedColour.w<.5)
         top=dot(top,float3(.2627,.6780,.0593)).xxx;
-    return float4(lerp(base,top,saturate(Grade.x)*alpha*sourcePixel.a),1);
+    float weight=saturate(Grade.x)*alpha*sourcePixel.a;
+    // Independent one-source HDR alpha mode stores straight colour, not
+    // the colour attenuated by its coverage over opaque black.
+    if(Operation.w>.5)return float4(weight>0?top:float3(0,0,0),weight);
+    return float4(lerp(base,top,weight),1);
 }
 // Viewer-only shoulder on absolute linear Rec.2020 light. Preserve RGB
 // ratios; scope and export textures remain untouched. Use the reported
@@ -2830,7 +2834,7 @@ class Compositor {
             }
         }
         auto* coverage=(_hdrProfile || delivery)?nullptr:PrepareMask(params,header,count);
-        header[9].w=coverage?1.0f:0.0f;
+        header[9].w=(_hdrProfile && _deliveryMode)?(_transparent?1.0f:0.0f):(coverage?1.0f:0.0f);
         if(_hdrProfile && _deliveryMode)
             header[8]=Float4{static_cast<float>((hdrAdjustment || count || params.advancedColour.w>.5f)?_hdrProfile:source.hdrProfile),static_cast<float>(_hdrProfile),
                 _hdrNominalPeak,_hdrSdrWhite};
@@ -2863,14 +2867,15 @@ public:
         if(sourceProfiles && (!profile || !rasters || nominalPeak<400 || nominalPeak>10000 ||
             sdrWhite<80 || sdrWhite>300))
             throw std::runtime_error("Invalid mixed HDR delivery colour contract.");
-        if(transparent && (profile || count!=1)) throw std::runtime_error("Transparent compositor requires one SDR source.");
+        if(transparent && (count!=1 || (profile && (!rasters || !sourceProfiles))))
+            throw std::runtime_error("Transparent compositor requires one source and explicit HDR raster when applicable.");
         if(profile<0 || profile>2) throw std::runtime_error("Invalid HDR profile");
         if(!paths || count<1 || count>kMaxStages ||
             width<2 ||height<2 ||width>3840 ||height>2160 ||
             (width&1)||(height&1))
             throw std::runtime_error("GPU compositor supports 1-4 sources and even <=3840x2160 output.");
         if(rasters) {
-            if(transparent)throw std::runtime_error("Delivery rasters cannot use transparent preview.");
+            if(transparent && !profile)throw std::runtime_error("SDR delivery rasters cannot use transparent preview.");
             uint64_t pixels=0;
             for(int i=0;i<count;++i) {
                 int rw=rasters[i*2],rh=rasters[i*2+1];
@@ -2917,6 +2922,7 @@ public:
             if(_hdrProfile && !sourceProfiles &&
                 (path.empty() || (path.size()>=4 && _wcsicmp(path.c_str()+path.size()-4,L".png")==0)))
                 throw std::runtime_error("Legacy HDR compositor accepts tagged video only.");
+            if(_transparent && path.empty())throw std::runtime_error("Transparent compositor requires a real source.");
             if(_hdrProfile && path.empty() && source->hdrProfile!=profile)
                 throw std::runtime_error("HDR adjustment must use the working transfer.");
             if(_hdrProfile && path.size()>=4 && _wcsicmp(path.c_str()+path.size()-4,L".png")==0 && source->hdrProfile!=0)
@@ -3008,7 +3014,7 @@ public:
         // Scratch textures are allocated on demand for actual layer
         // count, not on open. The imported three-slot ring stays fixed.
         for(auto& surface:_outputs) {
-            InitTarget(surface,true,_hdrProfile?DXGI_FORMAT_R10G10B10A2_UNORM:DXGI_FORMAT_B8G8R8A8_UNORM);
+            InitTarget(surface,true,_hdrProfile?(_transparent?DXGI_FORMAT_R16G16B16A16_UNORM:DXGI_FORMAT_R10G10B10A2_UNORM):DXGI_FORMAT_B8G8R8A8_UNORM);
             Check(surface.texture.As(&surface.mutex),
                 "Cannot create output keyed mutex");
             ComPtr<IDXGIResource> dxgi;
@@ -3045,7 +3051,7 @@ public:
     }
 
     void OpenHdrWindow(HWND window,int peak,int cll,int fall) {
-        if(!_hdrProfile || !IsWindow(window) || peak<400 || peak>10000 ||
+        if(!_hdrProfile || _transparent || !IsWindow(window) || peak<400 || peak>10000 ||
            cll<0 || cll>10000 || fall<0 || fall>cll)
             throw std::runtime_error("Invalid HDR monitor settings.");
         ComPtr<IDXGIDevice> dxgi;
@@ -3194,7 +3200,7 @@ public:
         return static_cast<int>(_pngEncoder->Packet(_context.Get(),bytes,size_t(capacity)));
     }
     void StartExport(const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps,int cll=0,int fall=0) {
-        if(!_poolHealthy || _exportEncoder || _pngEncoder || (_hdrProfile && !_deliveryMode))
+        if(!_poolHealthy || _transparent || _exportEncoder || _pngEncoder || (_hdrProfile && !_deliveryMode))
             throw std::runtime_error("Invalid native export session (HDR requires delivery compositor).");
         if(!_hdrProfile) {
             for(size_t i=0;i<_pingpong.size();++i) DropScratch(i);
@@ -3383,15 +3389,17 @@ public:
     // Diagnostic-only: copy the completed output into CPU BGRA without
     // modifying the real-time Avalonia presentation path. Each call consumes
     // key 1 and restores key 0 exactly once. One diagnostic staging surface may be reused until memory pressure.
-    bool ValidCapture(int slot,const uint8_t* pixels,int capacity) const noexcept {
+    bool ValidCapture(int slot,const uint8_t* pixels,int capacity,int pixelBytes=4) const noexcept {
         return slot>=0 && slot<kPoolSize && pixels &&
-            static_cast<int64_t>(capacity)>=static_cast<int64_t>(_width)*_height*4;
+            static_cast<int64_t>(capacity)>=static_cast<int64_t>(_width)*_height*pixelBytes;
     }
-    void Capture(int slot,uint8_t* pixels,int capacity,bool retainForPng=false) {
-        if(_hdrProfile) throw std::runtime_error("BGRA capture is invalid for HDR.");
+    void Capture(int slot,uint8_t* pixels,int capacity,bool retainForPng=false,bool hdrAlpha=false) {
+        if(hdrAlpha ? (!_hdrProfile || !_transparent || retainForPng) : _hdrProfile!=0)
+            throw std::runtime_error("Capture format does not match compositor precision.");
+        const int pixelBytes=hdrAlpha?8:4;
         if(retainForPng && !_pngEncoder)
             throw std::runtime_error("Diagnostic PNG capture requires an active encoder.");
-        if(!ValidCapture(slot,pixels,capacity))
+        if(!ValidCapture(slot,pixels,capacity,pixelBytes))
             throw std::runtime_error("Invalid GPU parity capture buffer.");
         if(!_poolHealthy) throw std::runtime_error("GPU compositor is no longer reusable.");
         auto& dest=_outputs[slot];
@@ -3417,7 +3425,7 @@ public:
             D3D11_MAPPED_SUBRESOURCE mapped{};
             Check(_context->Map(_staging.Get(),0,D3D11_MAP_READ,0,&mapped),
                 "Cannot map GPU parity staging frame");
-            const size_t rowBytes=static_cast<size_t>(_width)*4;
+            const size_t rowBytes=static_cast<size_t>(_width)*pixelBytes;
             for(int y=0;y<_height;y++) {
                 std::memcpy(pixels+static_cast<size_t>(y)*rowBytes,
                     static_cast<const uint8_t*>(mapped.pData)+
@@ -3462,6 +3470,7 @@ public:
         return _textureEvictions-before;
     }
     void SetScrubCache(bool enabled) noexcept {
+        if(_transparent && _hdrProfile)enabled=false;
         if(_scrubEnabled==enabled)return;
         _scrubEnabled=enabled;
         DropPrefixes();
@@ -4339,6 +4348,22 @@ __declspec(dllexport) int __cdecl cv_composite_open_hdr_delivery(
     const int* sourceProfiles,int nominalPeak,int sdrWhite,void** result) noexcept {
     if(!rasters || !sourceProfiles || !profile) { if(result)*result=nullptr; return -1; }
     return OpenComposite(paths,count,width,height,profile,result,false,rasters,sourceProfiles,nominalPeak,sdrWhite);
+}
+// Offline-only straight-alpha HDR carrier. Neither an Avalonia surface
+// nor the Main10 encoder may consume these RGBA16 output textures.
+__declspec(dllexport) int __cdecl cv_composite_open_hdr_alpha(
+    const wchar_t* const* paths,int count,int width,int height,int profile,const int* rasters,
+    const int* sourceProfiles,int nominalPeak,int sdrWhite,void** result) noexcept {
+    if(!rasters || !sourceProfiles || !profile || count!=1) { if(result)*result=nullptr; return -1; }
+    return OpenComposite(paths,count,width,height,profile,result,true,rasters,sourceProfiles,nominalPeak,sdrWhite);
+}
+__declspec(dllexport) int __cdecl cv_composite_capture_hdr_alpha(
+    void* handle,int slot,uint8_t* pixels,int capacity) noexcept {
+    if(!handle)return -1;
+    auto* c=reinterpret_cast<Compositor*>(handle);
+    try {c->Capture(slot,pixels,capacity,false,true);return 0;}
+    catch(const std::exception& e){c->InvalidatePool();c->SetError(e);return -1;}
+    catch(...){c->InvalidatePool();return -1;}
 }
 __declspec(dllexport) int __cdecl cv_composite_export_open(
     void* handle,const wchar_t* path,int hevc,int rateNum,int rateDen,int kbps) noexcept {
