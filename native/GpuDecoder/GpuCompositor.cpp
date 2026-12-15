@@ -1412,12 +1412,12 @@ struct Source {
     std::array<ComPtr<ID3D11Texture2D>,2> flowFrames;
     std::array<ComPtr<ID3D11ShaderResourceView>,2> flowViews;
     double flowFirst=-1,flowSecond=-1;
-    bool flowActive=false,flowSingle=false;
+    bool flowActive=false,flowSingle=false,flowCutKnown=false,flowCut=false;
     ID3D11ShaderResourceView* FlowView() const noexcept {
         return flowSingle?flowViews[0].Get():flow->Output();
     }
     void DropFlow() noexcept {
-        flowActive=false; flowFirst=flowSecond=-1; flow.reset();
+        flowActive=false; flowCutKnown=false; flowFirst=flowSecond=-1; flow.reset();
         for(auto& v:flowViews)v.Reset();
         for(auto& t:flowFrames)t.Reset();
     }
@@ -1584,6 +1584,7 @@ class Compositor {
     ComPtr<ID3D11Query> _disjoint, _timestampBegin, _timestampEnd;
     ComPtr<IDXGIAdapter3> _adapter;
     FrameMetrics _metrics;
+    uint32_t _flowWitnessFlags=0;
     double _inputWaitMs{-1};
     ComPtr<ID3D11Texture2D> _staging;
     std::vector<std::unique_ptr<Source>> _sources;
@@ -3898,6 +3899,7 @@ public:
         return 0;
     }
     FrameMetrics Metrics() const noexcept {return _metrics;}
+    uint32_t FlowWitnessFlags() const noexcept {return _flowWitnessFlags;}
     double InputWaitMs() const noexcept {return _inputWaitMs;}
     int Count() const {return static_cast<int>(_sources.size());}
     void* SharedHandle(int slot) const {
@@ -3934,7 +3936,7 @@ public:
         _scopeRequested=false;
         _scopeSnapshotReady=false;
         if(scopeRequested) _scopes.Invalidate();
-        _metrics=FrameMetrics{};
+        _metrics=FrameMetrics{};_flowWitnessFlags=0;
         _inputWaitMs=-1;
         if(!_poolHealthy) throw std::runtime_error("GPU compositor is no longer reusable.");
         SampleMemory();
@@ -4154,6 +4156,8 @@ public:
                             double cachedSecond=cachedFirst>=0?source.flowSecond:-1;
                             source.flowFirst=source.flowSecond=-1;
                             const double target=times[i];
+                            const bool collectWitnesses=!!_exportEncoder || !!_pngEncoder;
+                            if(collectWitnesses && freeze)_flowWitnessFlags|=8;
                             auto renderExposure=[&](bool alternate) {
                             double previousSample=-1,previousUpper=-1,previousLower=-1;
                             // Trailing shutter covers up to two sequence frame periods,
@@ -4170,6 +4174,7 @@ public:
                                 throw std::runtime_error("Invalid optical flow sample clock.");
                             const bool integrate=blurMode && std::abs(offsets[0])>1e-8;
                             const int samples=integrate?9:1;
+                            if(collectWitnesses && integrate)_flowWitnessFlags|=16;
                             if(integrate) {
                                 if(!source.flow->HasExposureStorage())
                                     CheckNewScratchBytes(GpuOpticalFlow::ExposureBytes(flowWidth,flowHeight));
@@ -4218,7 +4223,7 @@ public:
                                     if(status!=0 || copy.pts[0]<0 || copy.pts[0]>request+1e-7 ||
                                         (copy.pts[1]>=0 && copy.pts[1]<=request))
                                         throw std::runtime_error("Cannot certify optical flow PTS bracket.");
-                                    cachedFirst=copy.pts[0];cachedSecond=copy.pts[1];
+                                    cachedFirst=copy.pts[0];cachedSecond=copy.pts[1];source.flowCutKnown=false;
                                     if(cachedSecond>=0) {
                                         submitted=true;
                                         source.flow->Estimate(_context.Get(),source.flowViews[0].Get(),source.flowViews[1].Get());
@@ -4226,10 +4231,16 @@ public:
                                 }
                                 source.flowSingle=cachedSecond<0;
                                 ID3D11ShaderResourceView* image=source.flowViews[0].Get();
-                                bool crossedCut=false;
+                                bool crossedCut=false,readCut=false;
+                                if(collectWitnesses && source.flowSingle && at>cachedFirst+1e-6)_flowWitnessFlags|=4;
                                 if(!source.flowSingle) {
                                     phase=static_cast<float>(std::clamp((at-cachedFirst)/(cachedSecond-cachedFirst),0.0,1.0));
                                     submitted=true;
+                                    if(collectWitnesses) {
+                                        if(!freeze && phase>1e-5f && phase<1-1e-5f)_flowWitnessFlags|=1;
+                                        if(!source.flowCutKnown) {source.flow->QueueCutReadback(_context.Get());readCut=true;}
+                                        else if(source.flowCut)_flowWitnessFlags|=2;
+                                    }
                                     // Freeze selects the first presentation at or after its source anchor.
                                     source.flow->Synthesize(_context.Get(),freeze && phase>0?1.f:phase);
                                     image=source.flow->Output();
@@ -4243,6 +4254,7 @@ public:
                                     const bool gap=sample>0 && (backwards?
                                         (cachedSecond>=0 && cachedSecond<previousLower-1e-7):cachedFirst>previousUpper+1e-7);
                                     submitted=true;
+                                    if(collectWitnesses && gap)_flowWitnessFlags|=32;
                                     source.flow->AccumulateExposure(_context.Get(),image,crossedCut,gap);
                                 }
                                 previousSample=at;
@@ -4251,6 +4263,10 @@ public:
                                 if(submitted) {
                                     fenceAttempted=true;WaitFence();fenceComplete=true;
                                     submitted=false;fenceAttempted=false;fenceComplete=false;
+                                    if(readCut) {
+                                        source.flowCut=source.flow->ReadCutAfterFence(_context.Get());source.flowCutKnown=true;
+                                        if(source.flowCut)_flowWitnessFlags|=2;
+                                    }
                                 }
                             }
                             if(integrate) {
@@ -4859,6 +4875,9 @@ __declspec(dllexport) int __cdecl cv_composite_adapter_info(
     uint64_t* driverVersion) noexcept {
     return handle ? reinterpret_cast<Compositor*>(handle)->AdapterInfo(name,capacity,
         vendor,device,driverVersion) : -1;
+}
+__declspec(dllexport) uint32_t __cdecl cv_composite_flow_witness_flags(void* handle) noexcept {
+    return handle?reinterpret_cast<Compositor*>(handle)->FlowWitnessFlags():0;
 }
 __declspec(dllexport) int __cdecl cv_composite_metrics(
     void* handle,FrameMetrics* metrics) noexcept {
