@@ -35,6 +35,8 @@ internal sealed class NativeGpuCompositingSurface : Control
     private long _preparedAt;
     internal Func<Task>? BeforeReservationCloseForTest { get; set; }
     internal Task ReservationRetirement => Volatile.Read(ref _transferRetirement);
+    internal object? PresentedSurfaceForTest => _surface;
+    internal Func<Task>? BeforeStartupOpenForTest { get; set; }
     private CompositionSurfaceVisual? _visual;
     private ICompositionGpuInterop? _interop;
     private NativeGpuCompositor? _compositor;
@@ -703,6 +705,9 @@ internal sealed class NativeGpuCompositingSurface : Control
             if (operation != _lifecycle || generation != _generation || this.GetVisualRoot() is null)
                 return false;
 
+            if (BeforeStartupOpenForTest is { } beforeOpen) await beforeOpen();
+            if (operation != _lifecycle || generation != _generation || this.GetVisualRoot() is null)
+                return false;
             var size = _size;
             var opening = Task.Run(() =>
                 NativeGpuCompositor.Open(plan, size.Width, size.Height));
@@ -1193,6 +1198,20 @@ internal sealed class NativeGpuCompositingSurface : Control
             // An obsolete submission can finish on staging, but only the
             // current epoch may swap it into the visual.
             var stagedStill = !audioDeadline;
+            if (stagedStill)
+            {
+                // The previous active surface may have pending realtime
+                // writes when playback is paused. Drain them before recycling
+                // it as staging; never overlap two drawing surface writers.
+                await Task.WhenAll(_pending.Where(p => p is not null).Select(p => p!))
+                    .WaitAsync(RecoveryLimit);
+                if (generation != _generation || !_ready ||
+                    planEpoch != _planEpoch || stillEpoch != _stillRequestEpoch)
+                {
+                    await Task.Run(() => renderer.DiscardFrame(slot));
+                    return;
+                }
+            }
             var target = stagedStill ? _stillStaging : _surface;
             if (target is null) throw new InvalidOperationException("Missing GPU staging surface.");
             _pendingStarted[slot] = Stopwatch.GetTimestamp();
