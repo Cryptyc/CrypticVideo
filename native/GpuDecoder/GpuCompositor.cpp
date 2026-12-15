@@ -840,13 +840,19 @@ float4 PSHdr(VSOut i):SV_TARGET {
 // apart from bounded 10-bit rounding/chroma reconstruction. No EOTF or
 // OETF is applied here; FP16 preserves intermediate code precision.
 float3 HlgDisplayLinear(float3 signal,float nominalPeak);
-float3 LinearHlg(float3 rgb,float nominalPeak) {
+// The production zscale cross-transfer filter applies the reference
+// gamma per component, not the BT.2100 luminance-based display OOTF.
+// Keep those domains separate: the display shader below still uses OOTF.
+float3 ReferenceLinearHlg(float3 rgb) {
     const float a=.17883277,b=.28466892,c=.55991073;
-    float gamma=1.2+.42*log10(max(nominalPeak*10.0,.001));
-    float3 display=saturate(rgb/max(nominalPeak,1e-6));
-    float lum=dot(display,float3(.2627,.6780,.0593));
-    float3 scene=saturate(display*pow(max(lum,1e-8),1.0/gamma-1.0));
-    return saturate(lerp(sqrt(3.0*scene),a*log(max(12.0*scene-b,1e-8))+c,step(1.0/12.0,scene)));
+    float3 scene=pow(max(rgb*10.0,0),1.0/1.2);
+    return lerp(sqrt(3.0*scene),a*log(max(12.0*scene-b,1e-8))+c,step(1.0/12.0,scene));
+}
+float3 ReferenceHlgLinear(float3 signal) {
+    const float a=.17883277,b=.28466892,c=.55991073;
+    signal=max(signal,0);
+    float3 scene=lerp(signal*signal/3.0,(exp((signal-c)/a)+b)/12.0,step(.5,signal));
+    return .1*pow(max(scene,0),1.2);
 }
 // Conversion is source-specific and occurs once, before source-over in the
 // declared project signal space. Never convert the same transfer twice.
@@ -863,11 +869,11 @@ float3 HdrSourceSignal(float3 signal) {
             dot(rec709,float3(.069097,.919540,.011362)),
             dot(rec709,float3(.016391,.088013,.895595)))*Additional.w;
     } else if(source==1)light=PqLinear(signal);
-    // zscale's cross-transfer HLG conversion uses its BT.2100 1000-nit
-    // reference OOTF. The project peak only controls the presentation
-    // transform of the already-composited HLG signal.
-    else light=HlgDisplayLinear(signal,.1);
-    return working==1?LinearPq(light):LinearHlg(light,.1);
+    // zscale's cross-transfer HLG reference is fixed at 1000 nits.
+    // Out-of-range signal can exceed RGB10; independent offline parity
+    // rejects unrepresentable delivery rather than certifying clipped output.
+    else light=ReferenceHlgLinear(signal);
+    return working==1?LinearPq(light):ReferenceLinearHlg(light);
 }
 float4 PSHdrNormalize(VSOut i):SV_TARGET {
     float4 source=LayerImage.Sample(LinearSampler,i.uv);
