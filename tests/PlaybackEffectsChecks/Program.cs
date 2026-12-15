@@ -1632,6 +1632,22 @@ Check("native GPU export admission preserves software, HDR, professional and fra
         Effects=new ClipEffects(Masks:new[]{jagged}) } } }); }
     catch(NotSupportedException){denseRejected=true;}
     Expect(denseRejected,"Unrepresentable dense tracking silently dropped proof boundaries");
+    var quad = new[]{new MaskVertex(.2,.2),new MaskVertex(.6,.2),
+        new MaskVertex(.6,.6),new MaskVertex(.2,.6)};
+    var contour = new ClipMask("generated-contour", ClipMaskShape.Polygon,
+        PolygonVertices: quad, PolygonKeys: Enumerable.Range(0,120)
+            .Select(i=>new MaskPolygonKey(SequenceTimecode.SecondsAt(i,rate),
+                quad.Select((v,k)=>v with { X = v.X+.001*i,
+                    OutY = i==47 && k==0 ? .15 : 0 }).ToArray(),Generated:true)).ToArray());
+    var contourSamples=NativeGpuExportService.ParityFrames(sequence with { Clips=new[]{clip with {
+        Effects=new ClipEffects(Masks:new[]{contour}) } } },3840,2160);
+    Expect(contourSamples.Length<=32 && new long[]{46,47,48}.All(contourSamples.Contains),
+        "Generated contour handle excursion was lost");
+    var trimmedDense=clip with { MaskLocalStart=SequenceTimecode.SecondsAt(30,rate),
+        Duration=SequenceTimecode.SecondsAt(80,rate), Effects=new ClipEffects(Masks:new[]{dense}) };
+    var trimmedSamples=NativeGpuExportService.ParityFrames(sequence with {
+        Clips=new[]{trimmedDense},DurationSeconds=trimmedDense.Duration },3840,2160);
+    Expect(new long[]{16,17,18}.All(trimmedSamples.Contains),"Dense mask proof ignored clip-local trim offset");
     Expect(NativeGpuExportService.ParityFrames(sequence with {
         DurationSeconds = SequenceTimecode.SecondsAt(1, rate),
         Clips = new[] { clip with { Duration = SequenceTimecode.SecondsAt(1, rate) } }

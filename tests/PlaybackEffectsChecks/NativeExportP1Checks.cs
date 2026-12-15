@@ -118,6 +118,10 @@ internal static class NativeExportP1Checks
         await RenderNativeAsync(seq with { Clips = new[] {
             front with { Effects = new ClipEffects(Masks: new[]{tracked}) }, back } },
             settings with { Destination = Path.Combine(directory, "mixed-dense-mask.mp4") });
+        var matchedRotation = back with { TrackIndex=0,
+            Effects=new ClipEffects(RotationDegrees:15,Zoom:.85) };
+        await RenderNativeAsync(seq with { Clips=new[]{matchedRotation,front with { TrackIndex=1 }} },
+            settings with { Destination=Path.Combine(directory,"matched-rotation.mp4") });
         var slide = front with { VideoTransition = VideoTransitionKind.SlideLeft, VideoFadeIn = 1 };
         await RenderNativeAsync(seq with { Clips = new[] { slide, back } },
             settings with { Destination = Path.Combine(directory, "mixed-slide.mp4") });

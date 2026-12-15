@@ -320,7 +320,19 @@ try {
                     $path = Join-Path $media ("native-export-" + $case.name + ".mp4")
                     $fixtureStep = "native-export-fixture-" + $case.name
                     $filter = "setparams=range=limited:color_primaries=$($case.primaries):color_trc=$($case.transfer):colorspace=$($case.matrix)"
-                    Invoke-Step $fixtureStep $ffmpeg @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i',"testsrc2=size=$($case.size):rate=$($case.rate)",'-f','lavfi','-i','sine=frequency=997:sample_rate=48000','-t',$case.seconds,'-map','0:v:0','-map','1:a:0','-vf',$filter,'-c:v',$case.encoder,'-preset','veryfast','-pix_fmt',$case.pix,'-color_range','tv','-colorspace',$case.matrix,'-color_trc',$case.transfer,'-color_primaries',$case.primaries,'-c:a','aac','-movflags','+write_colr',$path) -Needs @('ffmpeg-version') -TimeoutSeconds 1800
+                    $encoderArgs = @()
+                    if ($case.encoder -eq 'libx265') {
+                        # Convert a real Rec.709 source into the HDR working
+                        # signal; do not simply relabel SDR test bars. Chroma
+                        # siting is part of the strict native input contract.
+                        $location = if ($case.name -eq 'hlg') { 'topleft' } else { 'left' }
+                        $zLocation = if ($case.name -eq 'hlg') { 'top_left' } else { 'left' }
+                        $locationCode = if ($case.name -eq 'hlg') { '2' } else { '0' }
+                        $filter = "zscale=pin=bt709:tin=bt709:min=bt709:rin=limited:p=bt2020:t=$($case.transfer):m=bt2020nc:r=limited:npl=203:chromal=$zLocation,format=yuv420p10le,$filter"
+                        $encoderArgs = @('-x265-params',"pools=2:frame-threads=1:chromaloc=$locationCode",'-chroma_sample_location',$location)
+                    }
+                    $fixtureArgs = @('-hide_banner','-loglevel','error','-nostdin','-f','lavfi','-i',"testsrc2=size=$($case.size):rate=$($case.rate)",'-f','lavfi','-i','sine=frequency=997:sample_rate=48000','-t',$case.seconds,'-map','0:v:0','-map','1:a:0','-vf',$filter,'-c:v',$case.encoder,'-preset','veryfast','-pix_fmt',$case.pix,'-color_range','tv','-colorspace',$case.matrix,'-color_trc',$case.transfer,'-color_primaries',$case.primaries) + $encoderArgs + @('-c:a','aac','-movflags','+write_colr',$path)
+                    Invoke-Step $fixtureStep $ffmpeg $fixtureArgs -Needs @('ffmpeg-version') -TimeoutSeconds 1800
                     Run-Checks ("native-export-" + $case.name) @('--native-export-smoke',$path) -Needs ($mediaNeeds+$gpuNeeds+@($fixtureStep)) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 3600
                     if ($case.name -eq '4k60') {
                         Run-Checks 'native-export-benchmark' @('--native-export-smoke',$path,'--benchmark') -Needs ($mediaNeeds+$gpuNeeds+@($fixtureStep)) -PassPattern 'PASS native GPU export hardware acceptance' -TimeoutSeconds 3600

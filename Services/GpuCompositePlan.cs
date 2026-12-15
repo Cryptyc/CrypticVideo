@@ -301,7 +301,16 @@ internal sealed class GpuCompositePlan
                 // All HDR delivery stages use explicit source rasters, even
                 // a same-aspect Fit. This selects the original signal-space
                 // matrix carrier rather than the viewer's PQ conversion.
-                if (nativeHdr || differentAspect || letterboxed || (clip.Fit != CanvasFit.Fit && pin is null))
+                // Same-aspect transformed SDR must also use pixel-space
+                // geometry; the viewer's normalized UV rotation would skew
+                // a non-square canvas and ignores integer scale rounding.
+                bool pixelTransform = pin is null && temporalCount == 0 &&
+                    (Math.Abs(fx.Zoom-1) > .0001 || Math.Abs(fx.RotationDegrees) > .0001 ||
+                     Math.Abs(fx.PositionX) > .0001 || Math.Abs(fx.PositionY) > .0001 ||
+                     clip.Keyframes.Any(k=>k.Property is ClipKeyframeProperty.Zoom or
+                         ClipKeyframeProperty.Rotation or ClipKeyframeProperty.PositionX or ClipKeyframeProperty.PositionY) ||
+                     clip.VideoTransition != VideoTransitionKind.None);
+                if (nativeHdr || differentAspect || letterboxed || pixelTransform || (clip.Fit != CanvasFit.Fit && pin is null))
                 {
                     if (pin is not null || temporalCount != 0)
                         throw new NotSupportedException("Mixed-aspect corner pin and temporal history require software rendering.");
