@@ -4,7 +4,7 @@ namespace CrypticVideo.Services;
 
 /// <summary>Leases verified video-only Main10 tiles. Frame-aligned requested
 /// ranges select cached plans; uncovered frames select the original live plan.</summary>
-internal sealed class NativeHdrCachePlayback : IDisposable
+internal sealed class NativeHdrCachePlayback : IDisposable, INativePreviewSchedule
 {
     private readonly BackgroundPreviewCache _cache;
     private readonly BackgroundPreviewCache.Segment[] _tiles;
@@ -15,6 +15,10 @@ internal sealed class NativeHdrCachePlayback : IDisposable
     private readonly List<Span> _spans=new();
     private SequenceFrameRate _rate=SequenceFrameRate.Fps30;
     private GpuCompositePlan? _live;
+    private NativeCachePlayback.Span[] _schedule=Array.Empty<NativeCachePlayback.Span>();
+    internal bool UsesSoftwareFallback => _schedule.Any(s=>s.Plan is null);
+    public NativeCachePlayback.Span? SpanAtFrame(long frame)=>_schedule.FirstOrDefault(s=>frame>=s.First && frame<s.End);
+    internal bool Covers(double time)=>SpanAtFrame(SequenceTimecode.FrameAt(time,_rate))?.Plan is not null;
     internal GpuCompositePlan Plan { get; private set; } = null!;
     internal bool IsCurrent => !_disposed && _cache.HdrInspectionCurrent(_generation, _revision, _tiles);
 
@@ -26,10 +30,15 @@ internal sealed class NativeHdrCachePlayback : IDisposable
 
     internal static async Task<NativeHdrCachePlayback?> PrepareAsync(BackgroundPreviewCache cache,
         RenderSequence original, int width, int height, CancellationToken token,
-        IReadOnlyList<MediaAsset> originalMedia)
+        IReadOnlyList<MediaAsset> originalMedia,double playhead=0)
     {
         var tiles=cache.HdrInspectionTiles(original,out var generation,out var revision);
         if (tiles.Length==0) return null;
+        // Keep the persistent stage table bounded. Prefer tiles around
+        // the current editing position rather than reject all coverage.
+        long current=SequenceTimecode.FrameAt(playhead,original.FrameRate);
+        tiles=tiles.OrderBy(t=>Math.Max(0,Math.Max(t.StartFrame-current,current-(t.StartFrame+t.FrameCount-1))))
+            .Take(GpuCompositePlan.MaximumVideoSources).OrderBy(t=>t.StartFrame).ToArray();
         var result=new NativeHdrCachePlayback(cache,tiles,generation,revision);
         try
         {
@@ -87,10 +96,29 @@ internal sealed class NativeHdrCachePlayback : IDisposable
                 cursor=span.End;
             }
             if(!complete || cursor!=total)
-                result._live=GpuCompositePlan.BuildHdrMonitor(original,originalMedia,width,height);
-            // Reject excess capacity before mounting a viewer, never switch
-            // swapchains at a playback deadline. Caller falls back to live.
-            result.Plan=GpuCompositePlan.CombineHdrCache(result._live,result._spans.Select(s=>s.Plan).ToArray());
+            {
+                try {result._live=GpuCompositePlan.BuildHdrMonitor(original,originalMedia,width,height);}
+                catch(NotSupportedException) {result._live=null;}
+            }
+            var cachedPlans=result._spans.Select(s=>s.Plan).ToArray();
+            try {result.Plan=GpuCompositePlan.CombineHdrCache(result._live,cachedPlans);}
+            catch(NotSupportedException) when(result._live is not null)
+            {
+                result._live=null;
+                result.Plan=GpuCompositePlan.CombineHdrCache(null,cachedPlans);
+            }
+            // The producer uses exact half-open spans. Gaps without an
+            // eligible live HDR graph are canonical colour-managed SDR.
+            var schedule=new List<NativeCachePlayback.Span>();
+            cursor=0;
+            foreach(var span in result._spans)
+            {
+                if(cursor<span.First)schedule.Add(new(cursor,span.First,result._live is null?null:result.Plan,false));
+                schedule.Add(new(span.First,span.End,result.Plan,true));
+                cursor=span.End;
+            }
+            if(cursor<total)schedule.Add(new(cursor,total,result._live is null?null:result.Plan,false));
+            result._schedule=schedule.ToArray();
             token.ThrowIfCancellationRequested();
             if (!result.IsCurrent) throw new OperationCanceledException("HDR cache changed during preparation.");
             return result;
