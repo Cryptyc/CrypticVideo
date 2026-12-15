@@ -1,6 +1,7 @@
 #pragma once
 #include <d3d11.h>
 #include <wrl/client.h>
+#include <chrono>
 
 // GPU-only SDR/PQ/HLG motion analysis. One instance per immediate context/raster;
 // callers own synchronization, source texture lifetime and budget admission.
@@ -72,6 +73,7 @@ private:
     UINT width_, height_, gridWidth_, gridHeight_, profile_;
     UINT denseStride_=1,denseWidth_=0,denseHeight_=0;
     bool interactive_=false;
+    std::chrono::steady_clock::time_point estimateDeadline_{};
     Ptr<ID3D11Query> workFence_;
     Ptr<ID3D11ComputeShader> downsample_, estimate_, refine_, classify_, synthesize_, accumulate_, finish_, reset_, copy_, mix_;
     Ptr<ID3D11Buffer> constants_;
