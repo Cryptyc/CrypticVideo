@@ -14,7 +14,7 @@ public:
     static constexpr UINT Tile = 8;
     static constexpr UINT MaxWidth = 4096, MaxHeight = 2160;
     static constexpr unsigned long long RequiredBytes(UINT w, UINT h) noexcept {
-        return 16ull + 16ull*w*h + 32ull*((w+Tile-1)/Tile)*((h+Tile-1)/Tile)
+        return 16ull + 32ull*w*h + 32ull*((w+Tile-1)/Tile)*((h+Tile-1)/Tile)
             + 32ull*((w+1)/2)*((h+1)/2) + 32ull*((w+3)/4)*((h+3)/4);
     }
     GpuOpticalFlow(ID3D11Device* device, UINT width, UINT height, UINT profile=0);
@@ -36,6 +36,7 @@ public:
     void BeginExposure(ID3D11DeviceContext*);
     void AccumulateExposure(ID3D11DeviceContext*,ID3D11ShaderResourceView*,bool crossedCut,bool forceReset);
     void FinishExposure(ID3D11DeviceContext*);
+    void ResetExposureOnCut(ID3D11DeviceContext*);
     ID3D11ShaderResourceView* Forward() const noexcept { return ready_ ? forward_.srv.Get() : nullptr; }
     ID3D11ShaderResourceView* CutInfo() const noexcept {return ready_?cut_.srv.Get():nullptr;}
     ID3D11ShaderResourceView* Backward() const noexcept { return ready_ ? backward_.srv.Get() : nullptr; }
@@ -57,15 +58,15 @@ private:
     void ValidateInput(ID3D11ShaderResourceView*) const;
     void Dispatch(ID3D11DeviceContext*, ID3D11ComputeShader*, Surface&,
                   ID3D11ShaderResourceView* const*, const Constants&, UINT, UINT);
-    Surface Allocate(UINT,UINT);
+    Surface Allocate(UINT,UINT,DXGI_FORMAT format=DXGI_FORMAT_R32G32B32A32_FLOAT);
     Ptr<ID3D11Device> device_;
     UINT width_, height_, gridWidth_, gridHeight_, profile_;
-    Ptr<ID3D11ComputeShader> downsample_, estimate_, classify_, synthesize_, accumulate_, finish_;
+    Ptr<ID3D11ComputeShader> downsample_, estimate_, refine_, classify_, synthesize_, accumulate_, finish_, reset_;
     Ptr<ID3D11Buffer> constants_;
     Ptr<ID3D11SamplerState> sampler_;
     Ptr<ID3D11ShaderResourceView> first_, second_;
     Surface forward_, backward_, cut_, output_;
-    Surface half_[2], quarter_[2], accum_[2];
+    Surface half_[2], quarter_[2], accum_[2], dense_[2];
     unsigned exposureSamples_=0, exposureIndex_=0;
     bool exposureOpen_=false;
     bool ready_=false, outputReady_=false;
