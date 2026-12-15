@@ -123,7 +123,8 @@ internal static class NativeExportWorker
     internal static async Task<string> EncodeAsync(GpuCompositePlan plan, RenderSequence sequence,
         ExportSettings settings, string path, long count,
         IProgress<RenderProgress>? progress, CancellationToken token,
-        long? prerenderMaximumBytes = null, bool transparent = false, bool gpuPlayback = false)
+        long? prerenderMaximumBytes = null, bool transparent = false, bool gpuPlayback = false,
+        long? maximumOutputBytes = null)
     {
         // The worker is a separate process and does not inherit the editor's
         // admission latch. Check before launching it here in the parent.
@@ -160,6 +161,8 @@ internal static class NativeExportWorker
                 var (times, layers) = plan.EvaluateExport(index, sequence.FrameRate);
                 await ExchangeAsync(Frame(times, layers), input, output, process,
                     child.ExecutionToken).ConfigureAwait(false);
+                if (maximumOutputBytes is { } maximum && File.Exists(path) && new FileInfo(path).Length > maximum)
+                    throw new IOException("Native encoder exceeded its output allowance.");
                 if (report.ElapsedMilliseconds >= 250 || index + 1 == count)
                 {
                     progress?.Report(new RenderProgress(.85 * (index + 1d) / count,
@@ -189,6 +192,8 @@ internal static class NativeExportWorker
             if (process.ExitCode != 0)
                 throw new InvalidOperationException(ChildProcess.Failure(
                     $"Native GPU worker exited with {process.ExitCode}", errors));
+            if (maximumOutputBytes is { } maximumFinal && new FileInfo(path).Length > maximumFinal)
+                throw new IOException("Native encoder exceeded its final output allowance.");
             return encoderName;
         }
         catch (IOException ex)
