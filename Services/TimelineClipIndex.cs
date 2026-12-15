@@ -308,6 +308,14 @@ internal sealed class TimelineClipIndex
         return hits.OrderBy(clip => _order[clip]).ToArray();
     }
 
+    internal IEnumerable<int> LinkedTracks(TimelineClip clip)
+    {
+        Ensure();
+        return _links.TryGetValue((clip.LinkGroupId, clip.MediaId), out var members)
+            ? members.Select(member => member.TrackIndex).Distinct().ToArray()
+            : Array.Empty<int>();
+    }
+
     internal long SyncOffset(TimelineClip clip, double frameRate)
     {
         Ensure();

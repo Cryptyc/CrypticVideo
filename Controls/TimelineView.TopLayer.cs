@@ -21,7 +21,11 @@ public partial class TimelineView
     /// </summary>
     public new void InvalidateVisual()
     {
+        SyncTrackLayers();
         base.InvalidateVisual();
+        foreach (var layer in _trackLayers)
+            if (layer.IsVisible) layer.InvalidateVisual();
+        _overlayLayer.InvalidateVisual();
         _topLayer.InvalidateVisual();
     }
 

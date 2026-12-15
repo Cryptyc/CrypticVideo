@@ -32,6 +32,8 @@ internal sealed class TimelineMediaCache : IDisposable
     private int _running;
     private bool _rendering;
     private readonly Dictionary<ChunkKey, CacheEntry> _cache = new();
+    private readonly Dictionary<int, HashSet<ChunkKey>> _laneRequests = new();
+    private HashSet<ChunkKey>? _recordingLane;
     private CancellationTokenSource _cancellation = new();
     private long _access;
     private long _frame;
@@ -74,6 +76,46 @@ internal sealed class TimelineMediaCache : IDisposable
         _frameBitmaps = 0;
         _requestOrder = 0;
         _rendering = true;
+    }
+
+    // Retained lanes must keep their media pinned even when another lane
+    // alone redraws. Replay references, not bitmap drawing or decode work.
+    public void BeginLane(int lane)
+    {
+        BeginFrame();
+        _laneRequests.Remove(lane);
+        TouchRetainedLanes();
+        _recordingLane = new();
+    }
+
+    public void EndLane(int lane)
+    {
+        if (_recordingLane is { } requests) _laneRequests[lane] = requests;
+        _recordingLane = null;
+        EndFrame();
+    }
+
+    public void SetVisibleLanes(IEnumerable<int> lanes)
+    {
+        var visible = lanes.ToHashSet();
+        var removed = false;
+        foreach (var lane in _laneRequests.Keys.Where(lane => !visible.Contains(lane)).ToArray())
+            removed |= _laneRequests.Remove(lane);
+        if (!removed || _disposed) return;
+        BeginFrame();
+        TouchRetainedLanes();
+        EndFrame();
+    }
+
+    private void TouchRetainedLanes()
+    {
+        foreach (var key in _laneRequests.Values.SelectMany(keys => keys))
+            if (_cache.TryGetValue(key, out var entry) && entry.LastFrame != _frame)
+            {
+                entry.LastFrame = _frame;
+                entry.RequestOrder = ++_requestOrder;
+                _frameBitmaps += Bitmaps(key);
+            }
     }
 
     // Only the latest viewport may dispatch queued jobs. In-flight
@@ -174,6 +216,7 @@ internal sealed class TimelineMediaCache : IDisposable
                 entry.RequestOrder = ++_requestOrder;
                 _frameBitmaps += Bitmaps(key);
             }
+            _recordingLane?.Add(key);
             return entry;
         }
 
@@ -186,6 +229,7 @@ internal sealed class TimelineMediaCache : IDisposable
             RequestOrder = ++_requestOrder };
         _frameBitmaps += Bitmaps(key);
         _cache.Add(key, entry);
+        _recordingLane?.Add(key);
         Pump();
         return entry;
     }
@@ -332,6 +376,8 @@ internal sealed class TimelineMediaCache : IDisposable
         previous.Dispose();
         foreach (var entry in _cache.Values) entry.Dispose();
         _cache.Clear();
+        _laneRequests.Clear();
+        _recordingLane = null;
         _access = 0;
         _frameBitmaps = 0;
         _rendering = false;
@@ -347,5 +393,7 @@ internal sealed class TimelineMediaCache : IDisposable
         _cancellation.Dispose();
         foreach (var entry in _cache.Values) entry.Dispose();
         _cache.Clear();
+        _laneRequests.Clear();
+        _recordingLane = null;
     }
 }

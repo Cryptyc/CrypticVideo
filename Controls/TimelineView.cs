@@ -132,6 +132,8 @@ public partial class TimelineView : Control
         _selectedClipPen = new Pen(_selectionBrush, 2);
         _fadeLinePen = new Pen(_fadeHandleBrush, 1.2);
         _effectDropPen = new Pen(_fadeHandleBrush, 3);
+        _overlayLayer = new OverlayLayer(this);
+        VisualChildren.Add(_overlayLayer);
         _topLayer = new TopLayer(this);
         VisualChildren.Add(_topLayer);
         MinHeight = RulerHeight + TrackHeight * TrackCount;
@@ -207,57 +209,68 @@ public partial class TimelineView : Control
 
     public override void Render(DrawingContext context)
     {
-        using var measurement = RendererProfiler.Measure("Timeline UI render recording ms");
+        using var measurement = RendererProfiler.Measure("Timeline ruler render recording ms");
         base.Render(context);
         context.FillRectangle(_bg, new Rect(Bounds.Size));
         if (Project is null) return;
-        MediaCache?.BeginFrame();
-        try
-        {
         context.FillRectangle(_header, new Rect(0, 0, Bounds.Width, RulerHeight));
         var viewLeft = Math.Max(HeaderWidth, _viewportLeft);
         var viewRight = Math.Min(Bounds.Width, _viewportLeft + _viewportWidth + 100);
         DrawRuler(context, viewLeft, viewRight);
-
-        var firstTrack = Math.Clamp((int)Math.Floor((_viewportTop - RulerHeight) / TrackHeight), 0, TrackCount);
-        var lastTrack = double.IsFinite(_viewportHeight)
-            ? Math.Clamp((int)Math.Ceiling((_viewportTop + _viewportHeight - RulerHeight) / TrackHeight), firstTrack, TrackCount)
-            : TrackCount;
-        for (var i = firstTrack; i < lastTrack; i++)
+        // Thin coloured render-status bar below the time ruler: cached,
+        // rendering, queued or failed tiles. Only paint the visible viewport.
+        foreach (var tile in PreviewCacheRanges)
         {
-            var y = RulerHeight + i * TrackHeight;
-            context.FillRectangle(i % 2 == 0 ? _evenTrack : _bg, new Rect(0, y, Bounds.Width, TrackHeight));
-            context.FillRectangle(_header, new Rect(0, y, HeaderWidth - 1, TrackHeight - 1));
-            context.DrawLine(_borderPen, new Point(0, y + TrackHeight), new Point(Bounds.Width, y + TrackHeight));
-            var definition = Project.Tracks[i];
-            var name = definition.Name;
-            Label(context, name.Length > 18 ? name[..17] + "…" : name,
-                11, y + 13, 11,
-                definition.Visible ? _text : _muted);
-            if (!string.IsNullOrWhiteSpace(definition.GroupId))
-                Label(context, "◧ " + (definition.GroupId.Length > 11
-                    ? definition.GroupId[..11] : definition.GroupId),
-                    11, y + 25, 9, _muted);
-            if (definition.Kind == TimelineTrackKind.Video && !definition.Visible)
-                Label(context, "HIDDEN", 77, y + 14, 9, _playhead);
-            // M/S are real hit-tested track controls, not decorative symbols.
-            var strip = Project.AudioTracks[i];
-            DrawTrackHeaderButton(context, y, 0, "M", strip.Mute, _playhead);
-            DrawTrackHeaderButton(context, y, 1, "S", strip.Solo, _greenTop);
-            DrawTrackHeaderButton(context, y, 2, Project.LockedTracks[i] ? "X" : "L",
-                Project.LockedTracks[i], _lockActive);
-            DrawTrackHeaderButton(context, y, 3, "T", definition.Targeted, _greenTop);
-            DrawTrackHeaderButton(context, y, 4, "SY", definition.SyncLocked, _greenTop);
+            var x0 = Math.Max(HeaderWidth, XAt(tile.Start));
+            var x1 = Math.Min(Bounds.Width, XAt(tile.End));
+            if (x1 <= viewLeft || x0 >= viewRight || x1 <= x0) continue;
+            var brush = tile.State switch
+            {
+                PreviewCacheState.Ready => _cacheReady,
+                PreviewCacheState.Rendering => _cacheRendering,
+                PreviewCacheState.Failed => _cacheFailed,
+                _ => _cacheQueued
+            };
+            context.FillRectangle(brush,
+                new Rect(x0, RulerHeight - 5, Math.Max(1, x1 - x0), 4));
         }
+    }
 
-        using (context.PushClip(new Rect(HeaderWidth, RulerHeight, Math.Max(0, Bounds.Width - HeaderWidth), TrackHeight * TrackCount)))
+    private void RenderTrackLane(DrawingContext context, int i)
+    {
+        if (Project is null || i >= TrackCount) return;
+        using var measurement = RendererProfiler.Measure("Timeline lane render recording ms");
+        var viewLeft = Math.Max(HeaderWidth, _viewportLeft);
+        var viewRight = Math.Min(Bounds.Width, _viewportLeft + _viewportWidth + 100);
+        var y = RulerHeight + i * TrackHeight;
+        context.FillRectangle(i % 2 == 0 ? _evenTrack : _bg, new Rect(0, y, Bounds.Width, TrackHeight));
+        context.FillRectangle(_header, new Rect(0, y, HeaderWidth - 1, TrackHeight - 1));
+        context.DrawLine(_borderPen, new Point(0, y + TrackHeight), new Point(Bounds.Width, y + TrackHeight));
+        var definition = Project.Tracks[i];
+        var name = definition.Name;
+        Label(context, name.Length > 18 ? name[..17] + "…" : name,
+            11, y + 13, 11,
+            definition.Visible ? _text : _muted);
+        if (!string.IsNullOrWhiteSpace(definition.GroupId))
+            Label(context, "◧ " + (definition.GroupId.Length > 11
+                ? definition.GroupId[..11] : definition.GroupId),
+                11, y + 25, 9, _muted);
+        if (definition.Kind == TimelineTrackKind.Video && !definition.Visible)
+            Label(context, "HIDDEN", 77, y + 14, 9, _playhead);
+        // M/S are real hit-tested track controls, not decorative symbols.
+        var strip = Project.AudioTracks[i];
+        DrawTrackHeaderButton(context, y, 0, "M", strip.Mute, _playhead);
+        DrawTrackHeaderButton(context, y, 1, "S", strip.Solo, _greenTop);
+        DrawTrackHeaderButton(context, y, 2, Project.LockedTracks[i] ? "X" : "L",
+            Project.LockedTracks[i], _lockActive);
+        DrawTrackHeaderButton(context, y, 3, "T", definition.Targeted, _greenTop);
+        DrawTrackHeaderButton(context, y, 4, "SY", definition.SyncLocked, _greenTop);
+
+        using (context.PushClip(new Rect(HeaderWidth, RulerHeight + i * TrackHeight,
+            Math.Max(0, Bounds.Width - HeaderWidth), TrackHeight)))
         {
-            // Query only the visible tracks and time interval; keep collection paint order.
             var mediaById = TimelineMediaLookup.For(Project.Media);
-            var visible = new List<TimelineClip>();
-            for (var track = firstTrack; track < lastTrack; track++)
-                visible.AddRange(ClipIndex.Visible(TimeAt(viewLeft), TimeAt(viewRight), track));
-            // Different tracks do not overlap vertically, so only within-track order matters.
+            var visible = ClipIndex.Visible(TimeAt(viewLeft), TimeAt(viewRight), i);
             foreach (var clip in visible)
             {
                 var x = XAt(clip.Start);
@@ -427,6 +440,13 @@ public partial class TimelineView : Control
                 }
             }
         }
+    }
+
+    private void RenderTimelineOverlay(DrawingContext context)
+    {
+        if (Project is null) return;
+        var viewLeft = Math.Max(HeaderWidth, _viewportLeft);
+        var viewRight = Math.Min(Bounds.Width, _viewportLeft + _viewportWidth + 100);
 
         // Outline the destination without obscuring clips already on the track.
         if (_dropTrack >= 0)
@@ -453,25 +473,7 @@ public partial class TimelineView : Control
 
         DrawMarkers(context, viewLeft, viewRight);
         DrawReviewPins(context, viewLeft, viewRight);
-        // Thin coloured render-status bar below the time ruler: cached,
-        // rendering, queued or failed tiles. Only paint the visible viewport.
-        foreach (var tile in PreviewCacheRanges)
-        {
-            var x0 = Math.Max(HeaderWidth, XAt(tile.Start));
-            var x1 = Math.Min(Bounds.Width, XAt(tile.End));
-            if (x1 <= viewLeft || x0 >= viewRight || x1 <= x0) continue;
-            var brush = tile.State switch
-            {
-                PreviewCacheState.Ready => _cacheReady,
-                PreviewCacheState.Rendering => _cacheRendering,
-                PreviewCacheState.Failed => _cacheFailed,
-                _ => _cacheQueued
-            };
-            context.FillRectangle(brush,
-                new Rect(x0, RulerHeight - 5, Math.Max(1, x1 - x0), 4));
-        }
-        }
-        finally { MediaCache?.EndFrame(); }
+
     }
 
     private void DrawFirstThumbnail(DrawingContext context, TimelineClip clip,
@@ -1289,6 +1291,7 @@ public partial class TimelineView : Control
         if (!_original.TryGetValue(_activeClip.Id, out var active)) return;
         var movingClips = _original.Keys.Select(id => ClipIndex.ById(id)).OfType<TimelineClip>().ToArray();
         if (movingClips.Length == 0) return;
+        var previousLanes = movingClips.Select(c => c.TrackIndex).ToArray();
         var delta = (point.X - _dragOrigin.X) / Pps;
         var snap = SnappingEnabled && (e.KeyModifiers & KeyModifiers.Shift) == 0;
         var excluded = _original.Keys;
@@ -1424,7 +1427,7 @@ public partial class TimelineView : Control
              Math.Abs(c.Duration - original.Duration) > 0.00001 ||
              Math.Abs(c.SourceIn - original.SourceIn) > 0.00001 ||
              c.TrackIndex != original.Track));
-        InvalidateVisual();
+        InvalidateEditedLanes(movingClips, previousLanes);
     }
 
     private void FinishGesture()
