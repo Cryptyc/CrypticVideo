@@ -452,8 +452,9 @@ void GpuOpticalFlow::DispatchBounded(ID3D11DeviceContext* c,ID3D11ComputeShader*
     // always uses absolute source coordinates. Wait between stripes to
     // prevent an arbitrarily long GPU command from exceeding the watchdog.
     const UINT rows=std::max(8u,(pixelsPerDispatch/std::max(1u,w)/8)*8);
-    const auto start=std::chrono::steady_clock::now();
     for(UINT y=0;y<h;y+=rows) {
+        if(std::chrono::steady_clock::now()>=estimateDeadline_)
+            throw std::runtime_error("Optical flow estimate exceeded its total latency budget.");
         p.rowOffset=y;
         Dispatch(c,shader,output,inputs,p,w,std::min(rows,h-y));
         c->End(workFence_.Get());c->Flush();
@@ -465,12 +466,13 @@ void GpuOpticalFlow::DispatchBounded(ID3D11DeviceContext* c,ID3D11ComputeShader*
                 throw std::runtime_error("Optical flow bounded dispatch timed out.");
             Sleep(0);
         }
-        if(std::chrono::steady_clock::now()-start>(interactive_?std::chrono::milliseconds(120):std::chrono::milliseconds(12000)))
+        if(std::chrono::steady_clock::now()>=estimateDeadline_)
             throw std::runtime_error("Optical flow refinement exceeds its latency budget.");
     }
 }
 void GpuOpticalFlow::Estimate(ID3D11DeviceContext* c,ID3D11ShaderResourceView* a,ID3D11ShaderResourceView* b) {
     ready_=outputReady_=false;
+    estimateDeadline_=std::chrono::steady_clock::now()+(interactive_?std::chrono::milliseconds(120):std::chrono::milliseconds(12000));
     first_.Reset(); second_.Reset();
     ValidateContext(c); ValidateInput(a); ValidateInput(b);
     Constants p{width_,height_,gridWidth_,gridHeight_,0,0,0,profile_};
