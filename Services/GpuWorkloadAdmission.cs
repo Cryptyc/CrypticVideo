@@ -41,7 +41,8 @@ internal sealed class GpuWorkloadAdmission
     {
         lock (_gate)
         {
-            if (drain.IsCompletedSuccessfully || !_activeRetirements.Add(drain)) return;
+            if (NativeQuarantineReason is not null || drain.IsCompletedSuccessfully ||
+                !_activeRetirements.Add(drain)) return;
             _previewPreparation?.CancelLocked();
         }
         _ = ObserveAsync();
@@ -237,8 +238,9 @@ internal sealed class GpuWorkloadAdmission
             token.ThrowIfCancellationRequested();
             lock (_gate)
             {
-                if (_previewPreparation is null &&
-                    _activeRetirements.All(t => t.IsCompletedSuccessfully)) return;
+                if (NativeQuarantineReason is not null ||
+                    (_previewPreparation is null &&
+                     _activeRetirements.All(t => t.IsCompletedSuccessfully))) return;
             }
             await Task.Delay(100, token).ConfigureAwait(false);
         }
@@ -268,8 +270,10 @@ internal sealed class GpuWorkloadAdmission
                     var higher = false;
                     for (var i = 0; i < index; i++)
                         higher |= _waiting[i] > 0;
-                    if (_offlineActive is null && _previewPreparation is null && _exports == 0 &&
-                        _activeRetirements.All(t => t.IsCompletedSuccessfully) && !interactive && !memory && !higher)
+                    if (_offlineActive is null && _exports == 0 &&
+                        (NativeQuarantineReason is not null ||
+                         (_previewPreparation is null && _activeRetirements.All(t => t.IsCompletedSuccessfully))) &&
+                        !interactive && !memory && !higher)
                     {
                         token.ThrowIfCancellationRequested();
                         var lease = new Lease(this, work);
