@@ -29,6 +29,12 @@ internal sealed class NativeGpuCompositingSurface : Control
     private bool _trimmedSinceFrame;
     private bool _idleTrimming;
     private CompositionDrawingSurface? _surface;
+    private CompositionDrawingSurface? _stillStaging;
+    private Task _transferRetirement = Task.CompletedTask;
+    private long _transferRetirementStarted;
+    private long _preparedAt;
+    internal Func<Task>? BeforeReservationCloseForTest { get; set; }
+    internal Task ReservationRetirement => Volatile.Read(ref _transferRetirement);
     private CompositionSurfaceVisual? _visual;
     private ICompositionGpuInterop? _interop;
     private NativeGpuCompositor? _compositor;
@@ -85,7 +91,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             Fail("Native decoder reservation cleanup failed.");
             return;
         }
-        if (!_warmTask.IsCompleted) return;
+        if (!_warmTask.IsCompleted || !ReservationRetirement.IsCompletedSuccessfully) return;
         var upcoming = UpcomingRollingPlan?.Invoke(time);
         var next = upcoming?.Plan;
         if (_preparedLookahead is not null)
@@ -170,6 +176,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             }, attempt.Token);
             if (generation == _generation && !attempt.IsCancellationRequested)
             {
+                _preparedAt = Stopwatch.GetTimestamp();
                 _preparedLookahead = warm;
                 _preparedAdmission = admission;
                 _warmedPlan = next;
@@ -196,6 +203,24 @@ internal sealed class NativeGpuCompositingSurface : Control
             if (warm is not null) await Task.Run(warm.DisposeUnpooled);
             if (!ReferenceEquals(_preparedAdmission, admission)) admission.Dispose();
         }
+    }
+
+    private void QueueTransferredRetirement(NativeGpuCompositor? prepared,
+        GpuWorkloadAdmission.PreviewPreparation? admission)
+    {
+        if (prepared is null && admission is null) return;
+        // Called by the serialized native worker immediately after transfer.
+        // The independent warm device is no longer read by the active renderer.
+        // Keep admission until close succeeds; a failed close fails closed.
+        var beforeClose = BeforeReservationCloseForTest;
+        Volatile.Write(ref _transferRetirementStarted, Stopwatch.GetTimestamp());
+        var cleanup = Task.Run(async () =>
+        {
+            if (beforeClose is not null) await beforeClose();
+            prepared?.DisposeUnpooled();
+            admission?.Dispose();
+        });
+        Volatile.Write(ref _transferRetirement, cleanup);
     }
 
     private void RetirePreparedLookahead()
@@ -425,6 +450,19 @@ internal sealed class NativeGpuCompositingSurface : Control
                 Fail("Native decoder preparation watchdog expired; software preview restored.");
                 return;
             }
+            var transfer = ReservationRetirement;
+            if (transfer.IsFaulted ||
+                (!transfer.IsCompleted && Stopwatch.GetElapsedTime(
+                    Volatile.Read(ref _transferRetirementStarted)) >= TimeSpan.FromSeconds(5)))
+            {
+                Fail("Native decoder reservation retirement stalled or failed.");
+                return;
+            }
+            // A paused boundary must not reserve a decoder indefinitely.
+            // Do not wait for another video deadline to release it.
+            if (_preparedLookahead is not null && _preparedAt != 0 &&
+                Stopwatch.GetElapsedTime(_preparedAt) >= TimeSpan.FromSeconds(3))
+                RetirePreparedLookahead();
             for (int slot = 0; slot < PoolSize; slot++)
             {
                 if (_pending[slot] is { } pending &&
@@ -699,6 +737,7 @@ internal sealed class NativeGpuCompositingSurface : Control
             _warmRetryAt = 0;
             if (RollingPlan is not null) IsVisible = false;
             _surface = engine.CreateDrawingSurface();
+            _stillStaging = engine.CreateDrawingSurface();
             _visual = engine.CreateSurfaceVisual();
             _visual.Surface = _surface;
             UpdateVisualPlacement();
@@ -1001,9 +1040,8 @@ internal sealed class NativeGpuCompositingSurface : Control
                     preparedAdmission?.Token.IsCancellationRequested == true ? null : prepared); }
                 finally
                 {
-                    prepared?.DisposeUnpooled();
+                    QueueTransferredRetirement(prepared, preparedAdmission);
                     prepared = null;
-                    preparedAdmission?.Dispose();
                     preparedAdmission = null;
                 }
                 renderer.RequestScopes(requestScopes);
@@ -1151,19 +1189,29 @@ internal sealed class NativeGpuCompositingSurface : Control
             }
             // Native acquires 0 and releases 1 only after every shader pass
             // completes. Avalonia then acquires 1 and releases 0 on present.
+            // Paused requests never write into the displayed drawing surface.
+            // An obsolete submission can finish on staging, but only the
+            // current epoch may swap it into the visual.
+            var stagedStill = !audioDeadline;
+            var target = stagedStill ? _stillStaging : _surface;
+            if (target is null) throw new InvalidOperationException("Missing GPU staging surface.");
             _pendingStarted[slot] = Stopwatch.GetTimestamp();
-            _pending[slot] = _surface.UpdateWithKeyedMutexAsync(
+            _pending[slot] = target.UpdateWithKeyedMutexAsync(
                 _imported[slot]!, 1, 0);
             if (rolling && PresentationFenceForTest is { } testFence)
                 _pending[slot] = Task.WhenAll(_pending[slot]!, testFence());
-            if (rolling)
+            if (rolling || stagedStill)
             {
-                // Do not expose the previous GPU texture over a valid software
-                // image until Avalonia has actually accepted the new texture.
                 await _pending[slot]!.WaitAsync(RecoveryLimit);
                 if (generation != _generation || !_ready ||
                     planEpoch != _planEpoch || stillEpoch != _stillRequestEpoch)
                     return;
+                if (stagedStill)
+                {
+                    if (_visual is null) throw new InvalidOperationException("Missing GPU visual.");
+                    _visual.Surface = target;
+                    (_surface, _stillStaging) = (_stillStaging, _surface);
+                }
                 IsVisible = true;
             }
             _lastPresentedSlot = slot;
@@ -1191,8 +1239,7 @@ internal sealed class NativeGpuCompositingSurface : Control
         }
         finally
         {
-            if (prepared is not null) await Task.Run(prepared.DisposeUnpooled);
-            preparedAdmission?.Dispose();
+            QueueTransferredRetirement(prepared, preparedAdmission);
             // A resize may already have installed a new compositor. The
             // old worker must not clear its successor's in-flight state.
             if (generation == _generation)
@@ -1311,6 +1358,9 @@ internal sealed class NativeGpuCompositingSurface : Control
             DiagnosticsLog.LogIgnored("GPU compositor worker teardown", ex);
             throw;
         }
+        // The worker can queue transferred reservation cleanup after
+        // shutdown begins; join it only after the worker has relinquished it.
+        await ReservationRetirement;
         if (_visual is not null)
         {
             try { ElementComposition.SetElementChildVisual(this, null); }
@@ -1346,6 +1396,8 @@ internal sealed class NativeGpuCompositingSurface : Control
         }
         _surface?.Dispose();
         _surface = null;
+        _stillStaging?.Dispose();
+        _stillStaging = null;
         _interop = null;
         var compositor = _compositor;
         // Keep the owner rooted until its close acknowledges completion.
